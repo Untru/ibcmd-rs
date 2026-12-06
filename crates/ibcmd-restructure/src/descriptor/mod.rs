@@ -1,7 +1,9 @@
 //! Shared native descriptor layouts and extension adoption identities.
 
 mod initial_members;
-pub use initial_members::{EnumValueIdentity, InitialEnumValues};
+pub use initial_members::{
+    EnumValueIdentity, InitialEnumValues, validate_initial_enumeration_header,
+};
 mod tabular_section;
 pub use tabular_section::LineNumberLength;
 

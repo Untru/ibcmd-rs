@@ -13,6 +13,7 @@ pub const ENUM_KIND: &str = "Enum";
 pub const ENUM_VALUE_KIND: &str = "EnumValue";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
+pub const DEFINED_TYPE_KIND: &str = "DefinedType";
 
 /// Measured descriptor-only static root families. This classification is
 /// not itself initial publication admission: the planner still proves the

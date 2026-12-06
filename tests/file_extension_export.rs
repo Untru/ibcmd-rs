@@ -57,6 +57,128 @@ fn hashes(root: &Path) -> BTreeMap<String, String> {
         })
         .collect()
 }
+
+#[test]
+fn own_named_save_retains_active_cfe_graph_without_platform() {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_dump::mssql_dump::cas::{CasHash, CasManifest};
+    use ibcmd_schema::extension_registry::ExtensionRegistryLayout;
+    let lab = setup("named-cfe", "applied");
+    let before = fs::read(lab.0.join("1Cv8.1CD")).unwrap();
+    let mut db = ibcmd_filedb::FileDb::open(&lab.0).unwrap();
+    let registry = db.extension_registry_inventory().unwrap();
+    let cas = db
+        .config_rows("CONFIGCAS")
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.part_no, 0);
+            (row.file_name, row.binary)
+        })
+        .collect::<BTreeMap<_, _>>();
+    drop(db);
+    let save = |name: &str, path: &Path, active: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .env("PATH", "")
+            .args(["infobase", "config", "save", "--platform=8.3.27.2214"]);
+        command
+            .arg(format!("--db-path={}", lab.0.display()))
+            .arg(format!("--extension={name}"));
+        if active {
+            command.arg("--db");
+        }
+        command.arg(path).output().unwrap()
+    };
+    for row in registry {
+        let digest = &row.zipped_info
+            [ExtensionRegistryLayout::MAGIC.len()..ExtensionRegistryLayout::PREFIX_BYTES];
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let packed = cas[&hex].clone();
+        assert_eq!(CasHash::for_packed_bytes(&packed).to_hex(), hex);
+        let manifest = CasManifest::decode(&packed).unwrap();
+        let mut expected = BTreeMap::from([("configinfo".to_owned(), packed)]);
+        for item in manifest.entries() {
+            expected.insert(
+                item.logical_name.clone(),
+                cas[&item.content_hash.to_hex()].clone(),
+            );
+        }
+        for active in [false, true] {
+            let path = lab.0.join(format!("{}-{active}.cfe", row.name));
+            let result = save(&row.name, &path, active);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let output = fs::File::open(&path).unwrap();
+            let limits = ResourceLimits::for_input_bytes(output.metadata().unwrap().len());
+            let archive = decode_packed_archive(
+                output,
+                limits,
+                StorageProfileId::parse("storage:test").unwrap(),
+            )
+            .unwrap();
+            let (_, _, entries) = archive.into_parts();
+            let actual = entries
+                .into_iter()
+                .map(|entry| entry.into_parts())
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(actual, expected);
+            assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
+            let published = fs::read(&path).unwrap();
+            assert!(!save(&row.name, &path, active).status.success());
+            assert_eq!(fs::read(&path).unwrap(), published);
+        }
+    }
+    let absent = lab.0.join("absent.cfe");
+    assert!(!save("Отсутствует", &absent, true).status.success());
+    assert!(!absent.exists());
+    assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
+}
+
+#[test]
+fn named_cfe_save_never_substitutes_prepared_or_wrong_profile_image() {
+    for (state, profile) in [
+        ("applied", "8.5.1.1529"),
+        ("staged", "8.3.27.2214"),
+        ("mixed", "8.3.27.2214"),
+    ] {
+        let lab = setup("named-cfe-refusal", state);
+        let before = fs::read(lab.0.join("1Cv8.1CD")).unwrap();
+        for stored in [false, true] {
+            let output = lab.0.join("refused.cfe");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            command
+                .env("PATH", "")
+                .args(["infobase", "config", "save"])
+                .arg(format!("--platform={profile}"))
+                .arg(format!("--db-path={}", lab.0.display()))
+                .arg("--extension=ТестРасширение");
+            if stored {
+                command.arg("--db");
+            }
+            let refused = command.arg(&output).output().unwrap();
+            assert!(!refused.status.success(), "{state}/{stored}");
+            let error = String::from_utf8_lossy(&refused.stderr);
+            if state == "applied" {
+                assert!(error.contains("requested source dialect"), "{error}");
+            } else {
+                assert!(
+                    error.contains("prepared") || error.contains("unfinished"),
+                    "{error}"
+                );
+            }
+            assert!(!output.exists());
+            assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
+        }
+    }
+}
 #[test]
 fn named_extensions_match_native_in_active_and_prepared_states() {
     let expected: serde_json::Value =

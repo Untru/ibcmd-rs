@@ -64,6 +64,20 @@ impl MssqlStorageTable {
 pub struct CasHash([u8; CAS_HASH_BYTES]);
 
 impl CasHash {
+    /// The complete packed SHA-1 address, checked cooperatively.
+    pub fn verify_source_bytes(self, bytes: &[u8]) -> Result<()> {
+        let mut digest = Sha1::new();
+        for chunk in bytes.chunks(8192) {
+            crate::cancel::check()?;
+            digest.update(chunk);
+        }
+        let actual = Self(digest.finalize().into());
+        anyhow::ensure!(
+            actual == self,
+            "active CAS packed digest differs from its physical address"
+        );
+        Ok(())
+    }
     pub fn parse_hex(value: &str) -> std::result::Result<Self, CasGraphError> {
         if value.len() != CAS_HASH_HEX_CHARS || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -173,6 +187,54 @@ enum CasReadMode {
 impl CasManifest {
     pub fn decode(packed_root: &[u8]) -> std::result::Result<Self, CasGraphError> {
         Self::decode_for(packed_root, CasReadMode::Standard)
+    }
+
+    /// Read the exact persisted packed Source manifest, without the older
+    /// bounded export quotas or admitting it for a write operation.
+    pub fn decode_source(packed: &[u8]) -> Result<Self> {
+        use flate2::{Decompress, FlushDecompress, Status};
+        let mut decoder = Decompress::new(false);
+        let mut plain = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            crate::cancel::check()?;
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let consumed = usize::try_from(before_in)?;
+            let status =
+                decoder.decompress(&packed[consumed..], &mut buffer, FlushDecompress::None)?;
+            let produced = usize::try_from(decoder.total_out() - before_out)?;
+            plain.try_reserve(produced)?;
+            plain.extend_from_slice(&buffer[..produced]);
+            if status == Status::StreamEnd {
+                anyhow::ensure!(
+                    decoder.total_in() == u64::try_from(packed.len())?,
+                    "active CAS manifest has trailing compressed bytes"
+                );
+                break;
+            }
+            anyhow::ensure!(
+                decoder.total_in() > before_in || decoder.total_out() > before_out,
+                "active CAS manifest is truncated"
+            );
+        }
+        let decoded =
+            crate::mssql_extension_stage::validate_source_configinfo_manifest(&plain, &mut || {
+                crate::cancel::check().map_err(|error| error.to_string())
+            })?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(decoded.entries.len())?;
+        for item in decoded.entries {
+            crate::cancel::check()?;
+            entries.push(CasManifestEntry {
+                logical_name: item.logical_name,
+                content_hash: CasHash(item.packed_sha1),
+            });
+        }
+        Ok(Self {
+            entries,
+            identity: decoded.identity,
+        })
     }
 
     fn decode_for(

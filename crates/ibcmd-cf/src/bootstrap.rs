@@ -773,10 +773,69 @@ pub fn publish_bootstrap_patch_new_with_policy(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<AtomicBootstrapReport, BootstrapError> {
+    let guarded = publish_bootstrap_patch_new_guarded_with_policy(
+        patch,
+        profile,
+        destination,
+        limits,
+        policy,
+        check,
+        &mut UncheckedPublication,
+    )?;
+    if let Some(warning) = guarded.cleanup_warning {
+        return Err(BootstrapError::PublishedCleanup(warning));
+    }
+    Ok(guarded.receipt)
+}
+
+/// A caller's physical custody proof for an atomic publication. The caller
+/// binds the parent and the exclusively-created temporary handle, and can
+/// refuse a replaced path before reopen, commit or cleanup.
+pub trait BootstrapPublicationCustody {
+    fn check_parent(&self) -> Result<(), StorageBuildError>;
+    fn bind_temporary(&mut self, path: &Path, file: &File) -> Result<(), StorageBuildError>;
+    fn check_temporary(&self, path: &Path, opened: Option<&File>) -> Result<(), StorageBuildError>;
+    fn check_published(&self, path: &Path) -> Result<(), StorageBuildError>;
+}
+
+struct UncheckedPublication;
+impl BootstrapPublicationCustody for UncheckedPublication {
+    fn check_parent(&self) -> Result<(), StorageBuildError> {
+        Ok(())
+    }
+    fn bind_temporary(&mut self, _: &Path, _: &File) -> Result<(), StorageBuildError> {
+        Ok(())
+    }
+    fn check_temporary(&self, _: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
+        Ok(())
+    }
+    fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct GuardedBootstrapReport {
+    pub receipt: AtomicBootstrapReport,
+    /// Exclusive publication and its identity verification succeeded. An
+    /// uncleared temporary name is not a rollback of that committed output.
+    pub cleanup_warning: Option<String>,
+}
+
+pub fn publish_bootstrap_patch_new_guarded_with_policy(
+    patch: StoragePatch,
+    profile: BootstrapCfProfile,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<GuardedBootstrapReport, BootstrapError> {
     // Crucially, complete patch/payload preflight happens before even looking
     // for a temporary output name.
     let artifact = assemble_bootstrap_artifact_with_policy(patch, profile, limits, policy, check)?;
     check().map_err(BootstrapError::Storage)?;
+    custody.check_parent().map_err(BootstrapError::Storage)?;
     let destination = destination.as_ref();
     destination_absent(destination)?;
     let filename = destination
@@ -788,7 +847,8 @@ pub fn publish_bootstrap_patch_new_with_policy(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
-    let mut guard = TemporaryGuard::new(temporary_path.clone());
+    let mut guard = TemporaryGuard::new(temporary_path.clone(), custody);
+    guard.bind(&temporary).map_err(BootstrapError::Storage)?;
 
     let write = write_bootstrap_artifact_with_policy(&mut temporary, &artifact, policy, check)?;
     check().map_err(BootstrapError::Storage)?;
@@ -804,8 +864,12 @@ pub fn publish_bootstrap_patch_new_with_policy(
         .len();
     drop(temporary);
 
+    guard.verify(None).map_err(BootstrapError::Storage)?;
     let reopened =
         File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
+    guard
+        .verify(Some(&reopened))
+        .map_err(BootstrapError::Storage)?;
     let validation =
         validate_bootstrap_artifact_with_policy(reopened, &artifact, limits, policy, check)?;
     if write.bytes_written != published_bytes {
@@ -817,6 +881,7 @@ pub fn publish_bootstrap_patch_new_with_policy(
     // Publication is the commit point. No cancellation error is emitted
     // after this irreversible, no-clobber link has succeeded.
     check().map_err(BootstrapError::Storage)?;
+    guard.verify(None).map_err(BootstrapError::Storage)?;
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -824,13 +889,26 @@ pub fn publish_bootstrap_patch_new_with_policy(
         }
         Err(error) => return Err(atomic_io("publish temporary output", error)),
     }
-    fs::remove_file(&temporary_path)
-        .map_err(|error| atomic_io("remove published temporary link", error))?;
     guard.published = true;
-    Ok(AtomicBootstrapReport {
-        write,
-        validation,
-        published_bytes,
+    guard
+        .custody
+        .check_published(destination)
+        .map_err(|error| {
+            BootstrapError::PublishedUnverified(format!("{}: {error}", destination.display()))
+        })?;
+    let cleanup_warning = match guard.verify(None) {
+        Ok(()) => fs::remove_file(&temporary_path)
+            .err()
+            .map(|error| format!("{}: {error}", temporary_path.display())),
+        Err(error) => Some(format!("{}: {error}", temporary_path.display())),
+    };
+    Ok(GuardedBootstrapReport {
+        receipt: AtomicBootstrapReport {
+            write,
+            validation,
+            published_bytes,
+        },
+        cleanup_warning,
     })
 }
 
@@ -867,23 +945,36 @@ fn create_temporary(
     Err(BootstrapError::TemporaryNameExhausted)
 }
 
-struct TemporaryGuard {
+struct TemporaryGuard<'a> {
     path: PathBuf,
     published: bool,
+    bound: bool,
+    custody: &'a mut dyn BootstrapPublicationCustody,
 }
 
-impl TemporaryGuard {
-    fn new(path: PathBuf) -> Self {
+impl<'a> TemporaryGuard<'a> {
+    fn new(path: PathBuf, custody: &'a mut dyn BootstrapPublicationCustody) -> Self {
         Self {
             path,
             published: false,
+            bound: false,
+            custody,
         }
+    }
+    fn bind(&mut self, file: &File) -> Result<(), StorageBuildError> {
+        self.custody.bind_temporary(&self.path, file)?;
+        self.bound = true;
+        Ok(())
+    }
+    fn verify(&self, opened: Option<&File>) -> Result<(), StorageBuildError> {
+        self.custody.check_parent()?;
+        self.custody.check_temporary(&self.path, opened)
     }
 }
 
-impl Drop for TemporaryGuard {
+impl Drop for TemporaryGuard<'_> {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.published && self.bound && self.verify(None).is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -898,6 +989,8 @@ fn atomic_io(operation: &'static str, error: std::io::Error) -> BootstrapError {
 
 #[derive(Debug)]
 pub enum BootstrapError {
+    PublishedUnverified(String),
+    PublishedCleanup(String),
     InvalidPackageLayout {
         reason: &'static str,
     },
@@ -947,6 +1040,14 @@ pub enum BootstrapError {
 impl fmt::Display for BootstrapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PublishedUnverified(reason) => write!(
+                formatter,
+                "exclusive output link was published, but its final identity could not be confirmed: {reason}; inspect the destination"
+            ),
+            Self::PublishedCleanup(reason) => write!(
+                formatter,
+                "output was published; temporary cleanup remains unresolved: {reason}"
+            ),
             Self::InvalidPackageLayout { reason } => {
                 write!(formatter, "invalid bootstrap package layout: {reason}")
             }

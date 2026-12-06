@@ -10,6 +10,10 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/defined_type_source.rs"]
+mod defined_type_source;
+#[path = "bootstrap/defined_types.rs"]
+mod defined_types;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "../../../tests/common/initial_resources.rs"]
@@ -147,7 +151,30 @@ fn source_with_combined_features(
         SourceAdditions {
             static_registry,
             enums,
-            resources: false,
+            ..Default::default()
+        },
+    )
+}
+
+fn source_with_cohort(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_additions(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        SourceAdditions {
+            static_registry,
+            defined,
+            ..Default::default()
         },
     )
 }
@@ -157,6 +184,7 @@ struct SourceAdditions {
     static_registry: bool,
     enums: bool,
     resources: bool,
+    defined: Option<defined_type_source::Case>,
 }
 
 fn source_with_additions(
@@ -330,6 +358,17 @@ fn source_with_additions(
             &mut files,
         );
     }
+    if let Some(case) = additions.defined {
+        defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -385,8 +424,13 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             line_length: 5,
             full_types: false,
         });
-        let (control, _) =
-            source_with_combined_features(profile, false, Some(1), true, members, true, true);
+        let additions = SourceAdditions {
+            static_registry: true,
+            enums: true,
+            defined: Some(defined_type_source::Case::Standalone),
+            ..Default::default()
+        };
+        let (control, _) = source_with_additions(profile, false, Some(1), true, members, additions);
         let (mut input, _) = source_with_additions(
             profile,
             false,
@@ -394,9 +438,8 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             true,
             members,
             SourceAdditions {
-                static_registry: true,
-                enums: true,
                 resources: true,
+                ..additions
             },
         );
         let control = plan(&control, &options).unwrap();
@@ -696,6 +739,75 @@ fn static_registry_and_physical_owner_members_compose_in_one_native_preorder() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn initial_typed_enumerations_and_generated_definitions_compose_without_seed_drift() {
+    use ibcmd_restructure::service_cache::rows;
+    use ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let build = |enums, defined| {
+            source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    enums,
+                    defined,
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let control = plan(&build(true, None), &options).unwrap();
+        let definitions = plan(
+            &build(false, Some(defined_type_source::Case::Standalone)),
+            &options,
+        )
+        .unwrap();
+        let mixed = plan(
+            &build(true, Some(defined_type_source::Case::Standalone)),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(mixed.initial_rows, control.initial_rows);
+        assert_eq!(mixed.created_tables, control.created_tables);
+        assert_eq!(mixed.schema.to_text(), control.schema.to_text());
+        assert_eq!(mixed.names.to_text(), control.names.to_text());
+        let sections = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            let row = plan
+                .params
+                .iter()
+                .find(|row| row.name == rows::TYPE_INDEX)
+                .unwrap();
+            TypeIndex::parse(&inflate(&row.bytes).unwrap())
+                .unwrap()
+                .sections
+        };
+        let mut expected = sections(&control);
+        expected.extend(sections(&definitions));
+        let order = ibcmd_restructure_engine::restructure::caches::order::iteration_order(
+            expected.iter().map(|section| section.class.as_str()),
+        )
+        .unwrap();
+        let expected = order
+            .into_iter()
+            .map(|class| {
+                expected
+                    .iter()
+                    .find(|section| section.class == class)
+                    .unwrap()
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sections(&mixed), expected);
     }
 }
 
@@ -1026,6 +1138,72 @@ fn initial_enum_refuses_unrepresented_or_aliased_values_before_plan() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn initial_enum_refuses_unconsumed_owner_slot_payloads() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_restructure_engine::restructure::caches::slots::{
+        OwnerSlotRole, RecordMap, owner_record,
+    };
+
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = source_with_enums(profile, false, None, false, None, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&source, &options).expect("positive control");
+        let id = Uuid::from_u128(initial_enums::OWNER_IDS[1]).to_string();
+        for role in [
+            OwnerSlotRole::Characteristics,
+            OwnerSlotRole::StandardAttributes,
+            OwnerSlotRole::WrappedHeader,
+        ] {
+            let mut input = source.clone();
+            let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+            let range = {
+                let (record, _) = owner_record(&tree).unwrap();
+                RecordMap::inspect("Enum", record)
+                    .unwrap()
+                    .shared_present_slots()
+                    .find(|fact| fact.role() == role)
+                    .unwrap()
+                    .actual_range()
+                    .unwrap()
+            };
+            let record = tree.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+            let [slot] = &mut record[range] else {
+                panic!("expected one owner slot for {role:?}");
+            };
+            match role {
+                OwnerSlotRole::Characteristics => {
+                    *slot = parse_row_strict(b"{0,{0,42}}").unwrap();
+                }
+                OwnerSlotRole::StandardAttributes => {
+                    *slot = parse_row_strict(b"{1,{1,0,42}}").unwrap();
+                }
+                OwnerSlotRole::WrappedHeader => {
+                    let header = &mut slot.as_list_mut().unwrap()[1];
+                    header.as_list_mut().unwrap()[8] = Brace::num(42);
+                }
+                _ => unreachable!(),
+            }
+            input
+                .staged_rows
+                .insert(id.clone(), deflate(&serialize_row(&tree)).unwrap());
+            let before = input.staged_rows.clone();
+            if plan(&input, &options).is_ok() {
+                accepted.push((profile, role));
+            }
+            assert_eq!(input.staged_rows, before);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted opaque owner state: {accepted:?}"
+    );
 }
 
 #[test]
@@ -1914,7 +2092,7 @@ fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
 
 fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     use ibcmd_restructure_engine::restructure::{
-        caches::root::{class_of_kind, collections},
+        caches::root::{collections, kind_of_class},
         plan::configuration_uuid,
     };
     let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
@@ -1924,7 +2102,7 @@ fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     .unwrap();
     collections(&tree)
         .into_iter()
-        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+        .find(|collection| kind_of_class(&collection.class) == Some(kind))
         .unwrap()
         .objects
 }

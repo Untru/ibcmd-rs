@@ -436,11 +436,13 @@ fn first_route_uses_common_plan_instead_of_existing_change_gate() {
 
 #[test]
 fn first_enum_route_renders_exact_seed_dml_and_held_postimage_before_finish() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+
     for (is85, profile) in [
         (false, MssqlNativePlatformProfile::Platform8_3_27_2214),
         (true, MssqlNativePlatformProfile::Platform8_5_1_1529),
     ] {
-        let mut source = enum_stage_profile(is85);
+        let source = enum_stage_profile(is85);
         let mut options = ConfigApplyOptions::new(
             "synthetic",
             profile,
@@ -485,8 +487,21 @@ fn first_enum_route_renders_exact_seed_dml_and_held_postimage_before_finish() {
             assert!(script.contains("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;"));
         }
         options.rehearse = false;
-        source.active = std::mem::take(&mut source.staged);
-        let repeat = plan_with_gate(&mock(source), &options, &NeverGate).unwrap();
+        let published = crate::portable::plan_first(
+            &source,
+            &BootstrapOptions {
+                profile: if is85 {
+                    BootstrapProfile::Platform85
+                } else {
+                    BootstrapProfile::Platform83
+                },
+                ..Default::default()
+            },
+            &StoredTimestamp::SqlServer(CLOCK.into()),
+        )
+        .unwrap();
+        let repeat =
+            plan_with_gate(&mock(published.output().clone()), &options, &NeverGate).unwrap();
         assert!(repeat.report.nothing_to_apply && repeat.script.is_none());
     }
 }

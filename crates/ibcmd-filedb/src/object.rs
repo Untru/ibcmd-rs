@@ -96,8 +96,14 @@ impl Object {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect();
-        let mut pages = Vec::with_capacity(need);
-        let mut tables = Vec::with_capacity(table_count);
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(need).map_err(|error| {
+            crate::error::Error::Refused(format!("cannot allocate object page index: {error}"))
+        })?;
+        let mut tables = Vec::new();
+        tables.try_reserve_exact(table_count).map_err(|error| {
+            crate::error::Error::Refused(format!("cannot allocate object table index: {error}"))
+        })?;
         match fat {
             0 => {
                 if need > direct.len() {
@@ -184,7 +190,11 @@ impl Object {
         let len = usize::try_from(self.len)
             .map_err(|_| corrupt(format!("Объект {} слишком велик", self.header_page)))?;
         pager.materialize_object(self.len)?;
-        let mut buf = vec![0u8; len];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|error| {
+            crate::error::Error::Refused(format!("cannot allocate object body: {error}"))
+        })?;
+        buf.resize(len, 0);
         self.read_at(pager, 0, &mut buf)?;
         Ok(buf)
     }

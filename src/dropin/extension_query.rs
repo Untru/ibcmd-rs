@@ -109,7 +109,11 @@ pub(super) fn reserve_entries(
 }
 
 /// Caller owns the ordinary unfiltered registry and next-generation locks.
-fn mssql_inventory(sql: &SqlExec, active: u64, next: u64) -> Result<Vec<NativeRegistryEntry>> {
+pub(super) fn mssql_inventory(
+    sql: &SqlExec,
+    active: u64,
+    next: u64,
+) -> Result<Vec<NativeRegistryEntry>> {
     ensure!(
         next == 0,
         "prepared next-generation extension registry is not supported"
@@ -170,7 +174,7 @@ fn mssql_layout(session: &dyn SqlClient) -> Result<()> {
 }
 
 /// Read registry under the caller's already-held ordinary-table snapshot.
-fn postgres_inventory(
+pub(super) fn postgres_inventory(
     connection: &mut PostgresMetadataReader<'_>,
 ) -> Result<Vec<NativeRegistryEntry>> {
     postgres_layout(connection)?;
@@ -283,17 +287,17 @@ fn postgres_layout(connection: &mut PostgresMetadataReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn pg_text(row: &[Option<Vec<u8>>], column: usize) -> Result<&str> {
+pub(super) fn pg_text(row: &[Option<Vec<u8>>], column: usize) -> Result<&str> {
     let bytes = row
         .get(column)
         .and_then(Option::as_deref)
         .context("missing extension registry field")?;
     Ok(std::str::from_utf8(bytes)?)
 }
-fn pg_number(row: &[Option<Vec<u8>>], column: usize) -> Result<i64> {
+pub(super) fn pg_number(row: &[Option<Vec<u8>>], column: usize) -> Result<i64> {
     Ok(pg_text(row, column)?.parse()?)
 }
-fn pg_binary(row: &[Option<Vec<u8>>], column: usize) -> Result<Vec<u8>> {
+pub(super) fn pg_binary(row: &[Option<Vec<u8>>], column: usize) -> Result<Vec<u8>> {
     Ok(decode_bytea(pg_text(row, column)?.as_bytes())?)
 }
 

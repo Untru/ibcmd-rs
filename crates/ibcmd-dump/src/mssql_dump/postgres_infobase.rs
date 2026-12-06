@@ -147,14 +147,17 @@ enum MetadataReadScope {
     StoredMain,
     EffectiveMain,
     ExtensionRegistry,
+    ActiveExtension,
 }
 
 impl MetadataReadScope {
     fn names(self) -> &'static [&'static str] {
+        use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as Layout;
         match self {
-            Self::StoredMain => &["config"],
-            Self::EffectiveMain => &["config", "configsave"],
-            Self::ExtensionRegistry => &["_extensionsinfo", "_extensionsinfongs"],
+            Self::StoredMain => Layout::POSTGRES_STORED_MAIN_RELATIONS,
+            Self::EffectiveMain => Layout::POSTGRES_EFFECTIVE_MAIN_RELATIONS,
+            Self::ExtensionRegistry => Layout::POSTGRES_REGISTRY_RELATIONS,
+            Self::ActiveExtension => Layout::POSTGRES_ACTIVE_RELATIONS,
         }
     }
 }
@@ -186,6 +189,18 @@ pub fn read_postgres_extension_registry<T>(
     read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
 ) -> Result<T> {
     protected_metadata_snapshot(target, MetadataReadScope::ExtensionRegistry, |connection| {
+        read(&mut PostgresMetadataReader { connection })
+    })
+}
+
+/// The settled active graph and every guard relation must share the same
+/// admitted, held read-only snapshot as the registry.
+#[doc(hidden)]
+pub fn read_postgres_active_extension<T>(
+    target: &PgTarget,
+    read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
+) -> Result<T> {
+    protected_metadata_snapshot(target, MetadataReadScope::ActiveExtension, |connection| {
         read(&mut PostgresMetadataReader { connection })
     })
 }

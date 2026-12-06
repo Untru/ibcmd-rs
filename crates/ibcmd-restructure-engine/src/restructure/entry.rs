@@ -118,24 +118,76 @@ impl RefTables {
     }
 
     /// The items of a pattern with the defined types replaced by their own items.
-    fn expand(&self, items: &[Brace], depth: usize) -> Result<Vec<Brace>> {
-        if depth > 8 {
-            bail!("defined types nest deeper than 8 levels");
+    /// Use the active path, not a global visited set: shared descendants
+    /// expand at each occurrence in declared order.
+    pub(super) fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
+        struct Frame<'a> {
+            items: std::slice::Iter<'a, Brace>,
+            defined: Option<&'a str>,
         }
+        let mut stack = Vec::new();
+        stack.try_reserve(1).context("defined type work storage")?;
+        stack.push(Frame {
+            items: items.iter(),
+            defined: None,
+        });
+        let mut active = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for item in items {
-            let defined = item
+        while let Some(frame) = stack.last_mut() {
+            let Some(item) = frame.items.next() else {
+                if let Some(key) = frame.defined {
+                    active.remove(key);
+                }
+                stack.pop();
+                continue;
+            };
+            let reference = item
                 .as_list()
                 .filter(|fields| fields.first().and_then(Brace::as_str) == Some("#"))
                 .and_then(|fields| fields.get(1))
-                .and_then(Brace::as_atom)
-                .and_then(|id| self.defined.get(&id.to_ascii_lowercase()));
-            match defined {
-                Some(inner) => out.extend(self.expand(inner, depth + 1)?),
-                None => out.push(item.clone()),
+                .and_then(Brace::as_atom);
+            let defined = if let Some(id) = reference {
+                if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let mut key = String::new();
+                    key.try_reserve_exact(id.len())
+                        .context("defined type identity storage")?;
+                    key.push_str(id);
+                    key.make_ascii_lowercase();
+                    self.defined.get_key_value(&key)
+                } else {
+                    self.defined.get_key_value(id)
+                }
+            } else {
+                None
+            };
+            if let Some((key, inner)) = defined {
+                if !matches!(item.as_list(), Some([_, _])) {
+                    bail!("defined type reference contains an unrepresented field");
+                }
+                let key = key.as_str();
+                if active.contains(key) {
+                    bail!("cyclic defined type dependency at {key}");
+                }
+                active
+                    .try_reserve(1)
+                    .context("defined type active path storage")?;
+                stack.try_reserve(1).context("defined type work storage")?;
+                active.insert(key);
+                stack.push(Frame {
+                    items: inner.iter(),
+                    defined: Some(key),
+                });
+            } else {
+                out.try_reserve(1)
+                    .context("defined type expansion storage")?;
+                out.push(item);
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn has_defined_types(&self) -> bool {
+        !self.defined.is_empty()
     }
 
     /// Adds a table by hand (the object, its `Ref` type id and its table).
@@ -242,7 +294,7 @@ pub(super) fn pattern_types(pattern: &Brace, refs: &RefTables) -> Result<Vec<Typ
     if items.first().and_then(Brace::as_str) != Some("Pattern") || items.len() < 2 {
         bail!("attribute has no type pattern items");
     }
-    let items = refs.expand(&items[1..], 0)?;
+    let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
     if items.is_empty() {
         bail!("attribute has no resolved type pattern items");
@@ -688,6 +740,60 @@ pub fn subtable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_acyclic_defined_graph_lowers_without_a_fixed_depth_and_cycles_refuse() {
+        use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
+        fn reference(id: &str) -> Brace {
+            Brace::List(vec![Brace::str("#"), Brace::uuid(id)])
+        }
+        let ids = (1..=64)
+            .map(|n| uuid::Uuid::from_u128(n).to_string())
+            .collect::<Vec<_>>();
+        let mut refs = RefTables::default();
+        for pair in ids.windows(2) {
+            refs.defined
+                .insert(pair[0].clone(), vec![reference(&pair[1])]);
+        }
+        let primitive = Brace::List(vec![Brace::str("B")]);
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![primitive.clone()]);
+        let pattern = Brace::List(vec![Brace::str("Pattern"), reference(&ids[0])]);
+        assert_eq!(
+            pattern_types(&pattern, &refs).unwrap(),
+            type_entries(&Brace::List(vec![
+                Brace::str("Pattern"),
+                Brace::List(vec![Brace::str("B")])
+            ]))
+            .unwrap()
+        );
+        let direct = Brace::List(vec![Brace::str("S"), Brace::num(10), Brace::num(1)]);
+        let repeated = [reference(&ids[0]), direct.clone(), reference(&ids[8])];
+        assert_eq!(
+            refs.expand(&repeated).unwrap(),
+            vec![&primitive, &direct, &primitive]
+        );
+        {
+            let xdto = RefNames::default().with_defined_types(&refs);
+            let boolean = Brace::List(vec![Brace::str("Pattern"), primitive.clone()]);
+            assert_eq!(
+                attribute_property("Value", &pattern, false, &xdto).unwrap(),
+                attribute_property("Value", &boolean, false, &RefNames::default()).unwrap()
+            );
+            let uppercase = Brace::List(vec![
+                Brace::str("#"),
+                Brace::atom(ids[41].to_ascii_uppercase()),
+            ]);
+            assert_eq!(refs.expand(&[uppercase]).unwrap(), vec![&primitive]);
+        }
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![reference(&ids[0])]);
+        let error = pattern_types(&pattern, &refs).unwrap_err();
+        assert!(format!("{error:#}").contains("cyclic defined type"));
+        let xdto = RefNames::default().with_defined_types(&refs);
+        let error = attribute_property("Value", &pattern, false, &xdto).unwrap_err();
+        assert!(format!("{error:#}").contains("cyclic defined type"));
+    }
 
     #[test]
     fn a_composite_with_one_reference_keeps_its_typed_column() {

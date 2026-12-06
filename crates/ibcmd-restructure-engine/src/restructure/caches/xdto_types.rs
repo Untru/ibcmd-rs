@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::metadata_model::brace::Brace;
 use crate::module_blob::{decode_base64_mime, encode_base64};
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
+use crate::restructure::entry::RefTables;
 use crate::restructure::names::{deflate, inflate};
 use ibcmd_restructure::descriptor::LineNumberLength;
 
@@ -755,11 +756,14 @@ pub fn standard_properties(name: &str, shape: CatalogShape) -> Vec<String> {
 /// `EnumRef.X`, ... (the kind's name and `Ref`). The types are the ones `a07b62f0` gives the objects that
 /// have a table.
 #[derive(Clone, Debug, Default)]
-pub struct RefNames {
+pub struct RefNames<'a> {
     by_type: BTreeMap<String, String>,
+    /// The physical field planner already owns this type graph; borrow it
+    /// instead of decoding or flattening descriptor aliases separately.
+    definitions: Option<&'a RefTables>,
 }
 
-impl RefNames {
+impl<'a> RefNames<'a> {
     /// From the names and tables row.
     pub fn build(names: &NamesTables) -> Self {
         let mut by_type = BTreeMap::new();
@@ -776,7 +780,15 @@ impl RefNames {
                 format!("{kind}Ref.{name}"),
             );
         }
-        Self { by_type }
+        Self {
+            by_type,
+            definitions: None,
+        }
+    }
+
+    pub(crate) fn with_defined_types(mut self, definitions: &'a RefTables) -> Self {
+        self.definitions = definitions.has_defined_types().then_some(definitions);
+        self
     }
 
     pub fn get(&self, type_id: &str) -> Option<&str> {
@@ -796,17 +808,28 @@ pub fn attribute_property(
     name: &str,
     pattern: &Brace,
     nullable: bool,
-    refs: &RefNames,
+    refs: &RefNames<'_>,
 ) -> Result<String> {
     let items = pattern.as_list().context("a pattern is not a list")?;
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
     }
     let lower = if nullable { " lowerBound=\"0\"" } else { "" };
-    let [_, item] = items else {
-        if items.len() < 3 {
-            bail!("the pattern of {name} has no type");
+    let item = if let Some(definitions) = refs.definitions {
+        let expanded = definitions.expand(&items[1..])?;
+        match expanded.as_slice() {
+            [item] => Some(*item),
+            [] => bail!("the expanded pattern of {name} has no type"),
+            _ => None,
         }
+    } else {
+        match &items[1..] {
+            [item] => Some(item),
+            [] => bail!("the pattern of {name} has no type"),
+            _ => None,
+        }
+    };
+    let Some(item) = item else {
         return Ok(format!(
             "\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n"
         ));
