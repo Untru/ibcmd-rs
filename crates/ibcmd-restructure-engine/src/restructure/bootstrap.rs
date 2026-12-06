@@ -4,6 +4,8 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod command_groups;
+mod common_commands;
 mod constants;
 mod enumerations;
 mod functional_options;
@@ -29,7 +31,8 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND, configuration_rows,
+    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
+    command_service_cache::COMMON_COMMAND_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -411,6 +414,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
     let mut information_registers = Vec::new();
+    let mut command_groups = Vec::new();
+    let mut common_commands = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -459,6 +464,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     }
                     if let Some(option) = verified.functional_option {
                         functional_options.push(option);
+                    }
+                    if let Some(group) = verified.command_group {
+                        command_groups.push(group);
+                    }
+                    if let Some(command) = verified.common_command {
+                        flags.0 = u8::from(command.include_help_in_contents);
+                        common_commands.push(command);
                     }
                     if let Some(register) = verified.information_register {
                         ensure!(
@@ -586,7 +598,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     | SourceAssetRole::ExternalConnectionModule
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
-            );
+            ) || kind == COMMON_COMMAND_KIND
+                && route.role() == SourceAssetRole::CommandModule;
             ensure!(
                 admitted,
                 "first-application service generation for asset {name} ({:?}) is not implemented",
@@ -608,6 +621,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
+    let command_group_help = command_groups::add(&mut service, &command_groups, &common_commands)?;
     if !functional_options.is_empty() {
         let registered = records
             .iter()
@@ -645,6 +659,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             information_registers: &information_registers,
+            command_group_help: &command_group_help,
         },
         names,
         schema,

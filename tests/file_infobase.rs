@@ -689,6 +689,14 @@ mod initial_resources;
 
 #[test]
 fn own_file_first_commands_xml_cf_on_both_profiles() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    use ibcmd_restructure::service_cache::{CACHE_E05C0074, rows::HELP_PROPS};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
         let dir = scratch("initial-commands");
         let source = ordinary_first_source(&dir, modern);
@@ -722,39 +730,196 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         fs::write(picture.join("Picture.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}"><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture></ExtPicture>"#)).unwrap();
         let db = dir.join("base");
         let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
-        ok(&run_without_platform(&[
-            "infobase".into(),
-            "create".into(),
-            db_path(&db),
-            platform_arg.clone(),
-            "--locale=en_US".into(),
-            "--create-database".into(),
-        ]));
-        ok(&run_without_platform(&[
-            "infobase".into(),
-            "config".into(),
-            "import".into(),
-            db_path(&db),
-            platform_arg.clone(),
-            source.into_os_string(),
-        ]));
+        let create = |db: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(db),
+                platform_arg.clone(),
+                "--locale=en_US".into(),
+                "--create-database".into(),
+            ]))
+        };
+        let import = |db: &Path, source: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(db),
+                platform_arg.clone(),
+                source.as_os_str().to_owned(),
+            ])
+        };
+        let export = |db: &Path, output: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(db),
+                platform_arg.clone(),
+                output.as_os_str().to_owned(),
+            ]))
+        };
+        let args = |db: &Path| {
+            [
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(db),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+            ]
+        };
+        let control = vec![vec![Cell::Binary(vec![0x90; 16])]];
+        let definition = TableDefinition {
+            name: "COMMANDCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        let add_control = |db: &Path| {
+            ibcmd_filedb::open_for_write(db)
+                .unwrap()
+                .mutate(&[Mutation::Define {
+                    definition: &definition,
+                    rows: &control,
+                }])
+                .unwrap();
+        };
+        let snapshot = |db: &Path| {
+            let mut session = ibcmd_filedb::open_for_write(db).unwrap();
+            ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration
+        };
+        let assets = [
+            format!(
+                "{}.2",
+                uuid::Uuid::from_u128(initial_commands::COMMAND_BASE)
+            ),
+            format!("{}.0", uuid::Uuid::from_u128(initial_commands::PICTURE_ID)),
+        ];
+        let apply = |db: &Path| {
+            let stage = snapshot(db);
+            let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args(db)));
+            let backup = ibcmd_filedb::backup_file(db);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+            let after = snapshot(db);
+            assert!(after.staged.is_empty());
+            for asset in &assets {
+                let get = |rows: &[ibcmd_config_apply::snapshot::StoredRow]| {
+                    rows.iter()
+                        .find(|r| r.name == *asset)
+                        .unwrap()
+                        .bytes
+                        .clone()
+                };
+                assert_eq!(get(&after.active), get(&stage.staged));
+            }
+            let params = after
+                .params
+                .iter()
+                .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            let registry = ibcmd_restructure_engine::si::parse(&params[REGISTRY]).unwrap();
+            let command = HelpProps::parse(&params[CACHE_E05C0074]).unwrap();
+            let help = HelpProps::parse(&params[HELP_PROPS]).unwrap();
+            for offset in 0..3 {
+                let group =
+                    uuid::Uuid::from_u128(initial_commands::GROUP_BASE + offset).to_string();
+                let command_id =
+                    uuid::Uuid::from_u128(initial_commands::COMMAND_BASE + offset).to_string();
+                assert!(registry.records.iter().any(|r| r.uuid == group));
+                assert!(registry.records.iter().any(|r| r.uuid == command_id));
+                assert!(help.entries.iter().any(|r| r.key == group));
+                assert!(command.entries.iter().any(|r| r.key == group));
+                assert!(command.entries.iter().any(|r| r.key == command_id));
+            }
+            let active = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args(db)));
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+            assert_eq!(fs::read(backup).unwrap(), before);
+            (params, after.published_schema)
+        };
+        create(&db);
+        add_control(&db);
+        ok(&import(&db, &source));
         let stage = dir.join("staged");
+        export(&db, &stage);
+        assert_eq!(
+            fs::read(stage.join("CommonCommands/InitialCommandNative/Ext/CommandModule.bsl"))
+                .unwrap(),
+            initial_commands::MODULE
+        );
+        let expected = apply(&db);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.rows("COMMANDCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("COMMANDCONTROL").unwrap(), 1);
+        drop(stored);
+        let active = dir.join("active");
+        export(&db, &active);
+        assert_same_tree(&stage, &active, &["ConfigDumpInfo.xml"]);
+        let cf = dir.join("commands.cf");
         ok(&run_without_platform(&[
             "infobase".into(),
             "config".into(),
-            "export".into(),
+            "save".into(),
             db_path(&db),
             platform_arg.clone(),
-            stage.into_os_string(),
+            "--db".into(),
+            cf.clone().into_os_string(),
         ]));
+        let cfdb = dir.join("cf-db");
+        create(&cfdb);
         ok(&run_without_platform(&[
             "infobase".into(),
             "config".into(),
-            "apply".into(),
-            db_path(&db),
-            platform_arg,
-            "--dynamic=disable".into(),
+            "load".into(),
+            db_path(&cfdb),
+            platform_arg.clone(),
+            cf.into_os_string(),
         ]));
+        assert_eq!(apply(&cfdb), expected);
+        let cf_tree = dir.join("cf-tree");
+        export(&cfdb, &cf_tree);
+        assert_same_tree(&active, &cf_tree, &["ConfigDumpInfo.xml"]);
+
+        // Unknown explicit category must never silently enter native caches.
+        let command_path = source.join("CommonCommands/InitialCommandNamed.xml");
+        let bad_xml = fs::read_to_string(&command_path).unwrap().replace(
+            "CommandGroup.InitialGroupNamed",
+            "0:00000000-0000-0000-0000-000000a90103",
+        );
+        fs::write(command_path, bad_xml).unwrap();
+        let bad = dir.join("bad");
+        create(&bad);
+        ok(&import(&bad, &source));
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&bad);
+        let prior = fs::read(&backup).ok();
+        let result = run_without_platform(&args(&bad));
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("common command group is not a declared owner or native group")
+        );
+        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).ok(), prior);
     }
 }
 #[path = "common/owner_members.rs"]
