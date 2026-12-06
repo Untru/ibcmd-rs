@@ -398,10 +398,12 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
             assert_eq!(receive(&mut socket).unwrap().0, *expected);
         }
         let one = |value: String| vec![vec![value]];
-        if working.registers.is_some() && sql.starts_with("INSERT INTO public.\"_accumrgopt") {
+        if sql.starts_with("INSERT INTO public.\"_accumrgopt")
+            && let Some(registers) = working.registers.as_mut()
+        {
             assert_eq!(state, b'T');
             assert!(catalog_lock);
-            working.registers.as_mut().unwrap().insert(sql, params);
+            registers.insert(sql, params);
             frame(
                 &mut socket,
                 b'C',
@@ -552,13 +554,13 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                     })
                     .map_or(0, Vec::len);
                 (&[20], one(n.to_string()))
-            } else if working.registers.is_some()
-                && sql.contains("FROM public.\"_accumrgopt")
+            } else if sql.contains("FROM public.\"_accumrgopt")
                 && sql.contains(" AS t ORDER BY ")
+                && let Some(registers) = working.registers.as_ref()
             {
                 (
                     &[17, 25, 25, 25, 25, 25, 25, 25, 25],
-                    working.registers.as_ref().unwrap().readback(sql, case),
+                    registers.readback(sql, case),
                 )
             } else if sql.contains("FROM public.\"_const") && sql.contains(" AS t ORDER BY ") {
                 let table = table_name(sql);
