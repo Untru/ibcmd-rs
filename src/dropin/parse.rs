@@ -302,6 +302,8 @@ pub enum NodeKind {
     Save,
     /// `infobase config load`.
     Load,
+    /// `infobase config reset`.
+    Reset,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -373,7 +375,13 @@ pub static INFOBASE: Node = Node {
                     options: APPLY_OPTIONS,
                     children: &[],
                 },
-                unsupported("reset", "Возврат к конфигурации базы данных"),
+                Node {
+                    name: "reset",
+                    summary: "Возврат к конфигурации базы данных",
+                    kind: NodeKind::Reset,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported(
                     "repair",
                     "Восстановление конфигурации после незавершенной операции",
@@ -760,6 +768,7 @@ pub enum Invocation {
     Apply(ApplyRequest),
     Save(SaveRequest),
     Load(LoadRequest),
+    Reset(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1041,7 +1050,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ImportFiles
         | NodeKind::Apply
         | NodeKind::Save
-        | NodeKind::Load => {}
+        | NodeKind::Load
+        | NodeKind::Reset => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1063,6 +1073,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Load {
         return parse_load(&scan);
+    }
+    if node.kind == NodeKind::Reset {
+        return parse_reset(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1559,6 +1572,71 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
 }
 
 /// `infobase config load <file>`: as `config save`, without `--db`.
+/// Reset never replaces a managed, remote, extension or platform-authenticated
+/// target with a different local database.
+fn parse_reset(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+        Opt::System,
+        Opt::Lock,
+        Opt::Data,
+        Opt::Temp,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if scan.has(Opt::DbPath) {
+        for opt in [
+            Opt::DbUser,
+            Opt::DbPwd,
+            Opt::DbPwdEnv,
+            Opt::RequestDbPwd,
+            Opt::TrustServerCertificate,
+        ] {
+            if let Some(spelled) = scan.spelled(opt) {
+                return Err(Refusal::UnsupportedOption {
+                    option: spelled.to_string(),
+                    command: scan.command(),
+                });
+            }
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::Reset(common(scan)?))
+}
+
 fn parse_load(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
@@ -2385,6 +2463,7 @@ mod tests {
                     assert!(matches!(result, Ok(Invocation::ExportQuery(_))))
                 }
                 NodeKind::ExportStatus | NodeKind::ExportObjects => assert!(result.is_err()),
+                NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles

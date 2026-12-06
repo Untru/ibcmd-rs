@@ -216,7 +216,7 @@ impl ConfigurationSnapshot {
         Ok(ConfigurationState { active, staged })
     }
 
-    fn validate_schema(&self) -> Result<()> {
+    pub(crate) fn validate_schema(&self) -> Result<()> {
         let mut ids = BTreeSet::new();
         let mut main = None;
         for row in &self.schema_storage {

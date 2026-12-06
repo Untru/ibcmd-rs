@@ -344,6 +344,12 @@ pub fn infobase_help(program: &str) -> String {
                 <path>
                     путь к файлу конфигурации
 
+            reset
+                Сбросить обычную завершённую подготовку основной конфигурации
+                (ConfigSave) в File, PostgreSQL или SQL Server. Не изменяет
+                Config и схему; пустая стадия не записывается. Незавершённые
+                операции, расширения и управляемые/удалённые режимы отклоняются.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -439,7 +445,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset
 
 Привязка RAS для import/apply --extension:
 

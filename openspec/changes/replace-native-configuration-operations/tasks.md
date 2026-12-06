@@ -81,6 +81,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7c (#879). Compose own create and first apply on MSSQLServer alongside
   File and PostgreSQL, pinning the actual target/profile and preserving the
   creation report on refusal. Complete acceptance on disposable real SQL bases.
+- [ ] 7d (#876). Reset the complete ordinary prepared main configuration
+  using held File/SQL snapshots. Confirm unchanged retained data and
+  postconditions before publication, including real SQL acceptance.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

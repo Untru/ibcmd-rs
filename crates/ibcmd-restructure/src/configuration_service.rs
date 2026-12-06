@@ -208,15 +208,52 @@ impl ConfigurationVersions {
 }
 
 pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
+    parse_versions_with_count_contract(bytes, VersionsCountContract::Exact)
+}
+
+/// Read every complete pair in an ordinary native database Config/ConfigSave
+/// versions row. Native imports and applied generations can declare a counted
+/// prefix instead of the full pair count (measured in #390, `25fa4b0e7`;
+/// see the native database origin in the existing export manifest reader).
+/// The first pair remains the counted generation header. Measured lagged
+/// maps omit embedded service pairs; the database export reader treats the
+/// count as a prefix independently of embedded names. Retain those names too
+/// when present, so the caller checks them against the physical service rows.
+///
+/// The caller must bind *all* returned entries and mandatory service/owner
+/// rows to its complete held physical inventory before using the result for
+/// a database write. This is not admission of dynamic or interrupted state.
+/// Own generated maps still use [`parse_versions_plain`] with exact counts.
+pub fn parse_native_database_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
+    parse_versions_with_count_contract(bytes, VersionsCountContract::NativeDatabase)
+}
+
+#[derive(Clone, Copy)]
+enum VersionsCountContract {
+    Exact,
+    NativeDatabase,
+}
+
+fn parse_versions_with_count_contract(
+    bytes: &[u8],
+    contract: VersionsCountContract,
+) -> Result<ConfigurationVersions> {
     let tree = parse_row_strict(bytes).context("configuration versions")?;
     let (count, generation, pairs) = versions_layout(&tree)?;
-    ensure!(
-        count == pairs.len() / 2 + 1,
-        "configuration versions pair count differs from its payload"
-    );
+    let actual_count = pairs.len() / 2 + 1;
+    match contract {
+        VersionsCountContract::Exact => ensure!(
+            count == actual_count,
+            "configuration versions pair count differs from its payload"
+        ),
+        VersionsCountContract::NativeDatabase => ensure!(
+            (1..=actual_count).contains(&count),
+            "native database versions count does not cover a complete generation prefix"
+        ),
+    }
     Ok(ConfigurationVersions {
         generation: uuid(generation, "configuration generation")?,
-        entries: versions_entries(pairs)?,
+        entries: versions_entries_checked(pairs, contract, &mut || Ok(()))?,
     })
 }
 
@@ -242,12 +279,9 @@ fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
     Ok((number(count, "versions pair count")?, generation, pairs))
 }
 
-fn versions_entries(pairs: &[Brace]) -> Result<BTreeMap<String, String>> {
-    versions_entries_checked(pairs, &mut || Ok(()))
-}
-
 fn versions_entries_checked(
     pairs: &[Brace],
+    contract: VersionsCountContract,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
@@ -264,8 +298,12 @@ fn versions_entries_checked(
             "configuration versions contains a second generation header"
         );
         let value = uuid(value, "file generation")?;
+        let normalized_name = match contract {
+            VersionsCountContract::Exact => name.to_ascii_lowercase(),
+            VersionsCountContract::NativeDatabase => name.to_lowercase(),
+        };
         ensure!(
-            entries.insert(name.to_ascii_lowercase(), value).is_none(),
+            entries.insert(normalized_name, value).is_none(),
             "configuration versions contains duplicate name {name}"
         );
     }
@@ -276,7 +314,7 @@ fn versions_entries_checked(
 /// database's version map. Correctly counted native/own envelopes may include
 /// embedded service versions; the native two-pair deficit may not. Preserve
 /// counted identities, supply the measured zero identities and regenerate
-/// only the versions-row identity. Ordinary database parsing remains strict.
+/// only the versions-row identity. Own generated map parsing remains exact.
 pub fn convert_cf_versions_for_database(
     bytes: &[u8],
     archive_names: &BTreeSet<String>,
@@ -306,7 +344,7 @@ pub fn convert_cf_versions_for_database_with_check(
     let (count, generation, pairs) = versions_layout(&tree)?;
     let mut map = ConfigurationVersions {
         generation: uuid(generation, "configuration generation")?,
-        entries: versions_entries_checked(pairs, check)?,
+        entries: versions_entries_checked(pairs, VersionsCountContract::Exact, check)?,
     };
     let complete_count = pairs.len() / 2 + 1;
     let incomplete = count != complete_count;
@@ -639,6 +677,46 @@ mod tests {
             .unwrap_err();
             assert_eq!(current, fail_at);
             assert!(error.to_string().contains("controlled interruption"));
+        }
+    }
+    #[test]
+    fn native_counted_prefix_keeps_all_pairs_and_exact_contract_stays_exact() {
+        let exact = format!(r#"{{1,3,"",{ID},"root",{ID},"body",{ID}}}"#);
+        assert_eq!(
+            parse_versions_plain(exact.as_bytes()).unwrap(),
+            parse_native_database_versions_plain(exact.as_bytes()).unwrap()
+        );
+        let lagged_with_service = format!(r#"{{1,1,"",{ID},"root",{ID},"body",{ID}}}"#);
+        assert!(parse_versions_plain(lagged_with_service.as_bytes()).is_err());
+        assert_eq!(
+            parse_native_database_versions_plain(lagged_with_service.as_bytes()).unwrap(),
+            parse_versions_plain(exact.as_bytes()).unwrap()
+        );
+        let exact_native = format!(r#"{{1,3,"",{ID},"body",{ID},"tail",{ID}}}"#);
+        let expected = parse_versions_plain(exact_native.as_bytes()).unwrap();
+        for count in [1, 2] {
+            let lagged = format!(r#"{{1,{count},"",{ID},"body",{ID},"tail",{ID}}}"#);
+            assert!(parse_versions_plain(lagged.as_bytes()).is_err());
+            assert_eq!(
+                parse_native_database_versions_plain(lagged.as_bytes()).unwrap(),
+                expected
+            );
+        }
+        for bad in [
+            format!(r#"{{1,0,"",{ID},"body",{ID}}}"#),
+            format!(r#"{{1,3,"",{ID},"body",{ID}}}"#),
+            format!(r#"{{1,1,"",{ID},"body"}}"#),
+            format!(r#"{{1,1,"",{ID},"body",bad}}"#),
+            format!(r#"{{1,1,"",{ID},"body",{ID},"BODY",{ID}}}"#),
+            format!(r#"{{1,1,"",{ID},"body",{ID}}} extra"#),
+            format!(r#"{{1,1,"",{ID},"body",{ID},}}"#),
+            format!(r#"{{1,1,"",{ID},"body",{ID}"#),
+            format!(r#"{{1,1,"",{ID},"body",{ID},"",{ID}}}"#),
+        ] {
+            assert!(
+                parse_native_database_versions_plain(bad.as_bytes()).is_err(),
+                "accepted {bad}"
+            );
         }
     }
     #[test]

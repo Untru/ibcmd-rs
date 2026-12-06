@@ -87,7 +87,8 @@ In particular the historical native HelpSearch evidence requires subsequent
 apply/index publication to omit an asset with a nil version assigned by the
 two-tail archive conversion. This load increment retains the asset's payload
 and the measured nil version but does not modify the apply planner or caches.
-# Integration review follow-up
+
+## Integration review follow-up
 
 An additional actual File CLI control mutates only the valid `version` row's
 compatibility, leaving the root and configuration descriptor intact. On the
@@ -99,4 +100,3 @@ passed all four cases, including refusal preserving the complete database and
 backup bytes, high-compression Source, and both-profile retained archives.
 The exclusive test temporary directory was checked after each run; no test
 database or archive was retained.
-

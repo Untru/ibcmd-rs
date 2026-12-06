@@ -39,6 +39,7 @@ mod first_profile;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
+mod reset;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -140,6 +141,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Apply(request)) => apply::run(request),
         Ok(Invocation::Save(request)) => run_save(request),
         Ok(Invocation::Load(request)) => run_load(request),
+        Ok(Invocation::Reset(common)) => reset::run(common),
         Err(refusal) => {
             print_refusal(&refusal, &program_name());
             refusal_exit_code(&refusal)
