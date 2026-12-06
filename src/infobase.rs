@@ -670,7 +670,7 @@ fn extension_dump_args(
 
 /// The export of the connection's database into `output_dir`.
 #[allow(clippy::too_many_arguments)]
-fn dump_args(
+pub(crate) fn dump_args(
     config: &ConnectionConfig,
     postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     sqlcmd: Option<&Path>,

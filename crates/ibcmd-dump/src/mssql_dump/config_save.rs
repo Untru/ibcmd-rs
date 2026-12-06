@@ -534,6 +534,72 @@ fn checked_mssql_generation_census(
     })
 }
 
+/// Read each physical part in the caller's held, ordinary MSSQL transaction.
+/// Unlike the export path, this does not project or override any row names.
+pub(super) fn read_mssql_main_tables_for_check(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    counts: MssqlGenerationCounts,
+) -> Result<super::config_check::MainTables> {
+    let census = checked_mssql_generation_census(sql, database, counts)?;
+    let client = sql
+        .client()
+        .context("metadata check requires an own MSSQL client")?;
+    let read = |role: MssqlConfigurationTableRole, headers: Vec<super::ConfigRowHeader>| {
+        let sizes = checked_generation_headers(&headers)?;
+        let mut expected = headers
+            .into_iter()
+            .map(|header| ((header.file_name, header.part_no), header.data_size))
+            .collect::<BTreeMap<_, _>>();
+        let table = role.sql_name();
+        let statement = format!(
+            "SELECT FileName, PartNo, DataSize, BinaryData FROM {}.dbo.{} ORDER BY FileName, PartNo OPTION (EXPAND VIEWS)",
+            super::quote_ident(database),
+            super::quote_ident(table),
+        );
+        let mut parts = Vec::new();
+        client.read_rows(&statement, &[], &mut |mut row| {
+            crate::cancel::check()?;
+            anyhow::ensure!(row.values.len() == 4, "incomplete metadata payload columns");
+            let part_no = i32::try_from(row.i64(1)?)?;
+            let data_size = row.i64(2)?;
+            let file_name = row.take_text(0)?;
+            anyhow::ensure!(
+                expected.remove(&(file_name.clone(), part_no)) == Some(data_size),
+                "metadata payload part differs from physical census"
+            );
+            parts.try_reserve(1)?;
+            parts.push(super::BinaryConfigRow {
+                file_name,
+                part_no,
+                data_size,
+                binary: row.take_binary(3)?,
+            });
+            Ok(())
+        })?;
+        anyhow::ensure!(expected.is_empty(), "metadata payload part missing");
+        let rows = super::fetch::assemble_binary_config_rows(parts)?
+            .into_iter()
+            .map(|row| {
+                anyhow::ensure!(
+                    sizes.get(&row.file_name) == Some(&row.data_size),
+                    "metadata payload length mismatch"
+                );
+                Ok((row.file_name, row.binary))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        anyhow::ensure!(
+            rows.len() == sizes.len(),
+            "metadata payload inventory differs"
+        );
+        Ok(rows)
+    };
+    Ok((
+        read(MssqlConfigurationTableRole::Current, census.config)?,
+        read(MssqlConfigurationTableRole::Saved, census.configsave)?,
+    ))
+}
+
 /// Check every effective physical header rather than treating a set of
 /// logical names as evidence of a complete multipart row.
 fn checked_generation_headers(headers: &[super::ConfigRowHeader]) -> Result<BTreeMap<String, i64>> {

@@ -31,6 +31,7 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
+mod check;
 mod create_apply;
 mod data_separation;
 mod export_queries;
@@ -129,6 +130,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
+        Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {

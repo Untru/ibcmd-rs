@@ -308,6 +308,7 @@ pub enum NodeKind {
     GenerationId,
     /// `infobase config data-separation list` (declared metadata only).
     DataSeparationList,
+    Check,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -371,7 +372,13 @@ pub static INFOBASE: Node = Node {
                     options: SAVE_OPTIONS,
                     children: &[],
                 },
-                unsupported("check", "Проверка конфигурации"),
+                Node {
+                    name: "check",
+                    summary: "Проверка конфигурации",
+                    kind: NodeKind::Check,
+                    options: &[flag(Opt::Force, &["force"], Some('F'))],
+                    children: &[],
+                },
                 Node {
                     name: "apply",
                     summary: "Обновление конфигурации базы данных",
@@ -780,6 +787,7 @@ pub enum Invocation {
     Reset(Common),
     GenerationId(Common),
     DataSeparationList(Common),
+    Check(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1064,7 +1072,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Load
         | NodeKind::Reset
         | NodeKind::GenerationId
-        | NodeKind::DataSeparationList => {}
+        | NodeKind::DataSeparationList
+        | NodeKind::Check => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1095,6 +1104,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::DataSeparationList {
         return local_main_read(&scan).map(Invocation::DataSeparationList);
+    }
+    if node.kind == NodeKind::Check {
+        return local_main_read(&scan).map(Invocation::Check);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -2556,6 +2568,9 @@ mod tests {
                 NodeKind::DataSeparationList => {
                     assert!(matches!(result, Ok(Invocation::DataSeparationList(_))))
                 }
+                NodeKind::Check => {
+                    assert!(matches!(result, Ok(Invocation::Check(_))))
+                }
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles
@@ -2655,7 +2670,7 @@ mod tests {
 
     #[test]
     fn unsupported_commands_are_refused_whatever_their_options() {
-        assert_eq!(
+        assert!(matches!(
             parse(&[
                 "config",
                 "check",
@@ -2665,10 +2680,8 @@ mod tests {
                 "--force",
                 "--extension=E",
             ]),
-            Err(Refusal::UnsupportedCommand(
-                "infobase config check".to_string()
-            ))
-        );
+            Err(Refusal::UnsupportedOption { .. })
+        ));
         assert!(matches!(
             parse(&[
                 "create",

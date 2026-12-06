@@ -158,6 +158,16 @@ pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet
     ))
 }
 
+/// One locked descriptor supplies both complete physical main tables.
+pub(super) fn load_checked_main_tables(db_path: &Path) -> Result<super::config_check::MainTables> {
+    crate::cancel::check()?;
+    let mut db = open(db_path)?;
+    Ok((
+        assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?,
+        assemble_checked(db.config_rows("CONFIGSAVE")?, "CONFIGSAVE")?,
+    ))
+}
+
 type Assemble = fn(Vec<ConfigRow>, &str) -> Result<BTreeMap<String, Vec<u8>>>;
 
 fn load_with_assembler(
