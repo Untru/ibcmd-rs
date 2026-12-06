@@ -265,6 +265,13 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 
+// The platform accepts an extension selector for this command, but the
+// current own check establishes only the main configuration graph.
+const CHECK_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Force, &["force"], Some('F')),
+];
+
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
     flag(Opt::Force, &["force"], Some('F')),
@@ -376,7 +383,7 @@ pub static INFOBASE: Node = Node {
                     name: "check",
                     summary: "Проверка конфигурации",
                     kind: NodeKind::Check,
-                    options: &[flag(Opt::Force, &["force"], Some('F'))],
+                    options: CHECK_OPTIONS,
                     children: &[],
                 },
                 Node {
