@@ -634,6 +634,22 @@ fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
         !cfe.exists(),
         "failure report created a CFE-shaped report file"
     );
+
+    let separate = root.path().join("reports/receipt.json");
+    let separate_flag = format!("--report={}", separate.display());
+    let failure = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--extension=Missing",
+        &absent_db,
+        &separate_flag,
+        cfe.to_str().unwrap(),
+    ]);
+    assert_eq!(failure.status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(!cfe.exists());
 }
 
 #[test]

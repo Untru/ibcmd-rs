@@ -1573,7 +1573,7 @@ fn local_read(scan: &Scan, named_save: bool) -> Result<Common, Refusal> {
         Opt::ClntNotifData,
         Opt::WebsocketData,
     ] {
-        if named_save && opt == Opt::Extension {
+        if named_save && matches!(opt, Opt::Extension | Opt::Report) {
             continue;
         }
         if let Some(spelled) = scan.spelled(opt) {
@@ -3257,12 +3257,7 @@ mod tests {
             };
             assert_eq!(request.common.extension.as_deref(), Some("E"));
         }
-        for option in [
-            "--user=admin",
-            "--remote=localhost",
-            "--sqlcmd=unused",
-            "--report=out.cfe",
-        ] {
+        for option in ["--user=admin", "--remote=localhost", "--sqlcmd=unused"] {
             assert!(
                 parse(&[
                     "config",
@@ -3275,6 +3270,21 @@ mod tests {
                 .is_err()
             );
         }
+        let Invocation::Save(request) = parse(&[
+            "config",
+            "save",
+            "--db-name=b",
+            "--extension=E",
+            "--report=receipt.json",
+            "out.cfe",
+        ])
+        .unwrap() else {
+            panic!("expected named save with a report")
+        };
+        assert_eq!(
+            request.common.report.as_deref(),
+            Some(std::path::Path::new("receipt.json"))
+        );
         assert_eq!(
             parse(&["config", "save", "--db-name=b"]),
             Err(Refusal::MissingValue(

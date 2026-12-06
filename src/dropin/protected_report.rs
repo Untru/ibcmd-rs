@@ -1,12 +1,15 @@
 //! A named extension's optional report must remain outside its verified output.
+use super::extension_output::NewParents;
 use crate::{
     infobase::export_commands::validate_unlinked_path,
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
     path::{Component, Path, PathBuf},
 };
@@ -186,10 +189,32 @@ impl ProtectedReport {
             .projected
             .parent()
             .context("extension report has no parent")?;
-        fs::create_dir_all(parent)?;
+        let mut parents = NewParents::create(&self.ancestor, &self.ancestor_identity, parent)?;
         self.verify()?;
         let guard = open_parent_guard(parent)?;
         let identity = file_identity(&guard)?;
+        parents.require_owned()?;
+        ensure!(
+            &identity == parents.final_identity(&self.ancestor_identity),
+            "extension export report parent identity changed"
+        );
+        self.verify()?;
+        // Write through the held directory rather than resolving the full
+        // path again on Unix. Windows holds a non-delete-sharing parent
+        // handle during the exclusive creation and verifies its identity.
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            File::from(openat(
+                &guard,
+                self.projected
+                    .file_name()
+                    .context("report filename missing")?,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?)
+        };
+        #[cfg(not(unix))]
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -198,6 +223,7 @@ impl ProtectedReport {
             file_identity(&open_parent_guard(parent)?)? == identity,
             "extension export report parent changed"
         );
+        parents.require_owned()?;
         file.write_all(&json)?;
         file.sync_all()?;
         ensure!(
@@ -205,6 +231,8 @@ impl ProtectedReport {
                 && file_identity(&File::open(&self.projected)?)? == file_identity(&file)?,
             "extension export report identity changed"
         );
+        parents.require_owned()?;
+        parents.retain();
         Ok(())
     }
 }

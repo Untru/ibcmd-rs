@@ -274,13 +274,17 @@ fn publish(
 
 /// Only directories actually created by this publication may be collected.
 /// A concurrent addition or identity replacement is preserved.
-struct NewParents {
+pub(super) struct NewParents {
     paths: Vec<(PathBuf, FileIdentity)>,
     keep: bool,
 }
 
 impl NewParents {
-    fn create(nearest: &Path, nearest_identity: &FileIdentity, parent: &Path) -> Result<Self> {
+    pub(super) fn create(
+        nearest: &Path,
+        nearest_identity: &FileIdentity,
+        parent: &Path,
+    ) -> Result<Self> {
         let mut created = Self {
             paths: Vec::new(),
             keep: false,
@@ -309,7 +313,7 @@ impl NewParents {
         Ok(created)
     }
 
-    fn require_owned(&self) -> Result<()> {
+    pub(super) fn require_owned(&self) -> Result<()> {
         for (path, identity) in &self.paths {
             ensure!(
                 &directory_identity(path)? == identity,
@@ -317,6 +321,17 @@ impl NewParents {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn final_identity<'a>(&'a self, nearest: &'a FileIdentity) -> &'a FileIdentity {
+        self.paths
+            .last()
+            .map(|(_, identity)| identity)
+            .unwrap_or(nearest)
+    }
+
+    pub(super) fn retain(&mut self) {
+        self.keep = true;
     }
 }
 
