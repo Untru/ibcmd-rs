@@ -734,6 +734,7 @@ fn add_root_child(
 
 #[test]
 fn postgres_named_extension_exports_complete_multifile_picture() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     const PICTURE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let pack = |plain: &[u8]| crate::module_blob::deflate_raw(plain).unwrap();
@@ -798,6 +799,7 @@ fn postgres_named_extension_exports_complete_multifile_picture() {
 
 #[test]
 fn postgres_named_extension_refuses_withheld_form_asset() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     const CATALOG: &str = "a4d6ccbb-a666-4217-ad1a-174221faba2b";
     const FORM: &str = "c099c30b-8a08-45b0-be7d-9594366e78a5";
