@@ -794,6 +794,35 @@ pub fn enumeration_entry(number: u64) -> Brace {
     ]
 }
 
+/// Storage of a single, non-separated owned constant.
+pub fn constant_entry(number: u64, field_number: u64, value: TypeEntry) -> Brace {
+    let name = format!("Const{number}");
+    let value = FieldEntry::new(&format!("Fld{field_number}"), false, vec![value]);
+    let key = FieldEntry::new("RecordKey", false, vec![TypeEntry::new("B", 1, 0, "", 0)]);
+    let index = IndexEntry {
+        name: "ByKey".into(),
+        unique: true,
+        fields: vec![key.name.clone()],
+        clustered: true,
+    };
+    brace_list![
+        Brace::str(name),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), value.to_brace(), key.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(1), index.to_brace()],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ]
+}
+
 /// The entry of the sub-table `name` in the sub-table list of an object's table entry, to edit in place
 /// (`insert_field` and `add_subtable_field_index` work on it as on a table entry).
 pub fn subtable_mut<'a>(table: &'a mut Brace, name: &str) -> Result<&'a mut Brace> {

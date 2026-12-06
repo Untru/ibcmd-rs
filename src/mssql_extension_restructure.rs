@@ -57,6 +57,7 @@ const TABLELESS: &[&str] = &[
 ];
 const DATA: &[&str] = &[
     "Catalogs",
+    "Constants",
     "Documents",
     "Enums",
     "InformationRegisters",
@@ -141,6 +142,7 @@ impl Object {
     fn table_kind(&self) -> &str {
         match self.kind.as_str() {
             "Catalog" => "Reference",
+            "Constant" => "Const",
             "Document" => "Document",
             "Enum" => "Enum",
             "ScheduledJob" => JobsLayout::TABLE_KIND,
@@ -194,6 +196,7 @@ fn objects(root: &Path, image: &StorageImage) -> Result<Vec<Object>> {
     let mut out = Vec::new();
     for (family, kind) in [
         ("Catalogs", "Catalog"),
+        ("Constants", "Constant"),
         ("Documents", "Document"),
         ("Enums", "Enum"),
         ("InformationRegisters", "InformationRegister"),
@@ -704,7 +707,7 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     }
                     if !matches!(
                         n.kind.as_str(),
-                        "Catalog" | "Enum" | "InformationRegister" | "ScheduledJob"
+                        "Catalog" | "Constant" | "Enum" | "InformationRegister" | "ScheduledJob"
                     ) {
                         bail!("new {} is not a measured own data object", n.label());
                     }
@@ -835,6 +838,13 @@ fn validate_new(n: &Object) -> Result<()> {
     }
     if p.child_text("DataHistory") == Some("Use") {
         bail!("{} enables unmeasured data history", n.label());
+    }
+    if n.kind == "Constant" {
+        anyhow::ensure!(
+            p.child_text("DataHistory") == Some("DontUse") && n.children().is_empty(),
+            "{} has unmeasured constant history or child objects",
+            n.label()
+        );
     }
     if n.kind == "InformationRegister" {
         for (prop, value) in [
@@ -1888,6 +1898,47 @@ fn table_entry(
     context: &DescriptorContext,
     common: &CommonAttributes,
 ) -> Result<Brace> {
+    if o.kind == "Constant" {
+        anyhow::ensure!(
+            common.applying(&o.uuid).is_empty(),
+            "{} applies extension common attributes to a constant",
+            o.label()
+        );
+        let table = names
+            .number_of(&o.uuid, "Const")
+            .context("constant has no table allocation")?;
+        let field = names
+            .number_of(&o.uuid, "Fld")
+            .context("constant has no value field allocation")?;
+        let value = Member {
+            uuid: o.uuid.clone(),
+            name: o.name.clone(),
+            synonyms: vec![],
+            pattern: crate::metadata_model::types::type_pattern(
+                o.properties()?.child("Type"),
+                context,
+            )?,
+            usage: None,
+            indexing: None,
+        };
+        let fields = attribute_types(&value, refs)?;
+        let [ty] = fields.as_slice() else {
+            bail!("{} has an unmeasured compound constant type", o.label());
+        };
+        anyhow::ensure!(
+            matches!(ty.tag.as_str(), "L" | "N" | "S")
+                || (ty.tag == "R"
+                    && ty.k == 3
+                    && (ty.reference.starts_with("Reference") || ty.reference.starts_with("Enum"))),
+            "{} has an unmeasured constant value type",
+            o.label()
+        );
+        return Ok(ibcmd_restructure::schema::constant_entry(
+            table,
+            field,
+            ty.clone(),
+        ));
+    }
     if o.kind == "ScheduledJob" {
         return Ok(ibcmd_restructure::scheduled_jobs::table_entry(
             names
@@ -1998,6 +2049,9 @@ fn allocation_steps(
             kind: kind.into(),
         })
     };
+    for o in created.iter().filter(|o| o.kind == "Constant") {
+        steps.extend([alloc(o, "Const"), alloc(o, "Fld")]);
+    }
     for o in created.iter().filter(|o| o.kind == "Catalog") {
         steps.push(alloc(o, "Reference"));
     }
@@ -2486,10 +2540,21 @@ fn plan_with_main_context(
     let mut deferred = Vec::new();
     let mut job_changes = Vec::new();
     let mut enums = Vec::new();
+    let mut new_constants = BTreeSet::new();
     let mut labels = Vec::new();
     for n in new.iter().filter(|n| changed.contains(&n.uuid)) {
         labels.push(n.label());
         let o = old.iter().find(|o| o.uuid == n.uuid);
+        if n.kind == "Constant" && o.is_none() {
+            anyhow::ensure!(
+                context.measured_8_3_27_storage,
+                "new constant storage is measured only on platform 8.3.27.2214"
+            );
+            let number = new_names
+                .number_of(&n.uuid, "Const")
+                .context("new constant has no allocated table")?;
+            new_constants.insert(format!("_Const{number}"));
+        }
         if n.kind == "ScheduledJob" {
             if o.is_none() {
                 job_changes.push(TableChange {
@@ -2582,6 +2647,10 @@ fn plan_with_main_context(
         });
     }
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
+    anyhow::ensure!(
+        new_constants.is_empty() || scope.use_columns.is_empty(),
+        "new constant storage with data separation is not measured"
+    );
     let mut phase = guard_state(&s, &scope);
     if let Some(publication) = &adoptions {
         if let Some(proof) = context.childless_adoptions {
@@ -2719,6 +2788,13 @@ fn plan_with_main_context(
         }
     }
     phase.push_str(&plan.ddl()?);
+    for table in plan
+        .tables
+        .iter()
+        .filter(|table| new_constants.contains(&table.after.name))
+    {
+        phase.push_str(&table.initialize_constant()?);
+    }
     for route in &catalogue_routes {
         publish_service(
             &mut phase,
@@ -2932,7 +3008,8 @@ fn plan_with_main_context(
             || adoptions.is_some()
             || owned_preflight.is_some()
             || !tables_to_relocate.is_empty()
-            || !catalogue_routes.is_empty())
+            || !catalogue_routes.is_empty()
+            || !new_constants.is_empty())
         .then(|| {
             let mut sql = owned_preflight.unwrap_or_default().to_owned();
             sql.push_str(&plan.preflight_sql());
@@ -3863,6 +3940,46 @@ mod tests {
                     .unwrap_err();
             assert!(error.to_string().contains("changes the generated identity"));
         }
+    }
+
+    #[test]
+    fn allocates_new_owned_constant_table_and_field_for_one_identity() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        std::fs::create_dir(proposed.0.join("Constants")).unwrap();
+        let xml = br#"<MetaDataObject><Constant uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>Flag</Name><Type><Type>xs:boolean</Type></Type><DataHistory>DontUse</DataHistory></Properties></Constant></MetaDataObject>"#;
+        std::fs::write(proposed.0.join("Constants/Flag.xml"), xml).unwrap();
+        let parsed = MetadataXml::parse(xml).unwrap();
+        let new = [Object {
+            family: "Constants".into(),
+            kind: "Constant".into(),
+            uuid: id(parsed.object().unwrap()).unwrap(),
+            name: "Flag".into(),
+            element: parsed.object().unwrap().clone(),
+            row: Brace::List(vec![]),
+        }];
+        let transition = classify(&active.0, &proposed.0, &[], &new).unwrap();
+        let steps = allocation_steps(&[], &new, &transition.objects.into_iter().collect()).unwrap();
+        let [NameStep::Allocate(table), NameStep::Allocate(field)] = steps.as_slice() else {
+            panic!("a new constant needs its table and value field");
+        };
+        assert_eq!((&table.uuid, &field.uuid), (&new[0].uuid, &new[0].uuid));
+        assert_eq!((table.kind.as_str(), field.kind.as_str()), ("Const", "Fld"));
+        let (names, _) = allocate_extension_names(
+            &DbNames {
+                max: 0,
+                entries: vec![],
+            },
+            &DbNames {
+                max: 0,
+                entries: vec![],
+            },
+            &[70],
+            &steps,
+        )
+        .unwrap();
+        assert_eq!(names.number_of(&new[0].uuid, "Const"), Some(71));
+        assert_eq!(names.number_of(&new[0].uuid, "Fld"), Some(72));
     }
 
     #[test]

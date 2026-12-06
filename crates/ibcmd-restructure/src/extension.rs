@@ -100,6 +100,7 @@ pub fn allocate_extension_names(
                     || !matches!(
                         request.kind.as_str(),
                         "Reference"
+                            | "Const"
                             | "Document"
                             | "Enum"
                             | "InfoRg"
@@ -523,6 +524,30 @@ fn default_value(column: &Column) -> Result<String> {
 }
 
 impl TablePlan {
+    /// The first row of a new constant has the native key and an empty typed value.
+    pub fn initialize_constant(&self) -> Result<String> {
+        let table = &self.after;
+        let [value, key] = table.columns.as_slice() else {
+            bail!("constant table must have exactly two columns");
+        };
+        if self.before.is_some()
+            || !numbered_name(table.name.trim_start_matches('_'), "Const")
+            || key.name != "_RecordKey"
+            || key.sql_type != SqlType::Binary(1)
+            || !numbered_name(value.name.trim_end_matches("RRef"), "_Fld")
+            || key.nullable
+            || value.nullable
+        {
+            bail!("constant table is outside the measured initialization layout");
+        }
+        Ok(format!(
+            "INSERT dbo.{}X1({},_RecordKey) VALUES({},0x31); IF @@ROWCOUNT<>1 THROW 57507,N'Constant initialization failed',1;\n",
+            table.name,
+            value.name,
+            default_value(value)?
+        ))
+    }
+
     /// Persistent physical tables modified by this step.
     pub fn touched_table_names(&self) -> impl Iterator<Item = String> {
         self.base_relocation
@@ -974,6 +999,30 @@ mod tests {
             sql.contains("CONVERT(binary(16),0x) FROM dbo._Reference7 WITH(TABLOCKX,HOLDLOCK)")
         );
         assert!(!sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn new_constant_uses_the_native_record_key_and_empty_typed_value() {
+        let entry = crate::schema::constant_entry(71, 72, TypeEntry::new("R", 0, 0, "Enum81", 3));
+        let expected = crate::brace::parse_row(
+            br#"{"Const71","N",71,"",{2,{"Fld72",0,{1,{"R",0,0,"Enum81",3}},"",0},{"RecordKey",0,{1,{"B",1,0,"",0}},"",0}},{0},{1,{"ByKey",1,{1,"RecordKey"},1,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#,
+        ).unwrap();
+        assert_eq!(entry, expected);
+        let plan = SchemaPlan::build(
+            &DbSchema::empty().to_text(),
+            &[TableChange {
+                before: None,
+                after: entry,
+            }],
+        )
+        .unwrap();
+        let [table] = plan.tables.as_slice() else {
+            panic!("one physical constant table")
+        };
+        assert_eq!(
+            table.initialize_constant().unwrap(),
+            "INSERT dbo._Const71X1(_Fld72RRef,_RecordKey) VALUES(CONVERT(binary(16),0x),0x31); IF @@ROWCOUNT<>1 THROW 57507,N'Constant initialization failed',1;\n",
+        );
     }
 
     #[test]
