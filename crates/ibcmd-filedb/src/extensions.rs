@@ -283,6 +283,7 @@ mod tests {
                 })
                 .collect(),
             index_names: vec![],
+            indexes: vec![],
             records_page: 1,
             blob_page: 2,
             index_page: 3,
