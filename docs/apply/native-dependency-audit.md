@@ -17,15 +17,18 @@
 [#901](https://github.com/Untru/ibcmd-rs/issues/901),
 [#906](https://github.com/Untru/ibcmd-rs/issues/906) и
 [#907](https://github.com/Untru/ibcmd-rs/issues/907) расширяют собственные
-маршруты первого и существующего применения. File проверен на обеих версиях;
-в реальных PostgreSQL и MSSQL на 8.3.27.2214 и 8.5.1.1529 проверен
-смешанный чистый источник (72 файла и 71 прикладная таблица на каждую SQL
-ячейку), созданный тремя независимыми способами: XML import/apply, combined
-XML и CF. Это не приёмка произвольной конфигурации, произвольного изменения
-схемы или существующих данных.
+маршруты первого и существующего применения. В реальных File, PostgreSQL
+и MSSQL на 8.3.27.2214 и 8.5.1.1529 (6/6 сочетаний) проверен смешанный
+чистый источник (72 файла на каждую ячейку, 71 прикладная таблица в каждой
+из четырёх SQL-ячеек), созданный тремя независимыми способами: XML
+import/apply, combined XML и CF. File дополнительно проверяет побайтовый
+no-op исходного 1CD после повторного apply и settled repair. Это не приёмка
+произвольной конфигурации, произвольного изменения схемы или существующих
+данных.
 
 Точные манифесты, границы сравнения и уборка:
 [смешанный SQL](../../openspec/changes/replace-native-configuration-operations/evidence/live-sql-common-attributes-20261206.md),
+[смешанный File](../../openspec/changes/replace-native-configuration-operations/evidence/live-file-mixed-20261206.md),
 [MSSQL 8.5.1.1529, существующий модуль](../../openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md),
 [существующие SQL-расширения, чтение, свойства и staging](../../openspec/changes/replace-native-configuration-operations/evidence/live-sql-existing-extension-20261206.md),
 [File, существующие расширения, активация](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-file-20261206.md).
