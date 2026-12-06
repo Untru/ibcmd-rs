@@ -15,12 +15,18 @@ pub const HIERARCHICAL: &str = "Hierarchical";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeVersion {
+    V2_17,
+    V2_18,
+    V2_19,
     V2_20,
     V2_21,
 }
 impl NativeVersion {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::V2_17 => "2.17",
+            Self::V2_18 => "2.18",
+            Self::V2_19 => "2.19",
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
         }
@@ -247,6 +253,9 @@ impl ConfigDumpInfo {
             return Err(invalid("unsupported ConfigDumpInfo layout"));
         }
         let version = match self.format_version.as_deref() {
+            Some("2.17") => NativeVersion::V2_17,
+            Some("2.18") => NativeVersion::V2_18,
+            Some("2.19") => NativeVersion::V2_19,
             Some("2.20") => NativeVersion::V2_20,
             Some("2.21") => NativeVersion::V2_21,
             _ => return Err(invalid("unsupported ConfigDumpInfo native version")),

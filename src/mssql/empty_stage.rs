@@ -138,11 +138,11 @@ impl EmptyStageContext {
         let configuration_path = root.join("Configuration.xml");
         let configuration = fs::read(&configuration_path)
             .with_context(|| format!("failed to read {}", configuration_path.display()))?;
-        let version = match version {
-            Some(version) => version.to_string(),
-            None => source_xml_version_from_bytes(&configuration)?
-                .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?,
-        };
+        let declared_version = source_xml_version_from_bytes(&configuration)?;
+        let version = version
+            .map(str::to_owned)
+            .or(declared_version)
+            .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?;
         let extension = crate::metadata_model::xml::MetadataXml::parse(&configuration)?
             .object()?
             .path(&["Properties", "ConfigurationExtensionPurpose"])
@@ -2102,6 +2102,25 @@ fn measure_stub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_xml_selector_cannot_admit_an_unsupported_tree() {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-rs-legacy-stage-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject version="2.19"/>"#,
+        )
+        .unwrap();
+
+        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "SQL staging does not support XML dialect 2.19"
+        );
+    }
 
     #[test]
     fn patterns_and_reasons() {

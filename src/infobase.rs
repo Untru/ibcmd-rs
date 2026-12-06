@@ -1744,6 +1744,8 @@ mod tests {
         // nearest version.
         for (build, expected) in [
             ("8.3.24.1819", "is not supported"),
+            ("8.3.25.1633", "is not supported"),
+            ("8.3.26.1656", "is not supported"),
             ("8.4.2.1", "unknown platform build"),
         ] {
             let unknown = Some(serde_json::json!({
@@ -1753,7 +1755,7 @@ mod tests {
             assert!(error.contains(expected), "{build}: {error}");
         }
 
-        for dialect in ["2.17", "2.99"] {
+        for dialect in ["2.17", "2.18", "2.19", "2.99"] {
             let settings = Some(serde_json::json!({
                 "ibcmd-rs": { "xml-version": dialect }
             }));
