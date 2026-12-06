@@ -278,6 +278,19 @@ pub fn append(
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
+    // Native RegisterRecords XML is a set in UUID order (objects_export),
+    // independent of root collection order. Keep authored XML canonical so
+    // ordinary import verifies the exact readback, without --no-verify.
+    let identities = register_xml
+        .iter()
+        .map(|(name, xml)| {
+            let document = MetadataXml::parse(xml.as_bytes()).unwrap();
+            (
+                name.clone(),
+                document.object().unwrap().attr("uuid").unwrap().to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (name, xml) in register_xml {
         children.push_str(&format!(
             "<AccumulationRegister>{name}</AccumulationRegister>"
@@ -300,8 +313,10 @@ pub fn append(
         }
         let begin = original.find("<RegisterRecords>").unwrap();
         let end = original.find("</RegisterRecords>").unwrap() + "</RegisterRecords>".len();
-        let refs = selected
-            .iter()
+        let mut ordered = selected.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|name| &identities[*name]);
+        let refs = ordered
+            .into_iter()
             .map(|name| {
                 format!(
                     "<xr:Item xsi:type=\"xr:MDObjectRef\">AccumulationRegister.{name}</xr:Item>"

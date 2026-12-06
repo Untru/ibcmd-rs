@@ -334,6 +334,55 @@ fn accumulation_register_refuses_empty_recorder_membership() {
 }
 
 #[test]
+fn accumulation_register_rejects_split_index_resource_domain_and_reserved_type_drift() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = input(profile, Case::SplitMembers);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        assert!(plan(&input, &options).is_ok());
+        let id = descriptor_names(&input, "AccumulationRegister")
+            .pop()
+            .unwrap();
+        for (path, value, reason) in [
+            (&[7, 2, 0, 3][..], Brace::num(1), "indexed totals-splitting"),
+            (
+                &[5, 2, 0, 1, 1, 2][..],
+                Brace::list(vec![
+                    Brace::str("Pattern"),
+                    Brace::list(vec![Brace::str("S"), Brace::num(12), Brace::num(1)]),
+                ]),
+                "resource",
+            ),
+            (
+                &[1, 1][..],
+                Brace::uuid("8c14f598-c69f-412d-bc22-8bd651798244"),
+                "identity",
+            ),
+        ] {
+            let mut candidate = input.clone();
+            let mut row = parse_row_strict(&inflate(&candidate.staged_rows[&id]).unwrap()).unwrap();
+            let target = path.iter().fold(&mut row, |node, &index| {
+                &mut node.as_list_mut().unwrap()[index]
+            });
+            *target = value;
+            candidate
+                .staged_rows
+                .insert(id.clone(), deflate(&serialize_row(&row)).unwrap());
+            let preimage = candidate.staged_rows.clone();
+            let error = plan(&candidate, &options).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(reason),
+                "{profile:?} / {path:?}: {error:#}"
+            );
+            assert_eq!(candidate.staged_rows, preimage);
+        }
+    }
+}
+
+#[test]
 fn accumulation_register_member_storage_and_index_contracts() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         for mode in [
