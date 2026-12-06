@@ -5,6 +5,7 @@ use crate::brace_list;
 use anyhow::{Context, Result, bail};
 use ibcmd_schema::extension_schema::{
     ExtensionAdoptedCatalogFieldLayout as CatalogueLayout,
+    ExtensionAdoptedDocumentFieldLayout as DocumentLayout,
     ExtensionCatalogRegistrationLayout as RegistrationLayout,
     ExtensionDefinedTypeServiceLayout as Layout,
 };
@@ -232,6 +233,7 @@ impl ObjectDeltaContext {
             Layout::REGISTER_COLLECTIONS,
             "register",
             false,
+            None,
         )
     }
 
@@ -247,6 +249,7 @@ impl ObjectDeltaContext {
             CatalogueLayout::COLLECTIONS,
             "catalogue",
             false,
+            None,
         )
     }
 
@@ -263,6 +266,22 @@ impl ObjectDeltaContext {
             CatalogueLayout::COLLECTIONS,
             "catalogue",
             true,
+            None,
+        )
+    }
+
+    /// The compact document attribute class has its own shared correlation.
+    pub fn from_document_field_services<'a>(
+        registry_id: Uuid,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        Self::from_object_services(
+            registry_id,
+            rows,
+            DocumentLayout::COLLECTIONS,
+            "compact document field",
+            true,
+            Some(DocumentLayout::ATTRIBUTE),
         )
     }
 
@@ -272,6 +291,7 @@ impl ObjectDeltaContext {
         collection_ids: &[&str],
         family: &str,
         shared: bool,
+        attribute_class: Option<&str>,
     ) -> Result<Self> {
         let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
         let mut ids = BTreeSet::new();
@@ -310,6 +330,16 @@ impl ObjectDeltaContext {
                     .iter()
                     .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
                     .eq(collection_ids.iter().copied().map(Some))
+                    && attribute_class.is_none_or(|class| {
+                        collections[0]
+                            .as_list()
+                            .and_then(|collection| collection.get(2..))
+                            .is_some_and(|attributes| {
+                                attributes.iter().any(|attribute| {
+                                    attribute.at(&[0]).and_then(Brace::as_atom) == Some(class)
+                                })
+                            })
+                    })
                 {
                     ids.insert(parse_id(correlation)?);
                 }
@@ -374,6 +404,51 @@ impl ObjectDeltaContext {
         synonyms: &[(&str, &str)],
     ) -> Result<Vec<u8>> {
         self.catalogue_field(id, field_number, "DATETIME", name, synonyms, true)
+    }
+
+    /// Native compact service attribute for a bounded variable-length string.
+    pub fn document_string_field(
+        &self,
+        id: Uuid,
+        number: u64,
+        length: u16,
+        name: &str,
+        synonyms: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        checked_id(id)?;
+        if number == 0 || !(1..=4000).contains(&length) || name.is_empty() {
+            bail!("document string field lacks a measured length, allocation or name");
+        }
+        let localized = synonyms
+            .iter()
+            .flat_map(|(language, caption)| [Brace::str(*language), Brace::str(*caption)])
+            .collect();
+        let attribute = brace_list![
+            Brace::uuid(DocumentLayout::ATTRIBUTE),
+            brace_list![
+                Brace::atom(id),
+                Brace::str(format!("Fld{number}")),
+                Brace::str(format!("STRING({length}) VARYING")),
+                Brace::str(name),
+                Brace::num(0),
+                counted(localized, synonyms.len()),
+                Brace::num(1)
+            ]
+        ];
+        let collections = vec![
+            brace_list![
+                Brace::uuid(DocumentLayout::COLLECTIONS[0]),
+                Brace::num(1),
+                attribute
+            ],
+            brace_list![Brace::uuid(DocumentLayout::COLLECTIONS[1]), Brace::num(0)],
+        ];
+        self.record(vec![
+            counted(collections, DocumentLayout::COLLECTIONS.len()),
+            empty(),
+            empty(),
+            empty(),
+        ])
     }
 
     fn catalogue_field(
@@ -473,53 +548,131 @@ pub fn merge_catalogue_contributor(
     added: &[u8],
     rank: impl Fn(Uuid) -> Option<(i64, i64)>,
 ) -> Result<Vec<u8>> {
-    fn contributors(payload: &[u8]) -> Result<Vec<Brace>> {
-        let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
-        let body = parse_row(
-            payload
-                .strip_prefix(prefix.as_bytes())
-                .context("not an object service record")?,
-        )?;
-        let Some([count, items @ .., tail]) = body.as_list() else {
-            bail!("incomplete shared catalogue service record");
+    merge_field_contributor(existing, added, CatalogueLayout::COLLECTIONS, rank)
+}
+
+/// Preserve other owners when adding an owned document field to a shared service row.
+pub fn merge_document_contributor(
+    existing: &[u8],
+    added: &[u8],
+    rank: impl Fn(Uuid) -> Option<(i64, i64)>,
+) -> Result<Vec<u8>> {
+    merge_field_contributor(existing, added, DocumentLayout::COLLECTIONS, rank)
+}
+
+fn field_contributors(payload: &[u8], families: &[&str]) -> Result<Vec<Brace>> {
+    let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
+    let body = parse_row(
+        payload
+            .strip_prefix(prefix.as_bytes())
+            .context("not an object service record")?,
+    )?;
+    let Some([count, items @ .., tail]) = body.as_list() else {
+        bail!("incomplete shared field service record");
+    };
+    if items.is_empty()
+        || count
+            .as_atom()
+            .and_then(|value| value.parse::<usize>().ok())
+            != Some(items.len())
+        || *tail != empty()
+    {
+        bail!("unmeasured shared field service envelope");
+    }
+    for item in items {
+        let Some([owner, correlation, collections, _, _, _]) = item.as_list() else {
+            bail!("unmeasured shared field contributor");
         };
-        if items.is_empty()
-            || count
+        checked_id(parse_id(owner)?)?;
+        checked_id(parse_id(correlation)?)?;
+        let Some([count, members @ ..]) = collections.as_list() else {
+            bail!("invalid shared field collections");
+        };
+        if count.as_atom() != Some("2")
+            || !members
+                .iter()
+                .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
+                .eq(families.iter().copied().map(Some))
+        {
+            bail!("invalid shared field collection families");
+        }
+    }
+    Ok(items.to_vec())
+}
+
+/// The physical suffix of owned document fields follows contributor order.
+pub fn document_field_order(payload: &[u8]) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut unique = BTreeSet::new();
+    for contributor in field_contributors(payload, DocumentLayout::COLLECTIONS)? {
+        let Some([_, _, collections, _, _, _]) = contributor.as_list() else {
+            bail!("invalid document field contributor");
+        };
+        let Some([_, fields_collection, sections]) = collections.as_list() else {
+            bail!("invalid document field collection layout");
+        };
+        anyhow::ensure!(
+            sections.as_list().is_some_and(|contents| {
+                matches!(contents, [_, count] if count.as_atom() == Some("0"))
+            }),
+            "document contributor has unmeasured tabular-section changes"
+        );
+        let Some([_, count, attributes @ ..]) = fields_collection.as_list() else {
+            bail!("invalid document attribute collection");
+        };
+        anyhow::ensure!(
+            count
                 .as_atom()
                 .and_then(|value| value.parse::<usize>().ok())
-                != Some(items.len())
-            || *tail != empty()
-        {
-            bail!("unmeasured shared catalogue service envelope");
-        }
-        for item in items {
-            let Some([owner, correlation, collections, _, _, _]) = item.as_list() else {
-                bail!("unmeasured shared catalogue contributor");
+                == Some(attributes.len()),
+            "invalid document attribute count"
+        );
+        for attribute in attributes {
+            let Some([class, descriptor]) = attribute.as_list() else {
+                bail!("invalid owned document field descriptor");
             };
-            checked_id(parse_id(owner)?)?;
-            checked_id(parse_id(correlation)?)?;
-            let Some([count, members @ ..]) = collections.as_list() else {
-                bail!("invalid shared catalogue collections");
+            anyhow::ensure!(
+                matches!(
+                    class.as_atom(),
+                    Some(DocumentLayout::ATTRIBUTE | CatalogueLayout::ATTRIBUTE)
+                ),
+                "unmeasured document attribute class"
+            );
+            let Some([id, name, ..]) = descriptor.as_list() else {
+                bail!("invalid owned document field allocation");
             };
-            if count.as_atom() != Some("2")
-                || !members
-                    .iter()
-                    .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
-                    .eq(CatalogueLayout::COLLECTIONS.iter().copied().map(Some))
-            {
-                bail!("invalid shared catalogue collection families");
-            }
+            parse_id(id)?;
+            let field = name
+                .as_str()
+                .filter(|value| {
+                    value
+                        .strip_prefix("Fld")
+                        .is_some_and(|number| number.parse::<u64>().is_ok_and(|number| number > 0))
+                })
+                .context("invalid owned document field allocation")?;
+            anyhow::ensure!(
+                unique.insert(field.to_owned()),
+                "duplicate owned document field allocation"
+            );
+            fields.push(field.to_owned());
         }
-        Ok(items.to_vec())
     }
+    Ok(fields)
+}
 
+fn merge_field_contributor(
+    existing: &[u8],
+    added: &[u8],
+    families: &[&str],
+    rank: impl Fn(Uuid) -> Option<(i64, i64)>,
+) -> Result<Vec<u8>> {
     let owner = |item: &Brace| parse_id(item.at(&[0]).context("contributor has no owner")?);
     let registry =
         |id: Uuid| rank(id).with_context(|| format!("missing registry order for contributor {id}"));
-    let mut original = contributors(existing)?;
-    let additions = contributors(added)?;
+    let mut original = field_contributors(existing, families)?;
+    let additions = field_contributors(added, families)?;
     let [addition] = additions.as_slice() else {
-        bail!("expected exactly one added catalogue contributor");
+        bail!("expected exactly one added field contributor");
     };
     let new_owner = owner(addition)?;
     let (order, purpose) = registry(new_owner)?;
@@ -535,7 +688,7 @@ pub fn merge_catalogue_contributor(
             || old_order == order
             || previous_order.is_some_and(|previous| previous >= old_order)
         {
-            bail!("ambiguous order or duplicate owner in shared catalogue service record");
+            bail!("ambiguous order or duplicate owner in shared field service record");
         }
         if old_order > order && position == original.len() {
             position = index;
@@ -886,6 +1039,117 @@ mod tests {
         assert!(
             ObjectDeltaContext::from_catalogue_services(context.registry_id, [register.as_slice()])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn document_field_resolves_compact_class_from_peer_and_preserves_other_contributor() {
+        let owner = Uuid::from_u128(30);
+        let peer = Uuid::from_u128(31);
+        let compact = Uuid::from_u128(32);
+        let extended = Uuid::from_u128(33);
+        let observed = ObjectDeltaContext {
+            registry_id: peer,
+            correlation_id: compact,
+        }
+        .document_string_field(Uuid::from_u128(34), 89, 20, "PeerItem", &[])
+        .unwrap();
+        let original = ObjectDeltaContext {
+            registry_id: peer,
+            correlation_id: extended,
+        }
+        .record(vec![
+            brace_list![
+                Brace::num(2),
+                brace_list![
+                    Brace::uuid(DocumentLayout::COLLECTIONS[0]),
+                    Brace::num(1),
+                    brace_list![
+                        Brace::uuid(CatalogueLayout::ATTRIBUTE),
+                        brace_list![
+                            Brace::atom(Uuid::from_u128(40)),
+                            Brace::str("Fld88"),
+                            Brace::str("REF(Reference10)"),
+                            Brace::str("ExistingPeerItem"),
+                            Brace::num(2),
+                            Brace::num(0),
+                            empty(),
+                            Brace::num(1),
+                            Brace::num(0)
+                        ]
+                    ]
+                ],
+                brace_list![Brace::uuid(DocumentLayout::COLLECTIONS[1]), Brace::num(0)]
+            ],
+            empty(),
+            empty(),
+            empty(),
+        ])
+        .unwrap();
+        let context = ObjectDeltaContext::from_document_field_services(
+            owner,
+            [original.as_slice(), observed.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(
+            (context.registry_id, context.correlation_id),
+            (owner, compact)
+        );
+        assert!(
+            ObjectDeltaContext::from_document_field_services(owner, [original.as_slice()]).is_err()
+        );
+        let created = context
+            .document_string_field(
+                Uuid::from_u128(35),
+                90,
+                50,
+                "ItemCode",
+                &[("en", "Item code")],
+            )
+            .unwrap();
+        let expected = r#"{1,{00000000-0000-0000-0000-00000000001e,00000000-0000-0000-0000-000000000020,
+{2,{45e46cbc-3e24-4165-8b7b-cc98a6f80211,1,{f4d10b46-c33b-4bd2-afa0-b51b0e4edc8b,
+{00000000-0000-0000-0000-000000000023,"Fld90","STRING(50) VARYING","ItemCode",0,{1,"en","Item code"},1}}},
+{21c53e09-8950-4b5e-a6a0-1054f1bbc274,0}},{0},{0},{0}},{0}}"#;
+        let body = |payload: &[u8]| {
+            let (_, raw) = std::str::from_utf8(payload)
+                .unwrap()
+                .split_once(",\r\n")
+                .unwrap();
+            parse_row(raw.as_bytes()).unwrap()
+        };
+        assert_eq!(body(&created), parse_row(expected.as_bytes()).unwrap());
+        let rank = |id| {
+            if id == owner {
+                Some((1, 1))
+            } else if id == peer {
+                Some((4, 1))
+            } else {
+                None
+            }
+        };
+        let merged_payload = merge_document_contributor(&original, &created, rank).unwrap();
+        let merged = body(&merged_payload);
+        assert_eq!(document_field_order(&original).unwrap(), ["Fld88"]);
+        assert_eq!(
+            document_field_order(&merged_payload).unwrap(),
+            ["Fld90", "Fld88"]
+        );
+        assert_eq!(merged.at(&[0]), Some(&Brace::num(2)));
+        assert_eq!(merged.at(&[1]), body(&created).at(&[1]));
+        assert_eq!(merged.at(&[2]), body(&original).at(&[1]));
+        let conflict = ObjectDeltaContext {
+            registry_id: peer,
+            correlation_id: extended,
+        }
+        .document_string_field(Uuid::from_u128(36), 91, 20, "Conflicting", &[])
+        .unwrap();
+        assert!(
+            ObjectDeltaContext::from_document_field_services(
+                owner,
+                [observed.as_slice(), conflict.as_slice()]
+            )
+            .is_err()
         );
     }
 

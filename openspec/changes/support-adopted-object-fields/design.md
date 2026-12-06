@@ -47,3 +47,11 @@ Start from the exact active extension table descriptor when a peer already route
 The native global extension owns 33 constant tables. Each constant UUID has one `Const` and one `Fld` allocation, in that order. The native extension schema has a non-nullable value of one type and a single binary `RecordKey` with a unique clustered `ByKey` index. The witness contains exactly one row for each constant, with key `0x31`. Untouched constants show the type's empty reference, false, zero or empty string. Explicit application settings are stored as values after activation.
 
 Only admit initial creation of non-separated owned constants with the measured primitive or reference types. Resolve referenced table identity through the normal metadata type resolver. Create their tables, insert the initial row, and publish the allocated names in the same transaction. Existing constants keep their values and are outside this transition.
+
+## Owned string on an adopted document already routed to X1
+
+The active WMS contains a shorter document field descriptor for an owned reference introduced by a peer extension. The native later WMS uses the same descriptor class and correlation for an owned variable-length string on a different document and under a different extension registry ID. The extended descriptor class used for existing typed fields carries a different correlation and is excluded from this lookup.
+
+Resolve the correlation from the short descriptor class in the active scoped service rows. Resolve the source document, field and owners from their actual identities. Merge the new owner into the existing document service record by registry order and keep existing contributor blocks intact. Use the active X1 descriptor as the physical source, including the peer's additions, and guard the original schema and data during publication. Missing or conflicting reference evidence must stop the update before staging.
+
+On a disposable copy with both contributions, applying the ready binary through the platform kept 565 document rows. It added the string between the unchanged base fields and the peer's reference field because the new contributor has the earlier registry order. Validate the active column suffix against the original service record and use the merged contributor order to place the new field without changing the order of any prior field.

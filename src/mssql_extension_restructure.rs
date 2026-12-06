@@ -42,7 +42,7 @@ use crate::restructure::schema::{DbSchema, FieldEntry, IndexEntry, TableView};
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
-mod catalogue_fields;
+mod adopted_fields;
 mod owned_types;
 
 const TABLELESS: &[&str] = &[
@@ -534,7 +534,7 @@ struct Transition {
     owned_types: Vec<owned_types::Change>,
     catalogue_registration: Option<RegistrationChange>,
     childless_adoptions: Vec<ChildlessAdoption>,
-    catalogue_fields: Vec<catalogue_fields::Change>,
+    adopted_fields: Vec<adopted_fields::Change>,
 }
 
 impl Transition {
@@ -544,7 +544,7 @@ impl Transition {
             && self.owned_types.is_empty()
             && self.catalogue_registration.is_none()
             && self.childless_adoptions.is_empty()
-            && self.catalogue_fields.is_empty()
+            && self.adopted_fields.is_empty()
     }
 }
 
@@ -689,8 +689,8 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                 if let Some(o) = old.iter().find(|o| o.uuid == n.uuid) {
                     if n.kind == "Catalog" && n.adopted()? && !equal(&o.element, &n.element) {
                         changed
-                            .catalogue_fields
-                            .push(catalogue_fields::Change::classify(o, n)?);
+                            .adopted_fields
+                            .push(adopted_fields::Change::classify(o, n)?);
                         continue;
                     }
                     validate_object_update(o, n)?;
@@ -699,8 +699,11 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                         match ChildlessAdoption::classify(n, path) {
                             Ok(adoption) => changed.childless_adoptions.push(adoption),
                             Err(_) if n.kind == "Catalog" && !n.children().is_empty() => changed
-                                .catalogue_fields
-                                .push(catalogue_fields::Change::classify_new(next, n)?),
+                                .adopted_fields
+                                .push(adopted_fields::Change::classify_new(next, n)?),
+                            Err(_) if n.kind == "Document" && !n.children().is_empty() => changed
+                                .adopted_fields
+                                .push(adopted_fields::Change::classify_document(n)?),
                             Err(error) => return Err(error),
                         }
                         continue;
@@ -2307,15 +2310,15 @@ pub(crate) fn prepare(
                     version,
                 )?)
             };
-            let catalogue_fields = if transition.catalogue_fields.is_empty() {
+            let adopted_fields = if transition.adopted_fields.is_empty() {
                 None
             } else {
                 anyhow::ensure!(
                     profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
-                    "catalogue field relocation is measured only on platform 8.3.27.2214"
+                    "adopted field storage is measured only on platform 8.3.27.2214"
                 );
-                Some(catalogue_fields::prove(
-                    &transition.catalogue_fields,
+                Some(adopted_fields::prove(
+                    &transition.adopted_fields,
                     sql,
                     database,
                     version,
@@ -2334,7 +2337,7 @@ pub(crate) fn prepare(
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
                     childless_adoptions: childless_adoptions.as_ref(),
-                    catalogue_fields: catalogue_fields.as_ref(),
+                    adopted_fields: adopted_fields.as_ref(),
                     measured_8_3_27_storage: profile
                         == MssqlNativePlatformProfile::Platform8_3_27_2214,
                 },
@@ -2383,7 +2386,7 @@ struct PlanningContext<'a> {
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
     childless_adoptions: Option<&'a ChildlessAdoptionProof>,
-    catalogue_fields: Option<&'a catalogue_fields::Proof>,
+    adopted_fields: Option<&'a adopted_fields::Proof>,
     measured_8_3_27_storage: bool,
 }
 
@@ -2403,19 +2406,19 @@ fn plan_with_main_context(
     if transition.is_empty() {
         return Ok(None);
     }
-    let adds_catalogue = transition
-        .catalogue_fields
+    let adds_adopted_object = transition
+        .adopted_fields
         .iter()
-        .any(catalogue_fields::Change::adds_adoption);
-    if !transition.catalogue_fields.is_empty() {
+        .any(adopted_fields::Change::adds_adoption);
+    if !transition.adopted_fields.is_empty() {
         anyhow::ensure!(
             transition.defined_type.is_none()
                 && transition.owned_types.is_empty()
                 && transition.catalogue_registration.is_none(),
-            "catalogue field relocation combined with another structural transition has no measured route"
+            "adopted fields combined with another structural transition has no measured route"
         );
     }
-    let adoptions = if transition.childless_adoptions.is_empty() && !adds_catalogue {
+    let adoptions = if transition.childless_adoptions.is_empty() && !adds_adopted_object {
         None
     } else {
         anyhow::ensure!(
@@ -2429,7 +2432,7 @@ fn plan_with_main_context(
                 .childless_adoptions
                 .context("initial childless adoption requires matching active base metadata")?;
         }
-        if transition.objects.is_empty() && transition.catalogue_fields.is_empty() {
+        if transition.objects.is_empty() && transition.adopted_fields.is_empty() {
             return plan_childless_adoptions(
                 &transition.childless_adoptions,
                 extension_id,
@@ -2442,7 +2445,7 @@ fn plan_with_main_context(
         }
         let mut publication =
             prepare_adoption_publication(&transition.childless_adoptions, extension_id, s)?;
-        for field in &transition.catalogue_fields {
+        for field in &transition.adopted_fields {
             field.add_adoptions(&mut publication.identities)?;
         }
         Some(publication)
@@ -2467,9 +2470,9 @@ fn plan_with_main_context(
     let mut steps = allocation_steps(&old, &new, &changed)?;
     steps.extend(
         transition
-            .catalogue_fields
+            .adopted_fields
             .iter()
-            .map(catalogue_fields::Change::allocate),
+            .map(adopted_fields::Change::allocate),
     );
     let names = if let Some((row, _)) = target {
         DbNames::parse_row(&row.data)?
@@ -2492,14 +2495,14 @@ fn plan_with_main_context(
         .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
         .collect::<Result<Vec<_>>>()?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
-    let catalogue_routes = if transition.catalogue_fields.is_empty() {
+    let field_routes = if transition.adopted_fields.is_empty() {
         Vec::new()
     } else {
         let proof = context
-            .catalogue_fields
-            .context("catalogue field relocation requires verified active base metadata")?;
-        catalogue_fields::route(
-            &transition.catalogue_fields,
+            .adopted_fields
+            .context("adopted fields require verified active base metadata")?;
+        adopted_fields::route(
+            &transition.adopted_fields,
             &old,
             &new,
             &changed,
@@ -2611,7 +2614,7 @@ fn plan_with_main_context(
     let has_own_schema_changes =
         !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
     if !has_own_schema_changes
-        && catalogue_routes.is_empty()
+        && field_routes.is_empty()
         && adoptions.is_none()
         && transition.defined_type.is_none()
         && transition.owned_types.is_empty()
@@ -2730,13 +2733,13 @@ fn plan_with_main_context(
     } else {
         None
     };
-    if let Some(proof) = context.catalogue_fields {
-        writeln!(phase, "DECLARE @CatalogueFieldMainFingerprint varbinary(32)=({}); IF @CatalogueFieldMainFingerprint IS NULL OR @CatalogueFieldMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before catalogue field publication',1;",
+    if let Some(proof) = context.adopted_fields {
+        writeln!(phase, "DECLARE @AdoptedFieldMainFingerprint varbinary(32)=({}); IF @AdoptedFieldMainFingerprint IS NULL OR @AdoptedFieldMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before adopted field publication',1;",
             main_metadata_fingerprint_sql(true), hex_upper(&proof.metadata_fingerprint)).unwrap();
         proof.guard_registry(&mut phase, &scope);
     }
-    labels.extend(catalogue_routes.iter().map(|route| route.label.clone()));
-    changes.extend(catalogue_routes.iter().map(|route| route.schema.clone()));
+    labels.extend(field_routes.iter().map(|route| route.label.clone()));
+    changes.extend(field_routes.iter().map(|route| route.schema.clone()));
     let tables_to_relocate: Vec<_> = routing
         .iter()
         .flat_map(|group| group.tables.iter().map(String::as_str))
@@ -2746,7 +2749,7 @@ fn plan_with_main_context(
                 .map(|registration| registration.table.as_str()),
         )
         .chain(
-            catalogue_routes
+            field_routes
                 .iter()
                 .filter(|route| route.relocate)
                 .map(|route| route.table.as_str()),
@@ -2795,7 +2798,7 @@ fn plan_with_main_context(
     {
         phase.push_str(&table.initialize_constant()?);
     }
-    for route in &catalogue_routes {
+    for route in &field_routes {
         publish_service(
             &mut phase,
             &scope,
@@ -2998,7 +3001,7 @@ fn plan_with_main_context(
     if after_scheduled_jobs.is_some()
         || routing.is_some()
         || registration.is_some()
-        || !catalogue_routes.is_empty()
+        || !field_routes.is_empty()
     {
         tables.push("_ExtensionsRestruct".to_owned());
     }
@@ -3008,7 +3011,7 @@ fn plan_with_main_context(
             || adoptions.is_some()
             || owned_preflight.is_some()
             || !tables_to_relocate.is_empty()
-            || !catalogue_routes.is_empty()
+            || !field_routes.is_empty()
             || !new_constants.is_empty())
         .then(|| {
             let mut sql = owned_preflight.unwrap_or_default().to_owned();
@@ -3391,7 +3394,7 @@ mod tests {
             row: Brace::num(0),
         };
         let change = classify(&active.0, &proposed.0, &[], &[object]).unwrap();
-        let [field] = change.catalogue_fields.as_slice() else {
+        let [field] = change.adopted_fields.as_slice() else {
             panic!("the borrowed catalogue must have one physical field change");
         };
         let mut mapping = IdentityMap::empty();
@@ -3940,6 +3943,32 @@ mod tests {
                     .unwrap_err();
             assert!(error.to_string().contains("changes the generated identity"));
         }
+    }
+
+    #[test]
+    fn classifies_new_document_adoption_with_one_owned_variable_string() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        std::fs::create_dir(proposed.0.join("Documents")).unwrap();
+        let xml = r#"<MetaDataObject xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>ReceiptLine</Name><ExtendedConfigurationObject>aaaaaaaa-0000-4000-8000-000000000002</ExtendedConfigurationObject><RegisterRecords/></Properties><ChildObjects><Attribute uuid="aaaaaaaa-0000-4000-8000-000000000003"><Properties><Name>ItemCode</Name><Type><Type>xs:string</Type><StringQualifiers><Length>50</Length><AllowedLength>Variable</AllowedLength></StringQualifiers></Type><FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:type="xs:string"/><FillChecking>DontCheck</FillChecking><Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch><DataHistory>Use</DataHistory></Properties></Attribute></ChildObjects></Document></MetaDataObject>"#;
+        let object = |source: &str| {
+            let doc = MetadataXml::parse(source.as_bytes()).unwrap();
+            Object {
+                family: "Documents".into(),
+                kind: "Document".into(),
+                uuid: id(doc.object().unwrap()).unwrap(),
+                name: "ReceiptLine".into(),
+                element: doc.object().unwrap().clone(),
+                row: Brace::List(vec![]),
+            }
+        };
+        let path = proposed.0.join("Documents/ReceiptLine.xml");
+        std::fs::write(&path, xml).unwrap();
+        let transition = classify(&active.0, &proposed.0, &[], &[object(xml)]).unwrap();
+        assert!(!transition.is_empty());
+        let fixed_length = xml.replace(">Variable<", ">Fixed<");
+        std::fs::write(path, &fixed_length).unwrap();
+        assert!(classify(&active.0, &proposed.0, &[], &[object(&fixed_length)]).is_err());
     }
 
     #[test]
