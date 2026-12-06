@@ -121,6 +121,7 @@ and `verify-change` / `review-change` to each integrated increment.
   profiles and SQL transaction/rendered postimages; live SQL, further seed
   families and interrupted recovery remain distinct.
   [Design](design-first-enumeration-889.md).
+  [Local evidence](evidence/initial-enumeration-889-20261206.md).
 - [ ] 7o (#891). Save the settled local active named CFE on File and SQL
   through exact reachable CAS and one held read snapshot, with no source
   writes. Verify native-free File and synthetic SQL; prepared and live SQL
