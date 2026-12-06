@@ -362,10 +362,10 @@ pub fn project_form_structural_readback(expected: &[u8], actual: &[u8]) -> Optio
         native,
         &["ChildItems", "Table"],
         &|left, right| {
-            if !attr(left, "id")
+            if attr(left, "id")
                 .and_then(|id| id.parse::<u64>().ok())
-                .is_some_and(|id| id > 0)
-                || !attr(left, "name").is_some_and(|name| !name.is_empty())
+                .is_none_or(|id| id == 0)
+                || attr(left, "name").is_none_or(str::is_empty)
             {
                 return None;
             }

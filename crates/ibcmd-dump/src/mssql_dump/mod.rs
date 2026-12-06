@@ -8412,15 +8412,20 @@ fn parse_business_process_flowchart_text(
 /// and declared item count on success so callers that go on to do the full
 /// parse do not have to re-split the text.
 fn flowchart_grammar_fields(text: &str) -> Option<(Vec<&str>, usize)> {
+    use ibcmd_schema::graphical_scheme;
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "5" {
+    if fields.first()?.trim() != graphical_scheme::BODY_MARKER {
         return None;
     }
-    let item_count = fields.get(2)?.trim().parse::<usize>().ok()?;
+    let item_count = fields
+        .get(graphical_scheme::ITEM_COUNT)?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
     // The record closes with one numeric field after the item pairs -- the
     // scheme's id counter; all seven evidenced flowcharts carry it and it is
     // not part of the exported XML.
-    let trailer_index = item_count.checked_mul(2)?.checked_add(3)?;
+    let trailer_index = graphical_scheme::item_counter_index(item_count)?;
     if fields.len() != trailer_index.checked_add(1)? {
         return None;
     }
@@ -8492,18 +8497,21 @@ fn parse_flowchart_scheme(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FlowchartScheme> {
+    use ibcmd_schema::graphical_scheme;
     let outer = split_1c_braced_fields(text, 0)?;
     if outer.len() != 1 {
         return None;
     }
     let fields = split_1c_braced_fields(outer.first()?, 0)?;
-    if fields.first()?.trim() != "1" {
+    if fields.first()?.trim() != graphical_scheme::SCHEME_MARKER {
         return None;
     }
     let back_color = parse_flowchart_color(fields.get(1)?, object_refs)?;
     let grid_enabled = parse_1c_bool_field(Some(fields.get(2)?))?;
-    let grid_horizontal_step = parse_flowchart_number(fields.get(3)?)?;
-    let grid_vertical_step = parse_flowchart_number(fields.get(4)?)?;
+    let grid_horizontal_step =
+        parse_flowchart_number(fields.get(graphical_scheme::HORIZONTAL_GRID_STEP)?)?;
+    let grid_vertical_step =
+        parse_flowchart_number(fields.get(graphical_scheme::VERTICAL_GRID_STEP)?)?;
     let draw_grid_mode = match fields.get(5)?.trim() {
         "0" => "None",
         "3" => "Lines",

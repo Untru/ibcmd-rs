@@ -786,6 +786,7 @@ dependencies = [
  "ibcmd-platform-spec",
  "ibcmd-restructure",
  "ibcmd-restructure-engine",
+ "ibcmd-schema",
  "ibcmd-sql",
  "serde",
  "serde_json",

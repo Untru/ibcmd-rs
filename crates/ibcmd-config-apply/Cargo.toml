@@ -32,6 +32,8 @@ ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
 ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
+# Canonical metadata kind names and native graphical scheme layout.
+ibcmd-schema = { path = "../ibcmd-schema" }
 # The database clients.
 ibcmd-sql = { path = "../ibcmd-sql" }
 serde = { version = "1.0", features = ["derive"] }

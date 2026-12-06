@@ -562,3 +562,51 @@ literals, count one each, in two files:
   `7a30a52c2d3f649386ff8058df5a1e4faad390fa40c22999dc33ae3a8aadb29c` (a
   `then(…).unwrap_or_default()` written as `if … else`).
 Every other record, the two stale ones included, is unchanged.
+
+### Managed RAC connection inventory (#409)
+
+The guarded inventory parser recognizes the exact quoted application values
+`"AgentStandardCall"` and `"RAS"` measured in the authenticated 8.3.27.2342
+[worker control](../docs/apply/evidence/issue409-worker-current.md). The parser
+requires zero connection and session numbers, a nonnil connection UUID, and a
+process UUID already bound to the owned worker or rotation cohort. It retains
+every nonnil infobase ID and rejects an unclassified nil infobase. These two
+application literals are RAC wire values. The baseline adds one occurrence
+of each in `mssql_managed_worker/native/inventory.rs` with fingerprints
+`1f0651a69e10055175d8253418508253855dd14c4df2c00bb2ca634b5c68f6a3` and
+`5c21c719b776c682c8160f8607eee594aa5ab62919d4b0c5346d80828d2e5845`.
+
+### Managed thin-client observation (#409)
+
+The opt-in observer compares RAC's exact `1CV8C` value in the authenticated
+session and connection inventories. The native 8.3.27.2342 worker control
+records the two fields in its pre-handoff inventories. The baseline adds one
+wire-value comparison in `mssql_managed_worker/native/observer.rs` with
+fingerprint `0b336f436aaeaa84ffaefc30b919ea3e2f1210b6c0b9d59510334963fa203c32`.
+The accompanying test file has an empty record. Other baseline records stay
+intact.
+
+### Local RAS binding for configuration-module publication (#345)
+
+`mssql_platform_profile.rs` accepts the endpoint hosts `localhost`,
+`127.0.0.1` and `[::1]`. The listener inspection verifies that the local RAS
+and native agent processes match the selected platform and remain the same
+across authenticated registration lookup. The baseline records the four
+string fingerprints in the endpoint parse (three hosts and its error
+message) and the PowerShell listener inspection, which the scanner detects
+as XML policy because of its regex named capture. These literals describe
+network and process identity.
+
+The extension route on 8.3.27.2342 reuses this local binding. Its refactoring
+changed four fingerprints around the existing endpoint and registration
+literals in `mssql_platform_profile.rs`. The updated hashes are
+`4edf6c3058819b8a245cda09fe3990e2f3d8b3900f748faaa84c6330cdfb2edb`,
+`75bdf78fff531244f8c48fdb153fd17f86f462f10f2e316a550d3ceca52b11a0`,
+`a5eb85d9ca18c376f1dc4c200ff9d602babcc25d1dbc14a3edc297a2f423487a` and
+`f8cb17c0bf149edd5e8c7abf3c5bb17fd1ee9b1763c342cd247fcb4ab2c80a0d`.
+
+The guarded undo capture compares `DataSize<DATALENGTH(BinaryData)` in
+SQL because each native multipart row can carry the total object size.
+The scanner classifies the SQL operator as XML-like text. The added
+`xml-policy` fingerprint in `mssql_managed_worker/undo.rs` is
+`7369086b38a0f86817e9ca8e4b60f2f395829289d501997fadaa07534357b5d7`.

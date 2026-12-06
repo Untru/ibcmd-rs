@@ -45,6 +45,8 @@ pub enum MssqlNativePlatformProfile {
     Platform8_3_27_1989,
     #[value(name = "platform-8.3.27.2214")]
     Platform8_3_27_2214,
+    #[value(name = "platform-8.3.27.2342")]
+    Platform8_3_27_2342,
     #[value(name = "platform-8.5.1.1150")]
     Platform8_5_1_1150,
 }
@@ -54,6 +56,7 @@ impl MssqlNativePlatformProfile {
         match self {
             Self::Platform8_3_27_1989 => "platform-8.3.27.1989",
             Self::Platform8_3_27_2214 => "platform-8.3.27.2214",
+            Self::Platform8_3_27_2342 => "platform-8.3.27.2342",
             Self::Platform8_5_1_1150 => "platform-8.5.1.1150",
         }
     }
@@ -92,6 +95,26 @@ impl MssqlNativePlatformProfile {
     /// Main writes require an evidenced activation protocol for the build.
     pub fn require_main_write_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_MAIN_WRITE)
+    }
+
+    pub fn require_online_configuration_module_source_supported(self) -> Result<()> {
+        self.require_capability("mssql.main.online.configuration-module-source")
+    }
+
+    /// Admits promotion of an already staged ordinary main configuration
+    /// through a freshly created managed worker lifetime.
+    pub fn require_managed_staged_main_worker_supported(self) -> Result<()> {
+        if self == Self::Platform8_3_27_2214 {
+            return self.require_main_write_supported();
+        }
+        self.require_capability("mssql.main.worker.staged-activation")
+    }
+
+    pub fn require_live_checkpoint_supported(self) -> Result<()> {
+        match self {
+            Self::Platform8_3_27_2214 => self.require_main_write_supported(),
+            _ => self.require_capability("mssql.live.checkpoint"),
+        }
     }
 
     /// The own exclusive apply requires that its end state was compared with
@@ -165,7 +188,10 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
-            _ => [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format),
+            Self::Platform8_3_27_2342 => format == 80_327,
+            Self::Platform8_3_27_1989 | Self::Platform8_3_27_2214 => {
+                [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format)
+            }
         };
         if admitted {
             Ok(())
@@ -263,6 +289,214 @@ pub fn verify_mssql_native_profile(
     verify_direct_mssql_native_profile(claimed, options)
 }
 
+/// Reads the authenticated registration for a narrowly admitted source write.
+/// The ordinary summary remains sufficient only for callers that do not need
+/// to prove the registration's physical SQL target.
+pub fn verify_mssql_native_profile_for_configuration_module_source(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
+    options
+        .infobase_user
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-user")?;
+    options
+        .infobase_pwd
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-pwd")?;
+    verify_local_physical_registration(claimed, options)
+}
+
+/// Exact 2342 extension writes need the physical SQL target from the local registration.
+pub fn verify_mssql_native_profile_for_extension_write(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
+    if claimed == MssqlNativePlatformProfile::Platform8_3_27_2342 {
+        verify_local_physical_registration(claimed, options)
+    } else {
+        verify_mssql_native_profile(claimed, options)
+    }
+}
+
+fn verify_local_physical_registration(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
+    let local_port = options
+        .ras_endpoint
+        .rsplit_once(':')
+        .filter(|(host, _)| matches!(*host, "localhost" | "127.0.0.1" | "[::1]"))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .context("physical registration verification requires a local RAS endpoint")?;
+    let cluster_id = options.cluster_id.context("missing --cluster-id")?;
+    let infobase_id = options.infobase_id.context("missing --infobase-id")?;
+    let mut registration_args = vec![
+        "infobase".to_owned(),
+        "info".to_owned(),
+        format!("--cluster={cluster_id}"),
+        format!("--infobase={infobase_id}"),
+    ];
+    match (options.infobase_user, options.infobase_pwd) {
+        (None, None) => {}
+        (Some(user), Some(password)) if !user.is_empty() && !password.is_empty() => {
+            registration_args.extend([
+                format!("--infobase-user={user}"),
+                format!("--infobase-pwd={password}"),
+            ]);
+        }
+        _ => bail!("supply both --infobase-user and --infobase-pwd for physical registration"),
+    }
+    registration_args.push(options.ras_endpoint.to_owned());
+    let verified = (|| -> Result<_> {
+        let local = read_local_configuration_source_ras(options.rac, local_port)?;
+        let build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
+        let servers = run_rac_bounded(
+            options.rac,
+            [
+                "server".to_owned(),
+                "list".to_owned(),
+                format!("--cluster={cluster_id}"),
+                options.ras_endpoint.to_owned(),
+            ],
+        )?;
+        let servers = parse_rac_blocks(&servers);
+        let [server] = servers.as_slice() else {
+            bail!("physical registration verification requires a single local cluster server");
+        };
+        if !server
+            .get("agent-host")
+            .is_some_and(|host| host.eq_ignore_ascii_case(&local.hostname))
+            || server.get("agent-port").and_then(|p| p.parse::<u16>().ok())
+                != Some(local.agent_port)
+        {
+            bail!("physical registration verification found a different cluster agent");
+        }
+        let registration = run_rac_bounded(options.rac, registration_args)?;
+        require_infobase_summary(&registration, infobase_id)?;
+        let records = parse_rac_blocks(&registration);
+        let [record] = records.as_slice() else {
+            bail!("expected one physical infobase registration");
+        };
+        require_registered_database(
+            &records,
+            &infobase_id.to_string(),
+            options.server,
+            options.database,
+        )?;
+        if record.get("db-server").map(String::as_str) != Some(options.server)
+            || record.get("db-name").map(String::as_str) != Some(options.database)
+        {
+            bail!("infobase registration does not name the exact physical SQL target");
+        }
+        if read_local_configuration_source_ras(options.rac, local_port)? != local {
+            bail!("the local RAS registration changed during verification");
+        }
+        verify_probe(
+            claimed,
+            &build,
+            parse_probe(&run_probe(&options)?)?,
+            RasDatabaseBinding {
+                cluster_id,
+                infobase_id,
+                evidence: RasIdentityEvidence::PhysicalDatabaseRegistration,
+            },
+        )
+    })();
+    verified.map_err(|error| {
+        anyhow!(
+            "{}",
+            redact_managed_secrets(
+                &format!("{error:#}"),
+                &[
+                    options.infobase_user.unwrap_or_default(),
+                    options.infobase_pwd.unwrap_or_default(),
+                    options.sql_pwd.unwrap_or_default(),
+                ]
+            )
+        )
+    })
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct LocalConfigurationSourceRas {
+    hostname: String,
+    agent_port: u16,
+    ras_pid: u32,
+    ras_birth: u64,
+    agent_pid: u32,
+    agent_birth: u64,
+    ras_path: std::path::PathBuf,
+    agent_path: std::path::PathBuf,
+}
+
+#[cfg(not(windows))]
+fn read_local_configuration_source_ras(_: &Path, _: u16) -> Result<LocalConfigurationSourceRas> {
+    bail!("configuration module source publication requires local Windows RAS and ragent")
+}
+
+#[cfg(windows)]
+fn read_local_configuration_source_ras(
+    rac: &Path,
+    ras_port: u16,
+) -> Result<LocalConfigurationSourceRas> {
+    let script = format!(
+        r#"$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Listener([uint16]$port,[string]$name) {{
+    $owners=@(Get-NetTCPConnection -State Listen -LocalPort $port |
+        Where-Object LocalAddress -in '127.0.0.1','0.0.0.0','::1','::' |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    if($owners.Count -ne 1){{throw 'Expected one private native listener'}}
+    $process=Get-CimInstance Win32_Process -Filter ('ProcessId='+[uint32]$owners[0])
+    if($process.Name -ine $name -or !$process.ExecutablePath -or !$process.CreationDate){{
+        throw 'Unexpected native listener owner'
+    }}
+    return $process
+}}
+$ras=Listener {ras_port} 'ras.exe'
+if($ras.CommandLine -notmatch '^\s*(?:"[^"]*ras\.exe"|[^\s]+)\s+cluster\s+--port={ras_port}\s+(?:localhost|127\.0\.0\.1|\[::1\]):(?<port>[0-9]+)\s*$'){{
+    throw 'RAS is not serving an explicitly local native agent'
+}}
+$agentPort=[uint16]$Matches['port']
+$agent=Listener $agentPort 'ragent.exe'
+@{{
+    hostname=$env:COMPUTERNAME; agent_port=$agentPort;
+    ras_pid=[uint32]$ras.ProcessId; ras_birth=$ras.CreationDate.ToFileTimeUtc();
+    agent_pid=[uint32]$agent.ProcessId; agent_birth=$agent.CreationDate.ToFileTimeUtc();
+    ras_path=$ras.ExecutablePath; agent_path=$agent.ExecutablePath
+}} | ConvertTo-Json -Compress"#
+    );
+    let windows =
+        std::env::var_os("SystemRoot").context("Windows system directory is unavailable")?;
+    let mut command =
+        Command::new(Path::new(&windows).join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let output =
+        bounded_output(&mut command).context("could not inspect the local RAS listeners")?;
+    if !output.status.success() {
+        bail!("physical registration verification requires a local RAS and ragent");
+    }
+    let local: LocalConfigurationSourceRas =
+        serde_json::from_str(&output.stdout).context("invalid local native RAS observation")?;
+    let rac = rac
+        .canonicalize()
+        .context("local native RAC path is unavailable")?;
+    let directory = rac
+        .parent()
+        .context("local native RAC directory is unavailable")?;
+    for (observed, expected) in [
+        (&local.ras_path, "ras.exe"),
+        (&local.agent_path, "ragent.exe"),
+    ] {
+        if observed.canonicalize()? != directory.join(expected).canonicalize()? {
+            bail!("physical registration verification requires RAS and ragent from the RAC build");
+        }
+    }
+    Ok(local)
+}
+
 /// Internal credentials created by the owned creator. This is neither a
 /// serialized ownership proof nor a public endpoint-adoption switch.
 pub(crate) struct ManagedRacReadAuth<'a> {
@@ -287,12 +521,77 @@ fn redact_managed_secrets(value: &str, secrets: &[&str]) -> String {
         })
 }
 
+pub(crate) enum ManagedRegistrationEvidence<'a> {
+    Rac(&'a str),
+    #[cfg(windows)]
+    WorkingProcess(&'a ManagedPhysicalRegistration),
+}
+
+#[cfg(windows)]
+pub(crate) struct ManagedPhysicalRegistration {
+    pub name: String,
+    pub dbms: String,
+    pub server: String,
+    pub database: String,
+    pub scheduled_jobs_denied: bool,
+}
+
+#[cfg(windows)]
+impl ManagedPhysicalRegistration {
+    pub(crate) fn require_target(&self, server: &str, database: &str) -> Result<()> {
+        if !self.scheduled_jobs_denied
+            || self.name != database
+            || self.dbms != "MSSQLServer"
+            || !self.database.eq_ignore_ascii_case(database)
+            || normalized_sql_server(&self.server) != normalized_sql_server(server)
+        {
+            bail!("owned worker did not report the exact physical MSSQL infobase mapping");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
+    let mut registration = ManagedPhysicalRegistration {
+        name: "ManagedIB".into(),
+        dbms: "MSSQLServer".into(),
+        server: "tcp:127.0.0.1,14409".into(),
+        database: "managedib".into(),
+        scheduled_jobs_denied: true,
+    };
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_ok()
+    );
+    assert!(
+        registration
+            .require_target("127.0.0.1,14408", "ManagedIB")
+            .is_err()
+    );
+    registration.scheduled_jobs_denied = false;
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+    registration.scheduled_jobs_denied = true;
+    registration.database.clear();
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+}
+
 pub(crate) fn verify_mssql_native_profile_managed_observation(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
     authentication: &ManagedRacReadAuth<'_>,
     agent_version: &str,
-    registration: &str,
+    registration: ManagedRegistrationEvidence<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
     // Authenticated native diagnostics can echo both internal account names
     // and passwords. These remain owned-worker credentials, never required
@@ -315,12 +614,18 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
         let infobase_id = options
             .infobase_id
             .context("managed profile infobase UUID absent")?;
-        require_registered_database(
-            &parse_rac_blocks(registration),
-            &infobase_id.to_string(),
-            options.server,
-            options.database,
-        )?;
+        match registration {
+            ManagedRegistrationEvidence::Rac(raw) => require_registered_database(
+                &parse_rac_blocks(raw),
+                &infobase_id.to_string(),
+                options.server,
+                options.database,
+            )?,
+            #[cfg(windows)]
+            ManagedRegistrationEvidence::WorkingProcess(receipt) => {
+                receipt.require_target(options.server, options.database)?;
+            }
+        }
         let build = parse_rac_agent_build(agent_version)?;
         let probe = parse_probe(&run_probe(&options)?)?;
         verify_probe(
@@ -347,6 +652,20 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
 #[cfg(test)]
 mod managed_auth_tests {
     use super::*;
+
+    #[test]
+    fn exact_2342_admits_only_the_measured_extension_storage() -> Result<()> {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        let declaration = profile.effective_profile()?;
+        require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
+        assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
+        assert!(profile.require_main_write_supported().is_err());
+        profile.require_extension_write_supported()?;
+        profile.require_extension_storage_format(80_327)?;
+        assert!(profile.require_extension_storage_format(80_324).is_err());
+        assert!(profile.require_extension_storage_format(80_501).is_err());
+        Ok(())
+    }
 
     #[test]
     fn review_579_extension_formats_are_bound_to_the_exact_profile() {
@@ -1174,6 +1493,14 @@ pub fn verify_mssql_storage_profile(
     database: &str,
 ) -> Result<MssqlStorageVerification> {
     claimed.require_config_apply_supported()?;
+    observe_mssql_storage_profile(claimed, client, database)
+}
+
+pub(crate) fn observe_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
     let db = format!("[{}]", database.replace(']', "]]"));
     let sql_text = format!(
         "SET NOCOUNT ON;

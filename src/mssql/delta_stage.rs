@@ -161,6 +161,7 @@ fn removed_object_modules(
     root: &Path,
     xmls: &[&Path],
     differences: &[FileDifference],
+    original: Option<&super::MetadataSourceContext>,
 ) -> Result<HashSet<String>> {
     let missing = differences
         .iter()
@@ -179,7 +180,8 @@ fn removed_object_modules(
         {
             continue;
         }
-        let owner = super::parse_simple_metadata_xml_properties(&fs::read(xml)?)?;
+        let owner =
+            super::parse_simple_metadata_xml_properties(&super::read_stage_source(original, xml)?)?;
         if let Some((suffix, _)) = super::object_module_body_suffixes(&owner.kind)
             .into_iter()
             .find(|(_, file)| *file == "ObjectModule.bsl")
@@ -199,14 +201,15 @@ pub(super) fn plan(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    original: Option<&super::MetadataSourceContext>,
     xmls: &[&Path],
     overrides: &mut Plan,
     aliases: &BTreeMap<String, String>,
 ) -> Result<Outcome> {
-    let comparison = compare_tree_with_target(args, sql, manifest)?;
+    let comparison = compare_tree_with_target(args, sql, manifest, original)?;
     if args.path_prefix.is_empty() {
         overrides.removed_modules =
-            removed_object_modules(&args.source_root, xmls, &comparison.differences)?;
+            removed_object_modules(&args.source_root, xmls, &comparison.differences, original)?;
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
@@ -436,8 +439,8 @@ impl Delta {
         self.pending_fate(&body_id.to_lowercase(), body_id, pending)
     }
 
-    /// Only two independent module files may differ, with an unchanged descriptor.
-    /// An override, built/widened owner or any other asset change keeps the old route.
+    /// Keep siblings when every edit in the owner is to an independently
+    /// published module. An override or a widened owner keeps the old route.
     fn module_only_ext(
         &self,
         root: &Path,
@@ -458,18 +461,40 @@ impl Delta {
         {
             return None;
         }
-        let folder = unit.strip_suffix(".xml")?;
-        let prefix = format!("{folder}/");
-        let ext = format!("{folder}/ext");
-        let object_module = format!("{ext}/objectmodule.bsl");
-        let manager_module = format!("{ext}/managermodule.bsl");
+        let (prefix, ext, modules) = if unit == "configuration.xml" {
+            use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+            let modules = [
+                SourceAssetRole::OrdinaryApplicationModule,
+                SourceAssetRole::ExternalConnectionModule,
+                SourceAssetRole::ManagedApplicationModule,
+                SourceAssetRole::SessionModule,
+            ]
+            .into_iter()
+            .map(|role| {
+                SourceAssetRegistry
+                    .route("Configuration", role)
+                    .expect("registered application module")
+                    .relative_path()
+                    .to_ascii_lowercase()
+            })
+            .collect::<Vec<_>>();
+            ("ext/".to_owned(), "ext".to_owned(), modules)
+        } else {
+            let folder = unit.strip_suffix(".xml")?;
+            let ext = format!("{folder}/ext");
+            let modules = ["objectmodule.bsl", "managermodule.bsl"]
+                .into_iter()
+                .map(|file| format!("{ext}/{file}"))
+                .collect();
+            (format!("{folder}/"), ext, modules)
+        };
         let mut found = false;
         for file in self
             .differing
             .iter()
             .filter(|file| file.starts_with(&prefix))
         {
-            if file != &object_module && file != &manager_module {
+            if !modules.contains(file) {
                 return None;
             }
             found = true;
@@ -642,7 +667,7 @@ mod tests {
             path: path.into(),
             difference: Difference::OnlyInState,
         });
-        let rows = removed_object_modules(&root, &[&xml], &differences).unwrap();
+        let rows = removed_object_modules(&root, &[&xml], &differences, None).unwrap();
         assert_eq!(
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
@@ -729,6 +754,76 @@ mod tests {
             );
             assert_eq!(delta.stats.rows_left_out, 4);
         }
+    }
+
+    #[test]
+    fn application_module_edit_leaves_other_configuration_bodies_in_place() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.kind = "Configuration".to_owned();
+        object.xml = root.join("Configuration.xml");
+        for (row, file) in object.body_rows.iter_mut().zip([
+            "OrdinaryApplicationModule.bsl",
+            "ManagedApplicationModule.bsl",
+            "Help.xml",
+            "ExternalConnectionModule.bsl",
+        ]) {
+            row.path = root.join("Ext").join(file);
+        }
+        let mut delta = delta(
+            &[
+                "ext/managedapplicationmodule.bsl",
+                "ext/externalconnectionmodule.bsl",
+                "catalogs/other/ext/managermodule.bsl",
+            ],
+            &[],
+            &[],
+        );
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(object.metadata_blob.is_empty());
+        assert_eq!(
+            object
+                .body_rows
+                .iter()
+                .map(|row| row.body_id.as_str())
+                .collect::<Vec<_>>(),
+            ["owner.1", "owner.3"]
+        );
+    }
+
+    #[test]
+    fn ordinary_and_session_module_edits_leave_other_configuration_bodies_in_place() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.kind = "Configuration".to_owned();
+        object.xml = root.join("Configuration.xml");
+        for (row, file) in object.body_rows.iter_mut().zip([
+            "OrdinaryApplicationModule.bsl",
+            "ManagedApplicationModule.bsl",
+            "Help.xml",
+            "SessionModule.bsl",
+        ]) {
+            row.path = root.join("Ext").join(file);
+        }
+        let mut delta = delta(
+            &[
+                "ext/ordinaryapplicationmodule.bsl",
+                "ext/sessionmodule.bsl",
+                "catalogs/other/ext/managermodule.bsl",
+            ],
+            &[],
+            &[],
+        );
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(object.metadata_blob.is_empty());
+        assert_eq!(
+            object
+                .body_rows
+                .iter()
+                .map(|row| row.body_id.as_str())
+                .collect::<Vec<_>>(),
+            ["owner.0", "owner.3"]
+        );
     }
 
     #[test]

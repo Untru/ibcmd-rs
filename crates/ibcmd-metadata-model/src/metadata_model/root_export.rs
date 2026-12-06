@@ -63,6 +63,19 @@ pub fn root_configuration_uuid(row: &Brace) -> Result<String> {
     Ok(atom(item(items, 1)?)?.to_ascii_lowercase())
 }
 
+/// Bind the module-group owner to the configuration descriptor named by `root`.
+#[doc(hidden)]
+pub fn configuration_module_group(row: &Brace, configuration: &str) -> Result<String> {
+    let root = read_row(row)?;
+    if root.uuid != configuration {
+        bail!("configuration descriptor identity mismatch");
+    }
+    root.contained
+        .into_iter()
+        .find_map(|(class, id)| (class == super::MODULE_GROUP_CLASS_ID).then_some(id))
+        .ok_or_else(|| anyhow!("configuration descriptor lacks its module group"))
+}
+
 fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     let items = list(row)?;
     if atom(item(items, 0)?)? != "2" {

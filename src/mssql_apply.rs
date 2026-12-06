@@ -91,12 +91,22 @@ fn apply_source_change_inner(
     let total_started = Instant::now();
     // Declared policy first: an unsupported build must not reach rac, sqlcmd or
     // the source tree.
+    let exact_configuration_module_online = args.extension.is_none()
+        && normalize_relative_path(&args.source_path)
+            .is_ok_and(|selected| is_exact_configuration_module_online(args, &selected));
     if args.extension.is_some() {
-        args.platform_profile.require_extension_write_supported()?;
+        crate::mssql_extension_load::extension_activation_mode(args.platform_profile, args.mode)?;
+    } else if exact_configuration_module_online {
+        args.platform_profile
+            .require_online_configuration_module_source_supported()?;
     } else {
         args.platform_profile.require_main_write_supported()?;
     }
     if args.extension.is_none() {
+        crate::mssql::require_main_activation_transport(
+            args.mode,
+            args.sqlcmd.is_some() || args.bcp_executable.is_some(),
+        )?;
         require_supported_main_source_cohort(args)?;
         preflight_tail_log(args)?;
         crate::mssql_main_activation::preflight_interrupt_sessions(
@@ -116,14 +126,6 @@ fn apply_source_change_inner(
     if !args.dry_run && !args.allow_non_lab {
         bail!("--allow-non-lab acknowledgement is required for source activation");
     }
-    if args.extension.is_some()
-        && matches!(
-            args.mode,
-            MssqlMainActivationModeArg::Live | MssqlMainActivationModeArg::Worker
-        )
-    {
-        bail!("live/worker activation is not supported for extensions; use online or exclusive");
-    }
     let verification_options =
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -142,13 +144,22 @@ fn apply_source_change_inner(
         };
     let profile_verification = if let Some(session) = managed.as_deref_mut() {
         session.verify_target_profile(args.platform_profile, verification_options)?
+    } else if exact_configuration_module_online {
+        crate::mssql_platform_profile::verify_mssql_native_profile_for_configuration_module_source(
+            args.platform_profile,
+            verification_options,
+        )?
+    } else if args.extension.is_some() {
+        crate::mssql_platform_profile::verify_mssql_native_profile_for_extension_write(
+            args.platform_profile,
+            verification_options,
+        )?
     } else {
         crate::mssql_platform_profile::verify_mssql_native_profile(
             args.platform_profile,
             verification_options,
         )?
     };
-
     let source_root = fs::canonicalize(&args.source_root)
         .with_context(|| format!("failed to canonicalize {}", args.source_root.display()))?;
     if !source_root.is_dir() {
@@ -440,7 +451,8 @@ fn apply_source_change_inner(
     if let Some(original) = &source_preimages {
         original.require_current(&main_read_sql(args)?, &args.database)?;
     }
-    let build_stage = || -> Result<Value> {
+    let build_stage = || {
+        let mut exact_stage = None;
         let staging = if let Some(extension) = args.extension.as_deref() {
             let load_args = MssqlLoadExtensionArgs {
                 platform_profile: args.platform_profile,
@@ -494,58 +506,74 @@ fn apply_source_change_inner(
                 Some(&compiler_source),
             )?)?
         } else {
-            serde_json::to_value(crate::mssql::stage_source_objects_with_source(
-                &MssqlStageSourceObjectsArgs {
-                    server: args.server.clone(),
-                    sql_user: args.sql_user.clone(),
-                    sql_pwd: args.sql_pwd.clone(),
-                    sql_pwd_env: args.sql_pwd_env.clone(),
-                    trust_server_certificate: true,
-                    database: args.database.clone(),
-                    source_root: proposed_root.clone(),
-                    sqlcmd: args.sqlcmd.clone(),
-                    replace_config_save: true,
-                    allow_non_lab: args.allow_non_lab,
-                    batch_size: Some(1),
-                    platform: None,
-                    source_version: Some(args.source_version),
-                    path_prefix: if full_owner_export {
-                        Vec::new()
-                    } else {
-                        vec![path_prefix.clone()]
-                    },
-                    // Compile in the complete active owner graph, then stage
-                    // only the selected body's full file/resource closure.
-                    // Unchanged descriptors and siblings keep their originals.
-                    files: if full_owner_export {
-                        bounded_source_paths.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    native_files: None,
-                    script_output: None,
-                    script_only: false,
-                    bulk: false,
-                    // One object: a bulk read of every Config row would cost more
-                    // than the handful of per-object queries it replaces.
-                    per_row: true,
-                    bcp_executable: None,
-                    base_free: false,
-                    verify: false,
+            let stage_args = MssqlStageSourceObjectsArgs {
+                server: args.server.clone(),
+                sql_user: args.sql_user.clone(),
+                sql_pwd: args.sql_pwd.clone(),
+                sql_pwd_env: args.sql_pwd_env.clone(),
+                trust_server_certificate: true,
+                database: args.database.clone(),
+                source_root: proposed_root.clone(),
+                sqlcmd: args.sqlcmd.clone(),
+                replace_config_save: true,
+                allow_non_lab: args.allow_non_lab,
+                batch_size: Some(1),
+                platform: None,
+                source_version: Some(args.source_version),
+                path_prefix: if full_owner_export {
+                    Vec::new()
+                } else {
+                    vec![path_prefix.clone()]
                 },
-                Some(main_read_sql(args)?),
-                Some(&compiler_source),
-            )?)?
+                // Compile in the complete active owner graph, then stage
+                // only the selected body's full file/resource closure.
+                // Unchanged descriptors and siblings keep their originals.
+                files: if full_owner_export {
+                    bounded_source_paths.clone()
+                } else {
+                    Vec::new()
+                },
+                native_files: None,
+                script_output: None,
+                script_only: false,
+                bulk: false,
+                // One object: a bulk read of every Config row would cost more
+                // than the handful of per-object queries it replaces.
+                per_row: true,
+                bcp_executable: None,
+                base_free: false,
+                verify: false,
+            };
+            let sql = main_read_sql(args)?;
+            let mut stage = if exact_configuration_module_online {
+                crate::mssql::stage_exact_configuration_module_source(
+                    &stage_args,
+                    sql,
+                    &compiler_source,
+                )?
+            } else {
+                crate::mssql::stage_source_objects_with_source(
+                    &stage_args,
+                    Some(sql),
+                    Some(&compiler_source),
+                )?
+            };
+            exact_stage = stage.exact_stage.take();
+            serde_json::to_value(stage)?
         };
-        Ok(staging)
+        Ok((staging, exact_stage))
     };
-    let staging = if let Some(session) = managed.as_deref_mut().filter(|_| !args.dry_run) {
-        session.stage_source(build_stage)?
-    } else {
-        build_stage()?
-    };
+    let (staging, exact_stage) =
+        if let Some(session) = managed.as_deref_mut().filter(|_| !args.dry_run) {
+            session.stage_source(build_stage)?
+        } else {
+            build_stage()?
+        };
     if args.dry_run && args.extension.is_none() {
         ensure_main_dry_run_stageable(&staging)?;
+    }
+    if exact_configuration_module_online && !args.dry_run && exact_stage.is_none() {
+        bail!("configuration module source publication has no exact stage receipt");
     }
     let staging_ms = staging_started.elapsed().as_millis();
 
@@ -562,6 +590,7 @@ fn apply_source_change_inner(
                 profile,
                 managed.as_deref_mut(),
                 original,
+                exact_stage.as_deref(),
             )
         } else if let Some(session) = managed.as_deref_mut() {
             crate::mssql::activate_staged_main_managed_verified(activation_args, profile, session)
@@ -604,6 +633,8 @@ fn apply_source_change_inner(
         Some(serde_json::to_value(activate_main(
             &MssqlActivateStagedMainArgs {
                 managed_worker: Default::default(),
+                managed_observe_thin_client: false,
+                retain_for_undo: false,
                 live_checkpoint: false,
                 live_compact_recovery: false,
                 platform_profile: args.platform_profile,
@@ -845,6 +876,13 @@ pub(crate) fn require_supported_main_source_cohort(
     require_supported_main_source_path(&selected, args.platform_profile)
 }
 
+fn is_exact_configuration_module_online(args: &MssqlApplySourceChangeArgs, selected: &str) -> bool {
+    args.mode == MssqlMainActivationModeArg::Online
+        && args.platform_profile
+            == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+        && crate::mssql_source_change::is_measured_configuration_module_source(selected)
+}
+
 fn require_supported_main_source_path(
     selected: &str,
     profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
@@ -855,8 +893,13 @@ fn require_supported_main_source_path(
         && (selected.ends_with("/Ext/Form.xml") || selected.ends_with("/Ext/Form/Module.bsl"));
     if !crate::mssql_source_change::measured_main_source_path(&selected) {
         bail!(
-            "main source path `{selected}` has no measured module/form/template owner-body cohort; nested forms and unmeasured roles require native lifetime evidence"
+            "main source path `{selected}` has no measured module/form/template owner-body cohort"
         );
+    }
+    if selected.starts_with("Ext/")
+        && profile != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+    {
+        bail!("configuration-level source modules require platform-8.3.27.2342");
     }
     if matches!(
         profile,
@@ -1098,6 +1141,9 @@ fn normalize_relative_path(path: &Path) -> Result<String> {
 }
 
 fn owner_prefix(selected: &str) -> Result<String> {
+    if selected.starts_with("Ext/") {
+        return Ok("Configuration".to_owned());
+    }
     if let Some((owner, _)) = selected.split_once("/Forms/") {
         if owner.is_empty() {
             bail!("managed form has no owner");
@@ -1132,7 +1178,7 @@ fn overlay_original_bodies(
     selected: &str,
 ) -> Result<()> {
     let paths = source_closure_from_inventory(original.baseline(), selected)?;
-    if selected.contains("/Templates/") {
+    if crate::mssql_source_change::is_template_source_path(selected) {
         let active = HeldSourceRoot::open_source_operation(active_root, selected)?;
         if paths != source_closure_from_inventory(active.baseline(), selected)? {
             bail!(
@@ -1244,7 +1290,7 @@ fn source_closure_from_inventory(
     inventory: &SourceInventory,
     selected: &str,
 ) -> Result<Vec<String>> {
-    if selected.contains("/Templates/") {
+    if crate::mssql_source_change::is_template_source_path(selected) {
         return crate::mssql_source_change::source_body_closure_paths(inventory, selected)
             .map_err(anyhow::Error::new);
     }
@@ -1294,15 +1340,13 @@ fn selected_storage_file_names_with_originals(
             .iter()
             .position(|part| part.eq_ignore_ascii_case("Ext"))
             .ok_or_else(|| anyhow!("selected source body has no Ext boundary: {source_path}"))?;
+        let mut owner_relative = components[..ext_index].iter().collect::<PathBuf>();
         if ext_index == 0 {
-            bail!("selected source body has no metadata owner: {source_path}");
+            owner_relative.push("Configuration.xml");
+        } else {
+            let owner_name = &components[ext_index - 1];
+            owner_relative.set_file_name(format!("{owner_name}.xml"));
         }
-        let owner_name = &components[ext_index - 1];
-        let mut owner_parts = components[..ext_index].to_vec();
-        *owner_parts
-            .last_mut()
-            .expect("Ext owner has a preceding component") = format!("{owner_name}.xml");
-        let owner_relative = owner_parts.iter().collect::<PathBuf>();
         let owner_path = source_root.join(&owner_relative);
         let owner_xml = match original {
             Some(original) => original.read_original_path(&owner_path)?.as_ref().clone(),
@@ -1316,31 +1360,39 @@ fn selected_storage_file_names_with_originals(
             let properties = crate::module_blob::parse_simple_metadata_xml_properties(&owner_xml)?;
             (properties.kind, properties.uuid)
         };
-        if family == "Configuration" {
-            bail!("bounded apply of configuration-level modules is not yet supported");
-        }
+        let body_owner = if ext_index == 0 {
+            anyhow::ensure!(
+                family == "Configuration",
+                "invalid configuration module owner"
+            );
+            crate::mssql::configuration_asset_owner_uuid_in_xml(std::str::from_utf8(&owner_xml)?)
+                .context("configuration module group is missing or ambiguous")?
+        } else {
+            owner_uuid.clone()
+        };
         let owner_relative_asset = components[ext_index..].join("/");
-        let suffix =
-            if family == "Template" && components.get(2).is_some_and(|part| part == "Templates") {
-                // The typed source closure already checked the native-measured
-                // parent/type pair, including HTML files below Ext/Template/.
-                ".0"
-            } else if matches!(
-                owner_relative_asset.as_str(),
-                "Ext/Form.xml" | "Ext/Form/Module.bsl"
-            ) && matches!(family.as_str(), "Form" | "CommonForm")
-            {
-                ".0"
-            } else {
-                registry
-                    .route_by_relative_path(&family, &owner_relative_asset)
-                    .ok_or_else(|| {
-                        anyhow!("no bounded storage route for {family}/{owner_relative_asset}")
-                    })?
-                    .suffix()
-            };
-        selected.insert(owner_uuid.clone());
-        selected.insert(format!("{owner_uuid}{suffix}"));
+        let suffix = if matches!(family.as_str(), "Template" | "CommonTemplate")
+            && crate::mssql_source_change::is_template_source_path(source_path)
+        {
+            // The typed source closure already checked the template kind,
+            // including HTML files below Ext/Template/.
+            ".0"
+        } else if matches!(
+            owner_relative_asset.as_str(),
+            "Ext/Form.xml" | "Ext/Form/Module.bsl"
+        ) && matches!(family.as_str(), "Form" | "CommonForm")
+        {
+            ".0"
+        } else {
+            registry
+                .route_by_relative_path(&family, &owner_relative_asset)
+                .ok_or_else(|| {
+                    anyhow!("no bounded storage route for {family}/{owner_relative_asset}")
+                })?
+                .suffix()
+        };
+        selected.insert(owner_uuid);
+        selected.insert(format!("{body_owner}{suffix}"));
         // A nested asset (`Kind/Name/Forms/Form/Ext/...`) is placed by its
         // top-level object, and the classifier requires that descriptor in the
         // active tree, so its own storage row belongs to the closure too.
@@ -1615,7 +1667,7 @@ fn preflight_main_publication(args: &MssqlApplySourceChangeArgs) -> Result<()> {
     let params_marker =
         crate::mssql::exactly_one_optional_marker("Params", fetch("Params", &marker_name)?)?;
     // The exclusive mode is carried out by the config apply where the built-in SQL client is there, and that
-    // apply folds the rows of online generations (#408 step 2); the script of every other route refuses them.
+    // apply folds the rows of online generations (#408 step 2). ONLINE and WORKER extend their history.
     let executor = crate::mssql_main_activation::MainActivationExecutor::for_mode(
         activation_mode(args.mode),
         matches!(sql.backend(), crate::sql::SqlBackend::Client(_)),
@@ -1823,6 +1875,98 @@ mod tests {
     use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 
     #[test]
+    fn both_main_commands_refuse_external_sql_before_ras_or_staging() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        let binding = Uuid::nil().to_string();
+        for mode in ["online", "live", "worker"] {
+            for command in ["mssql-apply-source-change", "mssql-activate-staged-main"] {
+                let mut argv = vec![
+                    "ibcmd-rs",
+                    command,
+                    "--platform-profile=platform-8.3.27.2214",
+                    "--database=transport-control",
+                    "--sqlcmd=unavailable-sqlcmd.exe",
+                    "--rac=unavailable-rac.exe",
+                    "--cluster-id",
+                    &binding,
+                    "--infobase-id",
+                    &binding,
+                    "--mode",
+                    mode,
+                    "--dry-run",
+                    "--allow-non-lab",
+                ];
+                if command == "mssql-apply-source-change" {
+                    argv.extend([
+                        "--source-root=unavailable-source-root",
+                        "--path=CommonModules/Example/Ext/Module.bsl",
+                    ]);
+                }
+                let error = match Cli::try_parse_from(argv).unwrap().command {
+                    Commands::MssqlApplySourceChange(args) => apply_source_change(&args).err(),
+                    Commands::MssqlActivateStagedMain(args) => {
+                        crate::mssql::activate_staged_main(&args).err()
+                    }
+                    _ => unreachable!(),
+                }
+                .expect("external tools are refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("require the built-in SQL client"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_module_source_admission_does_not_enable_general_2342_writes() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        for (mode, path, exact) in [
+            ("online", "Ext/ManagedApplicationModule.bsl", true),
+            ("online", "Ext/ExternalConnectionModule.bsl", true),
+            ("online", "Ext/SessionModule.bsl", false),
+            ("online", "CommonModules/Example/Ext/Module.bsl", false),
+            ("live", "Ext/ManagedApplicationModule.bsl", false),
+            ("worker", "Ext/ManagedApplicationModule.bsl", false),
+            ("exclusive", "Ext/ManagedApplicationModule.bsl", false),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ibcmd-rs",
+                "mssql-apply-source-change",
+                "--platform-profile=platform-8.3.27.2342",
+                "--database=transport-control",
+                "--source-root=unavailable-source-root",
+                "--sqlcmd=unavailable-sqlcmd.exe",
+                "--rac=unavailable-rac.exe",
+                "--cluster-id=00000000-0000-0000-0000-000000000000",
+                "--infobase-id=00000000-0000-0000-0000-000000000000",
+                "--mode",
+                mode,
+                "--path",
+                path,
+                "--dry-run",
+            ])
+            .unwrap();
+            let Commands::MssqlApplySourceChange(args) = cli.command else {
+                unreachable!()
+            };
+            let error = apply_source_change(&args).unwrap_err().to_string();
+            let expected = if exact {
+                "require the built-in SQL client"
+            } else {
+                "capability `mssql.main.write` is not declared"
+            };
+            assert!(error.contains(expected), "{mode} {path}: {error}");
+        }
+    }
+
+    #[test]
     fn measured_owner_routes_require_full_reference_export_and_keep_85_gate() {
         for path in [
             "Catalogs/Goods/Ext/ObjectModule.bsl",
@@ -1830,6 +1974,11 @@ mod tests {
             "Reports/Sales/Templates/Table/Ext/Template.xml",
             "DataProcessors/Chat/Templates/Page/Ext/Template/ru.html",
             "ExchangePlans/Sync/Templates/Text/Ext/Template.txt",
+            "CommonTemplates/Attachment/Ext/Template.bin",
+            "Catalogs/Goods/Forms/Card/Ext/Form.xml",
+            "InformationRegisters/Balance/Ext/RecordSetModule.bsl",
+            "Sequences/Balance/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
         ] {
             require_supported_main_source_path(
                 path,
@@ -1857,9 +2006,9 @@ mod tests {
             assert!(!requires_full_owner_export(path));
         }
         for path in [
-            "Catalogs/Goods/Forms/Card/Ext/Form.xml",
-            "InformationRegisters/Balance/Ext/RecordSetModule.bsl",
-            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
+            "FilterCriteria/Goods/Forms/Card/Ext/Form.xml",
+            "FilterCriteria/Goods/Ext/ManagerModule.bsl",
+            "Sequences/Balance/Ext/ObjectModule.bsl",
         ] {
             assert!(
                 require_supported_main_source_path(
@@ -2291,6 +2440,65 @@ mod tests {
         .unwrap();
         assert_eq!(selected, [OWNER.to_owned(), format!("{OWNER}.0")]);
     }
+    #[test]
+    fn configuration_source_module_routes_to_its_contained_group() {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Profile;
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-config-module-{}", Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir_all(root.join("Ext")).unwrap();
+        let group = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let descriptor = root.join("Configuration.xml");
+        let write_descriptor = |info| {
+            fs::write(
+                &descriptor,
+                format!(r#"<MetaDataObject xmlns:xr="urn:ibcmd:test"><Configuration uuid="{OWNER}"><InternalInfo>{info}</InternalInfo><Properties><Name>Test</Name></Properties></Configuration></MetaDataObject>"#),
+            )
+            .unwrap();
+        };
+        write_descriptor(format!(
+            "<xr:ContainedObject><xr:ClassId>{}</xr:ClassId><xr:ObjectId>{group}</xr:ObjectId></xr:ContainedObject>",
+            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID
+        ));
+        for (path, suffix) in [
+            ("Ext/ManagedApplicationModule.bsl", ".6"),
+            ("Ext/ExternalConnectionModule.bsl", ".5"),
+        ] {
+            fs::write(
+                root.join(path_from_slashes(path)),
+                "Procedure Test()\nEndProcedure\n",
+            )
+            .unwrap();
+            assert_eq!(owner_prefix(path).unwrap(), "Configuration");
+            require_supported_main_source_path(path, Profile::Platform8_3_27_2342).unwrap();
+            assert!(
+                require_supported_main_source_path(path, Profile::Platform8_3_27_2214).is_err()
+            );
+            let held = HeldSourceRoot::open_source_operation(&root, path).unwrap();
+            let mut expected = [OWNER.to_owned(), format!("{group}{suffix}")];
+            expected.sort();
+            assert_eq!(
+                selected_storage_file_names_with_originals(&root, &[path.to_owned()], Some(&held))
+                    .unwrap(),
+                expected
+            );
+        }
+        write_descriptor(String::new());
+        assert!(
+            selected_storage_file_names_for_source_paths(
+                &root,
+                &["Ext/ManagedApplicationModule.bsl".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            require_supported_main_source_path(
+                "Ext/SessionModule.bsl",
+                Profile::Platform8_3_27_2342
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn module_only_form_compile_removes_layout_from_the_temporary_tree() {
         let root = std::env::temp_dir().join(format!("ibcmd-rs-form-compile-{}", Uuid::new_v4()));

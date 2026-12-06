@@ -326,6 +326,14 @@ impl crate::module_blob::OriginalSourceTree for HeldSourceRoot {
         HeldSourceRoot::canonical_root(self)
     }
 
+    fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_> {
+        Box::new(
+            self.baseline
+                .files()
+                .map(|file| (file.path.as_str(), &file.sha256)),
+        )
+    }
+
     fn read_original_path(&self, path: &Path) -> anyhow::Result<Arc<Vec<u8>>> {
         HeldSourceRoot::read_original_path(self, path).map_err(|error| match error {
             SourceChangeError::SelectedBodyDoesNotExist(_) => {
@@ -875,6 +883,9 @@ fn candidate_retention_paths(selected: &str) -> BTreeSet<String> {
         paths.insert(windows_path_key(&format!(
             "{template_dir}/Ext/Template.txt"
         )));
+        paths.insert(windows_path_key(&format!(
+            "{template_dir}/Ext/Template.bin"
+        )));
         // A trailing slash denotes a retained resource subtree, not a file.
         paths.insert(windows_path_key(&format!("{template_dir}/Ext/Template/")));
     }
@@ -959,11 +970,14 @@ fn classify_supported_body(
     let parts = path.split('/').collect::<Vec<_>>();
     if let Some(template_dir) = measured_template_dir(&parts) {
         let descriptor = format!("{template_dir}.xml");
-        require_existing(
-            inventory,
-            &format!("{}/{}.xml", parts[0], parts[1]),
-            "top-level metadata owner descriptor",
-        )?;
+        let is_common = parts[0] == "CommonTemplates";
+        if !is_common {
+            require_existing(
+                inventory,
+                &format!("{}/{}.xml", parts[0], parts[1]),
+                "top-level metadata owner descriptor",
+            )?;
+        }
         require_existing(inventory, &descriptor, "template descriptor")?;
         let file = inventory
             .file(&descriptor)?
@@ -973,28 +987,32 @@ fn classify_supported_body(
             .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(descriptor.clone()))?;
         let properties = crate::module_blob::parse_simple_metadata_xml_properties(xml)
             .map_err(|error| SourceChangeError::Io(error.to_string()))?;
+        use crate::compiler::bodies::template::TemplateKind;
         let kind = crate::module_blob::parse_template_type_from_xml(xml)
-            .map_err(|error| SourceChangeError::Io(error.to_string()))?;
-        let expected = match parts[0] {
-            "Reports" => "SpreadsheetDocument",
-            "DataProcessors" => "HTMLDocument",
-            "ExchangePlans" => "TextDocument",
-            _ => unreachable!("measured_template_dir restricts parent kinds"),
+            .map_err(|error| SourceChangeError::Io(error.to_string()))?
+            .and_then(|kind| TemplateKind::parse(&kind).ok())
+            .ok_or_else(|| SourceChangeError::UnsupportedSourcePath(path.to_owned()))?;
+        let measured_pair = match parts[0] {
+            "CommonTemplates" => true,
+            "Reports" => kind == TemplateKind::SpreadsheetDocument,
+            "DataProcessors" => kind == TemplateKind::HtmlDocument,
+            "ExchangePlans" => kind == TemplateKind::TextDocument,
+            "Catalogs" => kind == TemplateKind::DataCompositionSchema,
+            _ => false,
         };
-        if properties.kind != "Template" || kind.as_deref() != Some(expected) {
+        let descriptor_kind = if is_common {
+            "CommonTemplate"
+        } else {
+            "Template"
+        };
+        if properties.kind != descriptor_kind || !measured_pair {
             return Err(SourceChangeError::UnsupportedSourcePath(path.to_owned()));
         }
-        let body = format!(
-            "{template_dir}/Ext/Template.{}",
-            if expected == "TextDocument" {
-                "txt"
-            } else {
-                "xml"
-            }
-        );
+        let body = format!("{template_dir}/Ext/{}", kind.source_file());
         require_existing(inventory, &body, "template body")?;
-        let mut source_paths = vec![inventory.file(&body)?.unwrap().path.clone()];
-        if expected == "HTMLDocument" {
+        let body_file = inventory.file(&body)?.expect("required body exists");
+        let mut source_paths = vec![body_file.path.clone()];
+        if kind == TemplateKind::HtmlDocument {
             let prefix = windows_path_key(&format!("{template_dir}/Ext/Template/"));
             source_paths.extend(
                 inventory
@@ -1002,6 +1020,30 @@ fn classify_supported_body(
                     .filter(|file| windows_path_key(file.path()).starts_with(&prefix))
                     .map(|file| file.path.clone()),
             );
+        }
+        if kind == TemplateKind::DataCompositionSchema {
+            let bytes = body_file
+                .verified_bytes()
+                .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(body.clone()))?;
+            let xml = std::str::from_utf8(bytes)
+                .map_err(|error| SourceChangeError::Io(format!("{body}: {error}")))?;
+            let has_companion =
+                ibcmd_compiler::compiler::bodies::dcs_2_21::has_absolute_png_companion(xml)
+                    .map_err(|error| SourceChangeError::Io(format!("{body}: {error:#}")))?;
+            if has_companion {
+                let picture = format!(
+                    "{template_dir}/Ext/Template/{}",
+                    ibcmd_schema::DCS_PICTURE_PNG_FILE
+                );
+                require_existing(inventory, &picture, "DCS picture companion")?;
+                source_paths.push(
+                    inventory
+                        .file(&picture)?
+                        .expect("required companion exists")
+                        .path
+                        .clone(),
+                );
+            }
         }
         if !source_paths
             .iter()
@@ -1073,36 +1115,75 @@ fn classify_supported_body(
     })
 }
 
-/// Closed source projection of the three parent/type pairs measured by the
-/// native C1 control. Other template kinds and nested forms remain unmeasured.
 fn measured_template_dir(parts: &[&str]) -> Option<String> {
-    (parts.len() >= 6
-        && matches!(parts[0], "Reports" | "DataProcessors" | "ExchangePlans")
-        && parts[2] == "Templates"
-        && parts[4] == "Ext"
-        && (parts.len() == 6 && matches!(parts[5], "Template.xml" | "Template.txt")
-            || parts.len() >= 7 && parts[5] == "Template"))
-        .then(|| parts[..4].join("/"))
+    let owner_len = match parts {
+        ["CommonTemplates", _, "Ext", ..] => 2,
+        [
+            "Reports" | "DataProcessors" | "ExchangePlans" | "Catalogs",
+            _,
+            "Templates",
+            _,
+            "Ext",
+            ..,
+        ] => 4,
+        _ => return None,
+    };
+    match &parts[owner_len + 1..] {
+        ["Template.xml" | "Template.txt" | "Template.bin"] | ["Template", _, ..] => {
+            Some(parts[..owner_len].join("/"))
+        }
+        _ => None,
+    }
 }
 
-/// Source paths whose owner/body layouts have native lifetime evidence on
-/// 8.3.27.2214. This is an early route check, not ownership or codec admission.
+pub(crate) fn is_template_source_path(path: &str) -> bool {
+    measured_template_dir(&path.split('/').collect::<Vec<_>>()).is_some()
+}
+
+pub(crate) fn is_measured_configuration_module_source(path: &str) -> bool {
+    matches!(
+        path,
+        "Ext/ManagedApplicationModule.bsl" | "Ext/ExternalConnectionModule.bsl"
+    )
+}
+
+/// Source paths whose owner/body layouts have native publication evidence.
+/// This is an early route check, not ownership or codec admission.
 pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let parts = path.split('/').collect::<Vec<_>>();
     if measured_template_dir(&parts).is_some() {
         return true;
     }
-    if managed_form_dir_len(&parts) == Some(2) {
-        return true;
+    if let Some(len) = managed_form_dir_len(&parts) {
+        return len == 2 || !matches!(parts[0], "Enums" | "FilterCriteria");
     }
     let Some((owner, file)) = generic_module_owner(&parts) else {
         return false;
     };
+    if owner.is_empty() {
+        return is_measured_configuration_module_source(path);
+    }
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file == "RecordSetModule.bsl";
+    }
     let [collection, _] = owner else {
         return false;
     };
     match file {
-        "Module.bsl" => *collection == "CommonModules",
+        "Module.bsl" => matches!(
+            *collection,
+            "CommonModules" | "HTTPServices" | "WebServices"
+        ),
+        "ValueManagerModule.bsl" => *collection == "Constants",
+        "RecordSetModule.bsl" => matches!(
+            *collection,
+            "InformationRegisters"
+                | "AccumulationRegisters"
+                | "AccountingRegisters"
+                | "CalculationRegisters"
+                | "Sequences"
+        ),
+        "CommandModule.bsl" => *collection == "CommonCommands",
         "ObjectModule.bsl" => matches!(
             *collection,
             "Catalogs"
@@ -1134,6 +1215,8 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
                 | "DocumentJournals"
                 | "InformationRegisters"
                 | "AccumulationRegisters"
+                | "AccountingRegisters"
+                | "CalculationRegisters"
         ),
         _ => false,
     }
@@ -1236,6 +1319,9 @@ fn module_owner_is_supported(owner: &[&str], file_name: &str) -> bool {
                 | "ManagedApplicationModule.bsl"
                 | "SessionModule.bsl"
         );
+    }
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file_name == "RecordSetModule.bsl";
     }
     let (collection, is_top_level_owner, is_owned_command) = match owner {
         [collection, _name] => (Some(*collection), true, false),
@@ -1681,7 +1767,7 @@ fn paths_equal_windows(left: &Path, right: &Path) -> bool {
 // Physical roots follow the host's path rules, independently of the Windows
 // names used to match metadata in an inventory. Case folding on Unix could
 // accept an ancestor link redirected to a different, case-distinct directory.
-fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         paths_equal_windows(left, right)
@@ -2057,11 +2143,25 @@ mod tests {
         }
         assert_eq!(roles, 26);
         for selected in [
+            "Constants/Owner/Ext/ValueManagerModule.bsl",
+            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Owner/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/RecordSetModule.bsl",
+            "Sequences/Owner/Ext/RecordSetModule.bsl",
+            "HTTPServices/Owner/Ext/Module.bsl",
+            "WebServices/Owner/Ext/Module.bsl",
+            "CommonCommands/Run/Ext/CommandModule.bsl",
+            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
+        ] {
+            assert!(measured_main_source_path(selected), "{selected}");
+        }
+        for selected in [
             "Constants/Owner/Ext/ObjectModule.bsl",
             "FilterCriteria/Owner/Ext/ManagerModule.bsl",
-            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
-            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
-            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/ManagerModule.bsl",
+            "FilterCriteria/Owner/Forms/Card/Ext/Form.xml",
             "CommonModules/X/Extra/Ext/Module.bsl",
         ] {
             assert!(!measured_main_source_path(selected), "{selected}");
@@ -2114,6 +2214,7 @@ mod tests {
             ("Reports", "SpreadsheetDocument", "xml"),
             ("ExchangePlans", "TextDocument", "txt"),
             ("DataProcessors", "HTMLDocument", "xml"),
+            ("Catalogs", "DataCompositionSchema", "xml"),
         ] {
             let old = if suffix == "xml" {
                 "<document><value>old</value></document>"
@@ -2165,6 +2266,84 @@ mod tests {
                 Err(SourceChangeError::UnsupportedSourcePath(_))
             ));
         }
+    }
+
+    #[test]
+    fn dcs_png_is_an_existing_member_of_the_template_source_closure() {
+        let body = "Catalogs/Owner/Templates/Main/Ext/Template.xml";
+        let picture = format!(
+            "Catalogs/Owner/Templates/Main/Ext/Template/{}",
+            ibcmd_schema::DCS_PICTURE_PNG_FILE
+        );
+        let absolute = ibcmd_schema::dcs_absolute_picture_xml(
+            "dcscor:value",
+            "d2p1",
+            ibcmd_schema::dcs_picture_values::READABLE_NAMESPACE,
+        );
+        let xml = format!(
+            "<document xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n{absolute}</document>"
+        );
+        let tree = |xml: &str, png: Option<&str>| {
+            let inventory =
+                template_inventory("Catalogs", "DataCompositionSchema", xml, "", "owner");
+            let mut files: Vec<_> = inventory.files().cloned().collect();
+            files.extend(png.map(|contents| file(&picture, contents)));
+            SourceInventory::from_files(files).unwrap()
+        };
+        let active = tree(&xml, Some("old picture"));
+        let proposed = tree(&xml, Some("new picture"));
+        for selected in [body, picture.as_str()] {
+            assert_eq!(
+                source_body_closure_paths(&active, selected).unwrap(),
+                [body, &picture]
+            );
+            let plan = classify_source_change(
+                &active,
+                &proposed,
+                selected,
+                ActivationTarget::Main,
+                ActivationMode::Online,
+            )
+            .unwrap();
+            assert_eq!(plan.changed_paths(), &[picture.clone()]);
+            assert_eq!(plan.verified_sources().len(), 2);
+        }
+        let missing = tree(&xml, None);
+        assert!(matches!(
+            source_body_closure_paths(&missing, body),
+            Err(SourceChangeError::MissingRequiredPeer { path, .. }) if path == picture
+        ));
+        let unrelated = tree("<document>value.png</document>", Some("unrelated"));
+        assert_eq!(source_body_closure_paths(&unrelated, body).unwrap(), [body]);
+        assert!(source_body_closure_paths(&unrelated, &picture).is_err());
+    }
+
+    #[test]
+    fn common_template_type_binds_the_existing_source_extension() {
+        let body = "CommonTemplates/Main/Ext/Template.bin";
+        let inventory = |kind, bytes| {
+            SourceInventory::from_files(vec![
+                file("CommonTemplates/Main.xml", &format!(
+                    "<MetaDataObject><CommonTemplate uuid=\"00000000-0000-4000-8000-000000000001\"><Properties><Name>Main</Name><TemplateType>{kind}</TemplateType></Properties></CommonTemplate></MetaDataObject>"
+                )),
+                file(body, bytes),
+            ])
+            .unwrap()
+        };
+        let old = inventory("BinaryData", "before");
+        let new = inventory("BinaryData", "after");
+        assert_eq!(source_body_closure_paths(&old, body).unwrap(), [body]);
+        let plan = classify_source_change(
+            &old,
+            &new,
+            body,
+            ActivationTarget::Main,
+            ActivationMode::Online,
+        )
+        .unwrap();
+        assert_eq!(plan.changed_paths(), &[body]);
+        let unmeasured = inventory("ActiveDocument", "after");
+        assert!(source_body_closure_paths(&unmeasured, body).is_err());
     }
 
     #[test]

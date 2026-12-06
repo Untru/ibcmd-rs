@@ -197,6 +197,7 @@ pub(crate) fn plan_stage(
                     },
                     source_root,
                     tree: crate::mssql::TreeFiles::Unlisted,
+                    original: None,
                     removed: &[],
                     path_prefix: &[],
                     source_version: Some(source_version),
