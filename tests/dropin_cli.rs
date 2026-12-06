@@ -547,6 +547,73 @@ fn import_reports_a_missing_tree_in_the_platforms_words() {
 }
 
 #[test]
+fn named_extension_report_cannot_alias_or_create_the_source_destination() {
+    let root = TempDir::new("extension-report-custody");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let destination = root.path().join("out");
+    let destination_arg = destination.to_str().unwrap();
+    let invoke = |report: &Path| {
+        let flag = format!("--report={}", report.display());
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "--extension=Missing",
+            &absent_db,
+            &flag,
+            destination_arg,
+        ])
+    };
+    let inside = destination.join("Configuration.xml");
+    let output = invoke(&inside);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(text(&output.stderr).contains("extension export report overlaps"));
+    assert!(
+        !destination.exists(),
+        "failure report created a partial source tree"
+    );
+
+    fs::create_dir(&destination).unwrap();
+    let sentinel = b"existing destination sentinel";
+    fs::write(&inside, sentinel).unwrap();
+    assert_eq!(invoke(&inside).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    fs::create_dir(root.path().join("other")).unwrap();
+    let normalized_alias = root.path().join("other/../out/Configuration.xml");
+    assert_eq!(invoke(&normalized_alias).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    #[cfg(windows)]
+    {
+        let case_alias = root.path().join("OUT/configuration.xml");
+        assert_eq!(invoke(&case_alias).status.code(), Some(FAILED));
+        assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    }
+    #[cfg(unix)]
+    {
+        let linked = root.path().join("link");
+        std::os::unix::fs::symlink(&destination, &linked).unwrap();
+        assert_eq!(
+            invoke(&linked.join("Configuration.xml")).status.code(),
+            Some(FAILED)
+        );
+        assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    }
+    // A hard link to an existing source file is not a symbolic link. The
+    // named protected route must never truncate an existing report target.
+    let existing_report = root.path().join("old-report.json");
+    fs::hard_link(&inside, &existing_report).unwrap();
+    assert_eq!(invoke(&existing_report).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+
+    // A genuinely separate new report remains available, even on refusal.
+    let separate = root.path().join("reports/result.json");
+    assert_eq!(invoke(&separate).status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+}
+
+#[test]
 fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
     // served: it starts, and stops at the connection (a user without a
     // password never reaches the server); no file is written
