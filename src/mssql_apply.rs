@@ -95,7 +95,7 @@ fn apply_source_change_inner(
         && normalize_relative_path(&args.source_path)
             .is_ok_and(|selected| is_exact_configuration_module_online(args, &selected));
     if args.extension.is_some() {
-        args.platform_profile.require_extension_write_supported()?;
+        crate::mssql_extension_load::extension_activation_mode(args.platform_profile, args.mode)?;
     } else if exact_configuration_module_online {
         args.platform_profile
             .require_online_configuration_module_source_supported()?;
@@ -126,14 +126,6 @@ fn apply_source_change_inner(
     if !args.dry_run && !args.allow_non_lab {
         bail!("--allow-non-lab acknowledgement is required for source activation");
     }
-    if args.extension.is_some()
-        && matches!(
-            args.mode,
-            MssqlMainActivationModeArg::Live | MssqlMainActivationModeArg::Worker
-        )
-    {
-        bail!("live/worker activation is not supported for extensions; use online or exclusive");
-    }
     let verification_options =
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -154,6 +146,11 @@ fn apply_source_change_inner(
         session.verify_target_profile(args.platform_profile, verification_options)?
     } else if exact_configuration_module_online {
         crate::mssql_platform_profile::verify_mssql_native_profile_for_configuration_module_source(
+            args.platform_profile,
+            verification_options,
+        )?
+    } else if args.extension.is_some() {
+        crate::mssql_platform_profile::verify_mssql_native_profile_for_extension_write(
             args.platform_profile,
             verification_options,
         )?

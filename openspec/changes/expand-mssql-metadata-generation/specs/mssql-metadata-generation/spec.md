@@ -24,6 +24,18 @@ role, and active and staged body layouts are proven.
 - **WHEN** source apply prepares the existing module
 - **THEN** the module is bound to the same group in the held source and active database, and a missing or different group refuses before staging
 
+#### Scenario: An existing extension form gets a new body on 8.3.27.2342
+
+- **GIVEN** active and staged CAS manifests with storage format 80327 and a local native RAS registration bound to the target SQL database
+- **WHEN** a compatible extension body is published in ONLINE mode
+- **THEN** the extension registry advances to the new CAS root and existing sessions retain their loaded generation
+
+#### Scenario: An extension target or format differs from the measured protocol
+
+- **GIVEN** exact 8.3.27.2342 and a different physical registration, an unmeasured publishing mode, or an unsupported active or staged extension storage format
+- **WHEN** extension publication is requested
+- **THEN** the command refuses before publication
+
 ### Requirement: Shared measured stage budget
 
 The activation planner SHALL enforce a measured maximum staged row count and

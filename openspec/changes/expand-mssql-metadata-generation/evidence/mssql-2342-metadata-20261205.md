@@ -486,6 +486,32 @@ The twin comparison receipt SHA-256 is
 The HASP client receipt SHA-256 is
 `d83e00ebc7f5c8de53dfc75a7157eec54317a28c8dcb5912747829599ed285c2`.
 
+A second client run retained title B across two consecutive ONLINE
+publications. The same HASP RAC session read B on all 92 polls, with 44
+after the second publication. A second HASP client read C on all 47 polls
+and stayed connected across the second publication. A third HASP client
+read D on all three polls while the other two clients continued reading
+their own generations. The second publication recorded the first CAS root
+as its preimage. All three clients exited normally. The repeated receipt
+SHA-256 is
+`0446909c88ba17bc21e8ad45aa8429b8bdfd996dbc932b32dad81f701cb0ff0f`.
+
+The final profile requires a local native RAS registration physically bound
+to the SQL target. It admits ONLINE publication and checks format 80327 on
+both the active and staged CAS manifests. In the follow-up run, the same
+endpoint and infobase UUID with a different SQL database refused at
+registration verification. EXCLUSIVE refused at mode admission. Complete
+physical inventories of both databases were unchanged after the refusals.
+
+The correct registration passed physical verification in the source,
+staging and publication reports. The command published 44 staged rows.
+The same HASP RAC session read D on all 66 polls, including 34 after
+publication. The fresh HASP client read E on all three polls. The clients
+exited normally and an independent port read found zero private listeners.
+The release binary and receipt SHA-256 values are
+`9e9267cac8ba2fc60ccc8d8e8b997244449e73bbc75de93b24be4af3360c2daf`
+and `51134fe3e4b7afd767186b5b63e734557b20ed1a84bb7f75c19827dcf5f3ea43`.
+
 ## Offline CF boundary on 8.3.27.2342
 
 The native 8.3.27.2342 and public candidate CF load commands loaded the same

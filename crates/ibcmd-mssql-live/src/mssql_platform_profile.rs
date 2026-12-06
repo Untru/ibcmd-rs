@@ -296,23 +296,59 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
+    options
+        .infobase_user
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-user")?;
+    options
+        .infobase_pwd
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-pwd")?;
+    verify_local_physical_registration(claimed, options)
+}
+
+/// Exact 2342 extension writes need the physical SQL target from the local registration.
+pub fn verify_mssql_native_profile_for_extension_write(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
+    if claimed == MssqlNativePlatformProfile::Platform8_3_27_2342 {
+        verify_local_physical_registration(claimed, options)
+    } else {
+        verify_mssql_native_profile(claimed, options)
+    }
+}
+
+fn verify_local_physical_registration(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
     let local_port = options
         .ras_endpoint
         .rsplit_once(':')
         .filter(|(host, _)| matches!(*host, "localhost" | "127.0.0.1" | "[::1]"))
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .filter(|port| *port != 0)
-        .context("configuration module publication requires a local RAS endpoint")?;
-    let user = options
-        .infobase_user
-        .filter(|value| !value.is_empty())
-        .context("configuration module publication requires --infobase-user")?;
-    let password = options
-        .infobase_pwd
-        .filter(|value| !value.is_empty())
-        .context("configuration module publication requires --infobase-pwd")?;
+        .context("physical registration verification requires a local RAS endpoint")?;
     let cluster_id = options.cluster_id.context("missing --cluster-id")?;
     let infobase_id = options.infobase_id.context("missing --infobase-id")?;
+    let mut registration_args = vec![
+        "infobase".to_owned(),
+        "info".to_owned(),
+        format!("--cluster={cluster_id}"),
+        format!("--infobase={infobase_id}"),
+    ];
+    match (options.infobase_user, options.infobase_pwd) {
+        (None, None) => {}
+        (Some(user), Some(password)) if !user.is_empty() && !password.is_empty() => {
+            registration_args.extend([
+                format!("--infobase-user={user}"),
+                format!("--infobase-pwd={password}"),
+            ]);
+        }
+        _ => bail!("supply both --infobase-user and --infobase-pwd for physical registration"),
+    }
+    registration_args.push(options.ras_endpoint.to_owned());
     let verified = (|| -> Result<_> {
         let local = read_local_configuration_source_ras(options.rac, local_port)?;
         let build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
@@ -327,7 +363,7 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
         )?;
         let servers = parse_rac_blocks(&servers);
         let [server] = servers.as_slice() else {
-            bail!("configuration module publication requires a single local cluster server");
+            bail!("physical registration verification requires a single local cluster server");
         };
         if !server
             .get("agent-host")
@@ -335,24 +371,13 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
             || server.get("agent-port").and_then(|p| p.parse::<u16>().ok())
                 != Some(local.agent_port)
         {
-            bail!("configuration module publication has a different cluster agent");
+            bail!("physical registration verification found a different cluster agent");
         }
-        let registration = run_rac_bounded(
-            options.rac,
-            [
-                "infobase".to_owned(),
-                "info".to_owned(),
-                format!("--cluster={cluster_id}"),
-                format!("--infobase={infobase_id}"),
-                format!("--infobase-user={user}"),
-                format!("--infobase-pwd={password}"),
-                options.ras_endpoint.to_owned(),
-            ],
-        )?;
+        let registration = run_rac_bounded(options.rac, registration_args)?;
         require_infobase_summary(&registration, infobase_id)?;
         let records = parse_rac_blocks(&registration);
         let [record] = records.as_slice() else {
-            bail!("configuration module source publication requires one physical registration");
+            bail!("expected one physical infobase registration");
         };
         require_registered_database(
             &records,
@@ -363,10 +388,10 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
         if record.get("db-server").map(String::as_str) != Some(options.server)
             || record.get("db-name").map(String::as_str) != Some(options.database)
         {
-            bail!("configuration module source publication requires an exact physical SQL target");
+            bail!("infobase registration does not name the exact physical SQL target");
         }
         if read_local_configuration_source_ras(options.rac, local_port)? != local {
-            bail!("configuration module publication lost its local RAS registration");
+            bail!("the local RAS registration changed during verification");
         }
         verify_probe(
             claimed,
@@ -384,7 +409,11 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
             "{}",
             redact_managed_secrets(
                 &format!("{error:#}"),
-                &[user, password, options.sql_pwd.unwrap_or_default()]
+                &[
+                    options.infobase_user.unwrap_or_default(),
+                    options.infobase_pwd.unwrap_or_default(),
+                    options.sql_pwd.unwrap_or_default(),
+                ]
             )
         )
     })
@@ -447,7 +476,7 @@ $agent=Listener $agentPort 'ragent.exe'
     let output =
         bounded_output(&mut command).context("could not inspect the local RAS listeners")?;
     if !output.status.success() {
-        bail!("configuration module publication requires a verified local RAS and ragent");
+        bail!("physical registration verification requires a local RAS and ragent");
     }
     let local: LocalConfigurationSourceRas =
         serde_json::from_str(&output.stdout).context("invalid local native RAS observation")?;
@@ -462,7 +491,7 @@ $agent=Listener $agentPort 'ragent.exe'
         (&local.agent_path, "ragent.exe"),
     ] {
         if observed.canonicalize()? != directory.join(expected).canonicalize()? {
-            bail!("configuration module publication requires RAS and ragent from the RAC build");
+            bail!("physical registration verification requires RAS and ragent from the RAC build");
         }
     }
     Ok(local)
