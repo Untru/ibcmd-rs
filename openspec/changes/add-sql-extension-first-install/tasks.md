@@ -9,6 +9,7 @@
 - [x] Independently verify runtime applicability of original and updated own CFE packages on the three exact licensed servers: 9/9 in-memory checks including retained controls, explicit InfoBase scope, no persistent installation.
 - [x] Seed and independently re-read existing main-configuration control records on all three disposable SQL targets, retaining their reference UUIDs before first installation; this does not replace extension-owned update records.
 - [ ] Reuse the existing descriptor factory and complete CFE/CAS proposal, verify exact profile and all required initial registry/service fields with evidence.
+  [First physical namespace allocation](evidence/first-namespace-allocation.md) is a reusable prerequisite already consumed by the measured registered-extension storage transition; it does not admit a new registry row.
 - [ ] Implement guarded first registry/manifest publication, with atomic rollback and no modification of unrelated/opaque licensing state.
 - [ ] Implement and expose first-install command, with explicit error before writes when exact profile or lifecycle evidence is absent.
 - [ ] Proven live first install by ibcmd-rs only for 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529; repeated install safely refuses.

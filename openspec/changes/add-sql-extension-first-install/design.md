@@ -23,6 +23,15 @@ applicability question only. The first persistent registry/service lifecycle,
 including first structural publication and exact write admission on 1529,
 remains a separate requirement; do not infer it from applicability.
 
+For the first physical namespace, reuse the shared additive allocation model
+only after admitting the complete physical DBNames census. The increment is
+consumed by the existing measured MSSQL transition from a registered,
+code-only extension to owned storage: main and shared system rows are
+mandatory, every other captured names row must be complete, the counter must
+cover each retained mapping, and a newly allocated identity cannot be reused
+from another ledger. The existing active-metadata and exact-profile checks
+remain prerequisites. This is not the first registration of an extension.
+
 Acceptance uses the generated Coverage main tree and CovCombined 1.2.0.7, then
 Version 1.2.0.8 with new own catalog/register and added document attribute.
 Verify actual stored IDs, references, values, data types, metadata, inactive
