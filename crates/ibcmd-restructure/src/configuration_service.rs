@@ -620,6 +620,7 @@ mod tests {
             row(4).replace("\"b\"", "\"A\""),
             row(4).replace("\"b\"", "\"absent\""),
             format!("{}junk", row(4)),
+            row(4).replacen(ID, NIL_UUID, 1),
         ] {
             assert!(
                 convert_cf_versions_for_database(bad.as_bytes(), &names, FRESH).is_err(),

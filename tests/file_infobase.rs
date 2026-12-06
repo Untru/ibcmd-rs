@@ -2670,6 +2670,7 @@ fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_un
     let root = parse_root_plain(&inflate_complete_row(&entries["root"]).unwrap()).unwrap();
     for fault in [
         "unknown-counter",
+        "nil-generation",
         "missing-body",
         "case-collision",
         "non-main",
@@ -2682,6 +2683,11 @@ fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_un
             "unknown-counter" => {
                 let mut wrong = tree.clone();
                 wrong.as_list_mut().unwrap()[1] = Brace::atom(original_count - 1);
+                corrupted.insert("versions".into(), pack(&serialize_row(&wrong)));
+            }
+            "nil-generation" => {
+                let mut wrong = tree.clone();
+                wrong.as_list_mut().unwrap()[3] = Brace::atom(NIL_UUID);
                 corrupted.insert("versions".into(), pack(&serialize_row(&wrong)));
             }
             "missing-body" => {
@@ -2801,6 +2807,21 @@ fn ordinary_cf_load_refuses_matched_unfinished_archive_rows_and_keeps_preimages(
         );
         assert_eq!(fs::read(&bad).unwrap(), bytes);
     }
+    // An archive with an otherwise complete map must not write a differently
+    // spelled name onto the target's already-existing logical identity.
+    let mut changed = entries.clone();
+    let owner = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    let bytes = changed.remove(owner).unwrap();
+    changed.insert(owner.to_ascii_uppercase(), bytes);
+    let (bad, bytes) = write("case-alias.cf", &changed);
+    let result = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+    assert!(
+        !result.status.success(),
+        "cross-table case alias was staged"
+    );
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+    assert_eq!(fs::read(&bad).unwrap(), bytes);
     // Canonical archived deleted is measured by config save; it is not a
     // metadata asset and must be replaced by a list for this destination.
     let mut canonical = entries;
