@@ -28,6 +28,26 @@ completes archive intake before writing its bulk stage. Keep the strict normal
 database versions parser unchanged. Do not synthesize service caches or
 admit new first-publication or extension states in this load increment.
 
+An ordinary archive may carry the canonical archived `deleted` removal
+list (discarded and recomputed for this destination), but a matching
+versions entry does not authorize unfinished or dynamic platform operation
+rows. Reject case aliases of the removal marker as well as any unfinished
+marker/suffix or dynamic alias before conversion.
+
+The load's final publication gate is part of the operation's cancellation
+boundary. Use the File writer's guarded verified-candidate callback, not
+only a check before copying/writing. For PostgreSQL use the existing
+transaction ownership marker, complete locked snapshot, measured ConfigSave
+admission, exact command and COPY receipts, actual postimage and precommit
+cancellation. For SQL Server use dedicated local temporary stage rows and
+the existing transaction/receipt owner; parameterized transfer to the
+private session does not create a persistent tempdb table or scratch files.
+Rebind the complete preimage (including the Config names used for `deleted`),
+check only measured ordinary target layout, verify all actual prepared and
+retained records, then check cancellation before the explicit COMMIT. An
+unsupported client cannot execute any of that work. Script-only extraction
+retains its separate bounded renderer/artefact contract.
+
 The existing native measurements are historical evidence; re-run only
 small retained and synthetic fixtures with the candidate and no platform
 tool, including both measured profile exports, exact non-service packed

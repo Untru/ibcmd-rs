@@ -1933,6 +1933,83 @@ fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_un
 }
 
 #[test]
+fn ordinary_cf_load_refuses_matched_unfinished_archive_rows_and_keeps_preimages() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = scratch("ordinary-cf-unfinished-markers");
+    // The target already has a published configuration and a previous
+    // prepared stage/backup. A matching versions entry is not proof of an
+    // ordinary archive when the row is unfinished platform operation state.
+    let db = infobase(&dir, "tiny");
+    let archive = fixtures().join("tiny.cf");
+    ok(&load_cf_without_native(&dir, &db, &archive, "8.5.1.1529"));
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    let (version, entries) = packed_cf_rows(&archive);
+    let write = |name: &str, rows: &BTreeMap<String, Vec<u8>>| {
+        let path = dir.join(name);
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            version,
+            rows.iter()
+                .map(|(name, data)| Format15Element::named(name, Some(data.clone())))
+                .collect(),
+        ))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    for marker in [
+        "commit",
+        "dynamicCommit",
+        "dbStruFinal",
+        "convertPhase",
+        "erase_save",
+        "6d1c2a0e-1cd0-4f00-9a00-000000000001.new",
+        "DynamicallyUpdated",
+        "x_dynupdate_x",
+        "Deleted",
+    ] {
+        let mut changed = entries.clone();
+        changed.insert(marker.into(), ibcmd_module_blob::deflate_raw(b"0").unwrap());
+        let map = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &entries["versions"],
+            &[marker.into()],
+            false,
+        )
+        .unwrap();
+        changed.insert("versions".into(), map.blob);
+        let (bad, bytes) = write("bad.cf", &changed);
+        let result = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+        assert!(
+            !result.status.success(),
+            "matched unfinished archive {marker} was staged: {result:?}"
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before, "{marker}");
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            backup,
+            "{marker}"
+        );
+        assert_eq!(fs::read(&bad).unwrap(), bytes);
+    }
+    // Canonical archived deleted is measured by config save; it is not a
+    // metadata asset and must be replaced by a list for this destination.
+    let mut canonical = entries;
+    canonical.insert(
+        "deleted".into(),
+        ibcmd_module_blob::deflate_raw(b"1,\"absent-from-target\",0").unwrap(),
+    );
+    let (valid, _) = write("ordinary-with-deleted.cf", &canonical);
+    ok(&load_cf_without_native(&dir, &db, &valid, "8.5.1.1529"));
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    let deleted = rows.iter().find(|row| row.file_name == "deleted").unwrap();
+    assert_eq!(
+        ibcmd_restructure::configuration_service::inflate_complete_row(&deleted.binary).unwrap(),
+        b"\xef\xbb\xbf0"
+    );
+}
+
+#[test]
 fn ordinary_cf_load_accepts_complete_high_compression_source() {
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
     let dir = scratch("high-compression-cf-source");

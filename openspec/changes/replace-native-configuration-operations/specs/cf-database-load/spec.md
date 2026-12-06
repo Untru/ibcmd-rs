@@ -55,3 +55,21 @@ versions readers SHALL retain strict count validation.
 - **WHEN** config load validates it
 - **THEN** the existing configuration, stage and backup are unchanged and
   no native or alternative backend operation is invoked
+
+#### Scenario: Unfinished or dynamic archive state
+
+- **GIVEN** a CF containing an unfinished-operation row, dynamic marker
+  or alias, or noncanonical case spelling of the archived removal marker,
+  even if its versions entry matches the physical inventory
+- **WHEN** ordinary database load validates the source
+- **THEN** it refuses before staging and preserves the complete destination
+  and prior backup.
+
+#### Scenario: Cancellation or uncertain receipt at the actual stage publication
+
+- **GIVEN** a complete prepared stage with a held destination preimage
+- **WHEN** cancellation, physical postimage verification or an exact SQL
+  transaction completion check fails during publication
+- **THEN** the operation does not report a successful stage; a precommit
+  refusal preserves the original stage and all retained data, and an
+  uncertain commit receipt is not a claim of rollback.

@@ -222,6 +222,16 @@ pub(crate) fn load_cf(
     config: &ConnectionConfig,
     input: &Path,
 ) -> Result<InfobaseConfigImportReport> {
+    load_cf_with_check(config, input, &mut || {
+        crate::cancel::check().map_err(Into::into)
+    })
+}
+
+fn load_cf_with_check(
+    config: &ConnectionConfig,
+    input: &Path,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<InfobaseConfigImportReport> {
     let data_file = config
         .file_infobase
         .as_deref()
@@ -233,7 +243,7 @@ pub(crate) fn load_cf(
             .map_err(|err| anyhow!("{err}"))?,
         input,
     )?;
-    crate::cancel::check()?;
+    check()?;
     let written = session
         .replace("CONFIGSAVE", &stage.rows)
         .map_err(|err| anyhow!("{err}"))
@@ -472,6 +482,60 @@ fn tree_configuration_uuid(source_root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cf_load_cancelled_at_final_file_gate_preserves_previous_image_and_backup() {
+        use std::io::Read as _;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+        let scratch = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+            "ibcmd-cf-final-file-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        fs::create_dir(&*scratch).unwrap();
+        let path = scratch.join("1Cv8.1CD");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture.join("tiny.1CD.gz")).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+        let config = ConnectionConfig {
+            dbms: "File".into(),
+            db_server: String::new(),
+            db_name: String::new(),
+            db_user: None,
+            db_pwd: None,
+            password_source: None,
+            native_config: None,
+            format: crate::cli::InfobaseConfigFormat::Xml,
+            legacy_adapter: crate::adapters::mssql_legacy::MssqlLegacyAdapter::from_legacy_selector(
+                crate::cli::InfobaseConfigSourceVersion::V2_21,
+            ),
+            xml_version_given: true,
+            file_infobase: Some(path.clone()),
+            postgres_snapshot: None,
+        };
+        let cf = fixture.join("tiny.cf");
+        load_cf(&config, &cf).unwrap();
+        let before = fs::read(&path).unwrap();
+        let backup = ibcmd_filedb::backup_file(&path);
+        let old_backup = fs::read(&backup).unwrap();
+        let mut checks = 0;
+        let error = load_cf_with_check(&config, &cf, &mut || {
+            checks += 1;
+            // First: after plan; second: writer before work; third: verified
+            // private generation immediately before publication.
+            if checks == 3 {
+                return Err(ibcmd_cancel::Cancelled.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(checks, 3);
+        assert!(ibcmd_cancel::is_cancelled(&error), "{error:#}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), old_backup);
+        assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 2);
+    }
 
     #[test]
     fn long_rows_are_split_like_the_platform_splits_them() {
