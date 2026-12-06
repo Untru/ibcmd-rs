@@ -4791,8 +4791,7 @@ struct ConfigurationRootEnvelope<'a> {
     footer: ConfigurationRootFooter,
 }
 
-fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnvelope<'_>> {
-    let root = split_1c_braced_fields(text.trim_start(), 0)?;
+fn parse_configuration_root_identity(root: &[&str]) -> Option<String> {
     if root.first()?.trim() != "2" {
         return None;
     }
@@ -4800,7 +4799,19 @@ fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnve
     if identity_fields.len() != 1 {
         return None;
     }
-    let identity = parse_non_zero_uuid(identity_fields.first()?.trim())?;
+    parse_non_zero_uuid(identity_fields.first()?.trim())
+}
+
+/// The outer Configuration UUID only. The CFE graph check binds it before
+/// attempting to decode the object's section layouts and footer.
+pub(super) fn configuration_root_envelope_identity(text: &str) -> Option<String> {
+    let root = split_1c_braced_fields(text.trim_start(), 0)?;
+    parse_configuration_root_identity(&root)
+}
+
+fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnvelope<'_>> {
+    let root = split_1c_braced_fields(text.trim_start(), 0)?;
+    let identity = parse_configuration_root_identity(&root)?;
     let section_count = root.get(2)?.trim().parse::<usize>().ok()?;
     if section_count == 0 || section_count.checked_add(4)? != root.len() {
         return None;

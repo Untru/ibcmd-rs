@@ -826,7 +826,9 @@ fn decode_utf16_hex(value: &str) -> std::result::Result<String, ExtensionRegistr
     String::from_utf16(&units).map_err(|_| ExtensionRegistryDecodeError::InvalidHex)
 }
 
-fn decode_hex(value: &str) -> std::result::Result<Vec<u8>, ExtensionRegistryDecodeError> {
+pub(crate) fn decode_hex(
+    value: &str,
+) -> std::result::Result<Vec<u8>, ExtensionRegistryDecodeError> {
     if !value.len().is_multiple_of(2) {
         return Err(ExtensionRegistryDecodeError::InvalidHex);
     }

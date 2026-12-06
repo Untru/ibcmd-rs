@@ -167,6 +167,8 @@ pub enum Commands {
     MssqlLoadConfig(MssqlLoadConfigArgs),
     /// List configuration extensions directly from the SQL Server registry.
     MssqlExtensionList(MssqlExtensionListArgs),
+    /// Check a proposed first extension installation; never stage or publish SQL.
+    MssqlExtensionFirstInstallCheck(MssqlExtensionFirstInstallCheckArgs),
     /// Export one or all configuration extensions directly from SQL Server CAS.
     MssqlDumpExtension(MssqlDumpExtensionArgs),
     /// Compile and stage one or all configuration extensions in ConfigCASSave.
@@ -1779,6 +1781,51 @@ pub struct MssqlExtensionListArgs {
     /// Output representation.
     #[arg(long, value_enum, default_value_t = MssqlExtensionListFormat::Table)]
     pub format: MssqlExtensionListFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct MssqlExtensionFirstInstallCheckArgs {
+    /// An exact bundled platform profile with evidence for read-only SQL checks.
+    #[arg(long)]
+    pub platform_profile: String,
+    /// Inspect this standalone extension package (optionally verify its source).
+    #[arg(long, required_unless_present = "source_dir")]
+    pub cfe: Option<PathBuf>,
+    /// Compile source with ibcmd-rs, or compare with --cfe using the strict
+    /// source equivalence gate (only explicitly evidenced XML normalizations).
+    #[arg(long, required_unless_present = "cfe")]
+    pub source_dir: Option<PathBuf>,
+    /// Lookup-only XML tree of the main configuration for adopted/base references.
+    #[arg(long, requires = "source_dir")]
+    pub base_source: Option<PathBuf>,
+    /// Also observe the live registry and independent SQL/RAS fingerprints.
+    #[arg(long, requires_all = ["cluster_id", "infobase_id"])]
+    pub database: Option<String>,
+    /// Check a proposed registry UUID (distinct from the configuration UUID).
+    #[arg(long, requires_all = ["database", "source_dir"])]
+    pub proposed_registry_id: Option<String>,
+    /// RAS client used only for read-only exact-build diagnostics.
+    #[arg(long, default_value = "rac")]
+    pub rac: PathBuf,
+    #[arg(long, default_value = "localhost:1545")]
+    pub ras_endpoint: String,
+    #[arg(long, requires = "database")]
+    pub cluster_id: Option<Uuid>,
+    #[arg(long, requires = "database")]
+    pub infobase_id: Option<Uuid>,
+    /// Optional alternative SQL client for read-only queries.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
+    #[arg(long, default_value = "localhost")]
+    pub server: String,
+    #[arg(long)]
+    pub sql_user: Option<String>,
+    #[arg(long)]
+    pub sql_pwd: Option<String>,
+    #[arg(long, default_value = "IBCMD_DB_PSW")]
+    pub sql_pwd_env: String,
+    #[arg(long)]
+    pub sqlcmd_trust_cert: bool,
 }
 
 /// Which stored image of an extension `mssql-dump-extension` reads.
@@ -6451,6 +6498,56 @@ mod tests {
         assert_eq!(args.sql_user.as_deref(), Some("sa"));
         assert_eq!(args.sql_pwd_env, "TEST_SQL_PASSWORD");
         assert_eq!(args.format, MssqlExtensionListFormat::Json);
+    }
+
+    #[test]
+    fn parses_read_only_extension_first_install_check() {
+        let cli = Cli::try_parse_from([
+            "ibcmd-rs",
+            "mssql-extension-first-install-check",
+            "--platform-profile",
+            "platform-8.3.27.2214",
+            "--cfe",
+            "extension.cfe",
+            "--source-dir",
+            "src",
+        ])
+        .unwrap();
+        let Commands::MssqlExtensionFirstInstallCheck(args) = cli.command else {
+            panic!("expected first-install diagnostic");
+        };
+        assert_eq!(
+            args.cfe.as_deref(),
+            Some(std::path::Path::new("extension.cfe"))
+        );
+        assert_eq!(
+            args.source_dir.as_deref(),
+            Some(std::path::Path::new("src"))
+        );
+        assert!(args.database.is_none());
+        let base = [
+            "ibcmd-rs",
+            "mssql-extension-first-install-check",
+            "--platform-profile",
+            "platform-8.3.27.2214",
+        ];
+        for extra in [
+            vec![],
+            vec!["--cfe", "extension.cfe", "--database", "lab"],
+            vec![
+                "--cfe",
+                "extension.cfe",
+                "--proposed-registry-id",
+                "00000000-0000-4000-8000-000000000001",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(extra)).is_err());
+        }
+        // The diagnostic is incapable of accepting a mutation flag.
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--source-dir", "src", "--apply"]))
+                .is_err()
+        );
     }
 
     #[test]

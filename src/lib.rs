@@ -55,6 +55,7 @@ pub mod mssql_dump;
 pub mod mssql_effective_row;
 pub mod mssql_extension_activation;
 pub mod mssql_extension_export;
+pub mod mssql_extension_first_install_check;
 pub mod mssql_extension_load;
 pub mod mssql_extension_restructure;
 pub mod mssql_extension_stage;
