@@ -162,14 +162,45 @@ fn require_held_snapshot(connection: &PgConnection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HeldCommand {
+    Set,
+    LockTable,
+    Select,
+}
+
+impl HeldCommand {
+    fn completed(self, tags: &[String], rows: u64) -> bool {
+        match self {
+            Self::Set => rows == 0 && tags == ["SET"],
+            Self::LockTable => rows == 0 && tags == ["LOCK TABLE"],
+            Self::Select => tags == [format!("SELECT {rows}")],
+        }
+    }
+}
+
 fn held_query(
     connection: &mut PgConnection,
+    command: HeldCommand,
     statement: &str,
     each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
 ) -> Result<()> {
     require_held_snapshot(connection)?;
-    connection.query(statement, each)?;
-    require_held_snapshot(connection)
+    let mut rows = 0u64;
+    let tags = connection.query_with_tags(statement, &mut |row| {
+        rows = rows
+            .checked_add(1)
+            .context("PostgreSQL configuration query row count overflow")?;
+        each(row)
+    })?;
+    require_held_snapshot(connection)?;
+    // Every statement here is one known command. ReadyForQuery describes
+    // the transaction state, not completion of the command or its row set.
+    ensure!(
+        command.completed(&tags, rows),
+        "PostgreSQL configuration query completion not confirmed ({command:?}, {rows} delivered rows)"
+    );
+    Ok(())
 }
 
 /// Shared admission for the main configuration readers. Called inside a
@@ -181,10 +212,16 @@ pub(super) fn protect_configuration_reads(
 ) -> Result<()> {
     held_query(
         connection,
+        HeldCommand::Set,
         "SET LOCAL search_path=pg_catalog,public",
         &mut |_| Ok(()),
     )?;
-    held_query(connection, "SET LOCAL row_security=off", &mut |_| Ok(()))?;
+    held_query(
+        connection,
+        HeldCommand::Set,
+        "SET LOCAL row_security=off",
+        &mut |_| Ok(()),
+    )?;
     let (tables, count, oids) = if stored_only {
         ("public.config", 1, "('public.config'::regclass)")
     } else {
@@ -198,12 +235,14 @@ pub(super) fn protect_configuration_reads(
     // concurrent TRUNCATE. Hold the selected relations before inspecting them.
     held_query(
         connection,
+        HeldCommand::LockTable,
         &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
         &mut |_| Ok(()),
     )?;
     let mut ordinary = None;
     held_query(
         connection,
+        HeldCommand::Select,
         &format!(
             "SELECT count(*)={count} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN {oids} OR inhrelid IN {oids}) FROM pg_catalog.pg_class WHERE oid IN {oids} AND relkind='r' AND NOT relrowsecurity"
         ),
@@ -249,6 +288,7 @@ fn read_published(
     let mut saved_names = BTreeSet::new();
     held_query(
         connection,
+        HeldCommand::Select,
         "SELECT DISTINCT filename::text FROM ONLY public.configsave",
         &mut |row| {
             saved_names.insert(text(&row, 0)?);
@@ -266,6 +306,7 @@ fn read_table(connection: &mut PgConnection, table: &str) -> Result<BTreeMap<Str
     let mut rows = Vec::new();
     held_query(
         connection,
+        HeldCommand::Select,
         &format!(
             "SELECT filename::text, partno, encode(binarydata, 'hex') FROM ONLY public.{table}"
         ),
@@ -524,12 +565,19 @@ mod tests {
         )
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Completion {
         Normal,
         BeginIdle,
         ConfigReadIdle,
         CommitRolledBack,
+        SetMissing,
+        SecondSetMismatch,
+        LockMismatch,
+        CatalogCountMismatch,
+        ConfigCountMismatch,
+        SavedCensusMissing,
+        SavedPartsCountMismatch,
     }
 
     fn capture_with_completion(
@@ -606,7 +654,38 @@ mod tests {
                         ),
                         _ => (b"SELECT 1\0", b"T"),
                     };
-                    message(&mut stream, b'C', tag);
+                    let receipt = match (completion, query.as_str()) {
+                        (Completion::SetMissing, "SET LOCAL search_path=pg_catalog,public") => None,
+                        (Completion::SecondSetMismatch, "SET LOCAL row_security=off") => {
+                            Some(b"SELECT 0\0".as_slice())
+                        }
+                        (Completion::LockMismatch, query) if query.starts_with("LOCK TABLE ") => {
+                            Some(b"SET\0".as_slice())
+                        }
+                        (Completion::CatalogCountMismatch, query)
+                            if query.starts_with("SELECT count(*)=") =>
+                        {
+                            Some(b"SELECT 0\0".as_slice())
+                        }
+                        (Completion::ConfigCountMismatch, _) if config_read => {
+                            Some(b"SELECT 1\0".as_slice())
+                        }
+                        (Completion::SavedCensusMissing, query)
+                            if query.starts_with("SELECT DISTINCT") =>
+                        {
+                            None
+                        }
+                        (Completion::SavedPartsCountMismatch, query)
+                            if query.starts_with("SELECT filename")
+                                && query.ends_with("FROM ONLY public.configsave") =>
+                        {
+                            Some(b"SELECT 0\0".as_slice())
+                        }
+                        _ => Some(tag),
+                    };
+                    if let Some(tag) = receipt {
+                        message(&mut stream, b'C', tag);
+                    }
                     message(&mut stream, b'Z', status);
                 }
                 queries.push(query);
@@ -775,5 +854,62 @@ mod tests {
             assert!(!ok, "ROLLBACK completion cannot certify an inventory");
             assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
         }
+    }
+
+    fn assert_statement_receipt_refused(completion: Completion, query_index: usize) {
+        let (ok, queries) = capture_with_completion(false, false, true, false, true, completion);
+        assert!(!ok, "{completion:?} must not certify an inventory");
+        assert_eq!(
+            queries.len(),
+            query_index + 2,
+            "{completion:?}: {queries:?}"
+        );
+        assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_first_set_completion() {
+        assert_statement_receipt_refused(Completion::SetMissing, 1);
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_second_set_completion() {
+        assert_statement_receipt_refused(Completion::SecondSetMismatch, 2);
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_lock_completion() {
+        assert_statement_receipt_refused(Completion::LockMismatch, 3);
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_complete_catalog_read() {
+        assert_statement_receipt_refused(Completion::CatalogCountMismatch, 4);
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_complete_active_read() {
+        assert_statement_receipt_refused(Completion::ConfigCountMismatch, 5);
+        let (ok, queries) = capture_with_completion(
+            true,
+            false,
+            false,
+            true,
+            true,
+            Completion::ConfigCountMismatch,
+        );
+        assert!(!ok, "stored-only save must reject an unconfirmed read");
+        assert_eq!(queries.len(), 7);
+        assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_complete_saved_census() {
+        assert_statement_receipt_refused(Completion::SavedCensusMissing, 6);
+    }
+
+    #[test]
+    fn postgres_statement_receipt_requires_complete_saved_read() {
+        assert_statement_receipt_refused(Completion::SavedPartsCountMismatch, 7);
     }
 }

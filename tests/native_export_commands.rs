@@ -1392,7 +1392,21 @@ fn postgres_wire_query_with_admission(
     args: &[OsString],
     ordinary_tables: bool,
 ) -> (Output, Vec<Vec<String>>) {
-    postgres_wire_query_with_completion(case, rows, saved, args, ordinary_tables, true)
+    postgres_wire_query_with_completion(
+        case,
+        rows,
+        saved,
+        args,
+        ordinary_tables,
+        QueryReceipt::Complete,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryReceipt {
+    Complete,
+    CommitRolledBack,
+    ActiveCountMismatch,
 }
 
 fn postgres_wire_query_with_completion(
@@ -1401,7 +1415,7 @@ fn postgres_wire_query_with_completion(
     saved: &[ibcmd_filedb::ConfigRow],
     args: &[OsString],
     ordinary_tables: bool,
-    commit_confirmed: bool,
+    receipt: QueryReceipt,
 ) -> (Output, Vec<Vec<String>>) {
     use std::{
         io::{ErrorKind, Write},
@@ -1435,7 +1449,7 @@ fn postgres_wire_query_with_completion(
         rows: &[ibcmd_filedb::ConfigRow],
         saved: &[ibcmd_filedb::ConfigRow],
         ordinary_tables: bool,
-        commit_confirmed: bool,
+        receipt: QueryReceipt,
     ) -> Vec<String> {
         stream.set_nonblocking(false).unwrap();
         stream
@@ -1514,10 +1528,16 @@ fn postgres_wire_query_with_completion(
             }
             let (tag, status) = match query.as_str() {
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => ("BEGIN".into(), b"T"),
-                "COMMIT" if commit_confirmed => ("COMMIT".into(), b"I"),
+                "COMMIT" if receipt != QueryReceipt::CommitRolledBack => ("COMMIT".into(), b"I"),
                 "COMMIT" | "ROLLBACK" => ("ROLLBACK".into(), b"I"),
                 _ if query.starts_with("SET LOCAL ") => ("SET".into(), b"T"),
                 _ if query.starts_with("LOCK TABLE ") => ("LOCK TABLE".into(), b"T"),
+                _ if receipt == QueryReceipt::ActiveCountMismatch
+                    && query.starts_with("SELECT filename::text, partno, encode(binarydata")
+                    && query.ends_with("FROM ONLY public.config") =>
+                {
+                    (format!("SELECT {}", result_rows + 1), b"T")
+                }
                 _ => (format!("SELECT {result_rows}"), b"T"),
             };
             message(&mut stream, b'C', format!("{tag}\0").as_bytes());
@@ -1538,13 +1558,9 @@ fn postgres_wire_query_with_completion(
         let mut sessions = Vec::new();
         loop {
             match listener.accept() {
-                Ok((stream, _)) => sessions.push(session(
-                    stream,
-                    &rows,
-                    &saved,
-                    ordinary_tables,
-                    commit_confirmed,
-                )),
+                Ok((stream, _)) => {
+                    sessions.push(session(stream, &rows, &saved, ordinary_tables, receipt))
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if finished.load(Ordering::SeqCst) {
                         break;
@@ -1617,8 +1633,16 @@ fn postgres_query_routes_preserve_output_when_snapshot_completion_is_unconfirmed
     drop(source);
     let reference = fixture().join("tiny-xml/ConfigDumpInfo.xml");
 
-    for explicit in [false, true] {
-        let case = root.join(if explicit { "explicit" } else { "implicit" });
+    for (receipt, explicit) in [
+        (QueryReceipt::CommitRolledBack, false),
+        (QueryReceipt::CommitRolledBack, true),
+        (QueryReceipt::ActiveCountMismatch, false),
+        (QueryReceipt::ActiveCountMismatch, true),
+    ] {
+        let case = root.join(format!(
+            "{receipt:?}-{}",
+            if explicit { "explicit" } else { "implicit" }
+        ));
         fs::create_dir(&case).unwrap();
         let info = case.join("info");
         fs::create_dir(&info).unwrap();
@@ -1644,7 +1668,7 @@ fn postgres_query_routes_preserve_output_when_snapshot_completion_is_unconfirmed
                 args.push("--platform=8.5.1.1529".into());
             }
             let (output, sessions) =
-                postgres_wire_query_with_completion(&case, &rows, &saved, &args, true, false);
+                postgres_wire_query_with_completion(&case, &rows, &saved, &args, true, receipt);
             assert_eq!(
                 output.status.code(),
                 Some(FAILED),
@@ -1660,11 +1684,24 @@ fn postgres_query_routes_preserve_output_when_snapshot_completion_is_unconfirmed
                 "{stdout}"
             );
             let diagnostic = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                diagnostic.contains("PostgreSQL configuration snapshot completion not confirmed"),
-                "{diagnostic}"
-            );
-            assert_postgres_query_snapshot(&sessions);
+            if receipt == QueryReceipt::CommitRolledBack {
+                assert!(
+                    diagnostic
+                        .contains("PostgreSQL configuration snapshot completion not confirmed"),
+                    "{diagnostic}"
+                );
+                assert_postgres_query_snapshot(&sessions);
+            } else {
+                assert!(
+                    diagnostic.contains("PostgreSQL configuration query completion not confirmed"),
+                    "{diagnostic}"
+                );
+                assert_eq!(sessions.len(), 1);
+                let queries = &sessions[0];
+                assert_eq!(queries.len(), 7, "{queries:?}");
+                assert!(queries[5].ends_with("FROM ONLY public.config"));
+                assert_eq!(queries[6], "ROLLBACK");
+            }
             assert_eq!(
                 fs::read(info.join("ConfigDumpInfo.xml")).unwrap(),
                 b"previous inventory"

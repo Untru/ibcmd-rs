@@ -22,7 +22,11 @@ effective inventory has no compatibility root; retain the same empty snapshot
 and use the shared default format, while nonempty missing-root data still fails.
 
 Require an exact BEGIN completion in transaction before the protection and
-row queries, and confirm the held transaction around each query. A successful
+row queries, and confirm the held transaction around each query. Each
+protection statement must have its one expected SET or LOCK TABLE completion
+and no result rows. Each SELECT must have exactly one SELECT completion whose
+row count equals the delivered rows; a held transaction alone does not prove
+that a statement completed or that its rows were complete. A successful
 read is exposed to the export or compatibility probe only after the exact
 COMMIT completion and idle transaction state. A ROLLBACK completion is not
 COMMIT, even without an error response. Refuse an unconfirmed read or

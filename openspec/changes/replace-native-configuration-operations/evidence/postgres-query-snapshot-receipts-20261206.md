@@ -64,6 +64,49 @@ adjacent repeat/verification steps. No actual SQL database was created and
 no platform executable was run. This is scoped offline evidence, not a new
 native parity measurement or full local merge gate.
 
+## Second review: statement completion receipts
+
+The first increment checked transaction boundaries and status but still
+discarded the completion tags for statements within the held transaction.
+Require exactly one `SET` or `LOCK TABLE` tag with no delivered rows for
+each protection statement and one `SELECT n` tag matching the number of
+delivered rows for each catalog and part read. The expected tags follow
+the [PostgreSQL command-tag definitions](https://doxygen.postgresql.org/cmdtaglist_8h_source.html)
+and [CommandComplete message format](https://www.postgresql.org/docs/16/protocol-message-formats.html).
+A nonmatching or absent receipt prevents an inventory and rolls back the
+held transaction; the stored-only route retains the same protection rules.
+
+Base `d7c06cbef9957f995a8a53f90d34025bbe9dd99a`, with the new component tests
+applied before the implementation:
+
+```text
+cargo test --locked --offline -p ibcmd-dump --lib postgres_statement_receipt_requires -- --test-threads=1
+```
+
+RED: 0 passed, 7 failed on the inventory-certification assertions (missing
+first SET tag, wrong second SET tag, wrong LOCK tag, mismatching catalog and
+active-part SELECT counts, missing saved-census tag, mismatching saved-part
+count). Each control checks that the rejected statement is the last read,
+followed by rollback. The active-part mismatch also covers stored-only save.
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --offline -p ibcmd-dump --lib mssql_dump::postgres_infobase::tests -- --test-threads=1` | 22 passed, 0 failed |
+| `cargo test --locked --offline -p ibcmd-rs --test integration native_export_commands::postgres_ --no-default-features -- --test-threads=1` | 7 passed, 0 failed |
+| `cargo fmt --all --check` | pass |
+| `tools/validate-physical-adapter-policy.ps1` | pass, unchanged baseline |
+| `git diff --check` | pass |
+
+The public CLI negative regression now covers twelve controls: both an
+unconfirmed commit and an unconfirmed active-parts read, on each query route
+with explicit and implicit runtime selection. It preserves the prior
+destinations and donor bytes and confirms that an unconfirmed read triggers
+rollback before any later catalog or stage reads. These runs used the same
+single pinned fixture include, a separate owned build target, and empty
+per-run temp roots removed after completion. No native tools, actual database
+writes, additional runtime inference or selected-object rules are involved.
+Full local CI and integrated independent verification are separate gates.
+
 ## Open acceptance boundary
 
 The earlier frozen 107/108 native query comparison remains authoritative for
