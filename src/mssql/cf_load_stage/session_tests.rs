@@ -26,6 +26,46 @@ enum Case {
     ActiveAlias,
     DynamicParams,
     UnsettledSchema,
+    OffsetZero,
+    OffsetOther,
+    OffsetMissing,
+    OffsetDuplicate,
+    OffsetMalformed,
+    OffsetOverflow,
+    OffsetLayout,
+    OffsetChangedBeforeWrite,
+    OffsetChangedAfterWrite,
+    ClockMissing,
+    ClockMismatch,
+}
+
+impl Case {
+    fn offset(self) -> i64 {
+        match self {
+            Self::OffsetZero => 0,
+            Self::OffsetOther => 123,
+            Self::OffsetOverflow => i64::MAX,
+            _ => 2000,
+        }
+    }
+
+    fn offsets(self, written: bool) -> Vec<SqlValue> {
+        match self {
+            Self::OffsetMissing => vec![],
+            Self::OffsetDuplicate => vec![int(2000), int(2000)],
+            Self::OffsetMalformed => vec![SqlValue::Null],
+            Self::OffsetChangedAfterWrite if written => vec![int(0)],
+            _ => vec![int(self.offset())],
+        }
+    }
+
+    fn clock(self) -> &'static str {
+        match self {
+            Self::OffsetZero => "2026-01-01T00:00:00",
+            Self::OffsetOther => "2149-01-01T00:00:00",
+            _ => CLOCK,
+        }
+    }
 }
 fn stored(name: &str, bytes: &[u8]) -> StoredRow {
     let clock = StoredTimestamp::SqlServer(CLOCK.into());
@@ -148,7 +188,7 @@ fn read(
     }
     bail!("unexpected CF snapshot observation")
 }
-struct Session(ConfigurationSnapshot);
+struct Session(ConfigurationSnapshot, Vec<SqlValue>, Vec<SqlValue>);
 impl SqlSession for Session {
     fn read_rows(
         &mut self,
@@ -156,6 +196,17 @@ impl SqlSession for Session {
         _: &[SqlParam<'_>],
         each: &mut dyn FnMut(SqlRow) -> Result<()>,
     ) -> Result<()> {
+        if query == YEAR_OFFSET_SELECT || query == STAGE_CLOCK_SELECT {
+            let values = if query == YEAR_OFFSET_SELECT {
+                &self.1
+            } else {
+                &self.2
+            };
+            for value in values {
+                each(sqlrow(vec![value.clone()]))?;
+            }
+            return Ok(());
+        }
         read(&self.0, query, each)
     }
 }
@@ -190,11 +241,22 @@ impl SqlClient for Client {
             .find("CF core relation identity changed")
             .expect("identity after locks");
         assert!(first < lock && lock < recheck);
+        assert!(
+            work.contains("CF stage requires visible ordinary _YearOffset layout")
+                && work.contains("FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK)")
+        );
         assert!(!work.contains("DELETE FROM") && !work.contains("INSERT INTO dbo."));
-        if matches!(self.case, Case::NonordinaryRelation | Case::ChangedIdentity) {
+        if matches!(
+            self.case,
+            Case::NonordinaryRelation | Case::ChangedIdentity | Case::OffsetLayout
+        ) {
             bail!("synthetic catalog refusal")
         }
-        observe(&mut Session(self.source.clone()))?;
+        observe(&mut Session(
+            self.source.clone(),
+            self.case.offsets(false),
+            vec![],
+        ))?;
         Ok(SqlCommitReceipt {
             session_id: 1,
             database_id: 2,
@@ -253,11 +315,25 @@ impl SqlClient for Client {
         assert!(work.contains(&format!("IF ROWCOUNT_BIG()<>{}", self.source.staged.len())));
         assert!(work.contains(&format!("IF ROWCOUNT_BIG()<>{}", stage.rows.len())));
         assert!(work.contains("Creation<>@cf_stamp OR Modified<>@cf_stamp"));
+        let guard = work.find("_YearOffset changed since planning").unwrap();
+        let stamp = work
+            .find(&format!(
+                "DATEADD(year,{},SYSUTCDATETIME())",
+                self.case.offset()
+            ))
+            .unwrap();
+        let deletion = work.find("DELETE FROM dbo.ConfigSave").unwrap();
+        assert!(guard < stamp && stamp < deletion);
+        assert!(work.contains(&format!(
+            "FROM dbo._YearOffset WHERE Offset={}",
+            self.case.offset()
+        )));
+        assert!(work.contains("CF stage clock receipt differs"));
         assert!(
             !work.contains("DELETE FROM dbo.Config;") && !work.contains("DELETE FROM dbo.Params")
         );
         assert!(!work.contains("tempdb.dbo."));
-        if self.case == Case::Layout {
+        if matches!(self.case, Case::Layout | Case::OffsetChangedBeforeWrite) {
             bail!("simulated layout refusal before DML");
         }
         let mut actual = self.source.clone();
@@ -274,6 +350,13 @@ impl SqlClient for Client {
                 panic!("expected typed stage params")
             };
             let mut row = stored(name, bytes);
+            let row_clock = if self.case == Case::ClockMismatch {
+                StoredTimestamp::SqlServer("4026-01-02T00:00:00".into())
+            } else {
+                StoredTimestamp::SqlServer(self.case.clock().into())
+            };
+            row.creation = row_clock.clone();
+            row.modified = row_clock;
             row.data_size = u64::try_from(*size)?;
             row.part = u32::try_from(*part)?;
             if self.case == Case::DeletedDrift && *name == "deleted" {
@@ -287,7 +370,12 @@ impl SqlClient for Client {
         if self.case == Case::RetainedDrift {
             actual.params[0].attributes ^= 1;
         }
-        let mut session = Session(actual);
+        let clocks = if self.case == Case::ClockMissing {
+            vec![]
+        } else {
+            vec![text(self.case.clock())]
+        };
+        let mut session = Session(actual, self.case.offsets(true), clocks);
         observe(&mut session)?;
         self.late.store(true, Ordering::SeqCst);
         check()?; // real dedicated adapter checks again after held state observation
@@ -297,6 +385,125 @@ impl SqlClient for Client {
             database_id: 2,
         })
     }
+}
+
+#[test]
+fn stage_clock_uses_the_held_typed_year_offset_and_requires_the_exact_receipt() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    for case in [
+        Case::OffsetZero,
+        Case::OffsetOther,
+        Case::OffsetMissing,
+        Case::OffsetDuplicate,
+        Case::OffsetMalformed,
+        Case::OffsetOverflow,
+        Case::OffsetLayout,
+        Case::OffsetChangedBeforeWrite,
+        Case::OffsetChangedAfterWrite,
+        Case::ClockMissing,
+        Case::ClockMismatch,
+    ] {
+        let rows = cf_load_rows(&input).unwrap();
+        let source = fixture(&rows);
+        let client = Client {
+            source: source.clone(),
+            case,
+            durable: Mutex::new(source.clone()),
+            late: AtomicBool::new(false),
+            used: AtomicBool::new(false),
+        };
+        let result = load_with_client(&client, "synthetic", rows, &mut || Ok(()));
+        let durable = client.durable.lock().unwrap();
+        if matches!(case, Case::OffsetZero | Case::OffsetOther) {
+            result.unwrap();
+            let clock = StoredTimestamp::SqlServer(case.clock().into());
+            assert!(
+                durable
+                    .staged
+                    .iter()
+                    .all(|row| row.creation == clock && row.modified == clock)
+            );
+            assert_ne!(durable.staged, source.staged);
+        } else {
+            assert!(result.is_err(), "{case:?} must refuse");
+            assert_eq!(*durable, source, "{case:?} changed the durable preimage");
+        }
+        assert_eq!(
+            client.used.load(Ordering::SeqCst),
+            !matches!(
+                case,
+                Case::OffsetMissing
+                    | Case::OffsetDuplicate
+                    | Case::OffsetMalformed
+                    | Case::OffsetOverflow
+                    | Case::OffsetLayout
+            )
+        );
+    }
+}
+
+#[test]
+fn selected_planner_refusal_cannot_start_a_durable_stage() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    let rows = cf_load_rows(&input).unwrap();
+    let source = fixture(&rows);
+    let client = Client {
+        source: source.clone(),
+        case: Case::Valid,
+        durable: Mutex::new(source.clone()),
+        late: AtomicBool::new(false),
+        used: AtomicBool::new(false),
+    };
+    let result = stage_with_client::<()>(
+        &client,
+        "synthetic",
+        |held| {
+            assert_eq!(held, &source);
+            bail!("selected stage cannot replace an existing preparation")
+        },
+        &mut || Ok(()),
+        &mut || Ok(()),
+    );
+    assert!(result.is_err());
+    assert!(!client.used.load(Ordering::SeqCst));
+    assert_eq!(*client.durable.lock().unwrap(), source);
+}
+
+#[test]
+fn late_selected_source_custody_refusal_rolls_back_complete_stage() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    let rows = cf_load_rows(&input).unwrap();
+    let source = fixture(&rows);
+    let client = Client {
+        source: source.clone(),
+        case: Case::Valid,
+        durable: Mutex::new(source.clone()),
+        late: AtomicBool::new(false),
+        used: AtomicBool::new(false),
+    };
+    let entries = rows
+        .into_iter()
+        .map(|row| (row.file_name, row.blob))
+        .collect();
+    let mut receipts = 0;
+    let result = stage_with_client(
+        &client,
+        "synthetic",
+        |held| crate::file_infobase::plan_cf_stage_entries(&held.active, entries),
+        &mut || Ok(()),
+        &mut || {
+            receipts += 1;
+            ensure!(receipts == 1, "held source changed before commit");
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(receipts, 2);
+    assert!(client.used.load(Ordering::SeqCst));
+    assert_eq!(*client.durable.lock().unwrap(), source);
 }
 
 #[test]
