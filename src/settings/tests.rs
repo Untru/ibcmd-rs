@@ -600,42 +600,39 @@ fn the_platform_folder_of_the_executable_names_the_platform() {
         "C:/Program Files/1cv8/8.3.24.1819/bin/ibcmd-rs.exe",
     ));
     let settings = layers.load().unwrap();
-    let (platform, source) = resolved(&settings, None, None, PlatformHint::None);
-    assert_eq!(platform, "8.3.24.1819");
-    assert!(matches!(source, SettingSource::ExecutableDirectory { .. }));
-
-    layers.executable = Some(PathBuf::from(
-        "C:/Program Files/1cv8/8.3.24.9999/bin/ibcmd-rs.exe",
-    ));
-    let settings = layers.load().unwrap();
     let error = format!(
         "{:#}",
         resolve_platform_with_source(None, &settings, None, PlatformHint::None).unwrap_err()
     );
-    assert!(error.contains("folder of platform 8.3.24.9999"), "{error}");
-    assert!(error.contains("unknown platform build"), "{error}");
+    assert!(error.contains("folder of platform 8.3.24.1819"), "{error}");
+    assert!(error.contains("not supported"), "{error}");
 }
 
 #[test]
-fn a_tree_in_an_unknown_xml_format_is_refused() {
+fn a_tree_in_an_unsupported_xml_format_is_refused() {
     let scratch = Scratch::new("tree");
-    scratch.write(
-        "Configuration.xml",
-        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.16\"><Configuration uuid=\"66193438-abc5-410b-a1f1-a204102d1a62\"><Properties/></Configuration></MetaDataObject>",
-    );
-    let error = format!(
-        "{:#}",
-        resolve_platform_with_source(
+    for version in ["2.17", "2.18", "2.19", "2.99"] {
+        scratch.write(
+            "Configuration.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}"><Configuration uuid="66193438-abc5-410b-a1f1-a204102d1a62"><Properties/></Configuration></MetaDataObject>"#
+            ),
+        );
+        let error = resolve_platform_with_source(
             None,
             &Settings::default(),
             None,
             PlatformHint::Import {
-                source_root: scratch.path()
-            }
+                source_root: scratch.path(),
+            },
         )
-        .unwrap_err()
-    );
-    assert!(error.contains("declares XML 2.16"), "{error}");
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("declares XML {version}"))
+        );
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'
 if ($Database -notmatch '^ibcmd_rs_04_ddl_[a-z0-9_]+$') { throw "lab databases only: ibcmd_rs_04_ddl_* (got $Database)" }
 . "$PSScriptRoot\xe.ps1"
 $lab = $script:LabRoot
-$ibcmd = if ($Platform -eq '85') { 'C:\Program Files\1cv8\8.5.1.1150\bin\ibcmd.exe' } else { 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe' }
+$ibcmd = Get-LabIbcmd $Platform
 $xeName = if ($Trace) { "ibcmd_rs_04_ddl_$Trace" } else { '' }
 $rows = sqlcmd -S localhost -E -C -h -1 -W -d $Database -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM ConfigSave"
 "ConfigSave rows before: $rows"

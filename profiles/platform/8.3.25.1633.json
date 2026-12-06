@@ -4,8 +4,7 @@
   "status": "experimental",
   "platform_build": "8.3.25.1633",
   "constants": {
-    "platform.form_layout": "8.3",
-    "platform.xml_format": "2.18"
+    "platform.observed_xcf_version": "2.18"
   },
   "evidence": [
     "docs/evidence/platform-8.3.24-26/windows-sql-bsp-2026-11-24.md"

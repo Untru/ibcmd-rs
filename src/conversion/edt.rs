@@ -1,6 +1,138 @@
 //! EDT is another format adapter. Profiles, reports and publication stay here.
 use super::*;
-use ibcmd_edt::{ConversionOptions, Disposition, read_directory_project, read_directory_source};
+use ibcmd_edt::{
+    ConversionOptions, DirectoryConversion, Disposition, read_directory_project,
+    read_directory_source,
+};
+use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
+
+/// Ephemeral private XML stage produced from an EDT project for direct
+/// `infobase config import --source-format edt` or `infobase create --import`.
+/// Dropping this handle deletes the private staging directory automatically.
+pub(crate) struct PreparedEdtImport {
+    conversion: DirectoryConversion,
+    pub(crate) source_version: InfobaseConfigSourceVersion,
+}
+
+impl PreparedEdtImport {
+    pub(crate) fn stage_root(&self) -> &Path {
+        self.conversion.stage_root()
+    }
+}
+
+/// Validates and converts an EDT project into a private owned temporary XML
+/// stage before any target infobase is opened or created.
+pub(crate) fn prepare_edt_import_stage(
+    source_dir: &Path,
+    source_profile: &str,
+) -> Result<PreparedEdtImport> {
+    let profiles = load_profile_registry(BUNDLED_PROFILES, None, ProfileRegistryLimits::default())
+        .context("failed to load bundled conversion profiles")?;
+    let profile_id = ProfileId::parse(source_profile)
+        .map_err(|error| anyhow::anyhow!("некорректный профиль EDT `{source_profile}`: {error}"))?;
+    let profile = profiles.get(&profile_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "профиль EDT `{source_profile}` не найден (поддерживаются edt-2025.2.3-xml-2.20 и edt-2025.2.3-xml-2.21)"
+        )
+    })?;
+    let is_edt_profile = profile.xml_dialect.is_some()
+        && profile.platform_build.is_none()
+        && profile.storage_profile.is_none()
+        && profile
+            .constants
+            .get("edt.project-format")
+            .is_some_and(|entry| entry.value == "mdo")
+        && profile.constants.contains_key("edt.tool-version");
+    if !is_edt_profile {
+        bail!(
+            "профиль `{source_profile}` не является профилем проекта EDT (ожидается edt-2025.2.3-xml-2.20 или edt-2025.2.3-xml-2.21)"
+        );
+    }
+    let edt_version = profile
+        .constants
+        .get("edt.tool-version")
+        .map(|entry| entry.value.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!("профиль EDT `{source_profile}` не задаёт edt.tool-version")
+        })?;
+    let runtime_version = profile
+        .constants
+        .get("edt.runtime-version")
+        .map(|entry| entry.value.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!("профиль EDT `{source_profile}` не задаёт edt.runtime-version")
+        })?;
+    let xml_dialect = profile
+        .xml_dialect
+        .as_ref()
+        .expect("checked above")
+        .value
+        .to_string();
+    let source_version = match xml_dialect.as_str() {
+        "2.20" => InfobaseConfigSourceVersion::V2_20,
+        "2.21" => InfobaseConfigSourceVersion::V2_21,
+        other => {
+            bail!("версия XML-диалекта `{other}` профиля EDT `{source_profile}` не поддерживается")
+        }
+    };
+    let options = ConversionOptions {
+        edt_version,
+        xml_dialect,
+        runtime_version: Some(runtime_version),
+    };
+    let project = read_directory_project(source_dir)
+        .with_context(|| format!("не удалось прочитать проект EDT `{}`", source_dir.display()))?;
+    let conversion = project.edt_to_xml(&options).with_context(|| {
+        format!(
+            "не удалось преобразовать проект EDT `{}` (профиль `{source_profile}`)",
+            source_dir.display()
+        )
+    })?;
+    validate_configuration(&conversion.canonical).map_err(|diagnostics| {
+        anyhow::anyhow!(
+            "каноническая проверка метаданных проекта EDT `{}` завершилась ошибкой: {diagnostics:?}",
+            source_dir.display()
+        )
+    })?;
+    conversion.verify().with_context(|| {
+        format!(
+            "проверка промежуточного дерева XML для проекта EDT `{}` завершилась ошибкой",
+            source_dir.display()
+        )
+    })?;
+    Ok(PreparedEdtImport {
+        conversion,
+        source_version,
+    })
+}
+
+/// Ordinary configuration import/create only accepts a main configuration.
+/// Inspect the verified, private XML stage before opening or creating any
+/// target. Other callers (notably translation) may accept extension projects.
+pub(crate) fn prepare_edt_main_import_stage(
+    source_dir: &Path,
+    source_profile: &str,
+) -> Result<PreparedEdtImport> {
+    let prepared = prepare_edt_import_stage(source_dir, source_profile)?;
+    let descriptor = prepared.stage_root().join("Configuration.xml");
+    let bytes = fs::read(&descriptor).with_context(|| {
+        format!(
+            "failed to read staged EDT descriptor `{}`",
+            descriptor.display()
+        )
+    })?;
+    let document =
+        XmlReader::from_slice(&bytes).context("failed to parse staged EDT descriptor")?;
+    match inspect_package_intent(&document).context("failed to identify staged EDT package")? {
+        Some(PackageIntent::Configuration) => Ok(prepared),
+        Some(PackageIntent::Extension) => bail!(
+            "EDT extension project cannot be imported as a main configuration; direct EDT extension import is not supported"
+        ),
+        other => {
+            bail!("EDT main configuration import requires a configuration package, got {other:?}")
+        }
+    }
+}
 
 pub(super) fn convert(
     args: &ConvertArgs,

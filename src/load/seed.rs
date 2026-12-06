@@ -304,9 +304,6 @@ fn external_root(
         found
     };
     let seeds = match source_version {
-        InfobaseConfigSourceVersion::V2_17
-        | InfobaseConfigSourceVersion::V2_18
-        | InfobaseConfigSourceVersion::V2_19 => return Ok(None),
         InfobaseConfigSourceVersion::V2_20 => [&PROCESSOR, &REPORT],
         InfobaseConfigSourceVersion::V2_21 => [&PROCESSOR_85, &REPORT_85],
     };

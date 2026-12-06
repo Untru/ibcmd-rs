@@ -28,11 +28,16 @@ param(
     [string[]]$ArgumentList = @(),
     [string]$OutRoot = '',
     [string]$Server = 'localhost',
+    [string]$SqlUser = '',
+    [string]$SqlPasswordEnv = 'IBCMD_DB_PSW',
+    [switch]$TrustServerCertificate,
     [string]$Track = 'trace',
     [string]$BlobStore = '',
     [switch]$IncludeStatements,
     [switch]$AllDatabases,
     [string]$Predicate = '',
+    [ValidateRange(0, 2147483647)][int]$ClientProcessId = 0,
+    [string]$XelDirectory = '',
     [switch]$KeepXel,
     # preserve raw XML as well as parsed TSV for independent completeness review
     [switch]$KeepRaw,
@@ -43,6 +48,9 @@ param(
     [int]$MaxStatementKB = 1024,
     [int]$ContentMaxKB = 512,
     [int]$ContentBudgetMB = 1024,
+    [switch]$StrictPhysical,
+    [ValidateRange(0, 2147483647)][int]$PhysicalPartMaxMB = 4096,
+    [ValidateRange(0, 32)][int]$GenericRowMaxMB = 32,
     [ValidateSet('full', 'counts', 'none')][string]$DataChecksum = 'full',
     # use an earlier snapshot as "before" instead of taking one now
     [string]$BeforeSnapshot = '',
@@ -52,6 +60,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
 
+Assert-TraceScope -ClientProcessId $ClientProcessId -AllDatabases:$AllDatabases -Predicate $Predicate
 if (-not $Command -and -not $Exe) { throw 'give -Command <scriptblock> or -Exe <path> [-ArgumentList ...]' }
 if (-not $OutRoot) { $OutRoot = (Get-Location).Path }
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
@@ -61,6 +70,22 @@ $dir = Join-Path $OutRoot ('{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $T
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $snapArgs = @{ Database = $Database; Server = $Server; BlobStore = $BlobStore; ContentMaxKB = $ContentMaxKB; ContentBudgetMB = $ContentBudgetMB; DataChecksum = $DataChecksum }
+$snapArgs['SqlUser'] = $SqlUser
+$snapArgs['SqlPasswordEnv'] = $SqlPasswordEnv
+$snapArgs['TrustServerCertificate'] = [bool]$TrustServerCertificate
+$snapArgs['StrictPhysical'] = [bool]$StrictPhysical
+$snapArgs['PhysicalPartMaxMB'] = $PhysicalPartMaxMB
+$snapArgs['GenericRowMaxMB'] = $GenericRowMaxMB
+if ($StrictPhysical -and $BeforeSnapshot) {
+    $previous = Get-Content -LiteralPath (Join-Path $BeforeSnapshot 'meta.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($previous.strict_physical -ne $true -or (Test-Path -LiteralPath (Join-Path $BeforeSnapshot 'incomplete.json'))) {
+        throw 'strict capture refuses an incomplete or legacy before snapshot'
+    }
+    if ($previous.database -ne $Database -or $previous.server -ne $Server) { throw 'before snapshot identity differs from the capture' }
+    $python = Get-Command python -ErrorAction Stop
+    & $python.Source (Join-Path $PSScriptRoot 'verify_physical.py') $BeforeSnapshot
+    if ($LASTEXITCODE -ne 0) { throw 'existing physical before snapshot verification failed' }
+}
 
 # 1. before
 if ($BeforeSnapshot) {
@@ -74,6 +99,11 @@ if ($BeforeSnapshot) {
 # 2. the command under trace
 $traceDir = Join-Path $dir 'trace'
 $traceArgs = @{ Database = $Database; Tag = $Tag; OutDir = $traceDir; Server = $Server; Track = $Track; MaxStatementKB = $MaxStatementKB; Note = $Note; TimeoutMinutes = $TimeoutMinutes }
+$traceArgs['SqlUser'] = $SqlUser
+$traceArgs['SqlPasswordEnv'] = $SqlPasswordEnv
+$traceArgs['TrustServerCertificate'] = [bool]$TrustServerCertificate
+$traceArgs['ClientProcessId'] = $ClientProcessId
+$traceArgs['XelDirectory'] = $XelDirectory
 if ($IncludeStatements) { $traceArgs['IncludeStatements'] = $true }
 if ($AllDatabases) { $traceArgs['AllDatabases'] = $true }
 if ($Predicate) { $traceArgs['Predicate'] = $Predicate }

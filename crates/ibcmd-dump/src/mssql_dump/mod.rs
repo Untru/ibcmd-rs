@@ -29,7 +29,7 @@ use ibcmd_1c_text::{
 // are wrappers further down (`parse_metadata_type_pattern_element_with_builtin`,
 // and `parse_form_metadata_type_pattern`, kept for tests: the form reader
 // passes the state it was built with).
-pub(crate) use ibcmd_1c_vocab::style_web_color_name;
+pub(crate) use ibcmd_1c_vocab::spellings;
 use ibcmd_1c_vocab::{
     ACCUMULATION_REGISTER_BALANCE_STANDARD_ATTRIBUTES,
     ACCUMULATION_REGISTER_TURNOVERS_STANDARD_ATTRIBUTES,
@@ -44,8 +44,7 @@ use ibcmd_1c_vocab::{
     metadata_type_xml_namespace_attr, number_allowed_sign_xml, parse_common_command_picture_value,
     parse_common_command_shortcut_value, parse_design_time_reference,
     platform_reference_family_type_reference, push_binary_data_qualifiers_xml, scoped_value_type,
-    standard_style_item_for_code, string_allowed_length_xml, style_win_color_name,
-    unique_metadata_type_reference,
+    string_allowed_length_xml, style_item, unique_metadata_type_reference,
 };
 pub(super) use ibcmd_1c_vocab::{
     ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
@@ -125,8 +124,9 @@ mod characteristics {
     use super::{
         BUSINESS_PROCESS_STANDARD_ATTRIBUTES, CATALOG_STANDARD_ATTRIBUTES, CCT_STANDARD_ATTRIBUTES,
         CHART_OF_CALCULATION_TYPES_STANDARD_ATTRIBUTES, DOCUMENT_CHARACTERISTIC_TYPE_UUID,
-        DOCUMENT_STANDARD_ATTRIBUTES, TASK_STANDARD_ATTRIBUTES, dangling_value_design_time_ref,
-        information_register_uuid_is_zero, information_register_uuid_matches, parse_1c_bool_field,
+        DOCUMENT_STANDARD_ATTRIBUTES, EXCHANGE_PLAN_STANDARD_ATTRIBUTES, TASK_STANDARD_ATTRIBUTES,
+        dangling_value_design_time_ref, information_register_uuid_is_zero,
+        information_register_uuid_matches, parse_1c_bool_field,
         parse_information_register_design_time_ref, parse_information_register_design_time_ref_ids,
         parse_information_register_non_zero_uuid, parse_information_register_quoted_string,
         parse_information_register_usize, resolve_exchange_plan_index_reference,
@@ -829,6 +829,9 @@ mod characteristics {
     /// ДополнительныеРеквизиты` with marker `-8` and its values out of its own
     /// tabular section with marker `-5`, and the platform spells both `Ref`.
     fn source_standard_attributes(source: &str) -> Option<&'static [(&'static str, &'static str)]> {
+        if ibcmd_schema::characteristic_source_is_exchange_plan(source) {
+            return Some(EXCHANGE_PLAN_STANDARD_ATTRIBUTES.as_slice());
+        }
         match source.split('.').next()? {
             "Catalog" => Some(CATALOG_STANDARD_ATTRIBUTES.as_slice()),
             "ChartOfCharacteristicTypes" => Some(CCT_STANDARD_ATTRIBUTES.as_slice()),
@@ -1084,6 +1087,7 @@ pub use refs::constant_row_always_used;
 pub(crate) use source_assets::declare_palette_namespace_beside_style;
 mod eds_export;
 mod forms;
+pub use forms::{DeclaredFormType, declared_form_type_for_dependency_scan};
 pub mod help_audit;
 pub mod incremental;
 pub mod interface_audit;
@@ -1198,7 +1202,8 @@ pub use source_asset_diagnostics::{
 /// the inverse of and checks every page against.
 #[doc(hidden)]
 pub use source_assets::{
-    help_link_marker_is_anchor, help_standard_picture_negative_index, rewrite_help_links,
+    help_link_marker_is_anchor, help_standard_picture_negative_index, normalize_help_html,
+    rewrite_help_links,
 };
 
 pub(crate) use form_body::FormItemTraceSink;
@@ -1469,6 +1474,8 @@ pub struct SourceAssetCompletenessReport {
     pub candidate_set_complete: bool,
     pub expected: usize,
     pub emitted: usize,
+    #[serde(skip)]
+    native_omitted: usize,
     pub opaque: usize,
     pub missing: usize,
     pub opaque_property_count: usize,
@@ -1487,6 +1494,7 @@ impl Default for SourceAssetCompletenessReport {
             candidate_set_complete: false,
             expected: 0,
             emitted: 0,
+            native_omitted: 0,
             opaque: 0,
             missing: 0,
             opaque_property_count: 0,
@@ -1523,6 +1531,7 @@ impl SourceAssetCompletenessReport {
         self.candidate_set_complete &= other.candidate_set_complete;
         self.expected += other.expected;
         self.emitted += other.emitted;
+        self.native_omitted += other.native_omitted;
         self.opaque += other.opaque;
         self.missing += other.missing;
         self.opaque_property_count += other.opaque_property_count;
@@ -1542,8 +1551,9 @@ impl SourceAssetCompletenessReport {
     ) {
         self.scope = scope;
         self.candidate_set_complete = candidate_set_complete;
-        self.expected = expected.max(self.emitted + self.opaque);
-        self.missing = self.expected.saturating_sub(self.emitted + self.opaque);
+        let accounted = self.emitted + self.opaque;
+        self.expected = expected.saturating_sub(self.native_omitted).max(accounted);
+        self.missing = self.expected - accounted;
         self.finish_counts();
     }
 
@@ -2024,6 +2034,8 @@ struct MssqlDumpRowManifest {
     source_asset_path: Option<String>,
     #[serde(skip)]
     emitted_help: bool,
+    #[serde(skip)]
+    native_source_asset_omitted: bool,
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -2604,7 +2616,7 @@ fn sql_for_export(
         user: args.sql_user.as_deref(),
         password,
         password_env: &args.sql_pwd_env,
-        trust_server_certificate: false,
+        trust_server_certificate: args.trust_server_certificate,
     })
 }
 
@@ -2809,8 +2821,8 @@ fn dump_config_inner(
         if !hooks.native_versions {
             incremental::prepare_output_dir(&args.output_dir)?;
         }
-    } else if to_disk {
-        prepare_output_dir(&args.output_dir, args.overwrite)?;
+    } else if to_disk && !args.overwrite {
+        prepare_output_dir(&args.output_dir, false)?;
     }
     // Each run resolves the dynamic generation of the database it was given and
     // its view ends with it: the reads that follow in this process (the
@@ -2880,6 +2892,7 @@ fn dump_config_inner(
             &selected_file_names,
             inventory_plan,
             &args.output_dir,
+            to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
             args.extract_module_text,
@@ -2890,6 +2903,7 @@ fn dump_config_inner(
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
             args.main_configuration && !args.include_config_save,
+            args.rows_dir.is_some() && role == MssqlConfigurationTableRole::Current,
             incremental
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
@@ -3139,6 +3153,7 @@ pub fn export_staged_state(
             output_root,
             false,
             false,
+            false,
             true,
             true,
             source_version,
@@ -3147,6 +3162,7 @@ pub fn export_staged_state(
             model_export::requested(false, false),
             Some(sink),
             // The state is the rows of the memory, not a database's tables.
+            false,
             false,
             None,
             false,
@@ -3659,8 +3675,8 @@ fn export_direct_storage_rows_to_source(
             continue;
         }
 
-        let outputs = successful
-            .get(&record.logical_name)
+        let row = successful.get(&record.logical_name);
+        let outputs = row
             .into_iter()
             .flat_map(|manifest| {
                 [
@@ -3673,7 +3689,7 @@ fn export_direct_storage_rows_to_source(
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        if outputs.is_empty() {
+        if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
             entries.push(StorageExportEntryReport::opaque_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
@@ -3872,6 +3888,15 @@ struct DumpedRow {
     timings: MssqlDumpTimingReport,
 }
 
+fn export_empty_dcs_picture_spelling() -> ibcmd_schema::dcs_picture_values::EmptyPictureSpelling {
+    use ibcmd_schema::dcs_picture_values::EmptyPictureSpelling;
+    if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
+        EmptyPictureSpelling::Readable
+    } else {
+        EmptyPictureSpelling::Stored
+    }
+}
+
 struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
     /// `--model-export`: descriptors of the modelled kinds go through it.
@@ -3884,6 +3909,7 @@ struct DumpRowContext<'a> {
     table: &'a str,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    empty_dcs_picture: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4446,6 +4472,10 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let mut metadata_field_declarations = metadata_field_declarations;
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     let information_register_field_refs = if extract_metadata_xml {
         build_information_register_field_reference_index_from_texts(
             metadata_texts,
@@ -4563,6 +4593,9 @@ fn dump_table_rows_with_options_mode(
         &type_index,
         &object_refs,
     ));
+    if let Some(extension) = extension::active() {
+        extension.inherit_form_metadata_children(&mut form_object_refs)?;
+    }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
@@ -4625,6 +4658,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -4972,6 +5006,7 @@ fn dump_table_rows_streamed(
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
     output_dir: &Path,
+    replace_output: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4982,6 +5017,7 @@ fn dump_table_rows_streamed(
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
     main_configuration: bool,
+    empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
     editor_writer_scope: Option<bool>,
@@ -4997,25 +5033,6 @@ fn dump_table_rows_streamed(
         );
     }
     let (inventory_scope, source_asset_scope) = inventory_scopes(inventory_plan);
-    let table_dir = output_dir.join(table);
-    if write_binary_rows {
-        fs::create_dir_all(&table_dir)
-            .with_context(|| format!("failed to create {}", table_dir.display()))?;
-    }
-    let inflated_dir = output_dir.join(format!("{table}_inflated"));
-    if inflate {
-        fs::create_dir_all(&inflated_dir)
-            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
-    }
-    let module_text_dir = output_dir.join(format!("{table}_module_text"));
-    // See the identical comment in `dump_table_rows_with_options_mode`: only
-    // the legacy raw/debug fallback ever writes here, and strict source
-    // exports never take it.
-    if extract_module_text && write_binary_rows {
-        fs::create_dir_all(&module_text_dir)
-            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
-    }
-
     let headers_started = Instant::now();
     let headers = fetch_row_headers(sql, database, table, selected_file_names)?;
     // Everything below reads the configuration an active dynamic generation
@@ -5041,12 +5058,38 @@ fn dump_table_rows_streamed(
     };
     // An infobase right after `infobase create`: no row at all (#469). The
     // platform exports the default configuration it makes up for it.
-    if headers.is_empty()
-        && main_configuration
+    let default_language = (headers.is_empty()
+        && (main_configuration || empty_configuration_from_rows)
         && generate_config_dump_info
         && extract_metadata_xml
-        && selected_file_names.is_empty()
-    {
+        && selected_file_names.is_empty())
+    .then(empty_configuration::interface_language)
+    .transpose()?;
+    // Validate the default language before removing an existing export.
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
+
+    let table_dir = output_dir.join(table);
+    if write_binary_rows {
+        fs::create_dir_all(&table_dir)
+            .with_context(|| format!("failed to create {}", table_dir.display()))?;
+    }
+    let inflated_dir = output_dir.join(format!("{table}_inflated"));
+    if inflate {
+        fs::create_dir_all(&inflated_dir)
+            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
+    }
+    let module_text_dir = output_dir.join(format!("{table}_module_text"));
+    // See the identical comment in `dump_table_rows_with_options_mode`: only
+    // the legacy raw/debug fallback ever writes here, and strict source
+    // exports never take it.
+    if extract_module_text && write_binary_rows {
+        fs::create_dir_all(&module_text_dir)
+            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
+    }
+
+    if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
         let selection = incremental
@@ -5070,7 +5113,7 @@ fn dump_table_rows_streamed(
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version)?;
+        empty_configuration::write(&output, output_dir, source_version, language)?;
         let (written, written_paths) = output.finish_with_written()?;
         timings.add_output_write(&written);
         let incremental = incremental
@@ -5874,7 +5917,7 @@ fn dump_table_rows_streamed(
     );
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
-    let metadata_field_declarations = if build_field_conversion_indexes {
+    let mut metadata_field_declarations = if build_field_conversion_indexes {
         build_metadata_field_declaration_index_from_texts(
             &index_metadata_texts,
             &object_refs,
@@ -5888,6 +5931,9 @@ fn dump_table_rows_streamed(
     } else {
         MetadataFieldDeclarationIndex::default()
     };
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     timings.prepare_field_declarations_ms += elapsed_ms(field_part_started);
     cpu_add(
         &mut timings,
@@ -6304,6 +6350,9 @@ fn dump_table_rows_streamed(
         &type_index,
         &object_refs,
     ));
+    if let Some(extension) = extension::active() {
+        extension.inherit_form_metadata_children(&mut form_object_refs)?;
+    }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
@@ -6471,6 +6520,7 @@ fn dump_table_rows_streamed(
         table,
         source_version,
         chart_series_names,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -7809,18 +7859,22 @@ fn dump_table_row_bytes(
                     &mut timings,
                 )?;
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
+                    WrittenSourceAsset::NativeOmission => {
+                        source_assets.native_omitted += 1;
+                        (None, asset.primary_path.clone(), Vec::new(), None)
+                    }
                     WrittenSourceAsset::Emitted {
                         primary_path,
                         diagnostics,
-                    } => (true, primary_path, diagnostics, None),
+                    } => (Some(true), primary_path, diagnostics, None),
                     WrittenSourceAsset::OpaqueNotEmitted {
                         primary_path,
                         diagnostics,
-                    } => (false, primary_path, diagnostics, None),
+                    } => (Some(false), primary_path, diagnostics, None),
                     WrittenSourceAsset::RejectedNotEmitted {
                         primary_path,
                         diagnostics,
-                    } => (false, primary_path, diagnostics, None),
+                    } => (Some(false), primary_path, diagnostics, None),
                     WrittenSourceAsset::TypedRejectionNotEmitted {
                         primary_path,
                         family,
@@ -7829,18 +7883,22 @@ fn dump_table_row_bytes(
                         raw_length,
                         raw_sha256,
                     } => (
-                        false,
+                        Some(false),
                         primary_path,
                         Vec::new(),
                         Some((family, code, classification, raw_length, raw_sha256)),
                     ),
                 };
-                if !emitted && form_diagnostics.is_empty() && typed_rejection.is_none() {
+                if emitted == Some(false)
+                    && form_diagnostics.is_empty()
+                    && typed_rejection.is_none()
+                {
                     bail!(
                         "source asset {} was suppressed without an opaque diagnostic",
                         primary_path.display()
                     );
                 }
+                let emitted = emitted == Some(true);
                 source_asset_rows = usize::from(emitted);
                 let asset_path = primary_path.to_string_lossy().replace('\\', "/");
                 let mut diagnostics = form_diagnostics
@@ -7886,11 +7944,10 @@ fn dump_table_row_bytes(
                         raw_sha256,
                     });
                 }
-                if diagnostics.is_empty() {
-                    debug_assert!(emitted);
+                if emitted && diagnostics.is_empty() {
                     source_assets.record_emitted();
                     emitted_help = matches!(asset.kind, SourceAssetKind::Help);
-                } else {
+                } else if !diagnostics.is_empty() {
                     source_assets.record_opaque(diagnostics);
                 }
                 let elapsed = elapsed_ms(started);
@@ -8001,6 +8058,7 @@ fn dump_table_row_bytes(
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
             emitted_help,
+            native_source_asset_omitted: source_assets.native_omitted != 0,
         },
         binary_bytes: bytes.len(),
         inflated_rows,
@@ -8230,6 +8288,7 @@ fn parse_exchange_plan_content_blob(
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
+    base: Option<&extension::ResolvedIndexes>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -8277,6 +8336,8 @@ fn parse_exchange_plan_content_blob(
         let Some(metadata) = object_refs
             .get(&object_id)
             .or_else(|| type_index.get(&object_id))
+            .or_else(|| base.and_then(|index| index.object_refs.get(&object_id)))
+            .or_else(|| base.and_then(|index| index.type_index.get(&object_id)))
             .cloned()
         else {
             index += 2;
@@ -9129,8 +9190,8 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
             let reference = split_1c_braced_fields(fields.get(3)?, 0)?
                 .first()
                 .and_then(|code| code.trim().parse::<i32>().ok())
-                .and_then(standard_style_item_for_code)
-                .map(|(_, name)| format!("style:{name}"))?;
+                .and_then(style_item::font_by_code)
+                .map(|item| format!("style:{}", item.name))?;
             (reference, "StyleItem")
         }
         "3" => {
@@ -14336,7 +14397,6 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
         let color = metadata_object_fields(text)
             .and_then(|fields| fields.get(2).map(|field| field.trim().to_string()))?;
         let color = form::layout_8_5_1::palette_color_8_5_1(&color)
-            .map(ToOwned::to_owned)
             .or_else(|| form_body::parse_form_control_color(&color, object_refs))?;
         format_palette_color_source_xml(header, &color, source_version).into_bytes()
     } else if kind == "Bot" {
@@ -15557,8 +15617,9 @@ fn parse_exchange_plan_properties_from_text_with_refs(
         .iter()
         .filter_map(|reference| reference.rsplit('.').next())
         .collect::<Vec<_>>();
-    if !ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(
+    if !reference_owner_input_by_string_is_valid(
         &input_by_string_names,
+        extension::active().is_some_and(|context| context.adopted(&header.uuid).is_some()),
     ) {
         return None;
     }
@@ -18714,6 +18775,9 @@ fn parse_register_properties_from_text(
             let (value_types, properties, register_properties, emit_empty_type) = if kind
                 == "InformationRegister"
             {
+                let checked_dimension_type = tag == "Dimension"
+                    && extension::active()
+                        .is_some_and(|context| context.records_dimension_type(&header.uuid));
                 match parse_information_register_child_payload(
                     text,
                     marker_start,
@@ -18727,8 +18791,23 @@ fn parse_register_properties_from_text(
                         && source_version == InfobaseConfigSourceVersion::V2_21,
                 ) {
                     Some((value_types, properties)) => {
-                        let emit_empty_type = tag == "Attribute" && value_types.is_empty();
+                        let emit_empty_type = (tag == "Attribute" || checked_dimension_type)
+                            && value_types.is_empty();
                         (value_types, Some(properties), None, emit_empty_type)
+                    }
+                    // A borrowed dimension can record an empty type while the
+                    // remaining ordinary properties are unavailable. Require
+                    // the type parser to have read an actual empty Pattern.
+                    None if checked_dimension_type => {
+                        let empty_pattern = parse_information_register_child_value_types(
+                            text,
+                            marker_start,
+                            &header,
+                            tag,
+                            type_index,
+                        )
+                        .is_some_and(|types| types.is_empty());
+                        (Vec::new(), None, None, empty_pattern)
                     }
                     None => (Vec::new(), None, None, false),
                 }
@@ -23094,14 +23173,76 @@ fn parse_information_register_design_time_ref(
                 );
             };
             let qualified_key = metadata_owner_value_reference_key(&owner, &value_uuid);
-            let value = object_refs
+            if let Some(value) = object_refs
                 .get(&qualified_key)
-                .or_else(|| object_refs.get(&value_uuid))?
-                .clone();
-            information_register_reference_belongs_to_owner(&owner, &value).then_some(value)
+                .or_else(|| object_refs.get(&value_uuid))
+            {
+                return information_register_reference_belongs_to_owner(&owner, value)
+                    .then(|| value.clone());
+            }
+            // Only an external enum value is resolved here. Both stored UUIDs
+            // must be proven by the same main-configuration index; an enum's
+            // name alone is not sufficient (an unrelated configuration may
+            // declare an enum with that name).
+            if !owner.split_once('.').is_some_and(|(kind, _)| {
+                kind == GeneratedMetadataReferenceOwnerKind::Enum.reference_token()
+            }) {
+                return None;
+            }
+            let extension = extension::active()?;
+            let base = extension.base_indexes()?;
+            external_enum_design_time_value(
+                &owner,
+                &owner_uuid,
+                &value_uuid,
+                type_index,
+                object_refs,
+                base,
+            )
         }
         (true, false) => None,
     }
+}
+
+fn external_enum_design_time_value(
+    owner: &str,
+    owner_uuid: &str,
+    value_uuid: &str,
+    type_index: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+    base: &extension::ResolvedIndexes,
+) -> Option<String> {
+    let base_owner = parse_generated_metadata_reference_owner(base.type_index.get(owner_uuid)?)?;
+    if base_owner.kind() != GeneratedMetadataReferenceOwnerKind::Enum
+        || base_owner.owner_reference() != owner
+        || base.object_refs.contains_key(owner_uuid)
+        || type_index.contains_key(value_uuid)
+        || base.type_index.contains_key(value_uuid)
+        || object_refs.contains_key(value_uuid)
+        || object_refs.keys().any(|key| {
+            metadata_owner_value_reference_key_parts(key)
+                .is_some_and(|(_, candidate)| candidate == value_uuid)
+        })
+    {
+        return None;
+    }
+    let qualified_key = metadata_owner_value_reference_key(owner, value_uuid);
+    let qualified = base.object_refs.get(&qualified_key);
+    let bare = base.object_refs.get(value_uuid);
+    if let (Some(qualified), Some(bare)) = (qualified, bare)
+        && qualified != bare
+    {
+        return None;
+    }
+    let value = qualified.or(bare)?;
+    if base.object_refs.keys().any(|key| {
+        metadata_owner_value_reference_key_parts(key).is_some_and(|(candidate_owner, candidate)| {
+            candidate == value_uuid && candidate_owner != owner
+        })
+    }) {
+        return None;
+    }
+    information_register_reference_belongs_to_owner(owner, value).then(|| value.clone())
 }
 
 /// A design-time reference whose owner IS named by an index but whose value
@@ -23131,7 +23272,8 @@ fn dangling_value_design_time_ref(
     {
         return None;
     }
-    information_register_design_time_owner_reference(owner_uuid, type_index, object_refs)?;
+    let owner =
+        information_register_design_time_owner_reference(owner_uuid, type_index, object_refs)?;
     if object_refs.contains_key(value_uuid)
         || type_index.contains_key(value_uuid)
         || object_refs.keys().any(|key| {
@@ -23139,6 +23281,22 @@ fn dangling_value_design_time_ref(
                 .is_some_and(|(_, candidate)| candidate == value_uuid)
         })
     {
+        return None;
+    }
+    if owner.split_once('.').is_some_and(|(kind, _)| {
+        kind == GeneratedMetadataReferenceOwnerKind::Enum.reference_token()
+    }) && let Some(extension) = extension::active()
+        && let Some(base) = extension.base_indexes()
+        && (base.object_refs.contains_key(value_uuid)
+            || base.type_index.contains_key(value_uuid)
+            || base.object_refs.keys().any(|key| {
+                metadata_owner_value_reference_key_parts(key)
+                    .is_some_and(|(_, candidate)| candidate == value_uuid)
+            }))
+    {
+        // A value known to the extended configuration is not dangling.
+        // In particular, a cross-owner enum value cannot be made to look
+        // valid by printing the raw pair after exact resolution failed.
         return None;
     }
     Some(format!("{owner_uuid}.{value_uuid}"))
@@ -27224,6 +27382,11 @@ fn parse_standard_tabular_section_entries(
         .collect()
 }
 
+fn reference_owner_input_by_string_is_valid(names: &[&str], adopted: bool) -> bool {
+    (adopted && names.is_empty())
+        || ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(names)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "moved verbatim in #559; cleanup later"
@@ -27518,8 +27681,9 @@ fn parse_chart_of_characteristic_types_properties_from_text(
         .iter()
         .filter_map(|reference| reference.rsplit('.').next())
         .collect::<Vec<_>>();
-    if !ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(
+    if !reference_owner_input_by_string_is_valid(
         &input_by_string_names,
+        extension::active().is_some_and(|context| context.adopted(&header.uuid).is_some()),
     ) {
         return None;
     }
@@ -36452,6 +36616,16 @@ fn parse_typed_metadata_value_types_before(
     marker_start: usize,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
+    parse_metadata_type_pattern(
+        typed_metadata_value_pattern_before(text, marker_start)?,
+        type_index,
+    )
+}
+
+/// Exact pattern field of the typed-value wrapper that owns this header.
+/// The adopted-constant compiler uses the main configuration's stored
+/// pattern when the extension's own XML does not control its Type.
+fn typed_metadata_value_pattern_before(text: &str, marker_start: usize) -> Option<&str> {
     // Two counted blocks separate `marker_start` from the type pattern: the
     // header-wrapper (`{2,` or `{3,`, see `enclosing_counted_block_start`)
     // and, one level out, this typed-value wrapper. A literal `rfind("{2,"`
@@ -36463,7 +36637,7 @@ fn parse_typed_metadata_value_types_before(
     let header_wrapper_start = enclosing_counted_block_start(text, marker_start)?;
     let typed_object_start = enclosing_counted_block_start(text, header_wrapper_start)?;
     let typed_fields = split_1c_braced_fields(text, typed_object_start)?;
-    parse_metadata_type_pattern(typed_fields.get(2)?, type_index)
+    typed_fields.get(2).copied()
 }
 
 fn parse_defined_type_properties_from_text(
@@ -36945,7 +37119,7 @@ fn parse_style_item_properties_from_text(text: &str, uuid: &str) -> Option<Style
             {
                 return Some(StyleItemProperties {
                     item_type,
-                    value_xml: parse_style_font_value_xml(value),
+                    value_xml: parse_style_font_value_xml(value)?,
                 });
             }
             Some(candidate)
@@ -36969,7 +37143,7 @@ fn parse_style_item_properties_from_text(text: &str, uuid: &str) -> Option<Style
         }),
         1 => Some(StyleItemProperties {
             item_type: "Font",
-            value_xml: parse_style_font_value_xml(value),
+            value_xml: parse_style_font_value_xml(value)?,
         }),
         2 => Some(StyleItemProperties {
             item_type: "Border",
@@ -37229,7 +37403,7 @@ fn style_body_item_name(
     let fields = split_1c_braced_fields(key, 0)?;
     if fields.len() == 1 {
         let code = fields.first()?.trim().parse::<i32>().ok()?;
-        let (order, name) = standard_style_item_for_code(code)?;
+        let (order, name) = style_item::order_and_name(code)?;
         return Some((name.to_string(), Some(order), None));
     }
     if fields.first()?.trim() == "0" {
@@ -37243,11 +37417,17 @@ fn style_body_item_name(
     None
 }
 
-fn style_body_ref_name(ref_value: &str, object_refs: &BTreeMap<String, String>) -> Option<String> {
+fn style_body_ref_name(
+    ref_value: &str,
+    object_refs: &BTreeMap<String, String>,
+    lookup: fn(i32) -> Option<ibcmd_1c_vocab::style_item::StyleItem>,
+) -> Option<String> {
     let fields = split_1c_braced_fields(ref_value, 0)?;
     if fields.len() == 1 {
         let code = fields.first()?.trim().parse::<i32>().ok()?;
-        return standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}"));
+        // The expected kind is the caller's: a border code in a colour or font
+        // reference is not that reference, and must stay unresolved.
+        return lookup(code).map(|item| format!("style:{}", item.name));
     }
     if fields.first()?.trim() == "0" {
         let uuid = parse_uuid_field(fields.get(1)?.trim())?;
@@ -37281,8 +37461,8 @@ fn parse_style_body_color_value(
     let code = code_fields.first()?.trim().parse::<i32>().ok()?;
     match variant {
         0 => parse_moxel_direct_color(&code.to_string()),
-        2 => style_web_color_name(code).map(ToOwned::to_owned),
-        3 => style_body_ref_name(fields.get(2)?, object_refs),
+        2 => spellings::web(code),
+        3 => style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code),
         _ => None,
     }
 }
@@ -37317,7 +37497,10 @@ fn parse_style_body_font_xml(
         return None;
     }
     let mut attrs = Vec::<(&str, String)>::new();
-    attrs.push(("ref", style_body_ref_name(fields.get(3)?, object_refs)?));
+    attrs.push((
+        "ref",
+        style_body_ref_name(fields.get(3)?, object_refs, style_item::font_by_code)?,
+    ));
 
     let mask = fields.get(2)?.trim().parse::<u32>().ok()?;
     let mut cursor = 4usize;
@@ -37363,7 +37546,7 @@ fn parse_style_body_border_xml(
     if fields.first()?.trim() != STYLE_BODY_BORDER_TAG {
         return None;
     }
-    let reference = style_body_ref_name(fields.get(2)?, object_refs)?;
+    let reference = style_body_ref_name(fields.get(2)?, object_refs, style_item::by_code)?;
     Some(format_empty_style_body_value(
         "Border",
         &[("ref", reference)],
@@ -37440,9 +37623,9 @@ fn parse_style_color_value(value: &str) -> Option<String> {
         // Variant 1 names the Windows palette, variant 2 the web palette,
         // variant 3 the standard style items; an item whose colour names none
         // of them is refused below rather than written as a bare code.
-        1 => style_win_color_name(code).map(ToOwned::to_owned),
-        2 => style_web_color_name(code).map(ToOwned::to_owned),
-        3 => standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}")),
+        1 => spellings::win(code),
+        2 => spellings::web(code),
+        3 => style_item::color_by_code(code).map(|item| format!("style:{}", item.name)),
         // The automatic colour names no value: the platform writes `auto`.
         4 => Some("auto".to_owned()),
         _ => None,
@@ -37463,7 +37646,7 @@ fn parse_style_border_value_xml(value: &str) -> Option<String> {
     if ibcmd_schema::metadata_storage_facts::border_carries_own_style(border_fields.get(1)?) {
         let reference = split_1c_braced_fields(border_fields.get(2)?, 0)?;
         let code = reference.first()?.trim().parse::<i32>().ok()?;
-        let (_, name) = standard_style_item_for_code(code)?;
+        let (_, name) = style_item::order_and_name(code)?;
         return Some(format!(
             "<Value xsi:type=\"v8ui:Border\" ref=\"style:{name}\"/>"
         ));
@@ -37503,6 +37686,7 @@ fn parse_style_border_value_xml(value: &str) -> Option<String> {
 /// ones, reading a strikeout member as `underline` (mask 32), an italic
 /// member as `underline` (mask 8), and dropping height and weight outright
 /// (mask 6).
+const STYLE_FONT_MEMBER_FACE: u32 = 1;
 const STYLE_FONT_MEMBER_HEIGHT: u32 = 2;
 const STYLE_FONT_MEMBER_WEIGHT: u32 = 4;
 const STYLE_FONT_MEMBER_ITALIC: u32 = 8;
@@ -37537,7 +37721,7 @@ fn style_font_member<'a>(
     value
 }
 
-fn parse_style_font_value_xml(value: &str) -> String {
+fn parse_style_font_value_xml(value: &str) -> Option<String> {
     let fields = split_1c_braced_fields(value, 0).unwrap_or_default();
     let font_fields = fields
         .get(3)
@@ -37594,15 +37778,10 @@ fn parse_style_font_value_xml(value: &str) -> String {
             kind_xml = "AutoFont";
         } else {
             kind_xml = "StyleItem";
-            let raw = font_fields.get(3).copied().unwrap_or("{0}");
-            let raw_fields = split_1c_braced_fields(raw, 0).unwrap_or_default();
-            if let Some(code) = raw_fields
-                .first()
-                .and_then(|field| field.trim().parse::<i32>().ok())
-                && let Some((_, name)) = standard_style_item_for_code(code)
-            {
-                attrs.push(("ref", format!("style:{name}")));
-            }
+            let raw_fields = split_1c_braced_fields(font_fields.get(3)?, 0)?;
+            let code = raw_fields.first()?.trim().parse::<i32>().ok()?;
+            let item = style_item::font_by_code(code)?;
+            attrs.push(("ref", format!("style:{}", item.name)));
         }
         let mask = font_fields
             .get(2)
@@ -37634,6 +37813,15 @@ fn parse_style_font_value_xml(value: &str) -> String {
                 attrs.push((name, xml_bool(flag).to_string()));
             }
         }
+        if let Some(face) =
+            style_font_member(&font_fields, mask, STYLE_FONT_MEMBER_FACE, &mut cursor)
+        {
+            let face_name = parse_1c_quoted_string(face)?;
+            let position = usize::from(!ibcmd_schema::metadata_storage_facts::font_kind_is_auto(
+                kind,
+            ));
+            attrs.insert(position, ("faceName", face_name));
+        }
         scale = font_fields
             .get(cursor.saturating_add(1))
             .map(|field| field.trim())
@@ -37651,7 +37839,7 @@ fn parse_style_font_value_xml(value: &str) -> String {
         xml.push_str(&format!(" {name}=\"{}\"", escape_xml_text(&value)));
     }
     xml.push_str("/>");
-    xml
+    Some(xml)
 }
 
 fn font_height_xml(raw: Option<&str>) -> Option<String> {
@@ -40154,7 +40342,7 @@ fn format_report_source_xml(
     // reports of the 8.5.1.1150 ERP УХ export).
     // 8.3.27.2214 reads an 8.5 report record without it (fixture `v85_form`).
     match &report.auxiliary_variant_form {
-        Some(_) if source_version != InfobaseConfigSourceVersion::V2_21 => {}
+        Some(_) if source_version == InfobaseConfigSourceVersion::V2_20 => {}
         Some(auxiliary_variant_form) => push_optional_text_element(
             &mut xml,
             "\t\t\t",
@@ -46169,13 +46357,9 @@ mod external_data_source_tests;
 fn extension_activation_web_colors_share_the_native_dictionary() {
     for (code, name) in [(82, "Linen"), (88, "MediumGreen"), (138, "Tomato")] {
         assert_eq!(
-            style_web_color_name(code),
+            spellings::web(code).as_deref(),
             Some(format!("web:{name}").as_str())
         );
-        assert!(
-            ibcmd_form_native::WEB_COLOR_CODES
-                .iter()
-                .any(|(n, c)| *n == name && c.parse::<i32>().ok() == Some(code))
-        );
+        assert_eq!(ibcmd_1c_vocab::web_color::by_name(name), Some(code));
     }
 }

@@ -459,8 +459,8 @@ pub fn rewrite(
 ) -> Result<String> {
     let tuple = root_tuple(row)?;
     let captions = match source_version {
-        InfobaseConfigSourceVersion::V2_21 => Some(root_captions(row)?),
-        _ => None,
+        InfobaseConfigSourceVersion::V2_20 => None,
+        _ => Some(root_captions(row)?),
     };
     let header = tuple[1]
         .find("{3,")

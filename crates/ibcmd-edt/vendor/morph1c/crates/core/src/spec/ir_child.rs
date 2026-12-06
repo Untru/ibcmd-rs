@@ -96,6 +96,8 @@ pub const F_MAIN_FILTER: FieldId = FieldId(29);
 pub const F_DENY_INCOMPLETE_VALUES: FieldId = FieldId(30);
 /// `typeReductionMode` (Dimension) — Default TransformValues.
 pub const F_TYPE_REDUCTION_MODE: FieldId = FieldId(31);
+/// `binaryDataStorageLocationUse` (Resource, 8.3.26+) — sparse Enum, Default `""` (absent).
+pub const F_BINARY_DATA_STORAGE_LOCATION_USE: FieldId = FieldId(32);
 
 fn empty_str() -> PropertyValue {
     PropertyValue::Str(String::new())

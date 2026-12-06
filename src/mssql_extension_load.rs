@@ -592,12 +592,8 @@ pub(crate) fn activate_staged_extension_verified(
             MssqlStorageTable::ConfigCas,
             root,
         )?;
-        let source_version = match args.platform_profile {
-            crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150 => {
-                crate::cli::InfobaseConfigSourceVersion::V2_21
-            }
-            _ => crate::cli::InfobaseConfigSourceVersion::V2_20,
-        };
+        let source_version =
+            crate::platform::for_native_profile(args.platform_profile)?.xml_version();
         let schema = extension_transition_fallback(
             crate::mssql_extension_tree_load::require_nonstructural_stage(
                 &sql,
@@ -698,15 +694,7 @@ fn require_restructure_formats(
     active: u32,
     proposed: u32,
 ) -> Result<()> {
-    use crate::mssql_platform_profile::MssqlNativePlatformProfile;
-    let expected = match profile {
-        MssqlNativePlatformProfile::Platform8_3_27_2214 => 80_327,
-        MssqlNativePlatformProfile::Platform8_5_1_1150 => 80_501,
-        _ => bail!(
-            "extension restructuring is not measured for {}",
-            profile.id()
-        ),
-    };
+    let expected = crate::mssql_extension_restructure::measured_storage_format(profile)?;
     if active != expected || proposed != expected {
         bail!(
             "extension restructuring on {} requires the measured configinfo format {expected}; active={active}, staged={proposed}; no format upgrade was performed and nothing was changed",
@@ -1474,6 +1462,14 @@ mod tests {
         use crate::mssql_platform_profile::MssqlNativePlatformProfile::{
             Platform8_3_27_2214 as P27, Platform8_5_1_1150 as P85,
         };
+        assert!(
+            require_restructure_formats(
+                crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_1989,
+                80_327,
+                80_327,
+            )
+            .is_err()
+        );
         require_restructure_formats(P27, 80_327, 80_327).unwrap();
         require_restructure_formats(P85, 80_501, 80_501).unwrap();
         for legacy in [80_310, 80_314, 80_321, 80_324] {

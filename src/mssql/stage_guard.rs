@@ -726,7 +726,13 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
         return None;
     }
     match content_kind(relative) {
-        ContentKind::Xml => compare_xml(state, tree),
+        ContentKind::Xml => {
+            let normalized = normalize_native_import_tree_xml(relative, tree);
+            if state == normalized.as_ref() {
+                return None;
+            }
+            compare_xml(state, normalized.as_ref())
+        }
         ContentKind::Text => compare_text(state, tree),
         ContentKind::Binary => Some(vec![format!(
             "содержимое отличается (в дереве {} байт, в собранной конфигурации {})",
@@ -734,6 +740,44 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
             state.len()
         )]),
     }
+}
+
+/// Applies the exact canonicalizations that native `ibcmd config import`
+/// performs when importing legacy XML exported from a `.cf` database:
+/// 1. Dropping nil UUID `<Group>00000000-0000-0000-0000-000000000000</Group>`
+///    from `<GroupsOrder>` in `CommandInterface.xml`.
+/// 2. Dropping `<v8:item>` entries with empty `<v8:lang/>` inside
+///    `<xr:StandardTabularSection>` `<xr:Synonym>`.
+/// 3. Deduplicating duplicate `<Event name="...">` on a single form item
+///    (keeping the last handler).
+/// 4. Dropping shadowed `~List.Field~...` `<Field>` entries in `<UseAlways>`
+///    when plain `List.Field` is also present in the same `<UseAlways>`.
+/// 5. Resolving `<ReportResult xsi:type="xs:decimal">N</ReportResult>` and
+///    `<DetailsData xsi:type="xs:decimal">N</DetailsData>` to the referenced
+///    attribute name (or bare numeric id) and omitting `<BackColor>auto</BackColor>`
+///    on `<Button>`.
+fn normalize_native_import_tree_xml<'a>(
+    relative: &str,
+    tree: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    use ibcmd_xml::import_forms::{ImportDocument, normalize};
+    let mut out = ibcmd_xml::import_synonyms::without_empty_standard_tabular_synonyms(tree)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(tree));
+    let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    let kind = if lower.ends_with("commandinterface.xml") {
+        Some(ImportDocument::CommandInterface)
+    } else if lower.ends_with("/ext/form.xml") {
+        Some(ImportDocument::Form)
+    } else {
+        None
+    };
+    if let Some(kind) = kind
+        && let Some(normalized) = normalize(out.as_ref(), kind)
+    {
+        out = std::borrow::Cow::Owned(normalized);
+    }
+    out
 }
 
 fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
@@ -1952,5 +1996,144 @@ mod tests {
         assert!(wanted_with(Some("on"), false));
         assert!(wanted_with(Some("perhaps"), true));
         assert!(!wanted_with(Some("perhaps"), false));
+    }
+
+    #[test]
+    fn release_070_empty_synonym_languages_are_removed_in_every_position() {
+        let good = "<v8:item><v8:lang>ru</v8:lang><v8:content>Good</v8:content></v8:item>";
+        for empty_lang in ["<v8:lang/>", "<v8:lang></v8:lang>", "<v8:lang> </v8:lang>"] {
+            let empty = format!("<v8:item>{empty_lang}<v8:content>Drop</v8:content></v8:item>");
+            let wrap = |items: &str| {
+                format!(
+                    "<StandardTabularSections xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><xr:StandardTabularSection name=\"ExtDimensionTypes\"><xr:Synonym>{items}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"
+                )
+            };
+            for items in [
+                format!("{good}{empty}"),
+                format!("{empty}{good}"),
+                format!("{empty}{good}{empty}"),
+            ] {
+                let state = wrap(good);
+                let tree = wrap(&items);
+                assert_eq!(
+                    compare_content(
+                        "ChartsOfAccounts/Test.xml",
+                        state.as_bytes(),
+                        tree.as_bytes()
+                    ),
+                    None,
+                    "{items}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_strict_import_is_structural_and_preserves_unknown_data() {
+        let path = "CommonForms/Test/Ext/Form.xml";
+        let form = |body: &str| format!("<Form>{body}</Form>");
+        let shadow = "<Field>~List.Owner~List.OwnerRu</Field>";
+        let comment = form(&format!(
+            "<Attributes><Attribute><UseAlways><!-- <Field>List.Owner</Field> -->\n{shadow}\n</UseAlways></Attribute></Attributes>"
+        ));
+        let lost = comment.replace(shadow, "");
+        assert!(compare_content(path, lost.as_bytes(), comment.as_bytes()).is_some());
+        let events = form(
+            "<Events><Event name=\"OnChange\">First\n</Event><Event name=\"OnChange\">Second</Event></Events>",
+        );
+        let expected = form("<Events><Event name=\"OnChange\">Second</Event></Events>");
+        assert_eq!(
+            compare_content(path, expected.as_bytes(), events.as_bytes()),
+            None
+        );
+        let button = form(
+            "<Button name=\"B\" id=\"2\"><BackColor>auto</BackColor><ChildItems><InputField><BackColor>auto</BackColor></InputField></ChildItems></Button>",
+        );
+        let expected = button.replacen("<BackColor>auto</BackColor>", "", 1);
+        assert_eq!(
+            compare_content(path, expected.as_bytes(), button.as_bytes()),
+            None
+        );
+        let refs = form(
+            "<ReportResult xsi:type=\"xs:decimal\">17</ReportResult><Attributes><Attribute id=\"17\" name=\"Result\"/></Attributes>",
+        );
+        let expected = refs.replace(
+            "<ReportResult xsi:type=\"xs:decimal\">17</ReportResult>",
+            "<ReportResult>Result</ReportResult>",
+        );
+        assert_eq!(
+            compare_content(path, expected.as_bytes(), refs.as_bytes()),
+            None
+        );
+        let cmi = b"<CommandInterface><GroupsOrder><Group> 00000000-0000-0000-0000-000000000000 </Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>";
+        let expected = b"<CommandInterface><GroupsOrder><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>";
+        assert_eq!(compare_content("CommandInterface.xml", expected, cmi), None);
+    }
+
+    #[test]
+    fn review_standard_synonyms_preserve_unknown_attributes_and_empty_shape() {
+        let source = "<StandardTabularSections xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><xr:StandardTabularSection><xr:Synonym><v8:item extra=\"keep\"><v8:lang/><v8:content>Drop</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>";
+        let normalized =
+            normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", source.as_bytes());
+        assert_eq!(normalized.as_ref(), source.as_bytes());
+        let modeled = source.replace(" extra=\"keep\"", "");
+        let expected = modeled.replace(
+            "<xr:Synonym><v8:item><v8:lang/><v8:content>Drop</v8:content></v8:item></xr:Synonym>",
+            "<xr:Synonym/>",
+        );
+        assert_eq!(
+            compare_content(
+                "ChartsOfAccounts/Test.xml",
+                expected.as_bytes(),
+                modeled.as_bytes()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizes_native_import_canonicalizations_for_strict_verify() {
+        let cmi = br#"<CommandInterface><GroupsOrder><Group>00000000-0000-0000-0000-000000000000</Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>"#;
+        let normalized_cmi = String::from_utf8(
+            normalize_native_import_tree_xml("Subsystems/Test/Ext/CommandInterface.xml", cmi)
+                .into_owned(),
+        )
+        .unwrap();
+        assert!(!normalized_cmi.contains("00000000-0000-0000-0000-000000000000"));
+        assert!(normalized_cmi.contains("NavigationPanelOrdinary"));
+
+        let coa = br#"<StandardTabularSections xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym><v8:item><v8:lang/><v8:content>Title</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"#;
+        let normalized_coa = String::from_utf8(
+            normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", coa).into_owned(),
+        )
+        .unwrap();
+        assert!(!normalized_coa.contains("<v8:item>"));
+        assert!(!normalized_coa.contains("<v8:lang/>"));
+
+        let form = concat!(
+            "<Form>\r\n<ChildItems>\r\n",
+            "<InputField name=\"A\" id=\"1\">\r\n\t<Events>\r\n",
+            "\t\t<Event name=\"OnChange\">First</Event>\r\n",
+            "\t\t<Event name=\"OnChange\">Second</Event>\r\n",
+            "\t</Events>\r\n</InputField>\r\n",
+            "<Button name=\"B\" id=\"2\">\r\n\t<BackColor>auto</BackColor>\r\n</Button>\r\n",
+            "</ChildItems>\r\n<Attributes>\r\n<Attribute name=\"List\" id=\"1\">\r\n\t<UseAlways>\r\n",
+            "\t\t<Field>~List.DeletionMark~List.Mark</Field>\r\n",
+            "\t\t<Field>List.DeletionMark</Field>\r\n",
+            "\t\t<Field>~List.Owner~List.OwnerRu</Field>\r\n",
+            "\t</UseAlways>\r\n</Attribute>\r\n</Attributes>\r\n</Form>"
+        )
+        .as_bytes();
+        let normalized_form = String::from_utf8(
+            normalize_native_import_tree_xml("Reports/Test/Forms/Main/Ext/Form.xml", form)
+                .into_owned(),
+        )
+        .unwrap();
+        assert!(!normalized_form.contains(">First<"));
+        assert!(normalized_form.contains(">Second<"));
+        assert!(!normalized_form.contains("<BackColor>auto</BackColor>"));
+        assert!(!normalized_form.contains("~List.DeletionMark~List.Mark"));
+        assert!(normalized_form.contains("<Field>List.DeletionMark</Field>"));
+        assert!(normalized_form.contains("<Field>~List.Owner~List.OwnerRu</Field>"));
     }
 }

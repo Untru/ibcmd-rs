@@ -52,6 +52,14 @@ pub enum Opt {
     BinDataStrg,
     ClntNotifData,
     WebsocketData,
+    // `infobase create`
+    Locale,
+    DateOffset,
+    CreateDatabase,
+    Restore,
+    Load,
+    Import,
+    Apply,
     // `config`
     User,
     Password,
@@ -82,8 +90,11 @@ pub enum Opt {
     Report,
     Platform,
     Sqlcmd,
+    TrustServerCertificate,
     Settings,
     SourceVersion,
+    SourceFormat,
+    SourceProfile,
     ChartSeriesNames,
     DbPwdEnv,
     BaseFree,
@@ -165,6 +176,11 @@ pub const MODE_OPTIONS: &[OptSpec] = &[
     valued(Opt::WebsocketData, &["websocket-data"], None),
     valued(Opt::Report, &["report"], None),
     valued(Opt::Sqlcmd, &["sqlcmd"], None),
+    flag(
+        Opt::TrustServerCertificate,
+        &["trust-server-certificate"],
+        None,
+    ),
     valued(Opt::Settings, &["settings"], None),
     valued(Opt::Platform, &["platform"], None),
     valued(Opt::SourceVersion, &["source-version"], None),
@@ -173,6 +189,21 @@ pub const MODE_OPTIONS: &[OptSpec] = &[
     valued(Opt::RasEndpoint, &["ras-endpoint"], None),
     valued(Opt::ClusterId, &["cluster-id"], None),
     valued(Opt::InfobaseId, &["infobase-id"], None),
+];
+
+const CREATE_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Locale, &["locale"], Some('l')),
+    valued(Opt::DateOffset, &["date-offset"], None),
+    flag(Opt::CreateDatabase, &["create-database"], None),
+    valued(Opt::Restore, &["restore"], None),
+    valued(Opt::Load, &["load"], None),
+    valued(Opt::Import, &["import"], None),
+    valued(Opt::SourceFormat, &["source-format"], None),
+    valued(Opt::SourceProfile, &["source-profile"], None),
+    flag(Opt::Apply, &["apply"], None),
+    flag(Opt::Force, &["force"], Some('F')),
+    flag(Opt::Verify, &["verify"], None),
+    flag(Opt::NoVerify, &["no-verify"], None),
 ];
 
 const CONFIG_OPTIONS: &[OptSpec] = &[
@@ -205,6 +236,8 @@ const EXPORT_OBJECTS_OPTIONS: &[OptSpec] = &[
 const IMPORT_OPTIONS: &[OptSpec] = &[
     valued(Opt::Out, &["out"], Some('o')),
     valued(Opt::Extension, &["extension"], Some('e')),
+    valued(Opt::SourceFormat, &["source-format"], None),
+    valued(Opt::SourceProfile, &["source-profile"], None),
     flag(Opt::BaseFree, &["base-free"], None),
     flag(Opt::Verify, &["verify"], None),
     flag(Opt::NoVerify, &["no-verify"], None),
@@ -252,6 +285,8 @@ const APPLY_OPTIONS: &[OptSpec] = &[
 pub enum NodeKind {
     /// Needs one of its subcommands.
     Group,
+    /// `infobase create`.
+    Create,
     /// `infobase config export`.
     Export,
     ExportInfo,
@@ -299,7 +334,13 @@ pub static INFOBASE: Node = Node {
     kind: NodeKind::Group,
     options: MODE_OPTIONS,
     children: &[
-        unsupported("create", "Создание информационной базы"),
+        Node {
+            name: "create",
+            summary: "Создание информационной базы",
+            kind: NodeKind::Create,
+            options: CREATE_OPTIONS,
+            children: &[],
+        },
         unsupported("dump", "Выгрузка данных информационной базы"),
         unsupported("restore", "Загрузка данных информационной базы"),
         unsupported("clear", "Очистка информационной базы"),
@@ -516,6 +557,7 @@ pub struct Common {
     pub password: Option<String>,
     pub report: Option<PathBuf>,
     pub sqlcmd: Option<PathBuf>,
+    pub trust_server_certificate: bool,
     pub settings: Option<PathBuf>,
     /// `--platform` (ibcmd-rs's own): the platform whose XML format is read
     /// or written, a release (`8.3.27`) or an exact build of the registry.
@@ -564,6 +606,13 @@ pub enum ExportQueryKind {
     Objects,
 }
 
+/// Source format for `infobase config import` / `infobase create --import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportSourceFormat {
+    Xml,
+    Edt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportRequest {
     pub common: Common,
@@ -572,6 +621,10 @@ pub struct ImportRequest {
     pub verify: bool,
     /// `--no-verify`: check nothing.
     pub no_verify: bool,
+    /// `--source-format`: `xml` (default) or `edt`.
+    pub source_format: ImportSourceFormat,
+    /// `--source-profile`: explicit EDT profile when `--source-format=edt`.
+    pub source_profile: Option<String>,
     /// The directory as given.
     pub path: OsString,
 }
@@ -680,9 +733,25 @@ pub struct SaveRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRequest {
+    pub common: Common,
+    pub locale: Option<String>,
+    pub date_offset: i32,
+    pub create_database: bool,
+    pub import_dir: Option<PathBuf>,
+    pub source_format: ImportSourceFormat,
+    pub source_profile: Option<String>,
+    pub load_cf: Option<PathBuf>,
+    pub force: bool,
+    pub verify: bool,
+    pub no_verify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
     Version,
+    Create(CreateRequest),
     Export(ExportRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
@@ -962,7 +1031,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
                 path: scan.path.iter().map(|node| node.name).collect(),
             });
         }
-        NodeKind::Export
+        NodeKind::Create
+        | NodeKind::Export
         | NodeKind::ExportInfo
         | NodeKind::ExportStatus
         | NodeKind::ExportObjects
@@ -971,6 +1041,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Apply
         | NodeKind::Save
         | NodeKind::Load => {}
+    }
+    if node.kind == NodeKind::Create {
+        return parse_create(&scan);
     }
     if matches!(
         node.kind,
@@ -1144,15 +1217,57 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
                     second: "--no-verify".to_string(),
                 });
             }
+            let (source_format, source_profile) = parse_import_source_format(&scan)?;
+            if source_format == ImportSourceFormat::Edt && common.extension.is_some() {
+                return Err(Refusal::Unsupported(
+                    "Импорт расширения из проекта EDT (--source-format=edt --extension) пока не поддерживается"
+                        .to_string(),
+                ));
+            }
             Invocation::Import(ImportRequest {
                 common,
                 base_free: scan.has(Opt::BaseFree),
                 verify: scan.has(Opt::Verify),
                 no_verify: scan.has(Opt::NoVerify),
+                source_format,
+                source_profile,
                 path,
             })
         }
     })
+}
+
+fn parse_import_source_format(
+    scan: &Scan,
+) -> Result<(ImportSourceFormat, Option<String>), Refusal> {
+    let source_format = match scan.value(Opt::SourceFormat) {
+        None => ImportSourceFormat::Xml,
+        Some(value) if value.eq_ignore_ascii_case("xml") => ImportSourceFormat::Xml,
+        Some(value) if value.eq_ignore_ascii_case("edt") => ImportSourceFormat::Edt,
+        Some(other) => {
+            return Err(Refusal::InvalidValue {
+                option: "--source-format".to_string(),
+                value: other.to_string(),
+            });
+        }
+    };
+    let source_profile = match scan.value(Opt::SourceProfile) {
+        None => None,
+        Some(value) if value.trim().is_empty() => {
+            return Err(Refusal::InvalidValue {
+                option: "--source-profile".to_string(),
+                value: value.to_string(),
+            });
+        }
+        Some(value) => Some(value.trim().to_string()),
+    };
+    match (source_format, &source_profile) {
+        (ImportSourceFormat::Edt, None) => Err(Refusal::MissingValue("source-profile".to_string())),
+        (ImportSourceFormat::Xml, Some(_)) => Err(Refusal::NativeMalformed(
+            "Параметр --source-profile указывается только вместе с --source-format=edt".to_string(),
+        )),
+        _ => Ok((source_format, source_profile)),
+    }
 }
 
 /// `infobase config apply`, parsed as the platform's (8.3.27.2214) is: a
@@ -1243,7 +1358,12 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
         }
     }
     let command = scan.command();
-    for opt in [Opt::Out, Opt::Extension] {
+    for opt in [
+        Opt::Out,
+        Opt::Extension,
+        Opt::SourceFormat,
+        Opt::SourceProfile,
+    ] {
         if let Some(spelled) = scan.spelled(opt) {
             return Err(Refusal::UnsupportedOption {
                 option: spelled.to_string(),
@@ -1329,6 +1449,80 @@ fn parse_save(scan: &Scan) -> Result<Invocation, Refusal> {
         common,
         database_configuration: scan.has(Opt::Db),
         path,
+    }))
+}
+
+/// `infobase create`: creates an empty infobase on File, MSSQLServer, or PostgreSQL.
+fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    let command = scan.command();
+    if let Some(spelled) = scan.spelled(Opt::Restore) {
+        return Err(Refusal::UnsupportedOption {
+            option: spelled.to_string(),
+            command,
+        });
+    }
+    if scan.has(Opt::Apply) {
+        return Err(Refusal::Unsupported(
+            "Параметр `--apply` команды `infobase create` пока не поддерживается: \
+             создайте базу с `--import`/`--load`, затем выполните `config apply`"
+                .to_string(),
+        ));
+    }
+    if scan.has(Opt::Import) && scan.has(Opt::Load) {
+        return Err(Refusal::Conflict {
+            first: "--import".to_string(),
+            second: "--load".to_string(),
+        });
+    }
+    if scan.has(Opt::Verify) && scan.has(Opt::NoVerify) {
+        return Err(Refusal::Conflict {
+            first: "--verify".to_string(),
+            second: "--no-verify".to_string(),
+        });
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    let date_offset = match scan.value(Opt::DateOffset) {
+        None => 2000,
+        Some(value) => value
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|years| (0..=4000).contains(years))
+            .ok_or_else(|| Refusal::InvalidValue {
+                option: "--date-offset".to_string(),
+                value: value.to_string(),
+            })?,
+    };
+    if (scan.has(Opt::SourceFormat) || scan.has(Opt::SourceProfile)) && !scan.has(Opt::Import) {
+        return Err(Refusal::NativeMalformed(
+            "Параметры --source-format и --source-profile команды `infobase create` требуют --import"
+                .to_string(),
+        ));
+    }
+    let (source_format, source_profile) = parse_import_source_format(scan)?;
+    let common = common(scan)?;
+    Ok(Invocation::Create(CreateRequest {
+        common,
+        locale: scan.value(Opt::Locale).map(str::to_string),
+        date_offset,
+        create_database: scan.has(Opt::CreateDatabase),
+        import_dir: scan.value(Opt::Import).map(PathBuf::from),
+        source_format,
+        source_profile,
+        load_cf: scan.value(Opt::Load).map(PathBuf::from),
+        force: scan.has(Opt::Force),
+        verify: scan.has(Opt::Verify),
+        no_verify: scan.has(Opt::NoVerify),
     }))
 }
 
@@ -1444,6 +1638,7 @@ fn common(scan: &Scan) -> Result<Common, Refusal> {
         password: text(Opt::Password),
         report: path(Opt::Report),
         sqlcmd: path(Opt::Sqlcmd),
+        trust_server_certificate: scan.has(Opt::TrustServerCertificate),
         settings: path(Opt::Settings),
         platform,
         source_version,
@@ -2169,6 +2364,10 @@ mod tests {
                     )
                 }
                 // served, and needs nothing but the connection
+                NodeKind::Create => assert!(
+                    matches!(result, Ok(Invocation::Create(_))),
+                    "{path:?}: {result:?}"
+                ),
                 NodeKind::Apply => assert!(
                     matches!(result, Ok(Invocation::Apply(_))),
                     "{path:?}: {result:?}"
@@ -2241,7 +2440,43 @@ mod tests {
                 "--apply",
                 "--force",
             ]),
-            Err(Refusal::UnsupportedCommand("infobase create".to_string()))
+            Err(Refusal::Unsupported(
+                "Параметр `--apply` команды `infobase create` пока не поддерживается: \
+                 создайте базу с `--import`/`--load`, затем выполните `config apply`"
+                    .to_string()
+            ))
+        );
+        assert!(matches!(
+            parse(&[
+                "create",
+                "--dbms=PostgreSQL",
+                "--db-server=localhost:5432",
+                "--db-name=b",
+                "--locale=ru_RU",
+                "--create-database",
+                "--import=tree",
+            ]),
+            Ok(Invocation::Create(CreateRequest {
+                create_database: true,
+                date_offset: 2000,
+                import_dir: Some(ref dir),
+                ..
+            })) if dir == Path::new("tree")
+        ));
+        assert!(matches!(
+            parse(&["create", "--db-path=new_ib", "--locale=en_US", "--create-database"]),
+            Ok(Invocation::Create(CreateRequest {
+                locale: Some(ref loc),
+                create_database: true,
+                ..
+            })) if loc == "en_US"
+        ));
+        assert_eq!(
+            parse(&["create", "--db-path=new_ib", "--restore=dump.dt"]),
+            Err(Refusal::UnsupportedOption {
+                option: "--restore".to_string(),
+                command: "infobase create".to_string(),
+            })
         );
         // load is served (#353): its file is the argument
         assert!(matches!(
@@ -2621,6 +2856,140 @@ mod tests {
         assert!(matches!(
             parse(&["config", "save", "--remote=http://host:1545", "a.cf"]),
             Err(Refusal::UnsupportedServer(_))
+        ));
+    }
+
+    #[test]
+    fn trust_server_certificate_flag_is_parsed_for_mssql_commands() {
+        match parse(&[
+            "config",
+            "export",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=demo",
+            "--trust-server-certificate",
+            "out",
+        ]) {
+            Ok(Invocation::Export(request)) => {
+                assert!(request.common.trust_server_certificate);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&[
+            "config",
+            "import",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=demo",
+            "src",
+        ]) {
+            Ok(Invocation::Import(request)) => {
+                assert!(!request.common.trust_server_certificate);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&[
+                "config",
+                "export",
+                "--dbms=MSSQLServer",
+                "--db-name=demo",
+                "--trust-server-certificate=true",
+                "out",
+            ]),
+            Err(Refusal::Parse("trust-server-certificate".to_string()))
+        );
+    }
+
+    #[test]
+    fn direct_edt_import_flags_are_parsed_and_validated() {
+        match parse(&[
+            "config",
+            "import",
+            "--db-path=ib",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.20",
+            "proj",
+        ]) {
+            Ok(Invocation::Import(request)) => {
+                assert_eq!(request.source_format, ImportSourceFormat::Edt);
+                assert_eq!(
+                    request.source_profile.as_deref(),
+                    Some("edt-2025.2.3-xml-2.20")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&[
+                "config",
+                "import",
+                "--db-path=ib",
+                "--source-format=edt",
+                "proj",
+            ]),
+            Err(Refusal::MissingValue("source-profile".to_string()))
+        );
+        assert!(matches!(
+            parse(&[
+                "config",
+                "import",
+                "--db-path=ib",
+                "--source-profile=edt-2025.2.3-xml-2.20",
+                "proj",
+            ]),
+            Err(Refusal::NativeMalformed(_))
+        ));
+        assert_eq!(
+            parse(&[
+                "config",
+                "import",
+                "--db-path=ib",
+                "--source-format=yaml",
+                "proj",
+            ]),
+            Err(Refusal::InvalidValue {
+                option: "--source-format".to_string(),
+                value: "yaml".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse(&[
+                "config",
+                "import",
+                "--dbms=MSSQLServer",
+                "--db-name=demo",
+                "--extension=Ext",
+                "--source-format=edt",
+                "--source-profile=edt-2025.2.3-xml-2.20",
+                "proj",
+            ]),
+            Err(Refusal::Unsupported(_))
+        ));
+        match parse(&[
+            "create",
+            "--db-path=new_ib",
+            "--import=proj",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+        ]) {
+            Ok(Invocation::Create(request)) => {
+                assert_eq!(request.source_format, ImportSourceFormat::Edt);
+                assert_eq!(
+                    request.source_profile.as_deref(),
+                    Some("edt-2025.2.3-xml-2.21")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&[
+                "create",
+                "--db-path=new_ib",
+                "--source-format=edt",
+                "--source-profile=edt-2025.2.3-xml-2.21",
+            ]),
+            Err(Refusal::NativeMalformed(_))
         ));
     }
 }

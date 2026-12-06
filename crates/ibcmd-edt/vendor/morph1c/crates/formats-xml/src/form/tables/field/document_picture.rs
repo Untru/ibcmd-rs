@@ -45,6 +45,14 @@ pub(crate) static HTML_FIELD_EXT: &[FieldProj] = &[
         Codec::Color,
         Policy::Symmetric,
     ),
+    fp(
+        ff::F_EXT_BORDER,
+        "border",
+        "Border",
+        Region::Ext,
+        Codec::Border,
+        Policy::Symmetric,
+    ),
 ];
 
 /// extInfo ProgressBarField (`form:ProgressBarFieldExtInfo`). Геометрия (без verticalStretch)
@@ -726,6 +734,7 @@ pub(crate) static TRACK_BAR_FIELD_EXT: &[FieldProj] = &[
 pub(crate) static CHART_FIELD_EXT: &[FieldProj] = &[
     geo_width(keep("50", None, "50", DesOmit::Eq("50"))),
     geo_auto_max_width(Policy::OppositeBool),
+    geo_max_width(Policy::Symmetric),
     geo_height(keep("10", None, "10", DesOmit::Eq("10"))),
     geo_auto_max_height(Policy::OppositeBool),
     // maxHeight — Symmetric Int (ERP 1⟷1; cf-ячейка НЕ витнесснута — типизированный отказ
@@ -734,6 +743,9 @@ pub(crate) static CHART_FIELD_EXT: &[FieldProj] = &[
     geo_h_stretch(Policy::OppositeBool),
     geo_v_stretch(Policy::OppositeBool),
 ];
+
+/// extInfo PlannerField (`form:PlannerFieldExtInfo`): та же геометрия, что у ChartField.
+pub(crate) static PLANNER_FIELD_EXT: &[FieldProj] = CHART_FIELD_EXT;
 
 /// extInfo GanttChartField (`form:GanttChartFieldExtInfo`): та же геометрия, что у ChartField
 /// (width/height — KEEP 50/10; autoMax*/stretch — OppositeBool). Авто-таблица (`<autoTable>` ⟷
@@ -806,6 +818,14 @@ pub(crate) static FLOWCHART_FIELD_EXT: &[FieldProj] = &[
         Region::Ext,
         Codec::Bool,
         Policy::OppositeBool,
+    ),
+    fp(
+        ff::F_EXT_BORDER_COLOR,
+        "borderColor",
+        "BorderColor",
+        Region::Ext,
+        Codec::Color,
+        Policy::Symmetric,
     ),
 ];
 

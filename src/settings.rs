@@ -675,9 +675,6 @@ fn source_tree_platform(source_root: &Path) -> Result<Option<Sourced<PlatformSpe
         return Ok(None);
     };
     let xml = match version.as_str() {
-        "2.17" => InfobaseConfigSourceVersion::V2_17,
-        "2.18" => InfobaseConfigSourceVersion::V2_18,
-        "2.19" => InfobaseConfigSourceVersion::V2_19,
         "2.20" => InfobaseConfigSourceVersion::V2_20,
         "2.21" => InfobaseConfigSourceVersion::V2_21,
         other => bail!(

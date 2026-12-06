@@ -1459,7 +1459,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
 
     // The restructure check, only when nothing else rules the stage out.
     if reasons.is_empty() {
-        let gate = ApplyCheckGate::new(sql, xml_version_of(options.platform_profile));
+        let gate = ApplyCheckGate::new(sql, Some(xml_version_of(options.platform_profile)?));
         let none_names: HashSet<String> = HashSet::new();
         let consumed_names: HashSet<String> =
             deleted_note.iter().map(|_| "deleted".to_owned()).collect();

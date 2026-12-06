@@ -429,10 +429,7 @@ mod tests {
             match version {
                 "8.3.24.1819" => assert_eq!(
                     platform_constants,
-                    [
-                        ("platform.form_layout", "8.3"),
-                        ("platform.xml_format", "2.17")
-                    ]
+                    [("platform.observed_xcf_version", "2.17")]
                 ),
                 "8.3.27.1989" | "8.3.27.2214" => assert_eq!(
                     platform_constants,
@@ -444,6 +441,7 @@ mod tests {
                 _ => assert_eq!(
                     platform_constants,
                     [
+                        ("platform.dcs.empty_picture", "stored"),
                         (
                             "platform.feature.palette-colors",
                             "2dd2d9e1-40c8-430b-a433-a81ec6856ab0"
@@ -631,8 +629,11 @@ mod tests {
         ] {
             let id = ProfileId::parse(&format!("platform-{build}")).unwrap();
             let profile = registry.get(&id).unwrap();
-            assert_eq!(profile.constants["platform.xml_format"].value, dialect);
-            assert_eq!(profile.constants["platform.form_layout"].value, "8.3");
+            assert_eq!(
+                profile.constants["platform.observed_xcf_version"].value,
+                dialect
+            );
+            assert!(!profile.constants.contains_key("platform.xml_format"));
         }
         assert!(
             registry

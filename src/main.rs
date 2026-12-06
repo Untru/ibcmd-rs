@@ -71,6 +71,18 @@ fn run() -> Result<()> {
                 std::process::exit(2);
             }
         },
+        Commands::Translate(args) => {
+            let json = args.json;
+            let report = ibcmd_rs::commands::translate::run(&args);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{report}");
+            }
+            if !report.ok {
+                std::process::exit(2);
+            }
+        }
         // The platform ibcmd's modes: its syntax, its messages, its exit codes.
         Commands::Infobase(args) => std::process::exit(ibcmd_rs::dropin::run_infobase(&args.args)),
         Commands::Help(args) => std::process::exit(ibcmd_rs::dropin::run_help(&args.args)),
@@ -78,6 +90,7 @@ fn run() -> Result<()> {
         Commands::Mcp(args) => ibcmd_rs::mcp::run(args)?,
         Commands::EditorSqlStageWorker => ibcmd_rs::server::run_sql_stage_worker()?,
         Commands::Serve(_) => std::process::exit(ibcmd_rs::server::run_stdio()),
+        Commands::Agent(args) => std::process::exit(ibcmd_rs::server::run_agent(args)?),
         Commands::Objects(args) => ibcmd_rs::commands::objects::run(args)?,
         Commands::Eventlog(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("eventlog")),
         Commands::Config(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("config")),

@@ -9,8 +9,17 @@ Read-only for the inspected database: the kit never writes to it.  It only
 creates and drops an Extended Events session on the server.
 
 Needs: PowerShell 7 (or Windows PowerShell 5.1), Python 3.9+, SQL Server with
-Windows authentication for the current user (`ALTER ANY EVENT SESSION` for the
-trace).  No sqlcmd, no bcp, no pip packages.
+existing Windows authentication or an existing SQL login (`ALTER ANY EVENT SESSION`
+for the trace). No sqlcmd, no bcp, no pip packages. Capture inspection connections require encryption
+and validate the server certificate by default. `-TrustServerCertificate` is an
+explicit opt-in for an authorized self-signed endpoint; it keeps encryption.
+
+All four entry points accept `-SqlUser <existing-login>` and
+`-SqlPasswordEnv <name>` (default `IBCMD_DB_PSW`). A SQL password is read only
+from that child-process environment variable and passed through `SqlCredential`;
+it is never placed in an argument or connection string. Missing passwords refuse
+locally. Leave `-SqlUser` empty to use the current Windows identity. No account,
+permission or server security setting is changed by these options.
 
 | Script | What it does |
 |---|---|
@@ -144,9 +153,23 @@ filtered by `sqlserver.database_id`, events `rpc_completed`, `sql_batch_complete
 `sql_transaction` (user transactions: begin/commit/rollback with the duration),
 `begin/commit/rollback_tran_completed`, `error_reported` (severity 11+), optionally
 `sql_statement_completed` (`-IncludeStatements`); actions: event sequence, session,
-transaction id, client application, database.  Files under
-`C:\temp\ibcmd_rs_04\<Track>\`, deleted after the export (`-KeepXel` keeps them).
+transaction id, client application, client PID and database. Files default to
+`<OutDir>\xel`; `-XelDirectory` selects an explicit server-local directory,
+for example an approved F-drive task directory. They are deleted after export
+unless `-KeepXel` is set.
 The session is stopped and dropped even when the command fails.
+Stop must be confirmed before raw export; a stop failure throws instead of
+producing a successful trace record. The gate rejects an explicitly failed or
+unknown recorded stop marker, but remains only an artifact prerequisite check.
+
+`-ClientProcessId <pid>` selects only that native client's events across database
+contexts, useful for a new infobase on a shared server. It cannot combine with
+`-AllDatabases` or `-Predicate`, and both capture/trace refuse that ambiguity
+before connecting. The caller must own/hold the native process before SQL begins,
+then verify actual PID/SPID/phase coverage and raw events. Do not use
+`-AllDatabases` on a shared server; unknown child-session coverage is a failed
+control. Native initialization of a precreated SQL database must be labelled
+separately from physical SQL database/file creation.
 `-AllDatabases` replaces the database filter by "non-system sessions" (use it when
 the command also works in `master`, like `infobase create` may).
 

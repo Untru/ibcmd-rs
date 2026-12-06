@@ -9,9 +9,11 @@
 #[doc(hidden)]
 pub mod export;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use super::attribute::{attribute_body, bool_prop, localized_prop, typed_header};
+use super::attribute::{
+    attribute_body, attribute_body_with_type_pattern, bool_prop, localized_prop, typed_header,
+};
 use super::brace::{Brace, NIL_UUID};
 use super::types::{form_uuid, metadata_ref, object_uuid, type_pattern};
 use super::xml::Element;
@@ -111,12 +113,28 @@ fn language(object: &ObjectXml<'_>) -> Result<Brace> {
 /// XML tells them apart, so it is written as `0`.
 fn constant(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let properties = object.properties()?;
+    let inherited_type_pattern = if properties.child_text("ObjectBelonging") == Some("Adopted")
+        && properties.child("Type").is_none()
+    {
+        let base_id = properties
+            .child_text("ExtendedConfigurationObject")
+            .context("adopted Constant without Type has no ExtendedConfigurationObject")?;
+        Some(context.index.external_constant_patterns.get(&base_id.to_ascii_lowercase())
+            .with_context(|| format!("adopted Constant {} has no evidenced inherited Type for extended object {base_id}; provide the main configuration context", object.name))?)
+    } else {
+        None
+    };
     let (manager_type, manager_value) = generated_ids(object.element, "Manager")?;
     let (value_manager_type, value_manager_value) = generated_ids(object.element, "ValueManager")?;
     let (key_type, key_value) = generated_ids(object.element, "ValueKey")?;
     Ok(row(brace_list![
         Brace::num(16),
-        attribute_body(&object.uuid, properties, context)?,
+        attribute_body_with_type_pattern(
+            &object.uuid,
+            properties,
+            context,
+            inherited_type_pattern
+        )?,
         manager_type,
         manager_value,
         value_manager_type,
@@ -561,6 +579,52 @@ mod tests {
             path: std::path::Path::new("."),
         };
         serialize(&compile(&object, &context).unwrap()).replace("\r\n", "")
+    }
+
+    #[test]
+    fn an_adopted_constant_keeps_the_actual_main_type_without_controlling_type() {
+        let base_id = "cc5cbab1-d40b-5448-b379-20e3f477de96";
+        let mut xml = format!(r#"<Constant uuid="{JOB}"><InternalInfo>"#);
+        for category in ["Manager", "ValueManager", "ValueKey"] {
+            xml.push_str(&format!(r#"<GeneratedType category="{category}"><TypeId>{MODULE}</TypeId><ValueId>{MODULE}</ValueId></GeneratedType>"#));
+        }
+        xml.push_str(&format!(r#"</InternalInfo><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Adopted</Name><Comment/><ExtendedConfigurationObject>{base_id}</ExtendedConfigurationObject><DefaultForm/></Properties></Constant>"#));
+        let constant = element(&xml);
+        let object = ObjectXml {
+            element: &constant,
+            kind: "Constant",
+            uuid: JOB.into(),
+            name: "Adopted".into(),
+            path: std::path::Path::new(""),
+        };
+        let mut context = context();
+        let error = compile(&object, &context).unwrap_err().to_string();
+        assert!(error.contains("no evidenced inherited Type"), "{error}");
+        // Native combined-real-world stores this exact string pattern for
+        // the borrowed constant whose extension XML only controls DefaultForm.
+        let pattern = brace_list![
+            Brace::str("Pattern"),
+            brace_list![Brace::str("S"), Brace::num(10), Brace::num(1)]
+        ];
+        context
+            .index
+            .external_constant_patterns
+            .insert(base_id.into(), pattern.clone());
+        let compiled = compile(&object, &context).unwrap();
+        let serialized = serialize(&compiled).replace("\r\n", "");
+        assert!(serialized.contains(r#"{"Pattern",{"S",10,1}}"#));
+        assert!(!serialized.contains(r#"{"Pattern"}"#));
+        // A user-controlled Type remains authoritative, not the inherited one.
+        let explicit = element(&xml.replace(
+            "<DefaultForm/>",
+            "<Type><Type>xs:boolean</Type></Type><DefaultForm/>",
+        ));
+        let own_type = ObjectXml {
+            element: &explicit,
+            ..object
+        };
+        let serialized = serialize(&compile(&own_type, &context).unwrap()).replace("\r\n", "");
+        assert!(serialized.contains(r#"{"Pattern",{"B"}}"#));
     }
 
     #[test]

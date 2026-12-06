@@ -20,8 +20,10 @@
 //! its next step (`crate::cancel`) and a queued one before it starts. stdout
 //! carries the protocol only; the engine's own diagnostics go to stderr.
 
+mod agent;
 mod apply;
 mod sql_stage;
+pub use agent::{AgentArgs, run_agent};
 pub use sql_stage::run_worker as run_sql_stage_worker;
 pub mod infobases;
 pub mod rpc;
@@ -64,6 +66,8 @@ pub const METHODS: &[&str] = &[
     "config/pending",
     "config/apply",
     "config/apply/prepare",
+    "translation/list",
+    "translation/preview",
 ];
 
 /// The stack of the worker thread: the export walks deeply nested sources
@@ -125,6 +129,10 @@ pub fn run_stdio() -> i32 {
 
 /// Serves one client: frames from `input`, answers to `output`.
 pub fn serve(input: &mut dyn BufRead, output: Output) -> i32 {
+    serve_session(input, output, None)
+}
+
+fn serve_session(input: &mut dyn BufRead, output: Output, agent: Option<agent::Bound>) -> i32 {
     let in_flight: InFlight = Arc::default();
     let shutdown = Arc::new(AtomicBool::new(false));
     let (jobs, queue) = mpsc::channel::<Job>();
@@ -135,7 +143,7 @@ pub fn serve(input: &mut dyn BufRead, output: Output) -> i32 {
         std::thread::Builder::new()
             .name("ibcmd-rs-serve".to_string())
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || work(queue, output, in_flight, shutdown))
+            .spawn(move || work(queue, output, in_flight, shutdown, agent))
     };
     let worker = match worker {
         Ok(worker) => worker,
@@ -258,6 +266,7 @@ fn work(
     output: Output,
     in_flight: InFlight,
     shutdown: Arc<AtomicBool>,
+    agent: Option<agent::Bound>,
 ) {
     let mut state = State {
         output: output.clone(),
@@ -268,6 +277,7 @@ fn work(
         sessions: HashMap::new(),
         import_plans: HashMap::new(),
         connection_epoch: 0,
+        agent,
     };
     for job in queue {
         let outcome = if job.cancel.load(Ordering::SeqCst) {
@@ -278,6 +288,11 @@ fn work(
                 state.handle(&job.id, &job.method, job.params)
             }))
             .unwrap_or_else(|panic| {
+                if state.agent.is_some() {
+                    state.sessions.clear();
+                    state.import_plans.clear();
+                    state.connection_epoch = state.connection_epoch.wrapping_add(1);
+                }
                 let message = panic
                     .downcast_ref::<String>()
                     .cloned()
@@ -349,6 +364,13 @@ struct InitializeParams {
     /// the same id).
     #[serde(default)]
     infobases: Vec<EntryParams>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TranslationPreviewParams {
+    profile: String,
+    target_language: String,
 }
 
 #[derive(Deserialize)]
@@ -448,6 +470,7 @@ struct State {
     sessions: HashMap<String, Session>,
     import_plans: HashMap<String, (String, u64, crate::file_import::Plan)>,
     connection_epoch: u64,
+    agent: Option<agent::Bound>,
 }
 
 impl State {
@@ -464,6 +487,39 @@ impl State {
                 "initialize first",
             ));
         }
+        if self.agent.is_some() {
+            if method == "initialize" {
+                return self.initialize_agent(params);
+            }
+            let mapped = self
+                .agent
+                .as_ref()
+                .expect("checked above")
+                .map(method, params)?;
+            // Any attempt may have changed an external generation, even on an
+            // error. Drop the cached session before serving another request.
+            let mut result = self.handle_method(id, method, mapped.params);
+            if mapped.publication {
+                self.sessions.clear();
+                self.import_plans.clear();
+                self.connection_epoch = self.connection_epoch.wrapping_add(1);
+            }
+            if let (Ok(value), Some(stage)) = (&mut result, mapped.stage) {
+                if let Some(result) = value.as_object_mut() {
+                    result.insert("stagingDir".into(), json!(stage.keep()));
+                }
+            }
+            return result;
+        }
+        self.handle_method(id, method, params)
+    }
+
+    fn handle_method(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         match method {
             "initialize" => self.initialize(parse(params)?),
             "shutdown" => {
@@ -484,6 +540,8 @@ impl State {
             "config/pending" => self.pending(parse(params)?),
             "config/apply" => self.apply_config(parse(params)?),
             "config/apply/prepare" => self.prepare_apply(parse(params)?),
+            "translation/list" => self.translation_list(),
+            "translation/preview" => self.translation_preview(parse(params)?),
             other => Err(RpcError::new(
                 codes::METHOD_NOT_FOUND,
                 format!("no method {other}"),
@@ -578,6 +636,37 @@ impl State {
             })
             .collect::<Vec<_>>();
         Ok(json!({ "infobases": infobases }))
+    }
+
+    fn translation_list(&self) -> Result<Value, RpcError> {
+        let profiles =
+            crate::translation_preview::load_profiles(&self.settings).map_err(failure)?;
+        Ok(
+            json!({"profiles": profiles.values().map(|profile| profile.choice()).collect::<Vec<_>>() }),
+        )
+    }
+
+    fn translation_preview(&self, params: TranslationPreviewParams) -> Result<Value, RpcError> {
+        let profiles =
+            crate::translation_preview::load_profiles(&self.settings).map_err(failure)?;
+        let profile = profiles
+            .get(&params.profile)
+            .ok_or_else(|| RpcError::invalid_params("unknown translation profile"))?;
+        let preview = profile
+            .preview_directory(&params.target_language)
+            .map_err(failure)?;
+        let value = serde_json::to_value(preview).map_err(|error| failure(error.into()))?;
+        if serde_json::to_vec(&value)
+            .map_err(|error| failure(error.into()))?
+            .len()
+            > rpc::MAX_BODY_BYTES
+        {
+            return Err(RpcError::new(
+                codes::OPERATION_FAILED,
+                "translation result too large, narrow the configured scopes",
+            ));
+        }
+        Ok(value)
     }
 
     fn entry(&self, id: &str) -> Result<&Entry, RpcError> {

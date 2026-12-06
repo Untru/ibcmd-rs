@@ -1,13 +1,17 @@
 //! Directory conversion keeps physical payloads in owned stages; the public model stays authoritative.
 use crate::{
-    ConversionOptions, Disposition, EdtError, codec,
+    ConversionOptions, Disposition, EdtError,
+    borrowed_common_modules::BorrowedCommonModules,
+    borrowed_descriptors::BorrowedDescriptors,
+    borrowed_languages::{self, BorrowedLanguages},
+    codec,
     disk::{self, Inventory},
-    provenance,
+    interfaces, provenance,
 };
 use ibcmd_core::model::CanonicalConfiguration;
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Debug)]
 pub struct DirectoryFileAccounting {
@@ -89,6 +93,10 @@ impl DirectoryConversion {
     pub fn verify(&self) -> Result<(), EdtError> {
         self.output.verify()
     }
+    /// Private owned stage root holding the verified converted tree until dropped.
+    pub fn stage_root(&self) -> &Path {
+        &self.output.root
+    }
     /// Stream-copy into a sibling, verify all bytes and exclusively publish a new directory.
     pub fn publish_new(&self, destination: impl AsRef<Path>) -> Result<(), EdtError> {
         let destination = destination.as_ref();
@@ -133,16 +141,20 @@ fn stage() -> Result<tempfile::TempDir, EdtError> {
         .tempdir()
         .map_err(EdtError::source)
 }
-fn render(
+fn render_with_interfaces(
     format: Format,
     config: &Configuration,
     dest: &Path,
     version: FormatVersion,
+    iface_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Inventory, EdtError> {
     morph1c_core::version::with_roundtrip_target(version, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
     .map_err(EdtError::source)?;
+    if format == Format::Designer {
+        interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
+    }
     Inventory::scan(dest)
 }
 fn read_config(
@@ -285,13 +297,22 @@ fn xml_to_edt(
             "XML input occupies reserved provenance namespace",
         ));
     }
+    if let Some(root) = source.inventory.entry("Configuration.xml") {
+        codec::validate_xml_to_edt_root(&source.inventory.read_entry(root)?)?;
+    }
     let owner = stage()?;
     let config = read_config(Format::Designer, &source.inventory, version)?;
-    let rebuilt = render(
+    let iface_files = interfaces::collect_from_inventory(
+        &source.inventory,
+        interfaces::DESIGNER_PREFIX,
+        &config,
+    )?;
+    let rebuilt = render_with_interfaces(
         Format::Designer,
         &config,
         &owner.path().join("rebuilt"),
         version,
+        &iface_files,
     )?;
     let forms = native_body_closure(&config, &rebuilt, version)?;
     let files = accounting(
@@ -304,7 +325,14 @@ fn xml_to_edt(
     cleanup_stage(&rebuilt.root)?;
     let project = owner.path().join("project");
     fs::create_dir(&project).map_err(EdtError::source)?;
-    render(Format::Edt, &config, &project.join("src"), version)?;
+    render_with_interfaces(
+        Format::Edt,
+        &config,
+        &project.join("src"),
+        version,
+        &iface_files,
+    )?;
+    interfaces::write_to_dir(&project, interfaces::EDT_PREFIX, &iface_files)?;
     // Identical profile/control serialization to the existing public memory lane.
     codec::write_project_controls(&config, &project, runtime)?;
     let generated = Inventory::scan(&project)?;
@@ -342,14 +370,13 @@ fn edt_to_xml(
         .inventory
         .entry("DT-INF/PROJECT.PMF")
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
-    codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
-    if source
+    let manifest_bytes = source.inventory.read_entry(manifest)?;
+    let base = codec::project_version_bytes(&manifest_bytes, options, version)?;
+    let descriptor = source
         .inventory
         .entry("src/Configuration/Configuration.mdo")
-        .is_none()
-    {
-        return Err(EdtError::new("missing src/Configuration/Configuration.mdo"));
-    }
+        .ok_or_else(|| EdtError::new("missing src/Configuration/Configuration.mdo"))?;
+    let mut nature = None;
     for (index, entry) in source
         .inventory
         .entries
@@ -361,8 +388,15 @@ fn edt_to_xml(
             entry.path.as_str(),
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
-            codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
-        } else if !entry.path.starts_with(provenance::PREFIX) {
+            nature = nature.or(codec::validate_control(
+                &entry.path,
+                &source.inventory.read_entry(index)?,
+            )?);
+        } else if entry.path != crate::TRANSLATION_STORAGES_PATH
+            && !codec::is_workspace_auxiliary(&entry.path)
+            && !entry.path.starts_with(provenance::PREFIX)
+            && !interfaces::is_edt_interface_path(&entry.path)
+        {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
                 entry.path
@@ -371,8 +405,59 @@ fn edt_to_xml(
     }
     let owner = stage()?;
     let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
-    let config = read_config(Format::Edt, &typed_source, version)?;
-    let rebuilt = render(Format::Edt, &config, &owner.path().join("rebuilt"), version)?;
+    let borrowed = if base.is_some() {
+        BorrowedLanguages::read(&source.inventory.read_entry(descriptor)?)?
+    } else {
+        BorrowedLanguages::default()
+    };
+    let common_modules = if base.is_some() {
+        BorrowedCommonModules::read(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+        )?
+    } else {
+        BorrowedCommonModules::default()
+    };
+    let descriptors = if base.is_some() {
+        BorrowedDescriptors::read(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+            version,
+        )?
+    } else {
+        BorrowedDescriptors::default()
+    };
+    let typed_source = if borrowed.codec_input.is_some()
+        || !common_modules.is_empty()
+        || !descriptors.is_empty()
+    {
+        let project = owner.path().join("typed-extension");
+        let control = project.join("DT-INF");
+        fs::create_dir_all(&control).map_err(EdtError::source)?;
+        fs::write(control.join("PROJECT.PMF"), &manifest_bytes).map_err(EdtError::source)?;
+        let destination = project.join("src");
+        typed_source.copy_to(&destination)?;
+        if let Some(bytes) = &borrowed.codec_input {
+            fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
+                .map_err(EdtError::source)?;
+        }
+        common_modules.write_codec_input(&destination)?;
+        descriptors.write_codec_input(&destination)?;
+        Inventory::scan(&destination)?
+    } else {
+        typed_source
+    };
+    let mut config = read_config(Format::Edt, &typed_source, version)?;
+    codec::validate_project_root(base, nature, &config)?;
+    let iface_files =
+        interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
+    let rebuilt = render_with_interfaces(
+        Format::Edt,
+        &config,
+        &owner.path().join("rebuilt"),
+        version,
+        &iface_files,
+    )?;
     let mut files = accounting(
         &typed_source,
         &rebuilt,
@@ -395,20 +480,33 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
-    let rendered = render(
-        Format::Designer,
-        &config,
-        &owner.path().join("rendered"),
-        version,
-    )?;
+    files.extend(
+        descriptors
+            .consumed_asset_paths()
+            .map(|path| DirectoryFileAccounting {
+                path: format!("src/{path}"),
+                disposition: Disposition::Converted,
+            }),
+    );
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
+            if base.is_some() {
+                return Err(EdtError::new(
+                    "retained Designer provenance is unsupported for EDT extensions",
+                ));
+            }
             let original_config = read_config(Format::Designer, &original, version)?;
-            let original_rebuilt = render(
+            let original_ifaces = interfaces::collect_from_inventory(
+                &original,
+                interfaces::DESIGNER_PREFIX,
+                &original_config,
+            )?;
+            let original_rebuilt = render_with_interfaces(
                 Format::Designer,
                 &original_config,
                 &owner.path().join("original-rebuilt"),
                 version,
+                &original_ifaces,
             )?;
             let forms = native_body_closure(&original_config, &original_rebuilt, version)?;
             accounting(
@@ -420,6 +518,7 @@ fn edt_to_xml(
             )?;
             if provenance::semantic_digest(&original_config)?
                 != provenance::semantic_digest(&config)?
+                || original_ifaces != iface_files
             {
                 return Err(EdtError::new(
                     "retained original XML disagrees with current typed EDT semantics",
@@ -428,7 +527,25 @@ fn edt_to_xml(
             cleanup_stage(&original_rebuilt.root)?;
             original.copy_to(&owner.path().join("restored"))?
         }
-        None => rendered,
+        None => {
+            codec::project_designer_script_default(&mut config);
+            let destination = owner.path().join("rendered");
+            let rendered = render_with_interfaces(
+                Format::Designer,
+                &config,
+                &destination,
+                version,
+                &iface_files,
+            )?;
+            if base.is_some() {
+                borrowed.write_designer(&destination)?;
+                common_modules.write_designer(&destination)?;
+                descriptors.write_designer(&destination, version)?;
+                Inventory::scan(&destination)?
+            } else {
+                rendered
+            }
+        }
     };
     let canonical = codec::canonical_inventory_with_policy(
         &output,
@@ -498,7 +615,7 @@ fn restore(
     let generated = project
         .entries
         .iter()
-        .filter(|entry| !entry.path.starts_with(provenance::PREFIX))
+        .filter(|entry| provenance::affects_snapshot(&entry.path))
         .map(|entry| (entry.path.clone(), disk::hex(entry.digest)))
         .collect::<std::collections::BTreeMap<_, _>>();
     if generated != manifest.generated || provenance::semantic_digest(config)? != manifest.semantics

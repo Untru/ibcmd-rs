@@ -16,7 +16,7 @@ TRACE_FILES = ('events.xml.gz', 'events.tsv.gz', 'session.sql', 'command.log',
                'service-writes.tsv', 'data-writes.tsv', 'ddl.sql', 'transactions.tsv')
 
 
-def check_capture(root):
+def check_capture(root, require_physical=False):
     root = Path(root).resolve()
     errors = []
 
@@ -60,17 +60,40 @@ def check_capture(root):
         errors.append('trace: command did not complete successfully; retain failed capture separately')
     if trace.get('include_statements') is not True:
         errors.append('trace: statement-level capture required')
+    # Legacy metadata has no stop marker; it is still only a prerequisite gate.
+    # A collector that records a marker must never turn unknown/failed into success.
+    if 'stop_confirmed' in trace and trace['stop_confirmed'] is not True:
+        errors.append('trace: recorded XE stop must be confirmed true')
     for name in TRACE_FILES:
         artifact('trace/' + name, nonempty=name in ('events.xml.gz', 'events.tsv.gz', 'session.sql'))
     for phase in ('before', 'after'):
         meta = metadata(phase + '/meta.json')
+        if (root/phase/'incomplete.json').exists():
+            errors.append(f'{phase}: snapshot is incomplete')
+        if require_physical and meta.get('strict_physical') is not True:
+            errors.append(f'{phase}: strict physical snapshot required')
+        if meta.get('strict_physical') is True:
+            physical = meta.get('physical_tables')
+            if meta.get('physical_format') != 'file-parts-v1' or not isinstance(physical, dict) or len(physical) > 10000:
+                errors.append(f'{phase}: complete bounded physical inventory required')
+            else:
+                for table, counters in physical.items():
+                    if not isinstance(table, str) or '/' in table or '\\' in table or table in ('.', '..'):
+                        errors.append(f'{phase}: invalid physical table name')
+                        continue
+                    if not isinstance(counters, dict) or any(type(counters.get(key)) is not int or counters[key] < 0 for key in ('rows', 'files', 'payload_bytes')):
+                        errors.append(f'{phase}: invalid physical counters')
+                    artifact(f'{phase}/physical/{table}.tsv', nonempty=True)
         for key in ('database', 'database_id', 'server'):
             if not meta.get(key) or meta.get(key) != trace.get(key):
                 errors.append(f'{phase}: {key} must match trace identity')
         for name in SNAPSHOT_FILES:
             artifact(phase + '/' + name, nonempty=True)
         rows = meta.get('service_rows')
-        if not isinstance(rows, dict) or not rows or len(rows) > 10000:
+        empty_database = (meta.get('strict_physical') is True and type(meta.get('tables')) is int and
+                          meta['tables'] == 0 and meta.get('service_tables') == [] and
+                          meta.get('physical_tables') == {})
+        if not isinstance(rows, dict) or (not rows and not empty_database) or len(rows) > 10000:
             errors.append(f'{phase}: bounded, nonempty service_rows inventory required')
             continue
         tables = meta.get('service_tables')
@@ -91,9 +114,10 @@ def check_capture(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path)
+    parser.add_argument('--require-physical', action='store_true', help='refuse legacy snapshots; full blob verification remains separate')
     args = parser.parse_args(argv)
     try:
-        errors = check_capture(args.capture)
+        errors = check_capture(args.capture, require_physical=args.require_physical)
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         errors = [f'capture cannot be inspected: {exc}']
     print(json.dumps({'artifact_gate': 'incomplete' if errors else 'complete',

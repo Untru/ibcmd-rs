@@ -17,6 +17,9 @@ struct FileDocument {
     // MCP validates its own policy; ordinary commands share this settings file.
     #[serde(default, rename = "mcp")]
     _mcp: Option<toml::Value>,
+    // The read-only preview validates its own optional project profiles.
+    #[serde(default, rename = "translation")]
+    _translation: Option<toml::Value>,
     platform: Option<Spanned<String>>,
     db_server: Option<Spanned<String>>,
     db_user: Option<Spanned<String>>,

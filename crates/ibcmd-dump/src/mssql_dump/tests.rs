@@ -11616,9 +11616,20 @@ fn formats_style_item_native_color_and_font_attrs() {
         Some("style:FieldTextColor")
     );
 
+    assert_eq!(
+        parse_style_font_value_xml(
+            r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,1,{-31},"Example Font",1,100},0}"##
+        )
+        .as_deref(),
+        Some(
+            r#"<Value xsi:type="v8ui:Font" ref="style:NormalTextFont" faceName="Example Font" kind="StyleItem"/>"#
+        )
+    );
+
     let font_xml = parse_style_font_value_xml(
         r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,60,{-31},700,0,0,0,1,100},0}"##,
-    );
+    )
+    .expect("known style font");
 
     assert_eq!(
         font_xml,
@@ -11627,48 +11638,74 @@ fn formats_style_item_native_color_and_font_attrs() {
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,0,575,140,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" faceName="Arial" height="14" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,1,62,{0},100,700,0,0,0,1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="sys:DefaultGUIFont" height="10" bold="true" italic="false" underline="false" strikeout="false" kind="WindowsFont"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,1,60,{0},400,0,1,0,1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="sys:DefaultGUIFont" bold="false" italic="false" underline="true" strikeout="false" kind="WindowsFont"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,1,0,{0},1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="sys:DefaultGUIFont" kind="WindowsFont"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,574,{-31},120,400,0,0,0,1,90},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="style:NormalTextFont" height="12" bold="false" italic="false" underline="false" strikeout="false" kind="StyleItem" scale="90"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,2,{-31},120,1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="style:NormalTextFont" height="12" kind="StyleItem"/>"#
     );
     assert_eq!(
         parse_style_font_value_xml(
             r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,20,{-31},700,1,1,100},0}"##
-        ),
+        )
+        .expect("known style font"),
         r#"<Value xsi:type="v8ui:Font" ref="style:NormalTextFont" bold="true" underline="true" kind="StyleItem"/>"#
     );
 }
 
-/// `style_web_color_name` used to be missing 10 codes, one per real ERP УХ
+#[test]
+fn refuses_unresolved_style_font_references_as_whole_items() {
+    let uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    for code in [-18, -999] {
+        let value = format!("{{7,2,0,{{{code}}},1,100}}");
+        for wrapped in [
+            format!(r##"{{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{value},0}}"##),
+            format!("{{0,0,0,{value}}}"),
+        ] {
+            let text =
+                format!(r#"{{1,{{3,1,{wrapped},{{3,{{1,0,{uuid}}},"ExampleFont",{{0}},""}}}},0}}"#);
+            assert!(
+                parse_style_item_properties_from_text(&text, uuid).is_none(),
+                "unresolved reference {code} must not produce a font without a ref: {text}"
+            );
+        }
+    }
+}
+
+/// `web_color::by_code` used to be missing 10 codes, one per real ERP УХ
 /// 3.2.12.6 `StyleItems` object left `missing` at 2ccd98f: `parse_style_
 /// color_value` returning `None` for an unmapped code refuses the *whole*
 /// owning StyleItem (not a partial color), surfacing as "no legacy family
@@ -11973,25 +12010,33 @@ fn detects_style_colors_the_document_management_objects_attest() {
     // `uh` attests two more indexes the table read wrong: `64` is
     // `web:LemonChiffon`, not the `web:LightCoral` the table already gives 66,
     // and `-7` is `style:ButtonBackColor`, not `FieldBackColor`.
-    assert_eq!(style_web_color_name(64), Some("web:LemonChiffon"));
+    assert_eq!(spellings::web(64).as_deref(), Some("web:LemonChiffon"));
     assert_eq!(
-        standard_style_item_for_code(-7).map(|(_, name)| name),
+        style_item::order_and_name(-7).map(|(_, name)| name),
         Some("ButtonBackColor")
     );
     // Every style-palette index the style items of the stand exercise agrees
     // with the form palette.
-    for code in [-3, -7, -11, -16, -21, -23, -42] {
+    // The form corpus and the style items agreed on these indexes, and after
+    // the tables were unified there is one source for both to agree with.
+    for (code, name) in [
+        (-3, "FormTextColor"),
+        (-7, "ButtonBackColor"),
+        (-11, "FieldTextColor"),
+        (-16, "SpecialTextColor"),
+        (-21, "ButtonTextColor"),
+        (-23, "ToolTipBackColor"),
+        (-42, "NavigationColor"),
+    ] {
         assert_eq!(
-            standard_style_item_for_code(code)
-                .map(|(_, name)| format!("style:{name}"))
-                .as_deref(),
-            form_body::form_control_system_color_name(code),
+            style_item::order_and_name(code).map(|(_, found)| found),
+            Some(name),
             "style index {code}"
         );
     }
     // An index neither palette names still refuses the whole object.
-    assert_eq!(standard_style_item_for_code(-99), None);
-    assert_eq!(style_web_color_name(9_999), None);
+    assert_eq!(style_item::order_and_name(-99), None);
+    assert_eq!(spellings::web(9_999), None);
 }
 
 #[test]
@@ -17539,7 +17584,7 @@ fn formats_moxel_web_colors_embedded_styles_and_details_use() {
         &BTreeMap::new(),
     );
 
-    assert_eq!(style_refs[0], None);
+    assert_eq!(style_refs[0].as_deref(), Some("windows:MenuItemText"));
     assert_eq!(style_refs[1].as_deref(), Some("style:FormBackColor"));
     assert_eq!(style_refs[2].as_deref(), Some("style:FormTextColor"));
     assert_eq!(style_refs[3].as_deref(), Some("style:FieldBackColor"));
@@ -17587,7 +17632,7 @@ fn formats_moxel_web_color_table_covers_native_template_palette() {
     );
 
     assert_eq!(style_refs[0].as_deref(), Some("d3p1:DarkGreen"));
-    assert_eq!(style_refs[1].as_deref(), Some("d3p1:DarkGreen"));
+    assert_eq!(style_refs[1].as_deref(), Some("d3p1:DarkOrange"));
     assert_eq!(style_refs[2].as_deref(), Some("d3p1:HoneyDew"));
     assert_eq!(style_refs[3].as_deref(), Some("d3p1:LightCyan"));
     assert_eq!(style_refs[4].as_deref(), Some("d3p1:Red"));
@@ -18131,7 +18176,10 @@ fn moxel_style_refs_require_one_canonical_count_prefixed_span() {
         )]),
     );
     assert_eq!(refs[0].as_deref(), Some("style:FormBackColor"));
-    assert_eq!(refs[1], None, "mode 1 is a positional empty slot");
+    // `7` is the Win32 `MenuText` index, the numbering the measured codes
+    // `2`, `3`, `4`, `11`, `15` and `16` already follow; only `0` is the
+    // palette's empty marker.
+    assert_eq!(refs[1].as_deref(), Some("windows:MenuItemText"));
     assert_eq!(refs[2].as_deref(), Some("style:ReportHeaderBackColor"));
     assert_eq!(refs[3].as_deref(), Some("auto"));
     assert_eq!(refs[4].as_deref(), Some("#F4ECC5"));
@@ -22557,6 +22605,46 @@ fn writes_subsystem_command_interface_to_source_layout() {
 }
 
 #[test]
+fn an_empty_subsystem_command_interface_is_a_native_omission() {
+    const SUBSYSTEM: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let descriptor = format!(
+        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{SUBSYSTEM}}},\"Example\",{{1,\"en\",\"Example\"}},\"\"}},1}}\r\n}}"
+    );
+    let record = |file_name: String, text: &str| {
+        let packed = deflate_for_test(text.as_bytes());
+        ConfigRow {
+            file_name,
+            part_no: 0,
+            data_size: packed.len() as i64,
+            binary_hex: encode_hex_for_test(&packed),
+        }
+    };
+    for (payload, omitted) in [("{7,0,0,0,0,0,0}", true), ("{7,0,0,0,0,0,99}", false)] {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-empty-interface-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir(&root).unwrap();
+        let body = format!("{SUBSYSTEM}.1");
+        let rows = vec![
+            record(SUBSYSTEM.to_owned(), &descriptor),
+            record(body.clone(), payload),
+        ];
+        let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
+        assert!(
+            !root
+                .join("Subsystems/Example/Ext/CommandInterface.xml")
+                .exists()
+        );
+        let row = dumped
+            .rows
+            .iter()
+            .find(|row| row.file_name == body)
+            .unwrap();
+        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+    }
+}
+
+#[test]
 fn writes_subsystem_command_interface_order_to_source_layout() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",
@@ -22848,6 +22936,27 @@ fn writes_exchange_plan_content_without_metadata_xml_indexes() {
 }
 
 #[test]
+fn extension_exchange_plan_resolves_base_metadata_content() {
+    use super::extension::ResolvedIndexes;
+    let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let indexes = ResolvedIndexes {
+        object_refs: BTreeMap::from([(id.to_owned(), "Catalog.BaseItem".to_owned())]),
+        ..Default::default()
+    };
+    let content = deflate_for_test(format!("{{2,1,{id},0}}").as_bytes());
+    let items = parse_exchange_plan_content_blob(
+        &content,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(&indexes),
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].metadata, "Catalog.BaseItem");
+}
+
+#[test]
 fn exchange_plan_content_drops_unresolved_metadata_id() {
     let missing_id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let content = deflate_for_test(format!("{{2,1,{missing_id},0}}").as_bytes());
@@ -22856,6 +22965,7 @@ fn exchange_plan_content_drops_unresolved_metadata_id() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .expect("an unresolvable content slot is dropped, not fatal");
 
@@ -22879,6 +22989,7 @@ fn exchange_plan_content_reads_the_older_marker() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -22903,6 +23014,7 @@ fn exchange_plan_content_resolves_constant_metadata_refs() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
 
@@ -28243,6 +28355,121 @@ fn information_register_design_time_ref_uses_typed_generated_owner_kinds() {
 }
 
 #[test]
+fn external_enum_design_time_value_requires_exact_owner_and_value_without_conflicts() {
+    use super::extension::ResolvedIndexes;
+
+    let owner_uuid = "11111111-1111-4111-8111-111111111111";
+    let value_uuid = "22222222-2222-4222-8222-222222222222";
+    let wrong_owner_uuid = "33333333-3333-4333-8333-333333333333";
+    let owner = "Enum.Status";
+    let value = "Enum.Status.EnumValue.Active";
+    let qualified = metadata_owner_value_reference_key(owner, value_uuid);
+    let wrong_qualified = metadata_owner_value_reference_key("Enum.Other", value_uuid);
+    let base = ResolvedIndexes {
+        type_index: BTreeMap::from([(owner_uuid.to_owned(), "cfg:EnumRef.Status".to_owned())]),
+        object_refs: BTreeMap::from([(value_uuid.to_owned(), value.to_owned())]),
+        ..ResolvedIndexes::default()
+    };
+    let empty = BTreeMap::new();
+    let resolve = |base: &ResolvedIndexes, local: &BTreeMap<String, String>| {
+        external_enum_design_time_value(owner, owner_uuid, value_uuid, &empty, local, base)
+    };
+    assert_eq!(resolve(&base, &empty).as_deref(), Some(value));
+    assert!(external_enum_design_time_value(
+        owner,
+        wrong_owner_uuid,
+        value_uuid,
+        &empty,
+        &empty,
+        &base,
+    )
+    .is_none());
+    let mut changed = base.clone();
+    changed.object_refs = BTreeMap::from([(qualified.clone(), value.to_owned())]);
+    assert_eq!(resolve(&changed, &empty).as_deref(), Some(value));
+    changed.object_refs.insert(
+        value_uuid.to_owned(),
+        "Enum.Status.EnumValue.Closed".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.insert(
+        wrong_qualified.clone(),
+        "Enum.Other.EnumValue.Active".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let conflict = BTreeMap::from([(wrong_qualified, "Enum.Other.EnumValue.Active".to_owned())]);
+    assert!(resolve(&base, &conflict).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.insert(
+        value_uuid.to_owned(),
+        "Enum.Other.EnumValue.Active".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.clear();
+    assert!(resolve(&changed, &empty).is_none());
+}
+
+#[test]
+fn external_enum_design_time_values_read_base_context_without_raw_conflict_fallback() {
+    // The extension export provider is process-wide, so isolate activation.
+    const CHILD: &str = "IBCMD_RS_EXTERNAL_ENUM_DESIGN_TIME_CONTEXT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mssql_dump::tests::external_enum_design_time_values_read_base_context_without_raw_conflict_fallback",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
+    let owner_uuid = "11111111-1111-4111-8111-111111111111";
+    let value_uuid = "22222222-2222-4222-8222-222222222222";
+    let cross_owner_uuid = "33333333-3333-4333-8333-333333333333";
+    let provider: BaseIndexProvider = std::sync::Arc::new(move || {
+        Some(ResolvedIndexes {
+            type_index: BTreeMap::from([(owner_uuid.to_owned(), "cfg:EnumRef.Status".to_owned())]),
+            object_refs: BTreeMap::from([
+                (
+                    value_uuid.to_owned(),
+                    "Enum.Status.EnumValue.Active".to_owned(),
+                ),
+                (
+                    cross_owner_uuid.to_owned(),
+                    "Enum.Other.EnumValue.Active".to_owned(),
+                ),
+            ]),
+            ..ResolvedIndexes::default()
+        })
+    });
+    let _guard = activate(ExtensionContext::new([]).with_base_provider(Some(provider))).unwrap();
+    let empty = BTreeMap::new();
+    let raw =
+        |value| format!(r##"{{"#",{DESIGN_TIME_REF_TYPE_UUID},{{0,{owner_uuid},{value}}}}}"##);
+    assert_eq!(
+        parse_information_register_design_time_ref(&raw(value_uuid), &empty, &empty).as_deref(),
+        Some("Enum.Status.EnumValue.Active")
+    );
+    assert!(
+        parse_information_register_design_time_ref(&raw(cross_owner_uuid), &empty, &empty)
+            .is_none()
+    );
+    assert!(dangling_value_design_time_ref(owner_uuid, cross_owner_uuid, &empty, &empty).is_none());
+}
+
+#[test]
 fn parses_information_register_choice_form_reference_variants_fail_closed() {
     let owner_uuid = "11111111-1111-4111-8111-111111111111";
     let form_uuid = "22222222-2222-4222-8222-222222222222";
@@ -31116,9 +31343,6 @@ fn extracts_configuration_xml_with_native_scalar_properties() {
         // 8.5 writes its own edition for a configuration still in the 8.3.27
         // tuple (ERP УХ stores `80327` and 8.5.1.1150 writes `Version8_5_1`).
         let extension_compatibility = match source_version {
-            InfobaseConfigSourceVersion::V2_17 => "Version8_3_24",
-            InfobaseConfigSourceVersion::V2_18 => "Version8_3_25",
-            InfobaseConfigSourceVersion::V2_19 => "Version8_3_26",
             InfobaseConfigSourceVersion::V2_20 => "Version8_3_27",
             InfobaseConfigSourceVersion::V2_21 => "Version8_5_1",
         };
@@ -51653,6 +51877,7 @@ fn characteristics_standard_attribute_marker_follows_the_source_family() {
         ("Document.Values.TabularSection.Rows", -5, "Ref"),
         ("BusinessProcess.Values.TabularSection.Rows", -5, "Ref"),
         ("Task.Values.TabularSection.Rows", -5, "Ref"),
+        ("ExchangePlan.Values.TabularSection.Rows", -6, "Ref"),
         (
             "ChartOfCharacteristicTypes.Types.TabularSection.Rows",
             -2,
@@ -55402,7 +55627,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         "{{1,{{4,{{14,{{3,{{1,0,{form_uuid}}},\"AdoptedBroken\",{{1,\"en\",\"Adopted broken\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"
     ).as_bytes());
     let body = deflate_for_test(format!(
-        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},3,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
+        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},99,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
     ).as_bytes());
     let _extension = extension::activate(extension::ExtensionContext::new([
         extension::AdoptedHeader {
@@ -55636,4 +55861,18 @@ fn eds_guard_compatibility_alias_does_not_pollute_foreign_types() {
             qname: "cfg:AnyRef".to_owned()
         }
     );
+}
+
+#[test]
+fn adopted_cct_can_have_no_local_input_by_string() {
+    assert!(reference_owner_input_by_string_is_valid(&[], true));
+    assert!(!reference_owner_input_by_string_is_valid(&[], false));
+    assert!(reference_owner_input_by_string_is_valid(
+        &["Description", "Code"],
+        true
+    ));
+    assert!(!reference_owner_input_by_string_is_valid(
+        &["Code", "Code"],
+        true
+    ));
 }

@@ -280,7 +280,7 @@ impl Default for FormMetadataProperties {
 /// declaration says `<FormType>Ordinary</FormType>` -- all nine in ERP УХ
 /// 3.2.12.6. See `docs/evidence/uh-ordinary-form-body-20260826.md`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(super) enum DeclaredFormType {
+pub enum DeclaredFormType {
     Managed,
     Ordinary,
 }
@@ -303,6 +303,23 @@ pub(super) fn parse_declared_form_type(text: &str, uuid: &str) -> Option<Declare
         Some("0") => Some(DeclaredFormType::Ordinary),
         Some("1") => Some(DeclaredFormType::Managed),
         _ => None,
+    }
+}
+
+/// Identifies the form storage declared by a descriptor with a body.
+/// Unfamiliar form declarations cannot participate in a type-update proof.
+pub fn declared_form_type_for_dependency_scan(
+    text: &str,
+    uuid: &str,
+) -> Result<Option<DeclaredFormType>> {
+    match parse_declared_form_type(text, uuid) {
+        Some(kind) => Ok(Some(kind)),
+        None if is_form_metadata_text(text, uuid)
+            || is_direct_code14_form_metadata_text(text, uuid) =>
+        {
+            bail!("form body has no recognized declaration")
+        }
+        None => Ok(None),
     }
 }
 

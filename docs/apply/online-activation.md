@@ -4,7 +4,7 @@ Issue [#344](https://github.com/Untru/ibcmd-rs/issues/344) ("Довести dire
 ревью, документация"), track "trace", milestone 0.5. OpenSpec changes `direct-mssql-online-activation` (tasks 1 and 7)
 and `add-mssql-live-generation-switch`. Companion of `native-apply-trace.md` (#336: what the *native* apply writes).
 
-Scope: `ibcmd-rs mssql-apply-source-change` and `mssql-activate-staged-main` with `--mode exclusive|online|live|worker`,
+September 2026 experiment: `ibcmd-rs mssql-apply-source-change` and `mssql-activate-staged-main` with `--mode exclusive|online|live|worker`,
 one existing module body (`CommonModules/<name>/Ext/Module.bsl`) of the **main** configuration, platform 1C:Enterprise
 8.3.27.2214, Microsoft SQL Server 2025 (17.0.1135.8), the БСП 3.1.11 demo configuration with its four extensions (2 234
 tables), two disposable clones of the lab corpus, 2026-09-29. The binary was built from this branch
@@ -15,8 +15,10 @@ Every number is **measured** unless the text says **hypothesis**. The workstatio
 every run: total CPU 98 % on average (minimum 65 %), free RAM between 3.3 and 26 GB
 (`evidence/online-live-8327-20260929/timelines/*-load.tsv.gz`). Timings of client start-up and of every SQL step are
 therefore upper bounds of what an idle machine gives; where the load matters for the *outcome* (section 4.3) it is said.
-**WORKER was not run in this issue** (rule: it restarts a working process of the shared 8.3.27 cluster); section 4.4 is
-the 2026-08-30 evidence, re-read, nothing new.
+WORKER in section 4.4 describes the 2026-08-30 experiment. The
+[December 8.3.27.2342 integration check](evidence/issue344-integration-2342.md)
+also exercised the managed WORKER handoff and shutdown on a separate cluster,
+idle LIVE continuation, and native/OWN ONLINE on disposable BSP twins.
 
 The evidence (journals of the observer sessions, timelines, SQL scripts as rendered, snapshot diffs, traces) is in
 `openspec/changes/direct-mssql-online-activation/evidence/online-live-8327-20260929/` (index there); the scripts that
