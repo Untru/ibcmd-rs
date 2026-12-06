@@ -2462,7 +2462,7 @@ mod tests {
                 "infobase config check".to_string()
             ))
         );
-        assert_eq!(
+        assert!(matches!(
             parse(&[
                 "create",
                 "--dbms=MSSQLServer",
@@ -2473,12 +2473,8 @@ mod tests {
                 "--apply",
                 "--force",
             ]),
-            Err(Refusal::Unsupported(
-                "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-                 создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                    .to_string()
-            ))
-        );
+            Ok(Invocation::Create(CreateRequest { apply: true, .. }))
+        ));
         assert!(matches!(
             parse(&[
                 "create",

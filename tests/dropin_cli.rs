@@ -560,6 +560,24 @@ fn postgres_save_validates_its_target_and_preserves_prior_output() {
 }
 
 #[test]
+fn mssql_create_apply_reaches_target_validation_before_any_connection() {
+    let output = run(&[
+        "infobase",
+        "create",
+        "--dbms=MSSQLServer",
+        "--db-server=127.0.0.1,0",
+        "--create-database",
+        "--load=not-opened.cf",
+        "--apply",
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("не указана информационная база"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn postgres_save_publishes_exact_rows_in_both_profiles_and_modes() {
     use ibcmd_cf::archive::decode_packed_archive_with_policy;
     use ibcmd_core::{
