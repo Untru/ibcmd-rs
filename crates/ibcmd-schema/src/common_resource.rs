@@ -1,0 +1,22 @@
+//! Native scalar-resource envelopes shared by the existing template codec.
+//!
+//! The BinaryData/AddIn writer emits UTF8 BOM + `{1,{#base64:...}}` with
+//! platform line wrapping. These are protocol fields, not source-tree slots.
+
+pub struct BinaryTemplateBody;
+
+impl BinaryTemplateBody {
+    pub const FIELD_COUNT: usize = 2;
+    pub const MARKER_SLOT: usize = 0;
+    pub const PAYLOAD_SLOT: usize = 1;
+    pub const MARKER: &'static str = "1";
+}
+
+/// One native base64 wrapper, also used by HTML template pages/files.
+pub struct Base64Payload;
+
+impl Base64Payload {
+    pub const FIELD_COUNT: usize = 1;
+    pub const TOKEN_SLOT: usize = 0;
+    pub const PREFIX: &'static str = "#base64:";
+}

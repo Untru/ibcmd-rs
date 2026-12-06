@@ -1235,7 +1235,8 @@ fn decode_module(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
         .map_err(|error| AssetCodecError::Module(error.to_string()))
 }
 
-fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     let value = inline_list(vec![
         token("1"),
         inline_list(vec![token("0"), token("0"), token("-1"), token("-1")]),
@@ -1245,7 +1246,8 @@ fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     deflate_bytes(&plain).map_err(native_error)
 }
 
-fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
     let value = parse_without_bom(&plain).map_err(native_error)?;
     let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
