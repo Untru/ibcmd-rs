@@ -6,6 +6,7 @@
 //! root re-exports each at its old path. The developer command,
 //! `run_command`, stays in the root.
 
+pub mod config_reset;
 pub mod mssql_config_apply;
 pub mod portable;
 pub mod restructure;

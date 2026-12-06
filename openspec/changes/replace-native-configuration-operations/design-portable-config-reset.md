@@ -6,6 +6,11 @@ Unclassified active generations, interrupted operations, incomplete native
 version inventories, unresolved physical parts or deletion side effects
 are refused before durable mutation.
 
+A complete same-generation stage is still discardable: applying it would
+reuse the active generation, but reset never publishes any generation.
+Keep the existing apply admission untouched and share the checked physical
+snapshot separately.
+
 Use the existing descriptor-bound File writer and the shared core snapshot
 adapters. A reset must bind active and staged physical names, parts, byte
 lengths, timestamps and attributes, plus the retained schema/service

@@ -184,6 +184,24 @@ impl TdsConnection {
             .map_err(request_error)
     }
 
+    /// Observe an unscoped batch on this exact connection. COMMIT
+    /// completion must not be inferred from an RPC-scoped result.
+    pub(super) fn batch_rows(&mut self, sql: &str) -> Result<Vec<SqlRow>> {
+        let Self {
+            runtime, client, ..
+        } = self;
+        runtime.block_on(async {
+            let mut rows = Vec::new();
+            let mut stream = client.simple_query(sql).await.map_err(request_error)?;
+            while let Some(item) = stream.try_next().await.map_err(request_error)? {
+                if let QueryItem::Row(row) = item {
+                    rows.push(sql_row(row));
+                }
+            }
+            Ok(rows)
+        })
+    }
+
     /// Runs a query through `sp_executesql` and hands every row to `row`,
     /// in order, as it arrives. What the text changes in the session (`SET`
     /// options, `#temp` tables, the current database) ends with the call, so

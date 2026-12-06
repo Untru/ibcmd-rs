@@ -11,25 +11,48 @@ fn config_reset_discards_complete_file_stage_without_changing_retained_rows() {
     use std::{io::Read, process::Command};
     let fixtures =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
-    for seed in ["tiny.1CD.gz", "empty.1CD.gz"] {
+    for seed in ["tiny.1CD.gz", "empty.1CD.gz", "own-8327"] {
         let scratch = common::temp_dir(&format!("reset-{seed}"));
         std::fs::create_dir(&*scratch).unwrap();
         let db = scratch.join("1Cv8.1CD");
-        let mut bytes = Vec::new();
-        flate2::read::GzDecoder::new(std::fs::File::open(fixtures.join(seed)).unwrap())
-            .read_to_end(&mut bytes)
-            .unwrap();
-        std::fs::write(&db, bytes).unwrap();
         let connection = format!("--db-path={}", scratch.display());
+        let platform = if seed == "own-8327" {
+            "--platform=8.3.27.2214"
+        } else {
+            "--platform=8.5.1.1529"
+        };
+        if seed == "own-8327" {
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args([
+                    "infobase",
+                    "create",
+                    platform,
+                    "--locale=en_US",
+                    "--create-database",
+                    &connection,
+                ])
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        } else {
+            let mut bytes = Vec::new();
+            flate2::read::GzDecoder::new(std::fs::File::open(fixtures.join(seed)).unwrap())
+                .read_to_end(&mut bytes)
+                .unwrap();
+            std::fs::write(&db, bytes).unwrap();
+        }
         let staged = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args([
-                "infobase",
-                "config",
-                "import",
-                "--platform=8.5.1.1529",
-                &connection,
-            ])
-            .arg(fixtures.join("tiny-source"))
+            .args(["infobase", "config", "import", platform, &connection])
+            .arg(fixtures.join(if seed == "own-8327" {
+                "empty-xml-8.3.27"
+            } else {
+                "tiny-source"
+            }))
             .env("PATH", "")
             .output()
             .unwrap();
@@ -38,17 +61,62 @@ fn config_reset_discards_complete_file_stage_without_changing_retained_rows() {
             "{}",
             String::from_utf8_lossy(&staged.stderr)
         );
+        // One small, ordinary unrelated data table. Neither its description
+        // nor record is in the reset's mutation set.
+        {
+            use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};
+            let definition = TableDefinition {
+                name: "_RESETPROBE".into(),
+                fields: vec![Field {
+                    name: "COUNTER".into(),
+                    kind: FieldKind::Numeric,
+                    nullable: false,
+                    length: 10,
+                    precision: 0,
+                    case_insensitive: false,
+                }],
+                indexes: vec![],
+            };
+            ibcmd_filedb::open_for_write(&db)
+                .unwrap()
+                .mutate(&[Mutation::Define {
+                    definition: &definition,
+                    rows: &[vec![Cell::Number("42".into())]],
+                }])
+                .unwrap();
+        }
         let snapshot = || {
             let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
-            ["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].map(|table| {
+            let config = ["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].map(|table| {
                 let mut rows = reader.config_rows(table).unwrap();
                 rows.sort_by_key(|row| (row.file_name.clone(), row.part_no));
                 rows
-            })
+            });
+            let retained = ["DBSCHEMA", "SCHEMASTORAGE", "_RESETPROBE"]
+                .map(|table| reader.rows(table).unwrap());
+            (config, retained)
         };
         let before = snapshot();
-        assert!(!before[1].is_empty());
+        assert!(!before.0[1].is_empty());
         let before_file = std::fs::read(&db).unwrap();
+        let backup = scratch.join("1Cv8.1CD.ibcmd-rs.bak");
+        let prior_backup = std::fs::read(&backup).unwrap();
+        for denied in [
+            "--extension=Unmeasured",
+            "--ras-endpoint=127.0.0.1:1599",
+            "--remote=unmeasured",
+            "--user=Unmeasured",
+            "--report=unmeasured.json",
+        ] {
+            let refused = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["infobase", "config", "reset", &connection, denied])
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(!refused.status.success(), "accepted {denied}");
+            assert_eq!(std::fs::read(&db).unwrap(), before_file);
+            assert_eq!(std::fs::read(&backup).unwrap(), prior_backup);
+        }
         let reset = || {
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
                 .args(["infobase", "config", "reset", &connection])
@@ -63,16 +131,74 @@ fn config_reset_discards_complete_file_stage_without_changing_retained_rows() {
             String::from_utf8_lossy(&result.stderr)
         );
         let after = snapshot();
-        assert!(after[1].is_empty());
-        assert_eq!(after[0], before[0]);
-        assert_eq!(after[2], before[2]);
-        assert_eq!(after[3], before[3]);
-        let backup = scratch.join("1Cv8.1CD.ibcmd-rs.bak");
+        assert!(after.0[1].is_empty());
+        assert_eq!(after.0[0], before.0[0]);
+        assert_eq!(after.0[2], before.0[2]);
+        assert_eq!(after.0[3], before.0[3]);
+        assert_eq!(after.1, before.1);
         assert_eq!(std::fs::read(&backup).unwrap(), before_file);
         let after_file = std::fs::read(&db).unwrap();
         assert!(reset().status.success());
         assert_eq!(std::fs::read(&db).unwrap(), after_file);
         assert_eq!(std::fs::read(&backup).unwrap(), before_file);
+    }
+}
+
+#[test]
+fn config_reset_refuses_truncated_and_missing_stage_inventory_preserving_file_and_backup() {
+    use std::{io::Read, process::Command};
+    for truncated in [false, true] {
+        let scratch = common::temp_dir("reset-invalid-stage");
+        std::fs::create_dir(&*scratch).unwrap();
+        let db = scratch.join("1Cv8.1CD");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+            .read_to_end(&mut bytes)
+            .unwrap();
+        std::fs::write(&db, bytes).unwrap();
+        let connection = format!("--db-path={}", scratch.display());
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/file-infobase/tiny-source");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "config",
+                "import",
+                "--platform=8.5.1.1529",
+                &connection,
+            ])
+            .arg(source)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+        let mut rows = session.config_rows("CONFIGSAVE").unwrap();
+        if truncated {
+            rows.iter_mut()
+                .find(|row| row.file_name != "versions")
+                .unwrap()
+                .data_size += 1;
+        } else {
+            rows.retain(|row| row.file_name != "versions");
+        }
+        session.replace("CONFIGSAVE", &rows).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let backup = scratch.join("1Cv8.1CD.ibcmd-rs.bak");
+        let before_backup = std::fs::read(&backup).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "reset", &connection])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "invalid stage was reset");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete"));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(std::fs::read(&backup).unwrap(), before_backup);
     }
 }
 #[test]

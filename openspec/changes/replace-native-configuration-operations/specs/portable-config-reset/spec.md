@@ -18,6 +18,8 @@ data under the transaction or locked File publication proof.
 - **THEN** only ConfigSave is emptied
 - **AND** active configuration, service and schema data and other relations remain unchanged
 - **AND** File publication preserves the exact pre-operation backup.
+- **AND** a complete ordinary same-generation preparation can be discarded
+  without treating it as an admissible apply.
 
 #### Scenario: Empty preparation
 
