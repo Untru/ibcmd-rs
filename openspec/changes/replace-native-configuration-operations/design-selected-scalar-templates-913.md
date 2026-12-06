@@ -19,3 +19,13 @@ selected profiles, complete prior/next body framing, selected source
 custody, exact staged/output rows, nonmutation on refusals and repeat.
 Live SQL acceptance is a separate gate; no native invocation or synthetic
 opaque service records are part of this change.
+
+On SQL Server the explicitly selected ordinary scalar bodies use the same
+held owner/body/versions planner as File and PostgreSQL. A selection of
+those body files alone is distinct from the older whole-owner or other
+family import paths. The direct built-in client stages only the verified
+delta through the same ordinary six-relation preimage and complete
+ConfigSave postimage checks as CF staging; existing prepared rows refuse.
+The source custody is rechecked before and after the transactional work.
+There is no new generic, dynamic, structural, or unclassified apply
+admission and no change to the older explicit research routes.

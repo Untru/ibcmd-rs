@@ -380,6 +380,43 @@ fn load_with_client(
     rows: Vec<CfStageRow>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<DatabaseLoadReport> {
+    let row_count = rows.len();
+    let entries = rows
+        .into_iter()
+        .map(|row| (row.file_name, row.blob))
+        .collect();
+    let (stage, deleted, before) = stage_with_client(
+        client,
+        database,
+        |source| crate::file_infobase::plan_cf_stage_entries(&source.active, entries),
+        check,
+        &mut || Ok(()),
+    )?;
+    Ok(DatabaseLoadReport {
+        rows: row_count,
+        deleted,
+        config_save_rows_before: i64::try_from(before)?,
+        config_save_rows_after: i64::try_from(stage.rows.len())?,
+        expected_stage: stage.expected_stage,
+    })
+}
+
+/// Commit an ordinary, independently planned ConfigSave postimage. The
+/// planner receives the exact held physical preimage. The writing transaction
+/// rebinds every represented row and relation identity, and the dedicated
+/// precommit observer checks the entire postimage. `check` is a cheap
+/// cooperative checkpoint (also called per upload part); a held source
+/// census need only be verified at the planned/durable boundaries, not
+/// rescanned for every part of an arbitrarily large selected body.
+pub(crate) fn stage_with_client<T>(
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+    plan: impl FnOnce(
+        &ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    ) -> Result<(crate::file_infobase::Stage, T)>,
+    check: &mut dyn FnMut() -> Result<()>,
+    check_custody: &mut dyn FnMut() -> Result<()>,
+) -> Result<(crate::file_infobase::Stage, T, usize)> {
     use crate::sql::{Dbms, LocalStage, ScriptVariables, SqlParam};
     use ibcmd_config_apply::mssql_config_apply::model::{quote_ident, quote_string};
     use ibcmd_config_apply::snapshot::mssql as snapshot;
@@ -426,18 +463,18 @@ fn load_with_client(
     let (source, identities) = observed.context("missing held CF source observation")?;
     ibcmd_config_apply::config_reset::require_ordinary_stage_context(&source)?;
     source.fingerprint()?;
-    let row_count = rows.len();
-    let entries = rows
-        .into_iter()
-        .map(|row| (row.file_name, row.blob))
-        .collect();
-    let (stage, deleted) = crate::file_infobase::plan_cf_stage_entries(&source.active, entries)?;
+    let (stage, planned) = plan(&source)?;
+    check_custody()?;
     let before = source.staged.len();
     let after = stage.rows.len();
     let mut params = Vec::new();
     params.try_reserve_exact(after)?;
     for row in &stage.rows {
         check()?;
+        ensure!(
+            row.attributes == 0,
+            "ordinary ConfigSave stage requires zero attributes"
+        );
         params.push(vec![
             SqlParam::Text(&row.file_name),
             SqlParam::I64(i64::try_from(row.data_size)?),
@@ -480,16 +517,11 @@ fn load_with_client(
                 .first()
                 .context("CF stage postimage is empty")?
                 .creation;
-            crate::file_infobase::verify_cf_stage_postimage(&source, &actual, &stage.rows, clock)
+            crate::file_infobase::verify_cf_stage_postimage(&source, &actual, &stage.rows, clock)?;
+            check_custody()
         },
     )?;
-    Ok(DatabaseLoadReport {
-        rows: row_count,
-        deleted,
-        config_save_rows_before: i64::try_from(before)?,
-        config_save_rows_after: i64::try_from(after)?,
-        expected_stage: stage.expected_stage,
-    })
+    Ok((stage, planned, before))
 }
 
 const CORE_TABLES: [&str; 6] = [

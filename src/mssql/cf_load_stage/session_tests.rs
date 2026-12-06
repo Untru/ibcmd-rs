@@ -300,6 +300,69 @@ impl SqlClient for Client {
 }
 
 #[test]
+fn selected_planner_refusal_cannot_start_a_durable_stage() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    let rows = cf_load_rows(&input).unwrap();
+    let source = fixture(&rows);
+    let client = Client {
+        source: source.clone(),
+        case: Case::Valid,
+        durable: Mutex::new(source.clone()),
+        late: AtomicBool::new(false),
+        used: AtomicBool::new(false),
+    };
+    let result = stage_with_client::<()>(
+        &client,
+        "synthetic",
+        |held| {
+            assert_eq!(held, &source);
+            bail!("selected stage cannot replace an existing preparation")
+        },
+        &mut || Ok(()),
+        &mut || Ok(()),
+    );
+    assert!(result.is_err());
+    assert!(!client.used.load(Ordering::SeqCst));
+    assert_eq!(*client.durable.lock().unwrap(), source);
+}
+
+#[test]
+fn late_selected_source_custody_refusal_rolls_back_complete_stage() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    let rows = cf_load_rows(&input).unwrap();
+    let source = fixture(&rows);
+    let client = Client {
+        source: source.clone(),
+        case: Case::Valid,
+        durable: Mutex::new(source.clone()),
+        late: AtomicBool::new(false),
+        used: AtomicBool::new(false),
+    };
+    let entries = rows
+        .into_iter()
+        .map(|row| (row.file_name, row.blob))
+        .collect();
+    let mut receipts = 0;
+    let result = stage_with_client(
+        &client,
+        "synthetic",
+        |held| crate::file_infobase::plan_cf_stage_entries(&held.active, entries),
+        &mut || Ok(()),
+        &mut || {
+            receipts += 1;
+            ensure!(receipts == 1, "held source changed before commit");
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(receipts, 2);
+    assert!(client.used.load(Ordering::SeqCst));
+    assert_eq!(*client.durable.lock().unwrap(), source);
+}
+
+#[test]
 fn cf_load_refuses_nonordinary_replaced_core_and_active_dynamic_alias_before_write() {
     let _engine = ibcmd_cancel::engine();
     let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
