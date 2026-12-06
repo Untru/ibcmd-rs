@@ -30,12 +30,16 @@ executables nor real SQL connections were used for this increment.
 - GREEN: `cargo test --locked -p ibcmd-restructure-engine --test bootstrap common_attributes::`, 5/5. Both profiles exercise independent and simultaneous valid declarations (typed missing-lifecycle refusal) and absent or mismatched ordinary value/use declarations. Active, staged, schema, files and Params inputs are unchanged. Ordinary shared-field controls remain green.
 - GREEN: `cargo test --locked -p ibcmd-config-apply --test first_publication first_publication_common_attributes_share_exact_backend_plans`, 1/1. Thirteen compact modes across two profiles and the File, PostgreSQL and MSSQL clock domains. All ordinary supported plans remain equivalent; every separator candidate is refused before a publishable plan.
 - OpenSpec strict validation and physical-adapter policy guard pass. Existing policy permissions are preserved byte-for-byte; the new module has one empty path inventory record and no allowance entries.
+- The actual own-CLI File test `cargo test --locked -p ibcmd-rs --test integration file_infobase::own_file_initial_declared_separation_refuses_publication_on_both_profiles --no-default-features` passes 1/1. Exact 27/85, independent and simultaneous declaration, XML import / staged CF save-and-load: eight fresh disposable File databases. Each apply is refused twice, sixteen refusals total, with byte-identical target files and backups and unchanged complete configuration snapshots. No native tool in PATH, no session values or runtime separation state.
+- The existing ordinary File XML/CF test `file_infobase::own_file_first_common_attribute_publication_xml_and_cf_both_profiles` passes 1/1 (three ordinary modes per exact profile). No ordinary capability regressed.
+- `cargo clippy --locked -p ibcmd-schema -p ibcmd-metadata-model -p ibcmd-restructure-engine -p ibcmd-config-apply --all-targets -- -D warnings` passes. Physical-adapter self-tests pass. `cargo test --locked -p ibcmd-dump --lib data_separation` passes 5/5; `cargo test --locked -p ibcmd-restructure-engine --lib` passes 175 with three preexisting ignored tests.
+- Follow-up metadata custody correction: `initial_separation_refuses_ambiguous_parameter_names_and_unclassified_indexing` was RED against the first candidate (a duplicate case-insensitive parameter name still got the typed blocker). The declaration now validates the complete parameter-name/identity census and does not classify indexed separators as measured. The full bootstrap common-attribute suite is GREEN 6/6, including both profiles and the two new negative controls. The initial File and portable receipts above were recorded before this additional refusal-only validation; no backend route or write path changed.
 
 ## Remaining obligation
 
 The checked planner cannot publish even a verified declaration until a
 complete legitimate typed physical system and service lifecycle is known.
-Unsupported declared types, conditional metadata and additional data
-separation settings are explicitly outside this preflight's measured
+Unsupported declared types, indexed separator fields, conditional metadata
+and additional data-separation settings are explicitly outside this preflight's measured
 classification. Initial publication and independent backend/operational
 proof remain open in #910. Do not count these refusals as successful apply.

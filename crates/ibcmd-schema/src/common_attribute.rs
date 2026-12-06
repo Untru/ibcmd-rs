@@ -34,6 +34,7 @@ pub const CONTENT_USE_FIELDS: usize = 3;
 pub const CONTENT_USE_SLOT: usize = 1;
 pub const CONTENT_CONDITION_SLOT: usize = 2;
 pub const INDEXING_SLOT: usize = 3;
+pub const NO_INDEXING_CODE: i64 = 0;
 pub const VALUE_PARAMETER_SLOT: usize = 7;
 pub const USE_PARAMETER_SLOT: usize = 8;
 pub const CONDITIONAL_REFERENCE_SLOT: usize = 9;

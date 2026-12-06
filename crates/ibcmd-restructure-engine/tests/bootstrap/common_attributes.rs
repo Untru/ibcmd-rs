@@ -53,6 +53,51 @@ fn initial_separation_reports_only_verified_declared_metadata() {
     }
 }
 
+#[test]
+fn initial_separation_refuses_ambiguous_parameter_names_and_unclassified_indexing() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_restructure_engine::restructure::bootstrap::MissingSeparationPhysicalLifecycle;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for (id, path, value, reason) in [
+            (
+                0x820011,
+                vec![1, 1, 1, 2],
+                Brace::str("declaredseparatorvalue"),
+                "duplicate declared SessionParameter name",
+            ),
+            (
+                0x820001,
+                vec![1, 3],
+                Brace::num(73),
+                "unclassified data-separation indexing",
+            ),
+        ] {
+            let mut input = common_input(profile, Mode::SeparationIndependent, false);
+            let id = Uuid::from_u128(id).to_string();
+            let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+            let cell = path.iter().fold(&mut tree, |node, &index| {
+                &mut node.as_list_mut().unwrap()[index]
+            });
+            *cell = value;
+            input
+                .staged_rows
+                .insert(id, deflate(&serialize_row(&tree)).unwrap());
+            let error = plan(&input, &opts).unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<MissingSeparationPhysicalLifecycle>()
+                    .is_none(),
+                "unclassified declaration cannot be marked verified: {error:#}"
+            );
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+    }
+}
+
 fn common_input(profile: BootstrapProfile, mode: Mode, members: bool) -> BootstrapInput {
     source_with_additions(
         profile,

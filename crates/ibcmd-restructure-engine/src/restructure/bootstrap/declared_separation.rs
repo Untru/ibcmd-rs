@@ -6,7 +6,9 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     export::object_names,
-    simple::export::{common_attribute_separator_identity, declared_session_parameter},
+    simple::export::{
+        DeclaredSessionParameter, common_attribute_separator_identity, declared_session_parameter,
+    },
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
@@ -215,6 +217,26 @@ pub(super) fn inspect(
             );
         }
     }
+    let mut parameter_names = BTreeSet::new();
+    let mut parameters = BTreeMap::new();
+    for (&id, &kind) in &declared {
+        if kind != SessionParameterLayout::KIND {
+            continue;
+        }
+        let row = descriptor(staged, &id.to_string())?;
+        let parameter = declared_session_parameter(&row)?;
+        ensure!(
+            uuid(&parameter.uuid, false)? == id
+                && !parameter.name.is_empty()
+                && !parameter.name.chars().any(char::is_control),
+            "SessionParameter descriptor differs from its declared identity"
+        );
+        ensure!(
+            parameter_names.insert(parameter.name.to_lowercase()),
+            "duplicate declared SessionParameter name"
+        );
+        parameters.insert(id, parameter);
+    }
     let mut result = Vec::new();
     result.try_reserve_exact(candidates.len())?;
     for (tree, id, name) in candidates {
@@ -222,6 +244,10 @@ pub(super) fn inspect(
         ensure!(
             attribute.separates_data && attribute.uuid == id && attribute.name == name,
             "common attribute readers disagree on declared data separation"
+        );
+        ensure!(
+            attribute.indexing == layout::NO_INDEXING_CODE,
+            "unclassified data-separation indexing outside the ordinary measured declaration cohort"
         );
         let fields = tree
             .as_list()
@@ -237,22 +263,10 @@ pub(super) fn inspect(
             value_id != use_id,
             "ambiguous data-separation parameter identity"
         );
-        let parameter = |id: Uuid| -> Result<
-            ibcmd_metadata_model::metadata_model::simple::export::DeclaredSessionParameter,
-        > {
-            ensure!(
-                declared.get(&id) == Some(&SessionParameterLayout::KIND),
-                "data-separation reference is not a declared SessionParameter"
-            );
-            let row = descriptor(staged, &id.to_string())?;
-            let parameter = declared_session_parameter(&row)?;
-            ensure!(
-                uuid(&parameter.uuid, false)? == id
-                    && !parameter.name.is_empty()
-                    && !parameter.name.chars().any(char::is_control),
-                "SessionParameter descriptor differs from its declared identity"
-            );
-            Ok(parameter)
+        let parameter = |id: Uuid| -> Result<&DeclaredSessionParameter> {
+            parameters
+                .get(&id)
+                .context("data-separation reference is not a declared SessionParameter")
         };
         let value = parameter(value_id)?;
         let usage = parameter(use_id)?;
