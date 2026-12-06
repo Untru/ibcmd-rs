@@ -585,6 +585,7 @@ fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
 ///
 /// * a catalog: `ByFieldFld<n> {2,"Fld<n>","ID"}`; a hierarchical one first gets `ByParentFieldFld<n>
 ///   {4,"ParentID","Folder","Fld<n>","ID"}` (the prefix is the one of its own `ParentDescr`);
+///   a non-hierarchical subordinate catalog also gets `ByOwnerFieldFld<n> {3,"OwnerID","Fld<n>","ID"}`;
 /// * a document: `ByFieldFld<n> {2,"Fld<n>","ID"}`;
 /// * with the additional order the key goes on with the order of the object: `Description,ID,Marked` for a
 ///   catalog (`{6,"ParentID","Folder","Fld<n>","Description","ID","Marked"}` in the parent index), `Date_Time,ID,Marked`
@@ -592,12 +593,36 @@ fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
 ///
 /// The entries sit among the attribute indexes in the order of their attributes' fields in the table (not by
 /// number, not by name); the first attribute index of a table goes after the standard ones. A table that
-/// shows anything else is refused: a subordinate catalog, several additional-order attributes in a document,
-/// a hierarchical catalog with no `ParentDescr`.
+/// shows anything else is refused: additional order or hierarchy on a subordinate catalog,
+/// several additional-order attributes in a document, a hierarchical catalog with no `ParentDescr`.
 pub fn add_field_indexes(
     table: &mut Brace,
     field: &str,
     additional_order: bool,
+) -> Result<Vec<String>> {
+    add_field_indexes_in_layout(table, field, additional_order, false)
+}
+
+/// Measured index pair for a non-nullable date of a subordinate adopted catalogue.
+pub fn add_adopted_catalogue_date_indexes(table: &mut Brace, field: &str) -> Result<Vec<String>> {
+    let fields = TableView::new(table)?.fields()?;
+    anyhow::ensure!(
+        fields.iter().any(|entry| entry.name == "OwnerID")
+            && fields.iter().any(|entry| {
+                entry.name == field
+                    && !entry.nullable
+                    && entry.types == [TypeEntry::new("T", 0, 0, "", 0)]
+            }),
+        "expected a non-nullable date on a subordinate adopted catalogue"
+    );
+    add_field_indexes_in_layout(table, field, false, true)
+}
+
+fn add_field_indexes_in_layout(
+    table: &mut Brace,
+    field: &str,
+    additional_order: bool,
+    subordinate_date: bool,
 ) -> Result<Vec<String>> {
     let view = TableView::new(table)?;
     let fields: Vec<String> = view.fields()?.into_iter().map(|entry| entry.name).collect();
@@ -611,11 +636,21 @@ pub fn add_field_indexes(
     {
         bail!("index {} already names the field {field}", index.name);
     }
-    if has("OwnerID") {
-        bail!("an index of an attribute of a subordinate catalog is not traced");
-    }
     let document = has("Date_Time");
     let hierarchical = has("ParentID");
+    let subordinate = has("OwnerID");
+    if subordinate
+        && (!subordinate_date
+            || document
+            || hierarchical
+            || additional_order
+            || !existing.iter().any(|index| {
+                index.name == "OwnerDescr"
+                    && index.fields.first().is_some_and(|key| key == "OwnerID")
+            }))
+    {
+        bail!("the subordinate catalogue indexes are outside the measured layout");
+    }
     if document && hierarchical {
         bail!("a table with a date and a parent is neither a catalog nor a document");
     }
@@ -629,6 +664,9 @@ pub fn add_field_indexes(
     };
     let plain = format!("ByField{field}");
     let mut fresh: Vec<(String, Vec<&str>)> = Vec::new();
+    if subordinate {
+        fresh.push((format!("ByOwnerField{field}"), vec!["OwnerID", field, "ID"]));
+    }
     if hierarchical {
         let parent = existing
             .iter()
@@ -753,6 +791,61 @@ pub fn subtable_entry(
         Brace::num(0),
         Brace::num(0),
     ])
+}
+
+/// Physical entry for a new owned enumeration on the measured 8.3.27 profile.
+pub fn enumeration_entry(number: u64) -> Brace {
+    let name = format!("Enum{number}");
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &name, 2)]);
+    let order = FieldEntry::new("EnumOrder", false, vec![TypeEntry::new("N", 10, 0, "", 0)]);
+    brace_list![
+        Brace::str(&name),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), id.to_brace(), order.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            index_brace("ByOrder", true, &["EnumOrder", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ]
+}
+
+/// Storage of a single, non-separated owned constant.
+pub fn constant_entry(number: u64, field_number: u64, value: TypeEntry) -> Brace {
+    let name = format!("Const{number}");
+    let value = FieldEntry::new(&format!("Fld{field_number}"), false, vec![value]);
+    let key = FieldEntry::new("RecordKey", false, vec![TypeEntry::new("B", 1, 0, "", 0)]);
+    let index = IndexEntry {
+        name: "ByKey".into(),
+        unique: true,
+        fields: vec![key.name.clone()],
+        clustered: true,
+    };
+    brace_list![
+        Brace::str(name),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), value.to_brace(), key.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(1), index.to_brace()],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ]
 }
 
 /// The entry of the sub-table `name` in the sub-table list of an object's table entry, to edit in place

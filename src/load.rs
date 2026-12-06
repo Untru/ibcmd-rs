@@ -669,34 +669,48 @@ pub(crate) fn load_onto_base_with_main_source(
             return Err(error);
         }
     } else {
+        // Validate the compiled candidate on the destination filesystem before
+        // exposing it. Keep the original filename suffix for the exporter.
+        // IBCMD_RS_LOAD_NO_VERIFY=1 still allows offline compiler diagnostics.
+        let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        let staging = if verify {
+            let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&directory).with_context(|| {
+                format!(
+                    "failed to create staging directory for `{}`",
+                    output.display()
+                )
+            })?;
+            Some(Scratch(directory))
+        } else {
+            None
+        };
+        let candidate = match &staging {
+            Some(directory) => {
+                directory.join(output.file_name().context("missing output filename")?)
+            }
+            None => output.to_path_buf(),
+        };
+
         let external =
-            external::load_external(edited, base, output, source_version, &diff, &mut report)?
+            external::load_external(edited, base, &candidate, source_version, &diff, &mut report)?
                 .is_some();
         if !external {
-            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report, main)?;
+            compiled::load_compiled(edited, base, &candidate, &diff, &keys, &mut report, main)?;
         }
-        // A compile the file does not export back from is refused, the file
-        // removed: the compiler does not write every property of every body
-        // yet, and a load must never lose an edit or a neighbour quietly.
-        // IBCMD_RS_LOAD_NO_VERIFY=1 keeps an unverified file, for diagnosing
-        // what the compiler misses; never for real use.
-        let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         if verify {
-            match verify_loaded(
+            compiled_keys = Some(verify_loaded(
                 edited,
-                output,
+                &candidate,
                 source_version,
                 &diff,
                 &report,
                 external,
                 main,
-            ) {
-                Ok(keys) => compiled_keys = Some(keys),
-                Err(error) => {
-                    let _ = fs::remove_file(output);
-                    return Err(error);
-                }
-            }
+            )?);
+            fs::hard_link(&candidate, output).with_context(|| {
+                format!("failed to publish verified file `{}`", output.display())
+            })?;
         }
     }
     // The index follows the file just written: the next edit of this tree
