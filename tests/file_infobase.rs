@@ -682,8 +682,81 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
     src
 }
 
+#[path = "common/initial_commands.rs"]
+mod initial_commands;
 #[path = "common/initial_resources.rs"]
 mod initial_resources;
+
+#[test]
+fn own_file_first_commands_xml_cf_on_both_profiles() {
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("initial-commands");
+        let source = ordinary_first_source(&dir, modern);
+        let root = source.join("Configuration.xml");
+        let mut configuration = fs::read(&root).unwrap();
+        let mut files = Vec::new();
+        initial_commands::append(
+            &fixtures(),
+            &source,
+            modern,
+            true,
+            &mut configuration,
+            &mut files,
+        );
+        fs::write(root, configuration).unwrap();
+        for (path, bytes) in files {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes.as_slice()).unwrap();
+        }
+        let module = source.join("CommonCommands/InitialCommandNative/Ext/CommandModule.bsl");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(module, initial_commands::MODULE).unwrap();
+        let picture = source.join("CommonPictures/InitialCommandPicture/Ext");
+        fs::create_dir_all(picture.join("Picture")).unwrap();
+        fs::write(
+            picture.join("Picture/Picture.png"),
+            ibcmd_1c_text::decode_base64_mime_lenient(initial_commands::PNG_BASE64).unwrap(),
+        )
+        .unwrap();
+        let dialect = if modern { "2.21" } else { "2.20" };
+        fs::write(picture.join("Picture.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}"><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture></ExtPicture>"#)).unwrap();
+        let db = dir.join("base");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let stage = dir.join("staged");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            stage.into_os_string(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&db),
+            platform_arg,
+            "--dynamic=disable".into(),
+        ]));
+    }
+}
 #[path = "common/owner_members.rs"]
 mod owner_members;
 

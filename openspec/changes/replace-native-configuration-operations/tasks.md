@@ -151,6 +151,11 @@ and `verify-change` / `review-change` to each integrated increment.
   graph from the same held snapshot and protected destination publication.
   Both dialects are checked locally; live SQL and wider extension states remain.
   [Design](design-postgres-extension-export-897.md).
+- [ ] 7z (#901). Publish measured initial CommandGroup and CommonCommand
+  metadata, properties and command module, with existing closed graph and
+  physical publication guards. Verify real File XML/CF and synthetic SQL;
+  live SQL and command help/interface/owned commands remain separate.
+  [Design](design-initial-commands-901.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

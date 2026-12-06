@@ -278,3 +278,25 @@ or service changes.
 
 - **WHEN** a resource has malformed descriptor or payload framing, an unknown template kind, conflicting identity or an undeclared suffix
 - **THEN** the plan refuses before any backend publication
+
+### Requirement: Publish measured initial command groups and common commands
+
+The ordinary first-publication planner SHALL prove the complete stored
+CommandGroup and CommonCommand descriptors and derive their native registry,
+HelpProps and command properties in the measured insertion order, without
+changing unrelated schema, DBNames or service state. It SHALL preserve any
+verified declared CommonCommand command module unchanged.
+
+#### Scenario: Named and native command group with measured properties
+
+- **GIVEN** an admitted first stage containing complete CommandGroup and CommonCommand descriptors, optionally a declared command module and measured picture/parameter references
+- **WHEN** the own first-publication plan is made
+- **THEN** it emits the typed command properties and group HelpProps in native hash order, preserves descriptor and verified module/picture payloads, and consumes the same held stage atomically
+- **AND** repeating exclusive apply with no stage changes no state
+
+#### Scenario: Unrepresented command state
+
+- **WHEN** a command group reference is unbound, its descriptor or module framing is malformed, its explicit picture/parameter identity is invalid or an asset is outside the measured role
+- **THEN** the plan refuses before publication and preserves all original state
+- **AND** measured explicit opaque picture and parameter UUIDs are preserved as identities, not treated as missing named metadata or guessed owners
+- **AND** command help bodies, command interfaces, owned physical commands and later-generation recovery remain outside this contract
