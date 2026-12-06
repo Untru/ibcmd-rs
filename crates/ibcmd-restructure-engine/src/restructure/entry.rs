@@ -690,6 +690,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deep_acyclic_defined_graph_lowers_without_a_fixed_depth_and_cycles_refuse() {
+        fn reference(id: &str) -> Brace {
+            Brace::List(vec![Brace::str("#"), Brace::uuid(id)])
+        }
+        let ids = (1..=64)
+            .map(|n| uuid::Uuid::from_u128(n).to_string())
+            .collect::<Vec<_>>();
+        let mut refs = RefTables::default();
+        for pair in ids.windows(2) {
+            refs.defined
+                .insert(pair[0].clone(), vec![reference(&pair[1])]);
+        }
+        let primitive = Brace::List(vec![Brace::str("B")]);
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![primitive]);
+        let pattern = Brace::List(vec![Brace::str("Pattern"), reference(&ids[0])]);
+        assert_eq!(
+            pattern_types(&pattern, &refs).unwrap(),
+            type_entries(&Brace::List(vec![
+                Brace::str("Pattern"),
+                Brace::List(vec![Brace::str("B")])
+            ]))
+            .unwrap()
+        );
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![reference(&ids[0])]);
+        let error = pattern_types(&pattern, &refs).unwrap_err();
+        assert!(format!("{error:#}").contains("cyclic defined type"));
+    }
+
+    #[test]
     fn a_composite_with_one_reference_keeps_its_typed_column() {
         let refs = RefTables::default()
             .with_table("a", "a_type", "Reference33")

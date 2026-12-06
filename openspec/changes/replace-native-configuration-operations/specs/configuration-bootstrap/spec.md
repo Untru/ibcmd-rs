@@ -61,6 +61,25 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** unclassified fields, paths, names, child objects, generated types,
   auxiliary assets or unbound references refuse before any publication
 
+#### Scenario: Declared initial DefinedType domains
+
+- **GIVEN** a complete ordinary stage with admitted descriptor-only
+  DefinedType roots, optionally consumed by typed Catalog/Document members,
+  on either measured profile
+- **WHEN** the portable first plan verifies the closed stored descriptors
+  and resolves their type graph
+- **THEN** the registry and TypeIndex retain each owner and generated
+  identity, and TypeSets contains its exact declared pattern in measured
+  collection order after the global reference set
+- **AND** the constants name is reserved once without creating a constants
+  table; other service state and physical allocation remain coherent
+- **AND** physical field and XDTO domains use the resolved alias type
+  while the descriptor retains its own alias identity
+- **AND** unresolved, cyclic, unadmitted nested definitions, duplicate
+  generated or reserved identities, additional opaque assets or unknown
+  layouts refuse before publication; general represented acyclic graph
+  traversal has no locally chosen depth limit.
+
 #### Scenario: Descriptor and identity scope
 
 - **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state

@@ -10,6 +10,10 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/defined_type_source.rs"]
+mod defined_type_source;
+#[path = "bootstrap/defined_types.rs"]
+mod defined_types;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -99,6 +103,26 @@ fn source_with_features(
     document: bool,
     members: Option<MemberSource>,
     static_registry: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_cohort(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        static_registry,
+        None,
+    )
+}
+
+fn source_with_cohort(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
 ) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -244,6 +268,17 @@ fn source_with_features(
     } else {
         Vec::new()
     };
+    if let Some(case) = defined {
+        defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
