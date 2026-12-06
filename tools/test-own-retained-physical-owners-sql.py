@@ -46,6 +46,23 @@ def register_source():
 
 
 class RegisterControls(unittest.TestCase):
+    def test_preregistered_disposable_targets_have_distinct_fixed_names(self):
+        run_id=uuid.UUID('00000000-0000-4000-8000-000000000001')
+        profiles=['8.3.27.2214','8.5.1.1529']
+        backends=['mssql','postgres']
+        root,targets=RUNNER.planned_targets(run_id,profiles,backends)
+        self.assertEqual(root,RUNNER.LAB/'own-retained-physical-sql-00000000000040008000000000000001')
+        self.assertEqual([target['database'] for target in targets.values()],
+                         ['ibcmd_rs_autonomy_817_4d415244','ibcmd817_registry_115c8d27',
+                          'ibcmd_rs_autonomy_817_649fb36c','ibcmd817_registry_24ab632f'])
+        for target in targets.values():
+            self.assertEqual(Path(target['directory']),RUNNER.LAB/'sql'/target['id'])
+        self.assertEqual(RUNNER.planned_targets(run_id,list(reversed(profiles)),backends)[1],targets)
+        with self.assertRaisesRegex(RuntimeError,'UUIDv4'):
+            RUNNER.planned_targets(uuid.UUID(int=1),profiles,backends)
+        with self.assertRaisesRegex(RuntimeError,'duplicate proposed case identity'):
+            RUNNER.planned_targets(run_id,profiles*2,backends)
+
     def test_register_member_order_and_canonical_addition_anchor(self):
         source=register_source()
         members=RUNNER.require_register_source(source)

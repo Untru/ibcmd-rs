@@ -93,6 +93,32 @@ CACHE_ORDER = (
 CACHE_NAMES = frozenset(CACHE_ORDER)
 
 
+def planned_targets(run_id, profiles, backends):
+    """Names known before creation, distinct for every backend/profile.
+
+    A fresh run UUID keeps the normal namespace; an explicit UUID permits
+    a caller to register the exact disposable paths and database names in
+    advance. The existing create/drop catalog and physical custody checks
+    are still required and authoritative for actual ownership.
+    """
+    require(isinstance(run_id,uuid.UUID) and run_id.version==4, 'run id must be a UUIDv4')
+    root=LAB/('own-retained-physical-sql-'+run_id.hex)
+    result={}
+    ids=set()
+    for profile in profiles:
+        require(profile in REF.PROFILES,'unknown planned profile')
+        for backend in backends:
+            require(backend in ('mssql','postgres'),'unknown planned backend')
+            case_id=uuid.uuid5(run_id,backend+':'+profile).hex[:8]
+            require(case_id not in ids,'duplicate proposed case identity')
+            ids.add(case_id)
+            prefix='ibcmd817_registry_' if backend=='postgres' else 'ibcmd_rs_autonomy_817_'
+            result[backend,profile]={'id':case_id,'database':prefix+case_id,
+                                     'directory':str(LAB/'sql'/case_id)}
+    require(result,'empty case plan')
+    return root,result
+
+
 def verify_cache_schema():
     """Fail preflight for a hand-copied expectation that differs from the
     reviewed, typed native service schema. Never derive the expected value
@@ -1078,6 +1104,10 @@ class Case(OWNER.Case):
         self.prepared=False
         self.create_attempted=False
         self.native_db,self.own_db=SQL.Owned(backend),SQL.Owned(backend)
+        target=args.owned_targets[backend,profile]
+        self.own_db.id=target['id']
+        self.own_db.name=target['database']
+        self.own_db.directory=Path(target['directory'])
         self.source,self.target,self.entry,self.target_entry,self.donor,self.cache=REPO,REPO,{'source':source_hashes},{'source':source_hashes},None,None
         self.native=args.binary
         self.allowed_executables=frozenset(p.resolve(strict=True) for p in (args.binary,SQL.PG,SQL.PS,args.sqlcmd)
@@ -1992,6 +2022,7 @@ def main():
     p.add_argument('--recovery-scope',choices=('all','representative'),default='all')
     p.add_argument('--same-owner',action='store_true',help='preserve a second populated Task field during independent add/remove')
     p.add_argument('--register-only',action='store_true',help='one nonperiodic independent register per database; complete add/retire recovery')
+    p.add_argument('--run-id',type=uuid.UUID,help='fresh UUIDv4 for a preregistered exact disposable namespace (also reported in dry-run)')
     p.add_argument('--execute',action='store_true')
     p.add_argument('--confirm-owned-targets',action='store_true')
     args=p.parse_args()
@@ -2021,14 +2052,18 @@ def main():
     profiles=args.profile or REF.PROFILES
     require(len(set(profiles))==len(profiles),'duplicate profile')
     plans={profile:HELPER.hashes(initial_source(args.fixtures,profile,args.register_only)) for profile in profiles}
+    root,args.owned_targets=planned_targets(args.run_id or uuid.uuid4(),profiles,backends)
+    require(absent(root) and all(absent(Path(target['directory'])) for target in args.owned_targets.values()),
+            'predeclared disposable run or database directory already exists')
     peak=3*SQL.GIB
     eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+peak
     print(json.dumps({'cases':len(profiles)*len(backends),'owners':1 if args.register_only else len(OWNERS),'register_only':args.register_only,'native_invocations':0,
-                      'eligible':eligible,'recovery_scope':args.recovery_scope}),flush=True)
+                      'eligible':eligible,'recovery_scope':args.recovery_scope,'run_root':str(root),
+                      'planned_targets':[{'backend':backend,'profile':profile,**target}
+                                         for (backend,profile),target in args.owned_targets.items()]}),flush=True)
     if not args.execute:
         return 0
     require(args.confirm_owned_targets and eligible,'owned confirmation and reserve required')
-    root=LAB/('own-retained-physical-sql-'+uuid.uuid4().hex)
     root.mkdir()
     root_identity=OWN.path_identity(root)
     require(root_identity[0].parent==OWN.path_identity(LAB)[0],'run escaped owned lab root')

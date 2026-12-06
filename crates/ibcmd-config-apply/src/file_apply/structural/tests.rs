@@ -1117,6 +1117,15 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
 
 #[test]
 fn retained_information_register_own_attributes_preserve_keys_and_values() {
+    verify_retained_information_register_attributes(false);
+}
+
+#[test]
+fn retained_information_register_own_reference_preserves_reference_and_keys() {
+    verify_retained_information_register_attributes(true);
+}
+
+fn verify_retained_information_register_attributes(stable_reference: bool) {
     use crate::restructure::plan::NameAllocation;
     use ibcmd_restructure::brace::{Brace, parse_row_strict};
     use ibcmd_restructure::schema::information_register_layout as layout;
@@ -1138,7 +1147,16 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
     let resource = member(&resource_id, "StoredResource")
         .replace("<Attribute ", "<Resource ")
         .replace("</Attribute>", "</Resource>");
-    let stable = member(&stable_id, "StableRegisterText");
+    let stable = if stable_reference {
+        named_reference_attribute("Catalog", "CovTemplate", "StableRegisterText", &stable_id)
+            .replace("<Use>ForItem</Use>", "")
+            .replace(
+                "</Properties>",
+                "<BinaryDataStorageLocationUse>DontUse</BinaryDataStorageLocationUse></Properties>",
+            )
+    } else {
+        member(&stable_id, "StableRegisterText")
+    };
     let extra = member(&extra_id, "NewRegisterText");
     for (profile, policy) in [
         (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
@@ -1162,10 +1180,11 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         };
         stage(&scratch, source(""));
         file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let catalog = stable_reference.then(|| seed_catalog_record(&scratch));
         let image = scratch.0.join("1Cv8.1CD");
         let backup = ibcmd_filedb::backup_file(&scratch.0);
-        let inspect = || {
-            let mut db = FileDb::open(&scratch.0).unwrap();
+        let inspect = |path: &std::path::Path| {
+            let mut db = FileDb::open(path).unwrap();
             let params = db.config_rows("PARAMS").unwrap();
             let row = |name| &params.iter().find(|r| r.file_name == name).unwrap().binary;
             let names = DbNames::parse_row(row("DBNames")).unwrap();
@@ -1201,7 +1220,7 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
                 String::from_utf8(model.xml().to_vec()).unwrap(),
             )
         };
-        let (pre_names, table, original, _, _, _) = inspect();
+        let (pre_names, table, original, _, _, _) = inspect(&scratch.0);
         let register_id = &pre_names
             .entries
             .iter()
@@ -1275,7 +1294,7 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             .unwrap_or_else(|error| panic!("{profile:?}: first register attribute: {error:#}"));
         assert_eq!(report.restructured_tables, 1);
         assert_eq!(fs::read(&backup).unwrap(), before);
-        let (names, _, def, mut stored, registry, xml) = inspect();
+        let (names, _, def, mut stored, registry, xml) = inspect(&scratch.0);
         assert_eq!(def.indexes, original.indexes);
         assert_eq!(&def.fields[..2], &original.fields);
         assert!(
@@ -1286,11 +1305,39 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         );
         assert_eq!(def.fields.len(), 3);
         let stable_number = names.number_of(&stable_id, "Fld").unwrap();
-        assert_eq!(def.fields[2].name, format!("_FLD{stable_number}"));
+        let (default, retained) = if stable_reference {
+            assert_eq!(def.fields[2].name, format!("_FLD{stable_number}RREF"));
+            assert_eq!(def.fields[2].kind, FieldKind::Binary);
+            assert_eq!(def.fields[2].length, 16);
+            let (target_table, target_row) = catalog.as_ref().unwrap();
+            let db = FileDb::open(&scratch.0).unwrap();
+            let reference_position = db
+                .table(target_table)
+                .unwrap()
+                .fields
+                .iter()
+                .position(|field| field.name == "_IDRREF")
+                .unwrap();
+            assert!(
+                xml.contains(&crate::restructure::caches::xdto_types::reference_property(
+                    "StableRegisterText",
+                    "CatalogRef.CovTemplate",
+                    false,
+                ))
+            );
+            (
+                Cell::Binary(vec![0; 16]),
+                target_row[reference_position].clone(),
+            )
+        } else {
+            assert_eq!(def.fields[2].name, format!("_FLD{stable_number}"));
+            (Cell::String(String::new()), Cell::String("Retained".into()))
+        };
+        assert_eq!(stored.len(), rows.len());
         for (before, row) in rows.iter().zip(&mut stored) {
             assert_eq!(&row[..2], before);
-            assert_eq!(row[2], Cell::String(String::new()));
-            row[2] = Cell::String("Retained".into());
+            assert_eq!(row[2], default);
+            row[2] = retained.clone();
         }
         let owner = names
             .entries
@@ -1365,10 +1412,11 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             }])
             .unwrap();
         file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
-        let (names, _, def, mut after, _, _) = inspect();
+        let (names, _, def, mut after, _, _) = inspect(&scratch.0);
         let extra_number = names.number_of(&extra_id, "Fld").unwrap();
         assert_eq!(names.number_of(&stable_id, "Fld"), Some(stable_number));
         assert_eq!(def.fields[3].name, format!("_FLD{extra_number}"));
+        assert_eq!(after.len(), stored.len());
         for (row, prior) in after.iter_mut().zip(&stored) {
             assert_eq!(&row[..3], prior);
             assert_eq!(row[3], Cell::String(String::new()));
@@ -1400,13 +1448,78 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             fs::read(&backup).unwrap() == before,
             "register retirement did not keep its exact preimage"
         );
-        let (names, _, def, final_rows, registry, xml) = inspect();
+        let (names, _, def, final_rows, registry, xml) = inspect(&scratch.0);
         assert_eq!(final_rows, stored);
         assert_eq!(def.fields, original_def.fields);
         assert_eq!(def.indexes, original_def.indexes);
         assert_eq!(names.number_of(&extra_id, "Fld"), Some(extra_number));
         assert!(registry.index_of(&extra_id).is_none());
         assert!(!xml.contains("name=\"NewRegisterText\""));
+
+        // The actual backup contains the populated pre-deletion table and its
+        // pending stage. Restore it only to a disposable copy and reapply
+        // that original stage, checking the entire derived register state.
+        let restored = scratch.0.join("restored-register-preimage");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(&backup, restored.join("1Cv8.1CD")).unwrap();
+        assert_eq!(fs::read(restored.join("1Cv8.1CD")).unwrap(), before);
+        let (_, _, _, restored_before_rows, _, _) = inspect(&restored);
+        assert_eq!(restored_before_rows, after);
+        let restored_result =
+            file_apply::apply_with_name_allocation(&restored, Some(profile), policy)
+                .unwrap_or_else(|error| {
+                    panic!("{profile:?} restored register retirement: {error:#}")
+                });
+        assert_eq!(restored_result.restructured_tables, 1);
+        let (
+            restored_names,
+            restored_table,
+            restored_def,
+            restored_rows,
+            restored_registry,
+            restored_xml,
+        ) = inspect(&restored);
+        assert_eq!(restored_names, names);
+        assert_eq!(restored_table, table);
+        assert_eq!(restored_def.name, def.name);
+        assert_eq!(restored_def.fields, def.fields);
+        assert_eq!(restored_def.indexes, def.indexes);
+        assert_eq!(restored_rows, final_rows);
+        assert_eq!(restored_registry.classes, registry.classes);
+        assert_eq!(restored_registry.records, registry.records);
+        assert_eq!(restored_xml, xml);
+        let read_registry = |path: &std::path::Path| {
+            let mut db = FileDb::open(path).unwrap();
+            let rows = db.config_rows("PARAMS").unwrap();
+            crate::restructure::names::inflate(
+                &rows
+                    .iter()
+                    .find(|row| row.file_name == crate::restructure::registry::REGISTRY_ROW)
+                    .unwrap()
+                    .binary,
+            )
+            .unwrap()
+        };
+        assert_eq!(read_registry(&restored), read_registry(&scratch.0));
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&restored)).unwrap(),
+            before
+        );
+        assert!(
+            FileDb::open(&restored)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            file_apply::apply_with_name_allocation(&restored, Some(profile), policy)
+                .unwrap()
+                .restructured_tables,
+            0
+        );
+        assert_eq!(inspect(&restored).3, final_rows);
+
         stage(&scratch, source(&stable));
         assert_eq!(
             file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
@@ -1414,8 +1527,59 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
                 .restructured_tables,
             0
         );
-        assert_eq!(inspect().3, final_rows);
-        if policy == NameAllocation::Platform85_1529 {
+        assert_eq!(inspect(&scratch.0).3, final_rows);
+        if policy == NameAllocation::AppendOnly {
+            // Unlike the exact 1529 historical namespace, 27 retains the
+            // retired allocation forever and allocates the next field above
+            // the published maximum before atomically rebuilding the table.
+            let new_id = uuid::Uuid::from_u128(0x8170_4004).to_string();
+            let new = member(&new_id, "AfterRetirement");
+            stage(&scratch, source(&combined));
+            let before = fs::read(&image).unwrap();
+            let backup_before = fs::read(&backup).unwrap();
+            let error = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("in DBNames already"));
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), backup_before);
+            stage(&scratch, source(&format!("{stable}{new}")));
+            let before = fs::read(&image).unwrap();
+            let result = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_or_else(|error| panic!("27 append after register retirement: {error:#}"));
+            assert_eq!(result.restructured_tables, 1);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+            let (next, _, next_def, next_rows, reg, xml) = inspect(&scratch.0);
+            let number = next.number_of(&new_id, "Fld").unwrap();
+            assert_eq!(number, names.max + 1);
+            assert_eq!(next.max, number);
+            assert_eq!(next.number_of(&extra_id, "Fld"), Some(extra_number));
+            assert!(
+                names
+                    .entries
+                    .iter()
+                    .all(|entry| next.entries.contains(entry))
+            );
+            assert_eq!(&next_def.fields[..3], &def.fields);
+            assert_eq!(next_def.fields[3].name, format!("_FLD{number}"));
+            assert_eq!(next_def.indexes, original.indexes);
+            assert_eq!(next_rows.len(), final_rows.len());
+            for (prior, row) in final_rows.iter().zip(&next_rows) {
+                assert_eq!(&row[..3], prior);
+                assert_eq!(row[3], Cell::String(String::new()));
+            }
+            assert!(reg.index_of(&extra_id).is_none());
+            assert!(reg.index_of(&new_id).is_some());
+            assert!(!xml.contains("name=\"NewRegisterText\""));
+            assert_eq!(xml.matches("name=\"AfterRetirement\"").count(), 1);
+            stage(&scratch, source(&format!("{stable}{new}")));
+            assert_eq!(
+                file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                    .unwrap()
+                    .restructured_tables,
+                0
+            );
+            assert_eq!(inspect(&scratch.0).3, next_rows);
+        } else {
             let new_id = uuid::Uuid::from_u128(0x8170_4004).to_string();
             let new = member(&new_id, "AfterRetirement");
             stage(&scratch, source(&format!("{stable}{new}")));
@@ -1435,6 +1599,11 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
                 fs::read(&backup).unwrap() == backup_before,
                 "refused historical register apply changed the backup"
             );
+        }
+        if let Some((target_table, target_row)) = catalog {
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            assert_eq!(db.rows(&target_table).unwrap(), vec![target_row]);
+            db.verify_table_indexes(&target_table).unwrap();
         }
     }
 }
