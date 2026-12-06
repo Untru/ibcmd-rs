@@ -17,6 +17,11 @@ pub enum Mode {
     Reference,
     Composite,
     Separation,
+    SeparationIndependent,
+    SeparationSimultaneous,
+    SeparationMissingUse,
+    SeparationWrongValue,
+    SeparationWrongUse,
     UnlimitedIndex,
     StorageIndex,
     EscapedName,
@@ -44,6 +49,11 @@ pub fn append(
         | Mode::Reference
         | Mode::Composite
         | Mode::Separation
+        | Mode::SeparationIndependent
+        | Mode::SeparationSimultaneous
+        | Mode::SeparationMissingUse
+        | Mode::SeparationWrongValue
+        | Mode::SeparationWrongUse
         | Mode::UnlimitedIndex
         | Mode::StorageIndex
         | Mode::EscapedName
@@ -76,7 +86,16 @@ pub fn append(
         }
         if matches!(
             mode,
-            Mode::Exclude | Mode::PlainIndex | Mode::Reference | Mode::Composite | Mode::Separation
+            Mode::Exclude
+                | Mode::PlainIndex
+                | Mode::Reference
+                | Mode::Composite
+                | Mode::Separation
+                | Mode::SeparationIndependent
+                | Mode::SeparationSimultaneous
+                | Mode::SeparationMissingUse
+                | Mode::SeparationWrongValue
+                | Mode::SeparationWrongUse
         ) {
             xml = xml.replace("<AutoUse>DontUse</AutoUse>", "<AutoUse>Use</AutoUse>");
         }
@@ -108,6 +127,91 @@ pub fn append(
                 "<DataSeparation>DontUse</DataSeparation>",
                 "<DataSeparation>Separate</DataSeparation>",
             );
+        }
+        if matches!(
+            mode,
+            Mode::SeparationIndependent
+                | Mode::SeparationSimultaneous
+                | Mode::SeparationMissingUse
+                | Mode::SeparationWrongValue
+                | Mode::SeparationWrongUse
+        ) {
+            let value_name = "DeclaredSeparatorValue";
+            let use_name = "DeclaredSeparatorUse";
+            xml = xml
+                .replace(
+                    "<DataSeparation>DontUse</DataSeparation>",
+                    "<DataSeparation>Separate</DataSeparation>",
+                )
+                .replace(
+                    "<DataSeparationValue/>",
+                    &format!(
+                        "<DataSeparationValue>SessionParameter.{value_name}</DataSeparationValue>"
+                    ),
+                );
+            if mode != Mode::SeparationMissingUse {
+                xml = xml.replace(
+                    "<DataSeparationUse/>",
+                    &format!("<DataSeparationUse>SessionParameter.{use_name}</DataSeparationUse>"),
+                );
+            }
+            if mode == Mode::SeparationSimultaneous {
+                xml = xml.replace(
+                    "<SeparatedDataUse>Independently</SeparatedDataUse>",
+                    "<SeparatedDataUse>IndependentlyAndSimultaneously</SeparatedDataUse>",
+                );
+            }
+            let start = xml.find("<Type>").unwrap();
+            let end = start + xml[start..].find("</Type>").unwrap() + "</Type>".len();
+            let value_type = xml[start..end].to_owned();
+            const BOOLEAN_TYPE: &str = "<Type><v8:Type>xs:boolean</v8:Type></Type>";
+            let parameter_template = std::fs::read_to_string(
+                public
+                    .parent()
+                    .unwrap()
+                    .join("SessionParameters/CovTemplate.xml"),
+            )
+            .unwrap();
+            let doc = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(
+                parameter_template.as_bytes(),
+            )
+            .unwrap();
+            let old_id = doc.object().unwrap().attr("uuid").unwrap();
+            for (param, uid, typ) in [
+                (
+                    value_name,
+                    0x820010,
+                    if mode == Mode::SeparationWrongValue {
+                        BOOLEAN_TYPE
+                    } else {
+                        value_type.as_str()
+                    },
+                ),
+                (
+                    use_name,
+                    0x820011,
+                    if mode == Mode::SeparationWrongUse {
+                        value_type.as_str()
+                    } else {
+                        BOOLEAN_TYPE
+                    },
+                ),
+            ] {
+                if mode == Mode::SeparationMissingUse && param == use_name {
+                    continue;
+                }
+                let mut parameter = parameter_template
+                    .replace(old_id, &Uuid::from_u128(uid).to_string())
+                    .replace("<Name>CovTemplate</Name>", &format!("<Name>{param}</Name>"));
+                let start = parameter.find("<Type>").unwrap();
+                let end = start + parameter[start..].find("</Type>").unwrap() + "</Type>".len();
+                parameter.replace_range(start..end, typ);
+                files.push((
+                    source.join(format!("SessionParameters/{param}.xml")),
+                    Arc::new(parameter.into_bytes()),
+                ));
+                children.push_str(&format!("<SessionParameter>{param}</SessionParameter>"));
+            }
         }
         if matches!(mode, Mode::UnlimitedIndex | Mode::StorageIndex) {
             xml = xml
