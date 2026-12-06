@@ -23,3 +23,21 @@ Acceptance: independent native retained witnesses for the fields where
 available, failing-first regression, actual compact own File publication on
 both exact profiles and synthetic held SQL transaction receipts; live SQL
 execution separately. No new dependencies, native or RAS executable.
+
+The File route retains the independently observed hash-only CAS storage and
+uses its actual records-object epoch and private atomic replacement. SQL
+Server uses the already measured ordinary local SQL marker protocol, with
+exact held relation/catalog identity, no RAS exemptions or other target
+sessions, a complete selected registry epoch and typed postimage in one
+dedicated precommit transaction. On 8.3.27.2214, only the known empty final
+marker of the selected ordinary registry identity may be inserted/refreshed.
+On exact 8.5.1.1529, the measured marker-free transition creates no marker;
+an already present selected legacy marker is not independently measured and
+refuses before mutation. The #903 stage reader recognizes a known empty
+marker only when it belongs to a real held registry row.
+
+PostgreSQL's ordinary registry property epoch and stage storage profiles are
+known, but its independent existing-extension content-publication lifecycle
+witness (including whether/when the final marker exists) is not retained.
+The direct apply route therefore still refuses PostgreSQL; the SQL Server
+marker rule is not projected onto an unmeasured backend.

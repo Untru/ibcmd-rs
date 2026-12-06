@@ -15,12 +15,14 @@ and peer preparations without changing security or tenant state.
 - **THEN** consume only the selected stage and publish its verified immutable CAS and registry postimage
 - **AND** unrelated peers, application and schema state remain unchanged
 - **AND** an exact repeat without another selected stage is a no-op.
+- **AND** SQL Server 8.3.27.2214 consumes the measured selected empty final marker lifecycle, while exact 8.5.1.1529 publishes only the independently measured marker-free state.
 
 #### Scenario: Unrepresented or stale transition
 
 - **WHEN** the selected stage/active graph, identity, envelope epoch, lifecycle effect or physical preimage is incomplete, unmeasured or changed
 - **THEN** the plan refuses before publication or rolls back its private transaction
 - **AND** uncertain commit completion is reported as such.
+- **AND** a selected unmeasured legacy marker on 8.5.1.1529 and PostgreSQL activation lacking an independent lifecycle witness refuse without any write.
 
 ### Requirement: Atomic existing local extension stage
 

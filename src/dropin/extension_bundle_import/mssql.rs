@@ -17,6 +17,9 @@ use crate::{
     },
 };
 use sha2::Sha256;
+#[path = "mssql_activation.rs"]
+mod activation_writer;
+pub(super) use activation_writer::apply_existing;
 #[cfg(test)]
 #[path = "mssql_tests.rs"]
 mod tests;
@@ -126,8 +129,22 @@ const TARGET_INDEX: &str = r#"SELECT CONVERT(bigint,CASE WHEN
  THEN 1 ELSE 0 END)"#;
 
 fn layout(read: &mut impl ReadRows) -> Result<()> {
+    layout_for(read, false)
+}
+
+fn layout_for(read: &mut impl ReadRows, active: bool) -> Result<()> {
+    let columns = if active {
+        TARGET_COLUMNS.replace("ConfigCASSave", "ConfigCAS")
+    } else {
+        TARGET_COLUMNS.to_owned()
+    };
+    let index = if active {
+        TARGET_INDEX.replace("ConfigCASSave", "ConfigCAS")
+    } else {
+        TARGET_INDEX.to_owned()
+    };
     let mut seen = BTreeSet::new();
-    read.read(TARGET_COLUMNS, &[], &mut |row| {
+    read.read(&columns, &[], &mut |row| {
         ensure!(row.values.len() == 7, "invalid MSSQL stage column census");
         let ordinal = usize::try_from(row.i64(0)?)?;
         ensure!(
@@ -149,8 +166,8 @@ fn layout(read: &mut impl ReadRows) -> Result<()> {
     })?;
     ensure!(
         seen.len() == Layout::MSSQL_STORAGE_COLUMNS.len()
-            && read.single(TARGET_INDEX, &[], 1)?.i64(0)? == 1,
-        "unmeasured MSSQL ConfigCASSave write layout"
+            && read.single(&index, &[], 1)?.i64(0)? == 1,
+        "unmeasured MSSQL Config-family write layout"
     );
     Ok(())
 }
@@ -186,9 +203,19 @@ fn row_digest(row: &SqlRow, width: usize) -> Result<[u8; 32]> {
 }
 
 fn retained(read: &mut impl ReadRows, counts: &BTreeMap<&'static str, u64>) -> Result<[u8; 32]> {
+    retained_except(read, counts, &["ConfigCASSave"])
+}
+
+fn retained_except(
+    read: &mut impl ReadRows,
+    counts: &BTreeMap<&'static str, u64>,
+    excluded: &[&str],
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
+    let mut markers = BTreeSet::new();
+    let mut registry_markers = BTreeSet::new();
     for &table in Layout::MSSQL_STAGE_RELATIONS {
-        if table == "ConfigCASSave" {
+        if excluded.contains(&table) {
             continue;
         }
         let (projection, width) = match table {
@@ -238,16 +265,38 @@ fn retained(read: &mut impl ReadRows, counts: &BTreeMap<&'static str, u64>) -> R
                         bytes == u64::try_from(row.i64(7)?)?,
                         "MSSQL physical payload length differs"
                     );
-                    census.add(
-                        table == "ConfigCAS",
-                        row.text(0)?,
-                        u32::try_from(row.i64(1)?)?,
-                        u64::try_from(row.i64(5)?)?,
-                        u32::from(u16::from_ne_bytes(
-                            i16::try_from(row.i64(4)?)?.to_ne_bytes(),
-                        )),
-                        Some(bytes),
-                    )?;
+                    let name = row.text(0)?;
+                    if table == "ConfigCAS" && name.starts_with("dbStruFinal") {
+                        ensure!(
+                            row.i64(1)? == 0
+                                && row.i64(4)? == 0
+                                && row.i64(5)? == 0
+                                && bytes == 0
+                                && markers.insert(name.to_owned()),
+                            "unclassified MSSQL extension final marker"
+                        );
+                    } else {
+                        census.add(
+                            table == "ConfigCAS",
+                            name,
+                            u32::try_from(row.i64(1)?)?,
+                            u64::try_from(row.i64(5)?)?,
+                            u32::from(u16::from_ne_bytes(
+                                i16::try_from(row.i64(4)?)?.to_ne_bytes(),
+                            )),
+                            Some(bytes),
+                        )?;
+                    }
+                }
+                if table == "_ExtensionsInfo" {
+                    let id: [u8; 16] = row
+                        .binary(0)?
+                        .try_into()
+                        .context("invalid retained extension registry identity")?;
+                    ensure!(
+                        registry_markers.insert(activation::mssql_final_marker(id)),
+                        "ambiguous retained extension registry identity"
+                    );
                 }
                 rows.try_reserve(1)?;
                 rows.push(row_digest(&row, width)?);
@@ -267,6 +316,10 @@ fn retained(read: &mut impl ReadRows, counts: &BTreeMap<&'static str, u64>) -> R
             hash.update(row);
         }
     }
+    ensure!(
+        markers.is_subset(&registry_markers),
+        "unowned MSSQL extension final marker"
+    );
     Ok(hash.finalize().into())
 }
 

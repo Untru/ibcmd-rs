@@ -405,6 +405,21 @@ pub(super) fn protect_mssql_extension_write(
     session: &mut dyn crate::sql::SqlSession,
     database: &str,
 ) -> Result<BTreeMap<&'static str, u64>> {
+    protect_mssql_extension_mutation(session, database, false)
+}
+
+pub(super) fn protect_mssql_extension_activation(
+    session: &mut dyn crate::sql::SqlSession,
+    database: &str,
+) -> Result<BTreeMap<&'static str, u64>> {
+    protect_mssql_extension_mutation(session, database, true)
+}
+
+fn protect_mssql_extension_mutation(
+    session: &mut dyn crate::sql::SqlSession,
+    database: &str,
+    activation: bool,
+) -> Result<BTreeMap<&'static str, u64>> {
     let pair = MetadataPair::ActiveExtensionUpdate;
     let require_active = |session: &mut dyn crate::sql::SqlSession| -> Result<()> {
         let rows = session.query_rows(STATUS, &[])?;
@@ -430,7 +445,12 @@ pub(super) fn protect_mssql_extension_write(
     for &table in pair.tables() {
         crate::cancel::check()?;
         let rows = session.query_rows(
-            &lock_statement(database, table, table == "_ExtensionsInfo"),
+            &lock_statement(
+                database,
+                table,
+                table == "_ExtensionsInfo"
+                    || (activation && matches!(table, "ConfigCAS" | "ConfigCASSave")),
+            ),
             &[],
         )?;
         ensure!(
@@ -466,6 +486,16 @@ pub(super) fn protect_mssql_extension_write(
         views.len() == 1 && views[0].values.len() == 1 && views[0].i64(0)? == 0,
         "unclassified indexed view of SQL Server extension registry"
     );
+    if activation {
+        let views = session.query_rows(
+            "SELECT COUNT_BIG(*) FROM sys.sql_expression_dependencies d JOIN sys.views v ON v.object_id=d.referencing_id JOIN sys.indexes i ON i.object_id=v.object_id AND i.index_id>0 WHERE d.referenced_id IN (OBJECT_ID(N'dbo.ConfigCAS',N'U'),OBJECT_ID(N'dbo.ConfigCASSave',N'U'))",
+            &[],
+        )?;
+        ensure!(
+            views.len() == 1 && views[0].values.len() == 1 && views[0].i64(0)? == 0,
+            "unclassified indexed view of SQL Server extension content"
+        );
+    }
     require_active(session)?;
     Ok(counts)
 }
