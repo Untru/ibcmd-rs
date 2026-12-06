@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod physical;
+mod registry_only;
 mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -227,7 +228,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         let supported_kind = matches!(
             kind.as_str(),
             LANGUAGE_KIND | COMMON_MODULE_KIND | CATALOG_KIND | DOCUMENT_KIND
-        );
+        ) || registry_only::admitted(kind);
         ensure!(
             supported_kind,
             "first-application schema/service generation for {kind} is not implemented"
@@ -267,6 +268,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             context.names.add(&names);
         }
     }
+    context.names.validate_unique_logical_names()?;
     decode_object("Configuration", &root, &context)
         .context("invalid initial configuration descriptor")?;
     let version =
@@ -289,6 +291,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
+    let mut registry_only_headers =
+        registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -304,13 +308,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     for (kind, objects) in root_facts.children {
-        let index = classes.len();
-        classes.push(
-            class_by_kind
-                .get(kind.as_str())
-                .with_context(|| format!("root has no class for {kind}"))?
-                .clone(),
-        );
         for object in objects {
             ensure!(
                 descriptors.insert(object.clone()),
@@ -322,6 +319,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+                kind if registry_only::admitted(kind) => registry_only_headers
+                    .remove(&object)
+                    .context("registry-only owner lacks its verified descriptor")?,
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
                     decode_object(&kind, &tree, &context)
@@ -340,6 +340,15 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                             && members.others.is_empty(),
                         "nested schema or assets are outside the ordinary first-configuration scope"
                     );
+                    records.extend(
+                        crate::restructure::caches::registry::initial_object_records(
+                            &mut classes,
+                            &kind,
+                            &facts,
+                            &members,
+                            &uuid,
+                        )?,
+                    );
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -352,6 +361,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "{kind} descriptor identity {} differs from staged row {object}",
                 header.uuid
             );
+            let index = crate::restructure::caches::registry::initial_class(
+                &mut classes,
+                class_by_kind
+                    .get(kind.as_str())
+                    .with_context(|| format!("root has no class for {kind}"))?,
+            )?;
             records.push(NewRecord {
                 uuid: object,
                 parent: uuid.clone(),
@@ -362,14 +377,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             });
         }
     }
-    if !physical_objects.is_empty() {
-        let main = crate::si::parse(&registry_text(&classes, &records))?;
-        for (kind, facts, members) in &physical_objects {
-            records.extend(crate::restructure::caches::registry::object_records(
-                &main, kind, facts, members, &uuid,
-            )?);
-        }
-    }
+    ensure!(
+        registry_only_headers.is_empty(),
+        "unused verified registry-only descriptor"
+    );
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {

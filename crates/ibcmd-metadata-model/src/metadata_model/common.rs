@@ -305,7 +305,10 @@ fn child_objects<'a>(
 /// ([`tree_stores_layout_8_5_1`]).
 pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
     context.platform().form_layout() >= ibcmd_platform::FormLayout::V8_5_1
-        && tree_stores_layout_8_5_1(&context.root)
+        && context.source.bound_form_layout().map_or_else(
+            || tree_stores_layout_8_5_1(&context.root),
+            |layout| layout >= ibcmd_platform::FormLayout::V8_5_1,
+        )
 }
 
 /// Whether platform 8.5 stores the configuration of the XML 2.21 tree at

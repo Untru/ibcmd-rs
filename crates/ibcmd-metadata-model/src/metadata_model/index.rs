@@ -2,12 +2,12 @@
 //! every metadata object and child object by its full name, and every
 //! generated type by its name. Built once from all metadata XMLs of a tree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
 use super::audit::descriptor_xmls;
@@ -173,29 +173,53 @@ impl ConfigIndex {
                 .map(|path| parse_one(root, path))
                 .collect::<Result<Vec<_>>>()
         })??;
-        Ok(Self::assemble(parsed))
+        Self::assemble(parsed, false)
     }
 
     /// The same index from descriptor XMLs the caller already read: `(path,
     /// bytes)` for every file `descriptor_xmls(root)` lists, in its order. A
     /// base-free stage reads each metadata XML of its tree once.
     pub fn build_from_files(root: &Path, files: &[(PathBuf, Arc<Vec<u8>>)]) -> Result<Self> {
+        Self::build_from_files_with(root, files, false)
+    }
+
+    /// A closed publication graph must bind every owner and logical name
+    /// before a map can overwrite a reference. Tolerant readers keep their
+    /// separate lookup behavior.
+    pub fn build_from_files_strict(root: &Path, files: &[(PathBuf, Arc<Vec<u8>>)]) -> Result<Self> {
+        Self::build_from_files_with(root, files, true)
+    }
+
+    fn build_from_files_with(
+        root: &Path,
+        files: &[(PathBuf, Arc<Vec<u8>>)],
+        strict: bool,
+    ) -> Result<Self> {
         let parsed = parallel::install(|| {
             files
                 .par_iter()
                 .map(|(path, bytes)| parse_bytes(root, path, bytes))
                 .collect::<Result<Vec<_>>>()
         })??;
-        Ok(Self::assemble(parsed))
+        Self::assemble(parsed, strict)
     }
 
-    fn assemble(parsed: Vec<Option<Parsed>>) -> Self {
+    fn assemble(parsed: Vec<Option<Parsed>>, strict: bool) -> Result<Self> {
+        if strict {
+            ensure!(
+                parsed.iter().all(Option::is_some),
+                "closed descriptor inventory contains an unparsed object"
+            );
+        }
         // Full names follow the folders: `Catalogs/X.xml` is `Catalog.X`,
         // `Catalogs/X/Forms/F.xml` is `Catalog.X.Form.F`.
         let mut full_by_relative: HashMap<String, String> = HashMap::new();
         let mut parsed = parsed.into_iter().flatten().collect::<Vec<_>>();
         parsed.sort_by_key(|item| item.relative.matches('/').count());
         let mut index = ConfigIndex::default();
+        let mut logical_names = HashSet::new();
+        let mut wire_ids = HashSet::new();
+        let mut type_names = HashSet::new();
         for item in parsed {
             let full_name = if item.kind == "Configuration" {
                 index.configuration_uuid = Some(item.uuid.clone());
@@ -204,7 +228,8 @@ impl ConfigIndex {
             } else {
                 let parts = item
                     .relative
-                    .trim_end_matches(".xml")
+                    .strip_suffix(".xml")
+                    .unwrap_or(&item.relative)
                     .split('/')
                     .collect::<Vec<_>>();
                 if parts.len() <= 2 {
@@ -217,11 +242,40 @@ impl ConfigIndex {
                     }
                 }
             };
+            if strict {
+                ensure!(
+                    logical_names.insert(full_name.to_lowercase()),
+                    "ambiguous closed logical metadata name {full_name}"
+                );
+                ensure!(
+                    wire_ids.insert(item.uuid.to_ascii_lowercase()),
+                    "ambiguous closed descriptor identity"
+                );
+            }
             full_by_relative.insert(item.relative.clone(), full_name.clone());
             for (child, uuid) in item.children {
-                index.children.insert(format!("{full_name}.{child}"), uuid);
+                let name = format!("{full_name}.{child}");
+                if strict {
+                    ensure!(
+                        logical_names.insert(name.to_lowercase()),
+                        "ambiguous closed logical metadata name {name}"
+                    );
+                    ensure!(
+                        wire_ids.insert(uuid.to_ascii_lowercase()),
+                        "ambiguous closed child identity"
+                    );
+                }
+                index.children.insert(name, uuid);
             }
             for generated in item.generated {
+                if strict {
+                    ensure!(
+                        type_names.insert(generated.name.to_lowercase())
+                            && wire_ids.insert(generated.type_id.to_ascii_lowercase())
+                            && wire_ids.insert(generated.value_id.to_ascii_lowercase()),
+                        "ambiguous closed generated type identity"
+                    );
+                }
                 if matches!(
                     generated.category.as_str(),
                     "DefinedType" | "Characteristic"
@@ -249,7 +303,7 @@ impl ConfigIndex {
                 },
             );
         }
-        index
+        Ok(index)
     }
 
     /// uuid of an object or child object by full name.
@@ -381,5 +435,84 @@ fn collect_children(
         if let Some(nested) = child.child("ChildObjects") {
             collect_children(nested, &format!("{full}."), out, generated);
         }
+    }
+}
+
+#[cfg(test)]
+mod closed_name_tests {
+    use super::*;
+    fn parsed(
+        kind: &str,
+        name: &str,
+        relative: &str,
+        uuid: &str,
+        children: Vec<(String, String)>,
+    ) -> Option<Parsed> {
+        Some(Parsed {
+            relative: relative.into(),
+            path: PathBuf::from(relative),
+            kind: kind.into(),
+            name: name.into(),
+            uuid: uuid.into(),
+            children,
+            generated: Vec::new(),
+            type_definition: None,
+            compatibility_mode: None,
+        })
+    }
+    #[test]
+    fn closed_index_refuses_overlapping_and_case_aliased_logical_names() {
+        for name in ["Owner.Attribute.Value", "owner.attribute.value"] {
+            let result = ConfigIndex::assemble(
+                vec![
+                    parsed(
+                        "Catalog",
+                        "Owner",
+                        "Catalogs/Owner.xml",
+                        "owner",
+                        vec![("Attribute.Value".into(), "attribute".into())],
+                    ),
+                    parsed(
+                        "Catalog",
+                        name,
+                        &format!("Catalogs/{name}.xml"),
+                        "another",
+                        Vec::new(),
+                    ),
+                ],
+                true,
+            );
+            assert!(
+                format!("{:#}", result.unwrap_err())
+                    .contains("ambiguous closed logical metadata name")
+            );
+        }
+    }
+    #[test]
+    fn closed_owner_path_removes_exactly_one_xml_extension() {
+        let index = ConfigIndex::assemble(
+            vec![
+                parsed(
+                    "Subsystem",
+                    "Root.xml",
+                    "Subsystems/Root.xml.xml",
+                    "root",
+                    Vec::new(),
+                ),
+                parsed(
+                    "Subsystem",
+                    "Child",
+                    "Subsystems/Root.xml/Subsystems/Child.xml",
+                    "child",
+                    Vec::new(),
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            index.uuid_of("Subsystem.Root.xml.Subsystem.Child"),
+            Some("child")
+        );
     }
 }
