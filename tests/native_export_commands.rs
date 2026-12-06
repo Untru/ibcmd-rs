@@ -1392,6 +1392,17 @@ fn postgres_wire_query_with_admission(
     args: &[OsString],
     ordinary_tables: bool,
 ) -> (Output, Vec<Vec<String>>) {
+    postgres_wire_query_with_completion(case, rows, saved, args, ordinary_tables, true)
+}
+
+fn postgres_wire_query_with_completion(
+    case: &Path,
+    rows: &[ibcmd_filedb::ConfigRow],
+    saved: &[ibcmd_filedb::ConfigRow],
+    args: &[OsString],
+    ordinary_tables: bool,
+    commit_confirmed: bool,
+) -> (Output, Vec<Vec<String>>) {
     use std::{
         io::{ErrorKind, Write},
         net::{TcpListener, TcpStream},
@@ -1424,6 +1435,7 @@ fn postgres_wire_query_with_admission(
         rows: &[ibcmd_filedb::ConfigRow],
         saved: &[ibcmd_filedb::ConfigRow],
         ordinary_tables: bool,
+        commit_confirmed: bool,
     ) -> Vec<String> {
         stream.set_nonblocking(false).unwrap();
         stream
@@ -1447,10 +1459,12 @@ fn postgres_wire_query_with_admission(
             }
             assert_eq!(header[0], b'Q');
             let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
+            let mut result_rows = 0;
             if query.starts_with("SELECT count(*)=2 AND NOT EXISTS")
                 && query.contains("pg_catalog.pg_class")
             {
                 data_row(&mut stream, &[if ordinary_tables { b"t" } else { b"f" }]);
+                result_rows = 1;
             } else if matches!(
                 query.as_str(),
                 "SELECT DISTINCT filename::text FROM public.configsave"
@@ -1458,6 +1472,7 @@ fn postgres_wire_query_with_admission(
             ) {
                 let names: std::collections::BTreeSet<_> =
                     saved.iter().map(|r| &r.file_name).collect();
+                result_rows = names.len();
                 for name in names {
                     data_row(&mut stream, &[name.as_bytes()]);
                 }
@@ -1467,6 +1482,7 @@ fn postgres_wire_query_with_admission(
                     Some("public.configsave" | "ONLY public.configsave") => saved,
                     _ => panic!("unexpected synthetic PostgreSQL query {query}"),
                 };
+                result_rows = selected.len();
                 for row in selected {
                     use std::fmt::Write as _;
                     let mut hex = String::with_capacity(row.binary.len() * 2);
@@ -1496,8 +1512,16 @@ fn postgres_wire_query_with_admission(
                     "unexpected synthetic PostgreSQL query {query}"
                 );
             }
-            message(&mut stream, b'C', b"OK\0");
-            message(&mut stream, b'Z', b"I");
+            let (tag, status) = match query.as_str() {
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => ("BEGIN".into(), b"T"),
+                "COMMIT" if commit_confirmed => ("COMMIT".into(), b"I"),
+                "COMMIT" | "ROLLBACK" => ("ROLLBACK".into(), b"I"),
+                _ if query.starts_with("SET LOCAL ") => ("SET".into(), b"T"),
+                _ if query.starts_with("LOCK TABLE ") => ("LOCK TABLE".into(), b"T"),
+                _ => (format!("SELECT {result_rows}"), b"T"),
+            };
+            message(&mut stream, b'C', format!("{tag}\0").as_bytes());
+            message(&mut stream, b'Z', status);
             queries.push(query);
         }
         queries
@@ -1514,7 +1538,13 @@ fn postgres_wire_query_with_admission(
         let mut sessions = Vec::new();
         loop {
             match listener.accept() {
-                Ok((stream, _)) => sessions.push(session(stream, &rows, &saved, ordinary_tables)),
+                Ok((stream, _)) => sessions.push(session(
+                    stream,
+                    &rows,
+                    &saved,
+                    ordinary_tables,
+                    commit_confirmed,
+                )),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if finished.load(Ordering::SeqCst) {
                         break;
@@ -1575,6 +1605,76 @@ fn assert_postgres_query_snapshot(sessions: &[Vec<String>]) {
         "SELECT DISTINCT filename::text FROM ONLY public.configsave"
     );
     assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+}
+
+#[test]
+fn postgres_query_routes_preserve_output_when_snapshot_completion_is_unconfirmed() {
+    let (root, db) = lab("postgres-query-unconfirmed-completion");
+    let frozen = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = source.config_rows("CONFIG").unwrap();
+    let saved = source.config_rows("CONFIGSAVE").unwrap();
+    drop(source);
+    let reference = fixture().join("tiny-xml/ConfigDumpInfo.xml");
+
+    for explicit in [false, true] {
+        let case = root.join(if explicit { "explicit" } else { "implicit" });
+        fs::create_dir(&case).unwrap();
+        let info = case.join("info");
+        fs::create_dir(&info).unwrap();
+        fs::write(info.join("ConfigDumpInfo.xml"), b"previous inventory").unwrap();
+        let status = case.join("status.txt");
+        fs::write(&status, b"previous status").unwrap();
+        let objects = case.join("objects");
+
+        for mut args in [
+            vec!["info".into(), opt("out", &info)],
+            vec![
+                "status".into(),
+                opt("base", &reference),
+                opt("out", &status),
+            ],
+            vec![
+                "objects".into(),
+                opt("out", &objects),
+                "CommonModule.ФайловаяБазаПроверка".into(),
+            ],
+        ] {
+            if explicit {
+                args.push("--platform=8.5.1.1529".into());
+            }
+            let (output, sessions) =
+                postgres_wire_query_with_completion(&case, &rows, &saved, &args, true, false);
+            assert_eq!(
+                output.status.code(),
+                Some(FAILED),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // File-output queries emit their initial progress line even on a
+            // database error. They must not emit payload or a success line.
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
+            assert!(
+                stdout.starts_with("[INFO] ") && stdout.trim_end().ends_with("..."),
+                "{stdout}"
+            );
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                diagnostic.contains("PostgreSQL configuration snapshot completion not confirmed"),
+                "{diagnostic}"
+            );
+            assert_postgres_query_snapshot(&sessions);
+            assert_eq!(
+                fs::read(info.join("ConfigDumpInfo.xml")).unwrap(),
+                b"previous inventory"
+            );
+            assert_eq!(fs::read_dir(&info).unwrap().count(), 1);
+            assert_eq!(fs::read(&status).unwrap(), b"previous status");
+            assert!(!objects.exists());
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), frozen);
+        }
+    }
 }
 
 #[test]

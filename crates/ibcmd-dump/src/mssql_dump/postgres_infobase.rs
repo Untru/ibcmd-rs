@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::offline_rows::OfflineRows;
-use crate::sql::postgres::{PgClient, PgConnection, PgTarget, decode_bytea};
+use crate::sql::postgres::{
+    PgClient, PgConnection, PgTarget, TransactionCommand, TransactionStatus, decode_bytea,
+};
 
 /// A single export operation's retained PostgreSQL rows. Clones share the same
 /// single-use slot; neither a target key nor credentials enter shared state.
@@ -102,27 +104,72 @@ pub(super) fn load_with_stored_names(
 
 fn load_snapshot(target: &PgTarget, stored_only: bool) -> Result<(OfflineRows, BTreeSet<String>)> {
     PgClient::new(target.clone()).with_session(|connection| {
-        connection.query(
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            &mut |_| Ok(()),
-        )?;
-        // CONFIG, the CONFIGSAVE census and its lazy payload must belong to the
-        // same database generation even when an import/apply commits meanwhile.
-        let read = (|| {
+        let result: Result<_> = (|| {
+            ensure!(
+                connection.transaction_status() == Some(TransactionStatus::Idle),
+                "PostgreSQL configuration snapshot session is not idle"
+            );
+            let tags = connection.query_with_tags(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                &mut |_| Ok(()),
+            )?;
+            ensure!(
+                TransactionCommand::Begin.completed(&tags)
+                    && connection.transaction_status() == Some(TransactionStatus::InTransaction),
+                "PostgreSQL configuration snapshot not established"
+            );
+            // CONFIG, the CONFIGSAVE census and its lazy payload must belong to
+            // the same generation, even when an import/apply commits meanwhile.
             protect_configuration_reads(connection, stored_only)?;
-            read_published(connection, stored_only)
+            let rows = read_published(connection, stored_only)?;
+            require_held_snapshot(connection)?;
+            // PostgreSQL can acknowledge COMMIT with a ROLLBACK tag and no
+            // error response. Idle alone does not certify the captured rows.
+            let tags = connection.query_with_tags("COMMIT", &mut |_| Ok(()))?;
+            ensure!(
+                TransactionCommand::Commit.completed(&tags)
+                    && connection.transaction_status() == Some(TransactionStatus::Idle),
+                "PostgreSQL configuration snapshot completion not confirmed"
+            );
+            Ok(rows)
         })();
-        match read {
-            Ok(rows) => {
-                connection.query("COMMIT", &mut |_| Ok(()))?;
-                Ok(rows)
-            }
-            Err(error) => {
-                let _ = connection.query("ROLLBACK", &mut |_| Ok(()));
-                Err(error)
+        if result.is_err() {
+            match connection.transaction_status() {
+                Some(TransactionStatus::Idle) => {}
+                Some(TransactionStatus::InTransaction | TransactionStatus::FailedTransaction) => {
+                    let rollback = connection.query_with_tags("ROLLBACK", &mut |_| Ok(()));
+                    if !rollback.as_ref().is_ok_and(|tags| TransactionCommand::Rollback.completed(tags))
+                        || connection.transaction_status() != Some(TransactionStatus::Idle)
+                    {
+                        connection.disconnect();
+                        return result.context("PostgreSQL configuration snapshot rollback not confirmed; session closed");
+                    }
+                }
+                // A command not fully drained cannot safely accept another one.
+                // Closing the session releases the read transaction and locks.
+                None => connection.disconnect(),
             }
         }
+        result
     })
+}
+
+fn require_held_snapshot(connection: &PgConnection) -> Result<()> {
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "PostgreSQL configuration snapshot lost"
+    );
+    Ok(())
+}
+
+fn held_query(
+    connection: &mut PgConnection,
+    statement: &str,
+    each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
+) -> Result<()> {
+    require_held_snapshot(connection)?;
+    connection.query(statement, each)?;
+    require_held_snapshot(connection)
 }
 
 /// Shared admission for the main configuration readers. Called inside a
@@ -132,8 +179,12 @@ pub(super) fn protect_configuration_reads(
     connection: &mut PgConnection,
     stored_only: bool,
 ) -> Result<()> {
-    connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
-    connection.query("SET LOCAL row_security=off", &mut |_| Ok(()))?;
+    held_query(
+        connection,
+        "SET LOCAL search_path=pg_catalog,public",
+        &mut |_| Ok(()),
+    )?;
+    held_query(connection, "SET LOCAL row_security=off", &mut |_| Ok(()))?;
     let (tables, count, oids) = if stored_only {
         ("public.config", 1, "('public.config'::regclass)")
     } else {
@@ -145,15 +196,22 @@ pub(super) fn protect_configuration_reads(
     };
     // A repeatable read alone cannot protect a table first accessed after a
     // concurrent TRUNCATE. Hold the selected relations before inspecting them.
-    connection.query(
+    held_query(
+        connection,
         &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
         &mut |_| Ok(()),
     )?;
     let mut ordinary = None;
-    connection.query(
-        &format!("SELECT count(*)={count} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN {oids} OR inhrelid IN {oids}) FROM pg_catalog.pg_class WHERE oid IN {oids} AND relkind='r' AND NOT relrowsecurity"),
+    held_query(
+        connection,
+        &format!(
+            "SELECT count(*)={count} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN {oids} OR inhrelid IN {oids}) FROM pg_catalog.pg_class WHERE oid IN {oids} AND relkind='r' AND NOT relrowsecurity"
+        ),
         &mut |row| {
-            ensure!(ordinary.is_none(), "configuration table admission returned more than one result");
+            ensure!(
+                ordinary.is_none(),
+                "configuration table admission returned more than one result"
+            );
             let [Some(value)] = row.as_slice() else {
                 bail!("configuration table admission returned an invalid result");
             };
@@ -189,7 +247,8 @@ fn read_published(
         ));
     }
     let mut saved_names = BTreeSet::new();
-    connection.query(
+    held_query(
+        connection,
         "SELECT DISTINCT filename::text FROM ONLY public.configsave",
         &mut |row| {
             saved_names.insert(text(&row, 0)?);
@@ -205,25 +264,25 @@ fn read_published(
 /// Every row of `table`, its parts joined.
 fn read_table(connection: &mut PgConnection, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut rows = Vec::new();
-    connection
-        .query(
-            &format!(
-                "SELECT filename::text, partno, encode(binarydata, 'hex') FROM ONLY public.{table}"
-            ),
-            &mut |row| {
-                let name = text(&row, 0)?;
-                let part: u32 = text(&row, 1)?
-                    .parse()
-                    .with_context(|| format!("{table}: part number of {name}"))?;
-                let binary = match row.get(2).and_then(Option::as_deref) {
-                    Some(value) => decode_bytea(value)?,
-                    None => Vec::new(),
-                };
-                rows.push((name, part, binary));
-                Ok(())
-            },
-        )
-        .with_context(|| format!("failed to read the {table} table"))?;
+    held_query(
+        connection,
+        &format!(
+            "SELECT filename::text, partno, encode(binarydata, 'hex') FROM ONLY public.{table}"
+        ),
+        &mut |row| {
+            let name = text(&row, 0)?;
+            let part: u32 = text(&row, 1)?
+                .parse()
+                .with_context(|| format!("{table}: part number of {name}"))?;
+            let binary = match row.get(2).and_then(Option::as_deref) {
+                Some(value) => decode_bytea(value)?,
+                None => Vec::new(),
+            };
+            rows.push((name, part, binary));
+            Ok(())
+        },
+    )
+    .with_context(|| format!("failed to read the {table} table"))?;
     super::file_infobase::assemble_parts(rows, table)
 }
 
@@ -455,6 +514,32 @@ mod tests {
         save: bool,
         admitted: bool,
     ) -> (bool, Vec<String>) {
+        capture_with_completion(
+            stored_only,
+            fail_config,
+            retain_snapshot,
+            save,
+            admitted,
+            Completion::Normal,
+        )
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Completion {
+        Normal,
+        BeginIdle,
+        ConfigReadIdle,
+        CommitRolledBack,
+    }
+
+    fn capture_with_completion(
+        stored_only: bool,
+        fail_config: bool,
+        retain_snapshot: bool,
+        save: bool,
+        admitted: bool,
+        completion: Completion,
+    ) -> (bool, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -480,11 +565,11 @@ mod tests {
                 }
                 assert_eq!(header[0], b'Q');
                 let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
-                if query.starts_with("SELECT filename")
-                    && query.ends_with("FROM ONLY public.config")
-                    && fail_config
-                {
+                let config_read = query.starts_with("SELECT filename")
+                    && query.ends_with("FROM ONLY public.config");
+                if config_read && fail_config {
                     message(&mut stream, b'E', b"SERROR\0Msynthetic read failure\0\0");
+                    message(&mut stream, b'Z', b"E");
                 } else {
                     if query.starts_with("SELECT count(*)=") {
                         data_row(&mut stream, &[if admitted { b"t" } else { b"f" }]);
@@ -495,9 +580,35 @@ mod tests {
                         // publication safely falls back to the stored configuration.
                         data_row(&mut stream, &[b"versions", b"0", b"00"]);
                     }
-                    message(&mut stream, b'C', b"OK\0");
+                    let (tag, status): (&[u8], &[u8]) = match query.as_str() {
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => (
+                            b"BEGIN\0",
+                            if completion == Completion::BeginIdle {
+                                b"I"
+                            } else {
+                                b"T"
+                            },
+                        ),
+                        "COMMIT" if completion == Completion::CommitRolledBack => {
+                            (b"ROLLBACK\0", b"I")
+                        }
+                        "COMMIT" => (b"COMMIT\0", b"I"),
+                        "ROLLBACK" => (b"ROLLBACK\0", b"I"),
+                        _ if query.starts_with("SET LOCAL ") => (b"SET\0", b"T"),
+                        _ if query.starts_with("LOCK TABLE ") => (b"LOCK TABLE\0", b"T"),
+                        _ if config_read => (
+                            b"SELECT 0\0",
+                            if completion == Completion::ConfigReadIdle {
+                                b"I"
+                            } else {
+                                b"T"
+                            },
+                        ),
+                        _ => (b"SELECT 1\0", b"T"),
+                    };
+                    message(&mut stream, b'C', tag);
+                    message(&mut stream, b'Z', status);
                 }
-                message(&mut stream, b'Z', b"I");
                 queries.push(query);
             }
             queries
@@ -621,5 +732,48 @@ mod tests {
         let (ok, queries) = capture(false, true, false);
         assert!(!ok);
         assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
+    }
+
+    #[test]
+    fn postgres_snapshot_requires_verified_begin() {
+        let (ok, queries) =
+            capture_with_completion(false, false, true, false, true, Completion::BeginIdle);
+        assert!(
+            !ok,
+            "an idle response to BEGIN must not establish a snapshot"
+        );
+        assert_eq!(queries, ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"]);
+    }
+
+    #[test]
+    fn postgres_snapshot_requires_verified_held_reads() {
+        let (ok, queries) =
+            capture_with_completion(false, false, true, false, true, Completion::ConfigReadIdle);
+        assert!(
+            !ok,
+            "rows read without a held transaction must not be retained"
+        );
+        assert_eq!(queries.len(), 6);
+        assert!(queries.last().unwrap().ends_with("FROM ONLY public.config"));
+    }
+
+    #[test]
+    fn postgres_snapshot_requires_verified_commit() {
+        for (stored_only, retain_snapshot, save) in [
+            (false, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let (ok, queries) = capture_with_completion(
+                stored_only,
+                false,
+                retain_snapshot,
+                save,
+                true,
+                Completion::CommitRolledBack,
+            );
+            assert!(!ok, "ROLLBACK completion cannot certify an inventory");
+            assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+        }
     }
 }

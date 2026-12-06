@@ -21,6 +21,15 @@ Read only those schema-qualified relations after admission. A genuinely empty
 effective inventory has no compatibility root; retain the same empty snapshot
 and use the shared default format, while nonempty missing-root data still fails.
 
+Require an exact BEGIN completion in transaction before the protection and
+row queries, and confirm the held transaction around each query. A successful
+read is exposed to the export or compatibility probe only after the exact
+COMMIT completion and idle transaction state. A ROLLBACK completion is not
+COMMIT, even without an error response. Refuse an unconfirmed read or
+completion, roll back a known open/failed transaction, and close an undrained
+session or a session whose rollback cannot be confirmed. Stored-only save
+uses the same receipt checks without widening its input set.
+
 Use the existing output protocol, including guarded writes and strict selected
 object publication. Source/read failures and unsupported scope cannot be
 treated as empty inventory or an empty selection. Preserve the prior output.
