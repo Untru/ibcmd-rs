@@ -10,10 +10,14 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/constants.rs"]
+mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "../../../tests/common/initial_constants.rs"]
+mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "../../../tests/common/owner_members.rs"]
@@ -150,6 +154,7 @@ fn source_with_combined_features(
             static_registry,
             enums,
             defined: None,
+            constants: false,
         },
     )
 }
@@ -173,6 +178,7 @@ fn source_with_cohort(
             static_registry,
             enums: false,
             defined,
+            constants: false,
         },
     )
 }
@@ -182,6 +188,7 @@ struct SourceAdditions {
     static_registry: bool,
     enums: bool,
     defined: Option<defined_type_source::Case>,
+    constants: bool,
 }
 
 fn source_with_additions(
@@ -354,6 +361,17 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
             case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.constants {
+        initial_constants::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
         );
         files[0].1 = Arc::new(configuration.clone());
     }
