@@ -702,9 +702,9 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         let picture = source.join("CommonPictures/InitialPicture/Ext");
         fs::create_dir_all(picture.join("Picture")).unwrap();
         let png = ibcmd_1c_text::decode_base64_mime_lenient("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3YQAAAAASUVORK5CYII=").unwrap();
-        fs::write(picture.join("Picture/Probe.png"), &png).unwrap();
+        fs::write(picture.join("Picture/Picture.png"), &png).unwrap();
         let dialect = if modern { "2.21" } else { "2.20" };
-        fs::write(picture.join("Picture.xml"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{dialect}"><Picture><xr:Abs>Probe.png</xr:Abs></Picture></ExtPicture>"#)).unwrap();
+        fs::write(picture.join("Picture.xml"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}"><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture></ExtPicture>"#)).unwrap();
         for (path, payload) in [
             (
                 "CommonTemplates/InitialText/Ext/Template.txt",
