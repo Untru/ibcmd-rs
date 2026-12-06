@@ -30,6 +30,8 @@ mod object;
 mod pager;
 mod read_limits;
 mod record;
+#[cfg(all(test, any(unix, windows)))]
+mod snapshot_guard_tests;
 #[cfg(test)]
 mod test_scratch;
 #[cfg(windows)]
@@ -522,6 +524,34 @@ impl WriteSession {
         self.collation
     }
 
+    /// Physical descriptions captured under this session's unchanged writer lock.
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        self.tables.get(name)
+    }
+
+    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables.values()
+    }
+
+    /// Validate the raw layout of selected general preimages before planning.
+    /// The existing permissive read-only descriptor parser remains unchanged.
+    pub fn validate_table_layouts(&self, names: &[&str]) -> Result<()> {
+        let names = names.iter().copied().collect::<BTreeSet<_>>();
+        for name in &names {
+            if !self.tables.contains_key(*name) {
+                return Err(Error::Refused(format!("В базе нет таблицы {name}")));
+            }
+        }
+        let (locale, tables) =
+            descr::check_mutation_definitions(&mut self.pager(&self.file)?, &names)?;
+        if locale != self.locale || tables != self.tables {
+            return Err(Error::Refused(
+                "The current table descriptions differ from the write session".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Rows of a configuration table, read through the locked descriptor.
     pub fn config_rows(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         let mut pager = self.pager(&self.file)?;
@@ -669,10 +699,49 @@ impl WriteSession {
     pub fn mutate_guarded(
         self,
         mutations: &[Mutation<'_>],
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_with_snapshot(None, mutations, check)
+    }
+
+    /// Publish only if the same complete physical source still owns this session.
+    pub fn mutate_at_snapshot(
+        self,
+        source_identity: &str,
+        mutations: &[Mutation<'_>],
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_at_snapshot_guarded(source_identity, mutations, |_| Ok(()))
+    }
+
+    /// Check the descriptor's whole-file identity before work and after the final
+    /// caller check, retaining all normal binding, permission and recovery gates.
+    pub fn mutate_at_snapshot_guarded(
+        self,
+        source_identity: &str,
+        mutations: &[Mutation<'_>],
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_with_snapshot(Some(source_identity), mutations, check)
+    }
+
+    fn require_snapshot(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected
+            && self.snapshot()? != expected
+        {
+            return Err(Error::Refused("File source snapshot changed".into()));
+        }
+        Ok(())
+    }
+
+    fn mutate_with_snapshot(
+        self,
+        source_identity: Option<&str>,
+        mutations: &[Mutation<'_>],
         mut check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<Vec<ReplaceReport>> {
         check(&self.file.metadata()?)?;
         self.check_binding()?;
+        self.require_snapshot(source_identity)?;
         if mutations.is_empty() {
             return Err(Error::Refused("Набор заменяемых таблиц пуст".into()));
         }
@@ -787,6 +856,7 @@ impl WriteSession {
         };
         if let Err(error) = check(&self.file.metadata()?).and_then(|()| {
             self.check_binding()?;
+            self.require_snapshot(source_identity)?;
             #[cfg(any(unix, windows))]
             self.paths.require_leaf(&work, &copy)?;
             require_owner_and_mode(&self.file, &copy)?;

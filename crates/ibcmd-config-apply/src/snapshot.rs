@@ -15,6 +15,7 @@ use crate::mssql_config_apply::versions::{
     VersionsRow, parse_dynamic_history, parse_versions_plain,
 };
 
+pub mod file;
 pub mod mssql;
 
 /// Preserve the physical representation, including the backend that owns it.
