@@ -31,7 +31,7 @@ use crate::legacy_version::InfobaseConfigSourceVersion;
 /// A stored row longer than this is written as several parts, each carrying
 /// the whole row's size, as the platform splits it (10 000 000 bytes,
 /// measured on 8.5.1.1150 file infobases).
-const PART_BYTES: usize = 10_000_000;
+const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 
 pub(crate) fn import(
     config: &ConnectionConfig,

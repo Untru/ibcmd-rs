@@ -31,8 +31,10 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
+mod create_file_apply;
 mod export_queries;
 mod extension;
+mod file_apply;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
@@ -126,13 +128,12 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
-        // A file infobase is exported, imported and saved; the rest stays
-        // the platform's for now.
+        // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
             refuse_file_infobase()
         }
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
+            file_apply::run(request)
         }
         Ok(Invocation::ImportFiles(request)) => run_import_files(request),
         Ok(Invocation::Apply(request)) => apply::run(request),
@@ -239,9 +240,8 @@ pub fn refusal_message(refusal: &Refusal, program: &str) -> (String, bool) {
         ),
         Refusal::UnknownDbms(dbms) => format!("Указанный тип СУБД не поддерживается: '{dbms}'"),
         Refusal::FileInfobase => {
-            "Для файловой информационной базы (--db-path) ibcmd-rs выполняет только \
-config export, config import и config save; эту команду выполните штатным ibcmd или укажите \
---dbms=MSSQLServer, --db-server и --db-name"
+            "Эта операция для файловой информационной базы (--db-path) пока не реализована собственным инструментом; \
+поддерживаются полный config export/import/save/load и первичное config apply"
                 .to_string()
         }
         Refusal::ImportArchive(path) => format!(
@@ -680,18 +680,20 @@ fn run_create(mut request: CreateRequest) -> i32 {
     );
     let args = create_args(&request);
     CREATE.start();
-    if request.apply && (!is_postgres(&request.common) || request.common.db_path.is_some()) {
+    if request.apply && request.common.db_path.is_none() && !is_postgres(&request.common) {
         return CREATE.refuse_with(
-            "PostgreSQL create --apply requires the PostgreSQL backend",
+            "create --apply пока поддерживается для File и явного PostgreSQL",
             report.as_deref(),
         );
     }
     if request.apply
+        && request.common.db_path.is_none()
         && let Err(error) = postgres_apply::require_unmanaged_main(&request.common)
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
     match crate::infobase_create::create_infobase(&args) {
+        Ok(value) if request.apply && request.common.db_path.is_some() => create_file_apply::finish(&request, value),
         Ok(value) if request.apply => {
             let result =
                 postgres_apply::execute_create(&request.common, &value).and_then(|applied| {
