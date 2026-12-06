@@ -148,6 +148,13 @@ fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
 }
 
 fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<&Path>) -> Output {
+    // A developer's APPDATA or executable-directory settings must not make
+    // an allegedly unnamed profile test accidentally named.
+    let isolated = config.is_none().then(|| scratch("isolated-settings"));
+    let empty = isolated.as_ref().map(|dir| dir.join("ibcmd-rs.toml"));
+    if let Some(path) = &empty {
+        fs::write(path, "").unwrap();
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command.args(args).env("PATH", "");
     for (key, _) in std::env::vars_os() {
@@ -162,7 +169,7 @@ fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<
             command.env_remove(key);
         }
     }
-    if let Some(config) = config {
+    if let Some(config) = config.or(empty.as_deref()) {
         command.env("IBCMD_RS_CONFIG", config);
     }
     command.output().expect("run platform-free ibcmd-rs")

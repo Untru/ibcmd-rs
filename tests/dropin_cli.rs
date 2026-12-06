@@ -658,10 +658,24 @@ fn postgres_save_publishes_exact_rows_in_both_profiles_and_modes() {
                     } else if query.starts_with("SET LOCAL ") {
                         ("SET".to_owned(), b"T")
                     } else if query.starts_with("LOCK TABLE ") {
+                        assert_eq!(
+                            query,
+                            if stored_only {
+                                "LOCK TABLE ONLY public.config IN ACCESS SHARE MODE"
+                            } else {
+                                "LOCK TABLE ONLY public.config, ONLY public.configsave IN ACCESS SHARE MODE"
+                            }
+                        );
                         ("LOCK TABLE".to_owned(), b"T")
-                    } else if query.starts_with("SELECT count(*)=") {
-                        row(&mut stream, &[b"t"]);
-                        ("SELECT 1".to_owned(), b"T")
+                    } else if query
+                        .starts_with("SELECT c.relname::pg_catalog.text, c.oid::pg_catalog.text")
+                    {
+                        row(&mut stream, &[b"config", b"100", b"t"]);
+                        if !stored_only {
+                            row(&mut stream, &[b"configsave", b"101", b"t"]);
+                        }
+                        let tag = if stored_only { "SELECT 1" } else { "SELECT 2" };
+                        (tag.to_owned(), if queries.is_empty() { b"I" } else { b"T" })
                     } else if query.ends_with("FROM ONLY public.config") {
                         for (name, bytes) in &rows {
                             let mut hex = String::new();
@@ -719,7 +733,7 @@ fn postgres_save_publishes_exact_rows_in_both_profiles_and_modes() {
             assert_eq!(packed(&destination), expected);
             assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
             assert_eq!(
-                queries.iter().any(|q| q.contains("public.configsave")),
+                queries.iter().any(|q| q.contains("configsave")),
                 !stored_only
             );
         }

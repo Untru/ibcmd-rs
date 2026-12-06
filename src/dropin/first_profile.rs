@@ -302,5 +302,21 @@ mod tests {
             selected.map(as_profile).transpose().unwrap(),
             Some(BootstrapProfile::Platform83)
         );
+
+        let normal = r"F:\first-profile-fixture";
+        let canonical = r"\\?\F:\first-profile-fixture";
+        std::fs::write(dir.0.join("ibcmd-rs.toml"), format!(
+            "[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n[[database]]\nname = {}\nplatform = \"8.3.27.2214\"\n",
+            serde_json::to_string(normal).unwrap(), serde_json::to_string(canonical).unwrap()
+        )).unwrap();
+        let settings = Settings::from_sources(&SettingsSources {
+            env: &env,
+            executable: None,
+            current_dir: Some(dir.0.clone()),
+            app_data: None,
+            native_config: None,
+        })
+        .unwrap();
+        assert!(named_file_platform(None, None, canonical, || Ok(settings)).is_err());
     }
 }
