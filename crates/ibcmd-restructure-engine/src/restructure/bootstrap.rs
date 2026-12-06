@@ -4,9 +4,11 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod generated_types;
 mod physical;
 mod registry_only;
 mod seeds;
+mod type_dependencies;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -341,6 +343,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
+    let mut generated_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -367,9 +370,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
-                kind if registry_only::admitted(kind) => registry_only_headers
-                    .remove(&object)
-                    .context("registry-only owner lacks its verified descriptor")?,
+                kind if registry_only::admitted(kind) => {
+                    let verified = registry_only_headers
+                        .remove(&object)
+                        .context("registry-only owner lacks its verified descriptor")?;
+                    if let Some(generated) = verified.generated {
+                        generated_owners.try_reserve(1)?;
+                        generated_owners.push(generated);
+                    }
+                    verified.header
+                }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
                     decode_object(&kind, &tree, &context)
@@ -478,6 +488,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
+    let original_names_max = names.max;
     let physical = physical::build(
         &staged,
         &root,
@@ -485,6 +496,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         names,
         schema,
         &mut service,
+        generated_owners,
     )?;
     validate_schema_census(&physical.schema)?;
     for (kind, facts, _) in &physical_objects {
@@ -503,7 +515,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         );
     }
     let mut params = Vec::new();
-    if !physical.tables.is_empty() {
+    // Definitions-only first application also reserves the constants
+    // singleton name, without allocating a table or changing DBSchema.
+    if physical.names.max != original_names_max {
         params.push(ServiceRow {
             name: protocol::DB_NAMES.to_owned(),
             bytes: physical.names.to_row()?,

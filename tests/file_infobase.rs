@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/defined_type_source.rs"]
+mod defined_type_source;
 #[path = "support/selected_postgres.rs"]
 mod selected_postgres;
 #[path = "support/static_registry_source.rs"]
@@ -1466,6 +1468,211 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
         ok(&run_without_platform(&args));
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+    }
+}
+
+#[test]
+fn own_file_first_apply_publishes_defined_types_and_alias_members_on_both_profiles() {
+    use defined_type_source::Case;
+    use ibcmd_config_apply::{
+        portable::plan_first,
+        restructure::bootstrap::{BootstrapOptions, BootstrapProfile},
+        snapshot::StoredTimestamp,
+    };
+    use ibcmd_restructure::{
+        brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+    };
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let profile = if modern {
+            BootstrapProfile::Platform85
+        } else {
+            BootstrapProfile::Platform83
+        };
+        for case in [
+            Case::Standalone,
+            Case::MixedDefined,
+            Case::DirectConsumers,
+            Case::AliasConsumers,
+        ] {
+            let dir = scratch("own-first-defined-type");
+            let source = ordinary_first_source(&dir, modern);
+            let root_path = source.join("Configuration.xml");
+            let mut root = fs::read(&root_path).unwrap();
+            let mut files = Vec::new();
+            if case == Case::Standalone {
+                root = String::from_utf8(root)
+                    .unwrap()
+                    .replace("<Catalog>CovTemplate</Catalog>", "")
+                    .replace("<Document>CovTemplate</Document>", "")
+                    .into_bytes();
+                for family in ["Catalogs", "Documents"] {
+                    fs::remove_file(source.join(format!("{family}/CovTemplate.xml"))).unwrap();
+                }
+            } else {
+                for family in ["Catalogs", "Documents"] {
+                    let path = source.join(format!("{family}/CovTemplate.xml"));
+                    files.push((path.clone(), std::sync::Arc::new(fs::read(path).unwrap())));
+                }
+            }
+            defined_type_source::append(
+                &source,
+                &fixtures().join("../1c-fixtures/coverage"),
+                modern,
+                &mut root,
+                &mut files,
+                case,
+            );
+            fs::write(root_path, root).unwrap();
+            for (path, bytes) in files {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes.as_slice()).unwrap();
+            }
+            let db = dir.join("base");
+            let dbarg = db_path(&db);
+            let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                "--locale=en_US".into(),
+                "--create-database".into(),
+            ]));
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                source.into_os_string(),
+            ]));
+            let staged_export = dir.join("staged");
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                staged_export.clone().into_os_string(),
+            ]));
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let staged = ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration;
+            drop(session);
+            let expected = plan_first(
+                &staged,
+                &BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                },
+                &StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            )
+            .unwrap();
+            let preimage = fs::read(db.join("1Cv8.1CD")).unwrap();
+            let backup_path = ibcmd_filedb::backup_file(&db);
+            let old_backup = fs::read(&backup_path).unwrap();
+            let args = vec![
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+            ];
+            let result = run_without_platform(&args);
+            if !result.status.success() {
+                assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), preimage);
+                assert_eq!(fs::read(&backup_path).unwrap(), old_backup);
+            }
+            ok(&result);
+            assert_eq!(fs::read(&backup_path).unwrap(), preimage);
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let active = ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration;
+            drop(session);
+            let payloads = |s: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
+                s.params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si") || row.name == "DBNames")
+                    .map(|row| {
+                        assert_eq!(row.part, 0);
+                        (row.name.clone(), inflate_complete_row(&row.bytes).unwrap())
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let actual_payloads = payloads(&active);
+            assert_eq!(actual_payloads.len(), 17);
+            assert_eq!(actual_payloads, payloads(expected.output()));
+            assert_eq!(active.published_schema, expected.output().published_schema);
+            assert!(active.staged.is_empty());
+            let active_rows = |s: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
+                s.active
+                    .iter()
+                    .map(|row| ((row.name.clone(), row.part), row.bytes.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(active_rows(&active), active_rows(expected.output()));
+            let names = DbNames::parse(&actual_payloads["DBNames"]).unwrap();
+            if case == Case::Standalone {
+                assert!(expected.created_tables().is_empty());
+                let before = staged
+                    .params
+                    .iter()
+                    .find(|row| row.name == "DBNames")
+                    .unwrap();
+                let before = DbNames::parse(&inflate_complete_row(&before.bytes).unwrap()).unwrap();
+                assert_eq!(names.max, before.max + 1);
+                assert_eq!(names.number_of(NIL_UUID, "Consts"), Some(before.max + 1));
+                assert_eq!(active.published_schema, staged.published_schema);
+            } else {
+                assert!(names.number_of(NIL_UUID, "Consts").is_some());
+                assert_eq!(
+                    expected.created_tables().len(),
+                    if matches!(case, Case::DirectConsumers | Case::AliasConsumers) {
+                        8
+                    } else {
+                        6
+                    }
+                );
+            }
+            let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+            for table in expected.created_tables() {
+                let name = &table.name;
+                assert!(stored.rows(name).unwrap().is_empty(), "{name}");
+                assert_eq!(stored.verify_table_indexes(name).unwrap(), 0);
+            }
+            drop(stored);
+            let active_export = dir.join("active");
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                active_export.clone().into_os_string(),
+            ]));
+            assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
+            if case == Case::AliasConsumers {
+                for folder in ["Catalogs", "Documents"] {
+                    let xml =
+                        fs::read_to_string(active_export.join(format!("{folder}/CovTemplate.xml")))
+                            .unwrap();
+                    for name in ["CovTemplate", "CovNetworkMixed", "CovOwnedProductType"] {
+                        assert!(
+                            xml.contains(&format!(
+                                "<v8:TypeSet>cfg:DefinedType.{name}</v8:TypeSet>"
+                            ))
+                        );
+                    }
+                }
+            }
+            let published = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args));
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), published);
+            assert_eq!(fs::read(&backup_path).unwrap(), preimage);
+        }
     }
 }
 

@@ -53,32 +53,33 @@ pub fn append(
         let template = std::fs::read_to_string(template).unwrap();
         let model = MetadataXml::parse(template.as_bytes()).unwrap();
         let object = model.object().unwrap();
-        for (index, name) in [
+        for name in [
             "CovNetworkAlpha",
             "CovNetworkBeta",
             "CovNetworkGamma",
             "CovOwnedProducts",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let base = 0xfad000 + index as u128 * 32;
+        ] {
+            // Keep each public reference identity: the native mixed pattern's
+            // Type order depends on them. Re-keying arbitrary synthetic type
+            // IDs would invalidate the pinned source's canonical order.
+            let native_row = std::fs::read(native.join(format!("Catalogs/{name}.xml"))).unwrap();
+            let native_object = MetadataXml::parse(&native_row).unwrap();
+            let native_object = native_object.object().unwrap();
             let mut xml = template.replace("CovTemplate", name).replace(
                 object.attr("uuid").unwrap(),
-                &Uuid::from_u128(base).to_string(),
+                native_object.attr("uuid").unwrap(),
             );
-            for (offset, child) in object
-                .child("InternalInfo")
-                .unwrap()
-                .children
-                .iter()
-                .flat_map(|generated| &generated.children)
-                .enumerate()
-            {
-                xml = xml.replace(
-                    &child.text,
-                    &Uuid::from_u128(base + offset as u128 + 1).to_string(),
-                );
+            for generated in &object.child("InternalInfo").unwrap().children {
+                let exact = native_object
+                    .child("InternalInfo")
+                    .unwrap()
+                    .children
+                    .iter()
+                    .find(|candidate| candidate.attr("category") == generated.attr("category"))
+                    .unwrap();
+                for child in &generated.children {
+                    xml = xml.replace(&child.text, exact.child_text(&child.name).unwrap());
+                }
             }
             append_root(configuration, &format!("<Catalog>{name}</Catalog>"));
             files.push((
@@ -140,7 +141,7 @@ pub fn append(
                 );
                 members.push_str(&replace_type(&attribute, &pattern(defined)).replace(
                     r#"<FillValue xsi:type="xs:string"/>"#,
-                    if name == "DefinedText" {
+                    if matches!(name, "DefinedText" | "DefinedMixed") {
                         r#"<FillValue xsi:type="xs:string"/>"#
                     } else {
                         r#"<FillValue xsi:nil="true"/>"#

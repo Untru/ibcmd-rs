@@ -10,6 +10,7 @@ pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
+pub const DEFINED_TYPE_KIND: &str = "DefinedType";
 
 /// Measured descriptor-only static root families. This classification is
 /// not itself initial publication admission: the planner still proves the

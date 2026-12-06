@@ -1509,7 +1509,7 @@ fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
 
 fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     use ibcmd_restructure_engine::restructure::{
-        caches::root::{class_of_kind, collections},
+        caches::root::{collections, kind_of_class},
         plan::configuration_uuid,
     };
     let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
@@ -1519,7 +1519,7 @@ fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     .unwrap();
     collections(&tree)
         .into_iter()
-        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+        .find(|collection| kind_of_class(&collection.class) == Some(kind))
         .unwrap()
         .objects
 }

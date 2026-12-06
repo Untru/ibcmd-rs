@@ -8,8 +8,9 @@ use ibcmd_restructure::{
 use ibcmd_restructure_engine::restructure::{
     bootstrap::BootstrapPlan,
     caches::{
+        help_props::HelpProps,
         order::iteration_order,
-        root::{class_of_kind, collections},
+        root::{class_of_kind, collections, kind_of_class},
         type_index::{Entry, TypeIndex, TypeSlot},
         type_sets::TypeSets,
         xdto_types::XdtoModel,
@@ -48,7 +49,7 @@ fn check_cache_layout(input: &BootstrapInput, before: &BootstrapPlan, after: &Bo
     let root = parse_row_strict(&inflate(&input.staged_rows[&root_id]).unwrap()).unwrap();
     let collection = collections(&root)
         .into_iter()
-        .find(|c| c.class == class_of_kind("DefinedType").unwrap())
+        .find(|c| kind_of_class(&c.class) == Some("DefinedType"))
         .unwrap();
     let mut baseline = payloads(before);
     let mut result = payloads(after);
@@ -219,12 +220,20 @@ fn initial_defined_alias_members_have_same_physical_and_xdto_domains_as_direct_t
             profile,
             ..options()
         };
+        let source = cohort(profile, Case::AliasConsumers);
         let direct = plan(&cohort(profile, Case::DirectConsumers), &options).unwrap();
-        let alias = plan(&cohort(profile, Case::AliasConsumers), &options).unwrap();
+        let alias = plan(&source, &options).unwrap();
         assert_eq!(alias.schema.to_text(), direct.schema.to_text());
         assert_eq!(alias.names.to_text(), direct.names.to_text());
         assert_eq!(alias.created_tables, direct.created_tables);
-        assert_eq!(payloads(&alias), payloads(&direct));
+        let mut alias_payloads = payloads(&alias);
+        let mut direct_payloads = payloads(&direct);
+        let direct_help =
+            HelpProps::parse(&direct_payloads.remove(rows::HELP_PROPS).unwrap()).unwrap();
+        let alias_help =
+            HelpProps::parse(&alias_payloads.remove(rows::HELP_PROPS).unwrap()).unwrap();
+        assert_defined_help_dependencies(&source, &direct_help, &alias_help);
+        assert_eq!(alias_payloads, direct_payloads);
         let xdto = XdtoModel::parse(&payloads(&alias)[rows::XDTO]).unwrap().xml;
         for property in [
             "name=\"DefinedText\" type=\"xs:string\"",
@@ -235,6 +244,152 @@ fn initial_defined_alias_members_have_same_physical_and_xdto_domains_as_direct_t
             assert!(xdto.contains(property), "missing {property}");
         }
     }
+}
+
+/// The saved both-profile native member controls show chronological repeated
+/// occurrences, separate hash-ordered global maps and the dependency tail.
+/// Assert exact inventories, payloads and outer key order for this public
+/// Catalog/Document-only fixture independent of the production collector.
+fn assert_defined_help_dependencies(input: &BootstrapInput, direct: &HelpProps, alias: &HelpProps) {
+    use ibcmd_restructure_engine::restructure::caches::help_props::Entry as HelpEntry;
+    let names_of = |kind: &str| {
+        descriptor_names(input, kind)
+            .into_iter()
+            .map(|id| {
+                let tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+                object_names(kind, &tree).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let defs = names_of("DefinedType");
+    let type_id = |name: &str| {
+        defs.iter()
+            .find(|d| d.full_name == format!("DefinedType.{name}"))
+            .unwrap()
+            .types[0]
+            .type_id
+            .clone()
+    };
+    let text = type_id("CovTemplate");
+    let mixed = type_id("CovNetworkMixed");
+    let reference = type_id("CovOwnedProductType");
+    let mut uses = Vec::<(String, Vec<String>)>::new();
+    let mut reverse = BTreeMap::<String, Vec<String>>::new();
+    let mut ordinary_order = Vec::<String>::new();
+    for (i, kind) in ["Catalog", "Document"].into_iter().enumerate() {
+        let owners = names_of(kind);
+        ordinary_order.extend(owners.iter().map(|o| o.uuid.clone()));
+        let owner = owners
+            .iter()
+            .find(|o| o.full_name == format!("{kind}.CovTemplate"))
+            .unwrap()
+            .uuid
+            .clone();
+        let base = 0xda81700 + i as u128 * 128;
+        let id = |delta| Uuid::from_u128(base + delta).to_string();
+        uses.extend([
+            (id(0), vec![text.clone()]),
+            (
+                owner.clone(),
+                vec![
+                    text.clone(),
+                    mixed.clone(),
+                    reference.clone(),
+                    reference.clone(),
+                ],
+            ),
+            (id(1), vec![mixed.clone()]),
+            (id(2), vec![reference.clone()]),
+            (id(37), vec![reference.clone()]),
+            (id(32), vec![reference.clone()]),
+        ]);
+        reverse
+            .entry(text.clone())
+            .or_default()
+            .extend([id(0), owner.clone()]);
+        reverse
+            .entry(mixed.clone())
+            .or_default()
+            .extend([id(1), owner.clone()]);
+        reverse.entry(reference.clone()).or_default().extend([
+            id(2),
+            owner.clone(),
+            id(37),
+            id(32),
+            owner,
+        ]);
+    }
+    let dependants =
+        iteration_order([text.as_str(), mixed.as_str(), reference.as_str()].into_iter()).unwrap();
+    let use_order = iteration_order(uses.iter().map(|(id, _)| id.as_str())).unwrap();
+    let property = |ids: &[&str]| {
+        let mut values = vec![Brace::num(0), Brace::atom(ids.len())];
+        values.extend(ids.iter().map(|id| {
+            Brace::List(vec![
+                Brace::str("#"),
+                Brace::atom("157fa490-4ce9-11d4-9415-008048da11f9"),
+                Brace::List(vec![Brace::num(1), Brace::atom(*id)]),
+            ])
+        }));
+        Brace::List(vec![
+            Brace::str("#"),
+            Brace::atom("9cd510d6-abfc-11d4-9434-004095e12fc7"),
+            Brace::List(values),
+        ])
+    };
+    let from_ids = |ids: &[String]| property(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut expected = direct
+        .entries
+        .iter()
+        .map(|e| (e.key.clone(), e.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut insertion = ordinary_order;
+    for id in &dependants {
+        assert!(
+            expected
+                .insert(
+                    (*id).to_owned(),
+                    HelpEntry {
+                        key: (*id).to_owned(),
+                        props: vec![("23".into(), from_ids(&reverse[*id]))],
+                    }
+                )
+                .is_none()
+        );
+        insertion.push((*id).to_owned());
+    }
+    expected.get_mut(NIL_UUID).unwrap().props = vec![
+        ("23".into(), property(&dependants)),
+        ("24".into(), property(&use_order)),
+    ];
+    insertion.push(NIL_UUID.to_owned());
+    for id in &use_order {
+        let (_, references) = uses.iter().find(|(key, _)| key == *id).unwrap();
+        let entry = expected.entry((*id).to_owned()).or_insert_with(|| {
+            insertion.push((*id).to_owned());
+            HelpEntry {
+                key: (*id).to_owned(),
+                props: Vec::new(),
+            }
+        });
+        entry.props.push(("24".into(), from_ids(references)));
+    }
+    let order = iteration_order(insertion.iter().map(String::as_str)).unwrap();
+    let expected = HelpProps {
+        entries: order
+            .into_iter()
+            .map(|id| expected.remove(id).unwrap())
+            .collect(),
+    };
+    assert_eq!(
+        alias.entries.len(),
+        expected.entries.len(),
+        "native declared-use HelpProps key census"
+    );
+    assert_eq!(
+        alias, &expected,
+        "native forward/reverse declared-use HelpProps"
+    );
 }
 
 #[test]
@@ -248,20 +403,21 @@ fn defined_type_rejects_reserved_identity_and_unmeasured_recursive_or_auxiliary_
         let ids = descriptor_names(&original, "DefinedType");
         assert_eq!(ids.len(), 2);
         assert!(plan(&original, &options).is_ok());
-        for slot in [1, 2] {
-            let mut input = original.clone();
-            let mut tree =
-                parse_row_strict(&inflate(&input.staged_rows[&ids[0]]).unwrap()).unwrap();
-            tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] =
-                Brace::uuid(TYPE_SET_ORDER[0]);
-            input
-                .staged_rows
-                .insert(ids[0].clone(), deflate(&serialize_row(&tree)).unwrap());
-            let error = plan(&input, &options).unwrap_err();
-            assert!(
-                format!("{error:#}").contains("reserved platform type-set"),
-                "{error:#}"
-            );
+        for reserved in [TYPE_SET_ORDER[0], "fc01b5df-97fe-449b-83d4-218a090e681e"] {
+            for slot in [1, 2] {
+                let mut input = original.clone();
+                let mut tree =
+                    parse_row_strict(&inflate(&input.staged_rows[&ids[0]]).unwrap()).unwrap();
+                tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = Brace::uuid(reserved);
+                input
+                    .staged_rows
+                    .insert(ids[0].clone(), deflate(&serialize_row(&tree)).unwrap());
+                let error = plan(&input, &options).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("reserved platform type-set"),
+                    "{error:#}"
+                );
+            }
         }
         let mut input = original.clone();
         let mut tree = parse_row_strict(&inflate(&input.staged_rows[&ids[0]]).unwrap()).unwrap();
@@ -269,6 +425,21 @@ fn defined_type_rejects_reserved_identity_and_unmeasured_recursive_or_auxiliary_
         definition[4] = Brace::List(vec![
             Brace::str("Pattern"),
             Brace::List(vec![Brace::str("#"), definition[1].clone()]),
+        ]);
+        input
+            .staged_rows
+            .insert(ids[0].clone(), deflate(&serialize_row(&tree)).unwrap());
+        assert!(plan(&input, &options).is_err());
+        // An unresolved unconsumed alias must not publish an invalid TypeSets
+        // pattern merely because no physical consumer visits it.
+        let mut input = original.clone();
+        let mut tree = parse_row_strict(&inflate(&input.staged_rows[&ids[0]]).unwrap()).unwrap();
+        tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[4] = Brace::List(vec![
+            Brace::str("Pattern"),
+            Brace::List(vec![
+                Brace::str("#"),
+                Brace::uuid(&Uuid::from_u128(0xfedcba987654321).to_string()),
+            ]),
         ]);
         input
             .staged_rows

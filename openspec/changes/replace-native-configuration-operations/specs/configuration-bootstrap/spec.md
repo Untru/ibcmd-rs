@@ -75,6 +75,9 @@ changes as one verified operation without invoking native ibcmd.
   table; other service state and physical allocation remain coherent
 - **AND** physical field and XDTO domains use the resolved alias type
   while the descriptor retains its own alias identity
+- **AND** HelpProps retains declared alias occurrences on the attribute,
+  section and owner, reverse occurrences and both native ordered global
+  key summaries without deduplicating distinct member uses
 - **AND** unresolved, cyclic, unadmitted nested definitions, duplicate
   generated or reserved identities, additional opaque assets or unknown
   layouts refuse before publication; general represented acyclic graph

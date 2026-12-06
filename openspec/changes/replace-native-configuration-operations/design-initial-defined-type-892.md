@@ -23,8 +23,13 @@ even for a type-only configuration; no corresponding application table
 is created. Mixed physical owners use the existing allocation and registry
 traversal. Attributes and tabular fields consuming an alias use the same
 resolved type domain in physical schema and XDTO, without changing the
-alias identity in its compiled descriptor. Other SI payloads and instance
-state remain on the existing shared path.
+alias identity in its compiled descriptor. The independently measured
+physical-use HelpProps contract (`b5953040f`, `48dfaf952`) also preserves
+declared forward and reverse alias references. Each own attribute adds
+member then owner; each section attribute adds member, section then owner.
+Repeated enclosing occurrences and native hash-ordered global summaries
+must remain intact. Other SI payloads and instance state remain on the
+existing shared path.
 
 Use small pinned public primitive and reference definitions, clean-room
 Catalog/Document members, complete cache and physical-plan comparison,
