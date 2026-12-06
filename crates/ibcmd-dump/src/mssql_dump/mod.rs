@@ -1964,6 +1964,56 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
+    /// Not the legacy per-row manifest: this is the writer's complete
+    /// path ledger and typed conversion audit for a held extension tree.
+    #[serde(skip)]
+    pub source_receipt: Option<StorageImageSourceReceipt>,
+}
+
+#[derive(Debug)]
+pub struct StorageImageSourceReceipt {
+    paths: BTreeSet<PathBuf>,
+    metadata: RootMetadataInventoryReport,
+    assets: SourceAssetCompletenessReport,
+}
+
+impl StorageImageSourceExportReport {
+    /// Require the whole writer's output, not the primary path in each row
+    /// (a single source body may emit XML and several companion files).
+    /// A written module does not prove the form itself was convertible.
+    #[doc(hidden)]
+    pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
+        anyhow::ensure!(
+            self.storage.failed == 0
+                && self.storage.opaque == 0
+                && self.storage.supported == self.storage.logical_entries
+                && self.storage.entries.len() == self.storage.logical_entries,
+            "extension writer is incomplete: {} failed and {} opaque storage rows",
+            self.storage.failed,
+            self.storage.opaque
+        );
+        let receipt = self
+            .source_receipt
+            .as_ref()
+            .context("missing extension source writer receipt")?;
+        anyhow::ensure!(
+            receipt.metadata.scope == RootMetadataInventoryScope::Full,
+            "extension metadata receipt is scoped, not full"
+        );
+        receipt.metadata.ensure_complete(true)?;
+        receipt.assets.ensure_complete(true)?;
+        anyhow::ensure!(
+            self.files_written == receipt.paths.len()
+                && self
+                    .storage
+                    .entries
+                    .iter()
+                    .flat_map(|row| &row.outputs)
+                    .all(|path| receipt.paths.contains(Path::new(path))),
+            "extension writer omitted or added reported files"
+        );
+        Ok(&receipt.paths)
+    }
 }
 
 struct DirectStorageExportRecord {
@@ -3737,11 +3787,36 @@ fn export_direct_storage_rows_to_source(
     }
 
     let files_written = count_output_files(output_dir)?;
+    let source_receipt = dumped
+        .written_source_paths
+        .map(|written| {
+            let paths = written
+                .into_iter()
+                .map(|path| {
+                    let path = path.strip_prefix(output_dir)?.to_path_buf();
+                    let normal_components = path
+                        .components()
+                        .all(|component| matches!(component, std::path::Component::Normal(_)));
+                    anyhow::ensure!(
+                        !path.as_os_str().is_empty() && normal_components,
+                        "unclassified extension writer output path"
+                    );
+                    Ok(path)
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
+            Ok::<_, anyhow::Error>(StorageImageSourceReceipt {
+                paths,
+                metadata: dumped.metadata_root_inventory,
+                assets: dumped.source_assets,
+            })
+        })
+        .transpose()?;
 
     Ok(StorageImageSourceExportReport {
         output_dir: output_dir.to_path_buf(),
         source_version: source_version.as_str().to_owned(),
         files_written,
+        source_receipt,
         storage: StorageExportReport::from_parts(
             source_profile,
             physical_entries,
@@ -3889,6 +3964,8 @@ struct DumpedTable {
     source_asset_rows: usize,
     source_assets: SourceAssetCompletenessReport,
     metadata_root_inventory: RootMetadataInventoryReport,
+    /// Actual successful writes from the held extension Source renderer.
+    written_source_paths: Option<Vec<PathBuf>>,
     timings: MssqlDumpTimingReport,
     /// What `--base`/`--sync` did, when the export was given them.
     incremental: Option<incremental::IncrementalExportSummary>,
@@ -4671,7 +4748,13 @@ fn dump_table_rows_with_options_mode(
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
+    let capture_source_receipt = generate_config_dump_info && extension::active().is_some();
     let output = OutputWriter::inline().with_existing_folder(output_dir);
+    let output = if capture_source_receipt {
+        output.recording_written()
+    } else {
+        output
+    };
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: false,
@@ -4969,6 +5052,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         RootMetadataInventoryReport::default()
     };
+    let (_, written_paths) = output.finish_with_written()?;
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
@@ -4979,6 +5063,7 @@ fn dump_table_rows_with_options_mode(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        written_source_paths: capture_source_receipt.then_some(written_paths),
         timings: MssqlDumpTimingReport::default(),
         incremental: None,
     })
@@ -5012,6 +5097,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
         source_asset_rows: 0,
         source_assets: SourceAssetCompletenessReport::default(),
         metadata_root_inventory: RootMetadataInventoryReport::default(),
+        written_source_paths: None,
         timings,
         incremental: None,
     }
@@ -5168,6 +5254,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets,
             metadata_root_inventory,
+            written_source_paths: None,
             timings,
             incremental,
         });
@@ -6435,6 +6522,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets: SourceAssetCompletenessReport::default(),
             metadata_root_inventory: RootMetadataInventoryReport::default(),
+            written_source_paths: None,
             timings,
             incremental: None,
         });
@@ -6905,6 +6993,7 @@ fn dump_table_rows_streamed(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        written_source_paths: None,
         timings,
         incremental,
     })

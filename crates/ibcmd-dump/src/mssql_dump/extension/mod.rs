@@ -1513,6 +1513,9 @@ fn export_extension_records_to_source(
         }
     }
     entries.extend(refused);
+    // Successful projection only rewrites paths already in the writer's
+    // receipt. Removal on a projection error is paired with a failed row;
+    // a strict source caller cannot authorize that incomplete receipt.
     report.storage = StorageExportReport::from_parts(
         report.storage.source_profile.clone(),
         report.storage.physical_entries,
