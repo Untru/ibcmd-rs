@@ -806,9 +806,15 @@ fn bcp_queryout_row_parts(
 /// stored bytes instead of the database's. `mssql-audit-source-parity` writes
 /// the rows a load would stage there (`IBCMD_RS_WRITE_STAGED_ROWS_DIR`), so an
 /// export run this way reads exactly what a load followed by an export would.
+static ROW_OVERRIDE_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+pub(super) fn row_overrides_configured() -> bool {
+    ROW_OVERRIDE_DIR.get().is_some_and(Option::is_some)
+        || std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").is_some()
+}
+
 fn apply_row_overrides(table: &str, mut rows: Vec<BinaryConfigRow>) -> Vec<BinaryConfigRow> {
-    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let Some(dir) = DIR
+    let Some(dir) = ROW_OVERRIDE_DIR
         .get_or_init(|| std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").map(PathBuf::from))
         .as_ref()
     else {

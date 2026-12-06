@@ -328,6 +328,12 @@ pub fn infobase_help(program: &str) -> String {
                 <path>
                     путь к файлу конфигурации
 
+            generation-id
+                Идентификатор эффективного поколения основной конфигурации
+                File/PostgreSQL/MSSQL: 40 шестнадцатеричных символов.
+                Полная подготовка ConfigSave имеет приоритет над Config.
+                Операция только читает, не создаёт выгрузку.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -423,7 +429,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config generation-id
 
 Привязка RAS для import/apply --extension:
 

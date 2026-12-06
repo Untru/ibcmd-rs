@@ -302,6 +302,8 @@ pub enum NodeKind {
     Save,
     /// `infobase config load`.
     Load,
+    /// `infobase config generation-id`.
+    GenerationId,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -460,10 +462,13 @@ pub static INFOBASE: Node = Node {
                         unsupported("delete", "Удаление расширения"),
                     ],
                 },
-                unsupported(
-                    "generation-id",
-                    "Получить идентификатор поколения конфигурации",
-                ),
+                Node {
+                    name: "generation-id",
+                    summary: "Получить идентификатор поколения конфигурации",
+                    kind: NodeKind::GenerationId,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported("sign", "Цифровая подпись конфигурации/расширения"),
             ],
         },
@@ -759,6 +764,7 @@ pub enum Invocation {
     Apply(ApplyRequest),
     Save(SaveRequest),
     Load(LoadRequest),
+    GenerationId(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1040,7 +1046,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ImportFiles
         | NodeKind::Apply
         | NodeKind::Save
-        | NodeKind::Load => {}
+        | NodeKind::Load
+        | NodeKind::GenerationId => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1062,6 +1069,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Load {
         return parse_load(&scan);
+    }
+    if node.kind == NodeKind::GenerationId {
+        return parse_generation_id(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1415,6 +1425,72 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
         verify: scan.has(Opt::Verify),
         no_check: scan.has(Opt::NoCheck) || scan.has(Opt::NoVerify),
     }))
+}
+
+/// The main local configuration only. Refuse any selector whose semantics
+/// would switch the target to an unimplemented remote or managed route.
+fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [
+        Opt::Pid,
+        Opt::Remote,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if scan.has(Opt::DbPath) {
+        for opt in [
+            Opt::DbUser,
+            Opt::DbPwd,
+            Opt::RequestDbPwd,
+            Opt::DbPwdEnv,
+            Opt::TrustServerCertificate,
+        ] {
+            if let Some(spelled) = scan.spelled(opt) {
+                return Err(Refusal::UnsupportedOption {
+                    option: spelled.to_string(),
+                    command: scan.command(),
+                });
+            }
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::GenerationId(common(scan)?))
 }
 
 /// `infobase config save`: one file argument, `--db`, and the connection.
@@ -2353,6 +2429,9 @@ mod tests {
                     assert!(matches!(result, Ok(Invocation::ExportQuery(_))))
                 }
                 NodeKind::ExportStatus | NodeKind::ExportObjects => assert!(result.is_err()),
+                NodeKind::GenerationId => {
+                    assert!(matches!(result, Ok(Invocation::GenerationId(_))))
+                }
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles
@@ -2410,6 +2489,43 @@ mod tests {
             "config sign",
         ] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn generation_id_never_ignores_a_remote_target_selector() {
+        for option in [
+            "--pid=123",
+            "--remote=http://localhost",
+            "--rac=unused-rac",
+            "--ras-endpoint=localhost:1545",
+            "--cluster-id=00000000-0000-4000-8000-000000000001",
+            "--infobase-id=00000000-0000-4000-8000-000000000002",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedServer(_))
+                ),
+                "{option}"
+            );
+        }
+        for option in [
+            "--extension=unused",
+            "--user=unused",
+            "--password=unused",
+            "--sqlcmd=unused",
+            "--report=unused",
+            "--db-user=unused",
+            "--db-pwd=unused",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedOption { .. })
+                ),
+                "{option}"
+            );
         }
     }
 

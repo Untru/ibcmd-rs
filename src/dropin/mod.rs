@@ -33,6 +33,7 @@
 pub mod apply;
 mod export_queries;
 mod extension;
+mod generation_id;
 pub mod help;
 pub mod parse;
 
@@ -124,6 +125,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
+        Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // A file infobase is exported, imported and saved; the rest stays
         // the platform's for now.

@@ -5,6 +5,272 @@ use ibcmd_rs::native_export_status::{ChangeKind, ConfigDumpInfoSnapshot};
 fn tiny() -> Vec<u8> {
     include_bytes!("fixtures/file-infobase/tiny-xml/ConfigDumpInfo.xml").to_vec()
 }
+
+#[test]
+fn generation_id_reads_native_main_configuration_without_mutating_file() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use std::io::Read;
+    use std::process::Command;
+    let scratch = common::temp_dir("generation-id");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = reader.config_rows("CONFIG").unwrap();
+    let row = rows.iter().find(|row| row.file_name == "versions").unwrap();
+    let generation = parse_versions_plain(&inflate_complete_row(&row.binary).unwrap())
+        .unwrap()
+        .generation;
+    let id = uuid::Uuid::parse_str(&generation).unwrap();
+    let mut expected = format!(
+        "{}00000000",
+        id.to_bytes_le()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    expected.push_str(if cfg!(windows) { "\n\r\n" } else { "\n\n" });
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "generation-id"])
+        .arg(format!("--db-path={}", scratch.display()))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, expected.as_bytes());
+    let refused = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "generation-id"])
+        .arg(format!("--db-path={}", scratch.display()))
+        .env("PATH", "")
+        .env("IBCMD_RS_ROW_OVERRIDE_DIR", &*scratch)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert_eq!(std::fs::read(db).unwrap(), bytes);
+}
+
+fn read_native_generation(rows: &[ibcmd_filedb::ConfigRow]) -> String {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    let row = rows.iter().find(|row| row.file_name == "versions").unwrap();
+    parse_versions_plain(&inflate_complete_row(&row.binary).unwrap())
+        .unwrap()
+        .generation
+}
+
+fn generation_command(args: &[std::ffi::OsString]) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command.args(args).env("PATH", "");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("IBCMD_")
+        {
+            command.env_remove(key);
+        }
+    }
+    command.output().unwrap()
+}
+
+fn generation_read(db: &std::path::Path, expected: Option<&str>) {
+    let data = db.join("1Cv8.1CD");
+    let before = std::fs::read(&data).unwrap();
+    let backup = ibcmd_filedb::backup_file(db);
+    let backup_before = std::fs::read(&backup).ok();
+    let entries = std::fs::read_dir(db).unwrap().count();
+    let result = generation_command(&[
+        "infobase".into(),
+        "config".into(),
+        "generation-id".into(),
+        format!("--db-path={}", db.display()).into(),
+    ]);
+    if let Some(expected) = expected {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let id = uuid::Uuid::parse_str(expected).unwrap();
+        let mut wire = format!(
+            "{}00000000",
+            id.to_bytes_le()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        wire.push_str(if cfg!(windows) { "\n\r\n" } else { "\n\n" });
+        assert_eq!(result.stdout, wire.as_bytes());
+    } else {
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read(data).unwrap(), before);
+    assert_eq!(std::fs::read(backup).ok(), backup_before);
+    assert_eq!(std::fs::read_dir(db).unwrap().count(), entries);
+}
+
+fn staged_version(
+    active: &[ibcmd_filedb::ConfigRow],
+    generation: &str,
+    uncounted: bool,
+    ghost: bool,
+) -> ibcmd_filedb::ConfigRow {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    let mut row = active
+        .iter()
+        .find(|row| row.file_name == "versions")
+        .unwrap()
+        .clone();
+    let mut versions = parse_versions_plain(&inflate_complete_row(&row.binary).unwrap()).unwrap();
+    versions.generation = generation.into();
+    if ghost {
+        versions.entries.insert(
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+    }
+    let mut plain = format!(
+        "\u{feff}{{1,{},\"\",{}",
+        versions.entries.len() + 1 - usize::from(uncounted),
+        versions.generation
+    );
+    for (name, value) in versions.entries {
+        plain.push_str(&format!(",\r\n\"{name}\",{value}"));
+    }
+    plain.push('}');
+    row.binary = ibcmd_restructure::names::deflate(plain.as_bytes()).unwrap();
+    row.data_size = row.binary.len() as u64;
+    row
+}
+
+#[test]
+fn generation_id_file_both_profiles_selects_complete_stage_and_preserves_bytes() {
+    use ibcmd_filedb::{FileDb, Mutation, open_for_write};
+    use std::fs;
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let scratch = common::temp_dir("generation-id-both-profiles");
+        fs::create_dir(&*scratch).unwrap();
+        let db = scratch.join("base");
+        let source = scratch.join("source");
+        fs::create_dir_all(source.join("Languages")).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/file-infobase")
+            .join(fixture);
+        fs::copy(
+            fixture.join("Configuration.xml"),
+            source.join("Configuration.xml"),
+        )
+        .unwrap();
+        for language in fs::read_dir(fixture.join("Languages")).unwrap() {
+            let language = language.unwrap();
+            fs::copy(
+                language.path(),
+                source.join("Languages").join(language.file_name()),
+            )
+            .unwrap();
+        }
+        let dbarg = std::ffi::OsString::from(format!("--db-path={}", db.display()));
+        let platform = std::ffi::OsString::from(format!("--platform={platform}"));
+        let create = generation_command(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform.clone(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]);
+        assert!(
+            create.status.success(),
+            "{}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+        generation_read(&db, Some("00000000-0000-0000-0000-000000000000"));
+        let import = generation_command(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg,
+            platform,
+            source.into_os_string(),
+        ]);
+        assert!(
+            import.status.success(),
+            "{}",
+            String::from_utf8_lossy(&import.stderr)
+        );
+        let mut opened = FileDb::open(&db).unwrap();
+        let mut active = opened.config_rows("CONFIGSAVE").unwrap();
+        drop(opened);
+        let initial = read_native_generation(&active);
+        generation_read(&db, Some(&initial));
+        // Synthetic promotion of this small owned fixture, not an apply
+        // executor or a claim of native apply parity.
+        active.retain(|row| row.file_name != "deleted");
+        open_for_write(&db)
+            .unwrap()
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: &active,
+                },
+                Mutation::Config {
+                    table: "CONFIGSAVE",
+                    rows: &[],
+                },
+            ])
+            .unwrap();
+        generation_read(&db, Some(&initial));
+        let stage_generation = uuid::Uuid::new_v4().to_string();
+        let selected = staged_version(&active, &stage_generation, true, false);
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIGSAVE", &[selected.clone()])
+            .unwrap();
+        generation_read(&db, Some(&stage_generation));
+        let incomplete = active
+            .iter()
+            .find(|row| row.file_name == "root")
+            .unwrap()
+            .clone();
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIGSAVE", &[incomplete])
+            .unwrap();
+        generation_read(&db, Some(&initial));
+        let ghost = staged_version(&active, &stage_generation, false, true);
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIGSAVE", &[ghost])
+            .unwrap();
+        generation_read(&db, None);
+        let mut broken = active
+            .iter()
+            .find(|row| row.file_name == "version")
+            .unwrap()
+            .clone();
+        broken.binary = vec![42];
+        broken.data_size = 1;
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIGSAVE", &[selected, broken])
+            .unwrap();
+        generation_read(&db, None);
+    }
+}
+
 #[test]
 fn versions_are_observed_even_when_source_xml_was_not_changed() {
     let baseline = tiny();
