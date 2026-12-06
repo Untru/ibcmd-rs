@@ -126,6 +126,7 @@ mod tests {
     struct Peer {
         case: Case,
         work_called: AtomicBool,
+        pooled_read: AtomicBool,
     }
     struct Session(i64);
     fn emit(values: Vec<SqlValue>, each: &mut dyn FnMut(SqlRow) -> Result<()>) -> Result<()> {
@@ -173,6 +174,7 @@ mod tests {
             _: &[SqlParam<'_>],
             each: &mut dyn FnMut(SqlRow) -> Result<()>,
         ) -> Result<()> {
+            self.pooled_read.store(true, Ordering::SeqCst);
             let empty = || SqlValue::Binary(storage::EMPTY_GENERATION.to_vec());
             if query.contains(".dbo.DBSchema") {
                 return emit(vec![empty()], each);
@@ -258,8 +260,13 @@ mod tests {
             let peer = Peer {
                 case,
                 work_called: AtomicBool::new(false),
+                pooled_read: AtomicBool::new(false),
             };
             let result = mssql(&peer, "fixture]db");
+            assert!(
+                !peer.pooled_read.load(Ordering::SeqCst),
+                "settled repair read a core relation before ordinary held admission"
+            );
             assert_eq!(
                 peer.work_called.load(Ordering::SeqCst),
                 case != Case::Interrupted

@@ -32,6 +32,7 @@ enum Case {
     ApplyBadCommit,
     RepairInterrupted,
     RepairRetainedDrift,
+    RepairNonordinary,
 }
 
 impl Case {
@@ -44,6 +45,7 @@ impl Case {
                 | Self::ApplyBadCommit
                 | Self::RepairInterrupted
                 | Self::RepairRetainedDrift
+                | Self::RepairNonordinary
         )
     }
 }
@@ -214,7 +216,11 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             for name in CORE {
                 rows.push(vec![
                     name,
-                    "t",
+                    if case == Case::RepairNonordinary && name == "config" {
+                        "f"
+                    } else {
+                        "t"
+                    },
                     "t",
                     if case == Case::RowProtection && name == "config" {
                         "t"
@@ -379,6 +385,7 @@ fn settled_postgres_repair_requires_retained_preimage_and_commit_receipt() {
         Case::ApplyBadCommit,
         Case::RepairInterrupted,
         Case::RepairRetainedDrift,
+        Case::RepairNonordinary,
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = PgTarget::new(
@@ -397,7 +404,12 @@ fn settled_postgres_repair_requires_retained_preimage_and_commit_receipt() {
             assert_eq!(log.last().map(String::as_str), Some("COMMIT"));
         } else {
             assert!(result.is_err());
-            if case != Case::ApplyBadCommit {
+            if case == Case::RepairNonordinary {
+                assert!(
+                    !log.iter().any(|query| query.starts_with("LOCK TABLE")),
+                    "repair touched a nonordinary relation before admission"
+                );
+            } else if case != Case::ApplyBadCommit {
                 assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
             }
         }
