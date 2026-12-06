@@ -470,3 +470,45 @@ fn first_route_refuses_staged_inventory_drift() {
         "{error:#}"
     );
 }
+
+#[test]
+fn combined_first_route_requires_original_stage_not_merely_generation() {
+    use crate::snapshot::StageIdentity;
+    for (modern, profile) in [
+        (false, MssqlNativePlatformProfile::Platform8_3_27_2214),
+        (true, MssqlNativePlatformProfile::Platform8_5_1_1529),
+    ] {
+        let source = stage_profile(modern);
+        let mut options = ConfigApplyOptions::new(
+            "synthetic",
+            profile,
+            |_, _| bail!("unused adoption reader"),
+            &UnusedActivation,
+        );
+        options.dry_run = true;
+        options.expected_stage = Some(StageIdentity::from_stored(&source.staged).unwrap());
+        assert!(
+            plan_with_gate(&mock(source.clone()), &options, &NeverGate)
+                .unwrap()
+                .script
+                .is_some()
+        );
+        for fault in ["cleared", "replaced", "active"] {
+            let mut drifted = source.clone();
+            match fault {
+                "cleared" => drifted.staged.clear(),
+                "replaced" => drifted.staged[0].attributes ^= 1,
+                "active" => drifted.active = source.staged.clone(),
+                _ => unreachable!(),
+            }
+            let error = plan_with_gate(&mock(drifted), &options, &NeverGate)
+                .err()
+                .expect("expected stage mismatch");
+            assert!(
+                error.to_string().contains("created stage")
+                    || error.to_string().contains("empty active configuration"),
+                "{error:#}"
+            );
+        }
+    }
+}

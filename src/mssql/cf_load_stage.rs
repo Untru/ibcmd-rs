@@ -324,6 +324,8 @@ pub struct DatabaseLoadReport {
     pub deleted: usize,
     pub config_save_rows_before: i64,
     pub config_save_rows_after: i64,
+    #[serde(skip)]
+    pub(crate) expected_stage: ibcmd_config_apply::snapshot::StageIdentity,
 }
 
 /// `infobase config load <file.cf>` into SQL Server (#353): the file's
@@ -363,6 +365,7 @@ pub fn load_into_database(
         requires_config_row: false,
         blob: &deleted_blob,
     });
+    let expected_stage = super::base_free_stage_identity(&bulk)?;
     let (rows_path, prepare_path, apply_path) = bulk_stage_paths(None, database);
     if let Some(parent) = rows_path
         .parent()
@@ -391,6 +394,7 @@ pub fn load_into_database(
         deleted: deleted.len(),
         config_save_rows_before: before.row_count,
         config_save_rows_after: after.row_count,
+        expected_stage,
     })
 }
 

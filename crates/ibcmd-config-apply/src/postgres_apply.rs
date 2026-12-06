@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::portable;
 use crate::snapshot::{
-    StoredTimestamp,
+    StageIdentity, StoredTimestamp,
     postgres::{LockedSnapshot, read},
 };
 use crate::sql::postgres::{PgClient, PgConnection};
@@ -45,12 +45,23 @@ pub struct Report {
 }
 
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
+    apply_with_expected_stage(client, options, None)
+}
+
+pub fn apply_with_expected_stage(
+    client: &PgClient,
+    options: &Options,
+    expected_stage: Option<StageIdentity>,
+) -> Result<Report> {
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing
         // public table before its first SELECT and binds its actual inventory.
         let discovered = physical::relations(connection)?;
         let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
         let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
+        if let Some(expected) = expected_stage {
+            expected.require_first(transaction.snapshot())?;
+        }
         let bootstrap = if transaction.snapshot().staged.is_empty() {
             None
         } else {

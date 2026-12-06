@@ -387,6 +387,65 @@ fn nonempty_stage_requires_named_target_profile_before_planning() {
     assert!(!scratch.exists());
 }
 
+#[test]
+fn combined_postgres_apply_refuses_lost_or_substituted_expected_stage_under_lock() {
+    use ibcmd_config_apply::{
+        postgres_apply::{Options, apply_with_expected_stage},
+        snapshot::StageIdentity,
+    };
+    use ibcmd_sql::sql::postgres::PgClient;
+    let _engine = ibcmd_cancel::engine();
+    let scratch = test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+        "ibcmd-pg-expected-stage-{}",
+        uuid::Uuid::new_v4().simple()
+    )));
+    // The synthetic substitute returns the same name/header but another
+    // BinaryData value; the expected proof is from the staging input alone.
+    let expected = StageIdentity::from_parts([("root", 0, 0, 1, &[2][..])]).unwrap();
+    for (case, expected, reason) in [
+        (Case::ApplyNoop, expected, "created stage no longer matches"),
+        (
+            Case::ApplyUnnamedStage,
+            expected,
+            "created stage no longer matches",
+        ),
+        (
+            Case::ApplyUnnamedStage,
+            StageIdentity::from_parts([("root", 0, 0, 1, &[1][..])]).unwrap(),
+            "explicit target platform",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = PgTarget::new(
+            &listener.local_addr().unwrap().to_string(),
+            "synthetic",
+            None,
+            None,
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || serve(listener.accept().unwrap().0, case));
+        let error = apply_with_expected_stage(
+            &PgClient::new(target),
+            &Options {
+                bootstrap: Default::default(),
+                recovery_root: scratch.join("preimages"),
+                rehearse: false,
+            },
+            Some(expected),
+        )
+        .unwrap_err();
+        let log = worker.join().unwrap();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+        assert!(log.iter().all(|query| {
+            ["SELECT", "BEGIN", "LOCK TABLE", "ROLLBACK"]
+                .iter()
+                .any(|prefix| query.starts_with(prefix))
+        }));
+        assert!(!scratch.exists());
+    }
+}
+
 fn session<T>(case: Case, action: impl FnOnce(&mut PgConnection) -> T) -> (T, Vec<String>) {
     // The cancellation flag is process-wide, so serialize these local cases.
     let _engine = ibcmd_cancel::engine();

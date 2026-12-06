@@ -152,7 +152,9 @@ impl<S: Session> SqlClient for HeldReader<S> {
     }
 }
 
-const STATUS: &str = "SELECT @@TRANCOUNT, XACT_STATE()";
+// Capture the caller's state before SELECT, which can see its own
+// autocommit transaction (SQL Server 17.0.1155.3, #817).
+const STATUS: &str = "DECLARE @ibcmd_trancount int=@@TRANCOUNT,@ibcmd_xact_state int=XACT_STATE(); SELECT @ibcmd_trancount,@ibcmd_xact_state";
 const BEGIN: &str =
     "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET LOCK_TIMEOUT 0; BEGIN TRANSACTION;";
 const ROLLBACK: &str = "ROLLBACK TRANSACTION;";
@@ -360,7 +362,22 @@ mod tests {
         ) -> Result<()> {
             self.log.lock().unwrap().push(statement.into());
             let values = if statement == STATUS {
-                vec![SqlValue::Int(self.tx.0), SqlValue::Int(self.tx.1)]
+                // SQL Server 17 can report XACT_STATE()=1 for the SELECT
+                // statement itself, even when the caller has no transaction.
+                // A receipt must capture both values before issuing SELECT.
+                let captured = statement.split_once(';').is_some_and(|(capture, select)| {
+                    capture.starts_with("DECLARE ")
+                        && capture.contains("int=@@TRANCOUNT")
+                        && capture.contains("int=XACT_STATE()")
+                        && select.trim_start().starts_with("SELECT @")
+                        && !select.contains("XACT_STATE()")
+                });
+                let xact = if self.tx == (0, 0) && !captured {
+                    1
+                } else {
+                    self.tx.1
+                };
+                vec![SqlValue::Int(self.tx.0), SqlValue::Int(xact)]
             } else if statement == ADMISSION {
                 assert!(matches!(params, [SqlParam::Text("fixture]db")]));
                 self.admission_calls += 1;

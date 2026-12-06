@@ -108,10 +108,23 @@ pub(crate) fn import_source(
 pub(crate) struct Stage {
     /// The rows to write, parts split, `deleted` last.
     pub(crate) rows: Vec<ConfigRow>,
+    expected_stage: ibcmd_config_apply::snapshot::StageIdentity,
     base_free: bool,
     reason: String,
     target_rows: usize,
     verification: Option<crate::mssql::StageVerification>,
+}
+
+fn stage_identity(rows: &[ConfigRow]) -> Result<ibcmd_config_apply::snapshot::StageIdentity> {
+    ibcmd_config_apply::snapshot::StageIdentity::from_parts(rows.iter().map(|row| {
+        (
+            row.file_name.as_str(),
+            row.part_no,
+            row.attributes,
+            row.data_size,
+            row.binary.as_slice(),
+        )
+    }))
 }
 
 /// Builds the stage of `source_root` over the target's `CONFIG` rows: the
@@ -208,8 +221,11 @@ pub(crate) fn plan_stage(
             None
         };
 
+    let rows = stage_rows(&entries, &deleted)?;
+    let expected_stage = stage_identity(&rows)?;
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows,
+        expected_stage,
         base_free,
         reason,
         target_rows: stored_names.len(),
@@ -263,10 +279,13 @@ pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let rows = stage_rows_with_check(&entries, &deleted, &mut || {
+        crate::cancel::check().map_err(Into::into)
+    })?;
+    let expected_stage = stage_identity(&rows)?;
     Ok(Stage {
-        rows: stage_rows_with_check(&entries, &deleted, &mut || {
-            crate::cancel::check().map_err(Into::into)
-        })?,
+        rows,
+        expected_stage,
         base_free: true,
         reason: format!(
             "the .cf replaces the main configuration ({} elements)",
@@ -323,6 +342,7 @@ impl Stage {
             target_config_rows: self.target_rows as i64,
             staged_rows_before: rows.0 as i64,
             staged_rows_after: rows.1 as i64,
+            expected_stage: Some(self.expected_stage),
             scripts: Vec::new(),
             backup,
             verification: self.verification,

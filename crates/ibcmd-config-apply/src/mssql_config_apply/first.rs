@@ -51,6 +51,9 @@ pub(super) fn plan(
 ) -> Result<ConfigApplyPlan> {
     layout::require_empty_extensions(client, &options.database)?;
     let source = snapshot::mssql::read(client, &options.database)?;
+    if let Some(expected) = options.expected_stage {
+        expected.require_first(&source)?;
+    }
     let db = quote_ident(&options.database)?;
     super::require_settled_storage(client, &db)?;
     require_staged_inventory(&source.staged, &staged)?;

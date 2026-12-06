@@ -88,6 +88,10 @@ pub struct InfobaseConfigImportReport {
     pub target_config_rows: i64,
     pub staged_rows_before: i64,
     pub staged_rows_after: i64,
+    /// In-process identity from the original staging plan; never read back
+    /// from a possibly replaced ConfigSave for combined creation/application.
+    #[serde(skip)]
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -788,6 +792,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         target_config_rows: -1,
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
+        expected_stage: Some(loaded.expected_stage),
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -916,6 +921,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         target_config_rows,
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
+        expected_stage: report.expected_stage,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,

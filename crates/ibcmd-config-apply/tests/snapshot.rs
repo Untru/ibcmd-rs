@@ -1,6 +1,7 @@
 use ibcmd_config_apply::mssql_config_apply::versions::deflate_row;
 use ibcmd_config_apply::snapshot::{
-    ActiveConfiguration, ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp,
+    ActiveConfiguration, ConfigurationSnapshot, SchemaState, StageIdentity, StoredRow,
+    StoredTimestamp,
 };
 
 fn row(name: &str, bytes: &[u8]) -> StoredRow {
@@ -50,6 +51,50 @@ fn an_empty_active_configuration_has_no_fabricated_generation() {
         state.staged.unwrap().generation.to_string(),
         "11111111-1111-4111-8111-111111111111"
     );
+}
+
+#[test]
+fn prepared_stage_identity_binds_whole_parts_independent_of_order_and_storage_clock() {
+    let mut s = snapshot();
+    let parts = [row("multipart", b"a"), row("multipart", b"b")];
+    for (index, mut part) in parts.into_iter().enumerate() {
+        part.part = index as u32;
+        part.data_size = 2;
+        s.staged.push(part);
+    }
+    let identity = StageIdentity::from_stored(&s.staged).unwrap();
+    assert!(!identity.is_empty());
+    identity.require_first(&s).unwrap();
+    let mut ordered_differently = s.clone();
+    ordered_differently.staged.reverse();
+    ordered_differently.staged[0].creation = StoredTimestamp::SqlServer("2026-12-06".into());
+    assert_eq!(
+        StageIdentity::from_stored(&ordered_differently.staged).unwrap(),
+        identity
+    );
+    assert_ne!(
+        ordered_differently.fingerprint().unwrap(),
+        s.fingerprint().unwrap()
+    );
+    for change in 0..6 {
+        let mut changed = s.clone();
+        let part = changed.staged.last_mut().unwrap();
+        match change {
+            0 => part.name.push('x'),
+            1 => part.part += 1,
+            2 => part.attributes ^= 1,
+            3 => part.data_size += 1,
+            4 => part.bytes[0] ^= 1,
+            _ => changed.staged.pop().map(|_| ()).unwrap(),
+        }
+        assert!(identity.require_first(&changed).is_err());
+    }
+    let mut duplicate = s.clone();
+    duplicate.staged.push(s.staged[0].clone());
+    assert!(StageIdentity::from_stored(&duplicate.staged).is_err());
+    let mut active = s.clone();
+    active.active = s.staged.clone();
+    assert!(identity.require_first(&active).is_err());
 }
 
 #[test]

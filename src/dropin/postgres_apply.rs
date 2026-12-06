@@ -104,22 +104,27 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
 }
 
 fn execute(request: &ApplyRequest) -> Result<Report> {
-    execute_common(&request.common, None)
+    execute_common(&request.common, None, request.expected_stage)
 }
 
 pub(super) fn execute_create(
     common: &Common,
     created: &crate::infobase_create::InfobaseCreateReport,
+    expected_stage: ibcmd_config_apply::snapshot::StageIdentity,
 ) -> Result<Report> {
     let profile = match created.ibparams_profile {
         "8.3.27" => BootstrapProfile::Platform83,
         "8.5" => BootstrapProfile::Platform85,
         other => anyhow::bail!("unknown PostgreSQL created profile {other}"),
     };
-    execute_common(common, Some(profile))
+    execute_common(common, Some(profile), Some(expected_stage))
 }
 
-fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) -> Result<Report> {
+fn execute_common(
+    common: &Common,
+    created_profile: Option<BootstrapProfile>,
+    expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
+) -> Result<Report> {
     let config = resolve(common)?;
     let target = config
         .postgres()?
@@ -138,7 +143,7 @@ fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) ->
         .data
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("ibcmd-rs"));
-    postgres_apply::apply(
+    postgres_apply::apply_with_expected_stage(
         &PgClient::new(target),
         &Options {
             bootstrap: profile.map(|profile| BootstrapOptions {
@@ -148,5 +153,6 @@ fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) ->
             recovery_root: root.join("config-apply-recovery"),
             rehearse: false,
         },
+        expected_stage,
     )
 }

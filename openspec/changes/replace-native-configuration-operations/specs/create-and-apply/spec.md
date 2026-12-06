@@ -8,6 +8,10 @@ route SHALL bind the actual created storage target and supported target
 profile, not infer a different database or physical profile from the source
 XML dialect, and SHALL NOT execute the native platform tool. It SHALL retain
 the existing own exclusive admission, verification and recovery contracts.
+It SHALL bind the exact prepared staging parts from the creation/staging
+writer to the held publication preimage, without substituting a later
+unbound read of ConfigSave. A source-bearing creation SHALL NOT report
+success for a missing or replaced stage or a no-op application.
 Unsupported managed/remote or external SQL-tool options SHALL refuse before
 creation. A failed apply SHALL NOT erase the created base or its preparation.
 
@@ -25,3 +29,13 @@ creation. A failed apply SHALL NOT erase the created base or its preparation.
 - **THEN** the combined command SHALL NOT report successful apply
 - **AND** the report SHALL retain the actual created target and separate
   apply refusal; the created and staged state SHALL remain owned by the user.
+
+#### Scenario: The prepared stage changes before first publication
+
+- **GIVEN** successful creation with a prepared source configuration
+- **WHEN** that stage is cleared or its physical prepared content is replaced
+  before the own executor acquires the publication preimage
+- **THEN** the combined route SHALL refuse before writing anything in apply,
+  even if the replacement claims the original generation UUID
+- **AND** an intentionally blank File creation without a source may still
+  confirm its unchanged empty state as a no-op.

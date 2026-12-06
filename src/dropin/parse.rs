@@ -695,6 +695,8 @@ pub enum ExclusivityMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyRequest {
     pub common: Common,
+    /// Internal only: ordinary config apply has no expected staging receipt.
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     /// `--force`/`-F`: confirm the warnings.
     pub force: bool,
     pub dynamic: DynamicMode,
@@ -1360,6 +1362,7 @@ fn parse_apply(scan: &Scan) -> Result<Invocation, Refusal> {
     // apply decides, from the platform and the stage, whether it can be carried out.
     Ok(Invocation::Apply(ApplyRequest {
         common,
+        expected_stage: None,
         force: scan.has(Opt::Force),
         dynamic,
         session_terminate,
