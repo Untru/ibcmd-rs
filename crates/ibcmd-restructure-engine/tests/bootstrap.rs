@@ -477,6 +477,26 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             },
         );
         let control = plan(&control, &options).unwrap();
+        let last_constant = control
+            .names
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == ibcmd_restructure::service_cache::CONSTANT_VALUE_KIND)
+            .map(|entry| entry.number)
+            .max()
+            .unwrap();
+        let first_register = control
+            .names
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "InfoRg")
+            .map(|entry| entry.number)
+            .min()
+            .unwrap();
+        assert!(
+            last_constant < first_register,
+            "measured mixed first-allocation phase drift"
+        );
         let empty =
             plan(&input, &options).expect("ordinary resource descriptor publication must work");
         let packed = [
