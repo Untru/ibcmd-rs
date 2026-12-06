@@ -46,6 +46,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         )
         || kind == information_registers::KIND
         || kind == accumulation_registers::KIND
+        || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
 }
 
 struct Candidate {
@@ -143,7 +144,16 @@ pub(super) fn verify(
                 header.uuid == *object,
                 "descriptor identity differs from staged owner"
             );
-            validate_registry_identity(&header.name, &header.synonym)?;
+            // Common attributes' native registry names are not BSL identifiers.
+            // An applying field is checked against the XML NCName domain by the
+            // XDTO writer. Preserve the independent synonym-language checks.
+            let registry_name = if kind == ibcmd_restructure::schema::common_attribute_layout::KIND
+            {
+                kind
+            } else {
+                &header.name
+            };
+            validate_registry_identity(registry_name, &header.synonym)?;
             ensure!(
                 ibcmd_1c_text::is_source_path_segment(&header.name),
                 "descriptor has an unrepresentable source name"
@@ -156,6 +166,43 @@ pub(super) fn verify(
             files.push((path.clone(), xml.clone()));
             if !admitted(kind) {
                 continue;
+            }
+            if kind == ibcmd_restructure::schema::common_attribute_layout::KIND {
+                // Only ordinary shared fields enter the initial physical graph.
+                ensure!(
+                    properties.child_text("DataSeparation")
+                        == Some(ibcmd_restructure::schema::common_attribute_layout::DataSeparation::DontUse.xml_name()),
+                    "initial common attribute data-separation service generation is not implemented"
+                );
+                for property in [
+                    "DataSeparationValue",
+                    "DataSeparationUse",
+                    "ConditionalSeparation",
+                ] {
+                    ensure!(
+                        properties.child_text(property).is_some_and(str::is_empty),
+                        "initial common attribute separation reference is not implemented"
+                    );
+                }
+                for property in [
+                    "UsersSeparation",
+                    "AuthenticationSeparation",
+                    "ConfigurationExtensionsSeparation",
+                ] {
+                    ensure!(
+                        properties.child_text(property) == Some("DontUse"),
+                        "initial common attribute separation setting is not implemented"
+                    );
+                }
+                let content = properties
+                    .child("Content")
+                    .context("common attribute content")?;
+                ensure!(
+                    content.children.iter().all(|item| item
+                        .child_text("ConditionalSeparation")
+                        .is_some_and(str::is_empty)),
+                    "initial common attribute conditional owner use is not implemented"
+                );
             }
             let family = StaticRegistryKind::from_kind(kind);
             if family == Some(StaticRegistryKind::PaletteColor) {

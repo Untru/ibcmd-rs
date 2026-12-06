@@ -443,7 +443,15 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
             let name = full
                 .strip_prefix(kind)
                 .and_then(|rest| rest.strip_prefix('.'))
-                .filter(|name| !name.is_empty() && !name.contains('.'))
+                // CommonAttribute's declared top-level name may itself
+                // contain a period (the root collection proves ownership).
+                .filter(|name| {
+                    if kind == ibcmd_schema::common_attribute::KIND {
+                        ibcmd_1c_text::is_source_path_segment(name)
+                    } else {
+                        !name.is_empty() && !name.contains('.')
+                    }
+                })
                 .ok_or_else(|| anyhow!("{uuid} is {full}, not a top-level {kind}"))?;
             element.children.push(leaf(kind, name));
         }

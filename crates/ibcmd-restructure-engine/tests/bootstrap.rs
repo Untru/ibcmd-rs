@@ -16,6 +16,10 @@ mod accumulation_register_source;
 mod accumulation_registers;
 #[path = "bootstrap/commands.rs"]
 mod commands;
+#[path = "../../../tests/support/common_attribute_source.rs"]
+mod common_attribute_source;
+#[path = "bootstrap/common_attributes.rs"]
+mod common_attributes;
 #[path = "bootstrap/constants.rs"]
 mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
@@ -205,6 +209,7 @@ struct SourceAdditions {
     information_registers: Option<information_register_source::Case>,
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
+    common_attributes: Option<common_attribute_source::Mode>,
 }
 
 fn source_with_additions(
@@ -431,6 +436,17 @@ fn source_with_additions(
             catalogs.is_some() && document,
             &mut configuration,
             &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.common_attributes {
+        common_attribute_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            mode,
         );
         files[0].1 = Arc::new(configuration.clone());
     }

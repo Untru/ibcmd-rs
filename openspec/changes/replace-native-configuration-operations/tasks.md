@@ -168,6 +168,10 @@ and `verify-change` / `review-change` to each integrated increment.
   physical publication guards. Verify real File XML/CF and synthetic SQL;
   live SQL and command help/interface/owned commands remain separate.
   [Design](design-initial-commands-901.md).
+- [ ] 7za (#907). Publish measured ordinary CommonAttribute descriptors, shared
+  physical fields/indexes and XDTO properties through the closed first plan.
+  Preserve explicit refusal of data separation and unsupported owner effects.
+  [Design](design-initial-common-attributes-907.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

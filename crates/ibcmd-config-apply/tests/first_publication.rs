@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 #[path = "../../../tests/support/accumulation_register_source.rs"]
 mod accumulation_register_source;
+#[path = "../../../tests/support/common_attribute_source.rs"]
+mod common_attribute_source;
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "../../../tests/support/information_register_source.rs"]
@@ -98,7 +100,7 @@ fn staged_configuration_cohort(
         members,
         static_registry,
         defined,
-        (None, None, false),
+        (None, None, false, None),
     )
 }
 
@@ -113,6 +115,7 @@ fn staged_configuration_additions(
         Option<information_register_source::Case>,
         Option<accumulation_register_source::Case>,
         bool,
+        Option<common_attribute_source::Mode>,
     ),
 ) -> (
     ConfigurationSnapshot,
@@ -125,7 +128,7 @@ fn staged_configuration_additions(
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
     };
     let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
-    let (information_registers, accumulation_registers, commands) = additions;
+    let (information_registers, accumulation_registers, commands, common_attributes) = additions;
     if physical {
         config = String::from_utf8(config)
             .unwrap()
@@ -241,6 +244,17 @@ fn staged_configuration_additions(
             &mut files,
         );
     }
+    if let Some(mode) = common_attributes {
+        common_attribute_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(config.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
     let mut staged = vec![
@@ -355,6 +369,7 @@ fn first_publication_accumulation_registers_share_typed_backend_plans() {
                         mixed.then_some(information_register_source::Case::Recorders),
                         Some(case),
                         false,
+                        None,
                     ),
                 );
                 let before = source.clone();
@@ -462,7 +477,7 @@ fn first_publication_information_registers_share_exact_backend_plans() {
                     case == Case::Complete,
                     false,
                     None,
-                    (Some(case), None, false),
+                    (Some(case), None, false, None),
                 );
                 let preimage = source.clone();
                 let plan = plan_first(
@@ -517,6 +532,145 @@ fn first_publication_information_registers_share_exact_backend_plans() {
 }
 
 #[test]
+fn first_publication_common_attributes_share_exact_backend_plans() {
+    use accumulation_register_source::Case as Accumulation;
+    use common_attribute_source::Mode;
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, names::DbNames, postgres::Renderer,
+        schema::create_table_sql,
+    };
+    use std::collections::BTreeMap;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        // Ordinary shared fields across all four physical owner families,
+        // separate indexed document/accumulation identities, and refusal of
+        // an unmeasured indexed information-register combination.
+        for (mode, ir, ar, refusal) in [
+            (Mode::Automatic, true, Some(Accumulation::Plain), None),
+            (Mode::PlainIndex, false, Some(Accumulation::Plain), None),
+            (Mode::Indexed, false, None, None),
+            (Mode::Composite, false, None, None),
+            (
+                Mode::PlainIndex,
+                true,
+                None,
+                Some("indexed information register"),
+            ),
+            (
+                Mode::Indexed,
+                false,
+                Some(Accumulation::Plain),
+                Some("additional-order accumulation register"),
+            ),
+            (
+                Mode::PlainIndex,
+                false,
+                Some(Accumulation::SplitMembers),
+                Some("shared-indexed totals-splitting"),
+            ),
+            (Mode::Separation, false, None, Some("data-separation")),
+        ] {
+            let mut canonical = None;
+            for clock in [
+                StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+                StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+                StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+            ] {
+                let (source, _) = staged_configuration_additions(
+                    profile,
+                    &clock,
+                    true,
+                    true,
+                    false,
+                    None,
+                    (
+                        ir.then_some(information_register_source::Case::Plain),
+                        ar,
+                        false,
+                        Some(mode),
+                    ),
+                );
+                let before = source.clone();
+                let result = plan_first(
+                    &source,
+                    &BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    },
+                    &clock,
+                );
+                assert_eq!(before, source);
+                if let Some(reason) = refusal {
+                    let error = format!("{:#}", result.unwrap_err());
+                    assert!(error.contains(reason), "{error}");
+                    continue;
+                }
+                let plan = result.unwrap();
+                plan.require_source(&source).unwrap();
+                let output = plan.output();
+                assert_eq!(output.active, source.staged);
+                assert!(output.staged.is_empty());
+                let service = output
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                    .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(service.len(), 17);
+                let names = DbNames::parse(&service["DBNames"]).unwrap();
+                let id = Uuid::from_u128(if mode == Mode::Automatic || mode == Mode::Indexed {
+                    0x820002
+                } else {
+                    0x820001
+                })
+                .to_string();
+                let column_prefix = format!("_Fld{}", names.number_of(&id, "Fld").unwrap());
+                let pg = Renderer::new(63).unwrap();
+                for prefix in ["_Reference", "_Document", "_InfoRg", "_AccumRg"] {
+                    if (prefix == "_InfoRg" && !ir) || (prefix == "_AccumRg" && ar.is_none()) {
+                        continue;
+                    }
+                    assert!(
+                        plan.created_tables()
+                            .iter()
+                            .filter(|table| table.name.starts_with(prefix)
+                                && !table.name.contains("_VT"))
+                            .any(|table| table
+                                .columns
+                                .iter()
+                                .any(|col| col.name.starts_with(&column_prefix))),
+                        "{profile:?}/{mode:?}/{prefix}"
+                    );
+                }
+                for table in plan.created_tables() {
+                    assert!(
+                        pg.create_table(table, "NG")
+                            .unwrap()
+                            .join("\n")
+                            .contains(&table.name.to_ascii_lowercase())
+                    );
+                    assert!(create_table_sql(table, "NG").contains(&table.name));
+                }
+                if mode == Mode::PlainIndex {
+                    assert!(names.number_of(&id, "ByField").is_some());
+                    assert!(names.number_of(&id, "ByProperty").is_some());
+                }
+                let model = (
+                    plan.created_tables().to_vec(),
+                    plan.initial_rows().to_vec(),
+                    output.published_schema.clone(),
+                    service,
+                );
+                if let Some(expected) = &canonical {
+                    assert_eq!(&model, expected);
+                } else {
+                    canonical = Some(model);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn first_publication_commands_exact_portable_backend_plans() {
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -546,7 +700,7 @@ fn first_publication_commands_exact_portable_backend_plans() {
                     false,
                     false,
                     None,
-                    (None, accumulation, false),
+                    (None, accumulation, false, None),
                 );
                 let (source, _) = staged_configuration_additions(
                     profile,
@@ -555,7 +709,7 @@ fn first_publication_commands_exact_portable_backend_plans() {
                     false,
                     false,
                     None,
-                    (None, accumulation, true),
+                    (None, accumulation, true, None),
                 );
                 let preimage = source.clone();
                 let before = plan_first(&control, &options, &clock).unwrap();

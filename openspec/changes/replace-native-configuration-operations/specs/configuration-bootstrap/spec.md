@@ -1,5 +1,26 @@
 ## ADDED Requirements
 
+### Requirement: Publish admitted ordinary initial common attributes
+
+An ordinary first-publication plan SHALL verify the complete CommonAttribute
+descriptor and content/use map in the held configuration graph. It SHALL allocate
+each applicable shared field and measured index identity once and include its
+typed physical fields and XDTO properties in the admitted owner family. It SHALL
+not change existing incremental admission or infer a separator system schema.
+
+#### Scenario: Ordinary shared fields and indexes
+
+- **GIVEN** a complete ordinary first configuration with common attributes and admitted physical owners
+- **WHEN** the shared first-publication plan is generated on either measured profile
+- **THEN** each applicable shared field has one native name and the measured owner layout and indexes
+- **AND** unused and explicitly excluded attributes remain absent from those physical owners
+- **AND** File, PostgreSQL and MSSQL use the same typed publication model.
+
+#### Scenario: Unsupported owner, separator or malformed shared field
+
+- **WHEN** the content/use map requires an unrepresented physical owner or data separation, or a shared indexed field has an invalid key or XDTO name
+- **THEN** the plan refuses before publication without modifying the held stage, security or tenant state.
+
 ### Requirement: Generate first-configuration service state
 
 First application SHALL produce a backend-independent plan containing the

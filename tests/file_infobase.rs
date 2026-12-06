@@ -11,6 +11,8 @@ use std::process::{Command, Output};
 
 #[path = "support/accumulation_register_source.rs"]
 mod accumulation_register_source;
+#[path = "support/common_attribute_source.rs"]
+mod common_attribute_source;
 #[path = "support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "support/information_register_source.rs"]
@@ -2605,6 +2607,93 @@ fn own_first_register_roundtrip(
     assert_eq!(xml_params, cf_params);
     assert_eq!(xml_schema, cf_schema);
     assert_same_tree(&xml_export, &cf_export, &["ConfigDumpInfo.xml"]);
+}
+
+#[test]
+fn own_file_first_common_attribute_publication_xml_and_cf_both_profiles() {
+    use common_attribute_source::Mode;
+    use ibcmd_restructure::{configuration_service::inflate_complete_row, names::DbNames};
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        for (mode, ir, ar) in [
+            (Mode::Automatic, true, true),
+            (Mode::PlainIndex, false, true),
+            (Mode::Indexed, false, false),
+        ] {
+            let dir = scratch("own-first-common-attribute");
+            let source = ordinary_first_source(&dir, modern);
+            let path = source.join("Configuration.xml");
+            let mut root = fs::read(&path).unwrap();
+            let coverage = fixtures().join("../1c-fixtures/coverage");
+            let mut files = Vec::new();
+            if ir {
+                information_register_source::append(
+                    &source,
+                    &coverage,
+                    modern,
+                    &mut root,
+                    &mut files,
+                    information_register_source::Case::Plain,
+                );
+            }
+            if ar {
+                accumulation_register_source::append(
+                    &source,
+                    &coverage,
+                    modern,
+                    &mut root,
+                    &mut files,
+                    accumulation_register_source::Case::Plain,
+                );
+            }
+            common_attribute_source::append(
+                &source, &coverage, modern, &mut root, &mut files, mode,
+            );
+            fs::write(path, root).unwrap();
+            for (path, bytes) in files {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes.as_slice()).unwrap();
+            }
+            own_first_register_roundtrip(&dir, source, platform, modern, |expected, stored| {
+                let names = expected
+                    .output()
+                    .params
+                    .iter()
+                    .find(|r| r.name == "DBNames")
+                    .unwrap();
+                let names = DbNames::parse(&inflate_complete_row(&names.bytes).unwrap()).unwrap();
+                let id = uuid::Uuid::from_u128(if mode == Mode::PlainIndex {
+                    0x820001
+                } else {
+                    0x820002
+                })
+                .to_string();
+                let prefix = format!("_Fld{}", names.number_of(&id, "Fld").unwrap());
+                for table in expected.created_tables() {
+                    assert_eq!(
+                        stored.verify_table_indexes(&table.name).unwrap(),
+                        stored.rows(&table.name).unwrap().len()
+                    );
+                }
+                for family in ["_Reference", "_Document", "_InfoRg", "_AccumRg"] {
+                    if (family == "_InfoRg" && !ir) || (family == "_AccumRg" && !ar) {
+                        continue;
+                    }
+                    assert!(
+                        expected
+                            .created_tables()
+                            .iter()
+                            .filter(|table| table.name.starts_with(family)
+                                && !table.name.contains("_VT"))
+                            .any(|table| table
+                                .columns
+                                .iter()
+                                .any(|column| column.name.starts_with(&prefix))),
+                        "{platform}/{mode:?}/{family}"
+                    );
+                }
+            });
+        }
+    }
 }
 
 #[test]
