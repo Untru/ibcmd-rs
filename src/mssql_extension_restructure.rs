@@ -3698,6 +3698,23 @@ mod tests {
     }
 
     #[test]
+    fn first_extension_namespace_refuses_unclassified_ledger_identity() {
+        let steps = [NameStep::Allocate(NameRequest {
+            uuid: Uuid::from_u128(4).to_string(),
+            kind: "Reference".into(),
+        })];
+        for name in [
+            "DBNames-Ext-",
+            "DBNames-Ext-NamedLedger",
+            "DBNames-Ext-00000000-0000-0000-0000-000000000000",
+        ] {
+            let mut state = first_namespace_state();
+            state.params[2].name = name.into();
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+        }
+    }
+
+    #[test]
     fn childless_adoption_publishes_only_the_identity_map_without_allocating_names() {
         let change = ChildlessAdoption {
             adopted: Uuid::from_u128(1),

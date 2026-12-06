@@ -1003,6 +1003,54 @@ mod tests {
     }
 
     #[test]
+    fn fresh_namespace_refuses_ambiguous_retained_mapping_identities() {
+        use crate::names::NameEntry;
+        let mapped = "bbbbbbbb-0000-4000-8000-000000000001";
+        let other = "cccccccc-0000-4000-8000-000000000001";
+        let entry = |uuid: &str, kind: &str, number| NameEntry {
+            uuid: uuid.into(),
+            kind: kind.into(),
+            number,
+        };
+        let request = fresh_namespace_request(UUID, "Reference");
+        for entries in [
+            vec![
+                entry(mapped, "Fld", 5),
+                entry(&mapped.to_ascii_uppercase(), "Fld", 6),
+            ],
+            vec![entry(mapped, "Fld", 5), entry(other, "fld", 5)],
+            vec![entry("invalid-uuid", "Fld", 5)],
+        ] {
+            let bad = DbNames { max: 10, entries };
+            for (main, system, neighbors) in [
+                (bad.clone(), names(20), vec![]),
+                (names(20), bad.clone(), vec![]),
+                (names(20), names(30), vec![bad.clone()]),
+            ] {
+                assert!(
+                    allocate_new_extension_names(
+                        &main,
+                        &system,
+                        &neighbors,
+                        std::slice::from_ref(&request)
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let valid = DbNames {
+            max: 10,
+            entries: vec![
+                entry(mapped, "Reference", 5),
+                entry(mapped, "Fld", 6),
+                entry(other, "VT", 5),
+                entry("00000000-0000-0000-0000-000000000000", "Service", 7),
+            ],
+        };
+        assert!(allocate_new_extension_names(&valid, &names(20), &[], &[request]).is_ok());
+    }
+
+    #[test]
     fn fresh_namespace_preserves_ledgers_and_allocates_above_every_counter() {
         let main = names(60);
         let mut system = names(30);
