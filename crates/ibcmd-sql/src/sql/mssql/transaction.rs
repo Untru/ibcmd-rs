@@ -3,7 +3,7 @@ use super::{TdsConnection, TdsPool, split_batches, sql_row};
 use crate::sql::{
     CommitOutcomeUnknown, ScriptVariables, SqlCommitReceipt, SqlParam, SqlRow, SqlSession,
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 
 impl SqlSession for TdsConnection {
     fn read_rows(
