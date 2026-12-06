@@ -928,9 +928,15 @@ pub fn push_subtable(table: &mut Brace, subtable: Brace) -> Result<()> {
 // ---------------------------------------------------------------------------
 // The SQL a table stands for.
 
-/// A SQL Server column type of the model.
+/// A storage type before backend-specific SQL rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqlType {
+    /// Logical `L`, lowered to binary(1) on SQL Server and boolean on PostgreSQL.
+    Boolean,
+    /// A typed reference or a tabular section's owner reference.
+    Reference,
+    /// The tabular section's implicit `_KeyField`.
+    TableKey,
     Binary(u32),
     VarBinary(u32),
     VarBinaryMax,
@@ -944,10 +950,42 @@ pub enum SqlType {
     Timestamp,
 }
 
+#[cfg(test)]
+mod backend_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_boolean_keeps_its_identity_before_backend_lowering() {
+        let logical = sql_type(&TypeEntry::new("L", 0, 0, "", 0)).unwrap();
+        let binary = sql_type(&TypeEntry::new("B", 1, 0, "", 0)).unwrap();
+        assert_ne!(
+            logical, binary,
+            "PostgreSQL stores L as boolean and B as bytea"
+        );
+        assert_eq!(logical.ddl(), "binary(1)");
+        assert_eq!(binary.ddl(), "binary(1)");
+    }
+}
+
 impl SqlType {
+    /// Lower logical storage roles to the SQL Server physical type. Keeping
+    /// this conversion explicit lets physical-schema checks reuse one rule
+    /// for binary columns without losing the source role in the plan.
+    pub fn mssql_storage_type(&self) -> Self {
+        match self {
+            Self::Boolean => Self::Binary(1),
+            Self::Reference => Self::Binary(16),
+            Self::TableKey => Self::Binary(4),
+            other => other.clone(),
+        }
+    }
+
     /// As the platform's DDL spells it (`numeric(7, 0)`).
     pub fn ddl(&self) -> String {
         match self {
+            Self::Boolean => "binary(1)".to_owned(),
+            Self::Reference => "binary(16)".to_owned(),
+            Self::TableKey => "binary(4)".to_owned(),
             Self::Binary(n) => format!("binary({n})"),
             Self::VarBinary(n) => format!("varbinary({n})"),
             Self::VarBinaryMax => "varbinary(max)".to_owned(),
@@ -1032,7 +1070,7 @@ pub fn sql_type(entry: &TypeEntry) -> Result<SqlType> {
                 SqlType::Binary(a as u32)
             }
         }
-        "L" => SqlType::Binary(1),
+        "L" => SqlType::Boolean,
         "N" => match entry.six {
             Some(1 | 2) if entry.b == 0 => {
                 if a <= 10 {
@@ -1106,7 +1144,11 @@ pub fn field_columns(field: &FieldEntry) -> Result<Vec<Column>> {
                 }
                 columns.push(column(
                     format!("{base}{}", if multi { "_RRRef" } else { "RRef" }),
-                    SqlType::Binary(16),
+                    if entry.reference.is_empty() {
+                        SqlType::Binary(16)
+                    } else {
+                        SqlType::Reference
+                    },
                     false,
                 ));
             }
@@ -1124,13 +1166,13 @@ pub fn table_columns(table: &TableView<'_>, owner: Option<&TableView<'_>>) -> Re
     if let Some(owner) = owner {
         columns.push(Column::plain(
             format!("_{}_IDRRef", owner.name()),
-            SqlType::Binary(16),
+            SqlType::Reference,
             false,
         ));
         columns.extend(separator_columns(owner, &owner.separators_b()?)?);
         columns.push(Column::plain(
             "_KeyField".to_owned(),
-            SqlType::Binary(4),
+            SqlType::TableKey,
             false,
         ));
     }

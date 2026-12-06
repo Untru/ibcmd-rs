@@ -282,7 +282,8 @@ fn column_matches(
     scale: i64,
     nullable: i64,
 ) -> bool {
-    let type_ok = match &column.sql_type {
+    let type_ok = match &column.sql_type.mssql_storage_type() {
+        SqlType::Boolean | SqlType::Reference | SqlType::TableKey => false,
         SqlType::Binary(n) => type_name == "binary" && max_length == i64::from(*n),
         SqlType::VarBinary(n) => type_name == "varbinary" && max_length == i64::from(*n),
         SqlType::VarBinaryMax => type_name == "varbinary" && max_length == -1,

@@ -1041,7 +1041,8 @@ impl ServiceScope {
             let physical = crate::restructure::schema::field_columns(field)?;
             if field.name.starts_with(ScopeLayout::USE_PREFIX) {
                 if physical.len() != 1
-                    || physical[0].sql_type != crate::restructure::schema::SqlType::Binary(1)
+                    || physical[0].sql_type.mssql_storage_type()
+                        != crate::restructure::schema::SqlType::Binary(1)
                     || physical[0].nullable
                 {
                     bail!("unmodeled extension data-separation use flag");

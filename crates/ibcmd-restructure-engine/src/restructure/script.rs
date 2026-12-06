@@ -45,6 +45,9 @@ fn assert_that(sql: &mut String, failing: &str, code: u32, message: &str) {
 /// length only for the types that have one, precision and scale only for the types that have them).
 fn column_signature(column: &Column) -> String {
     let (type_name, max_length, precision, scale) = match &column.sql_type {
+        SqlType::Boolean => ("binary", 1, 0, 0),
+        SqlType::Reference => ("binary", 16, 0, 0),
+        SqlType::TableKey => ("binary", 4, 0, 0),
         SqlType::Binary(n) => ("binary", i64::from(*n), 0, 0),
         SqlType::VarBinary(n) => ("varbinary", i64::from(*n), 0, 0),
         SqlType::VarBinaryMax => ("varbinary", -1, 0, 0),
