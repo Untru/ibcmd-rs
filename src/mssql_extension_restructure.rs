@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use ibcmd_core::storage::StorageImage;
 use ibcmd_restructure::extension::{
     NameRequest, NameStep, SchemaPlan, TableChange, allocate_extension_names,
+    allocate_new_extension_names,
 };
 use ibcmd_restructure::extension_routing::{
     CatalogRegistrationService, IdentityMap, ObjectDeltaContext,
@@ -1332,6 +1333,41 @@ fn param<'a>(s: &'a ExtensionRestructureState, name: &str) -> Result<&'a Param> 
     }
     Ok(v[0])
 }
+
+/// A first physical namespace requires the full retained ledger, rather than
+/// trusting the high-water marks of names whose mappings were not admitted.
+fn allocate_fresh_namespace(
+    state: &ExtensionRestructureState,
+    steps: &[NameStep],
+) -> Result<(DbNames, DbNames)> {
+    let parse = |name: &str| -> Result<DbNames> {
+        let row = param(state, name)?;
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(&row.data)?;
+        DbNames::parse_strict(&plain)
+    };
+    let main = parse("DBNames")?;
+    let system = parse("DBNames-Ext-1")?;
+    let mut seen = BTreeSet::new();
+    let mut other = Vec::new();
+    for row in &state.params {
+        let name = row.name.as_str();
+        let folded = name.trim_end_matches(' ').to_ascii_lowercase();
+        if folded != "dbnames" && !folded.starts_with("dbnames-ext-") {
+            continue;
+        }
+        anyhow::ensure!(
+            name.trim_end_matches(' ') == name
+                && seen.insert(folded)
+                && (name == "DBNames" || name.starts_with("DBNames-Ext-")),
+            "ambiguous DBNames census row: {name}"
+        );
+        if name != "DBNames" && name != "DBNames-Ext-1" {
+            other.try_reserve(1)?;
+            other.push(parse(name)?);
+        }
+    }
+    allocate_new_extension_names(&main, &system, &other, steps)
+}
 fn digest(b: &[u8]) -> String {
     hex_upper(&Sha256::digest(b))
 }
@@ -2502,13 +2538,17 @@ fn plan_with_main_context(
         }
     };
     let system_names = DbNames::parse_row(&system.data)?;
-    let all = s
-        .params
-        .iter()
-        .filter(|p| p.name == "DBNames" || p.name.starts_with("DBNames-Ext-"))
-        .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
-        .collect::<Result<Vec<_>>>()?;
-    let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
+    let (new_names, new_system) = if target.is_some() {
+        let all = s
+            .params
+            .iter()
+            .filter(|p| p.name == "DBNames" || p.name.starts_with("DBNames-Ext-"))
+            .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
+            .collect::<Result<Vec<_>>>()?;
+        allocate_extension_names(&names, &system_names, &all, &steps)?
+    } else {
+        allocate_fresh_namespace(s, &steps)?
+    };
     let field_routes = if transition.adopted_fields.is_empty() {
         Vec::new()
     } else {
@@ -3569,18 +3609,8 @@ mod tests {
     #[test]
     fn first_extension_namespace_uses_the_shared_counter_and_guards_both_inserts() {
         let id = Uuid::from_u128(4).to_string();
-        let names = DbNames {
-            max: 0,
-            entries: vec![],
-        };
-        let system = DbNames {
-            max: 70,
-            entries: vec![],
-        };
-        let (allocated, _system) = allocate_extension_names(
-            &names,
-            &system,
-            &[50, 80],
+        let (allocated, system) = allocate_fresh_namespace(
+            &first_namespace_state(),
             &[NameStep::Allocate(NameRequest {
                 uuid: id.clone(),
                 kind: "Reference".into(),
@@ -3588,6 +3618,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(allocated.number_of(&id, "Reference"), Some(81));
+        assert_eq!(system.max, 70);
         let payload = allocated.to_row().unwrap();
         let version = version_row(&Uuid::from_u128(5).to_string());
         let mut sql = String::new();
@@ -3603,6 +3634,67 @@ mod tests {
         );
         assert!(sql.contains(&hex_upper(&payload)));
         assert!(sql.contains(&hex_upper(&version)));
+    }
+
+    fn first_namespace_state() -> ExtensionRestructureState {
+        let names_param = |name: &str, max| {
+            let data = DbNames {
+                max,
+                entries: vec![],
+            }
+            .to_row()
+            .unwrap();
+            Param {
+                name: name.into(),
+                size: data.len() as i64,
+                part: 0,
+                data,
+            }
+        };
+        ExtensionRestructureState {
+            params: vec![
+                names_param("DBNames", 50),
+                names_param("DBNames-Ext-1", 70),
+                names_param("DBNames-Ext-11111111-0000-4000-8000-000000000001", 80),
+            ],
+            schemas: vec![],
+            services: vec![],
+        }
+    }
+
+    #[test]
+    fn first_extension_namespace_refuses_incomplete_or_corrupt_census() {
+        let steps = [NameStep::Allocate(NameRequest {
+            uuid: Uuid::from_u128(4).to_string(),
+            kind: "Reference".into(),
+        })];
+        for index in 0..3 {
+            let mut state = first_namespace_state();
+            state.params.push(state.params[index].clone());
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+            let mut state = first_namespace_state();
+            state.params[index].part = 1;
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+            let mut state = first_namespace_state();
+            state.params[index].size += 1;
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+            let mut state = first_namespace_state();
+            state.params[index].name.make_ascii_lowercase();
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+            let mut state = first_namespace_state();
+            state.params[index].data.push(0);
+            state.params[index].size += 1;
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+            let mut state = first_namespace_state();
+            state.params[index].data = ibcmd_restructure::names::deflate(b"{50,{0}").unwrap();
+            state.params[index].size = state.params[index].data.len() as i64;
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+        }
+        for missing in [0, 1] {
+            let mut state = first_namespace_state();
+            state.params.remove(missing);
+            assert!(allocate_fresh_namespace(&state, &steps).is_err());
+        }
     }
 
     #[test]

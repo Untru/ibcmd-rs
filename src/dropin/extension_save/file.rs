@@ -53,7 +53,7 @@ pub(super) fn capture_bundle(
     Ok(())
 }
 
-fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
+pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
     require_settled(db)?;
     let mut entries = Vec::new();
     for row in db.extension_registry_inventory_source()? {
@@ -182,7 +182,7 @@ pub(in crate::dropin) fn capture_graph(
     read_file_archive(db, &headers, root, requested)
 }
 
-fn read_file_archive(
+pub(in crate::dropin) fn read_file_archive(
     db: &mut impl HeldFileRead,
     headers: &[ibcmd_filedb::ConfigRow],
     root: CasHash,

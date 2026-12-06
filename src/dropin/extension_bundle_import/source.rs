@@ -141,7 +141,7 @@ impl SourceBundle {
     }
 }
 
-pub(super) struct SourceCfe {
+pub(in crate::dropin) struct SourceCfe {
     pub(super) path: PathBuf,
     _parent: File,
     identity: FileIdentity,
@@ -189,7 +189,7 @@ fn digest(file: &mut File) -> Result<([u8; 32], u64)> {
 }
 
 impl SourceCfe {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(in crate::dropin) fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = open_parent_guard(path.parent().context("CFE source parent absent")?)?;
         let mut file = open_cfe(&path)?;
@@ -207,7 +207,7 @@ impl SourceCfe {
         Ok(source)
     }
 
-    pub(super) fn verify(&mut self) -> Result<()> {
+    pub(in crate::dropin) fn verify(&mut self) -> Result<()> {
         ensure!(
             file_identity(&open_parent_guard(
                 self.path.parent().context("CFE source parent absent")?
@@ -227,6 +227,13 @@ impl SourceCfe {
     }
 
     pub(super) fn decode(&mut self) -> Result<Archive> {
+        self.decode_requested(None)
+    }
+
+    pub(in crate::dropin) fn decode_requested(
+        &mut self,
+        requested: Option<Version>,
+    ) -> Result<Archive> {
         // Decode a bound byte snapshot; an input writer cannot supply a
         // transient different archive and restore the original preimage later.
         self.verify()?;
@@ -265,6 +272,9 @@ impl SourceCfe {
         );
         let (_, _, entries) = archive.into_parts();
         self.verify()?;
-        Archive::admit(entries.into_iter().map(|entry| entry.into_parts()))
+        Archive::admit_requested(
+            entries.into_iter().map(|entry| entry.into_parts()),
+            requested,
+        )
     }
 }
