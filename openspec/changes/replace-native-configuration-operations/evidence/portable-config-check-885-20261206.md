@@ -23,6 +23,18 @@ CF errors on `80db0781f`; use the full integration gate to certify their
 correction. The policy baseline changed only by adding an empty record
 for the new checker module; no existing allowances changed.
 
+Both-profile nil-owner graph regression on `547556884` was RED despite
+matching nil service/descriptor identities. The corrected integrated
+`fdb8d5ff4` passed the entire parallel dump library suite: 1,411 passed,
+one explicitly ignored. The former test-only race involved legacy
+global offline overlays outside the shared engine lock and a synthetic PG
+listener waiting indefinitely when a competing reader refused before
+connecting. The correction uses shared test serialization and a bounded
+fixture shutdown without changing the production validator. The subsequent
+CLI unit test reproduced a malformed-option result for the native extension
+selector; the measured option registry is restored so a known, still
+unsupported extension selector is expressly refused.
+
 No native executable, real PostgreSQL or real MSSQL was invoked here.
 SQL coverage is synthetic, not live acceptance. Metadata check does not
 compile BSL or audit the physical application schema. Extension/managed
