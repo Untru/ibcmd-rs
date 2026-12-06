@@ -332,7 +332,44 @@ pub(super) struct ModelIndexReport {
 pub(super) struct ModelExport {
     context: ExportContext,
     plan: ModelPlan,
+    source_directories: HashMap<String, PathBuf>,
     pub(super) report: ModelIndexReport,
+}
+
+/// The metadata root and owner graph already establish every path boundary.
+/// A logical name can itself contain dots, so splitting its display form on
+/// dots loses valid names and can even mistake a name for an owner kind.
+fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> HashMap<String, PathBuf> {
+    let mut paths = HashMap::with_capacity(plan.kinds.len() + plan.owned.len());
+    for (id, kind) in &plan.kinds {
+        if let (Some(folder), Some(full)) = (kind_folder(kind), names.name(id))
+            && let Some(name) = full.strip_prefix(&format!("{kind}."))
+            && !name.is_empty()
+        {
+            paths.insert(
+                id.clone(),
+                PathBuf::from(folder).join(sanitize_source_path_segment(name)),
+            );
+        }
+    }
+    // The plan explicitly orders owners before the descriptors they own.
+    for (owner, kind, id) in &plan.owned {
+        if paths.contains_key(id) {
+            continue;
+        }
+        if let (Some(parent), Some(folder), Some(parent_name), Some(full)) = (
+            paths.get(owner),
+            kind_folder(kind),
+            names.name(owner),
+            names.name(id),
+        ) && let Some(name) = full.strip_prefix(&format!("{parent_name}.{kind}."))
+            && !name.is_empty()
+        {
+            let path = parent.join(folder).join(sanitize_source_path_segment(name));
+            paths.insert(id.clone(), path);
+        }
+    }
+    paths
 }
 
 impl ModelExport {
@@ -531,6 +568,7 @@ impl ModelExport {
         report.names = names;
         report.types = types;
         report.predefined = predefined;
+        let source_directories = descriptor_directories(&plan, &index);
         Ok(Self {
             context: ExportContext {
                 names: index,
@@ -538,6 +576,7 @@ impl ModelExport {
                 compat: plan.compat,
             },
             plan,
+            source_directories,
             report,
         })
     }
@@ -606,17 +645,9 @@ impl ModelExport {
         if kind == "Configuration" {
             return Some(PathBuf::from("Configuration.xml"));
         }
-        let full_name = self.context.names.name(file_name)?;
-        let parts = full_name.split('.').collect::<Vec<_>>();
-        if parts.len() < 2 || parts.len() % 2 != 0 {
-            return None;
-        }
-        let mut path = PathBuf::new();
-        for pair in parts.chunks(2) {
-            path.push(kind_folder(pair[0])?);
-            path.push(sanitize_source_path_segment(pair[1]));
-        }
-        Some(path.with_extension("xml"))
+        let mut path = self.source_directories.get(file_name)?.clone();
+        path.as_mut_os_string().push(".xml");
+        Some(path)
     }
 
     /// One line on stderr: what the index holds and where it came from.
@@ -1106,6 +1137,7 @@ mod tests {
             owned: vec![(catalog.into(), "Form", form.into())],
             owned_kinds: HashMap::from([(form.into(), "Form")]),
         };
+        let source_directories = descriptor_directories(&plan, &names);
         let export = ModelExport {
             context: ExportContext {
                 names,
@@ -1113,6 +1145,7 @@ mod tests {
                 compat: Compat(8, 3, 27),
             },
             plan,
+            source_directories,
             report: ModelIndexReport::default(),
         };
         assert_eq!(
