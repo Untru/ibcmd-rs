@@ -55,6 +55,46 @@ fn staged_tiny() -> Scratch {
 // independently of any configuration compatibility mode.
 const FIXTURE_PROFILE: BootstrapProfile = BootstrapProfile::Platform85;
 
+fn stage_existing_module(scratch: &Scratch) -> Vec<ConfigRow> {
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    let mut stage = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let module = stage
+        .iter_mut()
+        .find(|row| row.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+        .unwrap();
+    let text =
+        String::from_utf8(ibcmd_module_blob::unpack_module_blob_text(&module.binary).unwrap())
+            .unwrap();
+    let edited = text.replace("Возврат 42;", "Возврат 43;");
+    assert_ne!(text, edited);
+    module.binary =
+        ibcmd_module_blob::pack_module_blob_bytes(edited.as_bytes(), Some(&module.binary), None)
+            .unwrap()
+            .blob;
+    module.data_size = module.binary.len() as u64;
+    module.modified = Timestamp::new(2026, 12, 2, 1, 2, 3).unwrap();
+    let versions = stage
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    versions.binary = ibcmd_module_blob::patch_versions_blob_bytes(
+        &versions.binary,
+        &["6d1c2a0e-1cd0-4f00-9a00-000000000001.0".into()],
+        false,
+    )
+    .unwrap()
+    .blob;
+    versions.data_size = versions.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    stage
+}
+
 fn refusal_preserves_file(
     scratch: &Scratch,
     reason: &str,
@@ -68,6 +108,229 @@ fn refusal_preserves_file(
     assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
     assert_eq!(fs::read(backup).unwrap(), b"prior backup");
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
+}
+
+#[test]
+fn existing_module_plan_refuses_stale_backend_context_even_with_same_semantic_source() {
+    use ibcmd_config_apply::{file_apply, portable::plan_change};
+    use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};
+    let scratch = staged_tiny();
+    stage_existing_module(&scratch);
+    let (context, semantic) = {
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let source = file::read(&mut session).unwrap();
+        (
+            file_apply::read_change_context(&mut session, &source, FIXTURE_PROFILE).unwrap(),
+            source.configuration.fingerprint().unwrap(),
+        )
+    };
+    let control = TableDefinition {
+        name: "CONTEXTCONTROL".into(),
+        fields: vec![Field {
+            name: "ID".into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length: 16,
+            precision: 0,
+            case_insensitive: false,
+        }],
+        indexes: vec![],
+    };
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &control,
+            rows: &[vec![Cell::Binary(vec![17; 16])]],
+        }])
+        .unwrap();
+    refusal_preserves_file(&scratch, "context", || {
+        let mut session = open_for_write(&scratch.0)?;
+        let fresh = file::read(&mut session)?;
+        assert_eq!(fresh.configuration.fingerprint()?, semantic);
+        let plan = plan_change(
+            &fresh.configuration,
+            &context,
+            &StoredTimestamp::File(Timestamp::now_local()?.0),
+        )?;
+        file_apply::apply_plan(session, &fresh, &plan)
+    });
+}
+
+#[test]
+fn existing_module_refuses_registration_and_incomplete_or_unclassified_stage() {
+    use ibcmd_config_apply::{file_apply, restructure::names::DbNames};
+    for case in [
+        "registration",
+        "framing",
+        "inventory",
+        "metadata",
+        "extension",
+        "unfinished",
+        "dynamic",
+        "removed",
+        "missing",
+        "unchanged-version",
+    ] {
+        let scratch = staged_tiny();
+        let mut stage = stage_existing_module(&scratch);
+        let reason = match case {
+            "registration" => {
+                let mut params = FileDb::open(&scratch.0)
+                    .unwrap()
+                    .config_rows("PARAMS")
+                    .unwrap();
+                let book = params
+                    .iter_mut()
+                    .find(|row| row.file_name == "DBNames")
+                    .unwrap();
+                let mut names = DbNames::parse_row(&book.binary).unwrap();
+                names
+                    .append(
+                        "e28db98c-7f8d-451c-a255-3ad765829cb6",
+                        "Node",
+                        names.max + 1,
+                    )
+                    .unwrap();
+                book.binary = names.to_row().unwrap();
+                book.data_size = book.binary.len() as u64;
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("PARAMS", &params)
+                    .unwrap();
+                "registration"
+            }
+            "framing" => {
+                let module = stage
+                    .iter_mut()
+                    .find(|row| row.file_name.ends_with(".0"))
+                    .unwrap();
+                module.binary = vec![42];
+                module.data_size = 1;
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "framing"
+            }
+            "inventory" => {
+                let mut other = stage[0].clone();
+                other.file_name = "unclassified-stage".into();
+                stage.push(other);
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "unclassified"
+            }
+            "metadata" => {
+                let descriptor = stage
+                    .iter_mut()
+                    .find(|row| row.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001")
+                    .unwrap();
+                let mut plain = ibcmd_restructure::configuration_service::inflate_complete_row(
+                    &descriptor.binary,
+                )
+                .unwrap();
+                plain.push(b' ');
+                descriptor.binary = ibcmd_restructure::names::deflate(&plain).unwrap();
+                descriptor.data_size = descriptor.binary.len() as u64;
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "metadata descriptor"
+            }
+            "extension" => {
+                let mut other = stage[0].clone();
+                other.file_name = "inert-unknown-extension-stage".into();
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGCASSAVE", &[other])
+                    .unwrap();
+                "unresolved"
+            }
+            "unfinished" => {
+                let mut other = stage[0].clone();
+                other.file_name = "6d1c2a0e-1cd0-4f00-9a00-000000000001.new".into();
+                stage.push(other);
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "unfinished"
+            }
+            "dynamic" => {
+                let mut params = FileDb::open(&scratch.0)
+                    .unwrap()
+                    .config_rows("PARAMS")
+                    .unwrap();
+                let mut other = params[0].clone();
+                // An unclassified incomplete alias, kept within the native
+                // File key width so the intended apply guard is reached.
+                other.file_name = "cache_dynupdate_x".into();
+                params.push(other);
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("PARAMS", &params)
+                    .unwrap();
+                "dynamic-generation"
+            }
+            "removed" => {
+                let mut other = stage[0].clone();
+                other.file_name = "deleted".into();
+                other.binary = ibcmd_restructure::names::deflate(b"1,\"ordinary\",0").unwrap();
+                other.data_size = other.binary.len() as u64;
+                stage.push(other);
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "deleted"
+            }
+            "missing" => {
+                let mut active = FileDb::open(&scratch.0)
+                    .unwrap()
+                    .config_rows("CONFIG")
+                    .unwrap();
+                active.retain(|row| row.file_name != "6d1c2a0e-1cd0-4f00-9a00-000000000001.0");
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIG", &active)
+                    .unwrap();
+                "no complete physical row"
+            }
+            "unchanged-version" => {
+                let active = FileDb::open(&scratch.0)
+                    .unwrap()
+                    .config_rows("CONFIG")
+                    .unwrap();
+                let old = active
+                    .iter()
+                    .find(|row| row.file_name == "versions")
+                    .unwrap();
+                let pending = stage
+                    .iter_mut()
+                    .find(|row| row.file_name == "versions")
+                    .unwrap();
+                // Advance only the configuration generation; a changed body
+                // without its own new version identity is inconsistent.
+                pending.binary =
+                    ibcmd_module_blob::patch_versions_blob_bytes(&old.binary, &[], false)
+                        .unwrap()
+                        .blob;
+                pending.data_size = pending.binary.len() as u64;
+                open_for_write(&scratch.0)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                "no new version identity"
+            }
+            _ => unreachable!(),
+        };
+        refusal_preserves_file(&scratch, reason, || {
+            file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        });
+    }
 }
 
 #[test]
