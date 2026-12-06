@@ -263,6 +263,47 @@ fn ordinary_module(blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
+impl Provider<'_, '_> {
+    fn validate_template_body(&self, name: &str, owner: &str, suffix: &str) -> Result<()> {
+        // The caller binds the declared root owner; the shared apply
+        // checker independently resolves it in its complete graph. Never
+        // use byte equality alone to admit a physically staged Template.
+        ensure!(
+            self.staged.contains(owner) && self.old.same_bytes(self.staged, owner),
+            "selected CommonTemplate requires its exact retained descriptor"
+        );
+        let descriptor = self
+            .old
+            .stored(owner)
+            .context("missing retained CommonTemplate descriptor")?;
+        let kind =
+            retained_scalar_template_kind(self.profile, self.compatibility, owner, &descriptor)?;
+        let previous = self
+            .old
+            .stored(name)
+            .context("existing CommonTemplate route has no prior body")?;
+        let next = self
+            .staged
+            .stored(name)
+            .context("staged CommonTemplate body vanished")?;
+        validate_retained_scalar_template_body(kind, suffix, &previous)
+            .context("invalid retained CommonTemplate body")?;
+        validate_retained_scalar_template_body(kind, suffix, &next)
+            .context("invalid staged CommonTemplate body")?;
+        ensure!(
+            self.template_owners
+                .borrow_mut()
+                .insert(owner.to_owned(), name.to_owned())
+                .is_none(),
+            "duplicate scalar template body role"
+        );
+        if !self.old.same_bytes(self.staged, name) {
+            self.changed.borrow_mut().insert(name.to_owned());
+        }
+        Ok(())
+    }
+}
+
 impl RowProvider for Provider<'_, '_> {
     fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
         Ok(self.old.selected(names))
@@ -271,49 +312,20 @@ impl RowProvider for Provider<'_, '_> {
         Ok(self.staged.selected(names))
     }
     fn validate_copy_body(&self, name: &str, owner_kind: &str, suffix: &str) -> Result<()> {
-        if self.old.same_bytes(self.staged, name) {
-            return Ok(());
-        }
         if owner_kind == COMMON_TEMPLATE_KIND {
             let RowName::Body { owner, .. } = parse_row_name(name) else {
                 anyhow::bail!("invalid CommonTemplate body identity");
             };
-            // The shared apply-check resolved this owner through the complete
-            // root graph. Re-save exactly its unchanged physical descriptor.
-            ensure!(
-                self.staged.contains(owner) && self.old.same_bytes(self.staged, owner),
-                "selected CommonTemplate requires its exact retained descriptor"
-            );
-            let descriptor = self
-                .old
-                .stored(owner)
-                .context("missing retained CommonTemplate descriptor")?;
-            let kind = retained_scalar_template_kind(
-                self.profile,
-                self.compatibility,
-                owner,
-                &descriptor,
-            )?;
-            let previous = self
-                .old
-                .stored(name)
-                .context("existing CommonTemplate route has no prior body")?;
-            let next = self
-                .staged
-                .stored(name)
-                .context("staged CommonTemplate body vanished")?;
-            validate_retained_scalar_template_body(kind, suffix, &previous)
-                .context("invalid retained CommonTemplate body")?;
-            validate_retained_scalar_template_body(kind, suffix, &next)
-                .context("invalid staged CommonTemplate body")?;
             ensure!(
                 self.template_owners
-                    .borrow_mut()
-                    .insert(owner.to_owned(), name.to_owned())
-                    .is_none(),
-                "duplicate scalar template body role"
+                    .borrow()
+                    .get(owner)
+                    .is_some_and(|bound| bound == name),
+                "CommonTemplate copy is not bound to its declared root owner and typed body"
             );
-            self.changed.borrow_mut().insert(name.to_owned());
+            return Ok(());
+        }
+        if self.old.same_bytes(self.staged, name) {
             return Ok(());
         }
         ensure!(
@@ -403,6 +415,32 @@ pub(super) fn check_change(
         )?
         .compatibility,
     };
+    // Classify every physically staged body of a declared CommonTemplate
+    // before the generic comparator can regard identical unknown roles as
+    // harmless. This also refuses an otherwise unclassified extra suffix.
+    let root_owner = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
+        .configuration_uuid;
+    let root = ibcmd_restructure::brace::parse_row_strict(
+        inputs
+            .old_descriptors
+            .get(&root_owner)
+            .context("missing active root descriptor")?,
+    )?;
+    let templates: BTreeSet<_> = configuration_service_facts(&root)?
+        .children
+        .into_iter()
+        .find_map(|(kind, ids)| (kind == COMMON_TEMPLATE_KIND).then_some(ids))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    for name in staged.names() {
+        if let RowName::Body { owner, suffix } = parse_row_name(name)
+            && templates.contains(owner)
+        {
+            provider.validate_template_body(name, owner, suffix)?;
+        }
+    }
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.needs_restructuring
@@ -414,7 +452,8 @@ pub(super) fn check_change(
     let changed = provider.changed.into_inner();
     let template_owners = provider.template_owners.into_inner();
     // Even a body considered semantically safe by the general checker is
-    // not admitted here unless its changed bytes were classified as Module.
+    // not admitted here unless its changed bytes were classified as a
+    // measured ordinary module or scalar Template.
     for name in staged.names() {
         if matches!(parse_row_name(name), RowName::Body { .. }) && !old.same_bytes(&staged, name) {
             ensure!(
@@ -454,8 +493,8 @@ pub(super) fn check_change(
             ensure!(
                 !uuid::Uuid::parse_str(before)?.is_nil()
                     && !uuid::Uuid::parse_str(after)?.is_nil()
-                    && before != after,
-                "selected scalar template owner/body version did not advance: {name}"
+                    && (!changed.contains(body) || before != after),
+                "selected scalar template owner/body version is nil or did not advance: {name}"
             );
         }
     }

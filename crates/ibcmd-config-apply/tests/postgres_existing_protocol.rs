@@ -833,6 +833,8 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
             (Scenario::Success, Some("prior")),
             (Scenario::Success, Some("next")),
             (Scenario::Success, Some("identical-bad")),
+            (Scenario::Success, Some("identical-good")),
+            (Scenario::Success, Some("unknown-suffix")),
             (Scenario::Success, Some("owner")),
             (Scenario::Success, Some("version")),
         ] {
@@ -872,6 +874,40 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                         record.data_size = bytes.len() as u64;
                     }
                 }
+                Some("identical-good") => {
+                    let bytes = before
+                        .active
+                        .iter()
+                        .find(|r| r.name == body)
+                        .unwrap()
+                        .bytes
+                        .clone();
+                    let record = before.staged.iter_mut().find(|r| r.name == body).unwrap();
+                    record.bytes = bytes;
+                    record.data_size = record.bytes.len() as u64;
+                }
+                Some("unknown-suffix") => {
+                    let mut extra = before
+                        .active
+                        .iter()
+                        .find(|r| r.name == body)
+                        .unwrap()
+                        .clone();
+                    extra.name = format!("{owner}.99");
+                    for rows in [&mut before.active, &mut before.staged] {
+                        rows.push(extra.clone());
+                        let version = rows.iter_mut().find(|r| r.name == "versions").unwrap();
+                        version.bytes =
+                            ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+                                &version.bytes,
+                                std::slice::from_ref(&extra.name),
+                                true,
+                            )
+                            .unwrap()
+                            .blob;
+                        version.data_size = version.bytes.len() as u64;
+                    }
+                }
                 Some("owner") => before.staged.retain(|r| r.name != owner),
                 Some("version") => {
                     let changed: Vec<_> = before
@@ -902,7 +938,8 @@ fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
                 }
                 _ => {}
             }
-            let successful = scenario == Scenario::Success && invalid.is_none();
+            let successful = scenario == Scenario::Success
+                && (invalid.is_none() || invalid == Some("identical-good"));
             let initial = before.clone();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(
