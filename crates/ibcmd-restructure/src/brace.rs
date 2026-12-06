@@ -5,7 +5,7 @@
 //! before a list's `}` when its last element is a list. The row starts with a
 //! UTF-8 BOM.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Brace {
@@ -92,6 +92,49 @@ pub fn serialize_row(root: &Brace) -> Vec<u8> {
     out.push('\u{feff}');
     write_node(&mut out, root, false);
     out.into_bytes()
+}
+
+/// Owned Source serialization with actual checked allocation, using the
+/// same formatter and escaping as the ordinary stored-row serializer.
+pub(crate) fn serialize_row_checked(
+    root: &Brace,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    fn size(node: &Brace, nested: bool, check: &mut dyn FnMut() -> Result<()>) -> Result<usize> {
+        check()?;
+        let add = |left: usize, right: usize| {
+            left.checked_add(right)
+                .context("serialized brace row length overflow")
+        };
+        Ok(match node {
+            Brace::Atom(value) => value.len(),
+            Brace::Str(value) => add(
+                add(value.len(), 2)?,
+                value.bytes().filter(|byte| *byte == b'"').count(),
+            )?,
+            Brace::List(items) => {
+                let mut total = add(if nested { 4 } else { 2 }, items.len().saturating_sub(1))?;
+                for item in items {
+                    total = add(total, size(item, true, check)?)?;
+                }
+                if matches!(items.last(), Some(Brace::List(_))) {
+                    total = add(total, 2)?;
+                }
+                total
+            }
+        })
+    }
+    let capacity = size(root, false, check)?
+        .checked_add('\u{feff}'.len_utf8())
+        .context("serialized brace row length overflow")?;
+    let mut out = String::new();
+    out.try_reserve_exact(capacity)
+        .context("allocate serialized brace row")?;
+    out.push('\u{feff}');
+    write_node(&mut out, root, false);
+    debug_assert_eq!(out.len(), capacity);
+    check()?;
+    Ok(out.into_bytes())
 }
 
 /// The text without BOM (for nested payloads and tests).

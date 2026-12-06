@@ -73,6 +73,14 @@ and `verify-change` / `review-change` to each integrated increment.
   read receipts, reusing the existing native output and selection contract.
   Verify synthetic both-profile routes without native tools; actual
   disposable PostgreSQL acceptance remains required.
+- [ ] 7b (#877). Apply normal checked Source accounting to the complete CF
+  database load; convert the measured native/own archived version inventories
+  to strict complete database row inventories. Verify both profiles on
+  small retained fixtures without platform tools, preservation on refusal,
+  and shared synthetic staging for SQL; retain the live acceptance gap.
+- [ ] 7c (#879). Compose own create and first apply on MSSQLServer alongside
+  File and PostgreSQL, pinning the actual target/profile and preserving the
+  creation report on refusal. Complete acceptance on disposable real SQL bases.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

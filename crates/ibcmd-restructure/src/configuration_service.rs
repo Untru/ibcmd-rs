@@ -209,6 +209,18 @@ impl ConfigurationVersions {
 
 pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
     let tree = parse_row_strict(bytes).context("configuration versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    ensure!(
+        count == pairs.len() / 2 + 1,
+        "configuration versions pair count differs from its payload"
+    );
+    Ok(ConfigurationVersions {
+        generation: uuid(generation, "configuration generation")?,
+        entries: versions_entries(pairs)?,
+    })
+}
+
+fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
     let [tag, count, header, generation, pairs @ ..] = tree
         .as_list()
         .context("configuration versions is not a list")?
@@ -227,13 +239,20 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
         pairs.len().is_multiple_of(2),
         "configuration versions ends inside a pair"
     );
-    ensure!(
-        number::<usize>(count, "versions pair count")? == pairs.len() / 2 + 1,
-        "configuration versions pair count differs from its payload"
-    );
-    let generation = uuid(generation, "configuration generation")?;
+    Ok((number(count, "versions pair count")?, generation, pairs))
+}
+
+fn versions_entries(pairs: &[Brace]) -> Result<BTreeMap<String, String>> {
+    versions_entries_checked(pairs, &mut || Ok(()))
+}
+
+fn versions_entries_checked(
+    pairs: &[Brace],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     for pair in pairs.chunks_exact(2) {
+        check()?;
         let [name, value] = pair else {
             unreachable!("exact pairs")
         };
@@ -250,10 +269,125 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
             "configuration versions contains duplicate name {name}"
         );
     }
-    Ok(ConfigurationVersions {
-        generation,
-        entries,
-    })
+    Ok(entries)
+}
+
+/// Convert only the measured complete ordinary archive inventory to the
+/// database's version map. Correctly counted native/own envelopes may include
+/// embedded service versions; the native two-pair deficit may not. Preserve
+/// counted identities, supply the measured zero identities and regenerate
+/// only the versions-row identity. Ordinary database parsing remains strict.
+pub fn convert_cf_versions_for_database(
+    bytes: &[u8],
+    archive_names: &BTreeSet<String>,
+    new_service_version: &str,
+) -> Result<Vec<u8>> {
+    convert_cf_versions_for_database_with_check(
+        bytes,
+        archive_names,
+        new_service_version,
+        &mut || Ok(()),
+    )
+}
+
+pub fn convert_cf_versions_for_database_with_check(
+    bytes: &[u8],
+    archive_names: &BTreeSet<String>,
+    new_service_version: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    use crate::{
+        brace::{NIL_UUID, serialize_row_checked},
+        service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    };
+    const EMBEDDED: [&str; 3] = [ROOT, VERSION, VERSIONS];
+    check()?;
+    let tree = parse_row_strict(bytes).context("CF versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    let mut map = ConfigurationVersions {
+        generation: uuid(generation, "configuration generation")?,
+        entries: versions_entries_checked(pairs, check)?,
+    };
+    let complete_count = pairs.len() / 2 + 1;
+    let incomplete = count != complete_count;
+    ensure!(
+        !incomplete || (count > 0 && count.checked_add(2) == Some(complete_count)),
+        "CF versions has an unclassified pair count"
+    );
+    ensure!(
+        !incomplete || EMBEDDED.iter().all(|name| !map.entries.contains_key(*name)),
+        "incomplete CF versions requires omitted embedded service entries"
+    );
+    // Reuse the exact initial inventory rule: only the three measured
+    // service entries may be absent, and listed entries must bind to rows.
+    map.validate_initial_inventory(archive_names)
+        .context("CF versions inventory differs from archived rows")?;
+    let mut physical = BTreeMap::new();
+    for name in archive_names {
+        check()?;
+        ensure!(
+            physical
+                .insert(name.to_ascii_lowercase(), name.as_str())
+                .is_none(),
+            "CF contains case-colliding row names"
+        );
+    }
+    let new_service_version = uuid(
+        &Brace::atom(new_service_version),
+        "CF versions row identity",
+    )?;
+    ensure!(
+        new_service_version != NIL_UUID
+            && new_service_version != map.generation
+            && map.entries.values().all(|old| old != &new_service_version),
+        "CF versions row identity must be fresh"
+    );
+    // The archive's serialized order, not sorted map order, determines the
+    // two identities that native load does not consume at a count deficit.
+    for pair in pairs.rchunks_exact(2).take(complete_count - count) {
+        check()?;
+        let name = pair[0].as_str().context("validated CF versions entry")?;
+        *map.entries
+            .get_mut(&name.to_ascii_lowercase())
+            .context("validated CF versions name")? = NIL_UUID.to_owned();
+    }
+    map.entries
+        .entry(ROOT.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
+    map.entries
+        .entry(VERSION.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
+    map.entries.insert(VERSIONS.to_owned(), new_service_version);
+    map.validate_exact_inventory(archive_names)?;
+    let pair_count = map
+        .entries
+        .len()
+        .checked_add(1)
+        .context("CF versions count overflow")?;
+    let field_count = pair_count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(2))
+        .context("CF versions field count overflow")?;
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(field_count)
+        .context("allocate CF versions fields")?;
+    fields.extend([
+        Brace::num(1),
+        Brace::atom(pair_count),
+        Brace::str(""),
+        Brace::atom(map.generation),
+    ]);
+    for (name, value) in map.entries {
+        check()?;
+        // Preserve the exact physical spelling so the shared case-sensitive
+        // exporter and database row inventory observe the same names.
+        fields.extend([
+            Brace::str(*physical.get(&name).context("validated CF physical row")?),
+            Brace::atom(value),
+        ]);
+    }
+    serialize_row_checked(&Brace::list(fields), check)
 }
 
 /// Inflate exactly one complete raw-DEFLATE stream. Truncated streams and
@@ -387,6 +521,125 @@ mod tests {
         let mut missing_service = names;
         missing_service.remove("root");
         assert!(parsed.validate_initial_inventory(&missing_service).is_err());
+    }
+
+    #[test]
+    fn archive_conversion_counts_serialized_pairs_and_expands_service_identities() {
+        use crate::brace::NIL_UUID;
+        const FRESH: &str = "22222222-2222-4222-8222-222222222222";
+        const OLD: &str = "33333333-3333-4333-8333-333333333333";
+        let names =
+            BTreeSet::from(["root", "version", "versions", "A", "b", "c"].map(str::to_owned));
+        let row = |count| format!(r#"{{1,{count},"",{ID},"c",{ID},"a",{OLD},"b",{ID}}}"#);
+        // Native count includes the generation pair. The two trailing pairs
+        // are unconsumed by measured native archive load, not by sorted map order.
+        let incomplete = row(2);
+        assert!(parse_versions_plain(incomplete.as_bytes()).is_err());
+        let converted =
+            convert_cf_versions_for_database(incomplete.as_bytes(), &names, FRESH).unwrap();
+        let decoded = parse_versions_plain(&converted).unwrap();
+        decoded.validate_exact_inventory(&names).unwrap();
+        assert_eq!(decoded.generation, ID);
+        assert_eq!(decoded.entries["c"], ID);
+        assert_eq!(decoded.entries["a"], NIL_UUID);
+        assert_eq!(decoded.entries["b"], NIL_UUID);
+        assert_eq!(decoded.entries["root"], NIL_UUID);
+        assert_eq!(decoded.entries["version"], NIL_UUID);
+        assert_eq!(decoded.entries["versions"], FRESH);
+        assert!(
+            std::str::from_utf8(&converted).unwrap().contains("\"A\""),
+            "retain physical spelling"
+        );
+
+        let complete = convert_cf_versions_for_database(row(4).as_bytes(), &names, FRESH).unwrap();
+        let complete = parse_versions_plain(&complete).unwrap();
+        complete.validate_exact_inventory(&names).unwrap();
+        assert_eq!(complete.entries["a"], OLD);
+        assert_eq!(complete.entries["b"], ID);
+        assert_eq!(complete.entries["c"], ID);
+        assert_eq!(complete.entries["root"], NIL_UUID);
+        assert_eq!(complete.entries["version"], NIL_UUID);
+        assert_eq!(complete.entries["versions"], FRESH);
+
+        let expanded = format!(
+            r#"{{1,7,"",{ID},"c",{ID},"a",{OLD},"b",{ID},"root",{ID},"version",{OLD},"versions",{OLD}}}"#
+        );
+        let converted =
+            convert_cf_versions_for_database(expanded.as_bytes(), &names, FRESH).unwrap();
+        let converted = parse_versions_plain(&converted).unwrap();
+        converted.validate_exact_inventory(&names).unwrap();
+        assert_eq!(converted.entries["root"], ID);
+        assert_eq!(converted.entries["version"], OLD);
+        assert_eq!(converted.entries["versions"], FRESH);
+        assert!(convert_cf_versions_for_database(expanded.as_bytes(), &names, OLD).is_err());
+
+        for bad in [
+            row(0),
+            row(1),
+            row(3),
+            row(5),
+            expanded.replace("{1,7,", "{1,5,"),
+            row(4).replace("\"b\"", "\"A\""),
+            row(4).replace("\"b\"", "\"absent\""),
+            format!("{}junk", row(4)),
+        ] {
+            assert!(
+                convert_cf_versions_for_database(bad.as_bytes(), &names, FRESH).is_err(),
+                "{bad}"
+            );
+        }
+        for changed_names in [
+            names.iter().cloned().chain(["a".into()]).collect(),
+            names.iter().cloned().chain(["extra".into()]).collect(),
+            names.iter().filter(|name| *name != "b").cloned().collect(),
+            names
+                .iter()
+                .filter(|name| *name != "versions")
+                .cloned()
+                .collect(),
+        ] {
+            assert!(
+                convert_cf_versions_for_database(row(4).as_bytes(), &changed_names, FRESH).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_conversion_is_cooperatively_checked_and_uses_exact_brace_formatting() {
+        use crate::brace::{serialize_row, serialize_row_checked};
+        let tree = Brace::list(vec![
+            Brace::str("\"ц"),
+            Brace::list(vec![Brace::num(2), Brace::list(vec![Brace::str("a")])]),
+        ]);
+        assert_eq!(
+            serialize_row_checked(&tree, &mut || Ok(())).unwrap(),
+            serialize_row(&tree)
+        );
+        let names = BTreeSet::from(["root", "version", "versions", "a"].map(str::to_owned));
+        let row = format!(r#"{{1,2,"",{ID},"a",{ID}}}"#);
+        let fresh = "22222222-2222-4222-8222-222222222222";
+        let mut calls = 0;
+        convert_cf_versions_for_database_with_check(row.as_bytes(), &names, fresh, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        for fail_at in [1, calls / 2, calls] {
+            let mut current = 0;
+            let error = convert_cf_versions_for_database_with_check(
+                row.as_bytes(),
+                &names,
+                fresh,
+                &mut || {
+                    current += 1;
+                    ensure!(current != fail_at, "controlled interruption");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(current, fail_at);
+            assert!(error.to_string().contains("controlled interruption"));
+        }
     }
     #[test]
     fn complete_deflate_framing_and_large_payload() {

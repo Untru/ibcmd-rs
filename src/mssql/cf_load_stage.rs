@@ -11,21 +11,31 @@
 //! the raw-deflate stream a `Config` row stores, which the platform keeps byte
 //! for byte through `config load`, `config apply` and `config save --db`
 //! (`tests/fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/manifest.json`,
-//! `reattested`). A row over the platform's part size is cut into parts
+//! `reattested`). Ordinary database load converts the measured archive
+//! versions envelope to its complete database inventory; script-only
+//! extraction retains the original bytes. A row over the platform's part size is cut into parts
 //! (`write_bulk_stage_rows`, `CONFIG_ROW_PART_BYTES`), each part carrying the
 //! whole row's `DataSize`, as its own import writes it. The file replaces the
 //! whole main configuration, so the apply script is the base-free stage's: it
 //! empties `ConfigSave` and inserts every row, `root`, `version` and
 //! `versions` among them.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, fs};
 
-use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::archive::decode_packed_archive;
-use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_cf::archive::decode_packed_archive_with_policy;
+use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding, encode_payload_with_policy};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
+use ibcmd_restructure::{
+    brace::{NIL_UUID, parse_row_strict},
+    configuration_service::{
+        convert_cf_versions_for_database_with_check, parse_root_plain, parse_version_plain,
+    },
+    service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+};
 use serde::Serialize;
 
 use crate::cli::MssqlLoadConfigArgs;
@@ -39,7 +49,7 @@ use super::{
 
 /// The rows a configuration's stage cannot do without; a `.cf` without them
 /// is not a configuration (an extension's `.cfe` holds `configinfo`).
-const REQUIRED_ROWS: [&str; 3] = ["root", "version", "versions"];
+const REQUIRED_ROWS: [&str; 3] = [ROOT, VERSION, VERSIONS];
 
 /// One row of the stage: a container element.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +104,15 @@ pub fn load_config_command(args: &MssqlLoadConfigArgs) -> Result<LoadConfigRepor
 /// under the reader's limits, so a damaged file is refused by element name
 /// before anything is written).
 pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
+    read_stage_rows(path, SourceOperationPolicy::Bounded, &mut || Ok(()))
+}
+
+fn read_stage_rows(
+    path: &Path,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<CfStageRow>> {
+    check()?;
     let file =
         fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let length = file
@@ -101,8 +120,14 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
         .with_context(|| format!("failed to read {}", path.display()))?
         .len();
     let limits = ResourceLimits::for_input_bytes(length);
-    let archive = decode_packed_archive(file, limits, StorageProfileId::parse("storage:cf-cli")?)
-        .map_err(|error| anyhow!("{} is not a readable .cf: {error}", path.display()))?;
+    let archive = decode_packed_archive_with_policy(
+        file,
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+        policy,
+        check,
+    )
+    .with_context(|| format!("{} could not be read as a complete .cf", path.display()))?;
     let (_, _, entries) = archive.into_parts();
     for required in REQUIRED_ROWS {
         if !entries.iter().any(|entry| entry.name() == required) {
@@ -112,14 +137,19 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
             );
         }
     }
-    let mut decoder = PayloadDecoder::new(limits);
-    let mut rows = Vec::with_capacity(entries.len());
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(entries.len())
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "CF load stage rows",
+            reason: error.to_string(),
+        })?;
     for entry in entries {
         decoder
-            .decode(PayloadEncoding::RawDeflate, entry.payload())
-            .map_err(|error| {
-                anyhow!(
-                    "element {} of {} is not one raw-deflate stream: {error}",
+            .verify_with_check(PayloadEncoding::RawDeflate, entry.payload(), check)
+            .with_context(|| {
+                format!(
+                    "element {} of {} could not be completely verified",
                     entry.name(),
                     path.display()
                 )
@@ -127,16 +157,104 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
         let (file_name, blob) = entry.into_parts();
         rows.push(CfStageRow { file_name, blob });
     }
+    check()?;
     Ok(rows)
 }
 
 /// The rows `config load` stages from the file at `path`: its elements but
 /// an archived `deleted` (a platform's `config save` of an unapplied import
 /// writes the stage's list into the file); the load stages the list for its
-/// own target instead.
+/// own target instead. This is the normal Source path, and the only boundary
+/// that expands a measured archive versions map into database identities.
 pub fn cf_load_rows(path: &Path) -> Result<Vec<CfStageRow>> {
-    let mut rows = cf_stage_rows(path)?;
+    let mut cancelled = None;
+    let result = cf_load_rows_with_check(path, &mut || {
+        crate::cancel::check().map_err(|error| {
+            let message = error.to_string();
+            cancelled = Some(error);
+            StorageBuildError::Interrupted(message)
+        })
+    });
+    match (result, cancelled) {
+        (Err(error), Some(cancelled)) => Err(anyhow::Error::new(cancelled).context(error)),
+        (result, _) => result,
+    }
+}
+
+fn cf_load_rows_with_check(
+    path: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<CfStageRow>> {
+    let mut rows = read_stage_rows(path, SourceOperationPolicy::Source, check)?;
+    let mut physical = BTreeSet::new();
+    for row in &rows {
+        check()?;
+        ensure!(
+            physical.insert(row.file_name.to_ascii_lowercase()),
+            "CF contains case-colliding row names"
+        );
+    }
+    ensure!(
+        !physical.contains("configinfo") && !physical.contains("copyinfo"),
+        "ordinary CF load requires a main configuration archive"
+    );
     rows.retain(|row| row.file_name != super::override_stage::DELETED_ROW);
+    // Root, descriptor and version bind the load to an ordinary measured
+    // main configuration, not an unrelated archive with three service names.
+    let find = |name: &str| {
+        rows.iter()
+            .find(|row| row.file_name.eq_ignore_ascii_case(name))
+            .with_context(|| format!("CF main configuration has no `{name}` row"))
+    };
+    let mut decoder =
+        PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
+    let root = decoder.decode_with_check(PayloadEncoding::RawDeflate, &find(ROOT)?.blob, check)?;
+    let root = parse_root_plain(root.bytes())?;
+    ensure!(
+        root.configuration_uuid != NIL_UUID,
+        "CF main configuration root identity is nil"
+    );
+    let descriptor = decoder.decode_with_check(
+        PayloadEncoding::RawDeflate,
+        &find(&root.configuration_uuid)?.blob,
+        check,
+    )?;
+    let descriptor =
+        parse_row_strict(descriptor.bytes()).context("CF main configuration descriptor")?;
+    let facts = crate::metadata_model::root::export::configuration_service_facts(&descriptor)
+        .context("CF main configuration descriptor ownership")?;
+    ensure!(
+        facts.uuid.eq_ignore_ascii_case(&root.configuration_uuid),
+        "CF root and configuration descriptor identity differ"
+    );
+    let version =
+        decoder.decode_with_check(PayloadEncoding::RawDeflate, &find(VERSION)?.blob, check)?;
+    parse_version_plain(version.bytes())?;
+    // All non-service names must bind to their physical archive rows. Only the
+    // archived removal marker is omitted and replaced for the destination.
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let versions = rows
+        .iter_mut()
+        .find(|row| row.file_name == VERSIONS)
+        .context("CF versions element disappeared before staging")?;
+    let limits = ResourceLimits::for_input_bytes(versions.blob.len() as u64);
+    let plain = decoder
+        .decode_with_check(PayloadEncoding::RawDeflate, &versions.blob, check)
+        .context("CF versions payload")?;
+    let converted = convert_cf_versions_for_database_with_check(
+        plain.bytes(),
+        &names,
+        &uuid::Uuid::new_v4().to_string(),
+        &mut || check().map_err(Into::into),
+    )?;
+    versions.blob = encode_payload_with_policy(
+        PayloadEncoding::RawDeflate,
+        &converted,
+        limits,
+        SourceOperationPolicy::Source,
+        check,
+    )?;
+    check()?;
     Ok(rows)
 }
 
@@ -205,7 +323,7 @@ pub struct DatabaseLoadReport {
 }
 
 /// `infobase config load <file.cf>` into SQL Server (#353): the file's
-/// elements as they are, and `deleted` naming the rows `Config` stores and
+/// packed elements with the ordinary archive versions conversion, and `deleted` naming the rows `Config` stores and
 /// the file does not, moved into `ConfigSave` by the base-free stage's
 /// scripts (it empties `ConfigSave` and inserts every row) through `sql`.
 pub fn load_into_database(
@@ -227,6 +345,7 @@ pub fn load_into_database(
         .filter(|name| !staged.contains(name.as_str()))
         .collect::<Vec<_>>();
     let deleted_blob = super::stage_deleted_row(&deleted)?;
+    crate::cancel::check()?;
     let mut bulk = rows
         .iter()
         .map(|row| BulkStageRow {
@@ -260,6 +379,7 @@ pub fn load_into_database(
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
     let before = super::storage_table_stats(sql, database, "ConfigSave")?;
+    crate::cancel::check()?;
     super::run_bulk_stage(sql, &table, &bulk, &rows_path, &prepare_path, &apply_path)?;
     let after = super::storage_table_stats(sql, database, "ConfigSave")?;
     Ok(DatabaseLoadReport {
@@ -431,5 +551,124 @@ mod tests {
         fs::write(&damaged, write_format15_to_vec(&document).unwrap()).unwrap();
         let error = cf_stage_rows(&damaged).unwrap_err().to_string();
         assert!(error.contains("element version"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_cf_source_checks_are_not_bounded_research_checks() {
+        let dir = scratch("source-policy");
+        let body = deflate(&vec![b' '; 2 * 1024 * 1024], Compression::default());
+        let document = Format15Document::new(
+            3,
+            REQUIRED_ROWS
+                .into_iter()
+                .map(|name| Format15Element::named(name, Some(body.clone())))
+                .collect(),
+        );
+        let path = dir.join("ratio.cf");
+        fs::write(&path, write_format15_to_vec(&document).unwrap()).unwrap();
+        assert!(
+            cf_stage_rows(&path)
+                .unwrap_err()
+                .chain()
+                .any(|cause| cause.to_string().contains("ratio"))
+        );
+        let rows = read_stage_rows(&path, SourceOperationPolicy::Source, &mut || Ok(())).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.blob == body));
+    }
+
+    #[test]
+    fn checked_complete_cf_load_is_interruptible_at_intake_conversion_and_finish() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+        let original = fs::read(&path).unwrap();
+        let mut calls = 0;
+        let rows = cf_load_rows_with_check(&path, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(rows.len() >= REQUIRED_ROWS.len() && calls > rows.len());
+        for fail_at in [1, calls / 2, calls] {
+            let mut current = 0;
+            let error = cf_load_rows_with_check(&path, &mut || {
+                current += 1;
+                if current == fail_at {
+                    Err(StorageBuildError::Interrupted(
+                        "controlled cancellation".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(error.chain().any(|cause| matches!(
+                cause.downcast_ref::<StorageBuildError>(),
+                Some(StorageBuildError::Interrupted(_))
+            )));
+            assert_eq!(current, fail_at);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn ordinary_cf_converted_inventory_survives_synthetic_mssql_bulk_storage() {
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_versions_plain,
+        };
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+        let original = fs::read(&path).unwrap();
+        let archived = cf_stage_rows(&path).unwrap();
+        let loaded = cf_load_rows(&path).unwrap();
+        assert_eq!(archived.len(), loaded.len());
+        for (a, b) in archived.iter().zip(&loaded) {
+            assert_eq!(a.file_name, b.file_name);
+            if a.file_name != VERSIONS {
+                assert_eq!(a.blob, b.blob);
+            }
+        }
+        let dir = scratch("converted-bulk");
+        let report =
+            write_stage_scripts(&path, &loaded, "Synthetic", &dir.join("load.sql")).unwrap();
+        assert!(!report.written_to_database);
+        let staged = read_bcp(&fs::read(report.rows_file).unwrap());
+        assert_eq!(staged.len(), loaded.len());
+        for (row, expected) in staged.iter().zip(&loaded) {
+            assert_eq!(row.0, expected.file_name);
+            assert_eq!(row.4, expected.blob);
+            assert_eq!(row.2, i64::try_from(expected.blob.len()).unwrap());
+            assert_eq!(row.3, 0);
+        }
+        let versions = staged.iter().find(|row| row.0 == VERSIONS).unwrap();
+        let inventory = parse_versions_plain(&inflate_complete_row(&versions.4).unwrap()).unwrap();
+        inventory
+            .validate_exact_inventory(&staged.iter().map(|row| row.0.clone()).collect())
+            .unwrap();
+        assert_ne!(inventory.entries[VERSIONS], NIL_UUID);
+        assert_eq!(cf_stage_rows(&path).unwrap(), archived);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn ordinary_native_archive_admission_covers_both_carrier_revisions_and_full_matrix() {
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_versions_plain,
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for relative in [
+            "external/config_compat/c10_e27/input.cf",
+            "external/choice_list_dates/input.cf",
+            "file-infobase/tiny.cf",
+            "full-matrix/configuration.cf",
+        ] {
+            let input = root.join(relative);
+            let rows = cf_load_rows(&input).unwrap_or_else(|error| panic!("{relative}: {error:#}"));
+            let map = rows.iter().find(|row| row.file_name == VERSIONS).unwrap();
+            let versions = parse_versions_plain(&inflate_complete_row(&map.blob).unwrap()).unwrap();
+            versions
+                .validate_exact_inventory(&rows.iter().map(|row| row.file_name.clone()).collect())
+                .unwrap();
+        }
     }
 }
