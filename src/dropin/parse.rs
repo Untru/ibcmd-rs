@@ -2848,6 +2848,50 @@ mod tests {
     }
 
     #[test]
+    fn existing_extension_stage_routes_admit_complete_local_inputs() {
+        for target in [
+            vec!["--db-path=local"],
+            vec![
+                "--dbms=PostgreSQL",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+            vec![
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+        ] {
+            let mut bundle = vec!["config", "import", "all-extensions"];
+            bundle.extend(target.iter().copied());
+            bundle.push("bundle");
+            let mut named = vec!["config", "load", "--extension=One"];
+            named.extend(target);
+            named.push("one.cfe");
+            assert!(
+                parse(&bundle).is_ok(),
+                "complete local bundle route is absent"
+            );
+            assert!(parse(&named).is_ok(), "named local CFE route is absent");
+        }
+    }
+
+    #[test]
+    fn existing_named_cfe_load_route_is_present() {
+        assert!(
+            parse(&[
+                "config",
+                "load",
+                "--db-path=local",
+                "--extension=One",
+                "one.cfe"
+            ])
+            .is_ok(),
+            "named local CFE route is absent"
+        );
+    }
+
+    #[test]
     fn generation_id_never_ignores_a_remote_target_selector() {
         for option in [
             "--pid=123",
