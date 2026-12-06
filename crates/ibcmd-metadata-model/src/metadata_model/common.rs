@@ -305,7 +305,10 @@ fn child_objects<'a>(
 /// ([`tree_stores_layout_8_5_1`]).
 pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
     context.platform().form_layout() >= ibcmd_platform::FormLayout::V8_5_1
-        && tree_stores_layout_8_5_1(&context.root)
+        && context.source.bound_form_layout().map_or_else(
+            || tree_stores_layout_8_5_1(&context.root),
+            |layout| layout >= ibcmd_platform::FormLayout::V8_5_1,
+        )
 }
 
 /// Whether platform 8.5 stores the configuration of the XML 2.21 tree at
@@ -867,6 +870,15 @@ pub struct StyleItem {
     pub header: Header,
     pub kind: u8,
     pub value: StyleItemValue,
+}
+
+/// A canonical StyleItem descriptor value using the measured 8.5 palette
+/// vocabulary. This fact is used by first publication's shape admission;
+/// source compilation and export behavior remain unchanged.
+pub fn style_item_uses_modern_palette(properties: &Element) -> bool {
+    properties.child("Value").is_some_and(|value| {
+        ibcmd_1c_vocab::palette::index_of_spelling(value.text.trim()).is_some()
+    })
 }
 
 impl StyleItem {

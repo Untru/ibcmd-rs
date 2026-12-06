@@ -58,6 +58,19 @@ enum TypeDefinition {
 }
 
 impl NameIndex {
+    /// Closed publication cannot choose an arbitrary UUID for a logical
+    /// name that is shared by differently owned descriptors or children.
+    pub fn validate_unique_logical_names(&self) -> Result<()> {
+        let mut seen = HashMap::new();
+        seen.try_reserve(self.names.len())?;
+        for (id, name) in &self.names {
+            anyhow::ensure!(
+                seen.insert(name.to_lowercase(), id).is_none(),
+                "ambiguous logical metadata name {name}"
+            );
+        }
+        Ok(())
+    }
     /// The reverse of the load direction's index, plus the predefined items
     /// of every `Ext/Predefined.xml` of the tree.
     pub fn from_config_index(index: &ConfigIndex) -> Self {

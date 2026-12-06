@@ -331,6 +331,11 @@ pub fn infobase_help(program: &str) -> String {
                 --db
                     Выгрузить конфигурацию базы данных
 
+                --extension=<name> | -e <name>
+                    Сохранить допущенное активное локальное расширение в CFE.
+                    Подготовленная или незавершённая стадия отклоняется;
+                    существующий CFE не заменяется, база не меняется.
+
                 <path>
                     путь к файлу конфигурации
 
@@ -359,6 +364,12 @@ pub fn infobase_help(program: &str) -> String {
                 --force | -F
                     Принимается для совместимости; не отключает проверки.
 
+            repair [--commit|--rollback] [--fix-metadata]
+                Восстановление измеренного прерванного первого применения File:
+                удаляются только доказанные пустые таблицы NG, сохраняется стадия.
+                В SQL пока только проверенный неизменяющийся settled-режим.
+                Другие прерванные состояния и расширения отклоняются.
+
             generation-id
                 Идентификатор эффективного поколения основной конфигурации
                 File/PostgreSQL/MSSQL: 40 шестнадцатеричных символов.
@@ -369,6 +380,13 @@ pub fn infobase_help(program: &str) -> String {
                 Имена объявленных разделителей основной конфигурации.
                 Только обычное активное состояние, без подготовленной стадии.
                 Не читает значения разделителей или данные пользователей.
+
+            extension list
+                Список активного реестра расширений File, PostgreSQL и MSSQLServer.
+                Не изменяет базу; подготовленный ConfigCAS не заменяет активный хеш.
+
+            extension info --name=<name>
+                Информация об одном расширении по точному имени из того же реестра.
 
 Параметры ibcmd-rs (у ibcmd их нет):
 
@@ -437,7 +455,7 @@ pub fn infobase_help(program: &str) -> String {
         параметры export --file, --archive; --base и --sync с --extension
         параметр import --out; --extension у import files и config load
         параметр apply --sqlcmd для основной конфигурации
-        параметр save --extension
+        сохранение подготовленного или незавершённого расширения
         общие параметры --pid, --remote
         режимы {modes}
 
@@ -465,7 +483,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config generation-id, config data-separation list
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config repair, config generation-id, config data-separation list, config extension list/info
 
 Привязка RAS для import/apply --extension:
 
@@ -502,12 +520,17 @@ mod tests {
             "ibcmd infobase dump",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
-            "ibcmd infobase config extension",
+            "ibcmd infobase config extension create",
+            "ibcmd infobase config extension update",
+            "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
         }
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
+        assert!(help.contains("extension info --name=<name>"));
+        assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config extension info"));
         for word in [
             "--locale=<name>",
             "--date-offset=<years>",

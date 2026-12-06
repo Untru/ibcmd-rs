@@ -2,7 +2,7 @@
 //! This module does not generate or execute a configuration apply plan.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 use crate::sql::{
@@ -324,7 +324,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, additional_relations, false, &[])
+        Self::begin_checked(connection, additional_relations, false, &[], None)
     }
 
     /// Compare the complete discovered public relation inventory under the
@@ -333,7 +333,18 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         discovered_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, &[])
+        Self::begin_checked(connection, discovered_relations, true, &[], None)
+    }
+
+    /// A read-only settled repair pre-admits the complete ordinary public
+    /// catalog before LOCK and checks those exact identities before reading
+    /// any configuration payload from the locked transaction.
+    pub(crate) fn begin_with_bound_inventory(
+        connection: &'c mut PgConnection,
+        admitted: &BTreeMap<String, u32>,
+    ) -> Result<Self> {
+        let names = admitted.keys().map(String::as_str).collect::<Vec<_>>();
+        Self::begin_checked(connection, &names, true, &[], Some(admitted))
     }
 
     /// DDL publishers need a protected catalog snapshot before observing the
@@ -343,7 +354,7 @@ impl<'c> LockedSnapshot<'c> {
         discovered_relations: &[&str],
         catalogs: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, catalogs)
+        Self::begin_checked(connection, discovered_relations, true, catalogs, None)
     }
 
     fn begin_checked(
@@ -351,6 +362,7 @@ impl<'c> LockedSnapshot<'c> {
         additional_relations: &[&str],
         full_inventory: bool,
         catalogs: &[&str],
+        admitted: Option<&BTreeMap<String, u32>>,
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -490,6 +502,15 @@ impl<'c> LockedSnapshot<'c> {
             !full_inventory || current_inventory == locked_relations,
             "PostgreSQL relation inventory changed before configuration snapshot"
         );
+        if let Some(admitted) = admitted {
+            ensure!(
+                &ordinary_public_relation_ids(
+                    rollback.connection,
+                    TransactionStatus::InTransaction
+                )? == admitted,
+                "PostgreSQL repair relation identities changed before the held read"
+            );
+        }
         crate::cancel::check()?;
         let snapshot = read(rollback.connection)?;
         snapshot.fingerprint()?;
@@ -621,6 +642,48 @@ impl<'c> LockedSnapshot<'c> {
         self.rollback.active = false;
         Ok(())
     }
+}
+
+/// No name resolution or locks against a nonordinary public relation. This
+/// is a complete local catalog census, not a list silently filtered to tables.
+pub(crate) fn ordinary_public_relation_ids(
+    connection: &mut PgConnection,
+    state: TransactionStatus,
+) -> Result<BTreeMap<String, u32>> {
+    let mut result = BTreeMap::new();
+    let mut unique = BTreeSet::new();
+    select_on(
+        connection,
+        state,
+        "SELECT c.relname::pg_catalog.text,c.oid::pg_catalog.text,(c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN('r','p','f','v','m') ORDER BY c.relname",
+        &mut |mut row| {
+            ensure!(
+                row.values.len() == 3 && row.i64(2)? == 1,
+                "nonordinary PostgreSQL repair relation"
+            );
+            let name = row.take_text(0)?;
+            let oid = row.take_text(1)?.parse::<u32>()?;
+            ensure!(
+                oid != 0 && unique.insert(oid) && result.insert(name, oid).is_none(),
+                "invalid PostgreSQL repair relation identity"
+            );
+            Ok(())
+        },
+    )?;
+    ensure!(
+        [
+            "config",
+            "configsave",
+            "params",
+            "files",
+            "dbschema",
+            "schemastorage"
+        ]
+        .iter()
+        .all(|name| result.contains_key(*name)),
+        "missing PostgreSQL repair core relation"
+    );
+    Ok(result)
 }
 
 #[cfg(test)]

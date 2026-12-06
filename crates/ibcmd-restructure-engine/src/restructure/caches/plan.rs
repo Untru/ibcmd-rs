@@ -66,6 +66,45 @@ pub fn reference_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
         .collect()
 }
 
+/// Native enumeration TypeIndex categories follow the schema-declared
+/// generated pair order: Ref, Manager, List (not reference-object slots).
+pub fn enum_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
+    anyhow::ensure!(
+        facts.kind == ibcmd_restructure::service_cache::ENUM_KIND,
+        "not an enum descriptor"
+    );
+    anyhow::ensure!(
+        facts.generated.len() == 3,
+        "unexpected enum generated type count"
+    );
+    let expected = ["Ref", "Manager", "List"];
+    let mut identities = std::collections::BTreeSet::new();
+    let mut slots = Vec::with_capacity(expected.len());
+    for (index, (generated, category)) in facts.generated.iter().zip(expected).enumerate() {
+        anyhow::ensure!(
+            generated.category == category,
+            "unexpected enum generated type order"
+        );
+        for value in [&generated.type_id, &generated.value_id] {
+            anyhow::ensure!(
+                crate::text::is_uuid_text(value),
+                "invalid enum generated type UUID spelling"
+            );
+            let id = uuid::Uuid::parse_str(value)?;
+            anyhow::ensure!(
+                !id.is_nil() && identities.insert(id),
+                "invalid or duplicate enum generated type identity"
+            );
+        }
+        slots.push(TypeSlot {
+            type_id: generated.type_id.clone(),
+            value_id: generated.value_id.clone(),
+            index: u32::try_from(index)?,
+        });
+    }
+    Ok(slots)
+}
+
 /// What a new catalog or document needs besides its own row.
 pub struct NewObject<'a> {
     /// `Catalog` or `Document`.
@@ -293,7 +332,12 @@ pub fn new_object(input: &NewObject<'_>) -> Result<Vec<CacheRow>> {
     }
     let mut section_blocks = Vec::new();
     for section in &listed.sections {
-        attribute_lines.push(section_property_line(family, &facts.name, &section.name));
+        attribute_lines.push(section_property_line(
+            family,
+            &facts.name,
+            &section.name,
+            section.line_number_length,
+        ));
         section_blocks.push(section_row_block(
             family,
             &facts.name,
@@ -384,7 +428,7 @@ pub fn section_traversal(
 }
 
 /// The `2203278d` entry of a tabular section: its own type and the type of its row.
-fn section_entry(section: &SectionFacts) -> Entry {
+pub(crate) fn section_entry(section: &SectionFacts) -> Entry {
     let [(section_type, section_value), (row_type, row_value)] = section.types.clone();
     Entry {
         object: section.uuid.clone(),
@@ -482,9 +526,21 @@ pub fn new_tabular_sections(input: &NewSections<'_>) -> Result<Vec<CacheRow>> {
             registry::add_section(&registry_text, kind, owner_uuid, &listed.sections, position)?;
         let row_lines = section_lines(member, &refs)?;
         if kind == "Catalog" {
-            model.add_tabular_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_tabular_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         } else {
-            model.add_document_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_document_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         }
     }
     let mut index = TypeIndex::parse(&cached(input.cache, rows::TYPE_INDEX)?)?;

@@ -56,7 +56,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new_with_policy};
+use ibcmd_cf::bootstrap::{
+    BootstrapCfProfile, BootstrapPublicationCustody,
+    publish_bootstrap_patch_new_guarded_with_policy, publish_bootstrap_patch_new_with_policy,
+};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::source_policy::SourceOperationPolicy;
@@ -1881,6 +1884,66 @@ pub fn write_rows_cf_with_policy(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<RowsCf> {
+    let (patch, storage_word, elements, packed_bytes) =
+        prepare_rows_container(rows, policy, check)?;
+    let profile = BootstrapCfProfile::new(
+        Revision::Format15,
+        storage_word,
+        StorageProfileId::parse(STORAGE_PROFILE)?,
+    );
+    let limits = ResourceLimits::for_input_bytes(packed_bytes);
+    let report = publish(patch, profile, output, limits, overwrite, policy, check)?;
+    Ok(RowsCf {
+        elements,
+        packed_bytes,
+        storage_word,
+        bytes_written: report.published_bytes,
+    })
+}
+
+/// Save an independently verified exact active CFE graph. Source policy and
+/// no-clobber publication are fixed for this route, never inferred from CF.
+#[doc(hidden)]
+pub fn write_rows_cfe_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<(RowsCf, Option<String>)> {
+    let policy = SourceOperationPolicy::Source;
+    let (patch, storage_word, elements, packed_bytes) =
+        prepare_rows_container(rows, policy, check)?;
+    let profile = BootstrapCfProfile::new(
+        Revision::Format15,
+        storage_word,
+        StorageProfileId::parse(STORAGE_PROFILE)?,
+    )
+    .with_extension();
+    let report = publish_bootstrap_patch_new_guarded_with_policy(
+        patch,
+        profile,
+        output,
+        ResourceLimits::for_input_bytes(packed_bytes),
+        policy,
+        check,
+        custody,
+    )?;
+    Ok((
+        RowsCf {
+            elements,
+            packed_bytes,
+            storage_word,
+            bytes_written: report.receipt.published_bytes,
+        },
+        report.cleanup_warning,
+    ))
+}
+
+fn prepare_rows_container(
+    rows: BTreeMap<String, Vec<u8>>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(StoragePatch, u32, usize, u64)> {
     check()?;
     let elements = rows.len();
     let storage_word =
@@ -1936,19 +1999,7 @@ pub fn write_rows_cf_with_policy(
         // synthetic quota, but still validates and accounts for every entry.
         StoragePatch::from_owned_entries(entries, policy, check)?
     };
-    let profile = BootstrapCfProfile::new(
-        Revision::Format15,
-        storage_word,
-        StorageProfileId::parse(STORAGE_PROFILE)?,
-    );
-    let limits = ResourceLimits::for_input_bytes(packed_bytes);
-    let report = publish(patch, profile, output, limits, overwrite, policy, check)?;
-    Ok(RowsCf {
-        elements,
-        packed_bytes,
-        storage_word,
-        bytes_written: report.published_bytes,
-    })
+    Ok((patch, storage_word, elements, packed_bytes))
 }
 
 fn publish(

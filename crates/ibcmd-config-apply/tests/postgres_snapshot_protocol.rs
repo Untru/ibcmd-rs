@@ -30,6 +30,10 @@ enum Case {
     ApplyUnnamedStage,
     ApplyIncompleteInventory,
     ApplyBadCommit,
+    RepairInterrupted,
+    RepairRetainedDrift,
+    RepairNonordinary,
+    RepairOidChanged,
 }
 
 impl Case {
@@ -40,6 +44,10 @@ impl Case {
                 | Self::ApplyUnnamedStage
                 | Self::ApplyIncompleteInventory
                 | Self::ApplyBadCommit
+                | Self::RepairInterrupted
+                | Self::RepairRetainedDrift
+                | Self::RepairNonordinary
+                | Self::RepairOidChanged
         )
     }
 }
@@ -123,6 +131,7 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
     let mut log = Vec::new();
     let mut state = b'I';
     let mut config_reads = 0;
+    let mut oid_reads = 0;
     while let Some((kind, body)) = receive(&mut socket) {
         if kind == b'X' {
             break;
@@ -201,6 +210,27 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             rows.push(vec!["63"]);
             state = b'I';
             &[25]
+        } else if sql.contains("c.oid::pg_catalog.text") {
+            oid_reads += 1;
+            for (name, oid) in CORE
+                .into_iter()
+                .zip(["101", "102", "103", "104", "105", "106"])
+            {
+                rows.push(vec![
+                    name,
+                    if case == Case::RepairOidChanged && oid_reads > 1 && name == "config" {
+                        "201"
+                    } else {
+                        oid
+                    },
+                    if case == Case::RepairNonordinary && name == "config" {
+                        "f"
+                    } else {
+                        "t"
+                    },
+                ]);
+            }
+            &[25, 25, 16]
         } else if case.apply_noop() && sql.contains("ORDER BY c.relname") {
             for name in CORE {
                 rows.push(vec![name]);
@@ -210,7 +240,11 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             for name in CORE {
                 rows.push(vec![
                     name,
-                    "t",
+                    if case == Case::RepairNonordinary && name == "config" {
+                        "f"
+                    } else {
+                        "t"
+                    },
                     "t",
                     if case == Case::RowProtection && name == "config" {
                         "t"
@@ -233,7 +267,12 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
         } else if sql.contains("FROM public.schemastorage") {
             if case.apply_noop() {
                 let empty = "\\xefbbbf7b302c0d0a7b307d0d0a7d";
-                rows.push(vec!["0", "100", empty, empty, empty]);
+                let status = if case == Case::RepairInterrupted {
+                    "200"
+                } else {
+                    "100"
+                };
+                rows.push(vec!["0", status, empty, empty, empty]);
             } else {
                 rows.push(vec!["0", "0", "\\x7b7d", "\\x", "\\x"]);
             }
@@ -269,6 +308,21 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
                 ]);
                 if case == Case::IdleConfig {
                     state = b'I';
+                }
+            }
+            if sql.contains("FROM public.config ") && case == Case::RepairRetainedDrift {
+                config_reads += 1;
+                if config_reads >= 2 {
+                    rows.push(vec![
+                        "unexpected",
+                        "0",
+                        "2026-01-01T00:00:00.000000 AD",
+                        "2026-01-01T00:00:00.000000 AD",
+                        "0",
+                        "1",
+                        "\\x01",
+                        "1",
+                    ]);
                 }
             }
             &[25, 23, 25, 25, 23, 20, 17, 23]
@@ -342,6 +396,60 @@ fn apply_noop_requires_complete_inventory_and_commit_without_writes() {
                 .any(|prefix| query.starts_with(prefix))
         }));
         assert!(!scratch.exists());
+    }
+}
+
+#[test]
+fn settled_postgres_repair_requires_retained_preimage_and_commit_receipt() {
+    use ibcmd_config_apply::config_repair;
+    use ibcmd_sql::sql::postgres::PgClient;
+    let _engine = ibcmd_cancel::engine();
+    for case in [
+        Case::ApplyNoop,
+        Case::ApplyBadCommit,
+        Case::RepairInterrupted,
+        Case::RepairRetainedDrift,
+        Case::RepairNonordinary,
+        Case::RepairOidChanged,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = PgTarget::new(
+            &listener.local_addr().unwrap().to_string(),
+            "synthetic",
+            None,
+            None,
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || serve(listener.accept().unwrap().0, case));
+        let result = config_repair::postgres(&PgClient::new(target));
+        let log = worker.join().unwrap();
+        if case == Case::ApplyNoop {
+            let report = result.unwrap();
+            assert!(report.nothing_to_repair && report.rolled_back_tables == 0);
+            assert_eq!(log.last().map(String::as_str), Some("COMMIT"));
+        } else {
+            assert!(result.is_err());
+            if case == Case::RepairNonordinary {
+                assert!(
+                    !log.iter().any(|query| query.starts_with("LOCK TABLE")),
+                    "repair touched a nonordinary relation before admission"
+                );
+            } else if case != Case::ApplyBadCommit {
+                assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+                if case == Case::RepairOidChanged {
+                    assert!(
+                        !log.iter()
+                            .any(|query| query.contains("FROM public.config ")),
+                        "repair read payload before OID binding"
+                    );
+                }
+            }
+        }
+        assert!(log.iter().all(|query| {
+            ["SELECT", "BEGIN", "LOCK TABLE", "COMMIT", "ROLLBACK"]
+                .iter()
+                .any(|prefix| query.starts_with(prefix))
+        }));
     }
 }
 

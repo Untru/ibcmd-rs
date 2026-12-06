@@ -182,10 +182,14 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
+            NodeKind::ExtensionInfo => {
+                assert_malformed(&args, "Не указано значение параметра: name");
+            }
             NodeKind::ExportInfo
             | NodeKind::GenerationId
             | NodeKind::DataSeparationList
-            | NodeKind::Check => {
+            | NodeKind::Check
+            | NodeKind::ExtensionList => {
                 args.push("--db-user=sa");
                 assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
             }
@@ -227,6 +231,15 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_eq!(
                     text(&output.stdout),
                     "[INFO] Возврат к конфигурации базы данных...\n"
+                );
+            }
+            NodeKind::Repair => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Восстановление конфигурации после незавершенной операции...\n"
                 );
             }
         }
@@ -571,8 +584,8 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(report["operation"], "infobase config save");
-    // `--extension` is the platform's, not served yet; a missing file is the
-    // command line's error
+    // Named save is served locally; remote/application session options
+    // remain an explicit refusal instead of invoking the platform.
     assert_refused(
         &[
             "infobase",
@@ -580,9 +593,10 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
             "save",
             "--db-name=b",
             "--extension=E",
-            "x.cf",
+            "--sqlcmd=unused",
+            "x.cfe",
         ],
-        "Параметр `--extension` команды `infobase config save` не поддерживается",
+        "Параметр `--sqlcmd` команды `infobase config save` не поддерживается",
     );
     assert_malformed(
         &["infobase", "config", "save", "--db-name=b"],

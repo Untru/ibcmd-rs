@@ -8,8 +8,36 @@
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
+pub const ENUM_KIND: &str = "Enum";
+pub const ENUM_VALUE_KIND: &str = "EnumValue";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
+pub const DEFINED_TYPE_KIND: &str = "DefinedType";
+
+/// Measured descriptor-only static root families. This classification is
+/// not itself initial publication admission: the planner still proves the
+/// complete descriptor and its reference graph and profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticRegistryKind {
+    DocumentNumerator,
+    FunctionalOptionsParameter,
+    Interface,
+    StyleItem,
+    PaletteColor,
+}
+impl StaticRegistryKind {
+    #[must_use]
+    pub const fn from_kind(kind: &str) -> Option<Self> {
+        Some(match kind.as_bytes() {
+            b"DocumentNumerator" => Self::DocumentNumerator,
+            b"FunctionalOptionsParameter" => Self::FunctionalOptionsParameter,
+            b"Interface" => Self::Interface,
+            b"StyleItem" => Self::StyleItem,
+            b"PaletteColor" => Self::PaletteColor,
+            _ => return None,
+        })
+    }
+}
 
 /// Whether a row's kind is the configuration's own common-template family.
 #[must_use]

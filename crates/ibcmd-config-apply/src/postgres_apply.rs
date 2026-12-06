@@ -48,6 +48,36 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// Repair for the genuinely settled SQL state only. The complete actual
+/// catalog is locked before reading the source, and the normal transaction
+/// owner must confirm both the retained preimage and successful completion.
+pub(crate) fn repair_settled(client: &PgClient) -> Result<crate::config_repair::Report> {
+    client.with_session(|connection| {
+        let admitted = crate::snapshot::postgres::ordinary_public_relation_ids(
+            connection,
+            crate::sql::postgres::TransactionStatus::Idle,
+        )?;
+        ensure!(
+            !admitted.keys().any(|name| name
+                .to_ascii_uppercase()
+                .ends_with(ibcmd_restructure_engine::restructure::storage::NEW_GENERATION_SUFFIX)),
+            "repair refuses unclassified pending PostgreSQL relation"
+        );
+        let transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
+        crate::config_repair::require_settled_sql(transaction.snapshot())?;
+        transaction.commit(|connection, source| {
+            ensure!(
+                &read(connection)? == source,
+                "repair changed the retained PostgreSQL snapshot"
+            );
+            Ok(())
+        })?;
+        Ok(crate::config_repair::Report::noop(
+            "postgres-own-settled-repair",
+        ))
+    })
+}
+
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
     apply_with_expected_stage(client, options, None)
 }
@@ -156,11 +186,15 @@ pub fn apply_with_expected_stage(
         report.created_tables = plan.created_tables().len();
         for table in plan.created_tables() {
             crate::cancel::check()?;
-            for statement in renderer
-                .create_table(table, "NG")?
-                .into_iter()
-                .chain(renderer.publish_generation(table, "NG")?)
-            {
+            for statement in renderer.create_table(table, "NG")? {
+                let tag = ddl_tag(&statement)?;
+                physical::command(transaction.connection(), &statement, tag)?;
+            }
+            if let Some(group) = plan.initial_rows_for(&table.name) {
+                group.validate(table)?;
+                physical::insert_initial_records(transaction.connection(), group, &renderer, "NG")?;
+            }
+            for statement in renderer.publish_generation(table, "NG")? {
                 let tag = ddl_tag(&statement)?;
                 physical::command(transaction.connection(), &statement, tag)?;
             }
@@ -280,7 +314,12 @@ fn verify(
             expected_relations.insert(table.name.to_ascii_lowercase()),
             "duplicate PostgreSQL final relation"
         );
-        physical::verify_created(connection, table, renderer)?;
+        physical::verify_created(
+            connection,
+            table,
+            renderer,
+            plan.initial_rows_for(&table.name),
+        )?;
     }
     ensure!(
         physical::relations(connection)? == expected_relations,

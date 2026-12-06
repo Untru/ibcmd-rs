@@ -57,7 +57,18 @@ pub(super) fn stage() -> ConfigurationSnapshot {
     stage_profile(false)
 }
 
+#[path = "../../../../tests/common/initial_enums.rs"]
+mod initial_enums;
+
 fn stage_profile(is85: bool) -> ConfigurationSnapshot {
+    stage_profile_with_enums(is85, false)
+}
+
+pub(super) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
+    stage_profile_with_enums(is85, true)
+}
+
+fn stage_profile_with_enums(is85: bool, enums: bool) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let source = fixtures.join(if is85 {
@@ -65,7 +76,7 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
     } else {
         "empty-xml-8.3.27"
     });
-    let config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
     let mut files = vec![(source.join("Configuration.xml"), Arc::new(config.clone()))];
     for family in ["Languages", "CommonModules"] {
         let directory = source.join(family);
@@ -79,6 +90,9 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
                 files.push((path, Arc::new(bytes)));
             }
         }
+    }
+    if enums {
+        initial_enums::append(&fixtures, &source, is85, &mut config, &mut files);
     }
     let context =
         DescriptorContext::with_files(&source, if is85 { "2.21" } else { "2.20" }, &files).unwrap();
@@ -418,6 +432,78 @@ fn first_route_uses_common_plan_instead_of_existing_change_gate() {
     assert!(script.contains("COMMIT TRANSACTION"));
     assert!(script.contains("DELETE FROM dbo.ConfigSave"));
     assert!(script.contains("snapshot guard requires a transaction"));
+}
+
+#[test]
+fn first_enum_route_renders_exact_seed_dml_and_held_postimage_before_finish() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+
+    for (is85, profile) in [
+        (false, MssqlNativePlatformProfile::Platform8_3_27_2214),
+        (true, MssqlNativePlatformProfile::Platform8_5_1_1529),
+    ] {
+        let source = enum_stage_profile(is85);
+        let mut options = ConfigApplyOptions::new(
+            "synthetic",
+            profile,
+            |_, _| bail!("unused adoption reader"),
+            &UnusedActivation,
+        );
+        options.dry_run = true;
+        for rehearse in [false, true] {
+            options.rehearse = rehearse;
+            let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+            let script = plan.script.expect("ordinary first seeded transaction");
+            assert!(script.contains("create table dbo._Enum53"));
+            assert!(script.contains("create table dbo._Enum54"));
+            assert!(script.contains("_EnumOrder numeric(10, 0) not null"));
+            assert!(!script.contains("INSERT INTO dbo._Enum53"));
+            let seeds = [
+                "INSERT INTO dbo._Enum54 (_IDRRef,_EnumOrder) VALUES(0x000000000000C0030000000000000000,0);",
+                "INSERT INTO dbo._Enum54 (_IDRRef,_EnumOrder) VALUES(0x000000000000C0010000000000000000,1);",
+                "INSERT INTO dbo._Enum54 (_IDRRef,_EnumOrder) VALUES(0x000000000000C0020000000000000000,2);",
+            ];
+            let positions =
+                seeds.map(|seed| script.find(seed).expect("exact descriptor-ordered seed"));
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+            let proof = script.find("SELECT @seed_count=COUNT_BIG(*) FROM dbo._Enum54 WITH(TABLOCKX,HOLDLOCK) OPTION (EXPAND VIEWS)").unwrap();
+            let end = script
+                .find(if rehearse {
+                    "ROLLBACK TRANSACTION;\nEND TRY"
+                } else {
+                    "COMMIT TRANSACTION;\nEND TRY"
+                })
+                .unwrap();
+            assert!(positions[2] < proof && proof < end);
+            assert!(script[proof..end].contains("IF @seed_count<>3 THROW"));
+            for seed in [
+                "0x000000000000C0030000000000000000 AND _EnumOrder=0",
+                "0x000000000000C0010000000000000000 AND _EnumOrder=1",
+                "0x000000000000C0020000000000000000 AND _EnumOrder=2",
+            ] {
+                assert!(script[proof..end].contains(seed));
+            }
+            assert!(script.contains("sys.security_predicates"));
+            assert!(script.contains("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;"));
+        }
+        options.rehearse = false;
+        let published = crate::portable::plan_first(
+            &source,
+            &BootstrapOptions {
+                profile: if is85 {
+                    BootstrapProfile::Platform85
+                } else {
+                    BootstrapProfile::Platform83
+                },
+                ..Default::default()
+            },
+            &StoredTimestamp::SqlServer(CLOCK.into()),
+        )
+        .unwrap();
+        let repeat =
+            plan_with_gate(&mock(published.output().clone()), &options, &NeverGate).unwrap();
+        assert!(repeat.report.nothing_to_apply && repeat.script.is_none());
+    }
 }
 
 #[test]

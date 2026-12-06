@@ -63,6 +63,21 @@ pub const DATA_FILE: &str = "1Cv8.1CD";
 pub const BACKUP_SUFFIX: &str = ".ibcmd-rs.bak";
 const WORK_SUFFIX: &str = ".ibcmd-rs.tmp";
 
+/// Inspect only physical table definitions from an independent complete
+/// in-memory File seed. No file identity, records or mutation handle escape.
+pub fn catalog_from_image(image: Vec<u8>) -> Result<Vec<TableDefinition>> {
+    let mut pager = Pager::new(std::io::Cursor::new(image))?;
+    let (_, tables) = descr::read_tables(&mut pager)?;
+    Ok(tables
+        .into_values()
+        .map(|table| TableDefinition {
+            name: table.name,
+            fields: table.fields,
+            indexes: table.indexes,
+        })
+        .collect())
+}
+
 /// The tables a write may replace.
 pub const CONFIG_TABLES: [&str; 6] = [
     "CONFIG",
@@ -124,6 +139,19 @@ impl FileDb {
         let path = existing_data_file(db_path)?;
         let file = lock::open_locked(&path, Mode::Read)?;
         Self::from_locked_file(file)
+    }
+
+    /// Complete read-only source operation, on the same locked descriptor.
+    /// Cancellation and representable cumulative accounting remain active;
+    /// no compatibility quota is imposed on the configuration size.
+    pub fn open_source(
+        db_path: &Path,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<FileDb> {
+        check()?;
+        let path = existing_data_file(db_path)?;
+        let file = lock::open_locked(&path, Mode::Read)?;
+        Self::from_locked_file_budget(file, Some(read_limits::ReadBudget::source(check)))
     }
 
     /// Reads the caller's exact descriptor, without reopening its pathname.
@@ -199,7 +227,18 @@ impl FileDb {
     /// The measured 8.3.27 extension registry, with next-generation states
     /// rejected before any image is selected.
     pub fn extension_registry(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
-        extensions::read_registry(&mut self.pager, &self.tables)
+        extensions::read_registry(&mut self.pager, &self.tables, false, true)
+    }
+
+    /// Read-only registry inventory includes measured distributed flags,
+    /// without broadening the existing source/export reader's admission.
+    pub fn extension_registry_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry(&mut self.pager, &self.tables, true, true)
+    }
+
+    /// Same measured inventory grammar, with complete Source accounting.
+    pub fn extension_registry_inventory_source(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry(&mut self.pager, &self.tables, true, false)
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {
@@ -261,6 +300,20 @@ impl FileDb {
     /// Row headers without the binary data.
     pub fn config_headers(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         read_rows(&mut self.pager, &self.tables, table, false)
+    }
+
+    /// Read only exact named configuration blobs from this same locked file.
+    /// A caller needing a complete census obtains it with `config_headers`.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        Ok(config::read_records_named(&mut self.pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
     }
 
     /// `(record number, key)` of every index entry, in key order.

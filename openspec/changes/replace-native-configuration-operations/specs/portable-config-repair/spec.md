@@ -1,0 +1,44 @@
+## ADDED Requirements
+
+### Requirement: Bounded measured own repair of an interrupted first publication
+
+The local main `infobase config repair` route SHALL perform no native
+platform operation. For a genuinely settled ordinary configuration it
+SHALL be a no-op, even when a metadata descriptor is absent; it SHALL NOT
+discard or apply a valid preparation. The measured default, `--commit`,
+`--rollback`, and `--fix-metadata` combinations have the same result in
+the admitted settled and pre-removal first-publication states.
+
+For File, a status-200 first publication with complete physical `.new`
+copies, the original schema and exactly the declared, intended empty NG
+relations SHALL remove only those relations and restore idle schema markers
+atomically, retaining the preparation and all unrelated rows. Subsequent
+own apply SHALL resume from the complete verified first stage, not treat
+the prepublication copies as a published configuration. Unknown service
+markers, malformed protocols, dynamic state, populated pending relations,
+unrepresented prospective services and later generation statuses SHALL
+refuse before any write.
+
+#### Scenario: A measured settled ordinary state
+
+- **GIVEN** the valid physical ordinary preimage and settled schema, including a stage or an absent application descriptor
+- **WHEN** any admitted repair mode is requested
+- **THEN** repair SHALL preserve the whole preimage without a new persistent change.
+
+#### Scenario: Interrupted first File publication before removal of old relations
+
+- **GIVEN** complete physical prepublication copies of a represented first preparation, and the original core catalog and exact empty pending NG definitions
+- **WHEN** repair is requested in the measured status-200 state
+- **THEN** repair SHALL atomically remove only the proved pending tables and restore the original idle schema state
+- **AND** the retained preparation SHALL be publishable by the own first executor, and repeated repair SHALL be a no-op.
+
+#### Scenario: Recovery cannot be proved
+
+- **GIVEN** inconsistent copies, unknown or populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope
+- **WHEN** repair is requested
+- **THEN** repair SHALL refuse without changing the preimage or its prior backup.
+
+Settled SQL no-op support SHALL certify the held complete core storage and
+transaction completion. This bounded slice does not claim interrupted
+SQL publication recovery, populated native seed handling, later File phases
+or full #884 acceptance.
