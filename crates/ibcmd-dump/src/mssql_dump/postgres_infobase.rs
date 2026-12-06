@@ -173,7 +173,7 @@ impl PostgresMetadataReader<'_> {
         each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
     ) -> Result<()> {
         ensure!(
-            sql.starts_with("SELECT "),
+            sql.starts_with(HeldCommand::SELECT_PREFIX),
             "metadata reader only admits SELECT queries"
         );
         held_query(self.connection, HeldCommand::Select, sql, each)
@@ -271,6 +271,9 @@ enum HeldCommand {
 }
 
 impl HeldCommand {
+    // Fixed SQL wire command token, not a metadata-object name.
+    const SELECT_PREFIX: &'static str = "SELECT ";
+
     fn completed(self, tags: &[String], rows: u64) -> bool {
         match self {
             Self::Set => rows == 0 && tags == ["SET"],
