@@ -135,6 +135,7 @@ and `verify-change` / `review-change` to each integrated increment.
   plan and DefinedType dependencies; verify real File XML/CF and synthetic
   SQL postimages, keeping live SQL and populated recovery acceptance separate.
   [Design](design-initial-constant-894.md).
+  [Local evidence](evidence/initial-constant-894-20261206.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
