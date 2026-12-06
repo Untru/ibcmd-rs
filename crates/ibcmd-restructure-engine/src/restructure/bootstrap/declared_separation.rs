@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     export::object_names,
+    root::export::ConfigurationServiceFacts,
     simple::export::{
         DeclaredSessionParameter, common_attribute_separator_identity, declared_session_parameter,
     },
@@ -179,9 +180,10 @@ fn ordinary_value_pattern(pattern: &Brace) -> Result<()> {
 /// Called only after the initial root and staged versions census have been
 /// verified. The returning data is a blocker diagnostic, never a write plan.
 pub(super) fn inspect(
-    children: &[(String, Vec<String>)],
+    root: &ConfigurationServiceFacts,
     staged: &BTreeMap<String, &Vec<u8>>,
 ) -> Result<Vec<DeclaredSeparator>> {
+    let children = &root.children;
     let mut candidates = Vec::new();
     let mut names = BTreeSet::new();
     for (_, ids) in children.iter().filter(|(kind, _)| kind == layout::KIND) {
@@ -207,14 +209,19 @@ pub(super) fn inspect(
 
     // The root declares parameter and owner identities; a row elsewhere in
     // the stage cannot substitute for one of those declarations.
+    let mut identities = BTreeSet::from([
+        super::wire_uuid(&root.uuid)?,
+        super::wire_uuid(&root.module_group_uuid)?,
+    ]);
     let mut declared = BTreeMap::new();
     for (kind, ids) in children {
         for id in ids {
+            let identity = uuid(id, false)?;
             ensure!(
-                staged.contains_key(id)
-                    && declared.insert(uuid(id, false)?, kind.as_str()).is_none(),
+                staged.contains_key(id) && identities.insert(identity),
                 "ambiguous or missing declared data-separation metadata member"
             );
+            declared.insert(identity, kind.as_str());
         }
     }
     let mut parameter_names = BTreeSet::new();

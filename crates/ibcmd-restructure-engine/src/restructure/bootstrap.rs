@@ -250,7 +250,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         .context("ConfigSave.versions")?;
     parse_versions_plain(&versions)?
         .validate_initial_inventory(&staged.keys().cloned().collect())?;
-    let declared = declared_separation::inspect(&root_facts.children, &staged)?;
+    let declared = declared_separation::inspect(&root_facts, &staged)?;
     if !declared.is_empty() {
         return Err(MissingSeparationPhysicalLifecycle {
             declarations: declared,
