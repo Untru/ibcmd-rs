@@ -308,6 +308,10 @@ impl SchemaPlan {
     /// Read-only shape checks, also re-run under the publication transaction.
     pub fn preflight_sql(&self) -> String {
         let mut sql = String::new();
+        if self.tables.iter().any(|table| table.base_relocation) {
+            // Object-level metadata visibility cannot prove that no policy exists.
+            sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'ALTER ANY SECURITY POLICY'),0)<>1 THROW 57507,N'Base relocation requires visibility of all row-level security policies',1;\n");
+        }
         for table in &self.tables {
             sql.push_str(&table.preflight());
         }
@@ -318,6 +322,9 @@ impl SchemaPlan {
     /// Every table uses the measured extension namespace X1.
     pub fn ddl(&self) -> Result<String> {
         let mut sql = self.preflight_sql();
+        if self.tables.iter().any(|table| table.base_relocation) {
+            sql.push_str("DECLARE @BaseRelocationLock bit;\n");
+        }
         for table in &self.tables {
             sql.push_str(&table.ddl()?);
         }
@@ -522,6 +529,12 @@ impl TablePlan {
         if self.base_relocation { "" } else { "X1" }
     }
 
+    fn base_row_security_check(source: &str) -> String {
+        format!(
+            "IF EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo.{source}')) THROW 57507,N'Row-level security on base table {source}',1;\n"
+        )
+    }
+
     fn preflight(&self) -> String {
         let mut sql = String::new();
         let target = format!("{}X1", self.after.name);
@@ -532,6 +545,9 @@ impl TablePlan {
         if let Some(old) = &self.before {
             let target = format!("{}{}", old.name, self.source_suffix());
             sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
+            if self.base_relocation {
+                sql.push_str(&Self::base_row_security_check(&target));
+            }
             sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
             assert_structure(&mut sql, old, self.source_suffix());
         }
@@ -556,6 +572,11 @@ impl TablePlan {
         assert_structure(&mut sql, &self.after, suffix);
         if let Some(old) = &self.before {
             let source = format!("{}{}", old.name, self.source_suffix());
+            if self.base_relocation {
+                // Hold the source lock while checking policies and moving rows.
+                sql.push_str(&format!("SELECT TOP (1) @BaseRelocationLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK);\n"));
+                sql.push_str(&Self::base_row_security_check(&source));
+            }
             let prior: BTreeSet<_> = old.columns.iter().map(|c| c.name.as_str()).collect();
             let columns: Vec<_> = self
                 .after
@@ -926,11 +947,23 @@ mod tests {
                 .unwrap();
         assert_eq!(DbSchema::parse(&plan.after).unwrap().tables(), &[extended]);
         assert_eq!(plan.tables.len(), 3);
+        let preflight = plan.preflight_sql();
+        assert!(preflight.contains("ALTER ANY SECURITY POLICY"));
         let sql = plan.ddl().unwrap();
         for source in ["_Reference7", "_Reference7_VT20", "_Reference7_VT30"] {
+            let predicate = format!(
+                "sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo.{source}')"
+            );
+            assert!(preflight.contains(&predicate));
+            let policy_check = sql.rfind(&predicate).unwrap();
+            let lock = sql
+                .find(&format!(
+                    "@BaseRelocationLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK)"
+                ))
+                .unwrap();
             let copy = sql.find(&format!("INSERT dbo.{source}X1")).unwrap();
             let delete = sql.find(&format!("DELETE FROM dbo.{source};")).unwrap();
-            assert!(copy < delete);
+            assert!(lock < policy_check && policy_check < copy && copy < delete);
             assert!(sql[copy..delete].contains("Extension data copy contents differ"));
         }
         assert!(
