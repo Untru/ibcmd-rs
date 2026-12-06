@@ -746,7 +746,6 @@ pub struct CreateRequest {
     pub force: bool,
     pub verify: bool,
     pub no_verify: bool,
-    pub apply: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1483,7 +1482,11 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
                 .to_string(),
         ));
     }
-    if scan.has(Opt::Apply) && !scan.has(Opt::DbPath) && !scan.has(Opt::Import) && !scan.has(Opt::Load) {
+    if scan.has(Opt::Apply)
+        && !scan.has(Opt::DbPath)
+        && !scan.has(Opt::Import)
+        && !scan.has(Opt::Load)
+    {
         return Err(Refusal::NativeMalformed(
             "Параметр `--apply` PostgreSQL требует `--import` или `--load`".to_string(),
         ));
@@ -1553,7 +1556,6 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         force: scan.has(Opt::Force),
         verify: scan.has(Opt::Verify),
         no_verify: scan.has(Opt::NoVerify),
-        apply: scan.has(Opt::Apply),
     }))
 }
 

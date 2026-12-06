@@ -124,6 +124,12 @@ and the complete pre-publication backup, without invoking the platform.
 - **THEN** publication is refused without replacing the file or backup
 - **AND** a checked no-op with an empty stage does not require a publication profile
 
+Named targets SHALL also be resolved from explicit database bindings, environment
+or configuration settings using the established settings precedence. Equivalent
+Windows path spellings SHALL not lose a File binding; conflicting declarations
+for equivalent paths SHALL refuse. Combined create/apply SHALL select the same
+declared target before creation and preserve the actual created profile.
+
 #### Scenario: Unclassified extension state or existing change
 
 - **WHEN** a first-file stage has unresolved extension/CAS rows, unclassified

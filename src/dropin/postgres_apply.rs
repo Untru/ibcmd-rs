@@ -12,7 +12,7 @@ use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve
 use crate::mssql_config_apply::BackupPolicy;
 use crate::sql::postgres::PgClient;
 
-fn resolve(common: &Common) -> Result<ConnectionConfig> {
+pub(super) fn resolve(common: &Common) -> Result<ConnectionConfig> {
     resolve_connection(ConnectionRequest {
         settings: common.settings.as_deref(),
         native_config: common.native_config.as_deref(),
@@ -119,28 +119,12 @@ pub(super) fn execute_create(
     execute_common(common, Some(profile))
 }
 
-fn named_profile(common: &Common, config: &ConnectionConfig) -> Result<Option<BootstrapProfile>> {
-    let named = common.platform.or(config
-        .legacy_adapter
-        .version_axes()
-        .platform_build()
-        .map(|build| crate::platform::parse(&build.to_string()))
-        .transpose()?);
-    named
-        .map(|platform| match platform.release() {
-            [8, 3, 27] => Ok(BootstrapProfile::Platform83),
-            [8, 5, 1] => Ok(BootstrapProfile::Platform85),
-            _ => anyhow::bail!("PostgreSQL apply profile is not represented for {platform}"),
-        })
-        .transpose()
-}
-
 fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) -> Result<Report> {
     let config = resolve(common)?;
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow::anyhow!("PostgreSQL backend required"))?;
-    let named_profile = named_profile(common, &config)?;
+    let named_profile = super::first_profile::for_existing(common, &config)?;
     if let Some(created) = created_profile {
         ensure!(
             named_profile.is_none_or(|named| named == created),
@@ -165,46 +149,4 @@ fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) ->
             rehearse: false,
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cli::InfobaseConfigSourceVersion;
-
-    #[test]
-    fn only_named_platform_selects_postgres_physical_publication_profile() {
-        let mut common = Common {
-            dbms: Some("PostgreSQL".into()),
-            db_server: Some("127.0.0.1:1".into()),
-            db_name: Some("synthetic".into()),
-            db_user: Some("synthetic".into()),
-            db_pwd: Some("synthetic".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
-            None
-        );
-        common.source_version = Some(InfobaseConfigSourceVersion::V2_20);
-        assert_eq!(
-            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
-            None
-        );
-        common.source_version = Some(InfobaseConfigSourceVersion::V2_21);
-        assert_eq!(
-            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
-            None
-        );
-        for (build, expected) in [
-            ("8.3.27.2214", BootstrapProfile::Platform83),
-            ("8.5.1.1529", BootstrapProfile::Platform85),
-        ] {
-            common.platform = Some(crate::platform::parse(build).unwrap());
-            assert_eq!(
-                named_profile(&common, &resolve(&common).unwrap()).unwrap(),
-                Some(expected)
-            );
-        }
-    }
 }

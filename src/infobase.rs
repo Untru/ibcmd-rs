@@ -1443,7 +1443,7 @@ fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> 
         .map_err(|error| anyhow!("invalid XML dialect `{value}` in settings: {error}"))
 }
 
-fn settings_platform_build(settings: &Option<Value>) -> Result<Option<PlatformBuild>> {
+pub(crate) fn settings_platform_build(settings: &Option<Value>) -> Result<Option<PlatformBuild>> {
     let value = settings_string_at(settings, &["ibcmd-rs", "platform-version"])
         .or_else(|| settings_string_at(settings, &["platform-version"]))
         .or_else(|| settings_value(settings, "platform-version"));

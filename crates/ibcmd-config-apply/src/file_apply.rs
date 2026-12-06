@@ -69,7 +69,7 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
     // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
     // The empty-stage return above is independent of the publication profile.
     let profile = profile.context(
-        "first File publication requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or a named platform-version in settings); XML source version and configuration compatibility do not identify it",
+        "first File publication requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
     )?;
     let options = BootstrapOptions {
         profile,

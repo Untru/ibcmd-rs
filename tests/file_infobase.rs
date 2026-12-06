@@ -144,6 +144,10 @@ fn assert_same_tree(expected: &Path, actual: &Path, ignored: &[&str]) {
 }
 
 fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
+    run_without_platform_with_config(args, None)
+}
+
+fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command.args(args).env("PATH", "");
     for (key, _) in std::env::vars_os() {
@@ -157,6 +161,9 @@ fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
         {
             command.env_remove(key);
         }
+    }
+    if let Some(config) = config {
+        command.env("IBCMD_RS_CONFIG", config);
     }
     command.output().expect("run platform-free ibcmd-rs")
 }
@@ -417,6 +424,87 @@ fn own_file_first_apply_requires_platform_for_nonempty_stage_even_at_low_compati
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
         assert_eq!(fs::read(&backup_path).unwrap(), before);
     }
+}
+
+#[test]
+fn first_file_apply_honors_explicit_path_bound_platform() {
+    let dir = scratch("first-profile-binding");
+    let source = ordinary_first_source(&dir, true);
+    let db = dir.join("base");
+    let path = db_path(&db);
+    let platform: std::ffi::OsString = "--platform=8.5.1.1529".into();
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "create".into(),
+        path.clone(),
+        platform.clone(),
+        "--create-database".into(),
+        "--locale=en_US".into(),
+    ]));
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        path.clone(),
+        platform,
+        source.clone().into_os_string(),
+    ]));
+    let active_before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let config = dir.join("ibcmd-rs.toml");
+    fs::write(
+        &config,
+        format!(
+            "platform = \"8.3.27.2214\"\n[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n",
+            serde_json::to_string(db.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    let applied = run_without_platform_with_config(
+        &["infobase".into(), "config".into(), "apply".into(), path],
+        Some(&config),
+    );
+    ok(&applied);
+    let mut opened = ibcmd_filedb::FileDb::open(&db).unwrap();
+    assert!(opened.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(!opened.config_rows("CONFIG").unwrap().is_empty());
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+        active_before
+    );
+    drop(opened);
+
+    // Combined creation must select the binding before it makes the base,
+    // not discover a conflicting physical profile only at apply time.
+    let combined = dir.join("combined");
+    fs::write(
+        &config,
+        format!(
+            "platform = \"8.3.27.2214\"\n[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n",
+            serde_json::to_string(combined.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut import_arg = std::ffi::OsString::from("--import=");
+    import_arg.push(source);
+    let report = dir.join("created.json");
+    let mut report_arg = std::ffi::OsString::from("--report=");
+    report_arg.push(&report);
+    ok(&run_without_platform_with_config(
+        &[
+            "infobase".into(),
+            "create".into(),
+            db_path(&combined),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            import_arg,
+            "--apply".into(),
+            report_arg,
+        ],
+        Some(&config),
+    ));
+    let created: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(created["create"]["ibparams_profile"], "8.5");
+    assert_eq!(created["apply"]["nothing_to_apply"], false);
 }
 
 #[test]

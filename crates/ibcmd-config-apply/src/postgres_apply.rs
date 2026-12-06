@@ -54,7 +54,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         let bootstrap = if transaction.snapshot().staged.is_empty() {
             None
         } else {
-            Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or platform-version in settings)")?)
+            Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or an explicit target setting)")?)
         };
         transaction.snapshot().validate()?;
         let mut report = Report {

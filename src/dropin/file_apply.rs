@@ -8,7 +8,6 @@ use super::{
 };
 use crate::infobase::{ConnectionRequest, PlatformNeed, resolve_connection};
 use crate::mssql_config_apply::BackupPolicy;
-use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
 
 pub(super) fn run(request: ApplyRequest) -> i32 {
     let report = request.common.report.as_deref();
@@ -93,23 +92,6 @@ pub(super) fn execute(
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no File infobase"))?;
-    // An XML dialect by itself (or its default) is not a target platform.
-    // Retain the named CLI/settings platform, not the source codec selector.
-    let platform = match common.platform {
-        Some(platform) => Some(platform),
-        None => config
-            .legacy_adapter
-            .version_axes()
-            .platform_build()
-            .map(|build| crate::platform::parse(&build.to_string()))
-            .transpose()?,
-    };
-    let profile = platform
-        .map(|platform| match platform.release() {
-            [8, 3, 27] => Ok(BootstrapProfile::Platform83),
-            [8, 5, 1] => Ok(BootstrapProfile::Platform85),
-            _ => bail!("File apply profile is not represented for {platform}"),
-        })
-        .transpose()?;
+    let profile = super::first_profile::for_existing(common, &config)?;
     ibcmd_config_apply::file_apply::apply(path, profile)
 }

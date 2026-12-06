@@ -35,6 +35,7 @@ mod create_file_apply;
 mod export_queries;
 mod extension;
 mod file_apply;
+mod first_profile;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
@@ -678,7 +679,6 @@ fn run_create(mut request: CreateRequest) -> i32 {
     crate::mssql_dump::model_export::set_quiet_summaries(
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
-    let args = create_args(&request);
     CREATE.start();
     if request.apply && request.common.db_path.is_none() && !is_postgres(&request.common) {
         return CREATE.refuse_with(
@@ -692,8 +692,18 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
+    if request.apply {
+        match first_profile::for_create(&request.common) {
+            Ok(Some(platform)) => request.common.platform = Some(platform),
+            Ok(None) => {}
+            Err(error) => return CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
+        }
+    }
+    let args = create_args(&request);
     match crate::infobase_create::create_infobase(&args) {
-        Ok(value) if request.apply && request.common.db_path.is_some() => create_file_apply::finish(&request, value),
+        Ok(value) if request.apply && request.common.db_path.is_some() => {
+            create_file_apply::finish(&request, value)
+        }
         Ok(value) if request.apply => {
             let result =
                 postgres_apply::execute_create(&request.common, &value).and_then(|applied| {

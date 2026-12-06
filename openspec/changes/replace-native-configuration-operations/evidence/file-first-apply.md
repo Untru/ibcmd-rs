@@ -217,3 +217,16 @@ Final scoped Windows verification:
 
 No new dependency or external platform executable was used. These are
 own-File publication results, not new native File parity measurements.
+
+Integrated review additionally reproduced a named File database binding
+being ignored (`first_file_apply_honors_explicit_path_bound_platform` RED).
+The shared first-publication selector now accepts explicitly declared CLI,
+legacy JSON, database-bound, environment and global settings targets according
+to established precedence; it never infers the target from source dialect,
+compatibility or an unspecified default. Windows canonical and conventional
+path spelling select the same binding, and conflicting equivalent bindings
+are refused. The actual File regression passed for standalone apply and
+combined create+import+apply on 8.5.1.1529 using a path binding overriding
+the global 8.3.27 setting. Four deterministic settings tests passed, including
+server-qualified PostgreSQL binding and XML-only/default refusals. This adds
+no new platform/runtime dependency.
