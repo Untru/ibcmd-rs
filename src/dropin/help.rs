@@ -54,7 +54,7 @@ pub fn infobase_help(program: &str) -> String {
     --dbms=<kind>
         Тип СУБД, в которой размещается информационная база:
         MSSQLServer или PostgreSQL (на PostgreSQL выполняются config
-        export, config import, config load и первое config apply)
+        export, config import, config load, config check и первое config apply)
 
     --database-server=<server> | --db-server=<server>
         Имя сервера СУБД: server, server\\instance, server/instance или
@@ -89,9 +89,9 @@ pub fn infobase_help(program: &str) -> String {
 
     --database-path=<path> | --db-path=<path>
         Каталог файловой информационной базы (с файлом 1Cv8.1CD) вместо
-        --dbms, --db-server и --db-name. Поддерживаются config export и
-        config import; база должна быть закрыта для загрузки, перед записью
-        сохраняется копия 1Cv8.1CD.ibcmd-rs.bak
+        --dbms, --db-server и --db-name. Поддерживаются config export,
+        config import и config check; база должна быть закрыта для загрузки,
+        перед записью сохраняется копия 1Cv8.1CD.ibcmd-rs.bak
 
 Команды:
 
@@ -350,6 +350,15 @@ pub fn infobase_help(program: &str) -> String {
                 Config и схему; пустая стадия не записывается. Незавершённые
                 операции, расширения и управляемые/удалённые режимы отклоняются.
 
+            check
+                Проверить корректность метаданных эффективной основной
+                конфигурации File, PostgreSQL или SQL Server без записи
+                и выгрузки. Проверяется целостность графа метаданных;
+                проверка не компилирует BSL и не проверяет прикладную схему БД.
+
+                --force | -F
+                    Принимается для совместимости; не отключает проверки.
+
             generation-id
                 Идентификатор эффективного поколения основной конфигурации
                 File/PostgreSQL/MSSQL: 40 шестнадцатеричных символов.
@@ -456,7 +465,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id, config data-separation list
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config generation-id, config data-separation list
 
 Привязка RAS для import/apply --extension:
 
@@ -491,7 +500,6 @@ mod tests {
         let help = infobase_help("ibcmd");
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config check",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension",
@@ -524,6 +532,10 @@ mod tests {
         // so are save and load (#353)
         assert!(!help.contains("ibcmd infobase config save"));
         assert!(!help.contains("ibcmd infobase config load"));
+        assert!(!help.contains("ibcmd infobase config check"));
+        assert!(help.contains("Проверить корректность метаданных эффективной основной"));
+        assert!(help.contains("не компилирует BSL"));
+        assert!(help.contains("Принимается для совместимости; не отключает проверки."));
         assert!(help.contains("путь к файлу конфигурации"));
         for word in [
             "--dynamic=<auto|disable|prompt|force>",
@@ -542,6 +554,7 @@ mod tests {
         assert!(!help.to_ascii_lowercase().contains(".exe"));
         let overview = overview("ibcmd");
         assert!(overview.contains("binary-data-storage"));
+        assert!(overview.contains("config check"));
         assert!(overview.contains("ibcmd help infobase"));
     }
 }
