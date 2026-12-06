@@ -567,7 +567,7 @@ fn named_extension_report_cannot_alias_or_create_the_source_destination() {
     let inside = destination.join("Configuration.xml");
     let output = invoke(&inside);
     assert_eq!(output.status.code(), Some(FAILED));
-    assert!(text(&output.stderr).contains("extension export report overlaps"));
+    assert!(text(&output.stderr).contains("extension report overlaps"));
     assert!(
         !destination.exists(),
         "failure report created a partial source tree"
@@ -611,6 +611,29 @@ fn named_extension_report_cannot_alias_or_create_the_source_destination() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(fs::read(&inside).unwrap(), sentinel);
+}
+
+#[test]
+fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
+    let root = TempDir::new("extension-cfe-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let cfe = root.path().join("extension.cfe");
+    let report = format!("--report={}", cfe.display());
+    let result = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--extension=Missing",
+        &absent_db,
+        &report,
+        cfe.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(FAILED));
+    assert!(text(&result.stderr).contains("extension report overlaps"));
+    assert!(
+        !cfe.exists(),
+        "failure report created a CFE-shaped report file"
+    );
 }
 
 #[test]

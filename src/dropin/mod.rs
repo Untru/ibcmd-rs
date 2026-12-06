@@ -688,20 +688,20 @@ fn run_create(mut request: CreateRequest) -> i32 {
     }
 }
 
-enum ExportReport {
+enum OutputReport {
     None,
     Ordinary(PathBuf),
     Protected(protected_report::ProtectedReport),
 }
 
-impl ExportReport {
-    fn prepare(request: &ExportRequest) -> anyhow::Result<Self> {
-        match &request.common.report {
+impl OutputReport {
+    fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
+        match path {
             None => Ok(Self::None),
-            Some(path) if request.extension.is_some() => Ok(Self::Protected(
-                protected_report::ProtectedReport::prepare(Path::new(&request.path), path)?,
+            Some(path) if protected => Ok(Self::Protected(
+                protected_report::ProtectedReport::prepare(output, path)?,
             )),
-            Some(path) => Ok(Self::Ordinary(path.clone())),
+            Some(path) => Ok(Self::Ordinary(path.to_owned())),
         }
     }
 
@@ -714,10 +714,19 @@ impl ExportReport {
     }
 
     fn succeed(&self, operation: Operation, value: &impl Serialize) -> i32 {
+        self.succeed_with_suffix(operation, value, "")
+    }
+
+    fn succeed_with_suffix(
+        &self,
+        operation: Operation,
+        value: &impl Serialize,
+        suffix: impl std::fmt::Display,
+    ) -> i32 {
         if let Err(error) = self.write(value) {
             return operation.fail_with(&format!("{error:#}"), None);
         }
-        operation.succeed(None, value)
+        operation.succeed_with_suffix(None, value, suffix)
     }
 
     fn record_failure(&self, operation: Operation, message: &str) {
@@ -762,7 +771,11 @@ fn run_export(mut request: ExportRequest) -> i32 {
     };
     // Report custody is admitted before password handling, DB access or any
     // failure report can materialize/overwrite an extension source tree.
-    let report = match ExportReport::prepare(&request) {
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.extension.is_some(),
+    ) {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
@@ -966,10 +979,17 @@ fn run_load(mut request: LoadRequest) -> i32 {
 }
 
 fn run_save(mut request: SaveRequest) -> i32 {
-    let report = request.common.report.clone();
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.common.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return SAVE.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         SAVE.start();
-        return SAVE.fail_with(&message, report.as_deref());
+        return report.fail(SAVE, &message);
     }
     SAVE.start();
     if request.common.extension.is_some() {
@@ -978,9 +998,9 @@ fn run_save(mut request: SaveRequest) -> i32 {
                 let path = request.path.to_string_lossy();
                 #[cfg(windows)]
                 let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-                SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+                report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
             }
-            Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+            Err(error) => report.fail(SAVE, &format!("{error:#}")),
         };
     }
     let args = save_args(&request);
@@ -989,9 +1009,9 @@ fn run_save(mut request: SaveRequest) -> i32 {
             let path = request.path.to_string_lossy();
             #[cfg(windows)]
             let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-            SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+            report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
         }
-        Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => report.fail(SAVE, &format!("{error:#}")),
     }
 }
 

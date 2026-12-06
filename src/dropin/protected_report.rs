@@ -1,4 +1,4 @@
-//! A named extension's optional report must remain outside its verified tree.
+//! A named extension's optional report must remain outside its verified output.
 use crate::{
     infobase::export_commands::validate_unlinked_path,
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
@@ -142,7 +142,7 @@ impl ProtectedReport {
         let (projected, ancestor) = project(report)?;
         ensure!(
             !prefix_of(&output_projected, &projected) && !prefix_of(&projected, &output_projected),
-            "extension export report overlaps the source destination"
+            "extension report overlaps the protected output destination"
         );
         // Even a hard-linked outside report could alias an existing source
         // file. A named protected export only creates a new report file.
