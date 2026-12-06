@@ -23,6 +23,10 @@ use ibcmd_sql::sql::postgres::{PgClient, PgTarget};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "../../../tests/common/initial_enums.rs"]
+mod initial_enums;
+#[path = "postgres_existing_protocol/seeded.rs"]
+mod seeded;
 #[path = "../src/test_scratch.rs"]
 mod test_scratch;
 
@@ -58,7 +62,7 @@ fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
     }
 }
 
-fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
+fn first_source(profile: BootstrapProfile, enums: bool) -> (ConfigurationSnapshot, String) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let modern = profile == BootstrapProfile::Platform85;
@@ -95,6 +99,11 @@ fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
     for item in std::fs::read_dir(source.join("Languages")).unwrap() {
         let path = item.unwrap().path();
         files.push((path.clone(), Arc::new(std::fs::read(path).unwrap())));
+    }
+    if enums {
+        let mut bytes = config.into_bytes();
+        initial_enums::append(&fixtures, &source, modern, &mut bytes, &mut files);
+        config = String::from_utf8(bytes).unwrap();
     }
     let context =
         DescriptorContext::with_files(&source, if modern { "2.21" } else { "2.20" }, &files)
@@ -153,6 +162,11 @@ fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
             new_generation_dropped: schema,
         }],
     };
+    (blank, module_name)
+}
+
+fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
+    let (blank, module_name) = first_source(profile, false);
     let clock = StoredTimestamp::PostgreSql(CLOCK.into());
     let plan = plan_first(
         &blank,

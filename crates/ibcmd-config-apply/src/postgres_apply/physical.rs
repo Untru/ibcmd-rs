@@ -3,6 +3,7 @@ use std::io::Write as _;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
+    initial::{InitialTableRows, InitialValue},
     postgres::Renderer,
     schema::{PhysicalTable, SqlType},
 };
@@ -470,12 +471,17 @@ pub(super) fn verify_created(
     connection: &mut PgConnection,
     table: &PhysicalTable,
     renderer: &Renderer,
+    group: Option<&InitialTableRows>,
 ) -> Result<()> {
-    ensure!(
-        row_count(connection, &table.name.to_ascii_lowercase())? == 0,
-        "new PostgreSQL table is not empty: {}",
-        table.name
-    );
+    if let Some(group) = group {
+        group.validate(table)?;
+    } else {
+        ensure!(
+            row_count(connection, &table.name.to_ascii_lowercase())? == 0,
+            "new PostgreSQL table is not empty: {}",
+            table.name
+        );
+    }
     let actual = definition(connection, &table.name.to_ascii_lowercase())?;
     ensure!(
         actual.columns.len() == table.columns.len()
@@ -558,6 +564,143 @@ pub(super) fn verify_created(
             );
         }
     }
+    if let Some(group) = group {
+        verify_initial_records(connection, group, renderer)?;
+    }
+    Ok(())
+}
+
+/// Bind typed cells, not rendered metadata expressions, to the newly made
+/// NG relation. The owner checks the actual INSERT completion for each row.
+pub(super) fn insert_initial_records(
+    connection: &mut PgConnection,
+    group: &InitialTableRows,
+    renderer: &Renderer,
+    suffix: &str,
+) -> Result<()> {
+    group.validate(group.definition())?;
+    let relation = format!(
+        "public.{}",
+        renderer.identifier(&format!("{}{suffix}", group.table()))?
+    );
+    let columns = group
+        .columns()
+        .iter()
+        .map(|column| renderer.identifier(&column.name))
+        .collect::<Result<Vec<_>>>()?;
+    let markers = group
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| -> Result<String> {
+            let cast = match column.sql_type {
+                SqlType::Reference => "bytea",
+                SqlType::Numeric(_, 0) => "numeric",
+                _ => anyhow::bail!(
+                    "unmeasured PostgreSQL initial record column {}",
+                    column.name
+                ),
+            };
+            Ok(format!("${}::{cast}", index + 1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let statement = format!(
+        "INSERT INTO {relation} ({}) VALUES ({})",
+        columns.join(","),
+        markers.join(",")
+    );
+    for row in group.rows() {
+        crate::cancel::check()?;
+        let mut numbers = Vec::new();
+        numbers.try_reserve_exact(row.len())?;
+        for value in row {
+            numbers.push(match value {
+                InitialValue::UnsignedDecimal(number) => Some(number.to_string()),
+                InitialValue::Reference(_) => None,
+            });
+        }
+        let mut params = Vec::new();
+        params.try_reserve_exact(row.len())?;
+        for (value, number) in row.iter().zip(&numbers) {
+            params.push(match value {
+                InitialValue::Reference(bytes) => SqlParam::Binary(bytes),
+                InitialValue::UnsignedDecimal(_) => SqlParam::Text(
+                    number
+                        .as_deref()
+                        .context("missing initial numeric parameter")?,
+                ),
+            });
+        }
+        write_command(connection, &statement, &params, "INSERT 0 1")?;
+    }
+    Ok(())
+}
+
+/// Compare the complete held value multiset; the typed bytea and unsigned
+/// decimal sort order agrees with the native plan, including duplicates.
+pub(super) fn verify_initial_records(
+    connection: &mut PgConnection,
+    group: &InitialTableRows,
+    renderer: &Renderer,
+) -> Result<()> {
+    group.validate(group.definition())?;
+    let relation = qualified(&group.table().to_ascii_lowercase())?;
+    let columns = group
+        .columns()
+        .iter()
+        .map(|column| Ok(format!("t.{}", renderer.identifier(&column.name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let selected = columns
+        .iter()
+        .zip(group.columns())
+        .map(|(name, column)| match column.sql_type {
+            SqlType::Reference => Ok(name.clone()),
+            SqlType::Numeric(_, 0) => Ok(format!("{name}::text")),
+            _ => anyhow::bail!(
+                "unmeasured PostgreSQL initial record column {}",
+                column.name
+            ),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let statement = format!(
+        "SELECT {} FROM {relation} AS t ORDER BY {}",
+        selected.join(","),
+        columns.join(",")
+    );
+    let mut expected = Vec::new();
+    expected.try_reserve_exact(group.rows().len())?;
+    expected.extend(group.rows());
+    expected.sort_unstable();
+    let mut expected = expected.into_iter();
+    query_on(connection, &statement, &[], &mut |mut row| {
+        crate::cancel::check()?;
+        let target = expected
+            .next()
+            .context("unexpected additional PostgreSQL initial record")?;
+        ensure!(
+            row.values.len() == target.len(),
+            "PostgreSQL initial record width differs"
+        );
+        for (index, value) in target.iter().enumerate() {
+            let matches = match value {
+                InitialValue::Reference(bytes) => row.take_binary(index)?.as_slice() == bytes,
+                InitialValue::UnsignedDecimal(number) => {
+                    row.take_text(index)?.parse::<u64>()? == *number
+                }
+            };
+            ensure!(
+                matches,
+                "PostgreSQL initial record changed in {}",
+                group.table()
+            );
+        }
+        Ok(())
+    })?;
+    ensure!(
+        expected.next().is_none(),
+        "missing PostgreSQL initial record in {}",
+        group.table()
+    );
     Ok(())
 }
 

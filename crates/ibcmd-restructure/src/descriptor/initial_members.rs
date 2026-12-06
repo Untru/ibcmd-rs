@@ -28,11 +28,22 @@ fn collection(row: &Brace) -> Result<(&str, &[Brace])> {
     ))
 }
 
+/// Exact declared value identities in the stored Enumeration collection order.
+pub struct InitialEnumValues<'a> {
+    pub class: &'static str,
+    pub values: Vec<EnumValueIdentity<'a>>,
+}
+
+pub struct EnumValueIdentity<'a> {
+    pub uuid: &'a str,
+    pub name: &'a str,
+}
+
 impl Layout {
-    /// Admit only the complete declared collection set, with inline
-    /// attributes and tabular sections. Forms and other owned descriptors
-    /// remain a separate first-publication cohort.
-    pub fn validate_initial_members(&self, row: &Brace, modern: bool) -> Result<()> {
+    fn initial_collections<'a>(
+        &self,
+        row: &'a Brace,
+    ) -> Result<Vec<(&'static str, Coll, &'a [Brace])>> {
         let Some([version, _, declared, collections @ ..]) = row.as_list() else {
             bail!("invalid reference descriptor envelope");
         };
@@ -41,15 +52,30 @@ impl Layout {
             "reference descriptor collection count mismatch"
         );
         let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
         for row in collections {
             let (class, items) = collection(row)?;
             ensure!(seen.insert(class), "duplicate member collection class");
-            let (_, content) = self
+            let (class, content) = self
                 .collections
                 .iter()
                 .find(|(known, _)| *known == class)
                 .context("unknown member collection class")?;
-            match *content {
+            result.push((*class, *content, items));
+        }
+        ensure!(
+            seen.len() == self.collections.len(),
+            "reference descriptor omits a declared collection"
+        );
+        Ok(result)
+    }
+
+    /// Admit only the complete declared collection set, with inline
+    /// attributes and tabular sections. Forms and other owned descriptors
+    /// remain a separate first-publication cohort.
+    pub fn validate_initial_members(&self, row: &Brace, modern: bool) -> Result<()> {
+        for (_, content, items) in self.initial_collections(row)? {
+            match content {
                 Coll::Children("Attribute", wrappers) => {
                     let wrapper = if modern {
                         wrappers.modern
@@ -94,12 +120,112 @@ impl Layout {
                 ),
             }
         }
-        ensure!(
-            seen.len() == self.collections.len(),
-            "reference descriptor omits a declared collection"
-        );
         Ok(())
     }
+
+    /// The shared EnumValues declaration owns the exact envelope emitted by
+    /// the reference writer. The semantic decoder separately checks palette
+    /// membership; no owned form, template or command is admitted here.
+    pub fn initial_enumeration_values<'a>(
+        &self,
+        row: &'a Brace,
+        with_color: bool,
+    ) -> Result<InitialEnumValues<'a>> {
+        let mut result = None;
+        for (class, content, items) in self.initial_collections(row)? {
+            if matches!(content, Coll::EnumValues) {
+                let values = items
+                    .iter()
+                    .map(|item| enum_value(item, with_color))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(result.is_none(), "multiple enumeration value collections");
+                result = Some(InitialEnumValues { class, values });
+            } else {
+                ensure!(
+                    items.is_empty(),
+                    "initial enumeration owned children are not implemented"
+                );
+            }
+        }
+        result.context("enumeration schema has no values collection")
+    }
+}
+
+fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
+    let Some([record, adoption]) = item.as_list() else {
+        bail!("invalid enumeration value envelope");
+    };
+    ensure!(
+        adoption.as_atom() == Some("0"),
+        "unadmitted enumeration value adoption state"
+    );
+    let header = match record.as_list() {
+        Some([revision, header]) if !with_color && revision.as_atom() == Some("0") => header,
+        Some([revision, header, color]) if with_color && revision.as_atom() == Some("1") => {
+            let Some([version, format, index, kind]) = color.as_list() else {
+                bail!("invalid enumeration color envelope");
+            };
+            let Some([index]) = index.as_list() else {
+                bail!("invalid enumeration color index");
+            };
+            ensure!(
+                version.as_atom() == Some("4")
+                    && format.as_atom() == Some("4")
+                    && index.as_atom().and_then(|n| n.parse::<u8>().ok()).is_some()
+                    && (kind.as_atom() == Some("4") || kind.as_atom() == Some("5")),
+                "invalid enumeration color framing"
+            );
+            header
+        }
+        _ => bail!("enumeration value revision differs from configuration compatibility"),
+    };
+    let Some(
+        [
+            version,
+            identity,
+            name,
+            synonym,
+            comment,
+            zero,
+            reserved,
+            nil,
+            tail,
+        ],
+    ) = header.as_list()
+    else {
+        bail!("invalid enumeration value header");
+    };
+    let Some([identity_version, identity_kind, uuid]) = identity.as_list() else {
+        bail!("invalid enumeration value identity envelope");
+    };
+    ensure!(
+        version.as_atom() == Some("3")
+            && identity_version.as_atom() == Some("1")
+            && identity_kind.as_atom() == Some("0")
+            && zero.as_atom() == Some("0")
+            && reserved.as_atom() == Some("0")
+            && nil.as_atom() == Some(NIL_UUID)
+            && tail.as_atom() == Some("0"),
+        "unknown enumeration value header or reserved state"
+    );
+    let uuid = uuid.as_atom().context("enumeration value has no UUID")?;
+    let name = name.as_str().context("enumeration value has no name")?;
+    ensure!(
+        ibcmd_1c_text::is_uuid_like_ascii(uuid.as_bytes())
+            && !uuid.eq_ignore_ascii_case(NIL_UUID)
+            && !name.is_empty()
+            && comment.as_str().is_some(),
+        "invalid enumeration value identity or header text"
+    );
+    let Some((declared, pairs)) = synonym.as_list().and_then(|items| items.split_first()) else {
+        bail!("invalid enumeration value synonym");
+    };
+    ensure!(
+        count(declared)?.checked_mul(2) == Some(pairs.len())
+            && pairs.iter().all(|value| value.as_str().is_some()),
+        "invalid enumeration value synonym framing"
+    );
+    Ok(EnumValueIdentity { uuid, name })
 }
 
 impl AttributeWrapper {

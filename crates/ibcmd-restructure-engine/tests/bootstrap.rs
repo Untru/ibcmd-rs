@@ -10,6 +10,8 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/common/initial_enums.rs"]
+mod initial_enums;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -99,6 +101,40 @@ fn source_with_features(
     document: bool,
     members: Option<MemberSource>,
     static_registry: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_combined_features(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        static_registry,
+        false,
+    )
+}
+
+fn source_with_enums(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    enums: bool,
+) -> BootstrapInput {
+    source_with_combined_features(
+        profile, nondefault, catalogs, document, members, false, enums,
+    )
+    .0
+}
+
+fn source_with_combined_features(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    static_registry: bool,
+    enums: bool,
 ) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -244,6 +280,16 @@ fn source_with_features(
     } else {
         Vec::new()
     };
+    if enums {
+        initial_enums::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -366,85 +412,90 @@ fn static_registry_and_physical_owner_members_compose_in_one_native_preorder() {
     use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
     let registry_name = ibcmd_restructure::service_cache::rows::REGISTRY;
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-        let options = BootstrapOptions {
-            profile,
-            ..options()
-        };
-        let members = Some(MemberSource {
-            line_length: 9,
-            full_types: true,
-        });
-        let (original, _) = source_with_features(profile, false, Some(1), true, members, false);
-        let (mixed, static_owners) =
-            source_with_features(profile, false, Some(1), true, members, true);
-        let control = plan(&original, &options).unwrap();
-        let output = plan(&mixed, &options).unwrap();
-        assert_eq!(output.created_tables, control.created_tables);
-        assert_eq!(output.names.to_text(), control.names.to_text());
-        assert_eq!(output.schema.to_text(), control.schema.to_text());
-        let cache = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
-            plan.params
-                .iter()
-                .filter(|row| row.name.ends_with(".si") && row.name != registry_name)
-                .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        assert_eq!(cache(&output), cache(&control));
-        let root_id = parse_root_plain(&inflate_complete_row(&mixed.staged_rows["root"]).unwrap())
-            .unwrap()
-            .configuration_uuid;
-        let root = ibcmd_restructure::brace::parse_row_strict(
-            &inflate_complete_row(&mixed.staged_rows[&root_id]).unwrap(),
-        )
-        .unwrap();
-        let facts = configuration_service_facts(&root).unwrap();
-        let registry = ibcmd_restructure_engine::si::parse(
-            &inflate(
-                &output
-                    .params
+        for enums in [false, true] {
+            let options = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let members = Some(MemberSource {
+                line_length: 9,
+                full_types: true,
+            });
+            let (original, _) =
+                source_with_combined_features(profile, false, Some(1), true, members, false, enums);
+            let (mixed, static_owners) =
+                source_with_combined_features(profile, false, Some(1), true, members, true, enums);
+            let control = plan(&original, &options).unwrap();
+            let output = plan(&mixed, &options).unwrap();
+            assert_eq!(output.created_tables, control.created_tables);
+            assert_eq!(output.initial_rows, control.initial_rows);
+            assert_eq!(output.names.to_text(), control.names.to_text());
+            assert_eq!(output.schema.to_text(), control.schema.to_text());
+            let cache = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+                plan.params
                     .iter()
-                    .find(|row| row.name == registry_name)
+                    .filter(|row| row.name.ends_with(".si") && row.name != registry_name)
+                    .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(cache(&output), cache(&control));
+            let root_id =
+                parse_root_plain(&inflate_complete_row(&mixed.staged_rows["root"]).unwrap())
                     .unwrap()
-                    .bytes,
+                    .configuration_uuid;
+            let root = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(&mixed.staged_rows[&root_id]).unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
-        let actual = registry
-            .records
-            .iter()
-            .filter(|row| row.parent == root_id)
-            .map(|row| row.uuid.clone())
-            .collect::<Vec<_>>();
-        let expected = facts
-            .children
-            .iter()
-            .flat_map(|(_, ids)| ids.iter().cloned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            actual, expected,
-            "root owner order with nested physical members"
-        );
-        for owner in static_owners {
-            let record = registry
+            .unwrap();
+            let facts = configuration_service_facts(&root).unwrap();
+            let registry = ibcmd_restructure_engine::si::parse(
+                &inflate(
+                    &output
+                        .params
+                        .iter()
+                        .find(|row| row.name == registry_name)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let actual = registry
                 .records
                 .iter()
-                .find(|row| row.uuid == owner.uuid)
-                .unwrap();
-            assert_eq!(record.parent, root_id);
-            assert!(!registry.records.iter().any(|row| row.parent == owner.uuid));
-        }
-        // Every inline member must remain in its owner's native preorder,
-        // including section attributes, rather than drifting after new static roots.
-        let mut positions = BTreeMap::new();
-        for (index, row) in registry.records.iter().enumerate() {
-            assert!(positions.insert(row.uuid.clone(), index).is_none());
-            if row.parent != ibcmd_restructure::brace::NIL_UUID {
-                assert!(
-                    positions
-                        .get(&row.parent)
-                        .is_some_and(|parent| *parent < index)
-                );
+                .filter(|row| row.parent == root_id)
+                .map(|row| row.uuid.clone())
+                .collect::<Vec<_>>();
+            let expected = facts
+                .children
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().cloned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual, expected,
+                "root owner order with nested physical members"
+            );
+            for owner in static_owners {
+                let record = registry
+                    .records
+                    .iter()
+                    .find(|row| row.uuid == owner.uuid)
+                    .unwrap();
+                assert_eq!(record.parent, root_id);
+                assert!(!registry.records.iter().any(|row| row.parent == owner.uuid));
+            }
+            // Every inline member must remain in its owner's native preorder,
+            // including section attributes, rather than drifting after new static roots.
+            let mut positions = BTreeMap::new();
+            for (index, row) in registry.records.iter().enumerate() {
+                assert!(positions.insert(row.uuid.clone(), index).is_none());
+                if row.parent != ibcmd_restructure::brace::NIL_UUID {
+                    assert!(
+                        positions
+                            .get(&row.parent)
+                            .is_some_and(|parent| *parent < index)
+                    );
+                }
             }
         }
     }
@@ -585,6 +636,197 @@ fn static_registry_palette_style_requires_measured_modern_stored_shape() {
             "legacy stored shape accepted modern palette payload on {profile:?}"
         );
         assert!(format!("{:#}", result.unwrap_err()).contains("palette StyleItem requires"));
+    }
+}
+
+#[test]
+fn initial_enumerations_bind_rows_registry_and_main_allocation_on_both_profiles() {
+    use ibcmd_restructure::initial::InitialValue;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let input = source_with_enums(
+                profile,
+                false,
+                mixed.then_some(1),
+                mixed,
+                mixed.then_some(MemberSource {
+                    line_length: 5,
+                    full_types: false,
+                }),
+                true,
+            );
+            let before = input.staged_rows.clone();
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            assert_eq!(input.staged_rows, before);
+            assert_eq!(result.initial_rows.len(), 2);
+            let first = if mixed { 55 } else { 53 };
+            for (index, group) in result.initial_rows.iter().enumerate() {
+                assert_eq!(group.table(), format!("_Enum{}", first + index));
+                group
+                    .validate(
+                        result
+                            .created_tables
+                            .iter()
+                            .find(|table| table.name == group.table())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result.names.number_of(
+                        &Uuid::from_u128(initial_enums::OWNER_IDS[index]).to_string(),
+                        "Enum"
+                    ),
+                    Some((first + index) as u64)
+                );
+                if index == 0 {
+                    assert!(group.rows().is_empty());
+                } else {
+                    let expected = [3, 1, 2]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(order, last)| {
+                            let mut bytes = [0; 16];
+                            bytes[6] = 0xc0;
+                            bytes[7] = last;
+                            vec![
+                                InitialValue::Reference(bytes),
+                                InitialValue::UnsignedDecimal(order as u64),
+                            ]
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(group.rows(), expected);
+                }
+            }
+            for id in initial_enums::VALUE_IDS {
+                assert!(
+                    result
+                        .names
+                        .entries
+                        .iter()
+                        .all(|entry| entry.uuid != Uuid::from_u128(id).to_string()),
+                    "value consumed DBNames number"
+                );
+            }
+            let registry = result
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+                .unwrap();
+            let registry =
+                ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+            let at = registry
+                .records
+                .iter()
+                .position(|row| row.name == "GeneratedValues")
+                .unwrap();
+            let owner = &registry.records[at];
+            let values = &registry.records[at + 1..at + 4];
+            assert_eq!(
+                values
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Третий", "Первый", "Второй"]
+            );
+            assert!(values.iter().all(|row| row.parent == owner.uuid));
+            assert_eq!(
+                result
+                    .params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si"))
+                    .count(),
+                16
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_enum_refuses_unrepresented_or_aliased_values_before_plan() {
+    use ibcmd_restructure::{
+        brace::{Brace, NIL_UUID, parse_row_strict, serialize_row},
+        descriptor::{Coll, layout},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = source_with_enums(profile, false, None, false, None, true);
+        let id = Uuid::from_u128(initial_enums::OWNER_IDS[1]).to_string();
+        let class = layout("Enum")
+            .unwrap()
+            .collections
+            .iter()
+            .find(|(_, kind)| matches!(kind, Coll::EnumValues))
+            .unwrap()
+            .0;
+        for fault in [
+            "count",
+            "duplicate",
+            "nil",
+            "owner-alias",
+            "adoption",
+            "revision",
+        ] {
+            let mut input = source.clone();
+            let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+            let values = tree
+                .as_list_mut()
+                .unwrap()
+                .iter_mut()
+                .filter_map(Brace::as_list_mut)
+                .find(|fields| fields.first().and_then(Brace::as_atom) == Some(class))
+                .unwrap();
+            match fault {
+                "count" => values[1] = Brace::num(7),
+                "duplicate" => values[3] = values[2].clone(),
+                "nil" | "owner-alias" => {
+                    let header = &mut values[2].as_list_mut().unwrap()[0].as_list_mut().unwrap()[1];
+                    header.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] =
+                        Brace::atom(if fault == "nil" { NIL_UUID } else { &id });
+                }
+                "adoption" => values[2].as_list_mut().unwrap()[1] = Brace::num(1),
+                "revision" => {
+                    values[2].as_list_mut().unwrap()[0].as_list_mut().unwrap()[0] = Brace::num(99)
+                }
+                _ => unreachable!(),
+            }
+            input
+                .staged_rows
+                .insert(id.clone(), deflate(&serialize_row(&tree)).unwrap());
+            let before = input.staged_rows.clone();
+            assert!(
+                plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..options()
+                    }
+                )
+                .is_err(),
+                "accepted {fault} on {profile:?}"
+            );
+            assert_eq!(input.staged_rows, before);
+        }
+        let mut unknown = source;
+        unknown
+            .staged_rows
+            .insert(format!("{id}.unknown"), deflate(b"0").unwrap());
+        regenerate_versions(&mut unknown);
+        assert!(
+            plan(
+                &unknown,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                }
+            )
+            .is_err()
+        );
     }
 }
 

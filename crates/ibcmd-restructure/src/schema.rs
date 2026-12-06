@@ -616,6 +616,38 @@ fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
     ])
 }
 
+/// The native main table of an enumeration without data separators. The
+/// enum values are records, not additional fields or DBNames allocations.
+/// The common physical table lowering owns the implicit reference primary
+/// key as well as the declared `ByOrder` index.
+pub fn enum_main_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("enumeration DBNames number is outside the native range");
+    }
+    let table = format!("Enum{number}");
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let order = FieldEntry::new("EnumOrder", false, vec![TypeEntry::new("N", 10, 0, "", 0)]);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), id.to_brace(), order.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            index_brace("ByOrder", true, &["EnumOrder", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
 /// Adds the declared indexes the platform makes for an attribute that gets `Indexing = Index` (or
 /// `IndexWithAdditionalOrder` with `additional_order`), fixes the count and returns their names. Traced on the
 /// platform (cases d0 and d1):
@@ -966,7 +998,7 @@ pub fn push_subtable(table: &mut Brace, subtable: Brace) -> Result<()> {
 // The SQL a table stands for.
 
 /// A storage type before backend-specific SQL rendering.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum SqlType {
     /// Logical `L`, lowered to binary(1) on SQL Server and boolean on PostgreSQL.
     Boolean,
@@ -1039,7 +1071,8 @@ impl SqlType {
 }
 
 /// A column of a physical table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Column {
     pub name: String,
     pub sql_type: SqlType,
@@ -1071,7 +1104,8 @@ impl Column {
 }
 
 /// An index of a physical table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexDef {
     /// The SQL name; empty for the inline primary key, which SQL Server names.
     pub name: String,
@@ -1081,7 +1115,8 @@ pub struct IndexDef {
 }
 
 /// One physical table with its indexes in the platform's creation order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysicalTable {
     /// `_Reference20`, `_Reference20_VT155`.
     pub name: String,

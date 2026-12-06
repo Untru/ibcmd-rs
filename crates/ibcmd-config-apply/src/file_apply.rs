@@ -177,6 +177,12 @@ pub fn apply_plan(
     let schemas = schema_storage(&session, output)?;
     let published = published_schema(&session, output)?;
     let definitions = tables::definitions(&output.published_schema, plan.created_tables())?;
+    let initial_records = definitions
+        .iter()
+        .map(|definition| {
+            tables::initial_records(definition, plan.initial_rows_for(&definition.name))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -213,7 +219,7 @@ pub fn apply_plan(
             rows: &published,
         });
     }
-    for definition in &definitions {
+    for (definition, rows) in definitions.iter().zip(&initial_records) {
         ensure!(
             !session
                 .tables()
@@ -221,10 +227,7 @@ pub fn apply_plan(
             "File plan would replace an existing application table {}",
             definition.name
         );
-        mutations.push(Mutation::Define {
-            definition,
-            rows: &[],
-        });
+        mutations.push(Mutation::Define { definition, rows });
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

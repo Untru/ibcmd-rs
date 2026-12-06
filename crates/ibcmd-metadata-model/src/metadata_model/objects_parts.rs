@@ -1449,6 +1449,10 @@ mod tests {
     fn enum_value_colours_are_auto_or_palette() {
         assert_eq!(text(&enum_value_color("auto").unwrap()), "{4,4,{0},4}");
         assert_eq!(text(&enum_value_color("pal:Red").unwrap()), "{4,4,{2},5}");
+        assert_eq!(
+            text(&enum_value_color("pal:Violet").unwrap()),
+            "{4,4,{8},5}"
+        );
         assert!(enum_value_color("web:Red").is_err());
     }
 

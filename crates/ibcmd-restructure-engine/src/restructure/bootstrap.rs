@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod enumerations;
 mod physical;
 mod registry_only;
 mod seeds;
@@ -21,8 +22,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
-    configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
+    LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -107,6 +108,8 @@ pub struct BootstrapPlan {
     pub params: Vec<ServiceRow>,
     pub files: Vec<ServiceRow>,
     pub created_tables: Vec<PhysicalTable>,
+    /// Configuration-generated typed records for the exact created tables.
+    pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
     /// Declared module assets whose bytes the apply moves unchanged. They
     /// do not contribute schema or service-cache entries. This includes
     /// protected modules; this planner does not rewrite their payloads.
@@ -229,7 +232,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     for (kind, objects) in &root_facts.children {
         let supported_kind = matches!(
             kind.as_str(),
-            LANGUAGE_KIND | COMMON_MODULE_KIND | CATALOG_KIND | DOCUMENT_KIND
+            LANGUAGE_KIND | COMMON_MODULE_KIND | CATALOG_KIND | DOCUMENT_KIND | ENUM_KIND
         ) || registry_only::admitted(kind);
         ensure!(
             supported_kind,
@@ -299,6 +302,41 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == ENUM_KIND {
+                let declared = enumerations::declared(&tree, &context)?;
+                let facts = crate::restructure::caches::facts::ObjectFacts::parse(kind, &tree)?;
+                crate::restructure::caches::plan::enum_type_slots(&facts)?;
+                ensure!(
+                    facts.generated.len() == names.types.len(),
+                    "enumeration generated identity census differs"
+                );
+                for (fact, indexed) in facts.generated.iter().zip(&names.types) {
+                    ensure!(
+                        fact.category == indexed.category
+                            && wire_uuid(&fact.type_id)? == wire_uuid(&indexed.type_id)?
+                            && wire_uuid(&fact.value_id)? == wire_uuid(&indexed.value_id)?,
+                        "enumeration generated identity differs from metadata index"
+                    );
+                }
+                ensure!(
+                    declared.values.len() == names.children.len(),
+                    "enumeration value ownership census differs"
+                );
+                for (value, (name, id)) in declared.values.iter().zip(&names.children) {
+                    ensure!(
+                        *name == format!("{}.{ENUM_VALUE_KIND}.{}", names.full_name, value.name)
+                            && wire_uuid(id)? == wire_uuid(value.uuid)?,
+                        "enumeration value declaration differs from metadata index"
+                    );
+                    ensure!(
+                        identities.insert(wire_uuid(value.uuid)?),
+                        "duplicate initial metadata identity"
+                    );
+                    ensure!(
+                        qualified_names.insert(name.to_lowercase()),
+                        "duplicate qualified metadata name {name}"
+                    );
+                }
             } else {
                 ensure!(
                     names.children.is_empty(),
@@ -342,6 +380,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut physical_objects = Vec::new();
+    let mut enumerations = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -370,6 +409,24 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 kind if registry_only::admitted(kind) => registry_only_headers
                     .remove(&object)
                     .context("registry-only owner lacks its verified descriptor")?,
+                ENUM_KIND => {
+                    let enumeration = enumerations::decode(blob, &context)?;
+                    ensure!(
+                        enumeration.facts.uuid == object,
+                        "enumeration descriptor identity differs from staged row"
+                    );
+                    records.extend(
+                        enumeration.records(
+                            &mut classes,
+                            &uuid,
+                            class_by_kind
+                                .get(kind.as_str())
+                                .context("root has no enumeration class")?,
+                        )?,
+                    );
+                    enumerations.push(enumeration);
+                    continue;
+                }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
                     decode_object(&kind, &tree, &context)
@@ -444,6 +501,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            ensure!(
+                kind != ENUM_KIND,
+                "initial enumeration assets are not implemented"
+            );
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
@@ -479,9 +540,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
     let physical = physical::build(
-        &staged,
-        &root,
-        staged[configuration_rows::ROOT],
+        physical::PhysicalInput {
+            staged: &staged,
+            root: &root,
+            root_row: staged[configuration_rows::ROOT],
+            enumerations: &enumerations,
+        },
         names,
         schema,
         &mut service,
@@ -555,6 +619,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         params,
         files,
         created_tables: physical.tables,
+        initial_rows: physical.initial_rows,
         asset_rows,
         preserved_platform_state: vec![
             "Params .ui licensing records",

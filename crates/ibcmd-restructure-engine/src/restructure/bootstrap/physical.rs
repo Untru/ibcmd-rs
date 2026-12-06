@@ -8,13 +8,15 @@ use crate::restructure::caches::{
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
     owner_map::{Entry as OwnerEntry, OwnerMap},
-    plan::{catalog_shape, document_shape, reference_type_slots, rows, section_entry},
+    plan::{
+        catalog_shape, document_shape, enum_type_slots, reference_type_slots, rows, section_entry,
+    },
     root::{class_of_kind, collections, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry, Section, TypeIndex},
     type_sets::TypeSets,
     xdto_types::{
-        Family, InitialObject, RefNames, XdtoModel, attribute_property,
+        Family, InitialEnumeration, InitialObject, RefNames, XdtoModel, attribute_property,
         document_standard_properties, section_property_line, section_row_block,
         standard_properties,
     },
@@ -33,16 +35,28 @@ pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
     pub names: DbNames,
     pub tables: Vec<PhysicalTable>,
+    pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
+}
+
+pub(super) struct PhysicalInput<'a, 'b> {
+    pub staged: &'a BTreeMap<String, &'b Vec<u8>>,
+    pub root: &'a Brace,
+    pub root_row: &'a [u8],
+    pub enumerations: &'a [super::enumerations::Enumeration],
 }
 
 pub(super) fn build(
-    staged: &BTreeMap<String, &Vec<u8>>,
-    root: &Brace,
-    root_row: &[u8],
+    input: PhysicalInput<'_, '_>,
     names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
 ) -> Result<PhysicalBootstrap> {
+    let PhysicalInput {
+        staged,
+        root,
+        root_row,
+        enumerations,
+    } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -53,11 +67,12 @@ pub(super) fn build(
         ..Default::default()
     };
     let created = create::find_created(&image)?;
-    if created.is_empty() {
+    if created.is_empty() && enumerations.is_empty() {
         return Ok(PhysicalBootstrap {
             schema,
             names,
             tables: vec![],
+            initial_rows: vec![],
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
@@ -95,6 +110,7 @@ pub(super) fn build(
                 .checked_add(section_slots?)?
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
+        .and_then(|count| count.checked_add(enumerations.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -111,6 +127,12 @@ pub(super) fn build(
     // attributes and sections. Incremental creation has a different order.
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
+    }
+    for enumeration in enumerations {
+        running.allocate(
+            &enumeration.facts.uuid,
+            ibcmd_restructure::service_cache::ENUM_KIND,
+        )?;
     }
     for item in &created {
         for attribute in &item.members.attributes {
@@ -151,6 +173,24 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for enumeration in enumerations {
+        let facts = &enumeration.facts;
+        table_names.entries.push(
+            NewTable {
+                kind: &facts.kind,
+                name: &facts.name,
+                object: &facts.uuid,
+                table_number: running
+                    .names_after
+                    .number_of(&facts.uuid, &facts.kind)
+                    .context("initial enum has no table number")?,
+                ref_type_id: &facts.generated_type("Ref")?.type_id,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
+    }
     service.insert(rows::NAMES_TABLES, table_names.render());
     let inputs = Inputs {
         root_row: root_row.to_vec(),
@@ -164,6 +204,22 @@ pub(super) fn build(
         let (object, entry) = create::plan_created(&running, &schema, &inputs, &context, item)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
+    }
+    let mut initial_rows = Vec::new();
+    for enumeration in enumerations {
+        let number = running
+            .names_after
+            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
+            .context("initial enum has no table number")?;
+        let ids = enumeration
+            .values
+            .iter()
+            .map(|value| Ok(*super::wire_uuid(&value.uuid)?.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
+        schema.insert_rebuilt(generated.schema_entry);
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
     }
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
@@ -322,6 +378,54 @@ pub(super) fn build(
             });
         }
     }
+    if !enumerations.is_empty() {
+        let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
+        sections.push(Section {
+            class: all
+                .iter()
+                .find(|collection| {
+                    kind_of_class(&collection.class)
+                        == Some(ibcmd_restructure::service_cache::ENUM_KIND)
+                })
+                .context("enum class")?
+                .class
+                .clone(),
+            entries: order
+                .into_iter()
+                .map(|uuid| {
+                    let item = enumerations
+                        .iter()
+                        .find(|item| item.facts.uuid == uuid)
+                        .context("input enumeration")?;
+                    Ok(Entry {
+                        object: uuid.to_owned(),
+                        types: enum_type_slots(&item.facts)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        });
+    }
+    for enumeration in enumerations {
+        let facts = &enumeration.facts;
+        sets.add_object(
+            &facts.kind,
+            &enum_type_slots(facts)?
+                .into_iter()
+                .map(|slot| (slot.index, slot.type_id))
+                .collect::<Vec<_>>(),
+        )?;
+        help.entries.push(HelpProps::enum_entry(facts)?);
+        for property in [
+            "ListPresentation",
+            "ExtendedListPresentation",
+            "Explanation",
+        ] {
+            let pairs = facts.localized(property)?;
+            if !pairs.is_empty() {
+                synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+            }
+        }
+    }
     let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
     let index = TypeIndex {
         sections: section_order
@@ -358,10 +462,31 @@ pub(super) fn build(
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
     service.insert(rows::SYNONYMS, synonyms.render());
-    service.insert(rows::XDTO, XdtoModel::initial_objects(&xdto)?.render());
+    let enum_names = enumerations
+        .iter()
+        .map(|item| {
+            item.values
+                .iter()
+                .map(|value| value.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let enum_types = enumerations
+        .iter()
+        .zip(&enum_names)
+        .map(|(item, values)| InitialEnumeration {
+            name: &item.facts.name,
+            values,
+        })
+        .collect::<Vec<_>>();
+    service.insert(
+        rows::XDTO,
+        XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?.render(),
+    );
     Ok(PhysicalBootstrap {
         schema,
         names: running.names_after,
         tables,
+        initial_rows,
     })
 }
