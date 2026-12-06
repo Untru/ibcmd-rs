@@ -9,9 +9,11 @@
 //! `docs/apply/derived-caches.md`. These are native protocol facts, not EDT
 //! metadata-object slots or per-application identities.
 
+pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    LANGUAGE_KIND, StaticRegistryKind,
+    CATALOG_KIND, COMMON_MODULE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DEFINED_TYPE_KIND,
+    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND,
+    StaticRegistryKind,
 };
 
 pub mod configuration_rows {
@@ -28,6 +30,17 @@ pub mod configuration_rows {
 }
 
 pub const DB_NAMES: &str = "DBNames";
+pub const CONSTANT_TABLE_KIND: &str = "Const";
+pub const CONSTANT_VALUE_KIND: &str = "Fld";
+pub const CONSTANTS_GROUP_KIND: &str = "Consts";
+pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
+pub const CONSTANT_EXTENDED_PRESENTATION: &str = "ExtendedPresentation";
+pub const FUNCTIONAL_OPTION_CONTENT_MEMBER: &str = "Object";
+pub const CONSTANT_GENERATED_CATEGORIES: &[(&str, &str)] = &[
+    ("Manager", "ConstantManager"),
+    ("ValueManager", "ConstantValueManager"),
+    ("ValueKey", "ConstantValueKey"),
+];
 pub const DB_NAMES_VERSION: &str = "DBNamesVersion-DBNames";
 pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const DB_NAMES_EXTENSION_VERSION_PREFIX: &str = "DBNamesVersion-DBNames-Ext-";
@@ -49,6 +62,7 @@ pub const EMPTY_XDTO_XML: &str = concat!(
     "\t\t<import namespace=\"http://v8.1c.ru/8.1/data/enterprise\"/>\r\n",
     "\t</package>\r\n</model>"
 );
+pub const XDTO_PACKAGE_END: &str = "\t</package>";
 
 /// Native XDTO value-type envelope for a first Enumeration. The empty
 /// enumeration member is a protocol element, followed by named values in
@@ -74,6 +88,19 @@ pub fn enumeration_xdto_type(name: &str, values: &[String]) -> anyhow::Result<St
     }
     block.push_str("\t\t</valueType>\r\n");
     Ok(block)
+}
+
+/// The prefixed names, rather than the bare metadata segment, are XML NCNames.
+pub fn constant_xdto_types(name: &str, value: &str) -> anyhow::Result<String> {
+    let manager = format!("ConstantValueManager.{name}");
+    let key = format!("ConstantValueKey.{name}");
+    anyhow::ensure!(
+        !name.is_empty() && ibcmd_1c_text::is_ncname(&manager) && ibcmd_1c_text::is_ncname(&key),
+        "invalid constant XDTO name"
+    );
+    Ok(format!(
+        "\t\t<objectType name=\"{manager}\">\r\n{value}\t\t</objectType>\r\n\t\t<objectType name=\"{key}\"/>\r\n"
+    ))
 }
 
 pub mod rows {

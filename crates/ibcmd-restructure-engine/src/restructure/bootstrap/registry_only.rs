@@ -1,5 +1,5 @@
-//! Closed descriptor-only roots. Static owners contribute only a registry
-//! row; DefinedType contributes its separately verified generated slot.
+//! Closed, fully reconstructed initial descriptors. Static owners contribute
+//! only a registry row; generated and singleton owners return typed facts.
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
@@ -12,7 +12,9 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{DEFINED_TYPE_KIND, DOCUMENT_KIND, StaticRegistryKind},
+    service_cache::{
+        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND, StaticRegistryKind,
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -20,10 +22,18 @@ use std::{
     sync::Arc,
 };
 
-use super::generated_types::Generated;
+use super::{
+    constants::{self, Constant},
+    functional_options::{self, FunctionalOption},
+    generated_types::Generated,
+};
 
 pub(super) fn admitted(kind: &str) -> bool {
-    StaticRegistryKind::from_kind(kind).is_some() || kind == DEFINED_TYPE_KIND
+    StaticRegistryKind::from_kind(kind).is_some()
+        || matches!(
+            kind,
+            DEFINED_TYPE_KIND | CONSTANT_KIND | FUNCTIONAL_OPTION_KIND
+        )
 }
 
 struct Candidate {
@@ -41,6 +51,8 @@ struct Candidate {
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<Generated>,
+    pub constant: Option<Constant>,
+    pub functional_option: Option<FunctionalOption>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -151,6 +163,12 @@ pub(super) fn verify(
             );
             let generated = if kind == DEFINED_TYPE_KIND {
                 Some(Generated::decode(identities)?)
+            } else if kind == CONSTANT_KIND {
+                ensure!(
+                    identities.children.is_empty() && identities.type_definition.is_none(),
+                    "constant has unrepresented child or type definition"
+                );
+                None
             } else {
                 ensure!(
                     identities.children.is_empty()
@@ -224,6 +242,25 @@ pub(super) fn verify(
             "registry-only {} has an unrepresented stored descriptor field or layout",
             candidate.kind
         );
+        let constant = if candidate.kind == CONSTANT_KIND {
+            Some(constants::decode(
+                &candidate.xml,
+                &candidate.header,
+                object_names(CONSTANT_KIND, &candidate.tree)?,
+                &compiler,
+            )?)
+        } else {
+            None
+        };
+        let functional_option = if candidate.kind == FUNCTIONAL_OPTION_KIND {
+            Some(functional_options::decode(
+                &candidate.xml,
+                &candidate.header,
+                &compiler,
+            )?)
+        } else {
+            None
+        };
         let header = candidate.header;
         ensure!(
             headers
@@ -231,7 +268,9 @@ pub(super) fn verify(
                     header.uuid.clone(),
                     VerifiedDescriptor {
                         header,
-                        generated: candidate.generated
+                        generated: candidate.generated,
+                        constant,
+                        functional_option,
                     }
                 )
                 .is_none(),

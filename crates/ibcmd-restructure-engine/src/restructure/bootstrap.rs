@@ -4,7 +4,9 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod constants;
 mod enumerations;
+mod functional_options;
 mod generated_types;
 mod physical;
 mod registry_only;
@@ -382,6 +384,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
+    let mut constants = Vec::new();
+    let mut functional_options = Vec::new();
     let mut physical_objects = Vec::new();
     let mut enumerations = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
@@ -407,6 +411,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let blob = staged
                 .get(&object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
+            let mut flags = (0, 0);
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
                 kind if registry_only::admitted(kind) => {
@@ -416,6 +421,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
+                    }
+                    if let Some(constant) = verified.constant {
+                        flags.1 = u8::from(constant.use_standard_commands);
+                        constants.push(constant);
+                    }
+                    if let Some(option) = verified.functional_option {
+                        functional_options.push(option);
                     }
                     verified.header
                 }
@@ -483,7 +495,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 kind: index,
                 name: header.name,
                 synonyms: escaped_synonyms(header.synonym),
-                flags: (0, 0),
+                flags,
             });
         }
     }
@@ -549,6 +561,32 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
+    if !functional_options.is_empty() {
+        let registered = records
+            .iter()
+            .enumerate()
+            .map(|(position, record)| {
+                Ok((
+                    wire_uuid(&record.uuid)?,
+                    (
+                        classes
+                            .get(record.kind)
+                            .context("unbound registry class")?
+                            .as_str(),
+                        position,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(
+            registered.len() == records.len(),
+            "duplicate registered metadata identity"
+        );
+        service.insert(
+            protocol::CACHE_CF8B5E0F,
+            functional_options::content_cache(&functional_options, &registered)?,
+        );
+    }
     let original_names_max = names.max;
     let physical = physical::build(
         physical::PhysicalInput {
@@ -556,6 +594,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            constants: &constants,
+            functional_options: &functional_options,
+            configuration_uuid: &uuid,
         },
         names,
         schema,

@@ -890,8 +890,25 @@ pub fn enumeration_entry(number: u64) -> Brace {
 
 /// Storage of a single, non-separated owned constant.
 pub fn constant_entry(number: u64, field_number: u64, value: TypeEntry) -> Brace {
+    constant_entry_types(number, field_number, vec![value])
+}
+
+/// Measured non-separated first-publication singleton; use the same
+/// native physical entry as the existing single-value owned constant.
+pub fn constant_main_entry(number: u64, field_number: u64, types: Vec<TypeEntry>) -> Result<Brace> {
+    anyhow::ensure!(
+        number > 0
+            && number.checked_add(1) == Some(field_number)
+            && field_number <= i64::MAX as u64
+            && !types.is_empty(),
+        "invalid constant DBNames allocation or value pattern"
+    );
+    Ok(constant_entry_types(number, field_number, types))
+}
+
+fn constant_entry_types(number: u64, field_number: u64, types: Vec<TypeEntry>) -> Brace {
     let name = format!("Const{number}");
-    let value = FieldEntry::new(&format!("Fld{field_number}"), false, vec![value]);
+    let value = FieldEntry::new(&format!("Fld{field_number}"), false, types);
     let key = FieldEntry::new("RecordKey", false, vec![TypeEntry::new("B", 1, 0, "", 0)]);
     let index = IndexEntry {
         name: "ByKey".into(),

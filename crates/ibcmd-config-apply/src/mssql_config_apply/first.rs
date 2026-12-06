@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
     initial::{InitialTableRows, InitialValue},
-    schema::{PhysicalTable, create_index_sql, create_table_sql},
+    schema::{Column, PhysicalTable, SqlType, create_index_sql, create_table_sql},
     service_cache::configuration_rows,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
@@ -201,15 +201,43 @@ fn identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn initial_value(sql: &mut String, value: &InitialValue) -> Result<()> {
+fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Result<()> {
     match value {
-        InitialValue::Reference(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+            write!(sql, "0x{}", hex_upper(bytes))?
+        }
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
+        InitialValue::ZeroDecimal => sql.push('0'),
+        InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),
+        InitialValue::EmptyString | InitialValue::EmptyFixedString => sql.push_str("N''"),
+        InitialValue::ZeroReferenceType => sql.push_str("0x00000000"),
+        InitialValue::UndefinedValueStorage => write!(
+            sql,
+            "0x{}",
+            hex_upper(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES)
+        )?,
+        InitialValue::EmptyDateTime => {
+            let year = year_offset
+                .checked_add(1)
+                .filter(|year| (1..=9999).contains(year))
+                .context("empty date is outside SQL Server calendar")?;
+            write!(sql, "CONVERT(datetime2(0),N'{year:04}-01-01T00:00:00',126)")?;
+        }
+        InitialValue::UndefinedType => sql.push_str("0x01"),
+        InitialValue::ConstantRecordKey => write!(
+            sql,
+            "0x{}",
+            hex_upper(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES)
+        )?,
     }
     Ok(())
 }
 
-fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<()> {
+fn insert_initial_records(
+    sql: &mut String,
+    group: &InitialTableRows,
+    year_offset: i64,
+) -> Result<()> {
     group.validate(group.definition())?;
     identifier(group.table())?;
     let columns = group
@@ -232,9 +260,47 @@ fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<
             if index != 0 {
                 sql.push(',');
             }
-            initial_value(sql, value)?;
+            initial_value(sql, value, year_offset)?;
         }
         sql.push_str(");\n");
+    }
+    Ok(())
+}
+
+fn initial_predicate(
+    sql: &mut String,
+    column: &Column,
+    value: &InitialValue,
+    year_offset: i64,
+) -> Result<()> {
+    // SQL Server collation compares trailing whitespace as equal. Prove
+    // native fixed padding and zero-length variable values by bytes, not
+    // the collation's equality. Likewise bind the whole variable blob.
+    let name = &column.name;
+    match value {
+        InitialValue::EmptyString => write!(sql, "DATALENGTH({name})=0")?,
+        InitialValue::EmptyFixedString => {
+            let SqlType::NChar(width) = column.sql_type else {
+                anyhow::bail!("fixed seed column differs")
+            };
+            write!(
+                sql,
+                "DATALENGTH({name})={} AND CONVERT(varbinary(max),{name})=CONVERT(varbinary(max),CONVERT(nchar({width}),N''))",
+                u64::from(width) * 2
+            )?;
+        }
+        InitialValue::UndefinedValueStorage => {
+            write!(
+                sql,
+                "DATALENGTH({name})={} AND {name}=",
+                ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES.len()
+            )?;
+            initial_value(sql, value, year_offset)?;
+        }
+        _ => {
+            write!(sql, "{name}=")?;
+            initial_value(sql, value, year_offset)?;
+        }
     }
     Ok(())
 }
@@ -260,6 +326,7 @@ fn assert_initial_records(
     sql: &mut String,
     table: &PhysicalTable,
     group: Option<&InitialTableRows>,
+    year_offset: i64,
 ) -> Result<()> {
     identifier(&table.name)?;
     if let Some(group) = group {
@@ -296,8 +363,7 @@ fn assert_initial_records(
                 if index != 0 {
                     proof.push_str(" AND ");
                 }
-                write!(proof, "{}=", column.name)?;
-                initial_value(&mut proof, value)?;
+                initial_predicate(&mut proof, column, value, year_offset)?;
             }
             writeln!(
                 proof,
@@ -513,7 +579,7 @@ fn render(
         if let Some(group) = plan.initial_rows_for(&table.name) {
             group.validate(table)?;
             assert_seed_target(&mut sql, table)?;
-            insert_initial_records(&mut sql, group)?;
+            insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
         }
     }
     let output = plan.output();
@@ -544,7 +610,12 @@ fn render(
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, source, output);
     for table in plan.created_tables() {
-        assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name))?;
+        assert_initial_records(
+            &mut sql,
+            table,
+            plan.initial_rows_for(&table.name),
+            offset.unwrap_or(0),
+        )?;
     }
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
@@ -797,7 +868,7 @@ mod tests {
             let mut changed = seed.definition().clone();
             changed.indexes[0].columns.reverse();
             let mut sql = String::new();
-            assert!(assert_initial_records(&mut sql, &changed, Some(seed)).is_err());
+            assert!(assert_initial_records(&mut sql, &changed, Some(seed), 0).is_err());
             assert!(sql.is_empty());
         }
     }
