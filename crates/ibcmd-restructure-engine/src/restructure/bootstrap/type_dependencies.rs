@@ -35,10 +35,15 @@ fn direct_refs(pattern: &Brace, declared: &BTreeMap<Uuid, &str>) -> Result<Vec<S
     let mut seen = BTreeSet::new();
     let mut refs = Vec::new();
     for item in items {
-        if let Some([tag, value]) = item.as_list()
-            && tag.as_str() == Some("#")
-            && let Some(id) = value.as_atom()
+        if let Some(fields) = item.as_list()
+            && fields.first().and_then(Brace::as_str) == Some("#")
         {
+            let [_, value] = fields else {
+                anyhow::bail!("unrepresented stored type reference field");
+            };
+            let id = value
+                .as_atom()
+                .context("stored type reference identity is not an atom")?;
             let identity = Uuid::parse_str(id).context("invalid stored type reference identity")?;
             let Some(canonical) = declared.get(&identity) else {
                 continue;

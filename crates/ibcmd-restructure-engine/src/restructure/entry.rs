@@ -161,6 +161,9 @@ impl RefTables {
                 None
             };
             if let Some((key, inner)) = defined {
+                if !matches!(item.as_list(), Some([_, _])) {
+                    bail!("defined type reference contains an unrepresented field");
+                }
                 let key = key.as_str();
                 if active.contains(key) {
                     bail!("cyclic defined type dependency at {key}");
