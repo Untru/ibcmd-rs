@@ -32,6 +32,8 @@ The completed bounded candidate passed:
 | `cargo clippy --no-deps -p ibcmd-restructure -p ibcmd-restructure-engine -p ibcmd-config-apply -p ibcmd-metadata-model --lib -- -D warnings` | pass |
 | `npx --yes @fission-ai/openspec@1.6.0 validate replace-native-configuration-operations --strict --no-interactive` | valid |
 | `tools/validate-physical-adapter-policy.ps1` and `-SelfTest` | both passed |
+| `cargo fmt --all --check`; `git diff --cached --check` | both passed |
+| `cargo xtask affected --base b36b0ac91969b2c6b9ce4a5a6a2ae71814544b1a` | pass; reports the five affected crates and required root/CI gates |
 
 The planner tests compile a synthetic complete stage in memory, and bind all
 four rowsets and both schema copies through the existing fingerprint. Both
@@ -79,3 +81,33 @@ remain separate. The historical 8.5 reference includes 8.5.1.1150; the
 8.5.1.1529 generated descriptors are covered here by the pure profile plan,
 not a fresh platform or live backend result. Full required CI and independent
 review remain the merge gate.
+
+## Scratch custody and cleanup
+
+All tests used uniquely owned temporary namespaces and a single owned build
+target with two build jobs, reused only by the imminent next verification
+step. There were no live database or platform-process resources. The scratch
+namespaces `tmp-red`, `tmp-green`, `tmp-regression`, `tmp-final-integration`,
+`tmp-final-units`, `tmp-metadata-root`, `tmp-clippy`, `tmp-policy`,
+`tmp-core-replay`, `tmp-clippy-no-deps` and `tmp-affected` were individually
+checked empty and removed; verified absent after their runs. The successful
+strict OpenSpec run left a Node compile cache in its owned `tmp-spec`
+namespace (572 files, 1,472,592 bytes); exact-path removal was rejected by
+the execution policy, so it is recorded as blocked, not silently retained or
+bypassed. No active owner process or reparse point was found there.
+
+After the affected report, the entire owned target (17,167 files,
+5,364,817,356 measured file bytes) was cleaned using `cargo clean` and the
+path was verified absent. Host free-space readings immediately before and
+after that cleanup (bytes):
+
+| Drive | Before | After |
+|---|---:|---:|
+| C: | 34,817,548,288 | 34,817,478,656 |
+| E: | 306,503,753,728 | 306,503,753,728 |
+| F: | 252,643,766,272 | 257,578,070,016 |
+
+The host has concurrent work; free-space deltas are observed values rather
+than attribution to one process. Compact committed source/spec/test evidence
+is preserved, and no ephemeral database, source export or compilation cache
+is committed.
