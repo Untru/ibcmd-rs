@@ -121,9 +121,6 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Apply(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config apply")
         }
-        Ok(Invocation::Save(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config save")
-        }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
@@ -165,7 +162,7 @@ fn refuse_postgres(command: &str) -> i32 {
 /// flag here or from the settings in the library (`infobase::import_config`).
 pub(crate) fn postgres_refusal(command: &str) -> String {
     format!(
-        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load"
+        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступна также config save"
     )
 }
 

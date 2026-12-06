@@ -531,6 +531,201 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
 }
 
 #[test]
+fn postgres_save_validates_its_target_and_preserves_prior_output() {
+    let out = TempDir::new("postgres-save-target");
+    let file = out.path().join("prior.cf");
+    let report = out.path().join("report.json");
+    fs::write(&file, b"prior CF remains intact").unwrap();
+    let output = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--dbms=PostgreSQL",
+        "--db-name=save_target",
+        "--db-server=127.0.0.1 port=0",
+        "--db",
+        &format!("--report={}", report.display()),
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "[INFO] Сохранение конфигурации в файл...\n"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"prior CF remains intact");
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["operation"], "infobase config save");
+    assert_eq!(report["ok"], false);
+}
+
+#[test]
+fn postgres_save_publishes_exact_rows_in_both_profiles_and_modes() {
+    use ibcmd_cf::archive::decode_packed_archive_with_policy;
+    use ibcmd_core::{
+        artifact::StorageProfileId, limits::ResourceLimits, source_policy::SourceOperationPolicy,
+    };
+    use std::{
+        collections::BTreeMap,
+        fmt::Write as _,
+        io::{ErrorKind, Read},
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+
+    fn packed(path: &Path) -> BTreeMap<String, Vec<u8>> {
+        decode_packed_archive_with_policy(
+            fs::File::open(path).unwrap(),
+            ResourceLimits::for_input_bytes(fs::metadata(path).unwrap().len()),
+            StorageProfileId::parse("storage:pg-save-test").unwrap(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .into_parts()
+        .2
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect()
+    }
+    fn message(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+        stream.write_all(&[tag]).unwrap();
+        stream
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+    }
+    fn row(stream: &mut TcpStream, columns: &[&[u8]]) {
+        let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+        for column in columns {
+            body.extend_from_slice(&(column.len() as u32).to_be_bytes());
+            body.extend_from_slice(column);
+        }
+        message(stream, b'D', &body);
+    }
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (platform, fixture) in [
+        ("8.3.27.2214", "external/config_compat/c10_e27/input.cf"),
+        ("8.5.1.1150", "file-infobase/tiny.cf"),
+    ] {
+        let expected = packed(&fixture_root.join(fixture));
+        assert!(expected.contains_key("root"));
+        for stored_only in [false, true] {
+            let dir = TempDir::new("pg-save-exact");
+            let destination = dir.path().join("saved.cf");
+            fs::write(&destination, b"previous output").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let rows = expected.clone();
+            let server = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("synthetic save endpoint: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut length = [0; 4];
+                stream.read_exact(&mut length).unwrap();
+                let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+                stream.read_exact(&mut startup).unwrap();
+                message(&mut stream, b'R', &0u32.to_be_bytes());
+                message(&mut stream, b'Z', b"I");
+                let mut queries = Vec::new();
+                loop {
+                    let mut header = [0; 5];
+                    stream.read_exact(&mut header).unwrap();
+                    let mut body =
+                        vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+                    stream.read_exact(&mut body).unwrap();
+                    if header[0] == b'X' {
+                        break;
+                    }
+                    assert_eq!(header[0], b'Q');
+                    let query = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                    let (tag, state) = if query.starts_with("BEGIN ") {
+                        ("BEGIN".to_owned(), b"T")
+                    } else if query == "COMMIT" {
+                        ("COMMIT".to_owned(), b"I")
+                    } else if query.starts_with("SET LOCAL ") {
+                        ("SET".to_owned(), b"T")
+                    } else if query.starts_with("LOCK TABLE ") {
+                        ("LOCK TABLE".to_owned(), b"T")
+                    } else if query.starts_with("SELECT count(*)=") {
+                        row(&mut stream, &[b"t"]);
+                        ("SELECT 1".to_owned(), b"T")
+                    } else if query.ends_with("FROM ONLY public.config") {
+                        for (name, bytes) in &rows {
+                            let mut hex = String::new();
+                            for byte in bytes {
+                                write!(&mut hex, "{byte:02x}").unwrap();
+                            }
+                            let size = bytes.len().to_string();
+                            row(
+                                &mut stream,
+                                &[
+                                    name.as_bytes(),
+                                    b"0",
+                                    hex.as_bytes(),
+                                    size.as_bytes(),
+                                    size.as_bytes(),
+                                ],
+                            );
+                        }
+                        (format!("SELECT {}", rows.len()), b"T")
+                    } else if query == "SELECT DISTINCT filename::text FROM ONLY public.configsave"
+                    {
+                        assert!(!stored_only);
+                        ("SELECT 0".to_owned(), b"T")
+                    } else {
+                        panic!("unexpected save query: {query}");
+                    };
+                    message(&mut stream, b'C', format!("{tag}\0").as_bytes());
+                    message(&mut stream, b'Z', state);
+                    queries.push(query.to_owned());
+                }
+                queries
+            });
+            let server_arg = format!("--db-server={address}");
+            let platform_arg = format!("--platform={platform}");
+            let mut args = vec![
+                "infobase",
+                "config",
+                "save",
+                "--dbms=PostgreSQL",
+                "--db-name=synthetic_save",
+                "--db-user=synthetic",
+                &server_arg,
+                &platform_arg,
+            ];
+            if stored_only {
+                args.push("--db");
+            }
+            args.push(destination.to_str().unwrap());
+            let output = run(&args);
+            let queries = server.join().unwrap();
+            assert!(
+                output.status.success(),
+                "{platform}/{stored_only}: {output:?}"
+            );
+            assert_eq!(packed(&destination), expected);
+            assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+            assert_eq!(
+                queries.iter().any(|q| q.contains("public.configsave")),
+                !stored_only
+            );
+        }
+    }
+}
+
+#[test]
 fn the_database_password_can_come_from_stdin() {
     let out = TempDir::new("stdin");
     fs::write(out.path().join("x.txt"), b"x").unwrap();
