@@ -193,6 +193,14 @@ impl Context {
 
 /// Builds the context from the plan's input.
 pub fn context(inputs: &Inputs) -> Result<Context> {
+    context_mode(inputs, false)
+}
+
+pub(super) fn initial_context(inputs: &Inputs) -> Result<Context> {
+    context_mode(inputs, true)
+}
+
+fn context_mode(inputs: &Inputs, first: bool) -> Result<Context> {
     let mut descriptors = std::collections::BTreeMap::new();
     for (name, row) in &inputs.staged.old_descriptors {
         descriptors.insert(name.to_ascii_lowercase(), row.clone());
@@ -232,7 +240,11 @@ pub fn context(inputs: &Inputs) -> Result<Context> {
     let order = collection_of(&all, COMMON_ATTRIBUTE_CLASS)
         .map(|collection| collection.objects.clone())
         .unwrap_or_default();
-    let common = CommonAttributes::from_rows(&order, &|uuid: &str| in_context(uuid).ok())?;
+    let common = if first {
+        CommonAttributes::with_reference_tables(&order, &|uuid: &str| in_context(uuid).ok(), &refs)?
+    } else {
+        CommonAttributes::from_rows(&order, &|uuid: &str| in_context(uuid).ok())?
+    };
     Ok(Context {
         refs,
         common,
@@ -322,6 +334,26 @@ pub fn plan_created(
     context: &Context,
     item: &Created,
 ) -> Result<(ObjectPlan, Brace)> {
+    plan_created_mode(running, schema, Some(inputs), context, item)
+}
+
+/// Only the closed initial inventory can plan shared fields before first publication.
+pub(crate) fn plan_initial_created(
+    running: &Running,
+    schema: &DbSchema,
+    context: &Context,
+    item: &Created,
+) -> Result<(ObjectPlan, Brace)> {
+    plan_created_mode(running, schema, None, context, item)
+}
+
+fn plan_created_mode(
+    running: &Running,
+    schema: &DbSchema,
+    incremental: Option<&Inputs>,
+    context: &Context,
+    item: &Created,
+) -> Result<(ObjectPlan, Brace)> {
     let label = item.kind.label();
     let name = &item.facts.name;
     if !item.members.others.is_empty() {
@@ -361,28 +393,30 @@ pub fn plan_created(
     }
     // A common attribute that applies to every new object must be a data separator: another one adds
     // properties to the XDTO type that are not modelled (`new-object.md` 1.2).
-    for attribute in context.common.automatic() {
-        if !attribute.separates_data {
-            bail!(
-                "the common attribute {} applies to every new object and is no data separator: not built",
-                attribute.name
-            );
+    if let Some(inputs) = incremental {
+        for attribute in context.common.automatic() {
+            if !attribute.separates_data {
+                bail!(
+                    "the common attribute {} applies to every new object and is no data separator: not built",
+                    attribute.name
+                );
+            }
         }
-    }
-    for attribute in &context.common.attributes {
-        let changed = match (
-            inputs.staged.new_descriptors.get(&attribute.uuid),
-            inputs.objects.get(&attribute.uuid),
-        ) {
-            (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if changed {
-            bail!(
-                "the stage changes the common attribute {}: a new object is not planned with it",
-                attribute.name
-            );
+        for attribute in &context.common.attributes {
+            let changed = match (
+                inputs.staged.new_descriptors.get(&attribute.uuid),
+                inputs.objects.get(&attribute.uuid),
+            ) {
+                (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if changed {
+                bail!(
+                    "the stage changes the common attribute {}: a new object is not planned with it",
+                    attribute.name
+                );
+            }
         }
     }
 

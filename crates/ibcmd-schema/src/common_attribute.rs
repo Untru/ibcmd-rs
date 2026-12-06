@@ -1,6 +1,8 @@
 //! Measured CommonAttribute descriptor and its declared separation property.
 
 pub const KIND: &str = "CommonAttribute";
+/// A document's shared-field index has a separate DBNames identity.
+pub const DOCUMENT_INDEX_KIND: &str = "ByField";
 pub const DESCRIPTOR_VERSION: &str = "5";
 pub const DESCRIPTOR_FIELDS: usize = 15;
 pub const BODY_SLOT: usize = 1;

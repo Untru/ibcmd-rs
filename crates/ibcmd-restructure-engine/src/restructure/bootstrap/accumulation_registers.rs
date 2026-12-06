@@ -14,8 +14,9 @@ use crate::{
                 RefNames, XdtoModel, attribute_property, primitive_property, reference_property,
             },
         },
-        create::Created,
-        entry::{RefTables, pattern_types},
+        common::CommonAttributes,
+        create::{Context as PhysicalContext, Created},
+        entry::{pattern_types, verify_index_key},
         names::DbNames,
         object::ObjectKind,
         plan::Running,
@@ -353,12 +354,31 @@ impl AccumulationRegister {
             l::TURNOVER_TOTALS_KIND
         }
     }
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    pub(super) fn bind_common(&self, common: &CommonAttributes) -> Result<()> {
+        ensure!(
+            common
+                .applying(&self.header.uuid)
+                .iter()
+                .all(|attribute| attribute.indexing != 2),
+            "additional-order accumulation register common-attribute layout is not independently measured"
+        );
+        ensure!(
+            !self.splitting
+                || common
+                    .applying(&self.header.uuid)
+                    .iter()
+                    .all(|attribute| attribute.indexing != 1),
+            "shared-indexed totals-splitting combination is not measured"
+        );
+        Ok(())
+    }
+    pub(super) fn allocate(&self, running: &mut Running, common: &CommonAttributes) -> Result<()> {
         let owner = &self.header.uuid;
         running.allocate(owner, l::TABLE_KIND)?;
         for member in self.physical_members() {
             running.allocate(&member.header.uuid, "Fld")?;
         }
+        super::physical::allocate_shared_fields(owner, running, common)?;
         for member in self.physical_members() {
             if member.index == MemberIndex::Plain {
                 running.allocate(
@@ -369,6 +389,16 @@ impl AccumulationRegister {
                         l::PROPERTY_INDEX
                     },
                 )?;
+            }
+        }
+        for attribute in common.applying(owner) {
+            if attribute.indexing == 1
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, l::PROPERTY_INDEX)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, l::PROPERTY_INDEX)?;
             }
         }
         if self.has_totals() {
@@ -434,12 +464,14 @@ impl AccumulationRegister {
     pub(super) fn append_tables(
         &self,
         names: &DbNames,
-        refs: &RefTables,
+        context: &PhysicalContext,
         created: &[Created],
         first_turnover: bool,
         schema: &mut DbSchema,
         tables: &mut Vec<PhysicalTable>,
     ) -> Result<()> {
+        let refs = &context.refs;
+        let common = &context.common;
         let number = |kind: &str| {
             names
                 .number_of(&self.header.uuid, kind)
@@ -482,6 +514,27 @@ impl AccumulationRegister {
                 MemberKind::Resource => resources.push(field),
                 MemberKind::Attribute => properties.push((field, index)),
             }
+        }
+        for attribute in common.applying(&self.header.uuid) {
+            let number = names
+                .number_of(&attribute.uuid, "Fld")
+                .context("accumulation register shared field missing")?;
+            let field = FieldEntry::new(&format!("Fld{number}"), false, attribute.types.clone());
+            let index = if attribute.indexing == 1 {
+                verify_index_key(
+                    &field,
+                    &attribute.name,
+                    "accumulation register shared member",
+                )?;
+                Some(
+                    names
+                        .number_of(&attribute.uuid, l::PROPERTY_INDEX)
+                        .context("accumulation register shared index missing")?,
+                )
+            } else {
+                None
+            };
+            properties.push((field, index));
         }
         let aggregates = if self.balance {
             None
@@ -563,6 +616,7 @@ impl AccumulationRegister {
         &self,
         created: &[Created],
         refs: &RefNames<'_>,
+        common: &CommonAttributes,
         model: &mut XdtoModel,
     ) -> Result<()> {
         let mut seen = BTreeSet::from([
@@ -595,17 +649,21 @@ impl AccumulationRegister {
                 .push(ibcmd_restructure::service_cache::accumulation_record_type_xdto_property());
         }
         properties.push(primitive_property("Active", "xs:boolean", false));
-        for member in self.physical_members() {
+        for (name, pattern) in self
+            .physical_members()
+            .map(|member| (&member.header.name, &member.pattern))
+            .chain(
+                common
+                    .applying(&self.header.uuid)
+                    .into_iter()
+                    .map(|attribute| (&attribute.name, &attribute.pattern)),
+            )
+        {
             ensure!(
-                seen.insert(member.header.name.to_lowercase()),
+                seen.insert(name.to_lowercase()),
                 "duplicate accumulation register XDTO property"
             );
-            properties.push(attribute_property(
-                &member.header.name,
-                &member.pattern,
-                false,
-                refs,
-            )?);
+            properties.push(attribute_property(name, pattern, false, refs)?);
         }
         model.append_initial_accumulation_register(&self.header.name, &properties, &keys)
     }

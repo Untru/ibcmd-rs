@@ -176,6 +176,10 @@ and `verify-change` / `review-change` to each integrated increment.
   named CFE through one bound File/SQL graph and verified atomic publication;
   retain active rows and all unrelated metadata. First install, actual SQL
   acceptance and activation remain distinct. [Design](design-extension-bundle-import-903.md).
+- [ ] 7ac (#907). Publish measured ordinary CommonAttribute descriptors, shared
+  physical fields/indexes and XDTO properties through the closed first plan.
+  Preserve explicit refusal of data separation and unsupported owner effects.
+  [Design](design-initial-common-attributes-907.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

@@ -624,8 +624,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     }
     let mut service = seeds::cache_rows();
     for record in &records {
+        let registry_name = if kinds
+            .get(&record.uuid)
+            .is_some_and(|kind| kind == ibcmd_restructure::schema::common_attribute_layout::KIND)
+        {
+            ibcmd_restructure::schema::common_attribute_layout::KIND
+        } else {
+            &record.name
+        };
         ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
-            &record.name,
+            registry_name,
             &record.synonyms,
         )?;
     }

@@ -42,6 +42,8 @@ pub struct CommonAttribute {
     pub name: String,
     /// The type entries of its field.
     pub types: Vec<TypeEntry>,
+    /// The same native type pattern used by the XDTO property model.
+    pub pattern: Brace,
     /// The objects the content lists.
     pub content: BTreeMap<String, ContentUse>,
     pub auto_use: bool,
@@ -54,6 +56,15 @@ pub struct CommonAttribute {
 impl CommonAttribute {
     /// Reads a descriptor row.
     pub fn parse(row: &Brace) -> Result<Self> {
+        let mut attribute = Self::parse_descriptor(row)?;
+        attribute.types = type_entries(&attribute.pattern)
+            .with_context(|| format!("common attribute {}", attribute.name))?;
+        Ok(attribute)
+    }
+
+    /// The first-use allocator reads the declared type and use map before
+    /// physical reference-table numbers exist.
+    fn parse_descriptor(row: &Brace) -> Result<Self> {
         let root = row
             .as_list()
             .context("a common attribute row is not a list")?;
@@ -90,7 +101,6 @@ impl CommonAttribute {
             .context("a common attribute has no name")?
             .to_owned();
         let pattern = typed.get(2).context("a common attribute has no type")?;
-        let types = type_entries(pattern).with_context(|| format!("common attribute {name}"))?;
 
         let items = record[2]
             .as_list()
@@ -141,7 +151,8 @@ impl CommonAttribute {
         Ok(Self {
             uuid,
             name,
-            types,
+            types: Vec::new(),
+            pattern: pattern.clone(),
             content,
             auto_use,
             separates_data,
@@ -169,11 +180,39 @@ pub struct CommonAttributes {
 impl CommonAttributes {
     /// From the descriptor rows of the root collection's uuids (`rows(uuid)` gives the parsed row).
     pub fn from_rows(order: &[String], rows: &dyn Fn(&str) -> Option<Brace>) -> Result<Self> {
+        Self::read_rows(order, rows, CommonAttribute::parse)
+    }
+
+    pub(super) fn descriptors_from_rows(
+        order: &[String],
+        rows: &dyn Fn(&str) -> Option<Brace>,
+    ) -> Result<Self> {
+        Self::read_rows(order, rows, CommonAttribute::parse_descriptor)
+    }
+
+    pub(super) fn with_reference_tables(
+        order: &[String],
+        rows: &dyn Fn(&str) -> Option<Brace>,
+        refs: &crate::restructure::entry::RefTables,
+    ) -> Result<Self> {
+        let mut common = Self::descriptors_from_rows(order, rows)?;
+        for attribute in &mut common.attributes {
+            attribute.types = crate::restructure::entry::pattern_types(&attribute.pattern, refs)
+                .with_context(|| format!("common attribute {}", attribute.name))?;
+        }
+        Ok(common)
+    }
+
+    fn read_rows(
+        order: &[String],
+        rows: &dyn Fn(&str) -> Option<Brace>,
+        parse: fn(&Brace) -> Result<CommonAttribute>,
+    ) -> Result<Self> {
         let mut attributes = Vec::new();
         for uuid in order {
             let row = rows(uuid)
                 .with_context(|| format!("no descriptor row for common attribute {uuid}"))?;
-            attributes.push(CommonAttribute::parse(&row)?);
+            attributes.push(parse(&row)?);
         }
         Ok(Self { attributes })
     }
