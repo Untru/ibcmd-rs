@@ -110,7 +110,7 @@ fn check_cache_layout(input: &BootstrapInput, before: &BootstrapPlan, after: &Bo
         .into();
     }
     insertion.push(&collection.class);
-    let section_order = iteration_order(insertion.into_iter()).unwrap();
+    let section_order = iteration_order(insertion).unwrap();
     assert_eq!(
         actual_index
             .sections
@@ -319,8 +319,7 @@ fn assert_defined_help_dependencies(input: &BootstrapInput, direct: &HelpProps, 
             owner,
         ]);
     }
-    let dependants =
-        iteration_order([text.as_str(), mixed.as_str(), reference.as_str()].into_iter()).unwrap();
+    let dependants = iteration_order([text.as_str(), mixed.as_str(), reference.as_str()]).unwrap();
     let use_order = iteration_order(uses.iter().map(|(id, _)| id.as_str())).unwrap();
     let property = |ids: &[&str]| {
         let mut values = vec![Brace::num(0), Brace::atom(ids.len())];
