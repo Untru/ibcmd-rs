@@ -156,6 +156,8 @@ pub struct SchemaPlan {
     pub tables: Vec<TablePlan>,
 }
 
+const COPY_DDL_EVENTS: &str = "N'CREATE_TABLE',N'ALTER_TABLE',N'DROP_TABLE',N'CREATE_INDEX',N'ALTER_INDEX',N'DROP_INDEX',N'RENAME'";
+
 impl SchemaPlan {
     /// Plan the first X1 routing of supported base tables. A change that also
     /// names a base relocation must use the exact active base entry as its
@@ -312,6 +314,8 @@ impl SchemaPlan {
         if self.tables.iter().any(|table| table.before.is_some()) {
             // Object-level metadata visibility cannot prove that no policy exists.
             sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'ALTER ANY SECURITY POLICY'),0)<>1 THROW 57507,N'Table migration requires visibility of all row-level security policies',1;\n");
+            sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)<>1 THROW 57507,N'Table migration requires visibility of database DDL triggers',1;\n");
+            writeln!(sql, "IF EXISTS(SELECT 1 FROM sys.triggers t JOIN sys.trigger_events e ON e.object_id=t.object_id WHERE t.parent_class=0 AND t.is_disabled=0 AND e.type_desc IN ({COPY_DDL_EVENTS})) THROW 57507,N'Enabled database DDL trigger can change extension copy tables',1;").unwrap();
         }
         for table in &self.tables {
             sql.push_str(&table.preflight());
@@ -324,6 +328,9 @@ impl SchemaPlan {
     pub fn ddl(&self) -> Result<String> {
         let mut sql = self.preflight_sql();
         if self.tables.iter().any(|table| table.before.is_some()) {
+            // Server DDL triggers can see table events in this database too.
+            sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(NULL,NULL,N'VIEW ANY DEFINITION'),0)<>1 THROW 57507,N'Table migration requires visibility of server DDL triggers',1;\n");
+            writeln!(sql, "IF EXISTS(SELECT 1 FROM sys.server_triggers t JOIN sys.server_trigger_events e ON e.object_id=t.object_id WHERE t.is_disabled=0 AND e.type_desc IN ({COPY_DDL_EVENTS})) THROW 57507,N'Enabled server DDL trigger can change extension copy tables',1;").unwrap();
             sql.push_str("DECLARE @ExtensionSourceLock bit;\n");
         }
         for table in &self.tables {
@@ -1065,7 +1072,12 @@ mod tests {
         let guard =
             "sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo._Reference7X1')";
         assert!(plan.preflight_sql().contains(guard));
+        assert!(plan.preflight_sql().contains("sys.trigger_events"));
         let sql = plan.ddl().unwrap();
+        assert!(
+            sql.find("sys.server_trigger_events").unwrap()
+                < sql.to_ascii_lowercase().find("create table").unwrap()
+        );
         let lock = sql
             .find("FROM dbo._Reference7X1 WITH(TABLOCKX,HOLDLOCK)")
             .unwrap();
