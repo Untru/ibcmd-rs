@@ -47,6 +47,16 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
 // ---------------------------------------------------------------------------
 // Code tables.
 
+pub const INFORMATION_REGISTER_GENERATED_TYPES: &[&str] = &[
+    "Record",
+    "Manager",
+    "Selection",
+    "List",
+    "RecordSet",
+    "RecordKey",
+    "RecordManager",
+];
+
 const DATA_LOCK_CONTROL_MODE: &[(&str, i64)] =
     &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)];
 const FULL_TEXT_SEARCH: &[(&str, i64)] = &[("DontUse", 0), ("Use", 1)];
@@ -461,18 +471,7 @@ impl InformationRegister {
             dimensions.push(wrap(items));
         }
         Ok(Self {
-            generated: generated(
-                object,
-                &[
-                    "Record",
-                    "Manager",
-                    "Selection",
-                    "List",
-                    "RecordSet",
-                    "RecordKey",
-                    "RecordManager",
-                ],
-            )?,
+            generated: generated(object, INFORMATION_REGISTER_GENERATED_TYPES)?,
             header: props.header(),
             default_record_form: props.reference(context, "DefaultRecordForm")?,
             default_list_form: props.reference(context, "DefaultListForm")?,

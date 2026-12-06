@@ -200,6 +200,72 @@ fn the_phase_text_is_the_statements_with_assertions() {
 }
 
 #[test]
+fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
+    use crate::restructure::plan::TablePlan;
+    use crate::restructure::schema::{Column, PhysicalTable};
+
+    let mut plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
+    let columns = vec![Column {
+        name: "_PDInitialized".to_owned(),
+        sql_type: SqlType::Binary(1),
+        nullable: false,
+        identity: false,
+    }];
+    plan.objects[0].tables.push(TablePlan {
+        old_columns: columns.clone(),
+        table: PhysicalTable {
+            name: "_RefSInf100".to_owned(),
+            columns,
+            inline_pk: None,
+            indexes: Vec::new(),
+            implicit_prefix: 0,
+        },
+        insert_columns: vec!["_PDInitialized".to_owned()],
+        insert_values: vec!["T4._PDInitialized".to_owned()],
+        create: false,
+    });
+
+    let statements = plan.statements();
+    let guard_position = statements
+        .iter()
+        .position(|statement| {
+            statement.phase == Phase::Guard && statement.sql.contains("dbo._RefSInf100")
+        })
+        .expect("the standalone executor and dumped statements must guard the heap");
+    let guard = &statements[guard_position];
+    let first_ddl = statements
+        .iter()
+        .position(|statement| statement.phase == Phase::Create)
+        .unwrap();
+    assert!(guard_position < first_ddl);
+    for predicate in [
+        "is_tracked_by_cdc = 1",
+        "is_sparse = 1",
+        "collation_name <> CONVERT(sysname, DATABASEPROPERTYEX",
+        "sys.partitions",
+        "data_compression <> 0",
+        "partition_number <> 1",
+        "sys.filegroups",
+        "is_default = 1",
+        "lock_escalation <> 1",
+        "large_value_types_out_of_row = 1",
+        "lob_data_space_id <> 0",
+    ] {
+        assert!(guard.sql.contains(predicate), "missing guard {predicate}");
+    }
+    assert!(guard.sql.contains("THROW 57404,"));
+
+    let phase_sql = plan.phase_sql("@now").unwrap();
+    let guard_position = phase_sql.find(&guard.sql).unwrap();
+    assert!(
+        guard_position
+            < phase_sql
+                .find("-- restructure: the new generation")
+                .unwrap()
+    );
+}
+
+#[test]
 fn the_phase_text_asserts_that_what_the_extensions_keep_is_untouched() {
     let plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
     let text = plan.phase_sql("@now").unwrap();

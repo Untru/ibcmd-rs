@@ -39,7 +39,7 @@ Invoke-Heavy {
 $files = @(Get-Content "$suha\$Case\files.txt" -Encoding UTF8 | Where-Object { $_ })
 $data = "$lab\ibdata\$db"
 New-Item -ItemType Directory -Force $data | Out-Null
-$ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe'
+$ibcmd = Get-LabIbcmd '8327'
 $importArgs = @('infobase', 'config', 'import', 'files', '--dbms=MSSQLServer', '--db-server=localhost', "--db-name=$db", "--data=$data",
                 "--base-dir=$suha\$Case\stage", '--partial') + $files
 Log "native import files --partial ($($files.Count) files)"

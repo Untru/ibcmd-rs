@@ -2672,6 +2672,23 @@ impl Plan {
             Vec::new(),
             None,
         );
+        for table in self
+            .tables()
+            .filter(|table| table.copies_predefined_state())
+        {
+            let mut guard = String::new();
+            crate::restructure::script::guard_predefined_state(&mut guard, &table.table);
+            push(
+                Phase::Guard,
+                format!(
+                    "the predefined-state heap {} can be recreated",
+                    table.table.name
+                ),
+                guard,
+                Vec::new(),
+                None,
+            );
+        }
         if self.method == Method::AlterAdd {
             for object in &self.objects {
                 for added in &object.alter {

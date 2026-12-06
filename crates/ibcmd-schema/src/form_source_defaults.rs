@@ -5,6 +5,27 @@
 /// inside a command bar. EDT's omitted type is CommandBarButton instead.
 pub const DESIGNER_BUTTON_TYPE: &str = "UsualButton";
 
+/// Designer's direct table label columns can omit both anonymous services.
+pub fn is_implicit_label_column(table: &str, field: &str) -> bool {
+    table == "Table" && field == "LabelField"
+}
+
+/// The implicit search services of a bound dynamic-list table, in storage
+/// order: XML tag, Designer's name suffix, and AdditionSource.Type.
+pub const IMPLICIT_TABLE_ADDITIONS: [(&str, &str, &str); 3] = [
+    (
+        "SearchStringAddition",
+        "SearchString",
+        "SearchStringRepresentation",
+    ),
+    (
+        "ViewStatusAddition",
+        "ViewStatus",
+        "ViewStatusRepresentation",
+    ),
+    ("SearchControlAddition", "SearchControl", "SearchControl"),
+];
+
 /// The 2.21 form projection derives ShowCommandBar from CommandBarLocation.
 /// The 2.20 projection does not emit ShowCommandBar.
 pub fn derived_show_command_bar(edition: &str, location: &str) -> Option<&'static str> {

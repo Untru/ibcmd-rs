@@ -22,6 +22,23 @@ pub mod embedded_spreadsheet;
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
 
+/// Managed-form XML event element and its extension interceptor attribute.
+pub const FORM_EVENT_ELEMENT: &str = "Event";
+pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
+
+/// The managed-form attribute type that gives a table dynamic-list commands.
+pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
+
+/// Whether the authored type declares its own form columns.
+pub fn is_declared_form_column_collection_type(name: &str) -> bool {
+    matches!(name, "v8:ValueTable" | "v8:ValueTree")
+}
+
+/// A physically unbound control stores exactly an empty path.
+pub fn is_empty_form_data_path(path: &str) -> bool {
+    path.trim() == "{0}"
+}
+
 mod root_v85_trailer;
 pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
 
@@ -1986,6 +2003,7 @@ pub struct FormCommandSchema<'a> {
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
+    pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
@@ -9088,8 +9106,17 @@ impl FormTableSchema {
         }
     }
 
+    pub const XML_TAG: &str = "Table";
+
     pub const fn data_path_slot(self) -> usize {
         Self::DATA_PATH_SLOT
+    }
+
+    /// An adopted table can inherit the binding while its own slot is empty.
+    pub fn has_empty_data_path(self, fields: &[&str]) -> bool {
+        fields
+            .get(self.data_path_slot())
+            .is_some_and(|field| field.trim() == "{0}")
     }
 
     /// A two-member metadata path ends in the tabular-section reference.
@@ -10674,14 +10701,50 @@ mod form_layout_policy_tests {
     }
 }
 
-/// Recognize the two normalized language settings records used by embedded spreadsheets.
-/// True denotes the standard Russian language, false denotes explicitly empty settings.
-pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<bool> {
+/// Language settings measured on embedded spreadsheets without cells.
+pub enum EmbeddedSpreadsheetLanguage {
+    Empty,
+    English { empty_description: bool },
+    Russian,
+    PlatformDefault,
+}
+
+impl EmbeddedSpreadsheetLanguage {
+    /// Encode the language member of a stored cell-free MOXCEL document.
+    pub fn stored_record(self, has_layout: bool) -> String {
+        let layout_flag = u8::from(has_layout);
+        match self {
+            Self::Empty => "{\"\",\"\",0,0,0}".into(),
+            // Both native platforms store zero flags for English with or without a layout.
+            Self::English { empty_description } => {
+                let description = if empty_description { "" } else { "English" };
+                format!("{{\"en\",\"en\",0,1,\"en\",\"English\",\"{description}\",0}}")
+            }
+            Self::Russian => {
+                format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{layout_flag}}}")
+            }
+            Self::PlatformDefault => format!(
+                "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{layout_flag}}}"
+            ),
+        }
+    }
+}
+
+/// Recognize a normalized language settings record used by a cell-free spreadsheet.
+pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<EmbeddedSpreadsheetLanguage> {
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
+    const EN: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
+    const EN_NO_DESCRIPTION: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description/></languageInfo>";
     const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
     match body {
-        RU => Some(true),
-        EMPTY_LANGUAGES => Some(false),
+        RU => Some(EmbeddedSpreadsheetLanguage::Russian),
+        EN => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: false,
+        }),
+        EN_NO_DESCRIPTION => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: true,
+        }),
+        EMPTY_LANGUAGES => Some(EmbeddedSpreadsheetLanguage::Empty),
         _ => None,
     }
 }

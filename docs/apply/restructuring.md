@@ -1064,7 +1064,10 @@ snapshot against the native result), which is the quick loop; the twin run of 12
 S1-G adds the case h combinations to S1. Own unindexed attributes can use a resolved single reference or the
 measured number/string/single-reference composite. The type-to-table map comes from `a07b62f0`. When a catalog with
 a populated `RefSInf` gains only own attributes, rebuild its measured companion heap after the catalog with the old
-definition and rows. Other composite layouts and changes to predefined items remain outside S1, as do registers.
+definition and rows. The companion must have the storage layout that the rebuild can reproduce: one uncompressed
+heap on the default filegroup, with native lock escalation and column/LOB options. Both apply and standalone plans
+refuse unsupported storage options or dependent schema entries before creating the new generation.
+Other composite layouts and changes to predefined items remain outside S1, as do registers.
 See the [case h twin evidence](evidence/derived-caches/issue403-2342.md#through-apply-controls).
 
 ### 12.8 The first step: attributes of every primitive type on catalogs and documents

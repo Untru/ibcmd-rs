@@ -1,0 +1,34 @@
+<Enum xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" uuid="e4400000-0000-4000-8000-000000000001">
+  <ChildObjects>
+    <EnumValue uuid="e4400000-0000-4000-8000-00000000000a">
+      <InternalInfo/>
+      <Properties>
+        <ObjectBelonging>Adopted</ObjectBelonging>
+        <Name>First</Name>
+        <Comment/>
+        <ExtendedConfigurationObject>b4400000-0000-4000-8000-00000000000a</ExtendedConfigurationObject>
+      </Properties>
+    </EnumValue>
+    <EnumValue uuid="e4400000-0000-4000-8000-00000000000b">
+      <InternalInfo/>
+      <Properties>
+        <ObjectBelonging>Adopted</ObjectBelonging>
+        <Name>Second</Name>
+        <Synonym>
+          <v8:item><v8:lang>en</v8:lang><v8:content>Second choice</v8:content></v8:item>
+          <v8:item><v8:lang>fr</v8:lang><v8:content>Deuxième choix</v8:content></v8:item>
+        </Synonym>
+        <Comment/>
+        <ExtendedConfigurationObject>b4400000-0000-4000-8000-00000000000b</ExtendedConfigurationObject>
+      </Properties>
+    </EnumValue>
+    <EnumValue uuid="e4400000-0000-4000-8000-00000000000c">
+      <Properties>
+        <Name>Other</Name>
+        <Synonym/>
+        <Comment>Locally defined</Comment>
+        <Color/>
+      </Properties>
+    </EnumValue>
+  </ChildObjects>
+</Enum>

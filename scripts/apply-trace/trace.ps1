@@ -167,7 +167,11 @@ WITH (MAX_MEMORY = 128 MB, MAX_EVENT_SIZE = 128 MB, EVENT_RETENTION_MODE = ALLOW
     Write-Log "$eventCount events exported to events.xml.gz"
 
     $xelFiles = @(Get-ChildItem -LiteralPath $xelDir -Filter "$xelPrefix*.xel" -ErrorAction SilentlyContinue)
-    $xelBytes = ($xelFiles | Measure-Object -Property Length -Sum).Sum
+    # The server may expose the events through SQL without exposing its file
+    # directory to the capture process.
+    $xelBytes = if ($xelFiles.Count -gt 0) {
+        ($xelFiles | Measure-Object -Property Length -Sum).Sum
+    } else { $null }
     $meta = [ordered]@{
         kit_version      = $script:KitVersion
         tag              = $Tag

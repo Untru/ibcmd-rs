@@ -1335,6 +1335,71 @@ fn localized_pairs(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+fn main_table_properties(
+    main_table: Option<&str>,
+    object: &dyn Fn(&str) -> Result<String>,
+) -> Result<[(String, String); 2]> {
+    let (main_table, category) = match main_table {
+        Some(table) if !table.trim().is_empty() => {
+            let parts = table.trim().split('.').collect::<Vec<_>>();
+            if parts.len() < 2 {
+                return Err(anyhow!("the main table {table} is not measured"));
+            }
+            let uuid = object(&format!("{}.{}", parts[0], parts[1]))?;
+            let category = match (parts.len(), parts[0], parts.get(2).copied()) {
+                (2, _, _) => 1,
+                (3, "Task", Some("TasksByExecutive")) => 2,
+                (3, "AccountingRegister", Some("RecordsWithExtDimensions")) => 3,
+                (3, "AccountingRegister", Some("Balance")) => 4,
+                (3, "AccumulationRegister", Some("Balance")) => 3,
+                (3, "AccumulationRegister", Some("Turnovers")) => 4,
+                (3, "InformationRegister", Some("SliceLast")) => 3,
+                _ => return Err(anyhow!("the virtual table {table} is not measured")),
+            };
+            (uuid, category)
+        }
+        _ => (ZERO_UUID.to_string(), 0),
+    };
+    Ok([
+        (
+            "MainTable".into(),
+            format!("{{\"#\",{MAIN_TABLE_REF},{main_table}}}"),
+        ),
+        ("MainTableCategory".into(), format!("{{\"N\",{category}}}")),
+    ])
+}
+
+fn stored_query_text(query: &str) -> (String, String) {
+    // A stored line break is spelled CR LF. A CR already in the query
+    // stays in front of it, so the text keeps its original line endings.
+    (
+        "QueryText".into(),
+        format!("{{\"S\",{}}}", quoted(&query.replace('\n', "\r\n"))),
+    )
+}
+
+/// The inherited list's typed declaration suffices to resolve its owner and
+/// standard commands even if the complete list presentation cannot be packed.
+pub(crate) fn inherited_dynamic_list_bag(
+    settings: &crate::FormXmlDynamicListSettings,
+    object: &dyn Fn(&str) -> Result<String>,
+) -> Result<String> {
+    let mut pairs = vec![stored_query_text(
+        settings.query_text.as_deref().unwrap_or_default(),
+    )];
+    pairs.extend(main_table_properties(
+        settings.main_table.as_deref(),
+        object,
+    )?);
+    if let Some(value) = settings.manual_query {
+        pairs.push(("ManualQuery".into(), boolean(value)));
+    }
+    if let Some(value) = settings.dynamic_data_read {
+        pairs.push(("DynamicalDataSelection".into(), boolean(!value)));
+    }
+    Ok(format_settings_bag(pairs))
+}
+
 /// The whole bag of one dynamic list, `{0,<pairs>,"Key",<value>,…}`.
 pub(crate) fn dynamic_list_bag(
     form: &str,
@@ -1353,41 +1418,11 @@ pub(crate) fn dynamic_list_bag(
     };
     let scalar = |name: &str| first(name).map(text_of);
 
-    let mut pairs = Vec::<(String, String)>::new();
-    let query = scalar("QueryText").unwrap_or_default();
-    // A stored line break is spelled CR LF in the brace text; a CR the query
-    // holds stays in front of it (`\r\r\n`), so the text keeps its own CRs:
-    // Управление задачами `Catalogs/узВопросыОтветы/Forms/ФормаСписка` stores
-    // a CR LF query and the platform dumps it as such.
-    let query = query.replace('\n', "\r\n");
-    pairs.push(("QueryText".into(), format!("{{\"S\",{}}}", quoted(&query))));
-
-    let (main_table, category) = match scalar("MainTable") {
-        Some(table) if !table.trim().is_empty() => {
-            let parts = table.trim().split('.').collect::<Vec<_>>();
-            if parts.len() < 2 {
-                return Err(anyhow!("the main table {table} is not measured"));
-            }
-            let uuid = (configuration.object)(&format!("{}.{}", parts[0], parts[1]))?;
-            let category = match (parts.len(), parts[0], parts.get(2).copied()) {
-                (2, _, _) => 1,
-                (3, "Task", Some("TasksByExecutive")) => 2,
-                (3, "AccountingRegister", Some("RecordsWithExtDimensions")) => 3,
-                (3, "AccountingRegister", Some("Balance")) => 4,
-                (3, "AccumulationRegister", Some("Balance")) => 3,
-                (3, "AccumulationRegister", Some("Turnovers")) => 4,
-                (3, "InformationRegister", Some("SliceLast")) => 3,
-                _ => return Err(anyhow!("the virtual table {table} is not measured")),
-            };
-            (uuid, category)
-        }
-        _ => (ZERO_UUID.to_string(), 0),
-    };
-    pairs.push((
-        "MainTable".into(),
-        format!("{{\"#\",{MAIN_TABLE_REF},{main_table}}}"),
-    ));
-    pairs.push(("MainTableCategory".into(), format!("{{\"N\",{category}}}")));
+    let mut pairs = vec![stored_query_text(&scalar("QueryText").unwrap_or_default())];
+    pairs.extend(main_table_properties(
+        scalar("MainTable").as_deref(),
+        configuration.object,
+    )?);
     let key_type = match scalar("KeyType").as_deref() {
         None => 0,
         Some("FieldValue") => 1,
@@ -1665,6 +1700,10 @@ pub(crate) fn dynamic_list_bag(
         ),
     ));
 
+    Ok(format_settings_bag(pairs))
+}
+
+fn format_settings_bag(pairs: Vec<(String, String)>) -> String {
     let mut out = format!("{{0,{}", pairs.len());
     for (key, value) in pairs {
         out.push(',');
@@ -1673,7 +1712,7 @@ pub(crate) fn dynamic_list_bag(
         out.push_str(&value);
     }
     out.push('}');
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -1720,7 +1759,7 @@ mod tests {
             ["5", "6", "7", "8", "9", "10", "11", "12", "14", "20"]
         );
 
-        table.row_filter_present = true;
+        table.row_filter_nil = Some(true);
         table.user_settings_group = Some("101:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
         let bag = crate::native_table_property_bag(&table, &items, None)?;
         let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
@@ -1732,6 +1771,54 @@ mod tests {
         );
         assert_eq!(bag[8].1, "{\"U\"}");
         assert_eq!(bag[10].1, "{\"N\",101}");
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_main_table_survives_an_unsupported_list_presentation() -> Result<()> {
+        const OWNER: &str = "7c3d356a-d1ee-466a-b211-fe41dc74d1dd";
+        let resolve = |reference: &str| {
+            if reference == "Catalog.Sample" {
+                Ok(OWNER.to_owned())
+            } else {
+                Err(anyhow!("unknown table {reference}"))
+            }
+        };
+        let configuration = ListConfiguration {
+            type_id: &|_, _| Err(anyhow!("unavailable type")),
+            style_item: &|_| None,
+            object: &resolve,
+        };
+        let form = r#"<Attribute name="List">
+    <Settings xsi:type="DynamicList">
+        <MainTable>Catalog.Sample</MainTable>
+        <DynamicDataRead>true</DynamicDataRead>
+        <ManualQuery>true</ManualQuery>
+        <KeyType>UnsupportedKey</KeyType>
+    </Settings>
+</Attribute>"#;
+        assert!(
+            dynamic_list_bag(form, "List", &FieldMap::default(), &[], &configuration)
+                .unwrap_err()
+                .to_string()
+                .contains("UnsupportedKey")
+        );
+        let mut settings = crate::FormXmlDynamicListSettings {
+            main_table: Some("Catalog.Sample".into()),
+            dynamic_data_read: Some(true),
+            manual_query: Some(true),
+            query_text: Some("select\nfrom Catalog.Sample".into()),
+            ..Default::default()
+        };
+        let bag = inherited_dynamic_list_bag(&settings, &resolve)?;
+        assert_eq!(
+            bag,
+            format!(
+                "{{0,5,\"QueryText\",{{\"S\",\"select\r\nfrom Catalog.Sample\"}},\"MainTable\",{{\"#\",{MAIN_TABLE_REF},{OWNER}}},\"MainTableCategory\",{{\"N\",1}},\"ManualQuery\",{{\"B\",1}},\"DynamicalDataSelection\",{{\"B\",0}}}}"
+            )
+        );
+        settings.main_table = Some("Catalog.Unknown".into());
+        assert!(inherited_dynamic_list_bag(&settings, &resolve).is_err());
         Ok(())
     }
 

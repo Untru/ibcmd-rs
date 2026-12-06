@@ -213,6 +213,10 @@ pub struct CfBootstrapReport {
     /// export-side manifests, not source documents.  `source_files` equals
     /// `metadata_files + asset_files + non_source_files` on success.
     pub non_source_files: usize,
+    /// Form layouts derived from the exact main-configuration reference.
+    /// These paths are additional files on export, not part of source_files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub materialized_form_assets: Vec<String>,
     pub storage_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfBootstrapPublicationReport>,
@@ -678,14 +682,19 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
             bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
         })?;
-    if args.base_source.is_some()
-        && package.intent != crate::compiler::artifact::PackageIntent::Extension
-    {
-        return Err(bootstrap_failure(
-            &args,
-            "bootstrap_package_invalid",
-            "--base-source requires an extension source package".to_owned(),
-        ));
+    if package.intent != crate::compiler::artifact::PackageIntent::Extension {
+        for (provided, option) in [
+            (args.base_source.is_some(), "--base-source"),
+            (args.extension_source.is_some(), "--extension-source"),
+        ] {
+            if provided {
+                return Err(bootstrap_failure(
+                    &args,
+                    "bootstrap_package_invalid",
+                    format!("{option} requires an extension source package"),
+                ));
+            }
+        }
     }
     if args.base_free
         && matches!(
@@ -877,6 +886,7 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         metadata_files,
         asset_files,
         non_source_files,
+        materialized_form_assets: Vec::new(),
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -926,18 +936,27 @@ fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let compilation = if let Some(base_source) = &args.base_source {
-        crate::extension::base_context::require_separate_destination(base_source, &args.output)
-            .and_then(|()| {
-                crate::extension::build::patch_with_base(
-                    &args.source_dir,
-                    args.source_version,
-                    Some(base_source),
-                )
-            })
-    } else {
-        crate::extension::build::patch(&args.source_dir, args.source_version)
+    for (source, option) in [
+        (args.base_source.as_deref(), "--base-source"),
+        (args.extension_source.as_deref(), "--extension-source"),
+    ] {
+        if let Some(source) = source {
+            crate::extension::base_context::require_separate_destination(source, &args.output)
+                .map_err(|error| {
+                    bootstrap_failure(
+                        &args,
+                        "extension_compile_failed",
+                        format!("invalid {option}: {error:#}"),
+                    )
+                })?;
+        }
     }
+    let compilation = crate::extension::build::patch_with_context(
+        &args.source_dir,
+        args.source_version,
+        args.base_source.as_deref(),
+        args.extension_source.as_deref(),
+    )
     .map_err(|source| {
         bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
     })?;
@@ -971,6 +990,7 @@ fn bootstrap_extension(
         metadata_files: compilation.metadata_files,
         asset_files: compilation.asset_files,
         non_source_files: compilation.non_source_files,
+        materialized_form_assets: compilation.materialized_form_assets,
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -1028,6 +1048,7 @@ fn bootstrap_base_free(
         metadata_files: 0,
         asset_files: 0,
         non_source_files: 0,
+        materialized_form_assets: Vec::new(),
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -1061,7 +1082,8 @@ fn bootstrap_external(
             modern
                 && args
                     .platform
-                    .is_some_and(|p| p.is_exact_build() && p.display() != "8.5.1.1150"),
+                    .and_then(|spec| spec.platform().profile())
+                    .is_some_and(|profile| profile.id.as_str() != target),
             "--platform",
         ),
         (
@@ -1124,6 +1146,7 @@ fn bootstrap_external(
         metadata_files: 0,
         asset_files: 0,
         non_source_files: 0,
+        materialized_form_assets: Vec::new(),
         storage_entries: loaded.compiled_objects.len(),
         publication: Some(CfBootstrapPublicationReport {
             bytes_written,
@@ -1200,6 +1223,7 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
             metadata_files: 0,
             asset_files: 0,
             non_source_files: 0,
+            materialized_form_assets: Vec::new(),
             storage_entries: 0,
             publication: None,
             errors,
@@ -2724,6 +2748,7 @@ mod tests {
             platform: None,
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
             base_source: None,
+            extension_source: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
             revision: CfRevision::Format16,

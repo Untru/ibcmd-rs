@@ -10,6 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
+use crate::metadata_model::brace::{self, Brace};
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -96,7 +97,9 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let in_base = |xml: &PathBuf| -> Result<bool> {
+    let mut adopted_attribute_appends = std::collections::HashMap::new();
+    let mut donor_paths = Vec::new();
+    let mut in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
@@ -110,6 +113,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .and_then(|properties| properties.child_text("ObjectBelonging"))
             .map(str::trim)
             == Some("Adopted");
+        // Adopted common modules carry only their controlled fields. The
+        // ordinary metadata overlay expects a complete descriptor, including
+        // unchecked flags that native extension XML omits.
+        if adopted && properties.kind == "CommonModule" {
+            return Ok(false);
+        }
         // A subsystem is compiled whole from its XML: the patch of its base
         // row keeps the base's content list and does not reach a nested
         // subsystem (#417: an edited content, top-level or nested, did not
@@ -134,6 +143,13 @@ pub(crate) fn compile_source_rows_offline_with_base(
         // base-free -- which an adopted object's XML, holding only what the
         // extension controls, cannot be.
         if adopted && properties.kind != "Form" {
+            if let Some(append) =
+                adopted_attribute_append(&metadata, &bytes, row, &properties.kind)?
+            {
+                adopted_attribute_appends.insert(properties.uuid, append);
+                donor_paths.push(xml.clone());
+                return Ok(true);
+            }
             bail!(
                 "{}: children added to or removed from an adopted object are not loaded yet",
                 relative(xml)
@@ -211,6 +227,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
             rows.push((module.module_body_id.clone(), module.module_blob.clone()));
         }
     }
+    new_xmls.extend(donor_paths);
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
@@ -226,9 +243,29 @@ pub(crate) fn compile_source_rows_offline_with_base(
                     failure.error
                 );
             }
-            rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
+            if let Some(donor) = object
+                .rows
+                .iter()
+                .find(|row| adopted_attribute_appends.contains_key(&row.file_name))
+            {
+                let id = &donor.file_name;
+                let append = adopted_attribute_appends
+                    .remove(id)
+                    .context("missing append plan")?;
+                let (_, payload) = rows
+                    .iter_mut()
+                    .find(|(name, _)| name == id)
+                    .context("missing staged adopted descriptor")?;
+                *payload = transplant_appended_attributes(id, payload, &donor.blob, &append)?;
+            } else {
+                rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
+            }
         }
     }
+    anyhow::ensure!(
+        adopted_attribute_appends.is_empty(),
+        "an adopted attribute append has no compiled donor descriptor"
+    );
     let versions = if has_versions {
         // Both patched and base-free rows changed, including subsystem
         // descriptors compiled from new_xmls above.
@@ -246,22 +283,169 @@ pub(crate) fn compile_source_rows_offline_with_base(
     Ok(CompiledContainerRows { rows, versions })
 }
 
-/// The object XML's own and child uuids (`uuid="..."`) are the headers
-/// (`{1,0,<uuid>}`) of its base row, no more and no fewer.
+/// The object XML's own and child uuids are the native md header identities.
 fn same_children(xml: &[u8], row: &str) -> bool {
-    let xml = String::from_utf8_lossy(xml);
-    let in_xml = xml
-        .match_indices("uuid=\"")
-        .filter_map(|(at, marker)| xml.get(at + marker.len()..at + marker.len() + 36))
+    metadata_ids(&String::from_utf8_lossy(xml), "uuid=\"") == metadata_ids(row, "{1,0,")
+}
+
+fn metadata_ids(text: &str, marker: &str) -> std::collections::BTreeSet<String> {
+    text.match_indices(marker)
+        .filter_map(|(at, marker)| text.get(at + marker.len()..at + marker.len() + 36))
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .map(str::to_ascii_lowercase)
-        .collect::<std::collections::BTreeSet<_>>();
-    let in_row = row
-        .match_indices("{1,0,")
-        .filter_map(|(at, marker)| row.get(at + marker.len()..at + marker.len() + 36))
-        .filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
+        .collect()
+}
+
+struct AdoptedAttributeAppend {
+    class: &'static str,
+    added: Vec<String>,
+}
+
+fn adopted_attribute_append(
+    metadata: &crate::metadata_model::xml::MetadataXml,
+    xml: &[u8],
+    row: &str,
+    kind: &str,
+) -> Result<Option<AdoptedAttributeAppend>> {
+    let Some(class) = crate::restructure::caches::members::attribute_class(kind) else {
+        return Ok(None);
+    };
+    let Some(children) = metadata.object()?.child("ChildObjects") else {
+        return Ok(None);
+    };
+    let before = metadata_ids(row, "{1,0,");
+    let after = metadata_ids(&String::from_utf8_lossy(xml), "uuid=\"");
+    let added = children
+        .children
+        .iter()
+        .filter(|child| child.name == "Attribute")
+        .filter(|child| {
+            matches!(
+                child
+                    .child("Properties")
+                    .and_then(|p| p.child_text("ObjectBelonging")),
+                None | Some("Own")
+            )
+        })
+        .filter_map(|child| child.attr("uuid"))
         .map(str::to_ascii_lowercase)
+        .filter(|id| !before.contains(id))
+        .collect::<Vec<_>>();
+    let owned = added
+        .iter()
+        .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    in_xml == in_row
+    Ok((!added.is_empty()
+        && before.is_subset(&after)
+        && after.difference(&before).eq(owned.iter()))
+    .then_some(AdoptedAttributeAppend { class, added }))
+}
+
+fn attribute_collection(row: &Brace, class: &str) -> Result<usize> {
+    let items = row.as_list().context("descriptor row is not a list")?;
+    let count: usize = items
+        .get(2)
+        .and_then(Brace::as_atom)
+        .context("descriptor row has no collection count")?
+        .parse()?;
+    let collections = items
+        .get(3..)
+        .context("descriptor row has no collections")?;
+    let bounded = collections
+        .get(..count)
+        .context("truncated descriptor collections")?;
+    let mut matches = bounded.iter().enumerate().filter(|(_, collection)| {
+        collection
+            .as_list()
+            .and_then(|items| items.first())
+            .and_then(Brace::as_atom)
+            == Some(class)
+    });
+    let (position, found) = matches.next().context("missing attribute collection")?;
+    anyhow::ensure!(matches.next().is_none(), "duplicate attribute collection");
+    let list = found
+        .as_list()
+        .context("attribute collection is not a list")?;
+    let entries: usize = list
+        .get(1)
+        .and_then(Brace::as_atom)
+        .context("attribute collection has no count")?
+        .parse()?;
+    anyhow::ensure!(
+        list.len().checked_sub(2) == Some(entries),
+        "attribute count mismatch"
+    );
+    Ok(position + 3)
+}
+
+/// A current metadata header may have an adoption tail of variable length.
+fn metadata_header_id(node: &Brace) -> Option<&str> {
+    let fields = node.as_list()?;
+    if fields.first().and_then(Brace::as_atom) == Some("3")
+        && fields.get(2).and_then(Brace::as_str).is_some()
+        && let Some([revision, reserved, id]) = fields.get(1).and_then(Brace::as_list)
+        && revision.as_atom() == Some("1")
+        && reserved.as_atom() == Some("0")
+        && let Some(id) = id.as_atom()
+        && uuid::Uuid::parse_str(id).is_ok()
+    {
+        return Some(id);
+    }
+    fields.iter().find_map(metadata_header_id)
+}
+
+fn native_attribute_ids(rows: &[Brace]) -> Result<Vec<String>> {
+    rows.iter()
+        .map(|item| {
+            metadata_header_id(item)
+                .map(str::to_ascii_lowercase)
+                .context("attribute record has no metadata identity")
+        })
+        .collect()
+}
+
+fn transplant_appended_attributes(
+    owner_id: &str,
+    base: &[u8],
+    donor: &[u8],
+    append: &AdoptedAttributeAppend,
+) -> Result<Vec<u8>> {
+    let mut base = brace::parse_row(&crate::module_blob::inflate_raw(base)?)?;
+    let donor = brace::parse_row(&crate::module_blob::inflate_raw(donor)?)?;
+    for row in [&base, &donor] {
+        let identity = row
+            .as_list()
+            .and_then(|fields| fields.get(1))
+            .and_then(metadata_header_id)
+            .context("adopted descriptor has no owner identity")?;
+        anyhow::ensure!(
+            identity.eq_ignore_ascii_case(owner_id),
+            "adopted attribute descriptor belongs to a different owner"
+        );
+    }
+    let before = attribute_collection(&base, append.class)?;
+    let after = attribute_collection(&donor, append.class)?;
+    let entries = &donor.as_list().context("missing donor row")?[after]
+        .as_list()
+        .context("missing donor attributes")?[2..];
+    let row = base.as_list_mut().context("missing adopted base row")?;
+    let existing = row[before]
+        .as_list_mut()
+        .context("missing base attributes")?;
+    let retained_ids = native_attribute_ids(&existing[2..])?;
+    let donor_ids = native_attribute_ids(entries)?;
+    let expected = retained_ids
+        .iter()
+        .chain(&append.added)
+        .cloned()
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        donor_ids == expected,
+        "adopted attribute updates may only append records in metadata order"
+    );
+    existing.extend_from_slice(&entries[retained_ids.len()..]);
+    existing[1] = Brace::Atom(donor_ids.len().to_string());
+    crate::module_blob::deflate_raw(&brace::serialize_row(&base))
 }
 
 /// The staging patch preserves child collections, including their headers.
@@ -780,6 +964,22 @@ mod tests {
         assert_eq!(
             super::with_call_type_blocks(&block, &stand_ins),
             "{2,a,\"Перед\",b,\"\",1,0,a,0,2,\"\",0,b,0,2,\"После\",1}"
+        );
+    }
+
+    #[test]
+    fn an_adopted_form_writes_change_and_validate_before_the_after_handler() {
+        let xml = "<Form><Events><Event name=\"OnCreateAtServer\" callType=\"ChangeAndValidate\">Validate</Event><Event name=\"OnCreateAtServer\" callType=\"After\">Finish</Event></Events></Form>";
+        let (_, stand_ins) = super::without_adoption(xml).unwrap();
+        let stand_in = format!("{}0", super::STAND_IN);
+        let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
+        assert_eq!(
+            super::with_call_type_blocks(&block, &stand_ins),
+            r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
+        );
+        assert!(
+            super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
+                .is_err()
         );
     }
 

@@ -17,7 +17,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from oracle import OracleError, digest, no_links, require_project, require_xml, snapshot, write_json
+from oracle import RUNTIME_BY_XML, OracleError, digest, no_links, require_project, require_xml, snapshot, write_json
 
 LAB = Path('/Volumes/Work/Dev/ibcmd-rs-lab')
 
@@ -198,7 +198,7 @@ def capture(args):
         else:
             native_before = snapshot(args.native)
             write_json(args.run / 'native-before.json', native_before)
-            runtime = {'2.20': '8.3.27', '2.21': '8.5.1'}[args.xml_version]
+            runtime = RUNTIME_BY_XML[args.xml_version]
             edt('edt-import-native', ['import', '--version', runtime, '--configuration-files',
                 str(args.native), '--project-name', 'OracleConfiguration', '--build', 'true'])
             project = args.run / 'workspace/OracleConfiguration'
@@ -255,7 +255,7 @@ def main():
     parser.add_argument('--version-only', action='store_true', help='Bounded installed version capture without repeated command help')
     parser.add_argument('--native', type=Path)
     parser.add_argument('--corpus')
-    parser.add_argument('--xml-version', choices=('2.20', '2.21'), default='2.21')
+    parser.add_argument('--xml-version', choices=tuple(RUNTIME_BY_XML), default='2.21')
     parser.add_argument('--timeout', type=int, default=7200)
     parser.add_argument('--heap-gib', type=int, default=4)
     args = parser.parse_args()

@@ -1473,7 +1473,9 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let head = format!("{{{mask},{format}{members}}}");
         let record = match kind {
             "Picture" => {
-                let picture = required_usize(drawing, "pictureIndex", "drawing")?;
+                // EDT omits the index of an empty picture. Its stored record
+                // uses zero, which the configuration exporter spells out.
+                let picture = optional_usize(drawing, "pictureIndex", "drawing")?.unwrap_or(0);
                 let picture = if picture == 0 {
                     0
                 } else {
@@ -3275,6 +3277,34 @@ mod tests {
             back.contains("<drawingType>Ellipse</drawingType>"),
             "{back}"
         );
+    }
+
+    #[test]
+    fn picture_drawing_without_image_uses_the_same_record_as_zero_index() {
+        let native = String::from_utf8(sandy_brown_native_xml("8.3.27.2214")).unwrap();
+        let drawing = r#"<drawing>
+            <drawingType>Picture</drawingType><id>1</id><formatIndex>1</formatIndex>
+            <beginRow>0</beginRow><beginRowOffset>0</beginRowOffset>
+            <endRow>0</endRow><endRowOffset>100</endRowOffset>
+            <beginColumn>0</beginColumn><beginColumnOffset>0</beginColumnOffset>
+            <endColumn>0</endColumn><endColumnOffset>100</endColumnOffset>
+            <autoSize>false</autoSize><pictureSize>Proportionally</pictureSize>
+            <zOrder>1</zOrder><pictureIndex>0</pictureIndex>
+        </drawing>"#;
+        let explicit = native.replace("\t<font faceName=", &format!("{drawing}\t<font faceName="));
+        let implicit = explicit.replace("<pictureIndex>0</pictureIndex>", "");
+        let expected = write_native_moxel_body(explicit.as_bytes(), None).unwrap();
+        assert_eq!(
+            write_native_moxel_body(implicit.as_bytes(), None).unwrap(),
+            expected
+        );
+        for invalid in ["-1", "1", "text"] {
+            let invalid = explicit.replace(
+                "<pictureIndex>0</pictureIndex>",
+                &format!("<pictureIndex>{invalid}</pictureIndex>"),
+            );
+            assert!(write_native_moxel_body(invalid.as_bytes(), None).is_err());
+        }
     }
 
     #[test]

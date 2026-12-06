@@ -9,3 +9,4 @@ pub mod extension;
 pub mod scheduled_jobs;
 
 pub mod descriptor;
+pub mod extension_routing;

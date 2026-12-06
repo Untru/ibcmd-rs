@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:InformationRegister xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-0000000000c8" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000c8">
+  <producedTypes>
+    <selectionType typeId="a1000000-0000-4000-8000-000000001900" valueTypeId="a1000000-0000-4000-8000-000000001901"/>
+    <listType typeId="a1000000-0000-4000-8000-000000001902" valueTypeId="a1000000-0000-4000-8000-000000001903"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000001904" valueTypeId="a1000000-0000-4000-8000-000000001905"/>
+    <recordSetType typeId="a1000000-0000-4000-8000-000000001906" valueTypeId="a1000000-0000-4000-8000-000000001907"/>
+    <recordKeyType typeId="a1000000-0000-4000-8000-000000001908" valueTypeId="a1000000-0000-4000-8000-000000001909"/>
+    <recordType typeId="a1000000-0000-4000-8000-00000000190a" valueTypeId="a1000000-0000-4000-8000-00000000190b"/>
+    <recordManagerType typeId="a1000000-0000-4000-8000-00000000190c" valueTypeId="a1000000-0000-4000-8000-00000000190d"/>
+  </producedTypes>
+  <name>ProbeHistory</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:InformationRegisterExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <writeMode>Checked</writeMode>
+    <informationRegisterPeriodicity>Checked</informationRegisterPeriodicity>
+  </extension>
+  <informationRegisterPeriodicity>Month</informationRegisterPeriodicity>
+  <dimensions uuid="d1000000-0000-4000-8000-0000000000c9" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000c9">
+    <name>Since</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>Date</type></types><dateQualifiers><dateFractions>Date</dateFractions></dateQualifiers></typeExtension>
+  </extension>
+  </dimensions>
+  <resources uuid="d1000000-0000-4000-8000-0000000000ca" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000ca">
+    <name>Later</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>Date</type></types><dateQualifiers/></typeExtension>
+  </extension>
+  </resources>
+
+  <forms uuid="d1000000-0000-4000-8000-000000000105" extendedConfigurationObject="b1000000-0000-4000-8000-000000000105">
+    <name>InheritedNewBody</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFormExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <form>Extended</form>
+    </extension>
+  </forms>
+
+  <forms uuid="d1000000-0000-4000-8000-000000000106" extendedConfigurationObject="b1000000-0000-4000-8000-000000000106">
+    <name>InheritedModule</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFormExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    </extension>
+  </forms>
+</mdclass:InformationRegister>
