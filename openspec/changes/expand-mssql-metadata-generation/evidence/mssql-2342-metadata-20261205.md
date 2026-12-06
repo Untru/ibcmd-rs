@@ -247,6 +247,33 @@ native SHA-256 digests. The measured candidate revision was
 `eab6ccc143ea35475e22637ca4c6fa04218cad39`, with binary SHA-256
 `0e3e8755216fed71915b0fb41858423b1b89e7afe3d8426a13f3e5eaf1d8d78e`.
 
+A smaller native 8.3.27.2342 corpus opened both owner kinds in the thin
+client. The test form modules returned a generation-specific visible title.
+The native and candidate clones began with the same seven physical staged
+rows. The original native session read both A titles on 18 polls. Its fresh
+HASP client read both B titles on three polls while the original stayed on A.
+
+The candidate initially refused the stage before writing. The ordinary
+`versions` map had 345 entries, and the staged and published native maps
+had 348. The only new names were the three physically staged service rows
+`root`, `version` and `versions`. The four changed metadata entries all
+had staged rows. The native publication kept the staged version values.
+The guard now admits that exact service trio on the first 8.3 generation.
+
+On the unchanged refused clone, the fixed public dynamic apply exited 0.
+The same HASP RAC session read both A titles on all 12 polls, including
+seven after publication. The fresh client read both B titles on all three
+polls. Both clients exited normally. ConfigSave was empty, the four
+published form and descriptor payloads matched the native SHA-256 digests,
+and zero private listening sockets remained.
+
+The version-map comparison SHA-256 is
+`9cab489fc166dd42ac197f9e4278aec4111c188562efc7a2e9b3a88393e0b1b1`.
+The fixed release binary SHA-256 is
+`e22e4927d255666cc16ad0bf46246785eb42a60590295f8c35cdd24e84b3441a`.
+The HASP client receipt SHA-256 is
+`2d2f80d759649c2a9fb4fe0f683000eb9bd78757fcd7fca71d9d082fc3397952`.
+
 ## Managed WORKER with a polling BSP client
 
 ### Generation-preserving publication

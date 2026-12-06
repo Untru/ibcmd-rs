@@ -53,6 +53,12 @@ independent row-size, aggregate-byte, and metadata graph bounds.
 - **WHEN** main-configuration activation is requested
 - **THEN** the planner refuses before publication
 
+#### Scenario: An initial 8.3 generation lists its service entries
+
+- **GIVEN** no generation markers, a native staged map that adds exactly `root`, `version` and `versions`, and the required physical stage rows
+- **WHEN** the planner validates the staged version map
+- **THEN** the service entries pass the inventory check and every other key remains subject to the existing publication rules
+
 ### Requirement: Managed WORKER retains session generations
 
 WORKER publication SHALL add a new generation beside the existing generation

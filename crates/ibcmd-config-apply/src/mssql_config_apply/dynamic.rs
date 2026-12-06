@@ -63,6 +63,7 @@ use super::{
 
 /// The number of generations past which the report warns that the overlay grows.
 pub const WARN_GENERATIONS: usize = 50;
+const GENERATION_SERVICE_ROWS: [&str; 3] = ["root", "version", "versions"];
 
 /// Original reference graph and selected bodies read BEFORE a source export.
 /// Private fields prevent callers from supplying SQL or manufacturing a newer
@@ -468,7 +469,7 @@ fn judge_rows(
             )),
         }
     }
-    for service in ["root", "version", "versions"] {
+    for service in GENERATION_SERVICE_ROWS {
         if !services.contains(service) {
             reasons.push(format!(
                 "{service}: the stage has no such row; a generation is made of root, version and versions"
@@ -1111,6 +1112,26 @@ fn judged_stage_digest(staged: &[RowMeta], name: &str, bytes: &[u8]) -> bool {
         })
 }
 
+fn compatible_version_names(
+    old: &HashMap<String, &uuid::Uuid>,
+    new: &HashMap<String, &uuid::Uuid>,
+    initial_83: bool,
+) -> bool {
+    if !old.keys().all(|name| new.contains_key(name)) {
+        return false;
+    }
+    if old.len() == new.len() {
+        return true;
+    }
+    // Native 8.3 can first list these three service rows on the initial
+    // dynamic generation. Their stored rows are already verified by judge_rows.
+    initial_83
+        && new.len() == old.len() + GENERATION_SERVICE_ROWS.len()
+        && GENERATION_SERVICE_ROWS
+            .iter()
+            .all(|name| !old.contains_key(*name) && new.contains_key(*name))
+}
+
 /// Bind the rows judged above to the exact image the transaction will assert. A concurrent import
 /// must not replace an empty `deleted` list with a nonempty one between judgment and publication.
 fn require_judged_image(table: &str, judged: &[RowMeta], image: &[MainStorageRow]) -> Result<()> {
@@ -1438,9 +1459,10 @@ fn judge_dynamic_stage(
         .iter()
         .map(|(name, version)| (name.to_ascii_lowercase(), version))
         .collect();
+    let initial_83 = !initial_85 && config_marker.is_none() && params_marker.is_none();
     if old.len() != old_versions.entries.len()
         || new.len() != new_versions.entries.len()
-        || old.keys().collect::<HashSet<_>>() != new.keys().collect::<HashSet<_>>()
+        || !compatible_version_names(&old, &new, initial_83)
         || new.iter().any(|(name, version)| {
             old.get(name) != Some(version)
                 && !staged.iter().any(|row| row.name.eq_ignore_ascii_case(name))
@@ -2197,6 +2219,24 @@ mod activation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_83_accepts_only_the_native_service_entries() {
+        let version = uuid::Uuid::nil();
+        let old = HashMap::from([("existing".into(), &version)]);
+        let mut new = old.clone();
+        assert!(compatible_version_names(&old, &new, false));
+        new.extend(GENERATION_SERVICE_ROWS.map(|name| (name.into(), &version)));
+        assert!(compatible_version_names(&old, &new, true));
+        assert!(!compatible_version_names(&old, &new, false));
+        new.insert("new-metadata".into(), &version);
+        assert!(!compatible_version_names(&old, &new, true));
+        new.remove("version");
+        assert!(!compatible_version_names(&old, &new, true));
+        new.remove("new-metadata");
+        new.remove("existing");
+        assert!(!compatible_version_names(&old, &new, true));
+    }
 
     pub(super) struct SourceDependencyProbe {
         rows: std::sync::Mutex<Vec<(RowMeta, Vec<u8>)>>,
