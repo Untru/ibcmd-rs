@@ -455,6 +455,72 @@ fn initial_enum_refuses_unrepresented_or_aliased_values_before_plan() {
 }
 
 #[test]
+fn initial_enum_refuses_unconsumed_owner_slot_payloads() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_restructure_engine::restructure::caches::slots::{
+        OwnerSlotRole, RecordMap, owner_record,
+    };
+
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = source_with_enums(profile, false, None, false, None, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&source, &options).expect("positive control");
+        let id = Uuid::from_u128(initial_enums::OWNER_IDS[1]).to_string();
+        for role in [
+            OwnerSlotRole::Characteristics,
+            OwnerSlotRole::StandardAttributes,
+            OwnerSlotRole::WrappedHeader,
+        ] {
+            let mut input = source.clone();
+            let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+            let range = {
+                let (record, _) = owner_record(&tree).unwrap();
+                RecordMap::inspect("Enum", record)
+                    .unwrap()
+                    .shared_present_slots()
+                    .find(|fact| fact.role() == role)
+                    .unwrap()
+                    .actual_range()
+                    .unwrap()
+            };
+            let record = tree.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+            let [slot] = &mut record[range] else {
+                panic!("expected one owner slot for {role:?}");
+            };
+            match role {
+                OwnerSlotRole::Characteristics => {
+                    *slot = parse_row_strict(b"{0,{0,42}}").unwrap();
+                }
+                OwnerSlotRole::StandardAttributes => {
+                    *slot = parse_row_strict(b"{1,{1,0,42}}").unwrap();
+                }
+                OwnerSlotRole::WrappedHeader => {
+                    let header = &mut slot.as_list_mut().unwrap()[1];
+                    header.as_list_mut().unwrap()[8] = Brace::num(42);
+                }
+                _ => unreachable!(),
+            }
+            input
+                .staged_rows
+                .insert(id.clone(), deflate(&serialize_row(&tree)).unwrap());
+            let before = input.staged_rows.clone();
+            if plan(&input, &options).is_ok() {
+                accepted.push((profile, role));
+            }
+            assert_eq!(input.staged_rows, before);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted opaque owner state: {accepted:?}"
+    );
+}
+
+#[test]
 fn localized_nondefault_module_and_root_flags_match_both_native_references() {
     for (profile, expected) in [
         (
