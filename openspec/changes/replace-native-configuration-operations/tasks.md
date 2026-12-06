@@ -140,6 +140,7 @@ and `verify-change` / `review-change` to each integrated increment.
   plan and DefinedType dependencies; verify real File XML/CF and synthetic
   SQL postimages, keeping live SQL and populated recovery acceptance separate.
   [Design](design-initial-constant-894.md).
+  [Local evidence](evidence/initial-constant-894-20261206.md).
 - [ ] 7s (#895). Publish measured independent and single-recorder
   InformationRegister storage, dimensions/resources/attributes and generated
   service data through the shared first-publication plan on both profiles.
