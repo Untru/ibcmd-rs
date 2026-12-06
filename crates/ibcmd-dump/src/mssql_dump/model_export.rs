@@ -1084,4 +1084,44 @@ mod tests {
         }
         assert_eq!(kind_folder("Configuration"), None);
     }
+
+    #[test]
+    fn descriptor_paths_keep_dots_in_actual_root_and_owned_names() {
+        let attribute = "11111111-1111-1111-1111-111111111111";
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let form = "33333333-3333-3333-3333-333333333333";
+        let mut names = NameIndex::default();
+        names.insert_name(attribute, "CommonAttribute.Продажи-Сервис.2026");
+        names.insert_name(catalog, "Catalog.Owner.2026");
+        names.insert_name(form, "Catalog.Owner.2026.Form.Form.1");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([
+                (attribute.into(), "CommonAttribute"),
+                (catalog.into(), "Catalog"),
+            ]),
+            owned: vec![(catalog.into(), "Form", form.into())],
+            owned_kinds: HashMap::from([(form.into(), "Form")]),
+        };
+        let export = ModelExport {
+            context: ExportContext {
+                names,
+                version: "2.20".into(),
+                compat: Compat(8, 3, 27),
+            },
+            plan,
+            report: ModelIndexReport::default(),
+        };
+        assert_eq!(
+            export.relative_path(attribute, "CommonAttribute"),
+            Some(PathBuf::from("CommonAttributes/Продажи-Сервис.2026.xml"))
+        );
+        assert_eq!(
+            export.relative_path(form, "Form"),
+            Some(PathBuf::from("Catalogs/Owner.2026/Forms/Form.1.xml"))
+        );
+    }
 }
