@@ -148,8 +148,13 @@ fn source_certificate_policy_handle_is_used_by_export_stage_and_dry_run() {
             }
             let outcome = match Cli::try_parse_from(argv).unwrap().command {
                 Commands::MssqlDumpConfig(args) => {
-                    crate::mssql_dump::dump_config_with_sql(&args, Some(sql))
-                        .map(|r| serde_json::to_value(r).unwrap())
+                    // The direct exporter reads process-wide offline rows.
+                    // Match the command's engine ownership so parallel tests
+                    // cannot supply this certificate test with another image.
+                    ibcmd_cancel::exclusive(|| {
+                        crate::mssql_dump::dump_config_with_sql(&args, Some(sql))
+                            .map(|r| serde_json::to_value(r).unwrap())
+                    })
                 }
                 Commands::MssqlStageSourceObjects(args) => {
                     crate::mssql::stage_source_objects_with_sql(&args, Some(sql))
