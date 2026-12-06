@@ -6,6 +6,7 @@
 
 mod enumerations;
 mod generated_types;
+mod information_registers;
 mod physical;
 mod registry_only;
 mod seeds;
@@ -339,6 +340,19 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == information_registers::KIND {
+                // The closed register decoder independently verifies the exact
+                // member census; bind every member in the global identity graph.
+                for (name, id) in &names.children {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "duplicate initial metadata identity"
+                    );
+                    ensure!(
+                        qualified_names.insert(name.to_lowercase()),
+                        "duplicate qualified metadata name {name}"
+                    );
+                }
             } else {
                 ensure!(
                     names.children.is_empty(),
@@ -384,6 +398,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut generated_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut enumerations = Vec::new();
+    let mut information_registers = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -416,6 +431,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
+                    }
+                    if let Some(register) = verified.information_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "information register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        information_registers.try_reserve(1)?;
+                        information_registers.push(register);
+                        continue;
                     }
                     verified.header
                 }
@@ -556,6 +581,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            information_registers: &information_registers,
         },
         names,
         schema,

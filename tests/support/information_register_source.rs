@@ -65,12 +65,19 @@ pub fn append(
         ],
     };
     for name in names {
-        add(
-            "InformationRegister",
-            "InformationRegisters",
-            name,
-            std::fs::read(native.join(format!("InformationRegisters/{name}.xml"))).unwrap(),
-        );
+        let bytes = std::fs::read(native.join(format!("InformationRegisters/{name}.xml"))).unwrap();
+        // Use the measured Boolean resource/dimension model without the
+        // separate owned-command cohort.
+        let bytes = if *name == "CovNetworkOptions" {
+            let mut xml = String::from_utf8(bytes).unwrap();
+            let start = xml.find("<Command uuid=").unwrap();
+            let end = start + xml[start..].find("</Command>").unwrap() + "</Command>".len();
+            xml.replace_range(start..end, "");
+            xml.into_bytes()
+        } else {
+            bytes
+        };
+        add("InformationRegister", "InformationRegisters", name, bytes);
     }
     if case == Case::Periodic {
         // Reproduce the historical independently measured 4 additional

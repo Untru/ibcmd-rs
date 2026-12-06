@@ -141,6 +141,16 @@ impl DbSchema {
         }
     }
 
+    /// First register relations append after the retained core schema.
+    pub fn append_initial(&mut self, entry: Brace) -> Result<()> {
+        let name = table_name(&entry).context("initial table name is absent")?;
+        if self.position(name).is_some() {
+            bail!("initial schema already has table {name}");
+        }
+        self.tables.push(entry);
+        Ok(())
+    }
+
     /// Puts a table the platform makes or rebuilds where the platform puts it: at the **end** of the list, in the order it
     /// makes them, ahead of `ConfigChngR` when that is the last table. On the БСП the change register is the last table
     /// because the platform rebuilds it in every apply, after the others; on the ERP УХ, where the register is empty, the
@@ -315,6 +325,11 @@ pub struct IndexEntry {
 impl IndexEntry {
     /// Native declaration for a generated index with the default index options.
     pub fn to_brace(&self) -> Brace {
+        self.to_brace_with_record_number(false)
+    }
+
+    /// The measured native recorder key carries its record-number flag.
+    fn to_brace_with_record_number(&self, record_number: bool) -> Brace {
         let mut keys = vec![Brace::atom(self.fields.len())];
         keys.extend(self.fields.iter().map(Brace::str));
         brace_list![
@@ -322,7 +337,7 @@ impl IndexEntry {
             Brace::flag(self.unique),
             Brace::List(keys),
             Brace::flag(self.clustered),
-            Brace::num(0),
+            Brace::flag(record_number),
             Brace::num(0),
             brace_list![Brace::num(0)],
             Brace::num(0),
@@ -361,6 +376,10 @@ impl IndexEntry {
         })
     }
 }
+
+mod information_register;
+pub use ibcmd_schema::information_register as information_register_layout;
+pub use information_register::{InformationRegisterRelations, information_register_entries};
 
 // ---------------------------------------------------------------------------
 // A view of one table entry.
@@ -1037,6 +1056,11 @@ mod backend_type_tests {
 }
 
 impl SqlType {
+    /// Unlimited variable-length values have no bounded index-key width.
+    pub fn is_unbounded(&self) -> bool {
+        matches!(self, Self::VarBinaryMax | Self::NVarCharMax)
+    }
+
     /// Lower logical storage roles to the SQL Server physical type. Keeping
     /// this conversion explicit lets physical-schema checks reuse one rule
     /// for binary columns without losing the source role in the plan.

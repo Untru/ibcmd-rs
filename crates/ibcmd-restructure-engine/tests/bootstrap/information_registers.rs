@@ -405,15 +405,15 @@ fn unmeasured_register_mutations_fail_closed_before_any_plan() {
         let id = register_id(&input, "CovTemplate");
         assert!(plan(&input, &opts).is_ok());
         for (path, value) in [
-            (&[5, 2, 0, 2][..], Brace::flag(true)), // master dimension
-            (&[5, 2, 0, 4][..], Brace::num(1)),     // indexed dimension
+            (&[4, 2, 0, 2][..], Brace::flag(true)), // master dimension
+            (&[4, 2, 0, 4][..], Brace::num(1)),     // indexed dimension
             (&[1, 19][..], Brace::num(1)),          // missing recorder
             (
                 &[1, 1][..],
                 Brace::uuid("07a69271-b204-40d7-842e-a5ce48c0c9bc"),
             ), // reserved generated type
             (
-                &[5, 2, 0, 1, 1, 2][..],
+                &[4, 2, 0, 1, 1, 2][..],
                 Brace::list(vec![
                     Brace::str("Pattern"),
                     Brace::list(vec![Brace::str("S"), Brace::num(0), Brace::num(1)]),
@@ -426,7 +426,7 @@ fn unmeasured_register_mutations_fail_closed_before_any_plan() {
         }
         let mut no_dimension = input.clone();
         alter(&mut no_dimension, &id, |row| {
-            let dims = slot(row, &[5]).as_list_mut().unwrap();
+            let dims = slot(row, &[4]).as_list_mut().unwrap();
             dims.truncate(2);
             dims[1] = Brace::num(0);
         });

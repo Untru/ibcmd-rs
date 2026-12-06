@@ -6,7 +6,7 @@ use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::{Header, style_item_uses_modern_palette, validate_registry_identity},
     compile_descriptor,
-    export::{ExportContext, decode_object, object_names, write_document},
+    export::{ExportContext, ObjectNames, decode_object, object_names, write_document},
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
     xml::MetadataXml,
 };
@@ -20,10 +20,15 @@ use std::{
     sync::Arc,
 };
 
-use super::generated_types::Generated;
+use super::{
+    generated_types::Generated,
+    information_registers::{self, InformationRegister},
+};
 
 pub(super) fn admitted(kind: &str) -> bool {
-    StaticRegistryKind::from_kind(kind).is_some() || kind == DEFINED_TYPE_KIND
+    StaticRegistryKind::from_kind(kind).is_some()
+        || kind == DEFINED_TYPE_KIND
+        || kind == information_registers::KIND
 }
 
 struct Candidate {
@@ -36,11 +41,13 @@ struct Candidate {
     /// Document owner in this same closed graph.
     reference: Option<String>,
     generated: Option<Generated>,
+    register_names: Option<ObjectNames>,
 }
 
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<Generated>,
+    pub information_register: Option<InformationRegister>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -149,8 +156,12 @@ pub(super) fn verify(
                     && identities.full_name == format!("{kind}.{}", header.name),
                 "verified descriptor identity differs from its owner"
             );
+            let mut register_names = None;
             let generated = if kind == DEFINED_TYPE_KIND {
                 Some(Generated::decode(identities)?)
+            } else if kind == information_registers::KIND {
+                register_names = Some(identities);
+                None
             } else {
                 ensure!(
                     identities.children.is_empty()
@@ -160,12 +171,14 @@ pub(super) fn verify(
                 );
                 None
             };
-            ensure!(
-                element
-                    .child("ChildObjects")
-                    .is_none_or(|node| node.children.is_empty()),
-                "registry-only descriptor has unrepresented child objects"
-            );
+            if register_names.is_none() {
+                ensure!(
+                    element
+                        .child("ChildObjects")
+                        .is_none_or(|node| node.children.is_empty()),
+                    "registry-only descriptor has unrepresented child objects"
+                );
+            }
             let reference = if family == Some(StaticRegistryKind::FunctionalOptionsParameter) {
                 let uses = properties
                     .child("Use")
@@ -195,6 +208,7 @@ pub(super) fn verify(
                 xml,
                 reference,
                 generated,
+                register_names,
             });
         }
     }
@@ -219,11 +233,28 @@ pub(super) fn verify(
                         candidate.kind
                     )
                 })?;
+        let rebuilt = parse_row_strict(&encoded)?;
+        let matches = if candidate.register_names.is_some() {
+            ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
+        } else {
+            rebuilt == candidate.tree
+        };
         ensure!(
-            parse_row_strict(&encoded)? == candidate.tree,
+            matches,
             "registry-only {} has an unrepresented stored descriptor field or layout",
             candidate.kind
         );
+        let information_register = candidate
+            .register_names
+            .map(|names| {
+                information_registers::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    names,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         let header = candidate.header;
         ensure!(
             headers
@@ -231,7 +262,8 @@ pub(super) fn verify(
                     header.uuid.clone(),
                     VerifiedDescriptor {
                         header,
-                        generated: candidate.generated
+                        generated: candidate.generated,
+                        information_register,
                     }
                 )
                 .is_none(),

@@ -76,6 +76,41 @@ pub fn enumeration_xdto_type(name: &str, values: &[String]) -> anyhow::Result<St
     Ok(block)
 }
 
+/// Native first InformationRegister XDTO envelope. The physical planner
+/// supplies the already typed, validated member/key property lines; this
+/// protocol owner controls the standard fields and exact wire formatting.
+pub fn information_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    const ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
+    const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+    const UPPER_BOUND: u64 = 999_999_999; // measured RecordSet protocol cardinality
+    anyhow::ensure!(!name.is_empty(), "empty register XDTO identity");
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    let object = "InformationRegisterRecord";
+    let mut text = format!("\t\t<objectType name=\"{object}.{name}\">\r\n");
+    for property in properties {
+        text.push_str(property);
+    }
+    text.push_str(&format!(
+        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordSet.{name}\">\r\n"
+    ));
+    text.push_str(&format!(
+        "\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"
+    ));
+    text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:{object}.{name}\" lowerBound=\"0\" upperBound=\"{UPPER_BOUND}\"/>\r\n"));
+    text.push_str(&format!(
+        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordKey.{name}\">\r\n"
+    ));
+    for property in keys {
+        text.push_str(property);
+    }
+    text.push_str("\t\t</objectType>\r\n");
+    Ok(text)
+}
+
 pub mod rows {
     pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
     pub const NAMES_TABLES: &str = "a07b62f0-1f01-484a-93d9-d42764cedac0.si";
@@ -103,6 +138,7 @@ pub const CONFIGURATION_CLASS: &str = "cf4abeab-37b2-11d4-940f-008048da11f9";
 pub const TYPE_PATTERN_CLASS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
 pub const TYPE_DEPENDANTS_PROPERTY: &str = "23";
 pub const TYPE_DEPENDENCIES_PROPERTY: &str = "24";
+pub const ENUM_QUICK_CHOICE_PROPERTY: &str = "10";
 pub const GLOBAL_PROPERTY_IDS: &[&str] = &[TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY];
 
 /// Native siVersions order, independent of registry or hash-map order.
@@ -204,7 +240,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "90639d75-0c70-4dce-994e-17840d13a3e3",
     "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
     "8c14f598-c69f-412d-bc22-8bd651798244",
-    "07a69271-b204-40d7-842e-a5ce48c0c9bc",
+    ibcmd_schema::information_register::RECORD_SET_TYPE_SET,
     "99892482-ed55-4fb5-a7f7-20888820a758",
     "8f03014d-120b-4706-a0d8-d914e8fb56f3",
     "214fa4d8-6ba4-4748-a5e1-6332b5887780",
