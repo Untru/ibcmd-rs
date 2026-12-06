@@ -21,9 +21,9 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_bool_token,
-    parse_optional_bom, parse_without_bom, required_list, required_text, required_token,
-    serialize_without_bom, text, token,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inflate_source, inline_list,
+    parse_bool_token, parse_optional_bom, parse_source_body, parse_without_bom, required_list,
+    required_text, required_token, serialize_without_bom, text, token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
 
@@ -1251,7 +1251,17 @@ pub fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
 pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
     let value = parse_optional_bom(&plain).map_err(native_error)?;
-    let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
+    let payload = picture_payload(&value)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(payload.len() / 4 * 3)
+        .map_err(|error| AssetCodecError::InvalidModel(error.to_string()))?;
+    canonical_base64(payload, true, |byte| output.push(byte))?;
+    Ok(output)
+}
+
+fn picture_payload(value: &NativeValue) -> Result<&str, AssetCodecError> {
+    let root = exact_list(value, 3, "picture body").map_err(native_error)?;
     exact_token(&root[0], "1", "picture body marker").map_err(native_error)?;
     let header = exact_list(&root[1], 4, "picture transparency header").map_err(native_error)?;
     let [flag, reserved, x, y] = header else {
@@ -1283,14 +1293,23 @@ pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let payload = exact_list(&payload[0], 1, "picture payload").map_err(native_error)?;
     // Native pictures wrap base64 at 64 columns with CRCRLF. Preserve the
     // canonical decoder's padding-bit checks after removing only line breaks.
-    let wrapped = required_token(&payload[0], "base64 token").map_err(native_error)?;
-    let unwrapped = token(wrapped.replace(['\r', '\n'], ""));
-    decode_base64_token(&unwrapped)
+    required_token(&payload[0], "base64 token")
+        .map_err(native_error)?
+        .strip_prefix(ibcmd_schema::common_resource::Base64Payload::PREFIX)
+        .ok_or_else(|| AssetCodecError::InvalidModel("base64 field has no marker".into()))
 }
 
 /// Verify a packed picture before promoting its unchanged stored bytes.
 pub fn verify_picture_source(blob: &[u8]) -> Result<(), AssetCodecError> {
-    decode_picture(blob).map(|_| ())
+    use ibcmd_schema::common_resource::CommonPictureBody;
+    let plain = inflate_source(blob).map_err(native_error)?;
+    let value = parse_source_body(
+        &plain,
+        CommonPictureBody::MAX_DEPTH,
+        CommonPictureBody::MAX_NODES,
+    )
+    .map_err(native_error)?;
+    canonical_base64(picture_payload(&value)?, true, |_| ())
 }
 
 fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
@@ -1405,15 +1424,33 @@ fn decode_base64_token(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> 
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
-    if !value.len().is_multiple_of(4) || !value.is_ascii() {
+    let mut output = Vec::with_capacity(value.len() / 4 * 3);
+    canonical_base64(value, false, |byte| output.push(byte))?;
+    Ok(output)
+}
+
+fn canonical_base64(
+    value: &str,
+    allow_line_breaks: bool,
+    mut emit: impl FnMut(u8),
+) -> Result<(), AssetCodecError> {
+    let mut bytes = value
+        .bytes()
+        .filter(|byte| !allow_line_breaks || !matches!(*byte, b'\r' | b'\n'));
+    let length = bytes.clone().count();
+    if !length.is_multiple_of(4) || !value.is_ascii() {
         return Err(AssetCodecError::InvalidModel(
             "base64 length is not canonical".into(),
         ));
     }
-    let mut output = Vec::with_capacity(value.len() / 4 * 3);
-    let chunks = value.as_bytes().chunks_exact(4);
-    let chunk_count = chunks.len();
-    for (index, chunk) in chunks.enumerate() {
+    let chunk_count = length / 4;
+    for index in 0..chunk_count {
+        let chunk: [u8; 4] = [
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+        ];
         let last = index + 1 == chunk_count;
         let a = base64_value(chunk[0])?;
         let b = base64_value(chunk[1])?;
@@ -1439,15 +1476,15 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
                 "base64 padding bits are non-zero".into(),
             ));
         }
-        output.push((a << 2) | (b >> 4));
+        emit((a << 2) | (b >> 4));
         if !c_padding {
-            output.push((b << 4) | (c >> 2));
+            emit((b << 4) | (c >> 2));
         }
         if !d_padding {
-            output.push((c << 6) | d);
+            emit((c << 6) | d);
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn base64_value(byte: u8) -> Result<u8, AssetCodecError> {
@@ -1917,7 +1954,9 @@ mod tests {
             plain.replace("ggg==", "ggh=="),
             plain.replace("\r\r\n", "\t"),
         ] {
-            assert!(decode_picture(&deflate_bytes(malformed.as_bytes()).unwrap()).is_err());
+            let packed = deflate_bytes(malformed.as_bytes()).unwrap();
+            assert!(decode_picture(&packed).is_err());
+            assert!(verify_picture_source(&packed).is_err());
         }
         let mut trailing = native.clone();
         trailing.push(42);

@@ -10,6 +10,17 @@ impl BinaryTemplateBody {
     pub const MARKER_SLOT: usize = 0;
     pub const PAYLOAD_SLOT: usize = 1;
     pub const MARKER: &'static str = "1";
+    /// Root, marker, wrapper, token. These are shape bounds, not byte quotas.
+    pub const MAX_DEPTH: usize = 2;
+    pub const MAX_NODES: usize = 4;
+}
+
+/// Exact nesting of the measured common picture body (root, marker,
+/// transparency list and its four fields, two payload lists, base64 token).
+pub struct CommonPictureBody;
+impl CommonPictureBody {
+    pub const MAX_DEPTH: usize = 3;
+    pub const MAX_NODES: usize = 10;
 }
 
 /// One native base64 wrapper, also used by HTML template pages/files.

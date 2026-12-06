@@ -7,8 +7,8 @@ use ibcmd_1c_text::{decode_base64_mime_lenient, platform_base64_token};
 use ibcmd_schema::common_resource::{Base64Payload, BinaryTemplateBody};
 
 use super::native::{
-    NativeError, NativeValue, deflate_bytes, exact_list, exact_token, inflate, parse_optional_bom,
-    required_token,
+    NativeError, NativeValue, deflate_bytes, exact_list, exact_token, inflate, inflate_source,
+    parse_optional_bom, parse_source_body, required_token,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,7 +51,11 @@ pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
 
 /// Verify the raw stored text before publishing its unchanged bytes.
 pub fn verify_text_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
-    decode_text(blob).map(|_| ())
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .verify_with_check(PayloadEncoding::RawDeflate, blob, &mut || Ok(()))
+        .map_err(|error| NativeError::Payload(error.to_string()).into())
 }
 
 pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
@@ -66,8 +70,12 @@ pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
 pub fn decode_binary(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     let plain = inflate(blob)?;
     let native = parse_optional_bom(&plain)?;
+    decode_base64_wrapper(binary_wrapper(&native)?, "binary Template payload")
+}
+
+fn binary_wrapper(native: &NativeValue) -> Result<&NativeValue, TemplatePayloadError> {
     let fields = exact_list(
-        &native,
+        native,
         BinaryTemplateBody::FIELD_COUNT,
         "binary Template root",
     )?;
@@ -76,28 +84,42 @@ pub fn decode_binary(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
         BinaryTemplateBody::MARKER,
         "binary Template marker",
     )?;
-    decode_base64_wrapper(
-        &fields[BinaryTemplateBody::PAYLOAD_SLOT],
-        "binary Template payload",
-    )
+    Ok(&fields[BinaryTemplateBody::PAYLOAD_SLOT])
 }
 
 /// Verify the complete framed binary template before publication.
 pub fn verify_binary_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
-    decode_binary(blob).map(|_| ())
+    let plain = inflate_source(blob)?;
+    let native = parse_source_body(
+        &plain,
+        BinaryTemplateBody::MAX_DEPTH,
+        BinaryTemplateBody::MAX_NODES,
+    )?;
+    // The shared lexical parser validates every base64 character, padding
+    // position and quartet count. The wrapper additionally binds its exact
+    // marker and arity. Publication need not allocate the decoded content.
+    base64_wrapper_payload(binary_wrapper(&native)?, "binary Template payload")?;
+    Ok(())
 }
 
 pub fn decode_base64_wrapper(
     value: &NativeValue,
     field: &'static str,
 ) -> Result<Vec<u8>, TemplatePayloadError> {
-    let wrapper = exact_list(value, Base64Payload::FIELD_COUNT, field)?;
-    let token = required_token(&wrapper[Base64Payload::TOKEN_SLOT], field)?;
-    let payload = token
-        .strip_prefix(Base64Payload::PREFIX)
-        .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} wrapper is invalid")))?;
+    let payload = base64_wrapper_payload(value, field)?;
     decode_base64_mime_lenient(payload)
         .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} is invalid base64")))
+}
+
+fn base64_wrapper_payload<'a>(
+    value: &'a NativeValue,
+    field: &'static str,
+) -> Result<&'a str, TemplatePayloadError> {
+    let wrapper = exact_list(value, Base64Payload::FIELD_COUNT, field)?;
+    let token = required_token(&wrapper[Base64Payload::TOKEN_SLOT], field)?;
+    token
+        .strip_prefix(Base64Payload::PREFIX)
+        .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} wrapper is invalid")))
 }
 
 #[cfg(test)]
@@ -138,5 +160,15 @@ mod source_tests {
         tail.push(0);
         assert!(verify_binary_source(&tail).is_err());
         assert!(verify_binary_source(&packed[..packed.len() - 1]).is_err());
+        for malformed in [
+            "{1,{#base64:AA==},0}",
+            "{1,{#base64:AA=A}}",
+            "{1,{{#base64:AA==}}}",
+            "{1,{#base64:AA==}}{0}",
+        ] {
+            assert!(
+                verify_binary_source(&super::deflate_bytes(malformed.as_bytes()).unwrap()).is_err()
+            );
+        }
     }
 }

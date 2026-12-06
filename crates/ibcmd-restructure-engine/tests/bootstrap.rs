@@ -451,6 +451,34 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             );
             assert!(published.asset_rows.contains(&format!("{id}.0")));
         }
+        // The production publication path, unlike the compatibility decoder,
+        // must accept measured shallow resource shapes at any source ratio.
+        let mut compressible = input.clone();
+        for (index, plain) in [
+            (
+                0,
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    "A".repeat(2_400_000)
+                )
+                .into_bytes(),
+            ),
+            (1, vec![b'Z'; 2_400_000]),
+            (
+                2,
+                format!("{{1,{{#base64:{}}}}}", "A".repeat(2_400_000)).into_bytes(),
+            ),
+        ] {
+            let id = Uuid::from_u128(initial_resources::RESOURCES[index].3);
+            compressible
+                .staged_rows
+                .insert(format!("{id}.0"), deflate(&plain).unwrap());
+        }
+        let large =
+            plan(&compressible, &options).expect("valid compressible resources must not be capped");
+        assert_eq!(large.asset_rows, published.asset_rows);
+        assert_eq!(large.schema.to_text(), published.schema.to_text());
+        assert_eq!(large.names.to_text(), published.names.to_text());
         let picture = Uuid::from_u128(initial_resources::RESOURCES[0].3).to_string();
         let mut malformed = input.clone();
         let mut tree = ibcmd_restructure::brace::parse_row_strict(
