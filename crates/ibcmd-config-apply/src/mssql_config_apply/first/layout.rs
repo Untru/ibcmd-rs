@@ -35,6 +35,60 @@ pub(super) fn require_empty_extensions(client: &dyn SqlClient, database: &str) -
 
 const STORAGE_TABLES: &str = "N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage',N'IBVersion',N'_YearOffset',N'ConfigCAS',N'ConfigCASSave',N'_ExtensionsInfo',N'_ExtensionsInfoNGS',N'_ExtensionsRestruct',N'_ExtensionsRestructNGS'";
 
+/// Exact measured schema of the two service tables written by the initial
+/// executor. Both admitted own-created platform profiles use
+/// docs/apply/evidence/native-create-8.3.27/ddl-ru_RU.sql.
+fn service_column_signatures() -> Vec<String> {
+    [
+        ("DBSchema", 1, "SerializedData", "varbinary", -1, 0),
+        ("SchemaStorage", 1, "SchemaID", "int", 4, 10),
+        ("SchemaStorage", 2, "Status", "int", 4, 10),
+        ("SchemaStorage", 3, "CurrentSchema", "varbinary", -1, 0),
+        ("SchemaStorage", 4, "NewGenCreated", "varbinary", -1, 0),
+        ("SchemaStorage", 5, "NewGenDropped", "varbinary", -1, 0),
+    ]
+    .into_iter()
+    .map(|(table, ordinal, column, ty, width, precision)| {
+        // Scale, nullable, identity, computed, rowguid, sparse, column set,
+        // filestream, generated, hidden and default are all zero; the type
+        // is the underlying system type, not an alias.
+        format!("{table}|{ordinal}|{column}|{ty}|{width}|{precision}|0|0|0|0|0|0|0|0|0|0|0|1")
+    })
+    .collect()
+}
+
+fn service_columns_query(prefix: &str) -> String {
+    format!(
+        "SELECT CONCAT(t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable),N'|',CONVERT(int,c.is_identity),N'|',CONVERT(int,c.is_computed),N'|',CONVERT(int,c.is_rowguidcol),N'|',CONVERT(int,c.is_sparse),N'|',CONVERT(int,c.is_column_set),N'|',CONVERT(int,c.is_filestream),N'|',c.generated_always_type,N'|',CONVERT(int,c.is_hidden),N'|',c.default_object_id,N'|',CASE WHEN c.system_type_id=c.user_type_id THEN 1 ELSE 0 END) AS service_column FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.columns c ON c.object_id=t.object_id WHERE s.name=N'dbo' AND t.name IN(N'DBSchema',N'SchemaStorage')"
+    )
+}
+
+fn require_service_columns(mut actual: Vec<String>) -> Result<()> {
+    let mut expected = service_column_signatures();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    ensure!(
+        actual == expected,
+        "first publication schema service columns differ from the measured DDL"
+    );
+    Ok(())
+}
+
+fn service_columns_guard_sql() -> String {
+    let expected = service_column_signatures();
+    let values = expected
+        .iter()
+        .map(|line| format!("(N'{}')", quote_string(line)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "IF @@TRANCOUNT=0 THROW 57304,'schema service guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual {};\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) OR EXISTS(SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual) THROW 57304,'first publication schema service columns differ from the measured DDL',1;\n",
+        service_columns_query(""),
+        expected.len()
+    );
+    format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
+}
+
 /// Refuse unclassified callbacks and filtering before publication. This is
 /// read-only admission, never a change to server/DB permissions or triggers.
 fn environment_sql(ddl: bool) -> String {
@@ -99,6 +153,16 @@ impl Layout {
             rows.len() == 1 && rows[0].i64(0)? == 1,
             "first publication storage admission returned no receipt"
         );
+        let service_rows = client.query_rows(
+            &service_columns_query(&format!("{}.", quote_ident(database)?)),
+            &[],
+        )?;
+        require_service_columns(
+            service_rows
+                .iter()
+                .map(|row| Ok(row.text(0)?.to_owned()))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         let rows = client.query_rows(&query(&format!("{}.", quote_ident(database)?)), &[])?;
         ensure!(
             rows.len() == 1 && rows[0].i64(1)? == 1,
@@ -139,6 +203,7 @@ impl Layout {
         }
         body.push_str(&environment_sql(self.physical_ddl));
         body.push_str(&crate::mssql_platform_profile::storage_column_precondition_sql());
+        body.push_str(&service_columns_guard_sql());
         body.push_str(&format!("DECLARE @layout TABLE(Digest varchar(64),IdentityRows bigint,IBVersion int,PlatformVersionReq int);\nINSERT INTO @layout EXEC sys.sp_executesql N'{}';\nIF NOT EXISTS(SELECT 1 FROM @layout WHERE Digest='{}' AND IdentityRows=1 AND IBVersion={} AND PlatformVersionReq={}) THROW 57304,'physical storage layout or platform identity changed since planning',1;\n",quote_string(&query("")),self.digest,self.ib_version,self.platform_version_req));
         format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
     }
@@ -151,5 +216,55 @@ impl Layout {
             platform_version_req: 1,
             physical_ddl: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_service_columns_require_exact_plain_measured_shape() {
+        let mut expected = service_column_signatures();
+        expected.reverse();
+        require_service_columns(expected.clone()).unwrap();
+        let mut extra = expected.clone();
+        extra.push("DBSchema|2|Unexpected|timestamp|8|0|0|0|0|0|0|0|0|0|0|0|0|1".into());
+        assert!(require_service_columns(extra).is_err());
+        assert!(require_service_columns(expected[1..].to_vec()).is_err());
+        for (slot, value) in [
+            (2, "Unclassified"),
+            (3, "binary"),
+            (4, "8"),
+            (7, "1"),
+            (8, "1"),
+            (9, "1"),
+            (14, "1"),
+            (15, "1"),
+            (17, "0"),
+        ] {
+            let mut changed = expected.clone();
+            let mut fields = changed[0].split('|').collect::<Vec<_>>();
+            fields[slot] = value;
+            changed[0] = fields.join("|");
+            assert!(
+                require_service_columns(changed).is_err(),
+                "changed field {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_precondition_uses_the_same_exact_bidirectional_schema_check() {
+        let sql = service_columns_guard_sql();
+        for signature in service_column_signatures() {
+            assert!(sql.contains(&signature));
+        }
+        assert!(sql.contains("schema service guard requires a transaction"));
+        assert!(sql.contains("SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected"));
+        assert!(sql.contains("SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual"));
+        assert!(sql.contains("c.is_identity"));
+        assert!(sql.contains("c.is_computed"));
+        assert!(sql.contains("c.generated_always_type"));
     }
 }

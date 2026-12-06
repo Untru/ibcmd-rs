@@ -255,6 +255,19 @@ impl SqlClient for Mock {
         if query.starts_with("USE ") && query.ends_with("SELECT CAST(1 AS bigint);") {
             return emit(vec![integer(1)]);
         }
+        if query.contains("AS service_column") {
+            for header in [
+                "DBSchema|1|SerializedData|varbinary|-1|0",
+                "SchemaStorage|1|SchemaID|int|4|10",
+                "SchemaStorage|2|Status|int|4|10",
+                "SchemaStorage|3|CurrentSchema|varbinary|-1|0",
+                "SchemaStorage|4|NewGenCreated|varbinary|-1|0",
+                "SchemaStorage|5|NewGenDropped|varbinary|-1|0",
+            ] {
+                emit(vec![text(format!("{header}|0|0|0|0|0|0|0|0|0|0|0|1"))])?;
+            }
+            return Ok(());
+        }
         if query.starts_with("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126)") {
             for (name, rows) in [
                 ("Config", &self.source.active),
