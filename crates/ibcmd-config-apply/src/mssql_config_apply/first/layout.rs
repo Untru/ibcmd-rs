@@ -152,7 +152,7 @@ fn service_key_signatures() -> Vec<String> {
 
 fn service_keys_query(prefix: &str) -> String {
     format!(
-        "SELECT CONCAT(t.name,N'|',CASE WHEN i.is_primary_key=1 THEN N'PRIMARY' ELSE i.name END,N'|',i.type,N'|',CONVERT(int,i.is_unique),N'|',CONVERT(int,i.is_primary_key),N'|',CONVERT(int,i.is_disabled),N'|',CONVERT(int,i.is_hypothetical),N'|',CONVERT(int,i.has_filter),N'|',k.key_ordinal,N'|',COALESCE(c.name,N'<unclassified>'),N'|',CONVERT(int,k.is_descending_key),N'|',CONVERT(int,k.is_included_column)) AS service_key FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.indexes i ON i.object_id=t.object_id LEFT JOIN {prefix}sys.index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id LEFT JOIN {prefix}sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id WHERE s.name=N'dbo' AND t.name IN({SERVICE_TABLES}) AND i.index_id>0"
+        "SELECT CONCAT(t.name,N'|',CASE WHEN i.is_primary_key=1 THEN N'PRIMARY' ELSE i.name END,N'|',i.type,N'|',CONVERT(int,i.is_unique),N'|',CONVERT(int,i.is_primary_key),N'|',CONVERT(int,i.is_disabled),N'|',CONVERT(int,i.is_hypothetical),N'|',CONVERT(int,i.has_filter),N'|',k.key_ordinal,N'|',c.name,N'|',CONVERT(int,k.is_descending_key),N'|',CONVERT(int,k.is_included_column)) AS service_key FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.indexes i ON i.object_id=t.object_id LEFT JOIN {prefix}sys.index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id LEFT JOIN {prefix}sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id WHERE s.name=N'dbo' AND t.name IN({SERVICE_TABLES}) AND i.index_id>0"
     )
 }
 
