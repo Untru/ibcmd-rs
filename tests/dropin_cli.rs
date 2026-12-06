@@ -16,6 +16,38 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn first_install_diagnostic_is_own_read_only_route_and_not_activation() {
+    let cfe = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_extension/input.cfe");
+    let args = [
+        "extension-first-install-check",
+        "--platform-profile",
+        "platform-8.3.27.2214",
+        "--cfe",
+        cfe.to_str().unwrap(),
+    ];
+    let result = run(&args);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["read_only"], true);
+    assert_eq!(value["publication_supported"], false);
+    assert_eq!(value["strict_source_verified"], false);
+    assert_eq!(value["runtime_build_verified"], false);
+    assert!(value["registry"].is_null());
+    assert!(value["graph_rows"].as_u64().unwrap() > 0);
+    let invalid = run(&[
+        "extension-first-install-check",
+        "--platform-profile",
+        "platform-8.3.27.2214",
+        "--cfe",
+        cfe.to_str().unwrap(),
+        "--db-path",
+        "not-an-infobase",
+    ]);
+    assert!(!invalid.status.success());
+}
+
+#[test]
 fn actual_file_existing_extension_bundle_and_cfe_stage_without_platform() {
     let scratch = TempDir::new("existing-extension-stage-cli");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))

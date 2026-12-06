@@ -634,6 +634,10 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Commands::ExtensionFirstInstallCheck(args) => {
+            let report = ibcmd_rs::dropin::extension_first_install::check(&args)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Commands::MssqlDumpExtension(mut args) => {
             ibcmd_rs::settings::commands::prepare_dump_extension(&mut args, subcommand)?;
             let report = ibcmd_rs::mssql_extension_export::dump_extensions(&args)?;

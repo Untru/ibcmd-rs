@@ -38,6 +38,7 @@ mod export_queries;
 mod extension;
 pub(crate) mod extension_bundle;
 mod extension_bundle_import;
+pub mod extension_first_install;
 pub(crate) mod extension_output;
 mod extension_query;
 pub(crate) mod extension_save;
