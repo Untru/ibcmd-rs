@@ -106,6 +106,11 @@ and `verify-change` / `review-change` to each integrated increment.
   members through one shared typed first plan on both profiles. Verify exact
   File XML/CF cycles and SQL plans/held paths; live SQL remains distinct.
   [Design](design-first-owner-members-886.md).
+- [ ] 7k (#889). Publish the measured initial Enumeration cohort with
+  definition-bound typed generated rows. Verify actual File cycles on both
+  profiles and SQL transaction/rendered postimages; live SQL, further seed
+  families and interrupted recovery remain distinct.
+  [Design](design-first-enumeration-889.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

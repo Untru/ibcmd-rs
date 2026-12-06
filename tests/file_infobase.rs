@@ -610,6 +610,294 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
 mod owner_members;
 
 #[test]
+fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
+    use uuid::Uuid;
+
+    let owner_ids = [Uuid::from_u128(0xa000), Uuid::from_u128(0xa001)];
+    let value_ids = [
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "fedcba98-7654-4321-9234-56789abcdef0",
+        "11223344-5566-4788-99aa-bbccddeeff00",
+    ];
+    // Independently measured reference octet order, not a call to the seed
+    // encoder under test. Sequence is deliberately not UUID sort order.
+    let expected = vec![
+        vec![
+            Cell::Binary(vec![
+                0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x46, 0x77, 0x44, 0x55, 0x00, 0x11,
+                0x22, 0x33,
+            ]),
+            Cell::Number("0".into()),
+        ],
+        vec![
+            Cell::Binary(vec![
+                0x92, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x43, 0x21, 0x76, 0x54, 0xfe, 0xdc,
+                0xba, 0x98,
+            ]),
+            Cell::Number("1".into()),
+        ],
+        vec![
+            Cell::Binary(vec![
+                0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x47, 0x88, 0x55, 0x66, 0x11, 0x22,
+                0x33, 0x44,
+            ]),
+            Cell::Number("2".into()),
+        ],
+    ];
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("enum-first");
+        let source = ordinary_first_source(&dir, modern);
+        let root = source.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap().replace(
+            "</ChildObjects>",
+            "<Enum>GeneratedEmpty</Enum><Enum>GeneratedValues</Enum></ChildObjects>",
+        );
+        fs::write(root, xml).unwrap();
+        let corpus = if modern {
+            "8.5.1.1529/combined"
+        } else {
+            "8.3.27.2342/enums"
+        };
+        let template = fs::read_to_string(fixtures().join(format!(
+            "../1c-fixtures/coverage/{corpus}/native/Enums/CovTemplate.xml"
+        )))
+        .unwrap();
+        let document = MetadataXml::parse(template.as_bytes()).unwrap();
+        let original = document.object().unwrap().attr("uuid").unwrap();
+        fs::create_dir(source.join("Enums")).unwrap();
+        for (index, name) in ["GeneratedEmpty", "GeneratedValues"].iter().enumerate() {
+            let mut xml = template
+                .replace(original, &owner_ids[index].to_string())
+                .replace("CovTemplate", name);
+            for (offset, node) in document
+                .object()
+                .unwrap()
+                .child("InternalInfo")
+                .unwrap()
+                .children
+                .iter()
+                .flat_map(|generated| &generated.children)
+                .enumerate()
+            {
+                xml = xml.replace(
+                    &node.text,
+                    &Uuid::from_u128(0xb000 + index as u128 * 0x100 + offset as u128).to_string(),
+                );
+            }
+            if index == 1 {
+                let values = ["Третий", "Первый", "Второй"].iter().zip(value_ids).map(|(name, id)| format!(
+                    "<EnumValue uuid=\"{id}\"><Properties><Name>{name}</Name><Synonym/><Comment/>{}</Properties></EnumValue>",
+                    if modern { "<Color>pal:Red</Color>" } else { "" }
+                )).collect::<String>();
+                xml = xml.replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects>{values}</ChildObjects>"),
+                );
+            }
+            fs::write(source.join(format!("Enums/{name}.xml")), xml).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        let create = |path: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(path),
+                platform_arg.clone(),
+                "--locale=en_US".into(),
+                "--create-database".into(),
+            ]))
+        };
+        create(&db);
+        let control = vec![vec![Cell::Binary(vec![0x17; 16])]];
+        let definition = TableDefinition {
+            name: "ENUMCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        ibcmd_filedb::open_for_write(&db)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &control,
+            }])
+            .unwrap();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let export = |path: &Path, output: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(path),
+                platform_arg.clone(),
+                output.as_os_str().to_owned(),
+            ]))
+        };
+        let staged = dir.join("staged");
+        export(&db, &staged);
+        let verify = |path: &Path| {
+            let mut stored = ibcmd_filedb::FileDb::open(path).unwrap();
+            assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+            let params = stored.config_rows("PARAMS").unwrap();
+            let names = ibcmd_restructure::names::DbNames::parse_row(
+                &params
+                    .iter()
+                    .find(|r| r.file_name == "DBNames")
+                    .unwrap()
+                    .binary,
+            )
+            .unwrap();
+            assert_eq!(
+                params
+                    .iter()
+                    .filter(|row| row.file_name.ends_with(".si"))
+                    .count(),
+                16
+            );
+            for (i, id) in owner_ids.iter().enumerate() {
+                let number = names.number_of(&id.to_string(), "Enum").unwrap();
+                assert_eq!(number, 55 + i as u64, "root allocation order");
+                let name = stored
+                    .tables()
+                    .find(|table| table.name.eq_ignore_ascii_case(&format!("_Enum{number}")))
+                    .unwrap()
+                    .name
+                    .clone();
+                let table = stored.table(&name).unwrap();
+                assert_eq!(
+                    table
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.as_str(), f.kind, f.length, f.precision, f.nullable))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("_IDRREF", FieldKind::Binary, 16, 0, false),
+                        ("_ENUMORDER", FieldKind::Numeric, 10, 0, false),
+                    ]
+                );
+                assert_eq!(
+                    table
+                        .indexes
+                        .iter()
+                        .map(|idx| (
+                            idx.unique,
+                            idx.fields
+                                .iter()
+                                .map(|f| (f.name.as_str(), f.length))
+                                .collect::<Vec<_>>()
+                        ))
+                        .collect::<Vec<_>>(),
+                    [
+                        (true, vec![("_IDRREF", 16)]),
+                        (true, vec![("_ENUMORDER", 0), ("_IDRREF", 16)]),
+                    ]
+                );
+                let rows = stored.rows(&name).unwrap();
+                if i == 0 {
+                    assert!(rows.is_empty());
+                } else {
+                    assert_eq!(rows, expected);
+                }
+                assert_eq!(stored.verify_table_indexes(&name).unwrap(), rows.len());
+            }
+            params
+        };
+        let apply = |path: &Path| {
+            let args = [
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(path),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+            ];
+            let before = fs::read(path.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args));
+            assert_eq!(fs::read(ibcmd_filedb::backup_file(path)).unwrap(), before);
+            let params = verify(path);
+            let published = fs::read(path.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args));
+            assert_eq!(fs::read(path.join("1Cv8.1CD")).unwrap(), published);
+            assert_eq!(fs::read(ibcmd_filedb::backup_file(path)).unwrap(), before);
+            params
+        };
+        let params = apply(&db);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.rows("ENUMCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("ENUMCONTROL").unwrap(), 1);
+        drop(stored);
+        let active = dir.join("active");
+        export(&db, &active);
+        assert_same_tree(&staged, &active, &["ConfigDumpInfo.xml"]);
+        let cf = dir.join("enum.cf");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "save".into(),
+            dbarg,
+            platform_arg.clone(),
+            "--db".into(),
+            cf.clone().into_os_string(),
+        ]));
+        let cfdb = dir.join("cf-base");
+        create(&cfdb);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "load".into(),
+            db_path(&cfdb),
+            platform_arg.clone(),
+            cf.into_os_string(),
+        ]));
+        let cf_params = apply(&cfdb);
+        for row in params
+            .iter()
+            .filter(|r| r.file_name.ends_with(".si") || r.file_name == "DBNames")
+        {
+            let copied = cf_params
+                .iter()
+                .find(|r| r.file_name == row.file_name)
+                .unwrap();
+            assert_eq!(
+                ibcmd_restructure::names::inflate(&row.binary).unwrap(),
+                ibcmd_restructure::names::inflate(&copied.binary).unwrap(),
+                "{}",
+                row.file_name
+            );
+        }
+        let cf_export = dir.join("cf-export");
+        export(&cfdb, &cf_export);
+        assert_same_tree(&active, &cf_export, &["ConfigDumpInfo.xml"]);
+    }
+}
+
+#[test]
 fn own_file_first_apply_declared_catalog_document_members_on_both_profiles() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
