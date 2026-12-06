@@ -22,5 +22,8 @@ recovery states; extension routes also require the external `rac` program.
 - Keep the complete backend-independent apply plan, File/PG executors and
   remaining MSSQL classes as open acceptance work. This first increment does
   not enable `config apply` for File or PostgreSQL.
+- Extend the measured main-configuration export-query contract to
+  PostgreSQL using its protected row reader, shared inventory and
+  selected-object writer rather than a separate backend format.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.

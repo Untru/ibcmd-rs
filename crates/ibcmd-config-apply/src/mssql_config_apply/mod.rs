@@ -27,6 +27,9 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+mod first;
+#[cfg(test)]
+mod first_route_tests;
 pub mod gate;
 pub mod model;
 pub mod objects;
@@ -957,6 +960,7 @@ pub struct ConfigApplyPlan {
     new: objects::NewObjects,
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
+    first: Option<first::FirstPublication>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -980,7 +984,7 @@ pub fn plan_with_gate(
     let mut timings = ApplyTimings::default();
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+    let storage = crate::mssql_platform_profile::verify_initial_mssql_storage_profile(
         options.platform_profile,
         client,
         database,
@@ -994,6 +998,9 @@ pub fn plan_with_gate(
     )?;
     let mut report = blank_report(options, &storage, ApplyMode::Exclusive);
     if staged.is_empty() {
+        // A build admitted solely for initial publication does not acquire
+        // new existing-generation write capabilities. An empty stage remains
+        // a read-only no-op, after the normal exact-build storage check.
         report.nothing_to_apply = true;
         timings.inventory_ms = ms(started);
         timings.total_ms = ms(total);
@@ -1008,8 +1015,19 @@ pub fn plan_with_gate(
             new: objects::NewObjects::default(),
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
+            first: None,
         });
     }
+    if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
+        let mut plan = first::plan(client, options, report, staged, &storage)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    // Registration of a build for initial publication only does not admit
+    // a nonempty active configuration into the existing-generation route.
+    options.platform_profile.require_config_apply_supported()?;
     let replaced = read_row_metas(
         client,
         &format!(
@@ -1747,6 +1765,7 @@ pub fn plan_with_gate(
         new,
         registration,
         removals,
+        first: None,
     })
 }
 
@@ -1861,33 +1880,37 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    recovery::write_recovery(
-        client,
-        &recovery::RecoveryRequest {
-            database: &options.database,
-            dir: &dir,
-            token: &token,
-            blobs: options.recovery_blobs,
-            staged: &plan.staged,
-            replaced: &plan.replaced,
-            mobile_versions_before: plan.mobile_versions_before.as_deref(),
-            reset_change_registrations: plan
-                .inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.reset_change_registrations),
-            new_objects: &plan.new,
-            removals: &plan.removals,
-            registration: &plan.registration,
-            params_rewrites: plan
-                .inputs
-                .as_ref()
-                .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
-            bound_params_preimages: None,
-            backup: plan.report.backup.as_ref(),
-            dynamic_generation: None,
-            appended_existing_rows: &[],
-        },
-    )?;
+    if let Some(first) = &plan.first {
+        first.write_recovery(options, &dir, &token)?;
+    } else {
+        recovery::write_recovery(
+            client,
+            &recovery::RecoveryRequest {
+                database: &options.database,
+                dir: &dir,
+                token: &token,
+                blobs: options.recovery_blobs,
+                staged: &plan.staged,
+                replaced: &plan.replaced,
+                mobile_versions_before: plan.mobile_versions_before.as_deref(),
+                reset_change_registrations: plan
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.reset_change_registrations),
+                new_objects: &plan.new,
+                removals: &plan.removals,
+                registration: &plan.registration,
+                params_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
+                bound_params_preimages: None,
+                backup: plan.report.backup.as_ref(),
+                dynamic_generation: None,
+                appended_existing_rows: &[],
+            },
+        )?;
+    }
     plan.report.recovery_dir = Some(dir);
     plan.report.timings.recovery_ms = ms(started);
 
@@ -1904,6 +1927,9 @@ pub fn apply_with_gate(
                 })
         {
             return Err(typed);
+        }
+        if plan.first.is_some() {
+            return Err(error.context("the first-publication transaction failed; verify rollback or commit before retrying"));
         }
         return Err(error.context("the config apply transaction failed; the database is unchanged"));
     }

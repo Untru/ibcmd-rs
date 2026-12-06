@@ -56,14 +56,14 @@
 
 | Штатная команда | File | SQL Server | PostgreSQL | Границы |
 |---|---|---|---|---|
-| `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--restore`, `--apply` не поддержаны |
+| `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--apply` для первого применения File и PostgreSQL; `--restore` не поддержан |
 | `infobase config export` | Да | Да | Да | Основная конфигурация; полная выгрузка расширения только в измеренной области File/SQL; `--file`, `--archive`, `all-extensions` отклоняются |
-| `infobase config export info/status/objects` | Да | Да | Нет | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений |
+| `infobase config export info/status/objects` | Да | Да | Да* | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL: синтетическая проверка, реальная приёмка открыта (#874) |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
 | `infobase config import files` | Нет | Да | Нет | Частичная загрузка основной SQL-конфигурации, допущенные файлы/владельцы; не редакторный API File |
-| `infobase config save` | Да | Да | Нет | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано |
+| `infobase config save` | Да | Да | Да* | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано. PostgreSQL: синтетическая проверка #873, живой прогон текущего коммита открыт |
 | `infobase config load` | Да | Да | Да | CF → подготовка ConfigSave, не автоматическое применение |
-| `infobase config apply` | Штатный отдельно | Частично | Штатный отдельно | Только [измеренное собственное применение SQL](#применение-конфигурации), включая ограниченную область расширений; при отказе оператор запускает штатную команду отдельно |
+| `infobase config apply` | Первое применение | Частично | Первое применение* | Собственные исполнители для допущенных типов объектов. Для SQL Server расширена область первой загрузки; живой прогон новой области #872 открыт. PostgreSQL: синтетические проверки, живая приёмка #871 открыта. Последующие File/PG изменения ещё не реализованы |
 
 Остальные штатные возможности: `server` (в том числе конфигурация сервера),
 `eventlog`, самостоятельные режимы `config`, `extension`, `mobile-app`,
@@ -93,7 +93,12 @@ ibcmd infobase create --db-path=/srv/ib/new --platform=8.3.27 --locale=ru_RU
 
 `--import=<каталог>` загружает исходники, `--load=<файл.cf>` — CF; эти
 параметры взаимоисключающие. Загруженная конфигурация остаётся в ConfigSave
-до отдельного `config apply`. Для EDT к `--import` добавьте
+до отдельного `config apply`. Для File с `--db-path` и PostgreSQL с явным `--dbms=PostgreSQL`
+можно добавить `--apply` после `--import` или `--load`: сначала создаётся
+база и подготавливается ConfigSave, затем выполняется собственное первое
+применение. Если применение отклонено, создание и подготовка остаются,
+но команда не сообщает об успешном применении.
+Для EDT к `--import` добавьте
 `--source-format=edt --source-profile=edt-2025.2.3-xml-2.20` либо профиль
 `edt-2025.2.3-xml-2.21`. Такой же явный выбор EDT доступен у
 `infobase config import`; преобразование и проверка исходников происходят
@@ -386,11 +391,28 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
   строится по `config` до записи в `configsave`, поэтому на время загрузки
   с базой никто не должен работать и никакая другая операция с
   конфигурацией (загрузка, применение, обновление) не должна выполняться.
-  Применяет загрузку штатный `ibcmd infobase config apply`. Перед записью
+  Первое применение выполняется собственной командой
+  `ibcmd infobase config apply --dbms=PostgreSQL`. Перед записью
   подготовка проверяется выгрузкой (`--no-verify` отключает проверку).
-- `--base`/`--sync` работают по совместимому контракту. Расширения, `import files`,
-  `export info/status/objects`, `config save` и собственное `config apply`
-  на PostgreSQL не поддерживаются. Формат и замеры:
+- Первое применение 8.3.27/8.5.1 использует общий план для поддержанных
+  конфигураций с Language, CommonModule, простыми Catalog и Document.
+  Собственная транзакция блокирует исходные таблицы, проверяет схему,
+  подготавливает и публикует новые таблицы, сверяет точный результат;
+  структурный план также требует разрешённых сервером блокировок системных
+  каталогов. Применение не меняет разрешения сервера. При отказе до COMMIT
+  изменения откатываются; при подтверждённом пустом ConfigSave выполняется
+  no-op. Перед изменением сохраняются preimages изменённых строк в
+  `--data/config-apply-recovery` (по умолчанию временный каталог ibcmd-rs);
+  это не самостоятельная резервная копия и автоматическое восстановление
+  из неё пока не предоставляется. Расширения, последующее изменение
+  опубликованной конфигурации и принудительное динамическое применение
+  PostgreSQL отклоняются.
+- `config save` и `config save --db` читают один защищённый снимок выбранных
+  таблиц и публикуют CF через общий собственный writer; `--db` не блокирует
+  ConfigSave. Обычные операции сохраняют корректные данные без искусственной
+  квоты на коэффициент сжатия; проверка формата и целостности сохраняется.
+- `--base`/`--sync` работают по совместимому контракту. Расширения и
+  `import files` на PostgreSQL пока не поддерживаются. Формат и замеры:
   [docs/evidence/postgres-storage-20261022.md](evidence/postgres-storage-20261022.md).
 
 ### Файловые базы
@@ -403,7 +425,16 @@ ibcmd infobase config export --db-path=/srv/ib/demo /srv/export/demo
 ibcmd infobase config export --db-path=/srv/ib/demo --extension=МоёРасширение /srv/export/extension
 ibcmd infobase config import --db-path=/srv/ib/demo /srv/export/demo
 ibcmd infobase config save --db-path=/srv/ib/demo /srv/export/demo.cf
+ibcmd infobase config apply --db-path=/srv/ib/demo --platform=8.5.1
 ```
+
+Первичное применение File работает собственным исполнителем для допущенных
+Language, CommonModule, простых Catalog и Document. Целевая платформа для
+новой стадии задаётся через `--platform`, `platform-version` в JSON,
+привязку базы в `ibcmd-rs.toml`, `IBCMD_RS_PLATFORM` или явно заданный
+глобальный `platform` в настройках. Режим совместимости и XML-диалект не
+являются идентификатором целевой платформы. Повтор без новой стадии не
+заменяет файл или резервную копию. Для PostgreSQL действует та же привязка.
 
 Когда публикуемое состояние конфигурации пусто, экспорт создаёт три файла
 конфигурации по умолчанию.
@@ -466,9 +497,16 @@ ibcmd infobase config save --db-path=/srv/ib/demo /srv/export/demo.cf
   повреждённый CAS, неполная стадия и next-generation реестр отклоняются до
   публикации результата. `--base`, `--sync` и экспорт всех расширений этим
   маршрутом не поддерживаются.
-- `create`, основной `export/import/save/load` выполняет собственный код.
-  Применение, `import files` и загрузка расширений файловой базы пока требуют
-  штатного `ibcmd` (ibcmd-rs отказывает с кодом 1).
+- `create`, основной `export/import/save/load` и первое применение
+  поддержанных Language, CommonModule, простых Catalog/Document выполняет
+  собственный код. Для непустого ConfigSave при первом применении задайте
+  целевую платформу `--platform=8.3.27` или `--platform=8.5.1`
+  (либо `platform-version` в настройках); ни XML-версия, ни режим
+  совместимости конфигурации не определяют целевую платформу однозначно.
+  Повтор с пустым ConfigSave не меняет базу и резервную копию.
+  `create --apply` с `--import`/`--load` использует профиль созданной базы.
+  Последующее изменение конфигурации, `import files` и загрузка расширений
+  файловой базы пока не реализованы собственным исполнителем.
 - Версию платформы файловой базы можно задать в настройках записью базы без
   сервера, где имя — маска пути к каталогу базы.
 
@@ -1447,7 +1485,10 @@ Configuration's top-level children are included with `--recursive`.
 ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
 Extensions and archives remain explicitly unsupported on these new commands.
-The native-query routes are supported for File and SQL Server only, not PostgreSQL.
+PostgreSQL uses the same main-configuration query code and a single held
+read-only snapshot; explicit and implicit profile replay against clean-room
+fixtures is verified. Live PostgreSQL acceptance on both target platform
+profiles remains open (#874). Extensions remain unsupported on this backend.
 Windows redirected stdout follows the active console code page (CP866/CP65001
 measured in #782); native `info` stdout may use CRCRLF while file output is
 UTF-8 with BOM. `info --out` accepts an existing directory despite the native

@@ -7,6 +7,9 @@ use std::time::Duration;
 use ibcmd_config_apply::snapshot::postgres::LockedSnapshot;
 use ibcmd_sql::sql::postgres::{PgConnection, PgTarget, TransactionStatus};
 
+#[path = "../src/test_scratch.rs"]
+mod test_scratch;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Complete,
@@ -23,6 +26,22 @@ enum Case {
     CommitRolledBack,
     RollbackWrongTag,
     RowPanic,
+    ApplyNoop,
+    ApplyUnnamedStage,
+    ApplyIncompleteInventory,
+    ApplyBadCommit,
+}
+
+impl Case {
+    fn apply_noop(self) -> bool {
+        matches!(
+            self,
+            Self::ApplyNoop
+                | Self::ApplyUnnamedStage
+                | Self::ApplyIncompleteInventory
+                | Self::ApplyBadCommit
+        )
+    }
 }
 
 const CORE: [&str; 6] = [
@@ -102,7 +121,7 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
     frame(&mut socket, b'R', &[0; 4]);
     frame(&mut socket, b'Z', b"I");
     let mut log = Vec::new();
-    let mut state = b'T';
+    let mut state = b'I';
     let mut config_reads = 0;
     while let Some((kind, body)) = receive(&mut socket) {
         if kind == b'X' {
@@ -139,11 +158,13 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
                 Some("ROLLBACK")
             } else if sql == "COMMIT" {
                 state = b'I';
-                Some(if case == Case::CommitRolledBack {
-                    "ROLLBACK"
-                } else {
-                    "COMMIT"
-                })
+                Some(
+                    if case == Case::CommitRolledBack || case == Case::ApplyBadCommit {
+                        "ROLLBACK"
+                    } else {
+                        "COMMIT"
+                    },
+                )
             } else if sql == "ROLLBACK" {
                 state = b'I';
                 Some(if case == Case::RollbackWrongTag {
@@ -180,6 +201,11 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             rows.push(vec!["63"]);
             state = b'I';
             &[25]
+        } else if case.apply_noop() && sql.contains("ORDER BY c.relname") {
+            for name in CORE {
+                rows.push(vec![name]);
+            }
+            &[25]
         } else if sql.contains("FROM pg_class") || sql.contains("FROM pg_catalog.pg_class") {
             for name in CORE {
                 rows.push(vec![
@@ -198,13 +224,34 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             }
             &[25, 16, 16, 16]
         } else if sql.contains("FROM public.dbschema") {
-            rows.push(vec!["\\x7b7d"]);
+            rows.push(vec![if case.apply_noop() {
+                "\\xefbbbf7b302c0d0a7b307d0d0a7d"
+            } else {
+                "\\x7b7d"
+            }]);
             &[17]
         } else if sql.contains("FROM public.schemastorage") {
-            rows.push(vec!["0", "0", "\\x7b7d", "\\x", "\\x"]);
+            if case.apply_noop() {
+                let empty = "\\xefbbbf7b302c0d0a7b307d0d0a7d";
+                rows.push(vec!["0", "100", empty, empty, empty]);
+            } else {
+                rows.push(vec!["0", "0", "\\x7b7d", "\\x", "\\x"]);
+            }
             &[23, 23, 17, 17, 17]
         } else {
-            if sql.contains("FROM public.config ") {
+            if sql.contains("FROM public.configsave ") && case == Case::ApplyUnnamedStage {
+                rows.push(vec![
+                    "root",
+                    "0",
+                    "2026-01-01T00:00:00.000000 AD",
+                    "2026-01-01T00:00:00.000000 AD",
+                    "0",
+                    "1",
+                    "\\x01",
+                    "1",
+                ]);
+            }
+            if sql.contains("FROM public.config ") && !case.apply_noop() {
                 config_reads += 1;
                 rows.push(vec![
                     "synthetic",
@@ -230,7 +277,9 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
         for row in &rows {
             send_row(&mut socket, row);
         }
-        let missing = (case == Case::MissingCapability && sql.contains("current_setting"))
+        let missing = (case == Case::ApplyIncompleteInventory
+            && sql.contains("ORDER BY c.relname"))
+            || (case == Case::MissingCapability && sql.contains("current_setting"))
             || (case == Case::MissingConfig && sql.contains("FROM public.config "));
         if missing {
             frame(&mut socket, b'I', b"");
@@ -247,6 +296,95 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
         frame(&mut socket, b'Z', &[state]);
     }
     log
+}
+
+#[test]
+fn apply_noop_requires_complete_inventory_and_commit_without_writes() {
+    use ibcmd_config_apply::postgres_apply::{Options, apply};
+    use ibcmd_sql::sql::postgres::PgClient;
+
+    let _engine = ibcmd_cancel::engine();
+    let scratch = test_scratch::TestScratch::adopt(
+        std::env::temp_dir().join(format!("ibcmd-pg-noop-{}", uuid::Uuid::new_v4().simple())),
+    );
+    for case in [
+        Case::ApplyNoop,
+        Case::ApplyIncompleteInventory,
+        Case::ApplyBadCommit,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let worker = std::thread::spawn(move || serve(listener.accept().unwrap().0, case));
+        let target = PgTarget::new(&address, "synthetic", None, None).unwrap();
+        let result = apply(
+            &PgClient::new(target),
+            &Options {
+                bootstrap: Default::default(),
+                recovery_root: scratch.join("preimages"),
+                rehearse: false,
+            },
+        );
+        let log = worker.join().unwrap();
+        if case == Case::ApplyNoop {
+            let report = result.unwrap();
+            assert!(report.nothing_to_apply && !report.executed);
+            assert!(report.recovery_dir.is_none());
+            assert_eq!(log.last().unwrap(), "COMMIT");
+        } else {
+            assert!(result.is_err());
+            if case == Case::ApplyIncompleteInventory {
+                assert_eq!(log.len(), 1);
+            }
+        }
+        assert!(log.iter().all(|query| {
+            ["SELECT", "BEGIN", "LOCK TABLE", "COMMIT"]
+                .iter()
+                .any(|prefix| query.starts_with(prefix))
+        }));
+        assert!(!scratch.exists());
+    }
+}
+
+#[test]
+fn nonempty_stage_requires_named_target_profile_before_planning() {
+    use ibcmd_config_apply::postgres_apply::{Options, apply};
+    use ibcmd_sql::sql::postgres::PgClient;
+    let _engine = ibcmd_cancel::engine();
+    let scratch = test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+        "ibcmd-pg-no-profile-{}",
+        uuid::Uuid::new_v4().simple()
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = PgTarget::new(
+        &listener.local_addr().unwrap().to_string(),
+        "synthetic",
+        None,
+        None,
+    )
+    .unwrap();
+    let worker =
+        std::thread::spawn(move || serve(listener.accept().unwrap().0, Case::ApplyUnnamedStage));
+    let error = apply(
+        &PgClient::new(target),
+        &Options {
+            bootstrap: Default::default(),
+            recovery_root: scratch.join("preimages"),
+            rehearse: false,
+        },
+    )
+    .unwrap_err();
+    let log = worker.join().unwrap();
+    assert!(
+        format!("{error:#}").contains("explicit target platform"),
+        "{error:#}"
+    );
+    assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+    assert!(log.iter().all(|query| {
+        ["SELECT", "BEGIN", "LOCK TABLE", "ROLLBACK"]
+            .iter()
+            .any(|prefix| query.starts_with(prefix))
+    }));
+    assert!(!scratch.exists());
 }
 
 fn session<T>(case: Case, action: impl FnOnce(&mut PgConnection) -> T) -> (T, Vec<String>) {

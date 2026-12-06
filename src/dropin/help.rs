@@ -54,7 +54,7 @@ pub fn infobase_help(program: &str) -> String {
     --dbms=<kind>
         Тип СУБД, в которой размещается информационная база:
         MSSQLServer или PostgreSQL (на PostgreSQL выполняются config
-        export, config import и config load)
+        export, config import, config load и первое config apply)
 
     --database-server=<server> | --db-server=<server>
         Имя сервера СУБД: server, server\\instance, server/instance или
@@ -120,6 +120,13 @@ pub fn infobase_help(program: &str) -> String {
 
         --load=<file>
             После создания загрузить конфигурацию из файла .cf в ConfigSave
+
+        --apply
+            Для File (--db-path): после создания и загрузки применить первую
+            поддерживаемую конфигурацию собственным исполнителем. При отказе
+            применения созданная база и её резервная копия сохраняются.
+            Для PostgreSQL (явное --dbms=PostgreSQL): первое применение
+            после --import/--load собственным исполнителем.
 
     config
         Управление конфигурацией информационной базы
@@ -245,6 +252,14 @@ pub fn infobase_help(program: &str) -> String {
                             --base-dir
 
             apply
+                Для закрытой File базы (--db-path): первичное применение
+                Language/CommonModule и простых Catalog/Document, без
+                изменений существующей конфигурации и расширений. Публикация
+                монопольна и сохраняет исходный файл в .ibcmd-rs.bak.
+                Для первого применения задайте --platform=8.3.27 или 8.5.1
+                (либо platform-version в настройках); пустой ConfigSave
+                не требует выбора профиля и не меняет файл.
+
                 --extension=<name> | -e <name>
                     Монопольно применить выбранное SQL-расширение на точных
                     8.3.27.2214 и 8.5.1.1150. Без стадии ничего не меняется.
@@ -322,8 +337,8 @@ pub fn infobase_help(program: &str) -> String {
                 Загрузка конфигурации из файла .cf: элементы файла
                 записываются как есть в подготовку загрузки (ConfigSave) вместе
                 со списком строк базы, которых в файле нет; применяет загрузку
-                штатный config apply. Файловая база (--db-path), PostgreSQL и
-                SQL Server
+                config apply (для первого применения PostgreSQL — ibcmd-rs).
+                Файловая база (--db-path), PostgreSQL и SQL Server
 
                 <path>
                     путь к файлу конфигурации

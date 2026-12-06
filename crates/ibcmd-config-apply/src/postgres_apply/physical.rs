@@ -1,0 +1,784 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::{
+    postgres::Renderer,
+    schema::{PhysicalTable, SqlType},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
+use crate::sql::{
+    SqlParam, SqlRow,
+    postgres::{PgConnection, TransactionStatus, query_on_with_tag},
+};
+
+pub(super) const CORE: [&str; 6] = [
+    "config",
+    "configsave",
+    "params",
+    "files",
+    "dbschema",
+    "schemastorage",
+];
+
+pub(super) fn qualified(name: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty() && !name.contains('\0'),
+        "invalid PostgreSQL relation name"
+    );
+    Ok(format!("public.\"{}\"", name.replace('"', "\"\"")))
+}
+
+/// Every read is complete and delivered on its original transaction.
+pub(super) fn query_on(
+    connection: &mut PgConnection,
+    sql: &str,
+    parameters: &[SqlParam<'_>],
+    each: &mut dyn FnMut(SqlRow) -> Result<()>,
+) -> Result<()> {
+    let state = connection
+        .transaction_status()
+        .context("undrained PostgreSQL query")?;
+    ensure!(
+        state != TransactionStatus::FailedTransaction,
+        "failed PostgreSQL transaction"
+    );
+    let marker = connection.transaction_marker();
+    let mut rows = 0u64;
+    let (_, tag) = query_on_with_tag(connection, sql, parameters, &mut |row| {
+        rows = rows
+            .checked_add(1)
+            .context("PostgreSQL row count overflow")?;
+        each(row)
+    })?;
+    ensure!(
+        tag.as_deref() == Some(format!("SELECT {rows}").as_str())
+            && connection.transaction_status() == Some(state)
+            && connection.transaction_marker() == marker,
+        "PostgreSQL publication SELECT was not confirmed"
+    );
+    Ok(())
+}
+
+pub(super) fn command(connection: &mut PgConnection, sql: &str, expected: &str) -> Result<()> {
+    let marker = connection
+        .transaction_marker()
+        .context("missing PostgreSQL transaction")?;
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "inactive PostgreSQL publication"
+    );
+    let tags = connection.query_with_tags(sql, &mut |_| {
+        anyhow::bail!("unexpected PostgreSQL command row")
+    })?;
+    ensure!(
+        tags == [expected]
+            && connection.transaction_status() == Some(TransactionStatus::InTransaction)
+            && connection.transaction_marker() == Some(marker),
+        "PostgreSQL {expected} completion was not confirmed"
+    );
+    Ok(())
+}
+
+fn write_command(
+    connection: &mut PgConnection,
+    sql: &str,
+    parameters: &[SqlParam<'_>],
+    expected: &str,
+) -> Result<()> {
+    let marker = connection
+        .transaction_marker()
+        .context("missing PostgreSQL transaction")?;
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "inactive PostgreSQL publication"
+    );
+    let (_, tag) = query_on_with_tag(connection, sql, parameters, &mut |_| {
+        anyhow::bail!("unexpected PostgreSQL write row")
+    })?;
+    ensure!(
+        tag.as_deref() == Some(expected)
+            && connection.transaction_status() == Some(TransactionStatus::InTransaction)
+            && connection.transaction_marker() == Some(marker),
+        "PostgreSQL {expected} completion was not confirmed"
+    );
+    Ok(())
+}
+
+pub(super) fn identifier_bound(connection: &mut PgConnection) -> Result<usize> {
+    let mut bounds = Vec::new();
+    query_on(
+        connection,
+        "SELECT pg_catalog.current_setting('max_identifier_length')",
+        &[],
+        &mut |mut row| {
+            bounds.push(row.take_text(0)?.parse()?);
+            Ok(())
+        },
+    )?;
+    ensure!(bounds.len() == 1, "missing PostgreSQL identifier bound");
+    Ok(bounds[0])
+}
+
+pub(super) fn relations(connection: &mut PgConnection) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    query_on(
+        connection,
+        "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','f','v','m') ORDER BY c.relname",
+        &[],
+        &mut |mut row| {
+            ensure!(
+                names.insert(row.take_text(0)?),
+                "duplicate PostgreSQL relation"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(names)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Column {
+    name: String,
+    ty: String,
+    not_null: bool,
+    default: Option<String>,
+    storage: String,
+    plain_storage: bool,
+    identity: String,
+    generated: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Index {
+    name: String,
+    unique: bool,
+    primary: bool,
+    clustered: bool,
+    valid: bool,
+    predicate: bool,
+    expression: bool,
+    columns: Vec<String>,
+    definition: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Definition {
+    columns: Vec<Column>,
+    indexes: Vec<Index>,
+    triggers: i64,
+    rules: i64,
+    foreign_keys: i64,
+    row_security: bool,
+    permanent: bool,
+    constraints: Vec<Constraint>,
+    extra: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Constraint {
+    name: String,
+    definition: String,
+    primary: bool,
+    not_null: bool,
+    validated: bool,
+}
+
+fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
+    let relation = qualified(name)?;
+    let mut values = Vec::new();
+    query_on(connection, "SELECT json_build_object(
+      'columns', (SELECT coalesce(json_agg(json_build_object('name',a.attname,'ty',format_type(a.atttypid,a.atttypmod),'not_null',a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'storage',a.attstorage,'plain_storage',a.attstorage='p','identity',a.attidentity,'generated',a.attgenerated) ORDER BY a.attnum),'[]'::json) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
+      'indexes', (SELECT coalesce(json_agg(json_build_object('name',ic.relname,'unique',i.indisunique,'primary',i.indisprimary,'clustered',i.indisclustered,'valid',i.indisvalid AND i.indisready,'predicate',i.indpred IS NOT NULL,'expression',i.indexprs IS NOT NULL,'definition',pg_get_indexdef(i.indexrelid),'columns',(SELECT json_agg(a.attname ORDER BY key.ordinality) FROM unnest(i.indkey) WITH ORDINALITY key(attnum,ordinality) LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=key.attnum)) ORDER BY ic.relname),'[]'::json) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),
+      'triggers',(SELECT count(*) FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal),
+      'rules',(SELECT count(*) FROM pg_rewrite r WHERE r.ev_class=c.oid),
+      'foreign_keys',(SELECT count(*) FROM pg_constraint k WHERE k.contype='f' AND (k.conrelid=c.oid OR k.confrelid=c.oid)),
+      'row_security',c.relrowsecurity OR c.relforcerowsecurity,
+      'permanent',c.relpersistence='p',
+      'constraints',(SELECT coalesce(json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid),'primary',k.contype='p','not_null',k.contype='n','validated',k.convalidated) ORDER BY k.conname),'[]'::json) FROM pg_constraint k WHERE k.conrelid=c.oid),
+      'extra',json_build_object('owner',c.relowner,'persistence',c.relpersistence,'options',c.reloptions,'acl',c.relacl,'accessmethod',c.relam,
+        'attributes',(SELECT json_agg(json_build_object('name',a.attname,'type',a.atttypid,'collation',a.attcollation,'compression',a.attcompression,'statistics',a.attstattarget,'options',a.attoptions,'fdwoptions',a.attfdwoptions,'missing',a.attmissingval) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)))::text FROM pg_class c WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&relation)], &mut |mut row| { values.push(serde_json::from_str(&row.take_text(0)?)?); Ok(()) })?;
+    ensure!(
+        values.len() == 1,
+        "missing PostgreSQL table definition {name}"
+    );
+    Ok(values.remove(0))
+}
+
+pub(super) fn require_core_layout(connection: &mut PgConnection) -> Result<Vec<Definition>> {
+    let mut definitions = Vec::new();
+    let expected_names = [
+        "filename",
+        "creation",
+        "modified",
+        "attributes",
+        "datasize",
+        "binarydata",
+        "partno",
+    ];
+    let expected_types = [
+        "mvarchar(128)",
+        "timestamp without time zone",
+        "timestamp without time zone",
+        "integer",
+        "bigint",
+        "bytea",
+        "integer",
+    ];
+    for table in &CORE[..4] {
+        let definition = definition(connection, table)?;
+        ensure!(
+            definition.columns.len() == expected_names.len()
+                && definition.triggers == 0
+                && definition.rules == 0
+                && definition.foreign_keys == 0
+                && !definition.row_security,
+            "unmodeled PostgreSQL configuration table behavior {table}"
+        );
+        for ((column, name), ty) in definition
+            .columns
+            .iter()
+            .zip(expected_names)
+            .zip(expected_types)
+        {
+            ensure!(
+                column.name == name
+                    && column.ty == ty
+                    && column.not_null
+                    && column.default.is_none()
+                    && column.identity.is_empty()
+                    && column.generated.is_empty(),
+                "unmodeled PostgreSQL configuration column in {table}"
+            );
+        }
+        ensure!(
+            definition.indexes.len() == 1
+                && definition.indexes[0].primary
+                && definition.indexes[0].unique
+                && definition.indexes[0].valid
+                && !definition.indexes[0].predicate
+                && !definition.indexes[0].expression
+                && definition.indexes[0].columns == ["filename", "partno"],
+            "unmodeled PostgreSQL configuration indexes in {table}"
+        );
+        require_constraints(&definition, 1)?;
+        definitions.push(definition);
+    }
+    for table in &CORE[4..] {
+        let definition = definition(connection, table)?;
+        ensure!(
+            definition.triggers == 0
+                && definition.rules == 0
+                && definition.foreign_keys == 0
+                && !definition.row_security,
+            "unmodeled PostgreSQL schema table behavior {table}"
+        );
+        let schema_storage = *table != CORE[4];
+        let (names, types) = if !schema_storage {
+            (vec!["serializeddata"], vec!["bytea"])
+        } else {
+            (
+                vec![
+                    "schemaid",
+                    "status",
+                    "currentschema",
+                    "newgencreated",
+                    "newgendropped",
+                ],
+                vec!["integer", "integer", "bytea", "bytea", "bytea"],
+            )
+        };
+        ensure!(
+            definition.columns.len() == names.len(),
+            "unmodeled PostgreSQL schema columns in {table}"
+        );
+        for ((column, name), ty) in definition.columns.iter().zip(names).zip(types) {
+            ensure!(
+                column.name == name
+                    && column.ty == ty
+                    && column.not_null
+                    && column.default.is_none()
+                    && column.identity.is_empty()
+                    && column.generated.is_empty(),
+                "unmodeled PostgreSQL schema column in {table}"
+            );
+        }
+        let expected_keys = usize::from(schema_storage);
+        ensure!(
+            definition.indexes.len() == expected_keys
+                && definition.indexes.iter().all(|index| index.primary
+                    && index.unique
+                    && index.valid
+                    && !index.predicate
+                    && !index.expression
+                    && index.columns == ["schemaid"]),
+            "unmodeled PostgreSQL schema indexes in {table}"
+        );
+        require_constraints(&definition, expected_keys)?;
+        definitions.push(definition);
+    }
+    Ok(definitions)
+}
+
+fn require_constraints(definition: &Definition, primary_keys: usize) -> Result<()> {
+    // PostgreSQL 18 represents NOT NULL declarations as catalog constraints
+    // as well as column flags. Older servers expose only the primary key.
+    let constraints = &definition.constraints;
+    let count = constraints.len();
+    let keys = constraints
+        .iter()
+        .filter(|constraint| constraint.primary)
+        .count();
+    ensure!(
+        constraints
+            .iter()
+            .all(|constraint| constraint.validated && (constraint.primary || constraint.not_null)),
+        "unmodeled PostgreSQL service constraint"
+    );
+    ensure!(
+        keys == primary_keys
+            && (count == keys
+                || count
+                    == keys
+                        + definition
+                            .columns
+                            .iter()
+                            .filter(|column| column.not_null)
+                            .count()),
+        "unmodeled PostgreSQL constraint inventory"
+    );
+    ensure!(
+        definition.permanent,
+        "PostgreSQL service table is not permanent"
+    );
+    Ok(())
+}
+
+pub(super) fn require_initial_extensions(connection: &mut PgConnection) -> Result<()> {
+    for table in [
+        "configcas",
+        "configcassave",
+        "_extensionsinfo",
+        "_extensionsinfongs",
+    ] {
+        ensure!(
+            row_count(connection, table)? == 0,
+            "first PostgreSQL main publication found existing extension state in {table}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn row_count(connection: &mut PgConnection, table: &str) -> Result<u64> {
+    let mut count = None;
+    query_on(
+        connection,
+        &format!("SELECT count(*) FROM {}", qualified(table)?),
+        &[],
+        &mut |row| {
+            ensure!(
+                count.replace(u64::try_from(row.i64(0)?)?).is_none(),
+                "duplicate PostgreSQL count"
+            );
+            Ok(())
+        },
+    )?;
+    count.context("missing PostgreSQL row count")
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct TableState {
+    pub name: String,
+    definition: Definition,
+    rows: u64,
+    digest: [u8; 32],
+}
+
+pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {
+    let definition = definition(connection, name)?;
+    let mut hashes = BTreeMap::<[u8; 32], u64>::new();
+    let mut rows = 0u64;
+    query_on(
+        connection,
+        &format!("SELECT row_to_json(t)::text FROM {} t", qualified(name)?),
+        &[],
+        &mut |mut row| {
+            crate::cancel::check()?;
+            let text = row.take_text(0)?;
+            *hashes
+                .entry(Sha256::digest(text.as_bytes()).into())
+                .or_default() += 1;
+            rows = rows
+                .checked_add(1)
+                .context("PostgreSQL row count overflow")?;
+            Ok(())
+        },
+    )?;
+    let mut digest = Sha256::new();
+    for (hash, count) in hashes {
+        digest.update(hash);
+        digest.update(count.to_le_bytes());
+    }
+    Ok(TableState {
+        name: name.into(),
+        definition,
+        rows,
+        digest: digest.finalize().into(),
+    })
+}
+
+pub(super) fn preserved(
+    connection: &mut PgConnection,
+    tables: &BTreeSet<String>,
+) -> Result<Vec<TableState>> {
+    tables
+        .iter()
+        .filter(|name| !CORE.contains(&name.as_str()))
+        .map(|name| state(connection, name))
+        .collect()
+}
+
+pub(super) fn canonical_output(connection: &mut PgConnection) -> Result<()> {
+    for statement in [
+        "SET LOCAL search_path=pg_catalog,public,pg_temp",
+        "SET LOCAL bytea_output='hex'",
+        "SET LOCAL DateStyle='ISO,YMD'",
+    ] {
+        command(connection, statement, "SET")?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_preserved(
+    connection: &mut PgConnection,
+    expected: &[TableState],
+) -> Result<()> {
+    for table in expected {
+        ensure!(
+            state(connection, &table.name)? == *table,
+            "PostgreSQL publication changed preserved table {}",
+            table.name
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn verify_created(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+) -> Result<()> {
+    ensure!(
+        row_count(connection, &table.name.to_ascii_lowercase())? == 0,
+        "new PostgreSQL table is not empty: {}",
+        table.name
+    );
+    let actual = definition(connection, &table.name.to_ascii_lowercase())?;
+    ensure!(
+        actual.columns.len() == table.columns.len()
+            && actual.triggers == 0
+            && actual.rules == 0
+            && actual.foreign_keys == 0
+            && !actual.row_security,
+        "new PostgreSQL table has unplanned structure"
+    );
+    require_constraints(&actual, usize::from(table.inline_pk.is_some()))?;
+    for (actual, expected) in actual.columns.iter().zip(&table.columns) {
+        let ty = renderer.column_type(expected)?.replace("public.", "");
+        ensure!(
+            actual.name == expected.name.to_ascii_lowercase()
+                && actual.ty == ty
+                && actual.not_null != expected.nullable
+                && actual.identity.is_empty()
+                && actual.generated.is_empty(),
+            "new PostgreSQL column differs from typed plan"
+        );
+        ensure!(
+            !expected.identity,
+            "identity sequence is outside first-publication proof"
+        );
+        {
+            let default = if expected.sql_type == SqlType::Timestamp {
+                Some("0")
+            } else {
+                None
+            };
+            ensure!(
+                actual.default.as_deref() == default,
+                "new PostgreSQL default differs from typed plan"
+            );
+        }
+        if matches!(expected.sql_type, SqlType::Binary(_)) {
+            ensure!(
+                actual.plain_storage,
+                "new fixed binary storage differs from typed plan"
+            );
+        }
+    }
+    ensure!(
+        actual.indexes.len() == table.indexes.len() + usize::from(table.inline_pk.is_some()),
+        "new PostgreSQL index count differs"
+    );
+    for index in &actual.indexes {
+        ensure!(
+            index.valid && !index.predicate && !index.expression,
+            "unplanned PostgreSQL index behavior"
+        );
+        if index.primary {
+            let key = table
+                .inline_pk
+                .as_ref()
+                .context("unplanned PostgreSQL primary key")?;
+            ensure!(
+                index.name == format!("{}ng_pkey", table.name.to_ascii_lowercase())
+                    && index.unique
+                    && !index.clustered
+                    && index.columns == [key.to_ascii_lowercase()],
+                "new PostgreSQL primary key differs"
+            );
+        } else {
+            let expected = table
+                .indexes
+                .iter()
+                .find(|expected| expected.name.eq_ignore_ascii_case(&index.name))
+                .context("unplanned PostgreSQL index")?;
+            ensure!(
+                index.unique == expected.unique
+                    && index.clustered == expected.clustered
+                    && index.columns
+                        == expected
+                            .columns
+                            .iter()
+                            .map(|s| s.to_ascii_lowercase())
+                            .collect::<Vec<_>>(),
+                "new PostgreSQL index differs from typed plan"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn timestamp(value: &StoredTimestamp) -> Result<&str> {
+    let StoredTimestamp::PostgreSql(text) = value else {
+        anyhow::bail!("PostgreSQL write needs PostgreSQL timestamp preimages")
+    };
+    ensure!(!text.contains('\0'), "timestamp contains NUL");
+    Ok(text)
+}
+
+fn csv(text: &str, bytes: &mut Vec<u8>) {
+    bytes.push(b'"');
+    for ch in text.bytes() {
+        bytes.push(ch);
+        if ch == b'"' {
+            bytes.push(ch);
+        }
+    }
+    bytes.push(b'"');
+}
+
+fn row_csv(row: &StoredRow) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    csv(&row.name, &mut bytes);
+    bytes.push(b',');
+    csv(timestamp(&row.creation)?, &mut bytes);
+    bytes.push(b',');
+    csv(timestamp(&row.modified)?, &mut bytes);
+    bytes.push(b',');
+    write!(
+        bytes,
+        "{},{},\\x",
+        i32::from_le_bytes(row.attributes.to_le_bytes()),
+        i64::try_from(row.data_size)?
+    )?;
+    for byte in &row.bytes {
+        write!(bytes, "{byte:02x}")?;
+    }
+    writeln!(bytes, ",{}", i32::try_from(row.part)?)?;
+    Ok(bytes)
+}
+
+pub(super) struct RowDelta<'a> {
+    pub removed: Vec<&'a StoredRow>,
+    pub inserted: Vec<&'a StoredRow>,
+}
+
+/// Match logical multipart keys using the snapshot's validated key domain,
+/// but compare exact rows (including case/header/payload). Unchanged service
+/// and instance-owned rows must never be overwritten or copied to recovery.
+pub(super) fn delta<'a>(source: &'a [StoredRow], output: &'a [StoredRow]) -> RowDelta<'a> {
+    let key = |row: &StoredRow| (row.name.to_lowercase(), row.part);
+    let before = source
+        .iter()
+        .map(|row| (key(row), row))
+        .collect::<BTreeMap<_, _>>();
+    let after = output
+        .iter()
+        .map(|row| (key(row), row))
+        .collect::<BTreeMap<_, _>>();
+    RowDelta {
+        removed: before
+            .iter()
+            .filter(|(key, row)| after.get(*key) != Some(*row))
+            .map(|(_, row)| *row)
+            .collect(),
+        inserted: after
+            .iter()
+            .filter(|(key, row)| before.get(*key) != Some(*row))
+            .map(|(_, row)| *row)
+            .collect(),
+    }
+}
+
+type RowSet<'a> = (&'static str, &'a [StoredRow], &'a [StoredRow]);
+
+fn row_sets<'a>(
+    source: &'a ConfigurationSnapshot,
+    output: &'a ConfigurationSnapshot,
+) -> [RowSet<'a>; 4] {
+    [
+        ("config", &source.active, &output.active),
+        ("configsave", &source.staged, &output.staged),
+        ("params", &source.params, &output.params),
+        ("files", &source.files, &output.files),
+    ]
+}
+
+pub(super) fn validate_write(
+    source: &ConfigurationSnapshot,
+    output: &ConfigurationSnapshot,
+) -> Result<()> {
+    for (_, before, after) in row_sets(source, output) {
+        let changed = delta(before, after);
+        for row in changed.removed.into_iter().chain(changed.inserted) {
+            timestamp(&row.creation)?;
+            timestamp(&row.modified)?;
+            i64::try_from(row.data_size)?;
+            i32::try_from(row.part)?;
+        }
+    }
+    ensure!(
+        source.schema_storage.len() == 1
+            && source.schema_storage[0].id == 0
+            && output.schema_storage.len() == 1
+            && output.schema_storage[0].id == 0,
+        "unmodeled PostgreSQL schema storage generation"
+    );
+    i32::try_from(output.schema_storage[0].status)?;
+    Ok(())
+}
+
+pub(super) fn write(
+    connection: &mut PgConnection,
+    source: &ConfigurationSnapshot,
+    snapshot: &ConfigurationSnapshot,
+) -> Result<()> {
+    for (table, before, after) in row_sets(source, snapshot) {
+        crate::cancel::check()?;
+        let changed = delta(before, after);
+        // The whole stage was consumed by the first-publication planner.
+        // Other service tables retain unchanged physical rows in place.
+        let relation = qualified(table)?;
+        if after.is_empty() && changed.removed.len() == before.len() && !before.is_empty() {
+            write_command(
+                connection,
+                &format!("DELETE FROM {relation}"),
+                &[],
+                &format!("DELETE {}", before.len()),
+            )?;
+        } else {
+            for row in changed.removed {
+                write_command(
+                    connection,
+                    &format!(
+                        "DELETE FROM {relation} WHERE filename::pg_catalog.text COLLATE pg_catalog.\"C\"=$1 AND partno=$2"
+                    ),
+                    &[
+                        SqlParam::Text(&row.name),
+                        SqlParam::I32(i32::try_from(row.part)?),
+                    ],
+                    "DELETE 1",
+                )?;
+            }
+        }
+        if changed.inserted.is_empty() {
+            continue;
+        }
+        let command = format!(
+            "COPY {} (filename,creation,modified,attributes,datasize,binarydata,partno) FROM STDIN WITH (FORMAT csv)",
+            relation
+        );
+        let marker = connection
+            .transaction_marker()
+            .context("missing PostgreSQL transaction")?;
+        connection.copy_in(
+            &command,
+            changed
+                .inserted
+                .iter()
+                .map(|row| row_csv(row).expect("prevalidated physical row can be encoded")),
+        )?;
+        ensure!(
+            connection.transaction_status() == Some(TransactionStatus::InTransaction)
+                && connection.transaction_marker() == Some(marker),
+            "PostgreSQL COPY publication was not confirmed"
+        );
+    }
+    if source.published_schema != snapshot.published_schema {
+        write_command(
+            connection,
+            "UPDATE public.dbschema SET serializeddata=$1",
+            &[SqlParam::Binary(&snapshot.published_schema)],
+            "UPDATE 1",
+        )?;
+    }
+    if source.schema_storage != snapshot.schema_storage {
+        let state = &snapshot.schema_storage[0];
+        write_command(
+            connection,
+            "UPDATE public.schemastorage SET status=$2,currentschema=$3,newgencreated=$4,newgendropped=$5 WHERE schemaid=$1",
+            &[
+                SqlParam::I32(i32::try_from(state.id)?),
+                SqlParam::I32(i32::try_from(state.status)?),
+                SqlParam::Binary(&state.current_schema),
+                SqlParam::Binary(&state.new_generation_created),
+                SqlParam::Binary(&state.new_generation_dropped),
+            ],
+            "UPDATE 1",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, part: u32, byte: u8) -> StoredRow {
+        StoredRow {
+            name: name.into(),
+            part,
+            creation: StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+            modified: StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+            attributes: 0,
+            data_size: 1,
+            bytes: vec![byte],
+        }
+    }
+
+    #[test]
+    fn publication_delta_preserves_unchanged_rows_and_exact_changed_preimages() {
+        let unchanged = row("instance", 0, 3);
+        let changed = row("MixedCase", 1, 4);
+        let removed = row("old", 0, 5);
+        let inserted = row("mixedcase", 1, 6);
+        let source = vec![unchanged.clone(), changed.clone(), removed.clone()];
+        let output = vec![unchanged, inserted.clone()];
+        let delta = delta(&source, &output);
+        assert_eq!(delta.removed, vec![&changed, &removed]);
+        assert_eq!(delta.inserted, vec![&inserted]);
+    }
+}

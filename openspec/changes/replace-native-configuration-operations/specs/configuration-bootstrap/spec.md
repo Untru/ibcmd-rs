@@ -62,6 +62,92 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** positional slot projections alone cannot authorize it
 - **AND** declared Catalog and Document object/manager modules use existing asset routes and preserve their payloads
 
+### Requirement: Publish the first SQL Server configuration atomically
+
+The SQL Server executor SHALL apply the portable first-publication plan in
+one checked serializable transaction. It SHALL retain dry-run, rehearsal and
+exclusivity behavior and record a selective first-publication preimage without
+fabricating an active generation or invoking a platform executable.
+Existing-configuration apply SHALL continue through its existing admission
+and restructuring rules. Exact build 8.5.1.1529 is admitted for first
+publication only; this does not admit its existing-generation write routes.
+
+#### Scenario: Own-created database receives its first configuration
+
+- **GIVEN** an own-created database with empty Config and a complete admitted ConfigSave
+- **WHEN** the exclusive apply runs
+- **THEN** it locks and verifies every configuration, service and schema preimage before publication
+- **AND** it binds the year-offset input and excludes conflicting existing extension state
+- **AND** both planning and locked execution reject pending CAS/CASSave or extension registries for the initial path
+- **AND** physical storage definitions and platform identity are checked under publication locks, so a saved plan cannot cross concurrent storage DDL
+- **AND** it creates the typed physical tables, publishes service rows and schema, consumes the stage, and checks all outputs before commit
+- **AND** a later no-stage apply changes no database state
+
+#### Scenario: First-publication recovery
+
+- **WHEN** a first-publication recovery artifact is requested with bytes
+- **THEN** it preserves the exact source stage and changed service rows and schema before execution
+- **AND** it never overwrites an existing recovery artifact
+- **AND** it records layout and source/output fingerprints and created table names without copying unrelated records
+- **AND** it does not generate a destructive post-commit inverse without proof of exact ownership and catalog identity
+
+#### Scenario: Rehearsal or late failure
+
+- **WHEN** the first-publication transaction rehearses, observes source drift or fails a postcondition
+- **THEN** all publication and physical DDL changes roll back
+- **AND** unrelated existing application data remains unchanged
+
+### Requirement: Publish the first File configuration atomically
+
+The own File executor SHALL consume the validated ordinary first-publication
+plan through its held descriptor, bound to both physical and semantic source
+identities. Configuration promotion, derived service data, the two schema
+tables and newly created ordinary application definitions SHALL be published
+in one verified private generation. It SHALL retain unrelated rows and pages
+and the complete pre-publication backup, without invoking the platform.
+
+#### Scenario: First ordinary publication and repeat
+
+- **GIVEN** an empty active configuration and a complete admitted Language,
+  CommonModule, simple Catalog and Document stage
+- **WHEN** `infobase config apply` runs with the File path and a named
+  supported target platform
+- **THEN** active configuration, service state and empty application tables
+  verify, the stage is consumed, and the pre-publication file is the backup
+- **AND** repeating apply with no stage changes neither file nor backup
+
+#### Scenario: Ambiguous first-publication target profile
+
+- **GIVEN** a nonempty first stage, including an 8.5.1 target with a
+  configuration kept in 8.3.27 compatibility
+- **WHEN** the target platform is omitted or only a source XML dialect is named
+- **THEN** publication is refused without replacing the file or backup
+- **AND** a checked no-op with an empty stage does not require a publication profile
+
+Named targets SHALL also be resolved from explicit database bindings, environment
+or configuration settings using the established settings precedence. Equivalent
+Windows path spellings SHALL not lose a File binding; conflicting declarations
+for equivalent paths SHALL refuse. Combined create/apply SHALL select the same
+declared target before creation and preserve the actual created profile.
+
+#### Scenario: Unclassified extension state or existing change
+
+- **WHEN** a first-file stage has unresolved extension/CAS rows, unclassified
+  registry field or index definitions, a non-main schema generation, a changed preimage, or
+  conflicting application table names
+- **THEN** publication is refused without replacing the source or backup
+- **AND** an existing-configuration change or a forced dynamic operation is
+  not admitted by this executor
+
+#### Scenario: Create and apply on a File path
+
+- **GIVEN** an explicit File path and supported staged source
+- **WHEN** `infobase create --apply` successfully creates and stages it
+- **THEN** it invokes this same own executor on the exact requested path and
+  creation profile
+- **AND** a subsequent apply refusal retains the created database and reports
+  both outcomes, without silently switching to another backend
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state

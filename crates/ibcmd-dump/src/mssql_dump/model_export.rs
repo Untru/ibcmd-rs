@@ -674,6 +674,17 @@ pub fn configuration_compatibility_with_snapshot(
         && let Some(target) = &args.postgres
     {
         let (rows, snapshot) = super::postgres_infobase::load_for_probe(target)?;
+        // An empty effective main configuration has no compatibility row.
+        // Retain the same snapshot for the default-format query/export.
+        // Nonempty views with a missing root remain errors.
+        let headers = rows.headers(
+            &args.database,
+            MssqlConfigurationTableRole::Current.sql_name(),
+            &BTreeSet::new(),
+        )?;
+        if headers.is_empty() {
+            return Ok((false, Some(snapshot)));
+        }
         let read = |name: &str| -> Result<ibcmd_metadata_model::metadata_model::brace::Brace> {
             let names = BTreeSet::from([name.to_owned()]);
             let row = rows

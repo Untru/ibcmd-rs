@@ -878,7 +878,7 @@ fn native_empty_base_and_sync_noops_preserve_their_output_contracts() {
 }
 
 #[test]
-fn postgres_query_routes_refuse_before_connecting_or_publishing() {
+fn postgres_query_routes_report_connection_failure_without_publishing() {
     use std::{
         io::ErrorKind,
         net::TcpListener,
@@ -936,6 +936,7 @@ fn postgres_query_routes_refuse_before_connecting_or_publishing() {
             let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
             command
                 .current_dir(&case)
+                .env("PATH", "")
                 .env("IBCMD_RS_CONFIG", &defaults)
                 .env_remove("IBCMD_RS_PLATFORM")
                 .env_remove("IBCMD_RS_DB_SERVER")
@@ -983,10 +984,10 @@ fn postgres_query_routes_refuse_before_connecting_or_publishing() {
                 "{origin}/{query}: code={:?}, connections={connections}, unchanged={unchanged}",
                 output.status.code()
             );
-            if output.status.code() != Some(1)
-                || !stderr.contains("для PostgreSQL не поддерживается")
-                || !stderr.contains("config export, config import и config load")
-                || connections != 0
+            if output.status.code() != Some(FAILED)
+                || stderr.is_empty()
+                || stderr.contains("для PostgreSQL не поддерживается")
+                || connections != 1
                 || !unchanged
             {
                 failures.push(format!("{origin}/{query}: code={:?}, connections={connections}, unchanged={unchanged}, stderr={stderr}", output.status.code()));
@@ -995,9 +996,888 @@ fn postgres_query_routes_refuse_before_connecting_or_publishing() {
     }
     assert!(
         failures.is_empty(),
-        "unsupported query regressions:\n{}",
+        "PostgreSQL read-failure regressions:\n{}",
         failures.join("\n")
     );
+}
+
+// Serve the exact clean-room native stored row parts through a local wire
+// harness. This is an offline adapter test, not a PostgreSQL parity claim.
+fn postgres_wire_query(
+    case: &Path,
+    rows: &[ibcmd_filedb::ConfigRow],
+    saved: &[ibcmd_filedb::ConfigRow],
+    args: &[OsString],
+) -> (Output, Vec<Vec<String>>) {
+    postgres_wire_query_with_admission(case, rows, saved, args, true)
+}
+
+fn postgres_wire_query_with_admission(
+    case: &Path,
+    rows: &[ibcmd_filedb::ConfigRow],
+    saved: &[ibcmd_filedb::ConfigRow],
+    args: &[OsString],
+    ordinary_tables: bool,
+) -> (Output, Vec<Vec<String>>) {
+    postgres_wire_query_with_completion(
+        case,
+        rows,
+        saved,
+        args,
+        ordinary_tables,
+        QueryReceipt::Complete,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryReceipt {
+    Complete,
+    CommitRolledBack,
+    ActiveCountMismatch,
+    NullPayload,
+    WrongOctetLength,
+    SavedCensusMismatch,
+    MissingPart,
+}
+
+fn postgres_wire_query_with_completion(
+    case: &Path,
+    rows: &[ibcmd_filedb::ConfigRow],
+    saved: &[ibcmd_filedb::ConfigRow],
+    args: &[OsString],
+    ordinary_tables: bool,
+    receipt: QueryReceipt,
+) -> (Output, Vec<Vec<String>>) {
+    use std::{
+        io::{ErrorKind, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+
+    fn message(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+        stream.write_all(&[tag]).unwrap();
+        stream
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+    }
+    fn data_row(stream: &mut TcpStream, columns: &[&[u8]]) {
+        let columns: Vec<_> = columns.iter().copied().map(Some).collect();
+        optional_row(stream, &columns);
+    }
+    fn optional_row(stream: &mut TcpStream, columns: &[Option<&[u8]>]) {
+        let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+        for column in columns {
+            if let Some(column) = column {
+                body.extend_from_slice(&(column.len() as u32).to_be_bytes());
+                body.extend_from_slice(column);
+            } else {
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+            }
+        }
+        message(stream, b'D', &body);
+    }
+
+    fn session(
+        mut stream: TcpStream,
+        rows: &[ibcmd_filedb::ConfigRow],
+        saved: &[ibcmd_filedb::ConfigRow],
+        ordinary_tables: bool,
+        receipt: QueryReceipt,
+    ) -> Vec<String> {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+        stream.read_exact(&mut startup).unwrap();
+        message(&mut stream, b'R', &0u32.to_be_bytes());
+        message(&mut stream, b'Z', b"I");
+        let mut queries = Vec::new();
+        loop {
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).unwrap();
+            let mut body =
+                vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+            stream.read_exact(&mut body).unwrap();
+            if header[0] == b'X' {
+                break;
+            }
+            assert_eq!(header[0], b'Q');
+            let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
+            let mut result_rows = 0;
+            let catalog = query.starts_with("SELECT c.relname::pg_catalog.text")
+                && query.contains("pg_catalog.pg_class");
+            let preflight = catalog && queries.is_empty();
+            if catalog {
+                let ordinary = if ordinary_tables { b"t" } else { b"f" };
+                data_row(&mut stream, &[b"config", b"100", ordinary]);
+                data_row(&mut stream, &[b"configsave", b"101", ordinary]);
+                result_rows = 2;
+            } else if matches!(
+                query.as_str(),
+                "SELECT DISTINCT filename::text FROM public.configsave"
+                    | "SELECT DISTINCT filename::text FROM ONLY public.configsave"
+            ) {
+                let mut names: std::collections::BTreeSet<_> =
+                    saved.iter().map(|r| r.file_name.clone()).collect();
+                if receipt == QueryReceipt::SavedCensusMismatch {
+                    names.insert("synthetic-missing-payload".into());
+                }
+                result_rows = names.len();
+                for name in names {
+                    data_row(&mut stream, &[name.as_bytes()]);
+                }
+            } else if query.starts_with("SELECT filename::text, partno, encode(binarydata") {
+                let selected = match query.rsplit_once(" FROM ").map(|(_, table)| table) {
+                    Some("public.config" | "ONLY public.config") => rows,
+                    Some("public.configsave" | "ONLY public.configsave") => saved,
+                    _ => panic!("unexpected synthetic PostgreSQL query {query}"),
+                };
+                result_rows = selected.len();
+                for (index, row) in selected.iter().enumerate() {
+                    use std::fmt::Write as _;
+                    let mut hex = String::with_capacity(row.binary.len() * 2);
+                    for byte in &row.binary {
+                        write!(&mut hex, "{byte:02x}").unwrap();
+                    }
+                    let part = row.part_no.to_string();
+                    let fault = index == 0 && query.ends_with("FROM ONLY public.config");
+                    let total = if fault && receipt == QueryReceipt::MissingPart {
+                        row.data_size + 1
+                    } else {
+                        row.data_size
+                    }
+                    .to_string();
+                    let length = (row.binary.len()
+                        + usize::from(fault && receipt == QueryReceipt::WrongOctetLength))
+                    .to_string();
+                    optional_row(
+                        &mut stream,
+                        &[
+                            Some(row.file_name.as_bytes()),
+                            Some(part.as_bytes()),
+                            if fault && receipt == QueryReceipt::NullPayload {
+                                None
+                            } else {
+                                Some(hex.as_bytes())
+                            },
+                            Some(total.as_bytes()),
+                            Some(length.as_bytes()),
+                        ],
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(
+                        query.as_str(),
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                            | "SET LOCAL search_path=pg_catalog,public"
+                            | "SET LOCAL row_security=off"
+                            | "LOCK TABLE ONLY public.config, ONLY public.configsave IN ACCESS SHARE MODE"
+                            | "COMMIT"
+                            | "ROLLBACK"
+                    ),
+                    "unexpected synthetic PostgreSQL query {query}"
+                );
+            }
+            let (tag, status) = match query.as_str() {
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => ("BEGIN".into(), b"T"),
+                "COMMIT" if receipt != QueryReceipt::CommitRolledBack => ("COMMIT".into(), b"I"),
+                "COMMIT" | "ROLLBACK" => ("ROLLBACK".into(), b"I"),
+                _ if query.starts_with("SET LOCAL ") => ("SET".into(), b"T"),
+                _ if query.starts_with("LOCK TABLE ") => ("LOCK TABLE".into(), b"T"),
+                _ if receipt == QueryReceipt::ActiveCountMismatch
+                    && query.starts_with("SELECT filename::text, partno, encode(binarydata")
+                    && query.ends_with("FROM ONLY public.config") =>
+                {
+                    (format!("SELECT {}", result_rows + 1), b"T")
+                }
+                _ => (
+                    format!("SELECT {result_rows}"),
+                    if preflight { b"I" } else { b"T" },
+                ),
+            };
+            message(&mut stream, b'C', format!("{tag}\0").as_bytes());
+            message(&mut stream, b'Z', status);
+            queries.push(query);
+        }
+        queries
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = Arc::clone(&done);
+    let rows = rows.to_vec();
+    let saved = saved.to_vec();
+    let server = thread::spawn(move || {
+        let mut sessions = Vec::new();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    sessions.push(session(stream, &rows, &saved, ordinary_tables, receipt))
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if finished.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("synthetic PostgreSQL listener: {error}"),
+            }
+        }
+        sessions
+    });
+    let defaults = case.join("empty.toml");
+    fs::write(&defaults, b"").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .current_dir(case)
+        .env("PATH", "")
+        .env("IBCMD_RS_CONFIG", defaults)
+        .env_remove("IBCMD_RS_PLATFORM")
+        .env_remove("IBCMD_RS_DB_SERVER")
+        .env_remove("IBCMD_RS_DB_USER")
+        .env_remove("IBCMD_DB_PSW")
+        .args(["infobase", "config", "export"])
+        .args(args)
+        .args([
+            "--dbms=PostgreSQL",
+            &format!("--db-server={address}"),
+            "--db-name=synthetic_query",
+            "--db-user=synthetic",
+        ])
+        .output()
+        .unwrap();
+    done.store(true, Ordering::SeqCst);
+    (output, server.join().unwrap())
+}
+
+fn assert_postgres_query_snapshot(sessions: &[Vec<String>]) {
+    assert_eq!(
+        sessions.len(),
+        1,
+        "query did not consume exactly one generation"
+    );
+    let queries = &sessions[0];
+    assert_eq!(
+        &queries[1..5],
+        [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "SET LOCAL search_path=pg_catalog,public",
+            "SET LOCAL row_security=off",
+            "LOCK TABLE ONLY public.config, ONLY public.configsave IN ACCESS SHARE MODE",
+        ]
+    );
+    assert!(queries[0].starts_with("SELECT c.relname::pg_catalog.text"));
+    assert!(queries[0].contains("pg_catalog.pg_inherits"));
+    assert!(queries[0].contains("relkind='r' AND NOT c.relrowsecurity"));
+    assert_eq!(queries[5], queries[0]);
+    assert!(queries[6].ends_with("FROM ONLY public.config"));
+    assert_eq!(
+        queries[7],
+        "SELECT DISTINCT filename::text FROM ONLY public.configsave"
+    );
+    assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+}
+
+#[test]
+fn postgres_empty_objects_names_require_both_physical_tables_empty() {
+    let (root, db) = lab("pg-empty-object-names");
+    let mut donor = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let root_row = donor
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "root")
+        .unwrap();
+    drop(donor);
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        for (state, active, stage) in [
+            ("empty", &[][..], &[][..]),
+            ("active-only", std::slice::from_ref(&root_row), &[][..]),
+            ("stage-only", &[][..], std::slice::from_ref(&root_row)),
+        ] {
+            let case = root.join(format!("{platform}-{state}"));
+            fs::create_dir(&case).unwrap();
+            let out = case.join("absent");
+            let (output, sessions) = postgres_wire_query(
+                &case,
+                active,
+                stage,
+                &[
+                    "objects".into(),
+                    opt("out", &out),
+                    format!("--platform={platform}").into(),
+                    "Catalog.NoSuchLabObject".into(),
+                ],
+            );
+            assert_postgres_query_snapshot(&sessions);
+            assert_eq!(output.status.code(), Some(FAILED));
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            if state == "empty" {
+                assert_eq!(
+                    diagnostic,
+                    "[ERROR] Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Объект метаданных Catalog.NoSuchLabObject не существует в конфигурации.\n"
+                );
+            } else {
+                assert!(
+                    diagnostic.contains("the Config table has no versions row"),
+                    "{state}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("Объект метаданных Catalog.NoSuchLabObject"));
+            }
+            assert!(!out.exists());
+        }
+    }
+}
+
+#[test]
+fn postgres_query_routes_preserve_output_when_snapshot_completion_is_unconfirmed() {
+    let (root, db) = lab("postgres-query-unconfirmed-completion");
+    let frozen = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = source.config_rows("CONFIG").unwrap();
+    let saved = source.config_rows("CONFIGSAVE").unwrap();
+    drop(source);
+    let reference = fixture().join("tiny-xml/ConfigDumpInfo.xml");
+
+    for (receipt, explicit) in [
+        (QueryReceipt::CommitRolledBack, false),
+        (QueryReceipt::CommitRolledBack, true),
+        (QueryReceipt::ActiveCountMismatch, false),
+        (QueryReceipt::ActiveCountMismatch, true),
+        (QueryReceipt::NullPayload, false),
+        (QueryReceipt::NullPayload, true),
+        (QueryReceipt::WrongOctetLength, false),
+        (QueryReceipt::WrongOctetLength, true),
+        (QueryReceipt::MissingPart, false),
+        (QueryReceipt::MissingPart, true),
+    ] {
+        let case = root.join(format!(
+            "{receipt:?}-{}",
+            if explicit { "explicit" } else { "implicit" }
+        ));
+        fs::create_dir(&case).unwrap();
+        let info = case.join("info");
+        fs::create_dir(&info).unwrap();
+        fs::write(info.join("ConfigDumpInfo.xml"), b"previous inventory").unwrap();
+        let status = case.join("status.txt");
+        fs::write(&status, b"previous status").unwrap();
+        let objects = case.join("objects");
+
+        for mut args in [
+            vec!["info".into(), opt("out", &info)],
+            vec![
+                "status".into(),
+                opt("base", &reference),
+                opt("out", &status),
+            ],
+            vec![
+                "objects".into(),
+                opt("out", &objects),
+                "CommonModule.ФайловаяБазаПроверка".into(),
+            ],
+        ] {
+            if explicit {
+                args.push("--platform=8.5.1.1529".into());
+            }
+            let (output, sessions) =
+                postgres_wire_query_with_completion(&case, &rows, &saved, &args, true, receipt);
+            assert_eq!(
+                output.status.code(),
+                Some(FAILED),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // File-output queries emit their initial progress line even on a
+            // database error. They must not emit payload or a success line.
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
+            assert!(
+                stdout.starts_with("[INFO] ") && stdout.trim_end().ends_with("..."),
+                "{stdout}"
+            );
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            if receipt == QueryReceipt::CommitRolledBack {
+                assert!(
+                    diagnostic
+                        .contains("PostgreSQL configuration snapshot completion not confirmed"),
+                    "{diagnostic}"
+                );
+                assert_postgres_query_snapshot(&sessions);
+            } else {
+                let expected = match receipt {
+                    QueryReceipt::NullPayload => "NULL PostgreSQL BinaryData",
+                    QueryReceipt::WrongOctetLength => "physical byte length differs",
+                    QueryReceipt::MissingPart => "incomplete declared total",
+                    _ => "PostgreSQL configuration query completion not confirmed",
+                };
+                assert!(diagnostic.contains(expected), "{diagnostic}");
+                assert_eq!(sessions.len(), 1);
+                let queries = &sessions[0];
+                assert_eq!(queries.len(), 8, "{queries:?}");
+                assert!(queries[6].ends_with("FROM ONLY public.config"));
+                assert_eq!(queries[7], "ROLLBACK");
+            }
+            assert_eq!(
+                fs::read(info.join("ConfigDumpInfo.xml")).unwrap(),
+                b"previous inventory"
+            );
+            assert_eq!(fs::read_dir(&info).unwrap().count(), 1);
+            assert_eq!(fs::read(&status).unwrap(), b"previous status");
+            assert!(!objects.exists());
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), frozen);
+        }
+    }
+}
+
+#[test]
+fn postgres_query_routes_reuse_the_native_inventory_and_selected_tree() {
+    let (root, db) = lab("postgres-query-rows");
+    let frozen = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let mut source = ibcmd_filedb::FileDb::open(&db.join("1Cv8.1CD")).unwrap();
+    let rows = source.config_rows("CONFIG").unwrap();
+    let saved = source.config_rows("CONFIGSAVE").unwrap();
+    drop(source);
+    let expected = fs::read(fixture().join("tiny-xml/ConfigDumpInfo.xml")).unwrap();
+    let expected_objects = tree(&fixture().join("tiny-xml"))
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("CommonModules/"))
+        .collect::<BTreeMap<_, _>>();
+    let reference = root.join("reference.xml");
+    fs::write(&reference, &expected).unwrap();
+    let changed_reference = root.join("changed-reference.xml");
+    let expected_text = std::str::from_utf8(&expected).unwrap();
+    let changed_text =
+        expected_text.replace("c57df04f818190488e0bdade6c7ca93900000000", &"0".repeat(40));
+    assert_ne!(changed_text, expected_text);
+    fs::write(&changed_reference, changed_text).unwrap();
+    for explicit in [false, true] {
+        let case = root.join(if explicit { "explicit" } else { "implicit" });
+        fs::create_dir(&case).unwrap();
+        let info = case.join("info");
+        fs::create_dir(&info).unwrap();
+        let status = case.join("status.txt");
+        let changed = case.join("changed.txt");
+        let objects = case.join("objects");
+        let unknown = case.join("unknown");
+        for (mut args, success) in [
+            (vec!["info".into(), opt("out", &info)], true),
+            (
+                vec![
+                    "status".into(),
+                    opt("base", &reference),
+                    opt("out", &status),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "status".into(),
+                    opt("base", &changed_reference),
+                    opt("out", &changed),
+                    "--short".into(),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "objects".into(),
+                    opt("out", &objects),
+                    "CommonModule.ФайловаяБазаПроверка".into(),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "objects".into(),
+                    opt("out", &unknown),
+                    "CommonModule.NoSuchLabObject".into(),
+                ],
+                false,
+            ),
+        ] {
+            if explicit {
+                args.push("--platform=8.5.1".into());
+            }
+            let (output, sessions) = postgres_wire_query(&case, &rows, &saved, &args);
+            if success {
+                ok(&output);
+            } else {
+                assert_eq!(
+                    output.status.code(),
+                    Some(FAILED),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!unknown.exists());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("CommonModule.NoSuchLabObject")
+                );
+            }
+            assert_postgres_query_snapshot(&sessions);
+        }
+        assert_eq!(fs::read(info.join("ConfigDumpInfo.xml")).unwrap(), expected);
+        assert_eq!(fs::read(status).unwrap(), b"\xef\xbb\xbf");
+        assert_eq!(
+            fs::read(changed).unwrap(),
+            format!(
+                "\u{feff}{}",
+                redirected_text("M: CommonModule.ФайловаяБазаПроверка.Module\n")
+            )
+            .into_bytes()
+        );
+        assert_eq!(tree(&objects), expected_objects);
+    }
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), frozen);
+}
+
+#[test]
+fn postgres_query_routes_match_the_same_8327_main_file_snapshot() {
+    let (root, db) = lab("postgres-query-8327-main");
+    let mut native = Vec::new();
+    flate2::read::GzDecoder::new(
+        fs::File::open(fixture().join("extensions-8327/applied.1CD.gz")).unwrap(),
+    )
+    .read_to_end(&mut native)
+    .unwrap();
+    fs::write(db.join("1Cv8.1CD"), &native).unwrap();
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = source.config_rows("CONFIG").unwrap();
+    let saved = source.config_rows("CONFIGSAVE").unwrap();
+    drop(source);
+    assert!(!rows.is_empty());
+    let reference = root.join("file-reference");
+    fs::create_dir(&reference).unwrap();
+    let file_objects = root.join("file-objects");
+    let file_query = |args: &[OsString]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env("PATH", "")
+            .args(["infobase", "config", "export"])
+            .args(args)
+            .arg(opt("db-path", &db))
+            .arg("--platform=8.3.27.2214")
+            .output()
+            .unwrap()
+    };
+    ok(&file_query(&["info".into(), opt("out", &reference)]));
+    ok(&file_query(&[
+        "objects".into(),
+        opt("out", &file_objects),
+        "Language.Русский".into(),
+    ]));
+    let inventory = reference.join("ConfigDumpInfo.xml");
+    for explicit in [false, true] {
+        let case = root.join(if explicit {
+            "pg-explicit"
+        } else {
+            "pg-implicit"
+        });
+        fs::create_dir(&case).unwrap();
+        let out = case.join("objects");
+        let status = case.join("status.txt");
+        for mut args in [
+            vec!["info".into(), opt("out", &case)],
+            vec![
+                "status".into(),
+                opt("base", &inventory),
+                opt("out", &status),
+            ],
+            vec![
+                "objects".into(),
+                opt("out", &out),
+                "Language.Русский".into(),
+            ],
+        ] {
+            if explicit {
+                args.push("--platform=8.3.27.2214".into());
+            }
+            let (output, sessions) = postgres_wire_query(&case, &rows, &saved, &args);
+            // The ordinary 8.3.27 fixture's runtime profile is not uniquely
+            // encoded by its root. The shared implicit-format fallback warns
+            // and selects XML 2.20; compare the actual inventory below.
+            if explicit {
+                ok(&output);
+            } else {
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("assuming 8.3.27 (XML 2.20)"),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert_postgres_query_snapshot(&sessions);
+        }
+        assert_eq!(
+            fs::read(case.join("ConfigDumpInfo.xml")).unwrap(),
+            fs::read(&inventory).unwrap()
+        );
+        assert_eq!(fs::read(&status).unwrap(), b"\xef\xbb\xbf");
+        assert_eq!(tree(&out), tree(&file_objects));
+    }
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), native);
+}
+
+#[test]
+fn postgres_query_routes_empty_profiles_and_complete_prepared_view() {
+    let (root, db) = lab("postgres-query-effective-view");
+    let native =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-export-commands");
+    let read_rows = |compressed: &Path| {
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(compressed).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let file = db.join("1Cv8.1CD");
+        fs::write(&file, &bytes).unwrap();
+        let mut source = ibcmd_filedb::FileDb::open(&file).unwrap();
+        let rows = source.config_rows("CONFIG").unwrap();
+        let saved = source.config_rows("CONFIGSAVE").unwrap();
+        drop(source);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        (rows, saved)
+    };
+    let (empty, empty_stage) = read_rows(&fixture().join("empty.1CD.gz"));
+    assert!(empty.is_empty());
+    for (platform, version) in [("8.3.27", "2.20"), ("8.5.1", "2.21")] {
+        let case = root.join(version);
+        fs::create_dir(&case).unwrap();
+        let (output, sessions) = postgres_wire_query(
+            &case,
+            &empty,
+            &empty_stage,
+            &[
+                "info".into(),
+                opt("out", &case),
+                format!("--platform={platform}").into(),
+            ],
+        );
+        ok(&output);
+        assert_postgres_query_snapshot(&sessions);
+        assert_eq!(
+            fs::read(case.join("ConfigDumpInfo.xml")).unwrap(),
+            fs::read(native.join(format!("empty-info-{version}.xml"))).unwrap()
+        );
+    }
+    let (active, prepared) = read_rows(&native.join("change/database.1CD.gz"));
+    assert!(!active.is_empty() && !prepared.is_empty());
+    let case = root.join("prepared");
+    fs::create_dir(&case).unwrap();
+    let (output, sessions) = postgres_wire_query(
+        &case,
+        &active,
+        &prepared,
+        &["info".into(), opt("out", &case), "--platform=8.5.1".into()],
+    );
+    ok(&output);
+    assert_postgres_query_snapshot(&sessions);
+    let expected = native.join("change/full");
+    assert_eq!(
+        fs::read(case.join("ConfigDumpInfo.xml")).unwrap(),
+        fs::read(expected.join("ConfigDumpInfo.xml")).unwrap()
+    );
+    let out = case.join("objects");
+    let (output, sessions) = postgres_wire_query(
+        &case,
+        &active,
+        &prepared,
+        &[
+            "objects".into(),
+            opt("out", &out),
+            "CommonModule.ФайловаяБазаПроверка".into(),
+            "--platform=8.5.1".into(),
+        ],
+    );
+    ok(&output);
+    assert_postgres_query_snapshot(&sessions);
+    assert_eq!(
+        tree(&out),
+        tree(&expected)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("CommonModules/"))
+            .collect::<BTreeMap<_, _>>()
+    );
+
+    // A complete CommandComplete receipt does not excuse payload/header
+    // discrepancies. Preserve the preceding successful outputs in all routes.
+    let status = case.join("status.txt");
+    fs::write(&status, b"previous status").unwrap();
+    let unchanged = tree(&case);
+    for mut args in [
+        vec!["info".into(), opt("out", &case)],
+        vec![
+            "status".into(),
+            opt("base", &expected.join("ConfigDumpInfo.xml")),
+            opt("out", &status),
+        ],
+        vec![
+            "objects".into(),
+            opt("out", &out),
+            "CommonModule.ФайловаяБазаПроверка".into(),
+        ],
+    ] {
+        args.push("--platform=8.5.1".into());
+        let (output, sessions) = postgres_wire_query_with_completion(
+            &case,
+            &active,
+            &prepared,
+            &args,
+            true,
+            QueryReceipt::SavedCensusMismatch,
+        );
+        assert_eq!(output.status.code(), Some(FAILED));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("staged payload differs from its held name census"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].last().map(String::as_str), Some("ROLLBACK"));
+        assert_eq!(tree(&case), unchanged);
+    }
+}
+
+#[test]
+fn postgres_query_rejects_inconsistent_multipart_total() {
+    let (root, db) = lab("postgres-inconsistent-parts");
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let mut rows = source.config_rows("CONFIG").unwrap();
+    let index = rows
+        .iter()
+        .position(|r| r.part_no == 0 && r.binary.len() > 1 && r.data_size == r.binary.len() as u64)
+        .unwrap();
+    let mut second = rows[index].clone();
+    let head = rows[index].binary.len() / 2;
+    second.binary = rows[index].binary.split_off(head);
+    second.part_no = 1;
+    second.data_size += 1;
+    rows.insert(index + 1, second);
+    let case = root.join("case");
+    fs::create_dir(&case).unwrap();
+    let (output, sessions) = postgres_wire_query(
+        &case,
+        &rows,
+        &[],
+        &[
+            "info".into(),
+            opt("out", &case),
+            "--platform=8.5.1.1529".into(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("inconsistent declared total"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(sessions[0].last().map(String::as_str), Some("ROLLBACK"));
+    assert!(!case.join("ConfigDumpInfo.xml").exists());
+}
+
+#[test]
+fn postgres_query_routes_implicit_empty_and_corrupt_root() {
+    let (root, db) = lab("postgres-query-empty-default");
+    let native = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-export-commands/empty-info-2.20.xml");
+    let case = root.join("implicit-empty");
+    fs::create_dir(&case).unwrap();
+    let (output, sessions) =
+        postgres_wire_query(&case, &[], &[], &["info".into(), opt("out", &case)]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_postgres_query_snapshot(&sessions);
+    assert_eq!(
+        fs::read(case.join("ConfigDumpInfo.xml")).unwrap(),
+        fs::read(&native).unwrap()
+    );
+    let status = case.join("status.txt");
+    let (output, sessions) = postgres_wire_query(
+        &case,
+        &[],
+        &[],
+        &["status".into(), opt("base", &native), opt("out", &status)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_postgres_query_snapshot(&sessions);
+    assert_eq!(fs::read(status).unwrap(), b"\xef\xbb\xbf");
+
+    let mut source = ibcmd_filedb::FileDb::open(&db.join("1Cv8.1CD")).unwrap();
+    let mut rows = source.config_rows("CONFIG").unwrap();
+    rows.retain(|r| r.file_name != "root");
+    assert!(!rows.is_empty());
+    let case = root.join("missing-root");
+    fs::create_dir(&case).unwrap();
+    let (output, sessions) =
+        postgres_wire_query(&case, &rows, &[], &["info".into(), opt("out", &case)]);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no `root` row"));
+    assert!(!case.join("ConfigDumpInfo.xml").exists());
+    assert_postgres_query_snapshot(&sessions);
+}
+
+#[test]
+fn postgres_query_routes_reject_nonordinary_configuration_tables_before_reading() {
+    let (root, db) = lab("postgres-query-invalid-table");
+    let mut source = ibcmd_filedb::FileDb::open(&db.join("1Cv8.1CD")).unwrap();
+    let rows = source.config_rows("CONFIG").unwrap();
+    let saved = source.config_rows("CONFIGSAVE").unwrap();
+    let reference = fixture().join("tiny-xml/ConfigDumpInfo.xml");
+    for query in ["info", "status", "objects"] {
+        let case = root.join(query);
+        fs::create_dir(&case).unwrap();
+        let out = case.join("out");
+        if query == "status" {
+            fs::write(&out, b"prior output").unwrap();
+        } else if query == "info" {
+            fs::create_dir(&out).unwrap();
+            fs::write(out.join("keep.txt"), b"prior output").unwrap();
+        }
+        let defaults = case.join("empty.toml");
+        fs::write(&defaults, b"").unwrap();
+        let before = tree(&case);
+        let mut args = vec![query.into(), opt("out", &out), "--platform=8.5.1".into()];
+        if query == "status" {
+            args.push(opt("base", &reference));
+        }
+        if query == "objects" {
+            args.push("CommonModule.ФайловаяБазаПроверка".into());
+        }
+        let (output, sessions) =
+            postgres_wire_query_with_admission(&case, &rows, &saved, &args, false);
+        assert_eq!(
+            output.status.code(),
+            Some(FAILED),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ordinary, unfiltered"));
+        assert_eq!(tree(&case), before);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].len(), 1);
+        assert!(sessions[0][0].starts_with("SELECT c.relname::pg_catalog.text"));
+    }
 }
 
 fn mutate_descriptor(
