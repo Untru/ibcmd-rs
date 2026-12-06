@@ -145,10 +145,10 @@ fn first_apply_rehearse_repeat_and_preserve_fixture() -> Result<()> {
             "fixture is not a complete first stage"
         );
         let mut options = Options {
-            bootstrap: BootstrapOptions {
+            bootstrap: Some(BootstrapOptions {
                 profile,
                 ..Default::default()
-            },
+            }),
             recovery_root: scratch.clone(),
             rehearse: true,
         };

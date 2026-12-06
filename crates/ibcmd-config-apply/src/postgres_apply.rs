@@ -7,7 +7,7 @@ mod recovery;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::postgres::Renderer;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
 use serde::Serialize;
@@ -22,7 +22,9 @@ use physical::query_on;
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub bootstrap: BootstrapOptions,
+    /// None permits a verified empty-stage no-op, never a first publication.
+    /// A source XML dialect is not a target platform identity.
+    pub bootstrap: Option<BootstrapOptions>,
     /// Parent for a new immutable recovery directory, not a database dump.
     pub recovery_root: PathBuf,
     pub rehearse: bool,
@@ -49,6 +51,11 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         let discovered = physical::relations(connection)?;
         let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
         let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
+        let bootstrap = if transaction.snapshot().staged.is_empty() {
+            None
+        } else {
+            Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or platform-version in settings)")?)
+        };
         transaction.snapshot().validate()?;
         let mut report = Report {
             backend: "postgres-own-first-apply",
@@ -71,7 +78,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         let core = physical::require_core_layout(transaction.connection())?;
         let preserved = physical::preserved(transaction.connection(), &discovered)?;
         let clock = clock(transaction.connection())?;
-        let plan = portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?;
+        let plan = portable::plan_first(transaction.snapshot(), bootstrap.context("missing target platform")?, &clock)?;
         plan.require_source(transaction.snapshot())?;
         // Structural publication must observe the persistent catalogs under
         // locks before its first SELECT. This preliminary transaction has

@@ -88,3 +88,12 @@ remain required before #871 may be closed.
 
 Existing-configuration migration, dynamic apply, extension apply and
 post-commit guarded restoration are separate uncompleted acceptance work.
+
+Integration review also required target-profile independence from the source
+XML selector and configuration compatibility. Nonempty stage now requires
+an explicitly named target platform, settings platform build, or actual create
+result; an empty validated stage still succeeds as a verified no-op. The
+offline nonempty-stage regression failed first at semantic stage parsing on
+the former implicit-default route, then passed with the profile refusal,
+confirmed rollback and absence of recovery artifacts. All 21 snapshot protocol
+tests passed and the opt-in live harness compiled; no live test was run.

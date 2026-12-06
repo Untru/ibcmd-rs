@@ -11,6 +11,10 @@ client. Structural plans SHALL rebind their source after obtaining persistent
 catalog locks before the publishing snapshot. Unrepresented structure,
 unsupported DDL behavior, and unavailable existing server permissions SHALL be
 refused before publication. An empty, validated stage SHALL be a checked no-op.
+Nonempty staged publication SHALL require a named supported target platform
+(`--platform`, `platform-version` in settings, or the actual create result).
+Source XML dialect and configuration compatibility SHALL NOT select the physical
+target profile. An unnamed empty, validated stage MAY complete as a no-op.
 
 #### Scenario: First apply and repeat without the platform
 

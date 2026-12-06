@@ -8,7 +8,6 @@ use super::{
     parse::{DynamicMode, SessionTerminate},
     read_requested_password, write_json,
 };
-use crate::cli::InfobaseConfigSourceVersion;
 use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve_connection};
 use crate::mssql_config_apply::BackupPolicy;
 use crate::sql::postgres::PgClient;
@@ -120,25 +119,37 @@ pub(super) fn execute_create(
     execute_common(common, Some(profile))
 }
 
+fn named_profile(common: &Common, config: &ConnectionConfig) -> Result<Option<BootstrapProfile>> {
+    let named = common.platform.or(config
+        .legacy_adapter
+        .version_axes()
+        .platform_build()
+        .map(|build| crate::platform::parse(&build.to_string()))
+        .transpose()?);
+    named
+        .map(|platform| match platform.release() {
+            [8, 3, 27] => Ok(BootstrapProfile::Platform83),
+            [8, 5, 1] => Ok(BootstrapProfile::Platform85),
+            _ => anyhow::bail!("PostgreSQL apply profile is not represented for {platform}"),
+        })
+        .transpose()
+}
+
 fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) -> Result<Report> {
     let config = resolve(common)?;
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow::anyhow!("PostgreSQL backend required"))?;
-    if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
-        let platform = crate::platform::parse(&build.to_string())?;
+    let named_profile = named_profile(common, &config)?;
+    if let Some(created) = created_profile {
         ensure!(
-            matches!(platform.release(), [8, 3, 27] | [8, 5, 1]),
-            "PostgreSQL apply profile is not represented for {platform}"
+            named_profile.is_none_or(|named| named == created),
+            "created PostgreSQL target platform differs from its named profile"
         );
     }
-    let profile = match created_profile {
-        Some(profile) => profile,
-        None => match config.legacy_source_version()? {
-            InfobaseConfigSourceVersion::V2_20 => BootstrapProfile::Platform83,
-            InfobaseConfigSourceVersion::V2_21 => BootstrapProfile::Platform85,
-        },
-    };
+    // A supplied XML-only dialect, a compatibility mode, and a default XML
+    // selector cannot identify 8.3 versus 8.5 physical publication.
+    let profile = created_profile.or(named_profile);
     let root = common
         .data
         .clone()
@@ -146,12 +157,54 @@ fn execute_common(common: &Common, created_profile: Option<BootstrapProfile>) ->
     postgres_apply::apply(
         &PgClient::new(target),
         &Options {
-            bootstrap: BootstrapOptions {
+            bootstrap: profile.map(|profile| BootstrapOptions {
                 profile,
                 ..Default::default()
-            },
+            }),
             recovery_root: root.join("config-apply-recovery"),
             rehearse: false,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::InfobaseConfigSourceVersion;
+
+    #[test]
+    fn only_named_platform_selects_postgres_physical_publication_profile() {
+        let mut common = Common {
+            dbms: Some("PostgreSQL".into()),
+            db_server: Some("127.0.0.1:1".into()),
+            db_name: Some("synthetic".into()),
+            db_user: Some("synthetic".into()),
+            db_pwd: Some("synthetic".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
+            None
+        );
+        common.source_version = Some(InfobaseConfigSourceVersion::V2_20);
+        assert_eq!(
+            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
+            None
+        );
+        common.source_version = Some(InfobaseConfigSourceVersion::V2_21);
+        assert_eq!(
+            named_profile(&common, &resolve(&common).unwrap()).unwrap(),
+            None
+        );
+        for (build, expected) in [
+            ("8.3.27.2214", BootstrapProfile::Platform83),
+            ("8.5.1.1529", BootstrapProfile::Platform85),
+        ] {
+            common.platform = Some(crate::platform::parse(build).unwrap());
+            assert_eq!(
+                named_profile(&common, &resolve(&common).unwrap()).unwrap(),
+                Some(expected)
+            );
+        }
+    }
 }
