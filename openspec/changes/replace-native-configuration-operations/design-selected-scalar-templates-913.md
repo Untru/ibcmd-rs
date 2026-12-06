@@ -1,0 +1,21 @@
+# Selected existing scalar CommonTemplate bodies (#913)
+
+An existing ordinary `CommonTemplate` body is a configuration copy role,
+not a metadata/schema transition. The selected sparse file import must bind
+the exact retained owner descriptor and root membership, the schema-owned
+scalar type/body suffix, a complete prior body and the complete effective
+version inventory. Re-save the unchanged descriptor and selected body; do
+not read or import unselected body/descriptor edits. Compile and validate
+TextDocument/BinaryData through the existing Source scalar codec (including
+the exact native zero-byte binary wrapper), never a guessed raw suffix.
+Reject additions/descriptor changes/deletions, unknown body types, malformed
+stored or source framing and mixed dynamic/registration/structural work.
+
+Reuse the held selected-stage and shared ordinary copy publication owners;
+every active/unselected row and the physical schema/data remain unchanged
+except the measured copy rows and ordinary generation/mobile update. Keep
+the existing module and extension paths distinct. Test both explicitly
+selected profiles, complete prior/next body framing, selected source
+custody, exact staged/output rows, nonmutation on refusals and repeat.
+Live SQL acceptance is a separate gate; no native invocation or synthetic
+opaque service records are part of this change.
