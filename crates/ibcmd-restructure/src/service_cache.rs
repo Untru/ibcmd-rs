@@ -10,7 +10,8 @@
 //! metadata-object slots or per-application identities.
 
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+    CATALOG_KIND, COMMON_MODULE_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
+    LANGUAGE_KIND, StaticRegistryKind,
 };
 
 pub mod configuration_rows {
@@ -21,6 +22,9 @@ pub mod configuration_rows {
     pub const VERSIONS: &str = "versions";
     /// Incomplete import rows are not ordinary prepared module bodies.
     pub const STAGE_NEW_SUFFIX: &str = ".new";
+    /// Persisted native online publication markers.
+    pub const DYNAMIC_MARKER: &str = "dynamicallyupdated";
+    pub const DYNAMIC_ALIAS_INFIX: &str = "_dynupdate_";
 }
 
 pub const DB_NAMES: &str = "DBNames";
@@ -30,6 +34,11 @@ pub const DB_NAMES_EXTENSION_VERSION_PREFIX: &str = "DBNamesVersion-DBNames-Ext-
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+/// The native prospective Files/Params publication suffix.
+pub const PROSPECTIVE_SERVICE_SUFFIX: &str = "NEW";
+pub use ibcmd_schema::external_data_source::{
+    FILE_OWNER_PREFIX as EDS_FILE_OWNER_PREFIX, FILE_OWNER_VECTOR as EDS_FILE_OWNER_VECTOR,
+};
 
 /// The empty configuration's XDTO model, before any family contributes
 /// generated types. Its imports are platform vocabulary, not application data.
@@ -40,6 +49,32 @@ pub const EMPTY_XDTO_XML: &str = concat!(
     "\t\t<import namespace=\"http://v8.1c.ru/8.1/data/enterprise\"/>\r\n",
     "\t</package>\r\n</model>"
 );
+
+/// Native XDTO value-type envelope for a first Enumeration. The empty
+/// enumeration member is a protocol element, followed by named values in
+/// descriptor order; both exact profiles use this same service format.
+pub fn enumeration_xdto_type(name: &str, values: &[String]) -> anyhow::Result<String> {
+    use ibcmd_1c_text::{escape_xml_character_data, escape_xml_text};
+
+    anyhow::ensure!(!name.is_empty(), "empty initial XDTO enumeration name");
+    let mut block = format!(
+        "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.{}\" base=\"d3p1:AnyMDEnum\">\r\n\t\t\t<enumeration/>\r\n",
+        escape_xml_text(name)
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        anyhow::ensure!(
+            !value.is_empty() && seen.insert(value.to_lowercase()),
+            "empty or duplicate initial enumeration value name"
+        );
+        block.push_str(&format!(
+            "\t\t\t<enumeration>{}</enumeration>\r\n",
+            escape_xml_character_data(value)
+        ));
+    }
+    block.push_str("\t\t</valueType>\r\n");
+    Ok(block)
+}
 
 pub mod rows {
     pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
@@ -66,7 +101,9 @@ pub const CACHE_FD1B2A86: &str = "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si";
 
 pub const CONFIGURATION_CLASS: &str = "cf4abeab-37b2-11d4-940f-008048da11f9";
 pub const TYPE_PATTERN_CLASS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
-pub const GLOBAL_PROPERTY_IDS: &[&str] = &["23", "24"];
+pub const TYPE_DEPENDANTS_PROPERTY: &str = "23";
+pub const TYPE_DEPENDENCIES_PROPERTY: &str = "24";
+pub const GLOBAL_PROPERTY_IDS: &[&str] = &[TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY];
 
 /// Native siVersions order, independent of registry or hash-map order.
 pub const CACHE_ORDER: &[&str] = &[
@@ -153,6 +190,9 @@ pub const EMPTY_CACHE_LAYOUTS: &[EmptyCacheLayout] = &[
     },
 ];
 
+/// The global reference set; declared DefinedType patterns follow it during first apply.
+pub const ALL_REFERENCE_TYPE_SET: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+
 /// The initial platform type sets. Each starts as an empty Pattern; families
 /// populate the corresponding sets when their generated types are admitted.
 pub const TYPE_SET_ORDER: &[&str] = &[
@@ -177,7 +217,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "725c537f-a2e4-4714-85c4-77a4e36fb9eb",
     "0a52f9de-73ea-4507-81e8-66217bead73a",
     "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
-    "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+    ALL_REFERENCE_TYPE_SET,
     "593cd424-0877-470d-91f9-b90a982059b4",
     "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
     "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",

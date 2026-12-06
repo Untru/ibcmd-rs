@@ -4,7 +4,8 @@
 
 First application SHALL produce a backend-independent plan containing the
 configuration's schema and required service information for the measured
-ordinary Language, CommonModule, simple Catalog and Document scope. It SHALL represent
+ordinary Language, CommonModule, Catalog and Document scope, including admitted
+declared attributes and tabular members. It SHALL represent
 an empty active configuration explicitly, without an invented previous
 generation. The executor SHALL publish configuration, schema and service
 changes as one verified operation without invoking native ibcmd.
@@ -26,6 +27,19 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** initial maps use their complete measured insertion history and do not require a fabricated old neighbour
 - **AND** either supported profile reproduces its independently measured native schema and cache results
 
+#### Scenario: Declared first-publication owner members
+
+- **GIVEN** complete Catalog and Document descriptors with declared attributes,
+  tabular sections and section attributes on either supported profile
+- **WHEN** the shared first-publication planner resolves their member identities,
+  type patterns, references and section envelopes
+- **THEN** all physical main tables are allocated first, followed by each
+  owner's members in measured order
+- **AND** the typed line-number length drives the physical section field and
+  XDTO row limit; complete registry, DBNames, schema and caches are coherent
+- **AND** malformed member/envelope/identity or unsupported unrelated owned
+  collections fail before publication, with original/backup state unchanged.
+
 #### Scenario: Physical metadata needs additional generation
 
 - **WHEN** a staged family needs physical tables or nonempty service-cache structures
@@ -33,9 +47,45 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
 - **AND** the executor cannot substitute configuration-row promotion for those changes
 
+#### Scenario: Measured initial static registry-only descriptors
+
+- **GIVEN** a complete ordinary stage containing the measured descriptor-only
+  DocumentNumerator, FunctionalOptionsParameter, Interface, StyleItem and
+  profile-appropriate PaletteColor families with their closed references
+- **WHEN** the portable first plan verifies the complete AST against the
+  actual stored root layout and constructs the registry
+- **THEN** each admitted owner has exactly its measured flags and position
+  in root traversal and first-use class order
+- **AND** no other SI payload, DBNames, physical schema or platform-owned
+  state is generated on behalf of these registry-only owners
+- **AND** unclassified fields, paths, names, child objects, generated types,
+  auxiliary assets or unbound references refuse before any publication
+
+#### Scenario: Declared initial DefinedType domains
+
+- **GIVEN** a complete ordinary stage with admitted descriptor-only
+  DefinedType roots, optionally consumed by typed Catalog/Document members,
+  on either measured profile
+- **WHEN** the portable first plan verifies the closed stored descriptors
+  and resolves their type graph
+- **THEN** the registry and TypeIndex retain each owner and generated
+  identity, and TypeSets contains its exact declared pattern in measured
+  collection order after the global reference set
+- **AND** the constants name is reserved once without creating a constants
+  table; other service state and physical allocation remain coherent
+- **AND** physical field and XDTO domains use the resolved alias type
+  while the descriptor retains its own alias identity
+- **AND** HelpProps retains declared alias occurrences on the attribute,
+  section and owner, reverse occurrences and both native ordered global
+  key summaries without deduplicating distinct member uses
+- **AND** unresolved, cyclic, unadmitted nested definitions, duplicate
+  generated or reserved identities, additional opaque assets or unknown
+  layouts refuse before publication; general represented acyclic graph
+  traversal has no locally chosen depth limit.
+
 #### Scenario: Descriptor and identity scope
 
-- **GIVEN** a first stage with an unclassified signature, nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
+- **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
 - **WHEN** the shared first plan validates its inputs
 - **THEN** it refuses before returning a publication plan
 - **AND** the source preimage is unchanged and no platform security, licensing or identity state is created or rewritten
@@ -109,7 +159,7 @@ and the complete pre-publication backup, without invoking the platform.
 #### Scenario: First ordinary publication and repeat
 
 - **GIVEN** an empty active configuration and a complete admitted Language,
-  CommonModule, simple Catalog and Document stage
+  CommonModule, Catalog and Document stage with admitted declared members
 - **WHEN** `infobase config apply` runs with the File path and a named
   supported target platform
 - **THEN** active configuration, service state and empty application tables

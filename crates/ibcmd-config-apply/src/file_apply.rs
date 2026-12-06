@@ -1,6 +1,7 @@
 //! Configuration publication in a closed File base, without platform executables.
 
 mod initial;
+mod repair;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -60,10 +61,11 @@ pub fn apply_with_expected_stage(
     expected_stage: Option<StageIdentity>,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let source = file::read_physical(&mut session)?;
+    let raw = file::read_physical(&mut session)?;
     if let Some(expected) = expected_stage {
-        expected.require_first(&source.configuration)?;
+        expected.require_first(&raw.configuration)?;
     }
+    let (source, pending_mobile) = repair::resume(&mut session, raw)?;
     let state = source.configuration.validate_for_portable_apply()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
@@ -88,7 +90,17 @@ pub fn apply_with_expected_stage(
         let context = read_change_context(&mut session, &source, profile)?;
         plan_change(&source.configuration, &context, &now)?
     };
+    if let Some(mobile) = pending_mobile {
+        repair::require_fresh_mobile(&plan, mobile)?;
+    }
     apply_plan(session, &source, &plan)
+}
+
+pub fn repair_first(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+) -> Result<crate::config_repair::Report> {
+    repair::repair(path, profile)
 }
 
 /// Read real registration and extension-state facts through the same locked
@@ -165,6 +177,12 @@ pub fn apply_plan(
     let schemas = schema_storage(&session, output)?;
     let published = published_schema(&session, output)?;
     let definitions = tables::definitions(&output.published_schema, plan.created_tables())?;
+    let initial_records = definitions
+        .iter()
+        .map(|definition| {
+            tables::initial_records(definition, plan.initial_rows_for(&definition.name))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -201,7 +219,7 @@ pub fn apply_plan(
             rows: &published,
         });
     }
-    for definition in &definitions {
+    for (definition, rows) in definitions.iter().zip(&initial_records) {
         ensure!(
             !session
                 .tables()
@@ -209,10 +227,7 @@ pub fn apply_plan(
             "File plan would replace an existing application table {}",
             definition.name
         );
-        mutations.push(Mutation::Define {
-            definition,
-            rows: &[],
-        });
+        mutations.push(Mutation::Define { definition, rows });
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

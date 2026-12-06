@@ -16,7 +16,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
-    schema::{create_index_sql, create_table_sql},
+    initial::{InitialTableRows, InitialValue},
+    schema::{PhysicalTable, create_index_sql, create_table_sql},
     service_cache::configuration_rows,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
@@ -197,6 +198,120 @@ fn identifier(name: &str) -> Result<()> {
             && !name.as_bytes()[0].is_ascii_digit(),
         "invalid generated SQL identifier {name:?}"
     );
+    Ok(())
+}
+
+fn initial_value(sql: &mut String, value: &InitialValue) -> Result<()> {
+    match value {
+        InitialValue::Reference(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
+    }
+    Ok(())
+}
+
+fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<()> {
+    group.validate(group.definition())?;
+    identifier(group.table())?;
+    let columns = group
+        .columns()
+        .iter()
+        .map(|column| {
+            identifier(&column.name)?;
+            Ok(column.name.as_str())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let prefix = format!(
+        "INSERT INTO dbo.{} ({}) VALUES(",
+        group.table(),
+        columns.join(",")
+    );
+    for row in group.rows() {
+        crate::cancel::check()?;
+        sql.push_str(&prefix);
+        for (index, value) in row.iter().enumerate() {
+            if index != 0 {
+                sql.push(',');
+            }
+            initial_value(sql, value)?;
+        }
+        sql.push_str(");\n");
+    }
+    Ok(())
+}
+
+/// DDL triggers or unexpected storage semantics may not reinterpret typed
+/// values. The existing layout/applock and the created table's transaction
+/// locks persist through this check, DML and complete postimage validation.
+fn assert_seed_target(sql: &mut String, table: &PhysicalTable) -> Result<()> {
+    identifier(&table.name)?;
+    let object = format!("OBJECT_ID(N'dbo.{}',N'U')", table.name);
+    writeln!(
+        sql,
+        "IF NOT EXISTS(SELECT 1 FROM sys.tables WHERE object_id={object} AND is_ms_shipped=0 AND is_external=0 AND is_memory_optimized=0 AND is_remote_data_archive_enabled=0) OR EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id={object}) OR EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id={object}) OR EXISTS(SELECT 1 FROM sys.masked_columns WHERE object_id={object} AND is_masked=1) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id={object} AND (is_computed=1 OR is_identity=1)) THROW 57304,'initial record target is not ordinary visible storage',1;"
+    )?;
+    assert_structure(sql, table, "");
+    Ok(())
+}
+
+/// Count and compare all typed values in the same held transaction. Using
+/// a real aggregate receipt with EXPAND VIEWS prevents an indexed-view
+/// substitution from bypassing the actual relation lock.
+fn assert_initial_records(
+    sql: &mut String,
+    table: &PhysicalTable,
+    group: Option<&InitialTableRows>,
+) -> Result<()> {
+    identifier(&table.name)?;
+    if let Some(group) = group {
+        group.validate(table)?;
+    }
+    let count = group.map_or(0, |group| group.rows().len());
+    let mismatch = if group.is_some() {
+        "first publication table differs from initial records"
+    } else {
+        "first publication table is not empty"
+    };
+    let mut proof = String::from("DECLARE @seed_count bigint;\n");
+    writeln!(
+        proof,
+        "SELECT @seed_count=COUNT_BIG(*) FROM dbo.{} WITH(TABLOCKX,HOLDLOCK) OPTION (EXPAND VIEWS);\nIF @seed_count<>{count} THROW 57304,'{mismatch}',1;",
+        table.name
+    )?;
+    if let Some(group) = group {
+        // Both total row count and exact per-value multiplicities are required.
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(group.rows().len())?;
+        ordered.extend(group.rows());
+        ordered.sort_unstable();
+        for identical in ordered.chunk_by(|left, right| left == right) {
+            crate::cancel::check()?;
+            let row = identical.first().context("empty initial record group")?;
+            write!(
+                proof,
+                "SELECT @seed_count=COUNT_BIG(*) FROM dbo.{} WHERE ",
+                table.name
+            )?;
+            for (index, (column, value)) in group.columns().iter().zip(*row).enumerate() {
+                identifier(&column.name)?;
+                if index != 0 {
+                    proof.push_str(" AND ");
+                }
+                write!(proof, "{}=", column.name)?;
+                initial_value(&mut proof, value)?;
+            }
+            writeln!(
+                proof,
+                " OPTION (EXPAND VIEWS);\nIF @seed_count<>{} THROW 57304,'{mismatch}',1;",
+                identical.len()
+            )?;
+        }
+    }
+    writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
+    if group.is_some() {
+        assert_seed_target(sql, table)?;
+    } else {
+        assert_structure(sql, table, "");
+    }
     Ok(())
 }
 
@@ -395,6 +510,11 @@ fn render(
             sql.push_str(&create_index_sql(&table.name, index, ""));
             sql.push('\n');
         }
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            group.validate(table)?;
+            assert_seed_target(&mut sql, table)?;
+            insert_initial_records(&mut sql, group)?;
+        }
     }
     let output = plan.output();
     let now = output
@@ -424,13 +544,7 @@ fn render(
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, source, output);
     for table in plan.created_tables() {
-        assert_structure(&mut sql, table, "");
-        writeln!(
-            sql,
-            "IF EXISTS(SELECT 1 FROM dbo.{}) THROW 57304,'first publication table is not empty',1;",
-            table.name
-        )
-        .unwrap();
+        assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name))?;
     }
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
@@ -491,7 +605,11 @@ impl FirstPublication {
         } else {
             None
         };
-        let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
+        let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
+        if !self.publication.initial_rows().is_empty() {
+            manifest["schema_version"] = serde_json::json!(2);
+            manifest["initial_rows"] = serde_json::to_value(self.publication.initial_rows())?;
+        }
         write("README.txt",b"First-publication preimage evidence only. Transaction rollback leaves the database unchanged. An executable post-commit inverse is not emitted because generated table ownership must be proved independently. Retain an explicit SQL backup for post-commit recovery. This artifact intentionally excludes unchanged platform state.\n")?;
         write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
         Ok(())
@@ -638,5 +756,49 @@ mod tests {
             .unwrap();
         assert!(!manifest_only.join("changed-preimages.json").exists());
         assert!(manifest_only.join("manifest.json").is_file());
+    }
+
+    #[test]
+    fn initial_enum_artifact_retains_exact_typed_groups_without_executable_inverse() {
+        let (_, options, scratch) = fixture();
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let source = super::super::first_route_tests::enum_stage_profile(
+                profile == BootstrapProfile::Platform85,
+            );
+            let publication = portable::plan_first(
+                &source,
+                &BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                },
+                &StoredTimestamp::SqlServer("4026-12-01T23:00:00".into()),
+            )
+            .unwrap();
+            let first = FirstPublication {
+                source,
+                publication,
+                layout: layout::Layout::test_layout(),
+            };
+            let directory = scratch.join(format!("enum-{profile:?}"));
+            first
+                .write_recovery(&options, &directory, "enum-first")
+                .unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(manifest["schema_version"], 2);
+            assert_eq!(
+                manifest["initial_rows"],
+                serde_json::to_value(first.publication.initial_rows()).unwrap()
+            );
+            assert_eq!(first.publication.initial_rows().len(), 2);
+            assert!(!directory.join("restore.sql").exists());
+            let seed = first.publication.initial_rows_for("_Enum54").unwrap();
+            let mut changed = seed.definition().clone();
+            changed.indexes[0].columns.reverse();
+            let mut sql = String::new();
+            assert!(assert_initial_records(&mut sql, &changed, Some(seed)).is_err());
+            assert!(sql.is_empty());
+        }
     }
 }

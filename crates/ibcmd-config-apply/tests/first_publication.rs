@@ -9,6 +9,13 @@ use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor
 use ibcmd_restructure_engine::restructure::{names::deflate, storage};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/defined_type_source.rs"]
+mod defined_type_source;
+#[path = "../../../tests/common/owner_members.rs"]
+mod owner_members;
+#[path = "../../../tests/support/static_registry_source.rs"]
+mod static_registry_source;
+
 fn row(name: &str, bytes: Vec<u8>, clock: &StoredTimestamp) -> StoredRow {
     StoredRow {
         name: name.into(),
@@ -30,6 +37,54 @@ fn staged_configuration(
     clock: &StoredTimestamp,
     physical: bool,
 ) -> ConfigurationSnapshot {
+    staged_configuration_features(profile, clock, physical, false, false).0
+}
+
+fn staged_configuration_members(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+) -> ConfigurationSnapshot {
+    staged_configuration_features(profile, clock, physical, members, false).0
+}
+
+fn staged_configuration_with_registry(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    static_registry: bool,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
+    staged_configuration_features(profile, clock, physical, false, static_registry)
+}
+
+fn staged_configuration_features(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+    static_registry: bool,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
+    staged_configuration_cohort(profile, clock, physical, members, static_registry, None)
+}
+
+fn staged_configuration_cohort(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
@@ -67,11 +122,58 @@ fn staged_configuration(
                 BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
             };
             let relative = format!("{family}/CovTemplate.xml");
-            files.push((
-                source.join(&relative),
-                Arc::new(std::fs::read(native.join("native").join(relative)).unwrap()),
-            ));
+            let mut xml = std::fs::read(native.join("native").join(&relative)).unwrap();
+            if members {
+                let base = if family == "Catalogs" {
+                    1000u128
+                } else {
+                    2000u128
+                };
+                let mut children = owner_members::attribute_xml(
+                    &Uuid::from_u128(base + 1).to_string(),
+                    "OwnText",
+                    family == "Catalogs",
+                );
+                children.push_str(&owner_members::builtin_attributes(
+                    base * 100,
+                    family == "Catalogs",
+                ));
+                children.push_str(&owner_members::section_xml(
+                    family,
+                    "CovTemplate",
+                    base * 10,
+                    9,
+                    true,
+                ));
+                xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
+                    .into_bytes();
+            }
+            files.push((source.join(&relative), Arc::new(xml)));
         }
+    }
+    let owners = if static_registry {
+        let result = static_registry_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+        );
+        files[0].1 = Arc::new(config.clone());
+        result
+    } else {
+        Vec::new()
+    };
+    if let Some(case) = defined {
+        defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(config.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
@@ -116,19 +218,293 @@ fn staged_configuration(
         row("DBNames", deflate(names).unwrap(), clock),
         row("unrelated-params", vec![7, 8, 9], clock),
     ];
-    ConfigurationSnapshot {
-        active: vec![],
-        staged,
-        params,
-        files: vec![row("unrelated-file", vec![1, 2, 3], clock)],
-        published_schema: schema.clone(),
-        schema_storage: vec![SchemaState {
-            id: 0,
-            status: storage::STATUS_IDLE,
-            current_schema: schema.clone(),
-            new_generation_created: storage::EMPTY_GENERATION.to_vec(),
-            new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
-        }],
+    (
+        ConfigurationSnapshot {
+            active: vec![],
+            staged,
+            params,
+            files: vec![row("unrelated-file", vec![1, 2, 3], clock)],
+            published_schema: schema.clone(),
+            schema_storage: vec![SchemaState {
+                id: 0,
+                status: storage::STATUS_IDLE,
+                current_schema: schema.clone(),
+                new_generation_created: storage::EMPTY_GENERATION.to_vec(),
+                new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
+            }],
+        },
+        owners,
+    )
+}
+
+#[test]
+fn first_publication_defined_type_domains_share_identical_backend_semantics() {
+    use defined_type_source::Case;
+    use ibcmd_restructure::{
+        brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+        service_cache::rows,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut all_models = std::collections::BTreeMap::new();
+        for clock in [
+            StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+        ] {
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let mut direct_model = None;
+            let mut mixed_control = None;
+            for case in [
+                Case::Standalone,
+                Case::MixedControl,
+                Case::MixedDefined,
+                Case::DirectConsumers,
+                Case::AliasConsumers,
+            ] {
+                let physical = case != Case::Standalone;
+                let (source, _) = staged_configuration_cohort(
+                    profile,
+                    &clock,
+                    physical,
+                    false,
+                    false,
+                    Some(case),
+                );
+                let old = source.clone();
+                let after = plan_first(&source, &options, &clock).unwrap();
+                after.require_source(&source).unwrap();
+                assert_eq!(source, old);
+                assert_eq!(after.output().active, source.staged);
+                assert!(after.output().staged.is_empty());
+                assert_eq!(
+                    after.output().schema_storage[0].current_schema,
+                    after.output().published_schema
+                );
+                assert_eq!(
+                    after
+                        .output()
+                        .params
+                        .iter()
+                        .find(|r| r.name == "unrelated-params"),
+                    source.params.last()
+                );
+                assert_eq!(
+                    after
+                        .output()
+                        .files
+                        .iter()
+                        .find(|r| r.name == "unrelated-file"),
+                    source.files.first()
+                );
+                let payloads = after
+                    .output()
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                    .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(payloads.len(), 17);
+                let names = DbNames::parse(&payloads["DBNames"]).unwrap();
+                let tables = after.created_tables().to_vec();
+                if case == Case::Standalone {
+                    assert!(tables.is_empty());
+                    assert_eq!(names.max, 53);
+                    assert_eq!(names.number_of(NIL_UUID, "Consts"), Some(53));
+                    assert_eq!(after.output().published_schema, source.published_schema);
+                    assert!(
+                        after
+                            .output()
+                            .params
+                            .iter()
+                            .any(|row| row.name == "DBNamesVersion-DBNames")
+                    );
+                }
+                let model = (tables, after.output().published_schema.clone(), payloads);
+                match case {
+                    Case::MixedControl => mixed_control = Some(model.clone()),
+                    Case::MixedDefined => {
+                        let before = mixed_control.as_ref().unwrap();
+                        assert_eq!(before.0, model.0);
+                        assert_eq!(before.1, model.1);
+                        for (name, bytes) in &before.2 {
+                            if ![rows::REGISTRY, rows::TYPE_INDEX, rows::TYPE_SETS]
+                                .contains(&name.as_str())
+                            {
+                                assert_eq!(&model.2[name], bytes, "{name}");
+                            }
+                        }
+                    }
+                    Case::DirectConsumers => direct_model = Some(model.clone()),
+                    Case::AliasConsumers => {
+                        let direct = direct_model.as_ref().unwrap();
+                        assert_eq!(model.0, direct.0);
+                        assert_eq!(model.1, direct.1);
+                        assert_ne!(model.2[rows::HELP_PROPS], direct.2[rows::HELP_PROPS]);
+                        for (name, bytes) in &direct.2 {
+                            if name != rows::HELP_PROPS {
+                                assert_eq!(&model.2[name], bytes, "{name}");
+                            }
+                        }
+                    }
+                    Case::Standalone => {}
+                }
+                if let Some(expected) = all_models.get(&format!("{case:?}")) {
+                    assert_eq!(&model, expected);
+                } else {
+                    all_models.insert(format!("{case:?}"), model);
+                }
+                let mut drift = source;
+                drift.staged[0].attributes += 1;
+                assert!(after.require_source(&drift).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn first_publication_static_registry_has_identical_portable_sql_semantics() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for clock in [
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+        ] {
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let (control, _) = staged_configuration_with_registry(profile, &clock, true, false);
+            let (source, owners) = staged_configuration_with_registry(profile, &clock, true, true);
+            let preimage = source.clone();
+            let before = plan_first(&control, &options, &clock).unwrap();
+            let after = plan_first(&source, &options, &clock).unwrap();
+            assert_eq!(source, preimage);
+            after.require_source(&source).unwrap();
+            assert_eq!(after.output().active, source.staged);
+            assert!(after.output().staged.is_empty());
+            assert_eq!(after.created_tables(), before.created_tables());
+            assert_eq!(after.created_tables().len(), 2);
+            assert_eq!(
+                after.output().published_schema,
+                before.output().published_schema
+            );
+            let payloads = |s: &ConfigurationSnapshot| {
+                s.params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si") || row.name == "DBNames")
+                    .map(|row| (row.name.clone(), inflate_complete_row(&row.bytes).unwrap()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let mut expected = payloads(before.output());
+            let mut actual = payloads(after.output());
+            let registry = actual.remove(REGISTRY).unwrap();
+            expected.remove(REGISTRY).unwrap();
+            assert_eq!(actual, expected);
+            let row = |name: &str| source.staged.iter().find(|row| row.name == name).unwrap();
+            let root_id = parse_root_plain(&inflate_complete_row(&row("root").bytes).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let tree = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(&row(&root_id).bytes).unwrap(),
+            )
+            .unwrap();
+            static_registry_source::assert_registry(&tree, &registry, &owners);
+            assert_eq!(
+                after
+                    .output()
+                    .params
+                    .iter()
+                    .find(|row| row.name == "unrelated-params"),
+                source.params.last()
+            );
+            assert_eq!(
+                after
+                    .output()
+                    .files
+                    .iter()
+                    .find(|row| row.name == "unrelated-file"),
+                source.files.first()
+            );
+            let mut drift = source;
+            drift
+                .staged
+                .iter_mut()
+                .find(|r| r.name == owners[0].uuid)
+                .unwrap()
+                .attributes += 1;
+            assert!(after.require_source(&drift).is_err());
+        }
+    }
+}
+
+#[test]
+fn first_publication_inline_members_share_one_complete_plan_on_all_backend_clocks() {
+    use ibcmd_restructure::schema::SqlType;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut reference = None;
+        for clock in [
+            StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("2026-12-01T22:30:00".into()),
+        ] {
+            let source = staged_configuration_members(profile, &clock, true, true);
+            let previous = source.clone();
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let plan = plan_first(&source, &options, &clock).unwrap();
+            plan.require_source(&source).unwrap();
+            assert_eq!(source, previous);
+            assert_eq!(plan.created_tables().len(), 4);
+            assert_eq!(
+                plan.created_tables()
+                    .iter()
+                    .filter(|table| table
+                        .columns
+                        .iter()
+                        .any(|column| column.name.starts_with("_LineNo")
+                            && column.sql_type == SqlType::Numeric(9, 0)))
+                    .count(),
+                2
+            );
+            assert_eq!(plan.output().staged.len(), 0);
+            assert_eq!(plan.output().active, source.staged);
+            assert_eq!(
+                plan.output().published_schema,
+                plan.output().schema_storage[0].current_schema
+            );
+            assert_eq!(
+                plan.output()
+                    .params
+                    .iter()
+                    .find(|r| r.name == "unrelated-params"),
+                source.params.last()
+            );
+            assert_eq!(
+                plan.output()
+                    .files
+                    .iter()
+                    .find(|r| r.name == "unrelated-file"),
+                source.files.first()
+            );
+            let model = (
+                plan.created_tables().to_vec(),
+                plan.output().published_schema.clone(),
+            );
+            if let Some(reference) = &reference {
+                assert_eq!(&model, reference);
+            } else {
+                reference = Some(model);
+            }
+            let mut drift = source;
+            drift.staged[0].attributes += 1;
+            assert!(plan.require_source(&drift).is_err());
+        }
     }
 }
 

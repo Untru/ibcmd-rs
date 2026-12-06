@@ -104,7 +104,7 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
 /// A precommit observer never reopens a pool or acquires new state.
 pub fn read_session(session: &mut dyn SqlSession, database: &str) -> Result<ConfigurationSnapshot> {
     read_with(database, &mut |query, each| {
-        session.read_rows(query, &[], each)
+        session.read_rows(&format!("{query} OPTION (EXPAND VIEWS)"), &[], each)
     })
 }
 

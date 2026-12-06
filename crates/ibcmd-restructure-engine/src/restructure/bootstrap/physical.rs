@@ -2,21 +2,28 @@
 
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
+    facts::tabular_class,
     help_props::HelpProps,
+    members::catalog_attribute_nullable,
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
     owner_map::{Entry as OwnerEntry, OwnerMap},
-    plan::{catalog_shape, document_shape, reference_type_slots, rows},
+    plan::{
+        catalog_shape, document_shape, enum_type_slots, reference_type_slots, rows, section_entry,
+    },
     root::{class_of_kind, collections, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry, Section, TypeIndex},
     type_sets::TypeSets,
     xdto_types::{
-        Family, InitialObject, XdtoModel, document_standard_properties, standard_properties,
+        Family, InitialEnumeration, InitialObject, RefNames, XdtoModel, attribute_property,
+        document_standard_properties, section_property_line, section_row_block,
+        standard_properties,
     },
 };
 use crate::restructure::{
     create,
+    entry::RefTables,
     names::DbNames,
     object::ObjectKind,
     plan::{Inputs, Running, StagedImage},
@@ -25,20 +32,35 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
 
+use super::{generated_types, type_dependencies::Dependencies};
+
 pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
     pub names: DbNames,
     pub tables: Vec<PhysicalTable>,
+    pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
+}
+
+pub(super) struct PhysicalInput<'a, 'b> {
+    pub staged: &'a BTreeMap<String, &'b Vec<u8>>,
+    pub root: &'a Brace,
+    pub root_row: &'a [u8],
+    pub enumerations: &'a [super::enumerations::Enumeration],
 }
 
 pub(super) fn build(
-    staged: &BTreeMap<String, &Vec<u8>>,
-    root: &Brace,
-    root_row: &[u8],
-    names: DbNames,
+    input: PhysicalInput<'_, '_>,
+    mut names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
+    generated_owners: Vec<generated_types::Generated>,
 ) -> Result<PhysicalBootstrap> {
+    let PhysicalInput {
+        staged,
+        root,
+        root_row,
+        enumerations,
+    } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -49,15 +71,39 @@ pub(super) fn build(
         ..Default::default()
     };
     let created = create::find_created(&image)?;
-    if created.is_empty() {
+    let all = collections(root);
+    if created.is_empty() && enumerations.is_empty() {
+        if !generated_owners.is_empty() {
+            let next = names
+                .max
+                .checked_add(1)
+                .context("DBNames counter exhausted")?;
+            next.checked_add(1)
+                .filter(|end| *end <= i64::MAX as u64)
+                .context("initial DBNames counter overflow")?;
+            let mut running = Running {
+                next,
+                names_after: names,
+            };
+            allocate_constants_name(&mut running)?;
+            names = running.names_after;
+            for owner in &generated_owners {
+                owner.validate_direct_domain(&RefTables::default())?;
+            }
+            let mut sections = Vec::new();
+            let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
+            service.insert(rows::TYPE_SETS, sets.render());
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
             tables: vec![],
+            initial_rows: vec![],
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
-    let all = collections(root);
     let mut keyed = Vec::new();
     for item in created {
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
@@ -74,23 +120,25 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    for item in &created {
-        ensure!(
-            item.members.attributes.is_empty() && item.members.sections.is_empty(),
-            "initial nested schema/cache generation for {} {} is not implemented",
-            item.facts.kind,
-            item.facts.name
-        );
-    }
+    let type_dependencies = Dependencies::build(&created, &generated_owners)?;
     let allocation_count = created
-        .len()
-        .checked_add(
-            created
+        .iter()
+        .try_fold(1usize, |count, item| {
+            let own = item.members.attributes.len();
+            let section_slots = item
+                .members
+                .sections
                 .iter()
-                .filter(|item| item.kind == ObjectKind::Catalog)
-                .count(),
-        )
-        .and_then(|n| n.checked_add(1))
+                .try_fold(0usize, |count, section| {
+                    count.checked_add(2)?.checked_add(section.attributes.len())
+                });
+            count
+                .checked_add(1)?
+                .checked_add(own)?
+                .checked_add(section_slots?)?
+                .checked_add(usize::from(item.kind == ObjectKind::Catalog))
+        })
+        .and_then(|count| count.checked_add(enumerations.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -103,7 +151,29 @@ pub(super) fn build(
         next,
         names_after: names,
     };
-    create::allocate(&mut running, &created)?;
+    // First application allocates all main tables before each owner's
+    // attributes and sections. Incremental creation has a different order.
+    for item in &created {
+        running.allocate(&item.uuid, item.kind.table_kind())?;
+    }
+    for enumeration in enumerations {
+        running.allocate(
+            &enumeration.facts.uuid,
+            ibcmd_restructure::service_cache::ENUM_KIND,
+        )?;
+    }
+    for item in &created {
+        for attribute in &item.members.attributes {
+            running.allocate(&attribute.uuid, "Fld")?;
+        }
+        for section in &item.members.sections {
+            running.allocate(&section.uuid, "VT")?;
+            running.allocate(&section.uuid, "LineNo")?;
+            for attribute in &section.attributes {
+                running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -111,7 +181,7 @@ pub(super) fn build(
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
-    running.allocate(NIL_UUID, "Consts")?;
+    allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -131,7 +201,34 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for enumeration in enumerations {
+        let facts = &enumeration.facts;
+        table_names.entries.push(
+            NewTable {
+                kind: &facts.kind,
+                name: &facts.name,
+                object: &facts.uuid,
+                table_number: running
+                    .names_after
+                    .number_of(&facts.uuid, &facts.kind)
+                    .context("initial enum has no table number")?,
+                ref_type_id: &facts.generated_type("Ref")?.type_id,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
+    }
     service.insert(rows::NAMES_TABLES, table_names.render());
+    // Validate every definition even when it has no consumer. Reference-only
+    // tables deliberately contain no alias graph, so an initial nested alias
+    // cannot silently become a valid domain by being expanded here.
+    if !generated_owners.is_empty() {
+        let reference_tables = RefTables::build(&table_names);
+        for owner in &generated_owners {
+            owner.validate_direct_domain(&reference_tables)?;
+        }
+    }
     let inputs = Inputs {
         root_row: root_row.to_vec(),
         staged: image,
@@ -145,6 +242,22 @@ pub(super) fn build(
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
     }
+    let mut initial_rows = Vec::new();
+    for enumeration in enumerations {
+        let number = running
+            .names_after
+            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
+            .context("initial enum has no table number")?;
+        let ids = enumeration
+            .values
+            .iter()
+            .map(|value| Ok(*super::wire_uuid(&value.uuid)?.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
+        schema.insert_rebuilt(generated.schema_entry);
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
+    }
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -152,6 +265,7 @@ pub(super) fn build(
     let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
+    let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
     for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
         let kind = object_kind.metadata_kind();
         let items = created
@@ -183,6 +297,29 @@ pub(super) fn build(
             class: class_of_kind(kind).context("physical class")?.to_owned(),
             entries,
         });
+        let nested = items
+            .iter()
+            .flat_map(|item| item.facts.sections.iter())
+            .collect::<Vec<_>>();
+        if !nested.is_empty() {
+            let order = iteration_order(nested.iter().map(|section| section.uuid.as_str()))?;
+            sections.push(Section {
+                class: tabular_class(kind)
+                    .context("physical tabular class")?
+                    .to_owned(),
+                entries: order
+                    .into_iter()
+                    .map(|uuid| {
+                        section_entry(
+                            nested
+                                .iter()
+                                .find(|section| section.uuid == uuid)
+                                .expect("input tabular section"),
+                        )
+                    })
+                    .collect(),
+            });
+        }
         for item in items {
             let facts = &item.facts;
             let types = reference_type_slots(facts)?
@@ -219,30 +356,119 @@ pub(super) fn build(
                     document_standard_properties(&facts.name, document_shape(facts)?),
                 )
             };
+            ensure!(
+                facts.sections.len() == item.members.sections.len()
+                    && facts
+                        .sections
+                        .iter()
+                        .zip(&item.members.sections)
+                        .all(|(facts, members)| facts.uuid == members.uuid),
+                "tabular facts and members disagree"
+            );
+            let mut attribute_lines = Vec::new();
+            for attribute in &item.members.attributes {
+                let nullable = if object_kind == ObjectKind::Catalog {
+                    let shape = catalog_shape(facts)?;
+                    catalog_attribute_nullable(
+                        shape.hierarchical,
+                        shape.hierarchy_type,
+                        attribute.usage,
+                    )
+                } else {
+                    false
+                };
+                attribute_lines.push(attribute_property(
+                    &attribute.name,
+                    &attribute.pattern,
+                    nullable,
+                    &refs,
+                )?);
+            }
+            let mut section_blocks = Vec::new();
+            for section in &item.members.sections {
+                attribute_lines.push(section_property_line(
+                    family,
+                    &facts.name,
+                    &section.name,
+                    section.line_number_length,
+                ));
+                let lines = section
+                    .attributes
+                    .iter()
+                    .map(|attribute| {
+                        attribute_property(&attribute.name, &attribute.pattern, false, &refs)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                section_blocks.push(section_row_block(
+                    family,
+                    &facts.name,
+                    &section.name,
+                    &lines,
+                ));
+            }
             xdto.push(InitialObject {
                 family,
                 name: &facts.name,
                 standard_lines,
-                attribute_lines: vec![],
-                section_blocks: vec![],
+                attribute_lines,
+                section_blocks,
             });
         }
     }
-    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
-    let index = TypeIndex {
-        sections: section_order
-            .into_iter()
-            .map(|class| {
-                sections
-                    .iter()
-                    .find(|section| section.class == class)
-                    .expect("input section")
-                    .clone()
-            })
-            .collect(),
-    };
-    // Native inserts global type-pattern properties after the metadata walk.
-    help.entries.extend(global_help);
+    if !enumerations.is_empty() {
+        let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
+        sections.push(Section {
+            class: all
+                .iter()
+                .find(|collection| {
+                    kind_of_class(&collection.class)
+                        == Some(ibcmd_restructure::service_cache::ENUM_KIND)
+                })
+                .context("enum class")?
+                .class
+                .clone(),
+            entries: order
+                .into_iter()
+                .map(|uuid| {
+                    let item = enumerations
+                        .iter()
+                        .find(|item| item.facts.uuid == uuid)
+                        .context("input enumeration")?;
+                    Ok(Entry {
+                        object: uuid.to_owned(),
+                        types: enum_type_slots(&item.facts)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        });
+    }
+    for enumeration in enumerations {
+        let facts = &enumeration.facts;
+        sets.add_object(
+            &facts.kind,
+            &enum_type_slots(facts)?
+                .into_iter()
+                .map(|slot| (slot.index, slot.type_id))
+                .collect::<Vec<_>>(),
+        )?;
+        help.entries.push(HelpProps::enum_entry(facts)?);
+        for property in [
+            "ListPresentation",
+            "ExtendedListPresentation",
+            "Explanation",
+        ] {
+            let pairs = facts.localized(property)?;
+            if !pairs.is_empty() {
+                synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+            }
+        }
+    }
+    generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    let index = ordered_type_index(sections)?;
+    // Native inserts the declared-use dependency tail after the metadata walk.
+    let [global] = <[_; 1]>::try_from(global_help)
+        .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
+    type_dependencies.append(&mut help.entries, global)?;
     let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
     let help = HelpProps {
         entries: help_order
@@ -264,10 +490,52 @@ pub(super) fn build(
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
     service.insert(rows::SYNONYMS, synonyms.render());
-    service.insert(rows::XDTO, XdtoModel::initial_objects(&xdto)?.render());
+    let enum_names = enumerations
+        .iter()
+        .map(|item| {
+            item.values
+                .iter()
+                .map(|value| value.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let enum_types = enumerations
+        .iter()
+        .zip(&enum_names)
+        .map(|(item, values)| InitialEnumeration {
+            name: &item.facts.name,
+            values,
+        })
+        .collect::<Vec<_>>();
+    service.insert(
+        rows::XDTO,
+        XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?.render(),
+    );
     Ok(PhysicalBootstrap {
         schema,
         names: running.names_after,
         tables,
+        initial_rows,
     })
+}
+
+fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
+    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let mut ordered = Vec::new();
+    ordered.try_reserve(section_order.len())?;
+    for class in section_order {
+        ordered.push(
+            sections
+                .iter()
+                .find(|section| section.class == class)
+                .context("missing initial type index section")?
+                .clone(),
+        );
+    }
+    Ok(TypeIndex { sections: ordered })
+}
+
+fn allocate_constants_name(running: &mut Running) -> Result<()> {
+    running.allocate(NIL_UUID, "Consts")?;
+    Ok(())
 }

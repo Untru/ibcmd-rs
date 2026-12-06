@@ -1,0 +1,279 @@
+//! Exact collection ownership for first publication of inline reference members.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::{AttributeWrapper, Coll, Layout};
+use crate::brace::{Brace, NIL_UUID};
+
+fn count(value: &Brace) -> Result<usize> {
+    value
+        .as_atom()
+        .and_then(|value| value.parse().ok())
+        .context("invalid member collection count")
+}
+
+fn collection(row: &Brace) -> Result<(&str, &[Brace])> {
+    let Some([class, declared, items @ ..]) = row.as_list() else {
+        bail!("invalid member collection envelope");
+    };
+    ensure!(
+        count(declared)? == items.len(),
+        "member collection count mismatch"
+    );
+    Ok((
+        class.as_atom().context("member collection has no class")?,
+        items,
+    ))
+}
+
+/// Exact declared value identities in the stored Enumeration collection order.
+pub struct InitialEnumValues<'a> {
+    pub class: &'static str,
+    pub values: Vec<EnumValueIdentity<'a>>,
+}
+
+pub struct EnumValueIdentity<'a> {
+    pub uuid: &'a str,
+    pub name: &'a str,
+}
+
+impl Layout {
+    fn initial_collections<'a>(
+        &self,
+        row: &'a Brace,
+    ) -> Result<Vec<(&'static str, Coll, &'a [Brace])>> {
+        let Some([version, _, declared, collections @ ..]) = row.as_list() else {
+            bail!("invalid reference descriptor envelope");
+        };
+        ensure!(
+            version.as_atom() == Some("1") && count(declared)? == collections.len(),
+            "reference descriptor collection count mismatch"
+        );
+        let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
+        for row in collections {
+            let (class, items) = collection(row)?;
+            ensure!(seen.insert(class), "duplicate member collection class");
+            let (class, content) = self
+                .collections
+                .iter()
+                .find(|(known, _)| *known == class)
+                .context("unknown member collection class")?;
+            result.push((*class, *content, items));
+        }
+        ensure!(
+            seen.len() == self.collections.len(),
+            "reference descriptor omits a declared collection"
+        );
+        Ok(result)
+    }
+
+    /// Admit only the complete declared collection set, with inline
+    /// attributes and tabular sections. Forms and other owned descriptors
+    /// remain a separate first-publication cohort.
+    pub fn validate_initial_members(&self, row: &Brace, modern: bool) -> Result<()> {
+        for (_, content, items) in self.initial_collections(row)? {
+            match content {
+                Coll::Children("Attribute", wrappers) => {
+                    let wrapper = if modern {
+                        wrappers.modern
+                    } else {
+                        wrappers.old
+                    };
+                    for item in items {
+                        wrapper.validate_initial_item(item)?;
+                    }
+                }
+                Coll::TabularSections {
+                    wrapper,
+                    attribute_class,
+                    attribute,
+                } => {
+                    let wrapper = if modern { wrapper.modern } else { wrapper.old };
+                    for item in items {
+                        let Some([envelope, arity, attributes]) = item.as_list() else {
+                            bail!("invalid tabular section envelope");
+                        };
+                        ensure!(
+                            count(arity)? == 1,
+                            "unknown tabular section collection count"
+                        );
+                        let wrapped = envelope
+                            .as_list()
+                            .context("tabular section has no wrapper")?;
+                        wrapper.line_number_length(wrapped)?;
+                        let (class, attributes) = collection(attributes)?;
+                        ensure!(
+                            class == attribute_class,
+                            "unknown section attribute collection"
+                        );
+                        for item in attributes {
+                            attribute.validate_initial_item(item)?;
+                        }
+                    }
+                }
+                _ => ensure!(
+                    items.is_empty(),
+                    "nested metadata outside declared inline first-application scope"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// The shared EnumValues declaration owns the exact envelope emitted by
+    /// the reference writer. The semantic decoder separately checks palette
+    /// membership; no owned form, template or command is admitted here.
+    pub fn initial_enumeration_values<'a>(
+        &self,
+        row: &'a Brace,
+        with_color: bool,
+    ) -> Result<InitialEnumValues<'a>> {
+        let mut result = None;
+        for (class, content, items) in self.initial_collections(row)? {
+            if matches!(content, Coll::EnumValues) {
+                let values = items
+                    .iter()
+                    .map(|item| enum_value(item, with_color))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(result.is_none(), "multiple enumeration value collections");
+                result = Some(InitialEnumValues { class, values });
+            } else {
+                ensure!(
+                    items.is_empty(),
+                    "initial enumeration owned children are not implemented"
+                );
+            }
+        }
+        result.context("enumeration schema has no values collection")
+    }
+}
+
+fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
+    let Some([record, adoption]) = item.as_list() else {
+        bail!("invalid enumeration value envelope");
+    };
+    ensure!(
+        adoption.as_atom() == Some("0"),
+        "unadmitted enumeration value adoption state"
+    );
+    let header = match record.as_list() {
+        Some([revision, header]) if !with_color && revision.as_atom() == Some("0") => header,
+        Some([revision, header, color]) if with_color && revision.as_atom() == Some("1") => {
+            let Some([version, format, index, kind]) = color.as_list() else {
+                bail!("invalid enumeration color envelope");
+            };
+            let Some([index]) = index.as_list() else {
+                bail!("invalid enumeration color index");
+            };
+            ensure!(
+                version.as_atom() == Some("4")
+                    && format.as_atom() == Some("4")
+                    && index.as_atom().and_then(|n| n.parse::<u8>().ok()).is_some()
+                    && (kind.as_atom() == Some("4") || kind.as_atom() == Some("5")),
+                "invalid enumeration color framing"
+            );
+            header
+        }
+        _ => bail!("enumeration value revision differs from configuration compatibility"),
+    };
+    enum_header(header)
+}
+
+/// The measured enumeration owner and values share the same metadata header
+/// framing. Require the complete payload, including the reserved fields.
+pub fn validate_initial_enumeration_header(header: &Brace) -> Result<()> {
+    enum_header(header).map(|_| ())
+}
+
+fn enum_header(header: &Brace) -> Result<EnumValueIdentity<'_>> {
+    let Some(
+        [
+            version,
+            identity,
+            name,
+            synonym,
+            comment,
+            zero,
+            reserved,
+            nil,
+            tail,
+        ],
+    ) = header.as_list()
+    else {
+        bail!("invalid enumeration metadata header");
+    };
+    let Some([identity_version, identity_kind, uuid]) = identity.as_list() else {
+        bail!("invalid enumeration metadata identity envelope");
+    };
+    ensure!(
+        version.as_atom() == Some("3")
+            && identity_version.as_atom() == Some("1")
+            && identity_kind.as_atom() == Some("0")
+            && zero.as_atom() == Some("0")
+            && reserved.as_atom() == Some("0")
+            && nil.as_atom() == Some(NIL_UUID)
+            && tail.as_atom() == Some("0"),
+        "unknown enumeration metadata header or reserved state"
+    );
+    let uuid = uuid.as_atom().context("enumeration value has no UUID")?;
+    let name = name.as_str().context("enumeration value has no name")?;
+    ensure!(
+        ibcmd_1c_text::is_uuid_like_ascii(uuid.as_bytes())
+            && !uuid.eq_ignore_ascii_case(NIL_UUID)
+            && !name.is_empty()
+            && comment.as_str().is_some(),
+        "invalid enumeration value identity or header text"
+    );
+    let Some((declared, pairs)) = synonym.as_list().and_then(|items| items.split_first()) else {
+        bail!("invalid enumeration value synonym");
+    };
+    ensure!(
+        count(declared)?.checked_mul(2) == Some(pairs.len())
+            && pairs.iter().all(|value| value.as_str().is_some()),
+        "invalid enumeration value synonym framing"
+    );
+    Ok(EnumValueIdentity { uuid, name })
+}
+
+impl AttributeWrapper {
+    fn validate_initial_item(self, item: &Brace) -> Result<()> {
+        let Some([record, adoption]) = item.as_list() else {
+            bail!("invalid attribute item envelope");
+        };
+        ensure!(count(adoption)? == 0, "unadmitted attribute adoption state");
+        let record = record.as_list().context("attribute has no record")?;
+        let (version, length, modern_tail) = match self {
+            Self::Plain(v) => (v, 5, false),
+            Self::PlainModern(v) => (v, 7, true),
+            Self::Hierarchical(v) => (v, 6, false),
+            Self::HierarchicalModern(v) => (v, 8, true),
+            Self::TabularSection => (8, 5, false),
+            _ => bail!("unadmitted first-publication attribute wrapper"),
+        };
+        ensure!(
+            record.len() == length
+                && record
+                    .first()
+                    .and_then(Brace::as_atom)
+                    .and_then(|value| value.parse().ok())
+                    == Some(version),
+            "unknown attribute record envelope"
+        );
+        if modern_tail {
+            let [zero, tail] = &record[length - 2..] else {
+                unreachable!()
+            };
+            let Some([one, identity]) = tail.as_list() else {
+                bail!("unknown modern attribute record tail");
+            };
+            ensure!(
+                count(zero)? == 0 && count(one)? == 1 && identity.as_atom() == Some(NIL_UUID),
+                "unadmitted modern attribute record tail"
+            );
+        }
+        Ok(())
+    }
+}
