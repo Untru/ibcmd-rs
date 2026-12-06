@@ -101,6 +101,14 @@ pub(crate) fn validate(definition: &TableDefinition) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_table(table: &Table) -> Result<()> {
+    validate(&TableDefinition {
+        name: table.name.clone(),
+        fields: table.fields.clone(),
+        indexes: table.indexes.clone(),
+    })
+}
+
 fn validate_index_length(field: &Field, component: &crate::IndexField) -> Result<()> {
     let supported = match field.kind {
         FieldKind::FixedString | FieldKind::VarString => component.length <= field.length,
@@ -322,11 +330,7 @@ pub(crate) fn count(pager: &mut Pager<'_>, table: &Table) -> Result<usize> {
 }
 
 fn read_numbered(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<(u32, Row)>> {
-    validate(&TableDefinition {
-        name: table.name.clone(),
-        fields: table.fields.clone(),
-        indexes: table.indexes.clone(),
-    })?;
+    validate_table(table)?;
     if table.records_page == 0 {
         return Err(corrupt("table has no record object"));
     }
@@ -650,9 +654,10 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
     let rows = read_numbered(pager, table)?;
     let object = Object::open(pager, table.index_page)?.read_all(pager)?;
     let mut count = 0;
+    let mut pages = BTreeSet::from([0]);
     for (n, definition) in table.indexes.iter().enumerate() {
         // Validate the description even when no live record produces a key.
-        index_width(table, definition)?;
+        let key_len = index_width(table, definition)?;
         let mut expected = rows
             .iter()
             .map(|(n, row)| Ok((*n, key(table, definition, row, collation)?)))
@@ -664,8 +669,16 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
                 table.name, definition.name
             )));
         }
-        let entries =
-            index::read_index_checked(&object, pager.page_size(), n, &mut |_| pager.check_read())?;
+        let entries = index::read_index_checked(
+            &object,
+            pager.page_size(),
+            n,
+            Some(index::IndexExpectation {
+                key_len,
+                pages: &mut pages,
+            }),
+            &mut |_| pager.check_read(),
+        )?;
         if entries != expected {
             return Err(corrupt(format!(
                 "{}: index {} differs from live records",
@@ -833,10 +846,9 @@ mod tests {
     use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
     use std::{fs, io::Read};
 
-    #[test]
-    fn verification_refuses_duplicate_keys_in_a_declared_unique_index() {
+    fn fixture() -> TestScratch {
         let path = std::env::temp_dir().join(format!(
-            "ibcmd-general-unique-verifier-{}-{}",
+            "ibcmd-general-verifier-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -852,6 +864,12 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         fs::write(scratch.join("1Cv8.1CD"), bytes).unwrap();
+        scratch
+    }
+
+    #[test]
+    fn verification_refuses_duplicate_keys_in_a_declared_unique_index() {
+        let scratch = fixture();
         let definition = TableDefinition {
             name: "TESTKEYS".into(),
             fields: vec![Field {
@@ -889,5 +907,158 @@ mod tests {
         let collation = crate::known_collation(&db.locale).unwrap();
         let error = verify(&mut db.pager, &declared, collation).unwrap_err();
         assert!(error.to_string().contains("duplicate unique index key"));
+    }
+
+    fn empty_indexed_table(scratch: &TestScratch) -> TableDefinition {
+        let field = |name: &str, length| Field {
+            name: name.into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length,
+            precision: 0,
+            case_insensitive: false,
+        };
+        let index = |name: &str| IndexDefinition {
+            name: name.into(),
+            unique: false,
+            fields: vec![IndexField {
+                name: "SHORTKEY".into(),
+                length: 4,
+            }],
+        };
+        let definition = TableDefinition {
+            name: "TESTEMPTY".into(),
+            fields: vec![field("SHORTKEY", 4), field("LONGKEY", 5)],
+            indexes: vec![index("BYSHORT"), index("BYSHORT2")],
+        };
+        open_for_write(scratch)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }])
+            .unwrap();
+        definition
+    }
+
+    #[test]
+    fn verification_refuses_empty_tree_with_different_declared_width() {
+        let scratch = fixture();
+        let definition = empty_indexed_table(&scratch);
+        let mut db = FileDb::open(&scratch).unwrap();
+        assert_eq!(db.verify_table_indexes(&definition.name).unwrap(), 0);
+        let mut declared = db.tables[&definition.name].clone();
+        declared.indexes[0].fields[0] = IndexField {
+            name: "LONGKEY".into(),
+            length: 5,
+        };
+        let collation = crate::known_collation(&db.locale).unwrap();
+        assert!(
+            verify(&mut db.pager, &declared, collation)
+                .unwrap_err()
+                .to_string()
+                .contains("key width")
+        );
+    }
+
+    #[test]
+    fn verification_refuses_aliased_empty_index_pages() {
+        for shared_descriptor in [true, false] {
+            let scratch = fixture();
+            let definition = empty_indexed_table(&scratch);
+            let mut db = FileDb::open(&scratch).unwrap();
+            assert_eq!(db.verify_table_indexes(&definition.name).unwrap(), 0);
+            let page = db.tables[&definition.name].index_page;
+            drop(db);
+            // Corrupt only the tiny disposable fixture's own index object.
+            let path = crate::data_file(&scratch);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let mut pager = Pager::new(&file).unwrap();
+            let mut object = Object::open(&mut pager, page).unwrap();
+            let mut content = object.read_all(&mut pager).unwrap();
+            if shared_descriptor {
+                content.copy_within(4..8, 8);
+            } else {
+                let first = u32::from_le_bytes(content[4..8].try_into().unwrap()) as usize
+                    * pager.page_size();
+                let second = u32::from_le_bytes(content[8..12].try_into().unwrap()) as usize
+                    * pager.page_size();
+                content.copy_within(first..first + 4, second);
+            }
+            object.rewrite(&mut pager, &content).unwrap();
+            pager.sync().unwrap();
+            drop(pager);
+            drop(file);
+            let mut db = FileDb::open(&scratch).unwrap();
+            assert!(
+                db.verify_table_indexes(&definition.name)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("shared index page")
+            );
+        }
+    }
+
+    #[test]
+    fn rows_mutation_refuses_invalid_stored_decimal_before_copy() {
+        let scratch = fixture();
+        let definition = TableDefinition {
+            name: "TESTDECIMAL".into(),
+            fields: vec![Field {
+                name: "VALUE".into(),
+                kind: FieldKind::Numeric,
+                length: 10,
+                precision: 2,
+                nullable: false,
+                case_insensitive: false,
+            }],
+            indexes: vec![],
+        };
+        open_for_write(&scratch)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }])
+            .unwrap();
+        let path = crate::data_file(&scratch);
+        let db = FileDb::open(&scratch).unwrap();
+        let mut invalid = db.tables[&definition.name].clone();
+        drop(db);
+        invalid.fields[0].precision = 11;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut pager = Pager::new(&file).unwrap();
+        crate::descr::change_tables(&mut pager, &[(definition.name.clone(), Some(invalid))])
+            .unwrap();
+        pager.sync().unwrap();
+        drop(pager);
+        drop(file);
+        let before = fs::read(&path).unwrap();
+        let backup = crate::backup_file(&scratch);
+        let before_backup = fs::read(&backup).unwrap();
+        let work = super::super::sibling(&path, super::super::WORK_SUFFIX);
+        let error = open_for_write(&scratch)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: &definition.name,
+                rows: &[vec![Number("1".into())]],
+            }])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid decimal width/precision")
+        );
+        assert!(!work.exists());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read(backup).unwrap(), before_backup);
     }
 }

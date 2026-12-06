@@ -23,6 +23,7 @@
 //! encoding and its limits.
 
 use crate::error::{Error, Result, corrupt};
+use std::collections::BTreeSet;
 
 pub(crate) const CONFIG_KEY_LEN: usize = 392;
 const LEAF_HEADER: usize = 30;
@@ -152,16 +153,34 @@ pub(crate) fn read_entries_checked(
     page_size: usize,
     check: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    read_index_checked(object, page_size, 0, check)
+    read_index_checked(object, page_size, 0, None, check)
+}
+
+/// The general-table verifier shares object-page ownership across every tree.
+pub(crate) struct IndexExpectation<'a> {
+    pub key_len: usize,
+    pub pages: &'a mut BTreeSet<u32>,
 }
 
 pub(crate) fn read_index_checked(
     object: &[u8],
     page_size: usize,
     index: usize,
+    mut expected: Option<IndexExpectation<'_>>,
     check: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    let (root, key_len) = descriptor_at(object, page_size, index)?;
+    let (desc_page, root, key_len) = descriptor_at(object, page_size, index)?;
+    if let Some(expected) = &mut expected {
+        if key_len != expected.key_len {
+            return Err(corrupt(format!(
+                "index key width {key_len} differs from declared width {}",
+                expected.key_len
+            )));
+        }
+        if !expected.pages.insert(desc_page) {
+            return Err(corrupt("shared index page in descriptor list"));
+        }
+    }
     let pages = object.len() / page_size;
     let mut out = Vec::new();
     let mut stack = vec![(root, 0usize)];
@@ -171,6 +190,11 @@ pub(crate) fn read_index_checked(
         visited += 1;
         if page as usize >= pages || visited > pages || depth > 16 {
             return Err(corrupt("Индекс: ссылка на страницу вне объекта или цикл"));
+        }
+        if let Some(expected) = &mut expected
+            && !expected.pages.insert(page)
+        {
+            return Err(corrupt("shared index page in tree"));
         }
         let p = &object[page as usize * page_size..(page as usize + 1) * page_size];
         let flags = u16::from_le_bytes([p[0], p[1]]);
@@ -194,10 +218,10 @@ pub(crate) fn read_index_checked(
 }
 
 fn descriptor(object: &[u8], page_size: usize) -> Result<(u32, usize)> {
-    descriptor_at(object, page_size, 0)
+    descriptor_at(object, page_size, 0).map(|(_, root, len)| (root, len))
 }
 
-fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, usize)> {
+fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, u32, usize)> {
     if object.len() < 2 * page_size || !object.len().is_multiple_of(page_size) {
         return Err(corrupt("Индекс: объект короче заголовка"));
     }
@@ -219,7 +243,7 @@ fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, 
     if key_len == 0 || key_len > (page_size - LEAF_HEADER) / 2 - ENTRY_BYTES as usize {
         return Err(corrupt(format!("Индекс: длина ключа {key_len}")));
     }
-    Ok((root, key_len))
+    Ok((desc_page as u32, root, key_len))
 }
 
 pub(crate) struct Tree {

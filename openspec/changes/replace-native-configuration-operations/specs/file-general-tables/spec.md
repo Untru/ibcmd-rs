@@ -41,3 +41,20 @@ Unknown field or key encodings SHALL fail before publication.
 - **WHEN** the physical index is verified before or after publication
 - **THEN** verification rejects the inconsistent index even if its stored
   key/record pairs agree with the records
+
+#### Scenario: Empty index structure disagrees with the definition
+
+- **GIVEN** an empty live-record set and an index whose stored key width
+  disagrees with its declared width, or whose pages are shared with another
+  descriptor or tree in the same index object
+- **WHEN** the physical indexes are verified
+- **THEN** verification rejects the inconsistency independently of row count
+
+#### Scenario: A mutation targets an unclassified stored descriptor
+
+- **GIVEN** a general table with malformed field precision, unknown layout
+  flags or conflicting description sections
+- **WHEN** the caller requests a mutation that would interpret or replace that
+  descriptor
+- **THEN** it fails before creation of a private work file
+- **AND** the original database and backup remain unchanged

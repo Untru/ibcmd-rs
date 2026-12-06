@@ -100,3 +100,22 @@ seven Windows). All-target crate Clippy with `-D warnings`, workspace format
 check, physical-adapter policy guard, and strict validation of the existing
 OpenSpec change passed. The parent policy baseline is unchanged. Full
 integrated CI and real platform reopen remain separate acceptance gates.
+
+The separate component review found four additional failures. On
+`f160b5a3c`, the test-only change produced 35 passing and four failing unit
+tests: empty incompatible key widths and shared index descriptors returned
+`Ok(0)`, malformed stored decimal precision caused `attempt to subtract with
+overflow`, and an unknown nullable flag passed the replacement guard. The
+general verifier now checks each physical descriptor's width and claims every
+descriptor/tree page under one index-object owner map. A general mutation
+validates its existing targeted descriptor before creating a work file;
+ambiguous sections/flags are not normalized, and `Rows` validates the parsed
+schema before doing record arithmetic. The legacy read-only descriptor and
+CONFIG-family reader paths are unchanged. The synthetic checks exercise
+shared descriptor or root pages, valid optional sections, and byte-identical
+original and backup on a malformed stored definition.
+
+The final scoped Windows run passed 71 tests (39 unit, nine general-table,
+16 native-fixture, seven Windows) and all-target crate Clippy with warnings
+denied. No live SQL write, native program reopen, or new backend write
+admission is claimed.

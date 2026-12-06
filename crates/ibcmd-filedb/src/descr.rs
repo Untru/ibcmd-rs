@@ -393,6 +393,22 @@ fn read_metadata_chain(data: &[u8], start: u32, pager: &mut Pager<'_>) -> Result
 
 /// Reads the locale and every table description from the root object.
 pub(crate) fn read_tables(pager: &mut Pager<'_>) -> Result<(String, BTreeMap<String, Table>)> {
+    read_tables_checked(pager, &std::collections::BTreeSet::new())
+}
+
+/// General writes interpret existing descriptors; the read-only parser keeps
+/// its historical compatibility, but a targeted write must not lose meaning.
+pub(crate) fn check_mutation_definitions(
+    pager: &mut Pager<'_>,
+    names: &std::collections::BTreeSet<&str>,
+) -> Result<()> {
+    read_tables_checked(pager, names).map(|_| ())
+}
+
+fn read_tables_checked(
+    pager: &mut Pager<'_>,
+    mutation_names: &std::collections::BTreeSet<&str>,
+) -> Result<(String, BTreeMap<String, Table>)> {
     let root = Object::open(pager, 2)?;
     let data = root.read_all(pager)?;
     let head = read_metadata_chain(&data, 1, pager)?;
@@ -418,6 +434,12 @@ pub(crate) fn read_tables(pager: &mut Pager<'_>) -> Result<(String, BTreeMap<Str
         let text =
             String::from_utf8(text_bytes).map_err(|_| corrupt("Описание таблицы не в UTF-8"))?;
         let table = parse_table_checked(&text, &|| pager.check_read())?;
+        if mutation_names.contains(table.name.as_str()) {
+            if tables.contains_key(&table.name) {
+                return Err(corrupt("duplicate table definition in mutation target"));
+            }
+            require_known_replacement(&text, &|| pager.check_read())?;
+        }
         tables.insert(table.name.clone(), table);
     }
     Ok((locale, tables))
@@ -487,8 +509,8 @@ fn definition_text(table: &Table) -> String {
     )
 }
 
-fn require_known_replacement(text: &str) -> Result<()> {
-    let value = parse_braces_checked(text, &|| Ok(()))?;
+fn require_known_replacement(text: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let value = parse_braces_checked(text, check)?;
     let items = value
         .as_list()
         .ok_or_else(|| corrupt("table description is not a list"))?;
@@ -497,12 +519,34 @@ fn require_known_replacement(text: &str) -> Result<()> {
             "table description has an unknown header".into(),
         ));
     }
+    let mut seen = std::collections::BTreeSet::new();
     for part in items.iter().skip(2) {
+        check()?;
         let list = part
             .as_list()
             .ok_or_else(|| crate::Error::Refused("unclassified table description member".into()))?;
-        match list.first().and_then(Value::as_text) {
-            Some("Fields" | "Indexes" | "Files") => {}
+        let tag = list.first().and_then(Value::as_text);
+        if !seen.insert(tag) {
+            return Err(crate::Error::Refused(
+                "duplicate table description section".into(),
+            ));
+        }
+        match tag {
+            Some("Fields") => {
+                for field in &list[1..] {
+                    check()?;
+                    if !field.as_list().is_some_and(|parts| {
+                        parts.len() == 6
+                            && matches!(parts[2].as_text(), Some("0" | "1"))
+                            && matches!(parts[5].as_text(), Some("CI" | "CS"))
+                    }) {
+                        return Err(crate::Error::Refused(
+                            "unclassified field description flags".into(),
+                        ));
+                    }
+                }
+            }
+            Some("Indexes" | "Files") => {}
             Some("Recordlock") if list.len() == 2 && list[1].as_text() == Some("0") => {}
             _ => {
                 return Err(crate::Error::Refused(
@@ -510,6 +554,11 @@ fn require_known_replacement(text: &str) -> Result<()> {
                 ));
             }
         }
+    }
+    if !seen.contains(&Some("Fields")) || !seen.contains(&Some("Files")) {
+        return Err(crate::Error::Refused(
+            "missing table description section".into(),
+        ));
     }
     Ok(())
 }
@@ -554,6 +603,7 @@ pub(crate) fn change_tables(
                 require_known_replacement(
                     std::str::from_utf8(&text)
                         .map_err(|_| corrupt("table description is not UTF-8"))?,
+                    &|| pager.check_read(),
                 )?;
                 descriptions.push(definition_text(replacement).into_bytes());
             }
@@ -632,19 +682,43 @@ mod tests {
 
     #[test]
     fn replacing_a_definition_never_discards_unknown_description_state() {
-        require_known_replacement(CONFIG).unwrap();
+        require_known_replacement(CONFIG, &|| Ok(())).unwrap();
         assert!(
             require_known_replacement(
-                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Recordlock\",\"1\"")
+                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Recordlock\",\"1\""),
+                &|| Ok(())
             )
             .is_err()
         );
         assert!(
             require_known_replacement(
-                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Unknown\",\"opaque\"")
+                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Unknown\",\"opaque\""),
+                &|| Ok(())
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn mutating_known_definitions_refuses_unknown_flags_or_duplicate_sections() {
+        for valid in [
+            "{\"T\",0,{\"Fields\",{\"A\",\"B\",0,1,0,\"CS\"}},{\"Files\",1,2,0}}",
+            "{\"T\",0,{\"Fields\",{\"A\",\"B\",1,1,0,\"CS\"}},{\"Indexes\"},{\"Recordlock\",\"0\"},{\"Files\",1,2,0}}",
+        ] {
+            require_known_replacement(valid, &|| Ok(())).unwrap();
+        }
+        for invalid in [
+            CONFIG.replace("\"NVC\",0,128", "\"NVC\",2,128"),
+            CONFIG.replace("128,0,\"CI\"", "128,0,\"UNKNOWN\""),
+            CONFIG.replace("{\"Files\",6,7,8}", "{\"Files\",9,7,8},{\"Files\",6,7,8}"),
+        ] {
+            // Historical read path intentionally tolerates these spellings.
+            assert!(parse_table(&invalid).is_ok());
+            assert!(
+                require_known_replacement(&invalid, &|| Ok(())).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }
 
