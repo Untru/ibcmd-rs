@@ -50,6 +50,9 @@ publication SHALL recheck that identity before work and after the final caller
 check, without reopening the source or weakening existing recovery, identity
 or permission gates.
 
+Before reading a snapshot, the writer SHALL compare the locale and complete
+parsed table descriptions with its cached session metadata.
+
 #### Scenario: A File schema description changes field order
 
 - **WHEN** supported service columns are described in a different order

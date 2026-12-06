@@ -542,7 +542,14 @@ impl WriteSession {
                 return Err(Error::Refused(format!("В базе нет таблицы {name}")));
             }
         }
-        descr::check_mutation_definitions(&mut self.pager(&self.file)?, &names)
+        let (locale, tables) =
+            descr::check_mutation_definitions(&mut self.pager(&self.file)?, &names)?;
+        if locale != self.locale || tables != self.tables {
+            return Err(Error::Refused(
+                "The current table descriptions differ from the write session".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Rows of a configuration table, read through the locked descriptor.

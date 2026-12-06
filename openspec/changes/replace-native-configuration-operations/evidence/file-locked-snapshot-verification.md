@@ -152,3 +152,16 @@ exact base `6b614e1b` reproduced both errors; this increment does not change
 that file or claim the combined lint gate passed.
 The new increment makes no native reopen, Linux execution, full apply or
 complete integrated CI claim.
+
+### Review correction: complete session metadata comparison
+
+The writer now uses the parsed locale and complete table inventory returned by
+the existing descriptor validation. Table value equality includes ordered
+fields, index definitions and all physical object page addresses. A comparison
+with the cached session metadata is required before reading the snapshot.
+
+The new pure table-value test first failed to compile with E0369 because
+`Table` did not implement equality. After the correction, FileDB passed 73
+tests and the File snapshot integration suite passed all eight tests, including
+the ordinary reordered-service-column fixture. No additional file modification
+scenario was needed for this value-comparison test.
