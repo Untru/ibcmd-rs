@@ -134,7 +134,9 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
 /// unsigned root is what every 8.3.27 and 8.5 row of ERP УХ carries.
 pub fn root_row(facts: &ConfigurationFacts) -> Vec<u8> {
     serialize_row(&brace_list![
-        Brace::num(2),
+        Brace::num(i64::from(
+            ibcmd_restructure::configuration_service::CONFIGURATION_ROOT_FORMAT
+        )),
         Brace::uuid(&facts.uuid),
         Brace::atom(""),
     ])
@@ -154,14 +156,7 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
     // The format follows the compatibility, not the tuple: the configuration
     // 8.5.1.1529 saved in the `{76,...}` tuple at compatibility 8.3.27 stores
     // `{216,0,{80327,0}}` (`home_page/one_column_v85/input.cf`).
-    let format = match facts.compatibility {
-        compatibility if compatibility < 80500 => 216,
-        80501 => 217,
-        _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
-            facts.compatibility
-        ),
-    };
+    let format = version_storage_format(facts.compatibility)?;
     let mut record = vec![
         Brace::num(facts.compatibility as i64),
         Brace::num(facts.features.len() as i64),
@@ -173,10 +168,73 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
             .map(|uuid| brace_list![Brace::uuid(uuid)]),
     );
     Ok(serialize_row(&brace_list![brace_list![
-        Brace::num(format),
+        Brace::num(i64::from(format.code())),
         Brace::num(0),
         Brace::List(record),
     ]]))
+}
+
+/// The measured native service format follows compatibility, independently
+/// of the properties tuple shape. Shared by the writer and admission checks.
+pub fn version_storage_format(
+    compatibility: u32,
+) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersionFormat> {
+    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+    match compatibility {
+        compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
+        80501 => Ok(ConfigurationVersionFormat::V217),
+        _ => bail!(
+            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
+            compatibility
+        ),
+    }
+}
+
+/// Check the native service record against the same rule as its writer and
+/// the selected platform's feature registry.
+pub fn validate_service_version_plain(
+    bytes: &[u8],
+    compatibility: u32,
+    xml_version: &str,
+) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersion> {
+    use ibcmd_restructure::configuration_service::parse_version_plain;
+    let version = parse_version_plain(bytes)?;
+    anyhow::ensure!(
+        version.compatibility == compatibility,
+        "configuration version compatibility differs from its descriptor"
+    );
+    let written_format = version_storage_format(compatibility)?;
+    // The native Linux 8.5.1.1150 tiny.1CD fixture writes 216/80501 with
+    // no features. The writer's 217 choice is not an exclusive reader rule.
+    let native_legacy_85 = written_format
+        == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V217
+        && version.format
+            == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V216
+        && version.features.is_empty();
+    anyhow::ensure!(
+        version.format == written_format || native_legacy_85,
+        "configuration version format differs from its compatibility"
+    );
+    let format = match xml_version {
+        "2.20" => ibcmd_platform::XmlFormat::V2_20,
+        "2.21" => ibcmd_platform::XmlFormat::V2_21,
+        other => bail!("unsupported configuration service XML profile {other}"),
+    };
+    let platform = ibcmd_platform::for_xml_format(format)?;
+    anyhow::ensure!(
+        compatibility <= platform.compatibility_packed(),
+        "configuration version requires a newer platform"
+    );
+    for feature in &version.features {
+        anyhow::ensure!(
+            platform
+                .features()
+                .iter()
+                .any(|known| known.uuid().eq_ignore_ascii_case(feature)),
+            "configuration version has an unknown platform feature {feature}"
+        );
+    }
+    Ok(version)
 }
 
 /// `versions`: `{1,<count>,"",<uuid>,"<file>",<uuid>,...}` -- one generation
@@ -1484,6 +1542,58 @@ mod tests {
         assert_eq!(
             String::from_utf8(versions).unwrap(),
             "\u{feff}{1,6,\"\",00000000-0000-0000-0000-000000000001,\"a.0\",00000000-0000-0000-0000-000000000002,\"b\",00000000-0000-0000-0000-000000000003,\"root\",00000000-0000-0000-0000-000000000004,\"version\",00000000-0000-0000-0000-000000000005,\"versions\",00000000-0000-0000-0000-000000000006}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_version_tests {
+    use super::*;
+    #[test]
+    fn service_reader_and_writer_share_compatibility_and_feature_rules() {
+        for (compatibility, xml) in [
+            (80324, "2.20"),
+            (80327, "2.20"),
+            (80327, "2.21"),
+            (80501, "2.21"),
+        ] {
+            let facts = ConfigurationFacts {
+                uuid: String::new(),
+                compatibility,
+                shape: ConfigurationShape::V76,
+                features: vec![],
+            };
+            let bytes = version_row(&facts).unwrap();
+            assert!(validate_service_version_plain(&bytes, compatibility, xml).is_ok());
+            assert!(validate_service_version_plain(&bytes, compatibility + 1, xml).is_err());
+            assert!(validate_service_version_plain(&bytes, compatibility, "unknown").is_err());
+        }
+        let palette = ibcmd_platform::feature_uuid(ibcmd_platform::FEATURE_PALETTE_COLORS).unwrap();
+        let facts = ConfigurationFacts {
+            uuid: String::new(),
+            compatibility: 80501,
+            shape: ConfigurationShape::V76,
+            features: vec![palette],
+        };
+        let bytes = version_row(&facts).unwrap();
+        assert!(validate_service_version_plain(&bytes, 80501, "2.21").is_ok());
+        assert!(validate_service_version_plain(&bytes, 80501, "2.20").is_err());
+        let wrong_feature = String::from_utf8(bytes)
+            .unwrap()
+            .replace(palette, super::super::brace::NIL_UUID);
+        assert!(validate_service_version_plain(wrong_feature.as_bytes(), 80501, "2.21").is_err());
+        assert!(validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod native_legacy_version_tests {
+    /// Native Linux 8.5.1.1150, tracked file-infobase/tiny.1CD.gz. Its
+    /// descriptor compatibility is 80501 but its no-feature version is 216.
+    #[test]
+    fn native_linux_tiny_85_accepts_216_at_80501_without_features() {
+        assert!(
+            super::validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok()
         );
     }
 }

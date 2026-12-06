@@ -32,6 +32,8 @@ ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
 ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
+# Portable service-record validation shared by all backend planners.
+ibcmd-restructure = { path = "../ibcmd-restructure" }
 # The database clients.
 ibcmd-sql = { path = "../ibcmd-sql" }
 serde = { version = "1.0", features = ["derive"] }
@@ -41,11 +43,6 @@ sha2 = "0.10"
 # client and its features are `ibcmd-sql`'s.
 tiberius = { version = "0.13", default-features = false }
 uuid = { version = "1.19", features = ["v4"] }
-
-[dev-dependencies]
-# The objects an extension adopts (`restructure::tests_s1`) and the brace
-# trees of the shared restructuring fixtures (`tests/support`).
-ibcmd-restructure = { path = "../ibcmd-restructure" }
 
 [lints.rust]
 unsafe_code = "forbid"

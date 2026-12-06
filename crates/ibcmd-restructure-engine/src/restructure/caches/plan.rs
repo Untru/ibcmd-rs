@@ -29,14 +29,7 @@ use crate::restructure::caches::xdto_types::{
 
 /// The names of the cache rows (`Params` `FileName`).
 pub mod rows {
-    pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
-    pub const NAMES_TABLES: &str = "a07b62f0-1f01-484a-93d9-d42764cedac0.si";
-    pub const OWNER_MAP: &str = "42ed49cc-765d-4314-bc2d-af425af7bf13.si";
-    pub const SYNONYMS: &str = "facbfffe-feb2-4d30-8930-a557b185e5c4.si";
-    pub const TYPE_SETS: &str = "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si";
-    pub const HELP_PROPS: &str = "c4629235-4823-4320-b8b5-1d08f4c6d612.si";
-    pub const XDTO: &str = "ea13a2c9-0c2f-40fa-b855-710387e3271d.si";
-    pub const REGISTRY: &str = crate::restructure::caches::registry::REGISTRY_ROW;
+    pub use ibcmd_restructure::service_cache::rows::*;
 }
 
 /// One rewritten cache row.
