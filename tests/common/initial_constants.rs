@@ -147,7 +147,7 @@ pub fn append(
             OPTION_BASE + index as u128,
         );
         xml = xml.replace("Constant.CovFlag", "Constant.GeneratedFlag");
-        let common = "<xr:Object>Constant.GeneratedText</xr:Object><xr:Object>Constant.GeneratedFlag</xr:Object>";
+        let common = "<xr:Object>Constant.GeneratedText</xr:Object><xr:Object>DefinedType.GeneratedBool</xr:Object><xr:Object>Constant.GeneratedFlag</xr:Object>";
         let content = if mixed {
             format!("{common}<xr:Object>Catalog.CovTemplate</xr:Object>")
         } else {

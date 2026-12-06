@@ -10,6 +10,8 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/constants.rs"]
+mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]

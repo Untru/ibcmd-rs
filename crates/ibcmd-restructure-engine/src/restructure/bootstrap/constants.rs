@@ -164,10 +164,10 @@ pub(super) fn append_tables(
         let field = names
             .number_of(&item.uuid, CONSTANT_VALUE_KIND)
             .context("constant value field missing")?;
-        let types = crate::restructure::entry::pattern_types(&item.pattern, refs)?;
+        let types = physical_types(item, refs)?;
         let relation = ibcmd_restructure::initial::constant(number, field, types)?;
-        // The closed first-generation schema contains no prior application
-        // entries. Match its current C/D/Enum insertion contract.
+        // Preserve the current ordinary first planner's C/D/Enum insertion
+        // contract, including existing ConfigChngR placement.
         schema.insert_rebuilt(relation.schema_entry);
         tables.push(relation.records.definition().clone());
         rows.push(relation.records);
@@ -176,12 +176,28 @@ pub(super) fn append_tables(
 }
 
 pub(super) fn boolean_store(constant: &Constant, refs: &RefTables) -> Result<bool> {
-    let types = crate::restructure::entry::pattern_types(&constant.pattern, refs)?;
+    let types = physical_types(constant, refs)?;
     let field = ibcmd_restructure::schema::FieldEntry::new("Value", false, types);
     let columns = ibcmd_restructure::schema::field_columns(&field)?;
     Ok(
         matches!(columns.as_slice(),[column] if column.sql_type==ibcmd_restructure::schema::SqlType::Boolean),
     )
+}
+
+fn physical_types(
+    constant: &Constant,
+    refs: &RefTables,
+) -> Result<Vec<ibcmd_restructure::schema::TypeEntry>> {
+    let pattern = constant
+        .pattern
+        .as_list()
+        .context("constant has no type pattern")?;
+    let (_, items) = pattern
+        .split_first()
+        .context("constant type pattern is empty")?;
+    let effective = refs.expand(items)?;
+    ibcmd_restructure::initial::validate_constant_pattern_items(&effective)?;
+    crate::restructure::entry::pattern_types(&constant.pattern, refs)
 }
 
 pub(super) fn append_caches(

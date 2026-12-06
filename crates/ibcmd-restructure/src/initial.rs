@@ -30,6 +30,30 @@ pub fn postgres_zero_decimal(text: &str, scale: u32) -> bool {
     }
 }
 
+/// The measured singleton seed domain is stricter than the general physical
+/// field lowerer. In particular an unqualified BinaryData pattern and a
+/// ValueStorage pattern can both lower to VarBinaryMax, but only the latter
+/// was measured to contain the Undefined ValueStorage record. Check the
+/// effective domain (after declared-type expansion) before lowering it.
+pub fn validate_constant_pattern_items(items: &[&crate::brace::Brace]) -> Result<()> {
+    ensure!(
+        !items.is_empty(),
+        "constant effective type pattern is empty"
+    );
+    for item in items {
+        let tag = item
+            .as_list()
+            .and_then(|fields| fields.first())
+            .and_then(crate::brace::Brace::as_str)
+            .context("constant effective type has no tag")?;
+        ensure!(
+            matches!(tag, "B" | "S" | "N" | "D" | "#"),
+            "unmeasured initial constant type {tag} (BinaryData is not ValueStorage)"
+        );
+    }
+    Ok(())
+}
+
 /// Convert RFC UUID octets into the platform's reference storage order.
 /// This representation is identical in the File, PostgreSQL and MSSQL
 /// enumeration row observations.
@@ -460,6 +484,51 @@ mod tests {
         assert!(enumeration(0, &[]).is_err());
         assert!(enumeration(54, &[[0; 16]]).is_err());
         assert!(enumeration(54, &[first, first]).is_err());
+    }
+
+    #[test]
+    fn constant_singleton_refuses_key_and_discriminator_substitution() {
+        use crate::schema::TypeEntry;
+        let types = vec![
+            TypeEntry::new("E", 0, 0, "", 0),
+            TypeEntry::new("L", 0, 0, "", 0),
+        ];
+        let generated = constant(53, 54, types.clone()).unwrap();
+        let group = &generated.records;
+        assert_eq!(
+            group.rows(),
+            [vec![
+                InitialValue::UndefinedType,
+                InitialValue::Boolean(false),
+                InitialValue::ConstantRecordKey
+            ]]
+        );
+        assert_eq!(
+            group
+                .columns()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_Fld54_TYPE", "_Fld54_L", "_RecordKey"]
+        );
+        let mut swapped = group.rows()[0].clone();
+        swapped.swap(0, 2);
+        assert!(InitialTableRows::new(group.definition(), vec![swapped]).is_err());
+        assert!(
+            InitialTableRows::new(
+                group.definition(),
+                vec![group.rows()[0].clone(), group.rows()[0].clone()]
+            )
+            .is_err()
+        );
+        let mut changed = group.definition().clone();
+        changed.indexes[0].unique = false;
+        assert!(group.validate(&changed).is_err());
+        assert!(constant(53, 55, types).is_err());
+        assert!(postgres_zero_decimal("0.00", 2));
+        for invalid in ["0", "0.0", "0.000", "0.01", "-0.00", "NaN", "000.00"] {
+            assert!(!postgres_zero_decimal(invalid, 2), "{invalid}");
+        }
     }
 
     #[test]
