@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
-    common::{Header, validate_registry_identity},
+    common::{Header, style_item_uses_modern_palette, validate_registry_identity},
     compile_descriptor,
     export::{ExportContext, decode_object, object_names, write_document},
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
@@ -60,6 +60,7 @@ pub(super) fn verify(
         return Ok(HashMap::new());
     }
     let anchor = PathBuf::from("ibcmd-closed-static-registry-descriptors");
+    let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
     let xml = write_document(
         &decode_object("Configuration", root, context)?,
         &context.version,
@@ -125,6 +126,13 @@ pub(super) fn verify(
                     "PaletteColor requires its measured 8.5 descriptor profile"
                 );
             }
+            if family == StaticRegistryKind::StyleItem && style_item_uses_modern_palette(properties)
+            {
+                ensure!(
+                    shape == ibcmd_metadata_model::metadata_model::root::ConfigurationShape::V76,
+                    "palette StyleItem requires its measured modern stored configuration shape"
+                );
+            }
             let identities = object_names(kind, &tree)?;
             ensure!(
                 identities.uuid == *object
@@ -171,7 +179,6 @@ pub(super) fn verify(
             });
         }
     }
-    let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidate_count)?;

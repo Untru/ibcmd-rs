@@ -32,6 +32,13 @@ pub fn index_of(name: &str) -> Option<u8> {
         .find_map(|(candidate, index)| (candidate == &name).then_some(*index))
 }
 
+/// Recognize a canonical XML spelling of the measured modern palette, not
+/// a similarly named web or style colour.
+pub fn index_of_spelling(value: &str) -> Option<u8> {
+    const XML_PREFIX: &str = "pal:";
+    index_of(value.strip_prefix(XML_PREFIX)?)
+}
+
 /// The revision-four colour record shared by the form and spreadsheet writers.
 pub fn encode_native_record(name: &str) -> Option<String> {
     let index = index_of(name)?;
@@ -45,6 +52,8 @@ mod tests {
     #[test]
     fn native_violet_index_has_a_bidirectional_palette_identity() {
         assert_eq!(index_of("Violet"), Some(8));
+        assert_eq!(index_of_spelling("pal:Violet"), Some(8));
+        assert_eq!(index_of_spelling("web:Violet"), None);
         assert_eq!(by_index(8), Some("Violet"));
         assert_eq!(
             encode_native_record("Violet").as_deref(),

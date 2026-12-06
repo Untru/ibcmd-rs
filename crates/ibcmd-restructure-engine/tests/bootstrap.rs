@@ -385,6 +385,57 @@ fn static_registry_refuses_unrepresented_fields_assets_names_and_references() {
 }
 
 #[test]
+fn static_registry_palette_style_requires_measured_modern_stored_shape() {
+    let (legacy, legacy_owners) =
+        source_with_static_registry(BootstrapProfile::Platform83, false, Some(1), true, true);
+    let (modern, modern_owners) =
+        source_with_static_registry(BootstrapProfile::Platform85, false, Some(1), true, true);
+    let palette = modern_owners
+        .iter()
+        .find(|owner| owner.kind == "StyleItem" && owner.name == "CovPaletteViolet")
+        .unwrap();
+    let old = legacy_owners
+        .iter()
+        .find(|owner| owner.kind == "StyleItem" && owner.name == "CovTemplate")
+        .unwrap();
+    let plain = String::from_utf8(inflate(&modern.staged_rows[&palette.uuid]).unwrap()).unwrap();
+    fn contains_tuple(
+        tree: &ibcmd_restructure::brace::Brace,
+        target: &ibcmd_restructure::brace::Brace,
+    ) -> bool {
+        tree == target
+            || tree
+                .as_list()
+                .is_some_and(|items| items.iter().any(|item| contains_tuple(item, target)))
+    }
+    let tree = ibcmd_restructure::brace::parse_row_strict(plain.as_bytes()).unwrap();
+    let palette_tuple = ibcmd_restructure::brace::parse_row_strict(b"{4,4,{8},5}").unwrap();
+    assert!(contains_tuple(&tree, &palette_tuple));
+    let modified = plain.replace(&palette.uuid, &old.uuid).replace(
+        &format!("\"{}\"", palette.name),
+        &format!("\"{}\"", old.name),
+    );
+    let mut mismatched = legacy.clone();
+    mismatched
+        .staged_rows
+        .insert(old.uuid.clone(), deflate(modified.as_bytes()).unwrap());
+    plan(&modern, &options()).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&legacy, &options).unwrap();
+        let result = plan(&mismatched, &options);
+        assert!(
+            result.is_err(),
+            "legacy stored shape accepted modern palette payload on {profile:?}"
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("palette StyleItem requires"));
+    }
+}
+
+#[test]
 fn localized_nondefault_module_and_root_flags_match_both_native_references() {
     for (profile, expected) in [
         (

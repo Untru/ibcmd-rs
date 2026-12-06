@@ -19,6 +19,13 @@ logical names/identities, no unrepresented children or generated types,
 and exact complete decoded/re-encoded AST equality. Refuse unmeasured
 auxiliary assets before building registry or physical allocations.
 
+The measured native 8.5 palette colour value is already a revision-four
+tuple, so a generic colour compiler can retain it unchanged even while
+reconstructing a legacy root. First static publication additionally admits
+palette StyleItem values only with the actual modern stored Configuration
+shape. A legacy shape cannot acquire such an unmeasured modern value merely
+by selecting platform 8.5; ordinary XML/export codecs are unchanged.
+
 Add only the measured zero-flag record for each static owner. Preserve
 native root traversal and first-use registry class order even when Catalog
 and Document owners are interleaved. Reuse the existing physical and SI

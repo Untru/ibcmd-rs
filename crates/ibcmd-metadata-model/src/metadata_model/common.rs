@@ -872,6 +872,15 @@ pub struct StyleItem {
     pub value: StyleItemValue,
 }
 
+/// A canonical StyleItem descriptor value using the measured 8.5 palette
+/// vocabulary. This fact is used by first publication's shape admission;
+/// source compilation and export behavior remain unchanged.
+pub fn style_item_uses_modern_palette(properties: &Element) -> bool {
+    properties.child("Value").is_some_and(|value| {
+        ibcmd_1c_vocab::palette::index_of_spelling(value.text.trim()).is_some()
+    })
+}
+
 impl StyleItem {
     pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
         let p = object.properties()?;

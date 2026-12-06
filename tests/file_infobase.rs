@@ -806,6 +806,22 @@ fn own_file_first_apply_publishes_static_registry_cohort_on_both_profiles() {
                 .unwrap()
                 .configuration;
             drop(session);
+            let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+            let mut table_names = stored
+                .tables()
+                .map(|table| table.name.clone())
+                .collect::<Vec<_>>();
+            table_names.sort();
+            let application = table_names
+                .iter()
+                .filter(|name| name.starts_with("_Reference") || name.starts_with("_Document"))
+                .collect::<Vec<_>>();
+            assert_eq!(application.len(), 2);
+            for name in application {
+                assert!(stored.rows(name).unwrap().is_empty());
+                assert_eq!(stored.verify_table_indexes(name).unwrap(), 0);
+            }
+            drop(stored);
             assert!(snapshot.staged.is_empty());
             let row = |name: &str| {
                 snapshot
@@ -834,11 +850,12 @@ fn own_file_first_apply_publishes_static_registry_cohort_on_both_profiles() {
             assert_eq!(payloads.len(), 16); // fifteen other SI plus DBNames
             static_registry_source::assert_registry(&tree, &registry, &owners);
             if mixed {
-                let (before_payloads, before_schema) = control.as_ref().unwrap();
+                let (before_payloads, before_schema, before_tables) = control.as_ref().unwrap();
                 assert_eq!(&payloads, before_payloads);
                 assert_eq!(&snapshot.published_schema, before_schema);
+                assert_eq!(&table_names, before_tables);
             } else {
-                control = Some((payloads, snapshot.published_schema));
+                control = Some((payloads, snapshot.published_schema, table_names));
             }
             let active_export = dir.join("active");
             ok(&run_without_platform(&[
@@ -850,6 +867,26 @@ fn own_file_first_apply_publishes_static_registry_cohort_on_both_profiles() {
                 active_export.clone().into_os_string(),
             ]));
             assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
+            for owner in &owners {
+                use ibcmd_metadata_model::metadata_model::{
+                    index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
+                    xml::MetadataXml,
+                };
+                let folder = ROOT_COLLECTIONS
+                    .iter()
+                    .chain(NESTED_COLLECTIONS)
+                    .find_map(|(folder, kind)| (*kind == owner.kind).then_some(*folder))
+                    .unwrap();
+                let path = active_export
+                    .join(folder)
+                    .join(format!("{}.xml", owner.name));
+                let bytes = fs::read(&path).unwrap();
+                let model = MetadataXml::parse(&bytes).unwrap();
+                assert_eq!(
+                    model.object().unwrap().attr("uuid"),
+                    Some(owner.uuid.as_str())
+                );
+            }
             let active = fs::read(db.join("1Cv8.1CD")).unwrap();
             ok(&run_without_platform(&args));
             assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
