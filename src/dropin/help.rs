@@ -331,6 +331,11 @@ pub fn infobase_help(program: &str) -> String {
                 --db
                     Выгрузить конфигурацию базы данных
 
+                --extension=<name> | -e <name>
+                    Сохранить допущенное активное локальное расширение в CFE.
+                    Подготовленная или незавершённая стадия отклоняется;
+                    существующий CFE не заменяется, база не меняется.
+
                 <path>
                     путь к файлу конфигурации
 
@@ -450,7 +455,7 @@ pub fn infobase_help(program: &str) -> String {
         параметры export --file, --archive; --base и --sync с --extension
         параметр import --out; --extension у import files и config load
         параметр apply --sqlcmd для основной конфигурации
-        параметр save --extension
+        сохранение подготовленного или незавершённого расширения
         общие параметры --pid, --remote
         режимы {modes}
 

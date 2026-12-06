@@ -259,7 +259,7 @@ const IMPORT_FILES_OPTIONS: &[OptSpec] = &[
 ];
 
 /// `config save [--db] [--extension=<name>] <path>`: the native options (the
-/// issue's syntax, Untru/ibcmd-rs#352); `--extension` is refused by name.
+/// issue's syntax, Untru/ibcmd-rs#352); settled named extensions save as CFE.
 const SAVE_OPTIONS: &[OptSpec] = &[
     flag(Opt::Db, &["db"], None),
     valued(Opt::Extension, &["extension"], Some('e')),
@@ -1528,6 +1528,10 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
 /// The main local configuration only. Refuse any selector whose semantics
 /// would switch the target to an unimplemented remote or managed route.
 fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
+    local_read(scan, false)
+}
+
+fn local_read(scan: &Scan, named_save: bool) -> Result<Common, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
@@ -1562,6 +1566,9 @@ fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
         Opt::ClntNotifData,
         Opt::WebsocketData,
     ] {
+        if named_save && opt == Opt::Extension {
+            continue;
+        }
         if let Some(spelled) = scan.spelled(opt) {
             return Err(Refusal::UnsupportedOption {
                 option: spelled.to_string(),
@@ -1585,7 +1592,7 @@ fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
             }
         }
     }
-    if let Some(extra) = scan.arguments.first() {
+    if !named_save && let Some(extra) = scan.arguments.first() {
         return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
     }
     common(scan)
@@ -1603,13 +1610,17 @@ fn parse_save(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if let Some(name) = scan.value(Opt::Extension) {
+        if name.trim().is_empty() {
+            return Err(Refusal::InvalidValue {
+                option: "--extension".into(),
+                value: name.into(),
+            });
+        }
+        local_read(scan, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -3233,14 +3244,28 @@ mod tests {
         for option in [vec!["--extension=E"], vec!["-e", "E"]] {
             let mut list = vec!["config", "save", "--db-name=b"];
             list.extend(option.iter().copied());
-            list.push("out.cf");
-            assert_eq!(
-                parse(&list),
-                Err(Refusal::UnsupportedOption {
-                    option: option[0].split('=').next().unwrap().to_string(),
-                    command: "infobase config save".to_string(),
-                }),
-                "{option:?}"
+            list.push("out.cfe");
+            let Invocation::Save(request) = parse(&list).unwrap() else {
+                panic!("expected named save")
+            };
+            assert_eq!(request.common.extension.as_deref(), Some("E"));
+        }
+        for option in [
+            "--user=admin",
+            "--remote=localhost",
+            "--sqlcmd=unused",
+            "--report=out.cfe",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "save",
+                    "--db-name=b",
+                    "--extension=E",
+                    option,
+                    "out.cfe"
+                ])
+                .is_err()
             );
         }
         assert_eq!(

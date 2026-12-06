@@ -1,0 +1,145 @@
+//! Exact active File CAS capture on one held read descriptor.
+use super::{
+    ActiveArchive, CasPart, Version, read_archive, require_no_dynamic, require_settled_schema,
+    selected_digest,
+};
+use crate::{mssql_dump::cas::CasHash, mssql_extensions::inventory::NativeRegistryEntry};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_filedb::{Cell, FileDb};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub(super) fn capture(
+    path: &Path,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<ActiveArchive> {
+    let mut db = FileDb::open_source(path, || {
+        crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+    })?;
+    for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
+        ensure!(
+            db.config_headers(table)?.is_empty(),
+            "prepared configuration or extension stage must be resolved first"
+        );
+    }
+    for table in ["_EXTENSIONSRESTRUCT", "_EXTENSIONSRESTRUCTNGS"] {
+        ensure!(
+            db.rows(table)?.is_empty(),
+            "unclassified extension restructuring state"
+        );
+    }
+    for table in ["CONFIG", "PARAMS"] {
+        for row in db.config_headers(table)? {
+            require_no_dynamic(&row.file_name)?;
+        }
+    }
+    let schema = db
+        .table("SCHEMASTORAGE")
+        .context("missing active SchemaStorage")?;
+    ensure!(
+        schema.fields.iter().map(|f| f.name.as_str()).eq([
+            "SCHEMAID",
+            "STATUS",
+            "CURRENTSCHEMA",
+            "NEWGENCREATED",
+            "NEWGENDROPPED"
+        ]),
+        "unclassified File schema layout"
+    );
+    let state = db.rows("SCHEMASTORAGE")?;
+    let [row] = state.as_slice() else {
+        bail!("unclassified File schema generation count");
+    };
+    let [
+        Cell::Number(id),
+        Cell::Number(status),
+        Cell::Binary(current),
+        Cell::Binary(created),
+        Cell::Binary(dropped),
+    ] = row.as_slice()
+    else {
+        bail!("unclassified File schema generation");
+    };
+    let published = db.rows("DBSCHEMA")?;
+    let [published] = published.as_slice() else {
+        bail!("missing published File schema");
+    };
+    let [Cell::Binary(published)] = published.as_slice() else {
+        bail!("unclassified published File schema");
+    };
+    require_settled_schema(
+        id.parse()?,
+        status.parse()?,
+        current,
+        created,
+        dropped,
+        published,
+    )?;
+    let mut entries = Vec::new();
+    for row in db.extension_registry_inventory_source()? {
+        crate::cancel::check()?;
+        entries.try_reserve(1)?;
+        entries.push(NativeRegistryEntry::from_fields(
+            row.physical_id,
+            row.name,
+            i64::from(row.order),
+            i64::from(row.purpose),
+            i64::from(row.scope),
+            row.used_in_distributed_infobase,
+            &row.zipped_info,
+        )?);
+    }
+    let root = selected_digest(&entries, name)?;
+    let headers = db.config_headers("CONFIGCAS")?;
+    read_archive(root, requested, |hashes| {
+        let names = hashes
+            .iter()
+            .map(|hash| hash.to_hex())
+            .collect::<BTreeSet<_>>();
+        let mut expected = BTreeMap::new();
+        for row in &headers {
+            crate::cancel::check()?;
+            let folded = row.file_name.to_ascii_lowercase();
+            if names.contains(&folded) {
+                ensure!(
+                    row.file_name == folded,
+                    "ambiguous selected File CAS spelling"
+                );
+                ensure!(
+                    expected
+                        .insert(
+                            (row.file_name.clone(), row.part_no),
+                            (row.data_size, row.attributes)
+                        )
+                        .is_none(),
+                    "duplicate physical File CAS part"
+                );
+            }
+        }
+        let mut found = BTreeMap::<CasHash, Vec<CasPart>>::new();
+        for row in db.config_rows_named("CONFIGCAS", &names)? {
+            crate::cancel::check()?;
+            ensure!(
+                expected.remove(&(row.file_name.clone(), row.part_no))
+                    == Some((row.data_size, row.attributes)),
+                "File CAS payload differs from held physical census"
+            );
+            let parts = found
+                .entry(CasHash::parse_hex(&row.file_name)?)
+                .or_default();
+            parts.try_reserve(1)?;
+            parts.push(CasPart {
+                name: row.file_name,
+                part: row.part_no,
+                total: row.data_size,
+                attributes: row.attributes,
+                bytes: row.binary,
+            });
+        }
+        ensure!(expected.is_empty(), "incomplete selected File CAS census");
+        Ok(found)
+    })
+}
