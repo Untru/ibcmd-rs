@@ -1,5 +1,27 @@
 ## ADDED Requirements
 
+### Requirement: Activate a measured ordinary existing local extension
+
+The ordinary named apply SHALL bind the complete existing local registry and
+active and prepared content-addressed graph to the measured nonstructural
+source overlay and physical preimage. Publication SHALL be atomic, change
+only measured selected lifecycle records, and preserve all unrelated rows
+and peer preparations without changing security or tenant state.
+
+#### Scenario: Selected ordinary stage
+
+- **GIVEN** an existing settled local extension with a complete verified ordinary module or root Version preparation
+- **WHEN** its measured exclusive own apply is executed on an admitted storage profile
+- **THEN** consume only the selected stage and publish its verified immutable CAS and registry postimage
+- **AND** unrelated peers, application and schema state remain unchanged
+- **AND** an exact repeat without another selected stage is a no-op.
+
+#### Scenario: Unrepresented or stale transition
+
+- **WHEN** the selected stage/active graph, identity, envelope epoch, lifecycle effect or physical preimage is incomplete, unmeasured or changed
+- **THEN** the plan refuses before publication or rolls back its private transaction
+- **AND** uncertain commit completion is reported as such.
+
 ### Requirement: Atomic existing local extension stage
 
 The own complete directory import and compatible named CFE load SHALL stage

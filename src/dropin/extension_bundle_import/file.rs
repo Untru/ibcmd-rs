@@ -12,8 +12,25 @@ fn file_check() -> ibcmd_filedb::Result<()> {
     crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
 }
 
+fn prepared_row(row: &ConfigRow) -> activation::PreparedRow<'_> {
+    activation::PreparedRow {
+        name: &row.file_name,
+        part: row.part_no,
+        attributes: row.attributes,
+        total: row.data_size,
+        bytes: &row.binary,
+    }
+}
+
 fn settled(db: &mut WriteSession) -> Result<()> {
+    settled_state(db, false)
+}
+
+fn settled_state(db: &mut WriteSession, allow_prepared_extension: bool) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
+        if allow_prepared_extension && table == "CONFIGCASSAVE" {
+            continue;
+        }
         ensure!(
             db.config_headers(table)?.is_empty(),
             "prepared configuration/extension stage must be resolved first"
@@ -84,6 +101,217 @@ fn settled(db: &mut WriteSession) -> Result<()> {
         dropped,
         published,
     )
+}
+
+pub(super) fn apply_existing(
+    path: &Path,
+    name: &str,
+    version: Version,
+    temporary: Option<&Path>,
+) -> Result<activation::Report> {
+    use crate::mssql_extensions::update::{
+        file_registry_update_epoch, plan_existing_content_publication,
+        require_existing_content_preimage, require_registry_epoch,
+    };
+    let mut db = ibcmd_filedb::open_for_write_source(path, file_check)?;
+    let snapshot = db.snapshot()?;
+    db.validate_table_layouts(&[
+        "CONFIG",
+        "CONFIGSAVE",
+        "CONFIGCAS",
+        "CONFIGCASSAVE",
+        "PARAMS",
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+        "SCHEMASTORAGE",
+        "DBSCHEMA",
+    ])?;
+    settled_state(&mut db, true)?;
+    let registry = db.extension_registry_write_snapshot()?;
+    let native = registry
+        .entries
+        .iter()
+        .map(|row| {
+            file_check()?;
+            let r = &row.entry;
+            let epoch = file_registry_update_epoch(row.row_version, registry.record_counter)?;
+            require_registry_epoch(&r.zipped_info, epoch.prior_stamp)?;
+            Ok(NativeRegistryEntry::from_fields(
+                r.physical_id,
+                r.name.clone(),
+                i64::from(r.order),
+                i64::from(r.purpose),
+                i64::from(r.scope),
+                r.used_in_distributed_infobase,
+                &r.zipped_info,
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inventory = local_stage_members(&native)?;
+    let headers = db.config_headers("CONFIGCAS")?;
+    let mut census = super::physical_census::Census::default();
+    for header in &headers {
+        census.add(
+            true,
+            &header.file_name,
+            header.part_no,
+            header.data_size,
+            header.attributes,
+            None,
+        )?;
+    }
+    census.finish()?;
+    let mut members = Vec::new();
+    members.try_reserve_exact(inventory.len())?;
+    for (name, physical_id, root) in inventory {
+        let active = graph(&mut db, &headers, cas_digest(root)?)?;
+        members.push(Member {
+            name,
+            physical_id,
+            active,
+        });
+    }
+    let member = members
+        .iter()
+        .find(|m| m.name == name)
+        .context("named existing extension missing")?;
+    let row = registry
+        .entries
+        .iter()
+        .find(|r| r.entry.physical_id == member.physical_id)
+        .context("selected registry preimage missing")?;
+    let epoch = file_registry_update_epoch(row.row_version, registry.record_counter)?;
+    require_existing_content_preimage(
+        &row.entry.zipped_info,
+        epoch.prior_stamp,
+        sha1::Sha1::digest(&member.active.rows["configinfo"]).into(),
+        &activation::identity_version(&member.active)?,
+    )?;
+    let base =
+        crate::mssql_dump::extension::file_active_extension_base_provider_for_write(&mut db)?;
+    let prepared = db.config_rows("CONFIGCASSAVE")?;
+    let selected = activation::prepare(
+        name,
+        version,
+        members,
+        prepared.iter().map(prepared_row),
+        base,
+        "storage:file-configcas",
+        temporary,
+    )?;
+    ensure!(
+        db.snapshot()? == snapshot,
+        "File held extension source changed"
+    );
+    let Some(selected) = selected else {
+        return Ok(activation::Report::no_op(name));
+    };
+    let remaining = prepared
+        .iter()
+        .filter(|row| !selected.physical_names.contains(&row.file_name))
+        .cloned()
+        .collect::<Vec<_>>();
+    ensure!(
+        prepared.len().checked_sub(remaining.len()) == Some(selected.physical_names.len()),
+        "selected prepared physical census changed"
+    );
+    if !selected.changed() {
+        let reports = db.mutate_at_snapshot_guarded(
+            &snapshot,
+            &[Mutation::Config {
+                table: "CONFIGCASSAVE",
+                rows: &remaining,
+            }],
+            |_| file_check(),
+        )?;
+        ensure!(
+            reports.len() == 1
+                && reports[0].rows_before == prepared.len()
+                && reports[0].rows_after == remaining.len(),
+            "File cleanup was published but completion receipt differs; recovery backup retained"
+        );
+        return Ok(activation::Report::published(
+            name,
+            false,
+            selected.physical_names.len(),
+            0,
+            Some(reports[0].backup.clone()),
+        ));
+    }
+    let mut cas = db.config_rows("CONFIGCAS")?;
+    let missing = activation::missing_cas(&selected, cas.iter().map(prepared_row))?;
+    let missing_count = missing.len();
+    let cas_before = cas.len();
+    let now = Timestamp::now_local()?;
+    cas.try_reserve_exact(missing_count)?;
+    for (hash, bytes) in missing {
+        cas.push(ConfigRow {
+            file_name: hash,
+            part_no: 0,
+            creation: now,
+            modified: now,
+            attributes: 0,
+            data_size: u64::try_from(bytes.len())?,
+            binary: bytes,
+        });
+    }
+    let row = registry
+        .entries
+        .iter()
+        .find(|r| r.entry.physical_id == selected.id)
+        .context("selected File registry row missing")?;
+    let epoch = file_registry_update_epoch(row.row_version, registry.record_counter)?;
+    let after = plan_existing_content_publication(
+        &row.entry.zipped_info,
+        epoch.prior_stamp,
+        selected.old_digest,
+        selected.new_digest,
+        &selected.old_version,
+        &selected.new_version,
+    )?;
+    let counter = registry
+        .record_counter
+        .checked_add(1)
+        .context("File registry epoch exhausted")?;
+    let registry_count = registry.entries.len();
+    let rows = registry.replace_selected_content(selected.id, after, now, epoch.new_row_version)?;
+    let reports = db.mutate_existing_extension_at_snapshot_guarded(
+        &snapshot,
+        (missing_count != 0).then_some(cas.as_slice()),
+        &remaining,
+        &rows,
+        counter,
+        |_| file_check(),
+    )?;
+    let expected = if missing_count == 0 {
+        vec![
+            (prepared.len(), remaining.len()),
+            (registry_count, registry_count),
+        ]
+    } else {
+        vec![
+            (cas_before, cas.len()),
+            (prepared.len(), remaining.len()),
+            (registry_count, registry_count),
+        ]
+    };
+    ensure!(
+        reports
+            .iter()
+            .map(|r| (r.rows_before, r.rows_after))
+            .eq(expected),
+        "File extension activation was published but completion receipts differ; recovery backup retained"
+    );
+    let backup = reports.last().expect("registry receipt").backup.clone();
+    Ok(activation::Report::published(
+        name,
+        true,
+        selected.physical_names.len(),
+        missing_count,
+        Some(backup),
+    ))
 }
 
 fn graph(db: &mut WriteSession, headers: &[ConfigRow], root: CasHash) -> Result<Archive> {

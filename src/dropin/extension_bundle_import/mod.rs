@@ -1,4 +1,5 @@
 //! Existing local extension staging, never registration or activation.
+pub(super) mod activation;
 mod file;
 mod mssql;
 mod physical_census;

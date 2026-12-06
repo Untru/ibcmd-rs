@@ -315,6 +315,292 @@ fn existing_file_bundle_and_named_cfe_stage_atomically() {
 }
 
 #[test]
+fn existing_file_ordinary_activation_consumes_only_selected_stage() {
+    let _export = crate::test_scratch::extension_export_lock();
+    for version in [Version::V2_20, Version::V2_21] {
+        let Some(original) = fixture(version) else {
+            continue;
+        };
+        let (scratch, db) = setup(&original, "extension-ordinary-apply");
+        let engine = ibcmd_cancel::engine();
+        let bundle = scratch.join("bundle");
+        crate::file_extension_export::export_all(&db, &bundle, Some(version)).unwrap();
+        let mut names = fs::read_dir(&bundle)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut chosen = FileDb::open(&db)
+            .unwrap()
+            .extension_registry_inventory()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                crate::mssql_extensions::decode_extension_zipped_info(&entry.zipped_info)
+                    .is_ok_and(|info| info.active)
+            })
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>();
+        chosen.sort();
+        assert!(chosen.len() >= 2, "retained active peer fixture census");
+        let name = &chosen[0];
+        for name in &chosen[..2] {
+            edit(&bundle.join(name), version);
+        }
+        let stage = super::file::stage(
+            &db,
+            &mut Input::Bundle(SourceBundle::open(&bundle).unwrap()),
+            Some(&scratch),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(stage.changed, chosen[..2]);
+        let (registry, raw_registry, prior_cas, prior_stage, protected, schema) = {
+            let mut reader = FileDb::open(&db).unwrap();
+            (
+                reader.extension_registry_inventory().unwrap(),
+                reader.rows("_EXTENSIONSINFO").unwrap(),
+                reader.config_rows("CONFIGCAS").unwrap(),
+                reader.config_rows("CONFIGCASSAVE").unwrap(),
+                ["CONFIG", "CONFIGSAVE", "PARAMS"]
+                    .map(|table| (table, reader.config_rows(table).unwrap())),
+                [
+                    "DBSCHEMA",
+                    "SCHEMASTORAGE",
+                    "_EXTENSIONSINFONGS",
+                    "_EXTENSIONSRESTRUCT",
+                    "_EXTENSIONSRESTRUCTNGS",
+                ]
+                .map(|table| (table, reader.rows(table).unwrap())),
+            )
+        };
+        let selected = registry.iter().find(|entry| &entry.name == name).unwrap();
+        let prefix = extension_namespace_prefix(selected.physical_id);
+        let selected_root = stage.rows[&format!("{prefix}__configinfo")].clone();
+        let old_file = fs::read(&db).unwrap();
+        let old_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        let (expected_epoch, prior_counter) = {
+            let mut locked = ibcmd_filedb::open_for_write(&db).unwrap();
+            let state = locked.extension_registry_write_snapshot().unwrap();
+            let row = state
+                .entries
+                .iter()
+                .find(|row| row.entry.physical_id == selected.physical_id)
+                .unwrap();
+            (
+                crate::mssql_extensions::update::file_registry_update_epoch(
+                    row.row_version,
+                    state.record_counter,
+                )
+                .unwrap(),
+                state.record_counter,
+            )
+        };
+        let platform = if version == Version::V2_20 {
+            "8.3.27.2214"
+        } else {
+            "8.5.1.1529"
+        };
+        let args = [
+            "config",
+            "apply",
+            "--dynamic=disable",
+            &format!("--extension={name}"),
+            &format!("--platform={platform}"),
+            &format!("--db-path={}", db.display()),
+        ];
+        let parsed = crate::dropin::parse::parse_infobase(
+            &args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let crate::dropin::parse::Invocation::Apply(request) = parsed else {
+            panic!("not apply")
+        };
+        drop(engine);
+        let mut protected_report_request = request.clone();
+        let protected_report = scratch.join("inside-database-report.json");
+        protected_report_request.common.report = Some(protected_report.clone());
+        assert_ne!(
+            super::super::extension::run_apply(&protected_report_request),
+            0
+        );
+        assert!(!protected_report.exists());
+        assert_eq!(fs::read(&db).unwrap(), old_file);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            old_backup
+        );
+        // Real malformed stage on a disposable copy: refuse before publishing
+        // the selected graph, retain both original and existing backup.
+        {
+            let (_invalid_scratch, invalid_db) = setup(&old_file, "extension-invalid-stage");
+            let mut bad = prior_stage.clone();
+            let row = bad
+                .iter_mut()
+                .find(|row| row.file_name == format!("{prefix}__configinfo"))
+                .unwrap();
+            row.binary.clear();
+            row.data_size = 0;
+            ibcmd_filedb::open_for_write(&invalid_db)
+                .unwrap()
+                .replace("CONFIGCASSAVE", &bad)
+                .unwrap();
+            let invalid_before = fs::read(&invalid_db).unwrap();
+            let invalid_backup = fs::read(ibcmd_filedb::backup_file(&invalid_db)).unwrap();
+            let mut invalid_request = request.clone();
+            invalid_request.common.db_path = Some(invalid_db.clone());
+            assert_ne!(super::super::extension::run_apply(&invalid_request), 0);
+            assert_eq!(fs::read(&invalid_db).unwrap(), invalid_before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&invalid_db)).unwrap(),
+                invalid_backup
+            );
+        }
+        let result = super::super::extension::run_apply(&request);
+        if result != 0 {
+            assert_eq!(fs::read(&db).unwrap(), old_file);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+                old_backup
+            );
+        }
+        assert_eq!(
+            result, 0,
+            "{version:?} own ordinary File apply should not require cluster or native executable"
+        );
+        let mut after = FileDb::open(&db).unwrap();
+        let rows = after.config_rows("CONFIGCASSAVE").unwrap();
+        assert_eq!(
+            rows,
+            prior_stage
+                .iter()
+                .filter(|r| !r.file_name.starts_with(&format!("{prefix}__")))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.file_name.starts_with(&format!("{prefix}__")))
+        );
+        assert!(!rows.is_empty(), "peer stage retained");
+        let after_registry = after.extension_registry_inventory().unwrap();
+        for (table, before) in protected {
+            assert_eq!(after.config_rows(table).unwrap(), before);
+        }
+        for (table, before) in schema {
+            assert_eq!(after.rows(table).unwrap(), before);
+        }
+        let active_cas = after.config_rows("CONFIGCAS").unwrap();
+        assert_eq!(&active_cas[..prior_cas.len()], prior_cas.as_slice());
+        let expected_new = prior_stage
+            .iter()
+            .filter(|row| row.file_name.starts_with(&format!("{prefix}__")))
+            .map(|row| {
+                (
+                    format!("{:x}", sha1::Sha1::digest(&row.binary)),
+                    row.binary.as_slice(),
+                )
+            })
+            .filter(|(hash, _)| !prior_cas.iter().any(|row| row.file_name == *hash))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            active_cas[prior_cas.len()..]
+                .iter()
+                .map(|row| (row.file_name.clone(), row.binary.as_slice()))
+                .collect::<BTreeMap<_, _>>(),
+            expected_new
+        );
+        assert_eq!(after.verify_index("CONFIGCAS").unwrap(), active_cas.len());
+        assert_eq!(after.verify_index("CONFIGCASSAVE").unwrap(), rows.len());
+        let actual_raw = after.rows("_EXTENSIONSINFO").unwrap();
+        for before in &raw_registry {
+            let actual = actual_raw.iter().find(|row| row[0] == before[0]).unwrap();
+            if before[0] != ibcmd_filedb::Cell::Binary(selected.physical_id.to_vec()) {
+                assert_eq!(actual, before);
+            } else {
+                for (i, (a, b)) in actual.iter().zip(before).enumerate() {
+                    if ![3, 6, 9].contains(&i) {
+                        assert_eq!(a, b);
+                    }
+                }
+                assert_ne!(
+                    actual[3],
+                    ibcmd_filedb::Cell::DateTime(ibcmd_filedb::Timestamp([0; 7]))
+                );
+                assert_eq!(
+                    actual[9],
+                    ibcmd_filedb::Cell::RowVersion(expected_epoch.new_row_version)
+                );
+            }
+        }
+        for peer in &registry {
+            let actual = after_registry
+                .iter()
+                .find(|entry| entry.physical_id == peer.physical_id)
+                .unwrap();
+            if peer.physical_id != selected.physical_id {
+                assert_eq!(actual, peer);
+            }
+        }
+        let decoded = after_registry
+            .iter()
+            .map(|actual| {
+                crate::mssql_extensions::inventory::NativeRegistryEntry::from_fields(
+                    actual.physical_id,
+                    actual.name.clone(),
+                    i64::from(actual.order),
+                    i64::from(actual.purpose),
+                    i64::from(actual.scope),
+                    actual.used_in_distributed_infobase,
+                    &actual.zipped_info,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let actual = crate::mssql_extensions::inventory::local_stage_members(&decoded)
+            .unwrap()
+            .into_iter()
+            .find(|(_, id, _)| id == &selected.physical_id)
+            .unwrap();
+        let expected: [u8; 20] = sha1::Sha1::digest(&selected_root).into();
+        assert_eq!(actual.2, expected);
+        drop(after);
+        {
+            let mut locked = ibcmd_filedb::open_for_write(&db).unwrap();
+            assert_eq!(
+                locked
+                    .extension_registry_write_snapshot()
+                    .unwrap()
+                    .record_counter,
+                prior_counter + 1
+            );
+        }
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), old_file);
+        let published = fs::read(&db).unwrap();
+        assert_eq!(super::super::extension::run_apply(&request), 0);
+        assert_eq!(fs::read(&db).unwrap(), published);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), old_file);
+        let mut peer_request = request.clone();
+        peer_request.common.extension = Some(chosen[1].clone());
+        assert_eq!(super::super::extension::run_apply(&peer_request), 0);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), published);
+        let mut reader = FileDb::open(&db).unwrap();
+        assert!(reader.config_rows("CONFIGCASSAVE").unwrap().is_empty());
+        drop(reader);
+        let _engine = ibcmd_cancel::engine();
+        let output = scratch.join("published");
+        crate::file_extension_export::export_all(&db, &output, Some(version)).unwrap();
+        for name in &names {
+            prove_tree(&bundle.join(name), &output.join(name)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn complete_source_census_and_bound_copy_reject_changed_or_unowned_paths() {
     let _engine = ibcmd_cancel::engine();
     let scratch = TestScratch::new("extension-source-census");
