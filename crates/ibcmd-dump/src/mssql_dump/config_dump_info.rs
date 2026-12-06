@@ -717,7 +717,8 @@ pub(super) fn unlisted_entries<'a>(
         .collect())
 }
 
-pub(super) fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+#[doc(hidden)]
+pub fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
     let origin = VersionsBlobOrigin::MssqlConfigTable;
     let versions = without_unstored_nil_versions(parse_versions_blob(blob, origin)?, names);
     validate_versions_inventory(&versions, names, origin)
@@ -733,6 +734,19 @@ pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -
     let versions = without_unstored_nil_versions(versions, names);
     validate_versions_inventory(&versions, names, origin)?;
     Ok(generation)
+}
+
+/// Ordinary selected staging must not flatten dynamic or unfinished storage,
+/// even when such service entries are omitted by the export inventory model.
+#[doc(hidden)]
+pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    super::config_save::refuse_unfinished_operation(names.iter().map(String::as_str))?;
+    anyhow::ensure!(
+        names.iter().all(|name| !is_dynamic_update_entry(name)
+            && !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_SERVICE_NAME)),
+        "selected import needs the complete ordinary Config inventory"
+    );
+    validate_effective_inventory(blob, names)
 }
 
 fn validate_versions_inventory(

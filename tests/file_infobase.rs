@@ -9,6 +9,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/selected_postgres.rs"]
+mod selected_postgres;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase")
 }
@@ -173,6 +176,365 @@ fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<
         command.env("IBCMD_RS_CONFIG", config);
     }
     command.output().expect("run platform-free ibcmd-rs")
+}
+
+#[test]
+fn own_portable_import_files_stages_only_existing_module_on_both_profiles() {
+    const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const UUID: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("selected-module");
+        let source = dir.join("source");
+        let template = fixtures().join(if modern {
+            "tiny-source"
+        } else {
+            "empty-xml-8.3.27"
+        });
+        for (relative, bytes) in files(&template) {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        if !modern {
+            let path = source.join("Configuration.xml");
+            let root = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                root.replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                ),
+            )
+            .unwrap();
+            let owner = fs::read_to_string(fixtures().join("tiny-source").join(OWNER)).unwrap();
+            fs::create_dir_all(source.join(BODY).parent().unwrap()).unwrap();
+            fs::write(
+                source.join(OWNER),
+                owner
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    ),
+            )
+            .unwrap();
+            fs::copy(fixtures().join("tiny-source").join(BODY), source.join(BODY)).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.clone().into_os_string(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ]));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let before_rows = stored.config_rows("CONFIG").unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(stored);
+        let postgres_preimage = {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)
+                .unwrap()
+                .configuration
+        };
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let sparse = dir.join("sparse");
+        fs::create_dir_all(sparse.join(BODY).parent().unwrap()).unwrap();
+        let original_owner = fs::read_to_string(source.join(OWNER)).unwrap();
+        let changed_owner = original_owner.replace(
+            "<Comment/>",
+            "<Comment>unselected descriptor edit</Comment>",
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        let mut body = fs::read(source.join(BODY)).unwrap();
+        body.extend_from_slice(b"\r\n// selected import\r\n");
+        fs::write(sparse.join(BODY), &body).unwrap();
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(&sparse);
+        let args = vec![
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            base,
+            "--partial".into(),
+            BODY.into(),
+        ];
+        // A source owner with the wrong identity cannot stage a body into an
+        // unrelated existing Config row, even with verification disabled.
+        let wrong_owner = changed_owner.replace(UUID, "6d1c2a0e-1cd0-4f00-9a00-000000000002");
+        fs::write(sparse.join(OWNER), wrong_owner).unwrap();
+        let old_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        let mut unchecked = args.clone();
+        unchecked.insert(unchecked.len() - 1, "--no-check".into());
+        assert!(!run_without_platform(&unchecked).status.success());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            old_backup
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        ok(&run_without_platform(&args));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        let staged = stored.config_rows("CONFIGSAVE").unwrap();
+        let actual: std::collections::BTreeSet<_> =
+            staged.iter().map(|row| row.file_name.as_str()).collect();
+        let module_body = format!("{UUID}.0");
+        assert_eq!(
+            actual,
+            [UUID, module_body.as_str(), "root", "version", "versions"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            staged.iter().find(|r| r.file_name == UUID).unwrap().binary,
+            before_rows
+                .iter()
+                .find(|r| r.file_name == UUID)
+                .unwrap()
+                .binary
+        );
+        let active_entries = before_rows
+            .iter()
+            .map(|row| (row.file_name.clone(), row.binary.clone()))
+            .collect::<Vec<_>>();
+        let mut effective = active_entries.iter().cloned().collect::<BTreeMap<_, _>>();
+        effective.extend(
+            staged
+                .iter()
+                .map(|row| (row.file_name.clone(), row.binary.clone())),
+        );
+        let old_versions = ibcmd_dump::mssql_dump::stored_config_versions(&active_entries).unwrap();
+        let new_versions = ibcmd_dump::mssql_dump::stored_config_versions(
+            &effective.into_iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(old_versions.len(), new_versions.len());
+        for (name, generation) in old_versions {
+            if name == UUID || name == module_body {
+                assert_ne!(generation, new_versions[&name]);
+            } else {
+                assert_eq!(generation, new_versions[&name]);
+            }
+        }
+        drop(stored);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        exercise_postgres_selected(platform, &sparse, BODY, postgres_preimage, &staged);
+        let exported = dir.join("export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            exported.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(exported.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+        assert!(
+            !fs::read_to_string(exported.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+        assert!(!run_without_platform(&args).status.success());
+        let mut missing = args.clone();
+        *missing.last_mut().unwrap() = "CommonModules/Absent/Ext/Module.bsl".into();
+        ok(&run_without_platform(&missing));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+
+        // A listed measured descriptor expands to the bodies in its source
+        // directory. Start from the same active configuration, not the
+        // occupied stage, and verify the two selected files are reproduced.
+        let second = dir.join("descriptor-base");
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("1Cv8.1CD"), &before).unwrap();
+        let mut descriptor = args.clone();
+        descriptor[4] = db_path(&second);
+        *descriptor.last_mut().unwrap() = OWNER.into();
+        ok(&run_without_platform(&descriptor));
+        let mut stored = ibcmd_filedb::FileDb::open(&second).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        assert_eq!(
+            stored
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .iter()
+                .map(|r| r.file_name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            actual.into_iter().map(str::to_owned).collect()
+        );
+        drop(stored);
+        let descriptor_export = dir.join("descriptor-export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&second),
+            platform_arg,
+            descriptor_export.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(descriptor_export.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        assert!(
+            fs::read_to_string(descriptor_export.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+    }
+}
+
+fn exercise_postgres_selected(
+    platform: &str,
+    sparse: &Path,
+    body: &str,
+    preimage: ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    file_stage: &[ibcmd_filedb::ConfigRow],
+) {
+    use selected_postgres::Case;
+    for case in [
+        Case::Complete,
+        Case::UncountedNativeTail,
+        Case::InvalidInventory,
+        Case::NilGeneration,
+        Case::SignedRoot,
+        Case::InvalidRelation,
+        Case::Occupied,
+        Case::WrongCopiedCount,
+        Case::WrongPostimage,
+        Case::RolledBackCommit,
+    ] {
+        let (address, worker) = selected_postgres::start(preimage.clone(), case);
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(sparse);
+        let output = run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            "--dbms=PostgreSQL".into(),
+            format!("--db-server={address}").into(),
+            "--db-name=synthetic_selected".into(),
+            "--db-user=synthetic".into(),
+            "--db-pwd=synthetic".into(),
+            format!("--platform={platform}").into(),
+            base,
+            "--partial".into(),
+            body.into(),
+        ]);
+        if matches!(case, Case::Complete | Case::UncountedNativeTail) {
+            ok(&output);
+        } else {
+            assert!(!output.status.success(), "{case:?} unexpectedly succeeded");
+        }
+        let receipt = worker.join().unwrap();
+        assert!(receipt.queries.iter().all(|query| {
+            [
+                "SELECT",
+                "BEGIN",
+                "LOCK TABLE",
+                "SET LOCAL",
+                "COPY public.\"configsave\"",
+                "COMMIT",
+                "ROLLBACK",
+            ]
+            .iter()
+            .any(|prefix| query.starts_with(prefix))
+        }));
+        match case {
+            Case::InvalidRelation => {
+                assert_eq!(receipt.queries.len(), 1);
+                assert!(receipt.copied.is_empty());
+            }
+            Case::Occupied | Case::InvalidInventory | Case::NilGeneration | Case::SignedRoot => {
+                assert!(receipt.copied.is_empty());
+                assert_eq!(receipt.queries.last().map(String::as_str), Some("ROLLBACK"));
+            }
+            _ => {
+                assert_eq!(receipt.copied.len(), file_stage.len());
+                for pg in receipt.copied {
+                    let file = file_stage
+                        .iter()
+                        .find(|row| row.file_name == pg.name && row.part_no == pg.part)
+                        .expect("unexpected selected PostgreSQL row");
+                    if pg.name != "versions" {
+                        assert_eq!(pg.bytes, file.binary);
+                        assert_eq!(pg.data_size, file.data_size);
+                    } else if case == Case::UncountedNativeTail {
+                        assert_eq!(
+                            selected_postgres::versions_count(&pg.bytes) + 1,
+                            selected_postgres::versions_count(&file.binary)
+                        );
+                    }
+                    assert_eq!(pg.attributes, file.attributes);
+                }
+                assert_eq!(
+                    receipt.queries.last().map(String::as_str),
+                    Some(
+                        if matches!(
+                            case,
+                            Case::Complete | Case::UncountedNativeTail | Case::RolledBackCommit
+                        ) {
+                            "COMMIT"
+                        } else {
+                            "ROLLBACK"
+                        }
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn postgres_import_files_all_missing_partial_never_connects() {
+    let root = scratch("postgres-selected-noop");
+    let mut base = std::ffi::OsString::from("--base-dir=");
+    base.push(&root.0);
+    // No PostgreSQL service is needed to report a missing selection.
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        "files".into(),
+        "--dbms=PostgreSQL".into(),
+        "--db-server=127.0.0.1:1".into(),
+        "--db-name=synthetic_noop".into(),
+        base,
+        "--partial".into(),
+        "CommonModules/Absent/Ext/Module.bsl".into(),
+    ]));
 }
 
 fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {

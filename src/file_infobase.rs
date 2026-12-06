@@ -13,7 +13,10 @@
 //!   rows as `cf load` loads it onto a `.cf` (`crate::load`), so every object
 //!   the tree left alone keeps the target's bytes.
 //!
-//! The staged state is exported and compared with the tree before anything is
+//! Selected import files builds only the listed existing module/owner delta
+//! through `selected`, using held source bytes and an ordinary snapshot.
+//!
+//! The full staged state is exported and compared with the tree before anything is
 //! written (unless `--no-verify`), and `ibcmd-filedb` writes `CONFIGSAVE` in a
 //! locked copy of the data file, keeping the original as a backup.
 
@@ -28,6 +31,9 @@ use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImpo
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
+mod selected;
+pub(crate) use selected::import_postgres as import_selected_postgres;
+
 /// A stored row longer than this is written as several parts, each carrying
 /// the whole row's size, as the platform splits it (10 000 000 bytes,
 /// measured on 8.5.1.1150 file infobases).
@@ -37,6 +43,9 @@ pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
 ) -> Result<InfobaseConfigImportReport> {
+    if args.native_files.is_some() {
+        return selected::import(config, args);
+    }
     let data_file = config
         .file_infobase
         .as_deref()
@@ -106,7 +115,7 @@ pub(crate) fn import_source(
 /// The `CONFIGSAVE` stage of an import, built over the target's `CONFIG`
 /// rows and checked before anything is written.
 pub(crate) struct Stage {
-    /// The rows to write, parts split, `deleted` last.
+    /// The rows to write, parts split, `deleted` last when present.
     pub(crate) rows: Vec<ConfigRow>,
     base_free: bool,
     reason: String,

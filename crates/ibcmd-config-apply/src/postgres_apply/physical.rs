@@ -601,6 +601,47 @@ fn row_csv(row: &StoredRow) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Append an already validated set to a caller-owned empty stage. The
+/// physical writer admits no other target or destructive operation here.
+pub(super) fn copy_selected_stage(connection: &mut PgConnection, rows: &[StoredRow]) -> Result<()> {
+    for row in rows {
+        timestamp(&row.creation)?;
+        timestamp(&row.modified)?;
+        i64::try_from(row.data_size)?;
+        i32::try_from(row.part)?;
+    }
+    copy_config_rows(connection, &qualified("configsave")?, rows.iter())
+}
+
+fn copy_config_rows<'a>(
+    connection: &mut PgConnection,
+    relation: &str,
+    rows: impl Iterator<Item = &'a StoredRow>,
+) -> Result<()> {
+    crate::cancel::check()?;
+    let command = format!(
+        "COPY {relation} (filename,creation,modified,attributes,datasize,binarydata,partno) FROM STDIN WITH (FORMAT csv)"
+    );
+    let marker = connection
+        .transaction_marker()
+        .context("missing PostgreSQL transaction")?;
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "inactive PostgreSQL COPY publication"
+    );
+    connection.copy_in(
+        &command,
+        rows.map(|row| row_csv(row).expect("prevalidated physical row can be encoded")),
+    )?;
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction)
+            && connection.transaction_marker() == Some(marker),
+        "PostgreSQL COPY publication was not confirmed"
+    );
+    crate::cancel::check()?;
+    Ok(())
+}
+
 pub(super) struct RowDelta<'a> {
     pub removed: Vec<&'a StoredRow>,
     pub inserted: Vec<&'a StoredRow>,
@@ -707,25 +748,7 @@ pub(super) fn write(
         if changed.inserted.is_empty() {
             continue;
         }
-        let command = format!(
-            "COPY {} (filename,creation,modified,attributes,datasize,binarydata,partno) FROM STDIN WITH (FORMAT csv)",
-            relation
-        );
-        let marker = connection
-            .transaction_marker()
-            .context("missing PostgreSQL transaction")?;
-        connection.copy_in(
-            &command,
-            changed
-                .inserted
-                .iter()
-                .map(|row| row_csv(row).expect("prevalidated physical row can be encoded")),
-        )?;
-        ensure!(
-            connection.transaction_status() == Some(TransactionStatus::InTransaction)
-                && connection.transaction_marker() == Some(marker),
-            "PostgreSQL COPY publication was not confirmed"
-        );
+        copy_config_rows(connection, &relation, changed.inserted.into_iter())?;
     }
     if source.published_schema != snapshot.published_schema {
         write_command(

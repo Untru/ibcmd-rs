@@ -154,6 +154,14 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
     Ok(result)
 }
 
+/// Same descriptor-owned physical preimages for ordinary selected staging.
+/// Its source planner checks native map dialect independently of apply.
+pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_physical(session)?;
+    result.configuration.validate_selected_storage()?;
+    Ok(result)
+}
+
 /// Reset discards a complete prepared stage, rather than applying it. Its
 /// semantic admission is separate from apply (notably a same-generation
 /// ordinary stage may be discarded). The whole descriptor and all physical

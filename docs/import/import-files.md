@@ -96,6 +96,43 @@ file (the platform removes `.0`, `.1`, `.3`; ibcmd-rs names them).
   metadata file the directory lacks (the platform loads such a body; ibcmd-rs
   needs the descriptor to compile it), `--archive` and `--extension` are
   refused.
+
+### File and PostgreSQL infobases (#881)
+
+The ordinary existing-file route stages a delta directly on the locked Config
+rows. A selected existing registered module body re-saves its unchanged owner
+and writes the selected body plus `root`, `version`, `versions`; an existing
+CommonModule descriptor can also be selected, in which case the native file
+selection includes its present body. The compiler's selected output is
+compared with held source bytes using the staged-state exporter before
+publication. It does not create a full target XML tree, apply the stage or
+modify Config. `--no-check` does not disable this publication guard.
+
+An occupied stage, signed root or unclassified/dynamic active inventory, new owner/body,
+deletion or unsupported selected descriptor/asset is refused without touching
+the source database or its previous backup. An all-missing `--partial`
+selection remains a no-op before the connection. The synthetic ordinary File
+test exercises both 8.3.27.2214 and 8.5.1.1529 with own create/import/apply,
+sparse stage, read-back export and exact active-row/backup comparisons, without
+installed platform tools. This is not yet general selected-object coverage.
+
+The same sparse planner serves PostgreSQL. It obtains one held ordinary
+physical snapshot, admits only existing local core relations, compares their
+catalog identities under locks and verifies the ordinary schema before
+inserting into an empty ConfigSave. COPY count, exact staged row headers and
+payloads, the complete preserved service preimage, source custody and COMMIT
+receipt are checked; the command never deletes an occupied ConfigSave or
+executes apply. No existing MSSQL route is widened.
+
+The no-platform public CLI test exercises PostgreSQL using a synthetic
+loopback endpoint with the same tiny active Config and service preimages as
+the own File cases on both profiles. It verifies successful selected staging,
+nonordinary relation refusal before locks, occupied-stage refusal, incomplete
+COPY acknowledgment, incorrect staged postimage, and COMMIT acknowledged as
+ROLLBACK. A native-style uncounted versions tail is accepted and preserved;
+malformed inventory, nil generation or an unmodeled signed root is refused.
+These are protocol/physical tests, not a live PostgreSQL parity run.
+See [the exact local evidence](selected-portable-evidence-20261206.md).
 ## SQL twins, 2026-11-24
 
 The public CLI on master `54b796f6` failed to import a changed common form

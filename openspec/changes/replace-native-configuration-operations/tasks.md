@@ -94,6 +94,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7g (#880). Publish changes of existing ordinary modules on File and
   PostgreSQL with exact held snapshots and retained application records.
   Complete existing native database compatibility and real SQL acceptance.
+- [ ] 7h (#881). Stage selected existing module files on File and PostgreSQL
+  without full-tree reconstruction, preserving unselected rows; complete
+  other selected-owner families and live SQL acceptance separately.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
