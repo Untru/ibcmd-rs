@@ -1,9 +1,10 @@
 //! Existing local extension staging, never registration or activation.
+pub(super) mod activation;
 mod file;
 mod mssql;
 mod physical_census;
 mod postgres;
-mod source;
+pub(super) mod source;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -57,14 +58,25 @@ fn copy_rows(rows: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8
 }
 
 #[derive(Debug)]
-struct Archive {
-    rows: BTreeMap<String, Vec<u8>>,
-    manifest: CasManifest,
-    version: Version,
+pub(super) struct Archive {
+    pub(super) rows: BTreeMap<String, Vec<u8>>,
+    pub(super) manifest: CasManifest,
+    pub(super) version: Version,
 }
 
 impl Archive {
     fn admit(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
+        Self::admit_requested(entries, None)
+    }
+
+    /// A standalone diagnostic may use a specified XML dialect with an
+    /// older readable container compatibility. This is graph validation,
+    /// not extension staging; active persistence still uses the exact
+    /// manifest-to-dialect mapping in `admit`.
+    pub(super) fn admit_requested(
+        entries: impl IntoIterator<Item = (String, Vec<u8>)>,
+        requested: Option<Version>,
+    ) -> Result<Self> {
         let mut rows = BTreeMap::new();
         let mut folded = BTreeSet::new();
         for (name, packed) in entries {
@@ -82,10 +94,20 @@ impl Archive {
         }
         let root = rows.get("configinfo").context("missing CFE configinfo")?;
         let manifest = CasManifest::decode_source(root)?;
-        let version = match manifest.identity().storage_format {
-            Layout::SOURCE_8327_FORMAT => Version::V2_20,
-            Layout::SOURCE_851529_FORMAT => Version::V2_21,
-            _ => anyhow::bail!("unclassified CFE storage profile"),
+        let version = match requested {
+            Some(version @ Version::V2_20) => {
+                ensure!(
+                    manifest.identity().storage_format != Layout::SOURCE_851529_FORMAT,
+                    "CFE compatibility exceeds the requested XML profile"
+                );
+                version
+            }
+            Some(version @ Version::V2_21) => version,
+            None => match manifest.identity().storage_format {
+                Layout::SOURCE_8327_FORMAT => Version::V2_20,
+                Layout::SOURCE_851529_FORMAT => Version::V2_21,
+                _ => anyhow::bail!("unclassified CFE storage profile"),
+            },
         };
         ensure!(
             !manifest.identity().configuration_id.is_nil(),

@@ -163,6 +163,67 @@ pub(crate) fn require_registry_epoch(
     validated_preimage(current, previous_epoch).map(|_| ())
 }
 
+/// Measured ordinary existing-content publication. Retain the complete
+/// captured envelope, apart from its active content identity, prior physical
+/// epoch, and separately encoded source Version. No property transition.
+pub(crate) fn plan_existing_content_publication(
+    current: &[u8],
+    previous_epoch: [u8; 8],
+    old_digest: [u8; L::DIGEST_BYTES],
+    new_digest: [u8; L::DIGEST_BYTES],
+    old_version: &str,
+    new_version: &str,
+) -> anyhow::Result<Vec<u8>> {
+    require_existing_content_preimage(current, previous_epoch, old_digest, old_version)?;
+    let before = decode_display_envelope(current)?;
+    anyhow::ensure!(
+        new_digest != [0; L::DIGEST_BYTES] && old_digest != new_digest,
+        "existing extension publication new digest differs from admitted transition"
+    );
+    let mut bytes = current.to_vec();
+    bytes[L::MAGIC.len()..L::PREFIX_BYTES].copy_from_slice(&new_digest);
+    bytes[epoch_range()].copy_from_slice(&previous_epoch);
+    if old_version != new_version {
+        bytes = super::replace_extension_registry_version(&bytes, new_version)?;
+    }
+    let after = decode_display_envelope(&bytes)?;
+    let mut expected = before;
+    expected.digest = new_digest;
+    expected.version = new_version.to_owned();
+    anyhow::ensure!(
+        after == expected,
+        "extension publication changed unrelated envelope state"
+    );
+    Ok(bytes)
+}
+
+pub(crate) fn require_existing_content_preimage(
+    current: &[u8],
+    previous_epoch: [u8; 8],
+    digest: [u8; L::DIGEST_BYTES],
+    version: &str,
+) -> anyhow::Result<()> {
+    let before = validated_preimage(current, previous_epoch)?;
+    anyhow::ensure!(
+        before.active,
+        "inactive extension publication is not independently measured"
+    );
+    anyhow::ensure!(
+        before.digest == digest,
+        "ordinary existing extension content identity differs from held registry"
+    );
+    anyhow::ensure!(
+        before.version == version,
+        "ordinary existing extension Version differs from held registry"
+    );
+    anyhow::ensure!(
+        before.security_profile_name.is_empty()
+            && current.get(L::PREFIX_BYTES + L::SECURITY_PROFILE) == Some(&L::EMPTY_STRING_MARKER),
+        "unmeasured existing extension publication envelope"
+    );
+    Ok(())
+}
+
 fn encode_security_profile(profile: &str) -> Result<Vec<u8>, RegistryUpdateError> {
     if profile.chars().any(char::is_control) {
         return Err(RegistryUpdateError::InvalidProfile);
@@ -240,6 +301,71 @@ mod tests {
             .chunks_exact(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn ordinary_content_transition_matches_retained_native_registry_witnesses() {
+        for (snapshot, before, after) in [
+            (
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
+                ),
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
+                ),
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
+                ),
+            ),
+            (
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-851150/registry-snapshot.json"
+                ),
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-851150/registry-before.hex"
+                ),
+                include_str!(
+                    "../../tests/fixtures/native-evidence/extension-apply-851150/registry-applied.hex"
+                ),
+            ),
+        ] {
+            let previous: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+            let previous: [u8; 8] = previous["version"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| u8::try_from(n.as_u64().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let before = decode(before.trim());
+            let after = decode(after.trim());
+            let old = decode_display_envelope(&before).unwrap();
+            let new = decode_display_envelope(&after).unwrap();
+            assert_eq!(
+                plan_existing_content_publication(
+                    &before,
+                    previous,
+                    old.digest,
+                    new.digest,
+                    &old.version,
+                    &new.version
+                )
+                .unwrap(),
+                after
+            );
+            assert!(
+                plan_existing_content_publication(
+                    &before,
+                    previous,
+                    new.digest,
+                    new.digest,
+                    &old.version,
+                    &new.version
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

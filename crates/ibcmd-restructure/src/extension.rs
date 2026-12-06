@@ -125,6 +125,89 @@ pub fn allocate_extension_names(
     Ok((target, system))
 }
 
+/// Allocate a new physical extension namespace from the complete retained
+/// DBNames census. Existing mappings (including retired ones) are not reused;
+/// multiple kinds of one genuinely new identity retain the measured rule.
+pub fn allocate_new_extension_names(
+    main: &DbNames,
+    system: &DbNames,
+    other: &[DbNames],
+    steps: &[NameStep],
+) -> Result<(DbNames, DbNames)> {
+    let mut requested = BTreeSet::new();
+    for step in steps {
+        if let NameStep::Allocate(request) = step {
+            let id = uuid::Uuid::parse_str(&request.uuid)
+                .context("invalid fresh extension allocation identity")?;
+            anyhow::ensure!(!id.is_nil(), "nil fresh extension allocation identity");
+            requested.insert(request.uuid.to_ascii_lowercase());
+        }
+    }
+    anyhow::ensure!(
+        !requested.is_empty(),
+        "fresh extension namespace requires a new mapping"
+    );
+    let mut headers = Vec::new();
+    headers.try_reserve_exact(
+        other
+            .len()
+            .checked_add(2)
+            .context("DBNames ledger count overflow")?,
+    )?;
+    for names in [main, system].into_iter().chain(other.iter()) {
+        headers.push(names.max);
+        let mut identities = BTreeSet::new();
+        let mut physical = BTreeSet::new();
+        for entry in &names.entries {
+            anyhow::ensure!(
+                is_uuid(&entry.uuid)
+                    && !entry.kind.is_empty()
+                    && entry
+                        .kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid retained DBNames mapping identity"
+            );
+            let uuid = uuid::Uuid::parse_str(&entry.uuid)?;
+            let kind = entry.kind.to_ascii_lowercase();
+            // Nil denotes an anonymous service mapping rather than an owned
+            // allocation identity. It cannot be requested for new names.
+            anyhow::ensure!(
+                uuid.is_nil() || identities.insert((uuid, kind.clone())),
+                "ambiguous retained DBNames identity: {}:{}",
+                entry.uuid,
+                entry.kind
+            );
+            anyhow::ensure!(
+                physical.insert((kind, entry.number)),
+                "ambiguous retained DBNames physical suffix: {}{}",
+                entry.kind,
+                entry.number
+            );
+            anyhow::ensure!(
+                entry.number <= names.max,
+                "DBNames entry is above its header: {} > {}",
+                entry.number,
+                names.max
+            );
+            anyhow::ensure!(
+                !requested.contains(&entry.uuid.to_ascii_lowercase()),
+                "fresh extension allocation identity is already mapped: {}",
+                entry.uuid
+            );
+        }
+    }
+    allocate_extension_names(
+        &DbNames {
+            max: 0,
+            entries: vec![],
+        },
+        system,
+        &headers,
+        steps,
+    )
+}
+
 fn is_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(i, b)| match i {
@@ -884,6 +967,145 @@ mod tests {
             allocate_extension_names(&names(1), &names(2), &[], &[a.clone(), a.clone()]).is_err()
         );
         assert!(allocate_extension_names(&names(u64::MAX), &names(0), &[], &[a]).is_err());
+    }
+
+    fn fresh_namespace_request(uuid: &str, kind: &str) -> NameStep {
+        NameStep::Allocate(NameRequest {
+            uuid: uuid.into(),
+            kind: kind.into(),
+        })
+    }
+
+    #[test]
+    fn fresh_namespace_refuses_an_underreported_counter_in_any_ledger() {
+        let mut invalid = names(100);
+        invalid.append(UUID, "Fld", 110).unwrap();
+        invalid.max = 80;
+        let step = fresh_namespace_request("bbbbbbbb-0000-4000-8000-000000000001", "Fld");
+        for (main, system, others) in [
+            (invalid.clone(), names(10), vec![]),
+            (names(10), invalid.clone(), vec![]),
+            (names(10), names(20), vec![invalid.clone()]),
+        ] {
+            let error =
+                allocate_new_extension_names(&main, &system, &others, std::slice::from_ref(&step))
+                    .unwrap_err();
+            assert!(error.to_string().contains("above its header"));
+        }
+    }
+
+    #[test]
+    fn fresh_namespace_refuses_previous_identity_even_with_another_kind_or_case() {
+        let mut historical = names(5);
+        historical.append(UUID, "Reference", 6).unwrap();
+        let request = fresh_namespace_request(&UUID.to_ascii_uppercase(), "Fld");
+        for (main, system, others) in [
+            (historical.clone(), names(10), vec![]),
+            (names(10), historical.clone(), vec![]),
+            (names(10), names(20), vec![historical.clone()]),
+        ] {
+            let error = allocate_new_extension_names(
+                &main,
+                &system,
+                &others,
+                std::slice::from_ref(&request),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("already mapped"));
+        }
+    }
+
+    #[test]
+    fn fresh_namespace_refuses_empty_reservation_only_and_nil_requests() {
+        for requests in [
+            vec![],
+            vec![NameStep::ReserveCatalog],
+            vec![fresh_namespace_request(
+                "00000000-0000-0000-0000-000000000000",
+                "Reference",
+            )],
+        ] {
+            assert!(allocate_new_extension_names(&names(10), &names(20), &[], &requests).is_err());
+        }
+    }
+
+    #[test]
+    fn fresh_namespace_refuses_ambiguous_retained_mapping_identities() {
+        use crate::names::NameEntry;
+        let mapped = "bbbbbbbb-0000-4000-8000-000000000001";
+        let other = "cccccccc-0000-4000-8000-000000000001";
+        let entry = |uuid: &str, kind: &str, number| NameEntry {
+            uuid: uuid.into(),
+            kind: kind.into(),
+            number,
+        };
+        let request = fresh_namespace_request(UUID, "Reference");
+        for entries in [
+            vec![
+                entry(mapped, "Fld", 5),
+                entry(&mapped.to_ascii_uppercase(), "Fld", 6),
+            ],
+            vec![entry(mapped, "Fld", 5), entry(other, "fld", 5)],
+            vec![entry("invalid-uuid", "Fld", 5)],
+        ] {
+            let bad = DbNames { max: 10, entries };
+            for (main, system, neighbors) in [
+                (bad.clone(), names(20), vec![]),
+                (names(20), bad.clone(), vec![]),
+                (names(20), names(30), vec![bad.clone()]),
+            ] {
+                assert!(
+                    allocate_new_extension_names(
+                        &main,
+                        &system,
+                        &neighbors,
+                        std::slice::from_ref(&request)
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let valid = DbNames {
+            max: 10,
+            entries: vec![
+                entry(mapped, "Reference", 5),
+                entry(mapped, "Fld", 6),
+                entry(other, "VT", 5),
+                entry("00000000-0000-0000-0000-000000000000", "Service", 7),
+                entry("00000000-0000-0000-0000-000000000000", "Service", 8),
+            ],
+        };
+        assert!(allocate_new_extension_names(&valid, &names(20), &[], &[request]).is_ok());
+    }
+
+    #[test]
+    fn fresh_namespace_preserves_ledgers_and_allocates_above_every_counter() {
+        let main = names(60);
+        let mut system = names(30);
+        system
+            .append("bbbbbbbb-0000-4000-8000-000000000001", "Fld", 35)
+            .unwrap();
+        let other = vec![names(50), names(100)];
+        let system_before = system.clone();
+        let (target, shared) = allocate_new_extension_names(
+            &main,
+            &system,
+            &other,
+            &[
+                fresh_namespace_request(UUID, "Reference"),
+                NameStep::ReserveCatalog,
+                fresh_namespace_request(UUID, "Fld"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(target.number_of(UUID, "Reference"), Some(101));
+        assert_eq!(target.number_of(UUID, "Fld"), Some(103));
+        assert_eq!(target.max, 103);
+        assert_eq!(shared.max, 102);
+        assert_eq!(shared.entries, system_before.entries);
+        assert_eq!(system, system_before);
+        assert_eq!(main, names(60));
+        assert_eq!(other, vec![names(50), names(100)]);
     }
 
     #[test]

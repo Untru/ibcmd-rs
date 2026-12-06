@@ -32,6 +32,7 @@ use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_pat
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 mod selected;
+pub(crate) use selected::import_mssql_scalar as import_selected_mssql_scalar;
 pub(crate) use selected::import_postgres as import_selected_postgres;
 
 /// A stored row longer than this is written as several parts, each carrying

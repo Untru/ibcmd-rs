@@ -8,6 +8,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, ensure};
 use ibcmd_config_apply::snapshot::StoredRow;
 use ibcmd_filedb::Mutation;
+use ibcmd_restructure::service_cache::{COMMON_TEMPLATE_KIND, ScalarTemplateKind};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapProfile, retained_scalar_template_kind, validate_retained_scalar_template_body,
+};
 
 use crate::cli::InfobaseConfigImportArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -78,6 +82,33 @@ fn refuse(message: impl Into<String>) -> anyhow::Error {
         unsupported: true,
     }
     .into()
+}
+
+/// Only the independently represented common-template scalar body cohort
+/// selects the direct SQL Server route. Match spelling aliases for dispatch
+/// too, so the strict stored owner/source binding below can refuse them.
+fn mssql_scalar_body(path: &str) -> bool {
+    use crate::compiler::bodies::template::TemplateKind;
+    let mut parts = path.split('/');
+    let (Some(folder), Some(owner), Some(ext), Some(body), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    folder.eq_ignore_ascii_case("CommonTemplates")
+        && !owner.is_empty()
+        && ext.eq_ignore_ascii_case("Ext")
+        && [TemplateKind::TextDocument, TemplateKind::BinaryData]
+            .iter()
+            .any(|kind| body.eq_ignore_ascii_case(kind.source_file()))
+}
+
+fn mssql_scalar_selection(selection: &FilesSelection) -> bool {
+    !selection.files().is_empty() && selection.files().iter().all(|p| mssql_scalar_body(p))
 }
 
 /// Require each logical Config row's complete, consistently sized physical
@@ -161,12 +192,15 @@ fn plan_stage(
         root.is_unsigned(),
         "selected import of a signed configuration generation is not modeled"
     );
-    ibcmd_restructure::configuration_service::parse_version_plain(
+    let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
         &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
     )?;
-    ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
-        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["versions"])?,
-    )?;
+    let active_versions =
+        ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(
+                &published["versions"],
+            )?,
+        )?;
     crate::mssql_dump::validate_ordinary_inventory(&published["versions"], &names)?;
     let platform = match args.platform {
         Some(platform) => platform,
@@ -236,6 +270,72 @@ fn plan_stage(
             // A selected body re-saves its owner descriptor, without importing
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
+        }
+        if owner.kind == COMMON_TEMPLATE_KIND {
+            // A selected scalar body is not a selected descriptor edit.
+            // Bind the type from the exact retained descriptor, rather than
+            // accepting any file with a template-looking suffix.
+            use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
+            use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+            let profile = match platform.native_profile() {
+                Some(MssqlNativePlatformProfile::Platform8_3_27_2214) => {
+                    BootstrapProfile::Platform83
+                }
+                Some(MssqlNativePlatformProfile::Platform8_5_1_1529) => {
+                    BootstrapProfile::Platform85
+                }
+                _ => {
+                    return Err(refuse(
+                        "selected scalar CommonTemplate requires an exact represented target platform",
+                    ));
+                }
+            };
+            let typed = retained_scalar_template_kind(
+                profile,
+                active_version.compatibility,
+                &id,
+                original,
+            )?;
+            let kind = match typed {
+                ScalarTemplateKind::Text => TemplateKind::TextDocument,
+                ScalarTemplateKind::Binary => TemplateKind::BinaryData,
+            };
+            let declared = crate::module_blob::parse_template_type_from_xml(&xml)?
+                .context("selected CommonTemplate has no TemplateType")?;
+            ensure!(
+                TemplateKind::parse(&declared)? == kind,
+                "selected CommonTemplate type differs from the retained descriptor"
+            );
+            let relative = format!("{}/Ext/{}", owner.folder, kind.source_file());
+            if selected.contains(&relative) {
+                let suffix = ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
+                    COMMON_TEMPLATE_KIND,
+                )
+                .context("CommonTemplate has no typed body suffix")?;
+                let key = format!("{id}.{suffix}");
+                let previous = published
+                    .get(&key)
+                    .context("selected CommonTemplate has no retained stored body")?;
+                for member in [&id, &key] {
+                    ensure!(
+                        active_versions
+                            .entries
+                            .get(member)
+                            .is_some_and(|stamp| uuid::Uuid::parse_str(stamp)
+                                .is_ok_and(|value| !value.is_nil())),
+                        "selected CommonTemplate prior owner/body has no non-nil version"
+                    );
+                }
+                validate_retained_scalar_template_body(typed, suffix, previous)?;
+                let bytes = source.held.source_bytes(&relative)?;
+                let blob = compile_scalar_source_template(kind, &bytes)?;
+                validate_retained_scalar_template_body(typed, suffix, &blob)?;
+                ensure!(
+                    owner_delta.insert(key, blob).is_none(),
+                    "duplicate selected scalar template body role"
+                );
+                originals.insert(relative, bytes);
+            }
         }
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
             let relative = format!("{}/{}", owner.folder, route.relative_path());
@@ -445,4 +545,100 @@ pub(crate) fn import_postgres(
     report.operation = "infobase config import files";
     report.files = source.selection.files().to_vec();
     Ok(report)
+}
+
+/// Use the same selected planner for ordinary SQL Server scalar body-only
+/// imports, not the older whole-owner/research path that omits a byte-equal
+/// descriptor from its diff. Every other selection retains its prior route.
+pub(crate) fn import_mssql_scalar(
+    config: &ConnectionConfig,
+    args: &InfobaseConfigImportArgs,
+) -> Result<Option<InfobaseConfigImportReport>> {
+    let Some(partial) = args.native_files else {
+        return Ok(None);
+    };
+    let root = absolute_path(&args.source_dir)?;
+    let selection = select_native(&root, &args.files, partial)?;
+    if !mssql_scalar_selection(&selection) {
+        return Ok(None);
+    }
+    ensure!(
+        args.allow_non_lab && args.replace_config_save,
+        "source tree staging requires explicit write confirmation"
+    );
+    let source = SelectedSource::open(config, args)?;
+    ensure!(
+        source.selection.files() == selection.files()
+            && source.selection.owners() == selection.owners()
+            && mssql_scalar_selection(&source.selection),
+        "selected scalar template sources changed before planning"
+    );
+    let sql = crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
+        sqlcmd: args.sqlcmd.as_deref(),
+        bcp: None,
+        server: &config.db_server,
+        user: config.db_user.as_deref(),
+        password: config.db_pwd.as_deref(),
+        password_env: &args.db_pwd_env,
+        trust_server_certificate: args.trust_server_certificate,
+    })?;
+    let client = sql.client().context(
+        "ordinary selected scalar staging requires the built-in dedicated SQL Server client",
+    )?;
+    let (stage, (), before) = crate::mssql::cf_load_stage::stage_with_client(
+        client,
+        &config.db_name,
+        |snapshot| {
+            snapshot.validate_selected_storage()?;
+            if !snapshot.staged.is_empty() {
+                return Err(
+                    FilesRefused::existing_stage(i64::try_from(snapshot.staged.len())?).into(),
+                );
+            }
+            Ok((plan_stage(config, args, &source, &snapshot.active)?, ()))
+        },
+        &mut || crate::cancel::check().map_err(Into::into),
+        &mut || source.held.require_unchanged().map_err(Into::into),
+    )?;
+    let after = stage.rows.len();
+    let mut report = stage.report(
+        config,
+        source.held.canonical_root().to_path_buf(),
+        Some(source.version),
+        "mssql-configsave-files-stage",
+        (before, after),
+        None,
+    );
+    report.operation = "infobase config import files";
+    report.files = source.selection.files().to_vec();
+    Ok(Some(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mssql_scalar_body;
+
+    #[test]
+    fn sql_server_scalar_dispatch_is_only_the_common_template_body_role() {
+        for file in [
+            "CommonTemplates/T/Ext/Template.txt",
+            "CommonTemplates/B/Ext/Template.bin",
+            // Dispatch aliases into the same strict storage binding.
+            "commontemplates/Template/EXT/TEMPLATE.BIN",
+        ] {
+            assert!(mssql_scalar_body(file), "{file}");
+        }
+        for file in [
+            "CommonTemplates/T.xml",
+            "CommonTemplates/T/Ext/Template.xml",
+            "CommonTemplates/T/Ext/Template.mxl",
+            "CommonTemplates/T/Ext/Help.xml",
+            "CommonTemplates/T/Ext/Extra/Template.bin",
+            "Catalogs/C/Templates/T/Ext/Template.bin",
+            "CommonModules/M/Ext/Module.bsl",
+            "CommonTemplates//Ext/Template.txt",
+        ] {
+            assert!(!mssql_scalar_body(file), "{file}");
+        }
+    }
 }

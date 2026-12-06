@@ -46,7 +46,8 @@ fn execute(common: &Common) -> Result<config_repair::Report> {
         return config_repair::file(path, profile);
     }
     if let Some(target) = config.postgres()? {
-        return config_repair::postgres(&PgClient::new(target));
+        let profile = super::first_profile::for_existing(common, &config)?;
+        return config_repair::postgres_with_profile(&PgClient::new(target), profile);
     }
     ensure!(
         config.dbms.eq_ignore_ascii_case("MSSQLServer"),

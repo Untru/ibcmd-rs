@@ -568,6 +568,36 @@ fn first_publication_common_attributes_share_exact_backend_plans() {
                 Some("shared-indexed totals-splitting"),
             ),
             (Mode::Separation, false, None, Some("data-separation")),
+            (
+                Mode::SeparationIndependent,
+                false,
+                None,
+                Some("complete verified system schema"),
+            ),
+            (
+                Mode::SeparationSimultaneous,
+                false,
+                None,
+                Some("complete verified system schema"),
+            ),
+            (
+                Mode::SeparationMissingUse,
+                false,
+                None,
+                Some("no use SessionParameter"),
+            ),
+            (
+                Mode::SeparationWrongValue,
+                false,
+                None,
+                Some("value parameter type differs"),
+            ),
+            (
+                Mode::SeparationWrongUse,
+                false,
+                None,
+                Some("use parameter must have"),
+            ),
         ] {
             let mut canonical = None;
             for clock in [

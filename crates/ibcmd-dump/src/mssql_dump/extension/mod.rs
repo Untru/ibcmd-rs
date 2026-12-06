@@ -1205,12 +1205,7 @@ pub fn export_active_extension_rows_to_source(
                 .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
         })?;
         if entry.logical_name == root {
-            let descriptor = normalize_row(&packed)?
-                .context("active extension configuration root has no adopted header")?;
-            anyhow::ensure!(
-                descriptor.is_root,
-                "active extension manifest identity is not a configuration root"
-            );
+            validate_cfe_root_descriptor(&packed, &root)?;
         }
         records.push((
             DirectStorageExportRecord {
@@ -1294,12 +1289,7 @@ pub fn export_extension_entries_with_base_to_source(
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
-        .context("CFE configuration root descriptor")?
-        .context("CFE configuration root has no adopted header")?;
-    if !root.is_root {
-        bail!("CFE manifest identity {root_name} does not name a configuration root");
-    }
+    validate_cfe_root_descriptor(root_payload, &root_name)?;
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
         let payload = names
@@ -1768,6 +1758,27 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+    /// The outer Configuration UUID rather than its inner module-group UUID.
+    root_identity: Option<String>,
+}
+
+/// Check the standalone CFE configuration root before using its manifest.
+pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
+    let root = normalize_row(packed)
+        .context("CFE configuration root descriptor")?
+        .context("CFE configuration root has no adopted header")?;
+    if !root.is_root {
+        bail!("CFE manifest identity {root_name} does not name a configuration root");
+    }
+    let identity = root
+        .root_identity
+        .context("CFE configuration root has no valid outer UUID")?;
+    if !identity.eq_ignore_ascii_case(root_name) {
+        bail!(
+            "CFE manifest identity {root_name} does not match the root descriptor UUID {identity}"
+        );
+    }
+    Ok(())
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
@@ -1786,11 +1797,22 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
+    let root_identity = if is_root {
+        let text = normalized.text.trim();
+        if scan_braced_end(text, 0) == Some(text.len()) {
+            super::refs::configuration_root_envelope_identity(text)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let packed = ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
         is_root,
+        root_identity,
     }))
 }
 
@@ -2131,6 +2153,36 @@ mod tests {
     fn an_unknown_belonging_is_refused() {
         let text = "{1,{3,{1,0,eb50ccde-ac43-46b8-a693-56b559ca323a},\"N\",{0},\"\",5,0,00000000-0000-0000-0000-000000000000,0}}";
         assert!(normalize_descriptor(text).is_err());
+    }
+
+    #[test]
+    fn cfe_root_descriptor_must_match_manifest_configuration_identity() {
+        let packed = include_bytes!(
+            "../../../../../tests/fixtures/native-evidence/extension-empty/rows/6a5f6dac-3040-4142-b853-482f745e1e4b.bin"
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_ok()
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6A5F6DAC-3040-4142-B853-482F745E1E4B").is_ok()
+        );
+        for wrong in [
+            "efc14f05-e4ab-4235-8c63-9082143c3ca9",
+            "3bb3cd0d-9a33-4347-a696-a171c77bee19",
+        ] {
+            assert!(
+                validate_cfe_root_descriptor(packed, wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match the root descriptor UUID")
+            );
+        }
+        let mut trailing = ibcmd_module_blob::inflate_raw(packed).unwrap();
+        trailing.extend_from_slice(b"{}");
+        let packed = ibcmd_module_blob::deflate_raw(&trailing).unwrap();
+        assert!(
+            validate_cfe_root_descriptor(&packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_err()
+        );
     }
 
     /// The extension context is process-wide, and the ordinary converters read

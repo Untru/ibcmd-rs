@@ -28,12 +28,12 @@ use std::collections::BTreeMap;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Epoch {
+pub(in crate::dropin) enum Epoch {
     Pg(i32),
     Ms([u8; 8]),
 }
 impl Epoch {
-    fn stamp(self) -> Result<[u8; 8]> {
+    pub(in crate::dropin) fn stamp(self) -> Result<[u8; 8]> {
         match self {
             Self::Pg(v) => {
                 ensure!(v > 0, "unclassified PostgreSQL registry version");
@@ -48,19 +48,19 @@ impl Epoch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RegistryRow {
-    id: [u8; 16],
-    name: String,
-    order: i64,
-    purpose: i64,
-    scope: i64,
-    distributed: bool,
-    blob: Vec<u8>,
-    master: String,
-    update_time: String,
-    epoch: Epoch,
+pub(in crate::dropin) struct RegistryRow {
+    pub id: [u8; 16],
+    pub name: String,
+    pub order: i64,
+    pub purpose: i64,
+    pub scope: i64,
+    pub distributed: bool,
+    pub blob: Vec<u8>,
+    pub master: String,
+    pub update_time: String,
+    pub epoch: Epoch,
 }
-type RegistryRows = BTreeMap<[u8; 16], RegistryRow>;
+pub(in crate::dropin) type RegistryRows = BTreeMap<[u8; 16], RegistryRow>;
 
 fn check_rows(
     rows: &RegistryRows,
@@ -95,7 +95,7 @@ fn check_rows(
     Ok((selected, root))
 }
 
-fn require_postimage(
+pub(in crate::dropin) fn require_postimage(
     before: &RegistryRows,
     after: &RegistryRows,
     expected: RegistryRow,
@@ -129,7 +129,7 @@ fn pg_rows(connection: &mut PostgresMetadataReader<'_>) -> Result<RegistryRows> 
     Ok(rows)
 }
 
-fn sql_rows(session: &mut dyn SqlSession) -> Result<RegistryRows> {
+pub(in crate::dropin) fn sql_rows(session: &mut dyn SqlSession) -> Result<RegistryRows> {
     let census=session.query_rows("SELECT COUNT_BIG(*),COALESCE(MAX(DATALENGTH(_ExtName)),0),COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0),COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo OPTION (EXPAND VIEWS)",&[])?;
     let [census] = census.as_slice() else {
         bail!("invalid registry census");

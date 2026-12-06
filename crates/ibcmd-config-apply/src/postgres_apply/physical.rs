@@ -473,16 +473,35 @@ pub(super) fn verify_created(
     renderer: &Renderer,
     group: Option<&InitialTableRows>,
 ) -> Result<()> {
+    verify_generation(connection, table, renderer, group, "")
+}
+
+pub(super) fn verify_pending_empty(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+) -> Result<()> {
+    verify_generation(connection, table, renderer, None, "ng")
+}
+
+fn verify_generation(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    group: Option<&InitialTableRows>,
+    suffix: &str,
+) -> Result<()> {
+    let relation = format!("{}{suffix}", table.name.to_ascii_lowercase());
     if let Some(group) = group {
         group.validate(table)?;
     } else {
         ensure!(
-            row_count(connection, &table.name.to_ascii_lowercase())? == 0,
+            row_count(connection, &relation)? == 0,
             "new PostgreSQL table is not empty: {}",
             table.name
         );
     }
-    let actual = definition(connection, &table.name.to_ascii_lowercase())?;
+    let actual = definition(connection, &relation)?;
     ensure!(
         actual.columns.len() == table.columns.len()
             && actual.triggers == 0
@@ -549,7 +568,9 @@ pub(super) fn verify_created(
             let expected = table
                 .indexes
                 .iter()
-                .find(|expected| expected.name.eq_ignore_ascii_case(&index.name))
+                .find(|expected| {
+                    format!("{}{suffix}", expected.name).eq_ignore_ascii_case(&index.name)
+                })
                 .context("unplanned PostgreSQL index")?;
             ensure!(
                 index.unique == expected.unique
@@ -990,6 +1011,31 @@ pub(super) fn write(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn reset_pending_schema(
+    connection: &mut PgConnection,
+    source: &crate::snapshot::SchemaState,
+) -> Result<()> {
+    use ibcmd_restructure_engine::restructure::storage;
+    ensure!(
+        source.id == 0 && source.status == storage::STATUS_CREATED,
+        "unclassified PostgreSQL pending marker"
+    );
+    write_command(
+        connection,
+        "UPDATE public.schemastorage SET status=$1,newgencreated=$2 WHERE schemaid=$3 AND status=$4 AND currentschema=$5 AND newgencreated=$6 AND newgendropped=$7",
+        &[
+            SqlParam::I32(i32::try_from(storage::STATUS_IDLE)?),
+            SqlParam::Binary(storage::EMPTY_GENERATION),
+            SqlParam::I32(0),
+            SqlParam::I32(i32::try_from(storage::STATUS_CREATED)?),
+            SqlParam::Binary(&source.current_schema),
+            SqlParam::Binary(&source.new_generation_created),
+            SqlParam::Binary(&source.new_generation_dropped),
+        ],
+        "UPDATE 1",
+    )
 }
 
 #[cfg(test)]

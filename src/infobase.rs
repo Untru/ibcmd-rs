@@ -866,6 +866,9 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     if !args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::BaseFree) {
         bail!("частичная загрузка файлов не собирает конфигурацию с нуля: --base-free не применим");
     }
+    if let Some(report) = crate::file_infobase::import_selected_mssql_scalar(&config, args)? {
+        return Ok(finish_report(report));
+    }
     let configuration_uuid =
         if args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::Auto) {
             Some(tree_configuration_uuid(&stage_args.source_root)?)

@@ -114,15 +114,51 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
             "{args:?}: {stderr}"
         );
     }
-    // With no PATH, the extension route fails its binding guard before any
-    // SQL connection or external program, rather than invoking the platform.
-    let output = run(&["infobase", "config", "apply", "--extension=E"]);
+    // With no PATH, the own direct extension route fails its exact-build
+    // guard before any SQL connection or external program. A managed request
+    // still fails its verified-target binding guard, never falling back to
+    // the platform.
+    let missing_target = run(&["infobase", "config", "apply", "--extension=E"]);
+    assert_eq!(
+        missing_target.status.code(),
+        Some(if cfg!(windows) { -1 } else { 255 })
+    );
+    assert!(
+        String::from_utf8(missing_target.stderr)
+            .unwrap()
+            .contains("не указана информационная база")
+    );
+    let output = run(&[
+        "infobase",
+        "config",
+        "apply",
+        "--extension=E",
+        "--dbms=MSSQLServer",
+        "--db-server=localhost",
+        "--db-name=ibcmd_rs_boundary",
+    ]);
     assert_eq!(
         output.status.code(),
         Some(if cfg!(windows) { -1 } else { 255 })
     );
     assert!(
         String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("ordinary extension apply requires the exact measured platform build")
+    );
+    let managed = run(&[
+        "infobase",
+        "config",
+        "apply",
+        "--extension=E",
+        "--infobase-id=00000000-0000-0000-0000-000000000002",
+    ]);
+    assert_eq!(
+        managed.status.code(),
+        Some(if cfg!(windows) { -1 } else { 255 })
+    );
+    assert!(
+        String::from_utf8(managed.stderr)
             .unwrap()
             .contains("extension writes require --cluster-id")
     );

@@ -347,14 +347,15 @@ impl<'c> LockedSnapshot<'c> {
         Self::begin_checked(connection, &names, true, &[], Some(admitted))
     }
 
-    /// DDL publishers need a protected catalog snapshot before observing the
-    /// source. Catalog locks are subject to the existing server permissions.
-    pub(crate) fn begin_with_catalog_lockset(
+    /// Destructive first-generation repair must bind exact ordinary relation
+    /// OIDs before payload reads even after reacquiring the catalog lockset.
+    pub(crate) fn begin_with_bound_catalog_lockset(
         connection: &'c mut PgConnection,
-        discovered_relations: &[&str],
+        admitted: &BTreeMap<String, u32>,
         catalogs: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, catalogs, None)
+        let names = admitted.keys().map(String::as_str).collect::<Vec<_>>();
+        Self::begin_checked(connection, &names, true, catalogs, Some(admitted))
     }
 
     fn begin_checked(

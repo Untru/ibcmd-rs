@@ -640,6 +640,82 @@ fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
     named_export_fixture_with(format, fault, |_, _| {})
 }
 
+#[test]
+fn first_install_inventory_uses_held_read_only_sql_evidence_on_both_profiles() {
+    use super::super::super::extension_first_install::{mssql_registry, postgres_registry};
+    let _engine = ibcmd_cancel::engine();
+    for (format, version) in [(80327, Version::V2_20), (80501, Version::V2_21)] {
+        for (empty, fault) in [
+            (true, Fault::None),
+            (false, Fault::None),
+            (true, Fault::Prepared),
+            (false, Fault::Truncated),
+            (false, Fault::ChangedOid),
+            (false, Fault::Commit),
+        ] {
+            let mut pg = named_export_fixture(format, fault);
+            if empty {
+                pg.blob.clear();
+                pg.packed.clear();
+            }
+            let (result, log) = with_pg_wire(pg, |target| postgres_registry(target, version));
+            if fault == Fault::None {
+                assert_eq!(result.unwrap().len(), usize::from(!empty));
+                assert_eq!(log.last().unwrap(), "COMMIT");
+            } else {
+                assert!(result.is_err());
+                if fault != Fault::Commit {
+                    assert_eq!(log.last().unwrap(), "ROLLBACK");
+                }
+            }
+            assert!(
+                log.iter()
+                    .any(|query| query == "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            );
+            assert!(!log.iter().any(|query| query.starts_with("INSERT")
+                || query.starts_with("UPDATE")
+                || query.starts_with("DELETE")));
+            if matches!(fault, Fault::ChangedOid | Fault::Commit) {
+                continue;
+            }
+            let mut ms = named_export_fixture(format, fault);
+            if empty {
+                ms.blob.clear();
+                ms.packed.clear();
+            }
+            let counts = BTreeMap::from([
+                ("Config", (ms.base.len() * 2) as u64),
+                ("ConfigSave", 0),
+                ("ConfigCAS", (ms.packed.len() * 2) as u64),
+                ("ConfigCASSave", u64::from(fault == Fault::Prepared)),
+                ("Params", 0),
+                ("DBSchema", 1),
+                ("SchemaStorage", 1),
+                ("_ExtensionsInfo", u64::from(!empty)),
+                ("_ExtensionsInfoNGS", 0),
+                ("_ExtensionsRestruct", 0),
+                ("_ExtensionsRestructNGS", 0),
+                ("_YearOffset", 1),
+            ]);
+            let sql = SqlExec::with_client(
+                SqlTarget {
+                    server: "synthetic".into(),
+                    database: Some("fixture".into()),
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                },
+                Box::new(ms),
+            );
+            let result = mssql_registry(&sql, &counts, version);
+            if fault == Fault::None {
+                assert_eq!(result.unwrap().len(), usize::from(!empty));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+}
+
 fn named_export_fixture_with(
     format: u32,
     fault: Fault,

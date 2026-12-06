@@ -8,6 +8,7 @@ mod accumulation_registers;
 mod command_groups;
 mod common_commands;
 mod constants;
+mod declared_separation;
 mod enumerations;
 mod functional_options;
 mod generated_types;
@@ -17,6 +18,8 @@ mod registry_only;
 mod resources;
 mod seeds;
 mod type_dependencies;
+
+pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecycle};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +78,45 @@ impl BootstrapProfile {
             compat,
         })
     }
+}
+
+/// The shared measured decoder for an already retained ordinary scalar
+/// CommonTemplate descriptor. Callers must independently bind the root's
+/// owner graph and the exact old/effective descriptor preimages.
+pub fn retained_scalar_template_kind(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+) -> Result<protocol::ScalarTemplateKind> {
+    let (header, body) = resources::decode(
+        COMMON_TEMPLATE_KIND,
+        descriptor,
+        &profile.context(compatibility)?,
+    )?;
+    ensure!(
+        header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
+        "retained CommonTemplate descriptor identity differs"
+    );
+    let resources::Body::Template(kind) = body else {
+        bail!("retained descriptor is not a scalar template");
+    };
+    Ok(kind)
+}
+
+/// Verify the complete prior/new measured scalar wire, using exactly the
+/// first-publication codec (including the zero-byte binary envelope).
+pub fn validate_retained_scalar_template_body(
+    kind: protocol::ScalarTemplateKind,
+    suffix: &str,
+    blob: &[u8],
+) -> Result<()> {
+    resources::validate(
+        COMMON_TEMPLATE_KIND,
+        resources::Body::Template(kind),
+        suffix,
+        blob,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +278,24 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     );
     let mut context = options.profile.context(root_facts.compatibility)?;
     context.names.add(&object_names("Configuration", &root)?);
+    let version =
+        inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
+    ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
+        &version,
+        root_facts.compatibility,
+        &context.version,
+    )?;
+    let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
+        .context("ConfigSave.versions")?;
+    parse_versions_plain(&versions)?
+        .validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let declared = declared_separation::inspect(&root_facts, &staged)?;
+    if !declared.is_empty() {
+        return Err(MissingSeparationPhysicalLifecycle {
+            declarations: declared,
+        }
+        .into());
+    }
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
     let mut qualified_names = BTreeSet::new();
@@ -386,17 +446,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     context.names.validate_unique_logical_names()?;
     decode_object("Configuration", &root, &context)
         .context("invalid initial configuration descriptor")?;
-    let version =
-        inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
-    ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
-        &version,
-        root_facts.compatibility,
-        &context.version,
-    )?;
-    let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
-        .context("ConfigSave.versions")?;
-    parse_versions_plain(&versions)?
-        .validate_initial_inventory(&staged.keys().cloned().collect())?;
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
         parent: NIL_UUID.to_owned(),

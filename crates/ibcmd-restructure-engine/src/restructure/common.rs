@@ -16,24 +16,20 @@
 //! applying common attributes that separate data (`DataSeparation` = Separate), the second one only those
 //! that are used `Independently` (`SeparatedDataUse` = 0): all the БСП needs (checked on its 139 entries).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::schema::TypeEntry;
+pub use ibcmd_restructure::schema::common_attribute_layout::ContentUse;
+use ibcmd_restructure::schema::common_attribute_layout::{
+    self as layout, AutoUse, DataSeparation, SeparatedDataUse,
+};
 
 /// The root collection of the common attributes.
 pub const COMMON_ATTRIBUTE_CLASS: &str = "15794563-ccec-41f6-a83c-ec5f7b9a5bc1";
-
-/// How a common attribute's content lists an object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContentUse {
-    Auto,
-    Use,
-    DontUse,
-}
 
 /// One common attribute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +60,7 @@ impl CommonAttribute {
 
     /// The first-use allocator reads the declared type and use map before
     /// physical reference-table numbers exist.
-    fn parse_descriptor(row: &Brace) -> Result<Self> {
+    pub(super) fn parse_descriptor(row: &Brace) -> Result<Self> {
         let root = row
             .as_list()
             .context("a common attribute row is not a list")?;
@@ -72,7 +68,9 @@ impl CommonAttribute {
             .get(1)
             .and_then(Brace::as_list)
             .context("a common attribute row has no record")?;
-        if record.first().and_then(Brace::as_atom) != Some("5") || record.len() != 15 {
+        if record.first().and_then(Brace::as_atom) != Some(layout::DESCRIPTOR_VERSION)
+            || record.len() != layout::DESCRIPTOR_FIELDS
+        {
             bail!(
                 "a common attribute record of {} elements starting with {:?} is not the layout this reads",
                 record.len(),
@@ -95,6 +93,7 @@ impl CommonAttribute {
             .and_then(Brace::as_atom)
             .context("a common attribute has no uuid")?
             .to_ascii_lowercase();
+        canonical_identity(&uuid)?;
         let name = header
             .get(2)
             .and_then(Brace::as_str)
@@ -102,16 +101,24 @@ impl CommonAttribute {
             .to_owned();
         let pattern = typed.get(2).context("a common attribute has no type")?;
 
-        let items = record[2]
+        let items = record[layout::CONTENT_SLOT]
             .as_list()
             .context("a common attribute has no content")?;
         let count: usize = items
-            .get(1)
+            .get(layout::CONTENT_COUNT_SLOT)
             .and_then(Brace::as_atom)
             .and_then(|count| count.parse().ok())
             .context("a common attribute content has no count")?;
+        ensure!(
+            items.first() == Some(&Brace::num(layout::CONTENT_VERSION))
+                && count
+                    .checked_mul(layout::CONTENT_ITEM_WIDTH)
+                    .and_then(|n| n.checked_add(layout::CONTENT_ITEMS_START))
+                    == Some(items.len()),
+            "invalid common attribute content framing"
+        );
         let mut content = BTreeMap::new();
-        for pair in items[2..].chunks(2) {
+        for pair in items[layout::CONTENT_ITEMS_START..].chunks(layout::CONTENT_ITEM_WIDTH) {
             let [object, mode] = pair else {
                 bail!("the content of {name} ends inside an item");
             };
@@ -119,18 +126,30 @@ impl CommonAttribute {
                 .as_atom()
                 .context("a content item has no object")?
                 .to_ascii_lowercase();
-            let mode = mode
-                .as_list()
-                .and_then(|mode| mode.get(1))
-                .and_then(Brace::as_atom)
-                .context("a content item has no use")?;
-            let mode = match mode {
-                "0" => ContentUse::Auto,
-                "1" => ContentUse::Use,
-                "2" => ContentUse::DontUse,
-                other => bail!("content use {other} of {name} is not known"),
-            };
-            content.insert(object, mode);
+            canonical_identity(&object)?;
+            let fields = mode.as_list().context("a content item has no use record")?;
+            ensure!(
+                fields.len() == layout::CONTENT_USE_FIELDS
+                    && fields.first() == Some(&Brace::num(layout::CONTENT_USE_VERSION)),
+                "invalid common attribute owner use record"
+            );
+            let mode = fields[layout::CONTENT_USE_SLOT]
+                .as_atom()
+                .and_then(|v| v.parse::<i64>().ok())
+                .and_then(ContentUse::from_code)
+                .with_context(|| format!("unknown content use of {name}"))?;
+            let condition = fields[layout::CONTENT_CONDITION_SLOT]
+                .as_atom()
+                .context("missing declared content condition")?;
+            let id = uuid::Uuid::parse_str(condition)?;
+            ensure!(
+                id.to_string().eq_ignore_ascii_case(condition),
+                "invalid declared content condition identity"
+            );
+            ensure!(
+                content.insert(object, mode).is_none(),
+                "duplicate common attribute content identity"
+            );
         }
         if content.len() != count {
             bail!(
@@ -144,10 +163,16 @@ impl CommonAttribute {
                 .and_then(|value| value.parse().ok())
                 .with_context(|| format!("element {at} of common attribute {name} is not a number"))
         };
-        let auto_use = flag(6)? == 0;
-        let separates_data = flag(5)? == 0;
-        let independent = flag(12)? == 0;
-        let indexing = flag(3)?;
+        let auto_use = AutoUse::from_code(flag(AutoUse::SLOT)?)
+            .context("unknown common attribute AutoUse")?
+            == AutoUse::Use;
+        let separates_data = DataSeparation::from_code(flag(DataSeparation::SLOT)?)
+            .context("unknown common attribute data-separation")?
+            == DataSeparation::Separate;
+        let independent = SeparatedDataUse::from_code(flag(SeparatedDataUse::SLOT)?)
+            .context("unknown common attribute separated data use")?
+            == SeparatedDataUse::Independently;
+        let indexing = flag(layout::INDEXING_SLOT)?;
         Ok(Self {
             uuid,
             name,
@@ -169,6 +194,15 @@ impl CommonAttribute {
             Some(ContentUse::Auto) | None => self.auto_use,
         }
     }
+}
+
+fn canonical_identity(text: &str) -> Result<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(text)?;
+    ensure!(
+        !id.is_nil() && id.to_string().eq_ignore_ascii_case(text),
+        "invalid common attribute metadata identity"
+    );
+    Ok(id)
 }
 
 /// The common attributes of a configuration, in its order.
@@ -209,10 +243,20 @@ impl CommonAttributes {
         parse: fn(&Brace) -> Result<CommonAttribute>,
     ) -> Result<Self> {
         let mut attributes = Vec::new();
+        let mut seen = BTreeSet::new();
         for uuid in order {
             let row = rows(uuid)
                 .with_context(|| format!("no descriptor row for common attribute {uuid}"))?;
-            attributes.push(parse(&row)?);
+            let attribute = parse(&row)?;
+            ensure!(
+                canonical_identity(uuid)? == canonical_identity(&attribute.uuid)?,
+                "common attribute descriptor identity differs from declared owner"
+            );
+            ensure!(
+                seen.insert(attribute.uuid.clone()),
+                "duplicate declared common attribute identity"
+            );
+            attributes.push(attribute);
         }
         Ok(Self { attributes })
     }
@@ -232,5 +276,106 @@ impl CommonAttributes {
             .iter()
             .filter(|attribute| attribute.auto_use)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod declared_separation_tests {
+    use super::*;
+
+    // A tiny synthetic descriptor with only the ordinary model fields used by
+    // the common-field reader. No application DB or values are involved.
+    fn fixture(separation: i64, mode: i64, auto_use: i64, duplicate: bool) -> Brace {
+        let common = "91000000-0000-4000-8000-000000000001";
+        let owner = "91000000-0000-4000-8000-000000000002";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let pattern = Brace::List(vec![
+            Brace::str("Pattern"),
+            Brace::List(vec![Brace::str("S"), Brace::num(10), Brace::num(1)]),
+        ]);
+        let header = Brace::List(vec![
+            Brace::num(0),
+            Brace::List(vec![Brace::num(1), Brace::num(0), Brace::atom(common)]),
+            Brace::str("Ordinary"),
+        ]);
+        let body = Brace::List(vec![
+            Brace::num(27),
+            Brace::List(vec![Brace::num(2), header, pattern]),
+        ]);
+        let usage = Brace::List(vec![Brace::num(2), Brace::num(0), Brace::atom(nil)]);
+        let mut content = vec![
+            Brace::num(3),
+            Brace::num(1),
+            Brace::atom(owner),
+            usage.clone(),
+        ];
+        if duplicate {
+            content.extend([Brace::atom(owner), usage]);
+        }
+        let mut record = vec![Brace::num(0); 15];
+        record[0] = Brace::num(5);
+        record[1] = body;
+        record[2] = Brace::List(content);
+        record[5] = Brace::num(separation);
+        record[6] = Brace::num(auto_use);
+        record[12] = Brace::num(mode);
+        Brace::List(vec![Brace::num(1), Brace::List(record), Brace::num(0)])
+    }
+
+    #[test]
+    fn declared_separation_enum_is_closed() {
+        assert!(
+            !CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .separates_data
+        );
+        assert!(
+            CommonAttribute::parse(&fixture(0, 0, 0, false))
+                .unwrap()
+                .separates_data
+        );
+        assert!(CommonAttribute::parse(&fixture(2, 0, 0, false)).is_err());
+    }
+
+    #[test]
+    fn declared_separation_mode_is_closed() {
+        assert!(
+            CommonAttribute::parse(&fixture(0, 0, 0, false))
+                .unwrap()
+                .independent
+        );
+        assert!(
+            !CommonAttribute::parse(&fixture(0, 1, 0, false))
+                .unwrap()
+                .independent
+        );
+        assert!(CommonAttribute::parse(&fixture(0, 2, 0, false)).is_err());
+    }
+
+    #[test]
+    fn declared_auto_use_is_closed() {
+        assert!(
+            CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .auto_use
+        );
+        assert!(
+            !CommonAttribute::parse(&fixture(1, 0, 1, false))
+                .unwrap()
+                .auto_use
+        );
+        assert!(CommonAttribute::parse(&fixture(1, 0, 2, false)).is_err());
+    }
+
+    #[test]
+    fn declared_content_count_cannot_hide_duplicate_entries() {
+        assert_eq!(
+            CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .content
+                .len(),
+            1
+        );
+        assert!(CommonAttribute::parse(&fixture(1, 0, 0, true)).is_err());
     }
 }

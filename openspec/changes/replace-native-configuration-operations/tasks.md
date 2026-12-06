@@ -151,35 +151,60 @@ and `verify-change` / `review-change` to each integrated increment.
   graph from the same held snapshot and protected destination publication.
   Both dialects are checked locally; live SQL and wider extension states remain.
   [Design](design-postgres-extension-export-897.md).
-- [ ] 7u (#898). Complete settled File/PostgreSQL/MSSQL extension source bundles
+- [x] 7u (#898). Complete settled File/PostgreSQL/MSSQL extension source bundles
   and the modern named File route using one held inventory and protected tree
-  publication; keep 8.3.27 prepared named compatibility. Live SQL and wider
-  prepared bundle acceptance remain separate. [Design](design-extension-bundle-898.md).
-- [ ] 7v (#906). Admit exact 8.5.1.1529 MSSQL own ordinary existing-module
+  publication; keep 8.3.27 prepared named compatibility. Measured live SQL
+  settled bundle/named export passed; wider prepared states remain open.
+  [Design](design-extension-bundle-898.md).
+- [x] 7v (#906). Admit exact 8.5.1.1529 MSSQL own ordinary existing-module
   publication through the complete portable plan and guarded transaction;
   retain the generic/native-parity profile boundary and nonordinary refusals.
   [Design](design-mssql-portable-existing-module-906.md).
-- [ ] 7w (#900). Publish admitted ordinary accumulation registers, their
+- [x] 7w (#900). Publish admitted ordinary accumulation registers, their
   typed physical tables, recorder links and configuration service caches.
-  Keep live SQL and unmeasured register layouts separate.
+  Measured live SQL passed; unmeasured register layouts remain separate.
   [Design](design-initial-accumulation-register-900.md).
-- [ ] 7z (#901). Publish measured initial CommandGroup and CommonCommand
+- [x] 7z (#901). Publish measured initial CommandGroup and CommonCommand
   metadata, properties and command module, with existing closed graph and
-  physical publication guards. Verify real File XML/CF and synthetic SQL;
-  live SQL and command help/interface/owned commands remain separate.
+  physical publication guards. Real File XML/CF and measured live SQL passed;
+  command help/interface/owned commands remain separate.
   [Design](design-initial-commands-901.md).
-- [ ] 7aa (#902). Implement a measured local active extension property
+- [x] 7aa (#902). Implement a measured local active extension property
   update with bound prior-version stamps, complete settled CAS custody and
   one verified File/PostgreSQL/MSSQL mutation. Reject unclassified scope and
   lifecycle states. [Design](design-extension-update-902.md).
 - [ ] 7ab (#903). Stage complete existing settled local extension bundles and
   named CFE through one bound File/SQL graph and verified atomic publication;
-  retain active rows and all unrelated metadata. First install, actual SQL
-  acceptance and activation remain distinct. [Design](design-extension-bundle-import-903.md).
-- [ ] 7ac (#907). Publish measured ordinary CommonAttribute descriptors, shared
+  retain active rows and all unrelated metadata. SQL staging accepted;
+  first install and PostgreSQL activation remain distinct and open.
+  [Design](design-extension-bundle-import-903.md).
+- [x] 7ac (#907). Publish measured ordinary CommonAttribute descriptors, shared
   physical fields/indexes and XDTO properties through the closed first plan.
   Preserve explicit refusal of data separation and unsupported owner effects.
   [Design](design-initial-common-attributes-907.md).
+- [ ] 7ad (#909). Activate the verified ordinary existing local extension stage
+  without platform or RAS tools. Preserve unselected stages, exact CAS and
+  registry identity and existing ordinary security properties. File and
+  measured MSSQL live acceptance complete; PostgreSQL and other lifecycles open.
+  [Design](design-existing-extension-apply-909.md).
+- [ ] 7ae (#910). Establish physical system-schema/service lifecycle for
+  declared independent/simultaneous separators. Strict declaration preflight
+  is not actual publication. [Design](design-declared-separation-preflight-910.md).
+- [ ] 7af (#913). Own existing selected ordinary scalar CommonTemplate body
+  staging and apply on all three backends and both profiles with complete
+  descriptor, body, version, physical-preimage and source custody. File,
+  live PostgreSQL and live MSSQL exact 27/1529 lifecycle confirmed for this
+  bounded cohort, including held-offset correction with actual 0 and default
+  offset controls; final combined CI and merge remain.
+  [Design](design-selected-scalar-templates-913.md),
+  [MSSQL evidence](evidence/live-mssql-selected-templates-913-20261206.md),
+  [held clock evidence](evidence/mssql-stage-clock-913-20261207.md).
+- [ ] 7ag (#911). Replace configuration support removal with an independently
+  measured isolated support-only lifecycle, without guessing opaque vendor
+  records. Historical mixed measurements are not acceptance.
+- [ ] 7ah (#914). Replace existing extension deletion with complete selected
+  registry/CAS ownership, shared-digest, peer/application and repeat/rollback
+  proof; do not infer deletion or garbage collection from unrelated snapshots.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
