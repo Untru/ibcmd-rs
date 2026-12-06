@@ -258,6 +258,39 @@ fn the_phase_text_is_the_statements_with_assertions() {
 }
 
 #[test]
+fn populated_predefined_state_retains_the_mssql_physical_flag_type() {
+    // The recorded case-a2 names already contain RefSInf4877. Supply a
+    // synthetic populated companion with each source type that previously
+    // lowered to binary(1). Its stored bytes are copied, not reinterpreted.
+    for kind in [r#"{"L",0,0,"",0}"#, r#"{"B",1,0,"",0}"#] {
+        let mut inputs = inputs(OLD_ROW, NEW_ROW);
+        let mut schema = DbSchema::parse(&inputs.schema).unwrap();
+        let text = format!(
+            r#"{{"RefSInf4877","N",4877,"",{{1,{{"PDInitialized",0,{{1,{kind}}},"",0}}}},{{0}},{{0}},1,"R",{{0}},{{0}},"",0,0}}"#
+        );
+        schema.insert_rebuilt(parse_row(text.as_bytes()).unwrap());
+        inputs.schema = schema.to_text();
+        inputs.predefined_tables.insert("RefSInf4877".to_owned());
+        let mut opts = options();
+        opts.mssql_s1g_scope = true;
+        let plan = plan(&inputs, &opts).unwrap();
+        let companions: Vec<_> = plan
+            .tables()
+            .filter(|table| table.copies_predefined_state())
+            .collect();
+        let [companion] = companions.as_slice() else {
+            panic!("expected one populated predefined companion");
+        };
+        assert_eq!(companion.table.name, "_RefSInf4877");
+        assert_eq!(companion.insert_columns, ["_PDInitialized"]);
+        assert_eq!(
+            companion.insert_values,
+            [format!("T{}._PDInitialized", plan.objects[0].tables.len())]
+        );
+    }
+}
+
+#[test]
 fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
     use crate::restructure::plan::TablePlan;
     use crate::restructure::plan::value::ColumnValue;

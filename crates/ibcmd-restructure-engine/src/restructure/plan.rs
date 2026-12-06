@@ -2227,7 +2227,7 @@ fn plan_object(
                 && table.indexes.is_empty()
                 && table.columns.first().is_some_and(|column| {
                     column.name == PREDEFINED_INITIALIZED_COLUMN
-                        && matches!(column.sql_type, SqlType::Boolean | SqlType::Binary(1))
+                        && column.sql_type.mssql_storage_type() == SqlType::Binary(1)
                         && !column.nullable
                 })
                 && table

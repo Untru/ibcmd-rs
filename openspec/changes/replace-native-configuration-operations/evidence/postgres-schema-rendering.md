@@ -4,6 +4,12 @@ This is evidence for the PostgreSQL schema renderer, not acceptance of the
 complete PostgreSQL apply. Snapshot locking, service-cache generation,
 application-data migration and the command route remain integration work.
 
+The original measurements below belong to historical commit
+`ed7634e4d6947212c70324d03cc55c1fd867f860`. The recovered #861 increment
+reuses its renderer, reference inputs and tests; the new verification is
+recorded separately at the end. No platform or database process was
+invoked to recover the change.
+
 ## Logical types before backend lowering
 
 The old model lowered `L` and `B(1)` to the same `Binary(1)`. A failing-first
@@ -105,3 +111,100 @@ command and is not used as the production executor.
 Private command logs, catalog snapshots and comparison manifests are kept
 with the #817 laboratory receipts. No application source tree, native
 infobase or machine-specific target path is added to the repository.
+
+## Scoped recovery verification (#861)
+
+Base: `a4b050898744f43ff334b13a46432b1ce043a955` (tree
+`e370e8b2fcee1e068452c3376cd316fa340595da`). Recover only the delta of
+`ed7634e4d`; no File schema/storage work or other historical increments.
+The only textual conflict was the already-correct composite discriminator
+default in the MSSQL planner. Its `0x01` rule is preserved alongside the
+new role-specific defaults.
+
+Two existing MSSQL physical-width checks also need to use the new
+`mssql_storage_type` conversion: data-separation use flags in the root
+extension route and populated predefined-state companions in the engine.
+Both continue to require the same non-null `binary(1)` storage as before;
+their logical source type remains available to the PostgreSQL renderer.
+The measured constant record key is explicitly `B(1)` and is unchanged.
+
+Failing-first checks (no new skips):
+
+| Test command, with `--locked --offline` | Failure before correction |
+| --- | --- |
+| `cargo test -p ibcmd-restructure --lib a_boolean_keeps_its_identity_before_backend_lowering -- --test-threads=1` | 0 passed, 1 failed on exact base with the historical test only: both values were `Binary(1)`. |
+| `cargo test -p ibcmd-rs --lib service_context_is_copied_and_guarded_without_nullable_default_guesses --no-default-features -- --test-threads=1` | 0 passed, 1 failed after historical renderer recovery: `unmodeled extension data-separation use flag`. |
+| `cargo test -p ibcmd-restructure-engine --lib populated_predefined_state_retains_the_mssql_physical_flag_type -- --test-threads=1` | 0 passed, 1 failed before companion guard correction: `unsupported predefined-data companion table RefSInf4877`. |
+
+The added companion test uses the existing case-a2 fixture and a minimal
+synthetic populated state table. It proves both `L` and `B(1)` continue
+to copy the same physical flag field on SQL Server, without establishing
+new metadata-transition admission or relying on the full case-h lab data.
+
+Current scoped checks:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --offline -p ibcmd-restructure --all-targets -- --test-threads=1` | 38 passed, 0 failed, including the exact saved 52-table PostgreSQL structure comparator and existing MSSQL extension DDL tests; the inspection example compiles. |
+| `cargo test --locked --offline -p ibcmd-restructure-engine --lib -- --test-threads=1` | 164 passed, 0 failed, 3 existing ignored. |
+| `cargo test --locked --offline -p ibcmd-rs --lib service_context_is_copied_and_guarded_without_nullable_default_guesses --no-default-features -- --test-threads=1` | 1 passed, 0 failed; root library and its dependencies compile with the new exhaustive enum matches. |
+| `cargo fmt --all --check` | pass |
+| `tools/validate-physical-adapter-policy.ps1` | pass, baseline unchanged |
+| `git diff --cached --check` | pass |
+
+The external snapshot store for the broad restructuring corpus was not
+present; the tests that return early without that store are not fresh
+native comparisons. No new native evidence or SQL database is produced
+here. The historical catalog counts and hashes above describe the original
+lab measurements, not a fresh live run. No fixture submodule or dependency
+change is needed. Full integrated CI, independent review and PostgreSQL
+transaction/executor acceptance remain separate gates.
+
+## Independent review correction (#861)
+
+Base `e87eafa9c443b3a4c50ed54eaaf074651d076cfc`. The relation namespace
+validated during creation of a table generation is also the starting
+namespace for its publication. PostgreSQL shares names across tables,
+indexes and sequences within a schema (see the official
+[CREATE TABLE](https://www.postgresql.org/docs/16/sql-createtable.html) and
+[CREATE INDEX](https://www.postgresql.org/docs/16/sql-createindex.html)
+references). The renderer now checks every rename in statement order,
+retaining the primary-key index and owned-sequence names. This catches
+final-name conflicts even when all the suffixed creation names were
+distinct. An earlier rename may free a name for a later operation; the
+renderer does not reject those legal transitions. Names of unrelated
+database objects are outside a single table model and must be checked by
+the transaction executor.
+
+Bounded `mchar` and `mvarchar` columns now reject lengths exceeding the
+signed 32-bit integer modifier representation. PostgreSQL's integer
+type-modifier parser converts input with `pg_strtoint32` (see
+[`ArrayGetIntegerTypmods`](https://doxygen.postgresql.org/arrayutils_8c_source.html))
+and its parser stores the result as `int32` (see
+[`typenameTypeMod`](https://doxygen.postgresql.org/parse__type_8c_source.html)).
+The check is on the declared bounded type, not a new arbitrary size limit
+for user data. Unbounded `mvarchar`, bytea and SQL Server rendering are
+unchanged. It does not infer an extension-specific smaller maximum.
+
+Failing-first with only the new tests applied:
+
+```text
+cargo test --locked --offline -p ibcmd-restructure --lib postgres::tests::review_ -- --test-threads=1
+```
+
+RED: 1 passed, 6 failed. The positive vacated-name transition passed;
+the existing renderer accepted each of four colliding rename scenarios
+(retained primary-key index, retained owned sequence, a table target
+occupied by an NG index, and an early index target occupied by a later NG
+index) and accepted out-of-range fixed/variable string modifiers.
+
+After correction, `cargo test --locked --offline -p ibcmd-restructure
+--all-targets -- --test-threads=1` passed **46 tests, 0 failures, 0 ignored**,
+including eight review tests and the unchanged committed 52-table PostgreSQL
+structure comparison. The inspection example also compiles. The tests
+exercise both legal vacated-name orders and retain the original successful
+table/index rename sequence with unconflicted primary key and sequence.
+`cargo clippy --locked --offline -p ibcmd-restructure --all-targets -- -D warnings`,
+`cargo fmt --all --check`, the unchanged physical-adapter policy and
+`git diff --cached --check` all passed.
+No SQL process, native tools, dependency changes or fresh native claim.
