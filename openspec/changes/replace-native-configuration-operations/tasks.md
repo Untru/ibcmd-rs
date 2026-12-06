@@ -130,6 +130,11 @@ and `verify-change` / `review-change` to each integrated increment.
   usage for Catalog/Document consumers. Check complete service and
   physical state on both profiles, with real SQL acceptance separate.
   [Design](design-initial-defined-type-892.md).
+- [ ] 7q (#894). Publish measured initial Constant singleton records and
+  FunctionalOption Boolean stores/content. Reuse the bound typed first
+  plan and DefinedType dependencies; verify real File XML/CF and synthetic
+  SQL postimages, keeping live SQL and populated recovery acceptance separate.
+  [Design](design-initial-constant-894.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

@@ -683,6 +683,96 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
 #[path = "common/owner_members.rs"]
 mod owner_members;
 
+#[path = "common/initial_constants.rs"]
+mod initial_constants;
+
+#[test]
+fn own_file_first_constants_and_functional_options_on_both_profiles() {
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("constants-first");
+        let source = ordinary_first_source(&dir, modern);
+        let root = source.join("Configuration.xml");
+        let mut configuration = fs::read(&root).unwrap();
+        let mut files = Vec::new();
+        initial_constants::append(
+            &fixtures(),
+            &source,
+            modern,
+            true,
+            &mut configuration,
+            &mut files,
+        );
+        fs::write(root, configuration).unwrap();
+        for (path, bytes) in files {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes.as_slice()).unwrap();
+        }
+        let db = dir.join("base");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let staged = dir.join("staged");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            staged.into_os_string(),
+        ]));
+        let args = [
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ];
+        ok(&run_without_platform(&args));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let params = stored.config_rows("PARAMS").unwrap();
+        let names = ibcmd_restructure::names::DbNames::parse_row(
+            &params
+                .iter()
+                .find(|r| r.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        for i in 0..initial_constants::SCALARS.len() + initial_constants::REFS.len() {
+            let id = initial_constants::owner_id(i);
+            let number = names.number_of(&id, "Const").unwrap();
+            assert_eq!(names.number_of(&id, "Fld"), Some(number + 1));
+            let table = format!("_CONST{number}");
+            let rows = stored.rows(&table).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].last(),
+                Some(&ibcmd_filedb::Cell::Binary(vec![0x31]))
+            );
+            assert_eq!(stored.verify_table_indexes(&table).unwrap(), 1);
+        }
+        drop(stored);
+        let published = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), published);
+    }
+}
+
 #[test]
 fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
     use ibcmd_filedb::{
