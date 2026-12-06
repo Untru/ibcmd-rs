@@ -34,8 +34,10 @@ pub struct ConfigRow {
     pub binary: Vec<u8>,
 }
 
+pub(crate) const FILE_NAME_UNITS: usize = 128;
+
 const LAYOUT: [(&str, FieldKind, u32); 7] = [
-    ("FILENAME", FieldKind::VarString, 128),
+    ("FILENAME", FieldKind::VarString, FILE_NAME_UNITS as u32),
     ("CREATION", FieldKind::DateTime, 0),
     ("MODIFIED", FieldKind::DateTime, 0),
     ("ATTRIBUTES", FieldKind::Numeric, 5),
@@ -89,7 +91,7 @@ pub(crate) const RECORD: usize = PARTNO + 6;
 /// native files.
 fn blank_record() -> Vec<u8> {
     let mut r = vec![0u8; RECORD];
-    encode_var_string("", 128, &mut r[NAME..CREATION]).expect("empty name fits");
+    encode_var_string("", FILE_NAME_UNITS, &mut r[NAME..CREATION]).expect("empty name fits");
     r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(0, 5));
     r[DATASIZE..BINARY].copy_from_slice(&pack_decimal(0, 20));
     r[PARTNO..RECORD].copy_from_slice(&pack_decimal(0, 10));
@@ -167,7 +169,7 @@ fn read_records_selected(
                 )));
             }
         }
-        let file_name = decode_var_string(&rec[NAME..CREATION], 128)?;
+        let file_name = decode_var_string(&rec[NAME..CREATION], FILE_NAME_UNITS)?;
         if names.is_some_and(|names| !names.contains(&file_name)) {
             continue;
         }
@@ -265,7 +267,7 @@ pub(crate) fn replace(
     let mut records = blank.repeat(total);
     for (i, row) in rows.iter().enumerate() {
         let r = &mut records[(i + 1) * RECORD..(i + 2) * RECORD];
-        encode_var_string(&row.file_name, 128, &mut r[NAME..CREATION])?;
+        encode_var_string(&row.file_name, FILE_NAME_UNITS, &mut r[NAME..CREATION])?;
         r[CREATION..MODIFIED].copy_from_slice(&row.creation.0);
         r[MODIFIED..ATTRIBUTES].copy_from_slice(&row.modified.0);
         r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(row.attributes as u64, 5));
