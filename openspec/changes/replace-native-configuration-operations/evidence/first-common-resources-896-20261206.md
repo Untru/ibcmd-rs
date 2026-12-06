@@ -33,7 +33,22 @@ promoted unchanged. Unsupported body types remain explicit.
 
 The compact actual File and composed planner tests now include all three
 picture transparency variants, invalid descriptors/suffixes and high-ratio
-source bodies. Final integrated rerun is required. Live SQL acceptance,
+source bodies. On `771a440b6` the combined bootstrap suite passed 51/51 and
+the cross-backend first-publication suite 8/8, but the actual File CLI test
+was RED: normal XML staging still called the bounded scalar-template writer,
+refusing 2.4 MB text and 1.8 MB binary input (both highly compressible).
+`fbe516672` selected the explicit authored-source codec at the two scalar
+stage call sites. A narrow codec test additionally exposed the empty binary
+wrapper, addressed in `84ad6eee2` without admitting empty atoms in the
+generic native parser. On that exact tree all three scalar Source codec
+tests and the real cross-profile File test passed. It exercised the full
+XML and CF create/import/apply/save/export cycle on both 8.3.27.2214 and
+8.5.1.1529, including exact text, binary and zero-length binary exported
+bytes, three picture transparency variants, all service rows and schema,
+pre-apply backups and repeat no-op. The existing bounded scalar APIs still
+refuse high-ratio bodies and empty binary atoms; no bypass flag was used.
+
+Final full integrated gate is required. Live SQL acceptance,
 non-scalar templates, owned templates, resource lifecycle after first
 publication and all unmeasured shapes remain open.
 
@@ -43,5 +58,12 @@ The dedicated codec cycle copied only one 70-byte pinned public PNG per run;
 each copy and exact own temp root were removed and absence checked. The
 dedicated codec target was cleaned (712 files / 349,357,042 bytes), absent;
 F free before/after 245,801,680,896 / 246,128,365,568 bytes. The existing
-shared incremental build target is retained solely for the ongoing #893
-gate and imminent integrated rerun, not duplicated or retained as evidence.
+shared incremental build target is retained solely for the integrated
+gate and imminent rerun, not duplicated or retained as evidence.
+
+Integrated scratch roots were removed and absence checked after the failed
+`771a440b6` and `fbe516672` cycles and successful `84ad6eee2` run. The latter
+reported `TEST_EXIT=0 TMP_ABSENT=True`; F free before/after
+254,322,896,896 / 254,322,495,488 bytes, C free before/after
+30,507,646,976 / 30,595,596,288 bytes. Other independently owned builds were
+running concurrently; the shared target is used for the next exact CI gate.
