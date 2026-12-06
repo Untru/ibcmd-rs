@@ -25,6 +25,7 @@ use crate::metadata_model::brace::Brace;
 use crate::module_blob::{decode_base64_mime, encode_base64};
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
 use crate::restructure::names::{deflate, inflate};
+use ibcmd_restructure::descriptor::LineNumberLength;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
 const SUFFIX: &str = "}\r\n}\r\n}";
@@ -402,8 +403,16 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
-        self.add_section(Family::Catalog, catalog, section, after, row_lines)
+        self.add_section(
+            Family::Catalog,
+            catalog,
+            section,
+            after,
+            row_lines,
+            line_number_length,
+        )
     }
 
     /// The same for a document.
@@ -413,8 +422,16 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
-        self.add_section(Family::Document, document, section, after, row_lines)
+        self.add_section(
+            Family::Document,
+            document,
+            section,
+            after,
+            row_lines,
+            line_number_length,
+        )
     }
 
     fn add_section(
@@ -424,6 +441,7 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
         let row = family.row();
         let row_name = format!("{row}.{owner}.{section}");
@@ -445,9 +463,7 @@ impl XdtoModel {
             .with_context(|| format!("the model has no {object_name}"))?;
 
         // the property of the section in the object
-        let property = format!(
-            "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row_name}\" lowerBound=\"0\" upperBound=\"99999\"/>\r\n"
-        );
+        let property = section_property_line(family, owner, section, line_number_length);
         let property_at = if let Some(after) = after {
             let anchor = format!("name=\"{after}\" type=\"d4p1:{row}.{owner}.{after}\"");
             let at = self.xml[object_start..object_end]
@@ -513,10 +529,20 @@ impl Family {
 }
 
 /// The property line of a tabular section in its owner's object type.
-pub fn section_property_line(family: Family, owner: &str, section: &str) -> String {
+pub fn section_property_line(
+    family: Family,
+    owner: &str,
+    section: &str,
+    line_number_length: LineNumberLength,
+) -> String {
     let row = family.row();
-    format!(
-        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row}.{owner}.{section}\" lowerBound=\"0\" upperBound=\"99999\"/>\r\n"
+    bounded_reference_property(
+        section,
+        &format!("{row}.{owner}.{section}"),
+        &format!(
+            " lowerBound=\"0\" upperBound=\"{}\"",
+            line_number_length.max_rows()
+        ),
     )
 }
 
@@ -553,6 +579,10 @@ pub fn reference_property(name: &str, type_name: &str, lower_bound_zero: bool) -
     } else {
         ""
     };
+    bounded_reference_property(name, type_name, lower)
+}
+
+fn bounded_reference_property(name: &str, type_name: &str, lower: &str) -> String {
     format!(
         "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
     )

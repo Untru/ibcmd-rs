@@ -106,6 +106,10 @@ and `verify-change` / `review-change` to each integrated increment.
   exact stage, schema and pending physical preimages. The empty-pending
   first File and settled-only SQL subroutes do not complete interrupted SQL,
   populated File generations or later-phase acceptance.
+- [ ] 7l (#886). Publish declared Catalog/Document attributes and tabular
+  members through one shared typed first plan on both profiles. Verify exact
+  File XML/CF cycles and SQL plans/held paths; live SQL remains distinct.
+  [Design](design-first-owner-members-886.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

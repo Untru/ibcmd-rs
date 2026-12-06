@@ -9,6 +9,9 @@ use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor
 use ibcmd_restructure_engine::restructure::{names::deflate, storage};
 use uuid::Uuid;
 
+#[path = "../../../tests/common/owner_members.rs"]
+mod owner_members;
+
 fn row(name: &str, bytes: Vec<u8>, clock: &StoredTimestamp) -> StoredRow {
     StoredRow {
         name: name.into(),
@@ -29,6 +32,15 @@ fn staged_configuration(
     profile: BootstrapProfile,
     clock: &StoredTimestamp,
     physical: bool,
+) -> ConfigurationSnapshot {
+    staged_configuration_members(profile, clock, physical, false)
+}
+
+fn staged_configuration_members(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
 ) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -67,10 +79,33 @@ fn staged_configuration(
                 BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
             };
             let relative = format!("{family}/CovTemplate.xml");
-            files.push((
-                source.join(&relative),
-                Arc::new(std::fs::read(native.join("native").join(relative)).unwrap()),
-            ));
+            let mut xml = std::fs::read(native.join("native").join(&relative)).unwrap();
+            if members {
+                let base = if family == "Catalogs" {
+                    1000u128
+                } else {
+                    2000u128
+                };
+                let mut children = owner_members::attribute_xml(
+                    &Uuid::from_u128(base + 1).to_string(),
+                    "OwnText",
+                    family == "Catalogs",
+                );
+                children.push_str(&owner_members::builtin_attributes(
+                    base * 100,
+                    family == "Catalogs",
+                ));
+                children.push_str(&owner_members::section_xml(
+                    family,
+                    "CovTemplate",
+                    base * 10,
+                    9,
+                    true,
+                ));
+                xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
+                    .into_bytes();
+            }
+            files.push((source.join(&relative), Arc::new(xml)));
         }
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -129,6 +164,73 @@ fn staged_configuration(
             new_generation_created: storage::EMPTY_GENERATION.to_vec(),
             new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
         }],
+    }
+}
+
+#[test]
+fn first_publication_inline_members_share_one_complete_plan_on_all_backend_clocks() {
+    use ibcmd_restructure::schema::SqlType;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut reference = None;
+        for clock in [
+            StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("2026-12-01T22:30:00".into()),
+        ] {
+            let source = staged_configuration_members(profile, &clock, true, true);
+            let previous = source.clone();
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let plan = plan_first(&source, &options, &clock).unwrap();
+            plan.require_source(&source).unwrap();
+            assert_eq!(source, previous);
+            assert_eq!(plan.created_tables().len(), 4);
+            assert_eq!(
+                plan.created_tables()
+                    .iter()
+                    .filter(|table| table
+                        .columns
+                        .iter()
+                        .any(|column| column.name.starts_with("_LineNo")
+                            && column.sql_type == SqlType::Numeric(9, 0)))
+                    .count(),
+                2
+            );
+            assert_eq!(plan.output().staged.len(), 0);
+            assert_eq!(plan.output().active, source.staged);
+            assert_eq!(
+                plan.output().published_schema,
+                plan.output().schema_storage[0].current_schema
+            );
+            assert_eq!(
+                plan.output()
+                    .params
+                    .iter()
+                    .find(|r| r.name == "unrelated-params"),
+                source.params.last()
+            );
+            assert_eq!(
+                plan.output()
+                    .files
+                    .iter()
+                    .find(|r| r.name == "unrelated-file"),
+                source.files.first()
+            );
+            let model = (
+                plan.created_tables().to_vec(),
+                plan.output().published_schema.clone(),
+            );
+            if let Some(reference) = &reference {
+                assert_eq!(&model, reference);
+            } else {
+                reference = Some(model);
+            }
+            let mut drift = source;
+            drift.staged[0].attributes += 1;
+            assert!(plan.require_source(&drift).is_err());
+        }
     }
 }
 

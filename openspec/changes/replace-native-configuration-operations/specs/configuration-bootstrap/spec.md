@@ -4,7 +4,8 @@
 
 First application SHALL produce a backend-independent plan containing the
 configuration's schema and required service information for the measured
-ordinary Language, CommonModule, simple Catalog and Document scope. It SHALL represent
+ordinary Language, CommonModule, Catalog and Document scope, including admitted
+declared attributes and tabular members. It SHALL represent
 an empty active configuration explicitly, without an invented previous
 generation. The executor SHALL publish configuration, schema and service
 changes as one verified operation without invoking native ibcmd.
@@ -26,6 +27,19 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** initial maps use their complete measured insertion history and do not require a fabricated old neighbour
 - **AND** either supported profile reproduces its independently measured native schema and cache results
 
+#### Scenario: Declared first-publication owner members
+
+- **GIVEN** complete Catalog and Document descriptors with declared attributes,
+  tabular sections and section attributes on either supported profile
+- **WHEN** the shared first-publication planner resolves their member identities,
+  type patterns, references and section envelopes
+- **THEN** all physical main tables are allocated first, followed by each
+  owner's members in measured order
+- **AND** the typed line-number length drives the physical section field and
+  XDTO row limit; complete registry, DBNames, schema and caches are coherent
+- **AND** malformed member/envelope/identity or unsupported unrelated owned
+  collections fail before publication, with original/backup state unchanged.
+
 #### Scenario: Physical metadata needs additional generation
 
 - **WHEN** a staged family needs physical tables or nonempty service-cache structures
@@ -35,7 +49,7 @@ changes as one verified operation without invoking native ibcmd.
 
 #### Scenario: Descriptor and identity scope
 
-- **GIVEN** a first stage with an unclassified signature, nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
+- **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
 - **WHEN** the shared first plan validates its inputs
 - **THEN** it refuses before returning a publication plan
 - **AND** the source preimage is unchanged and no platform security, licensing or identity state is created or rewritten
@@ -109,7 +123,7 @@ and the complete pre-publication backup, without invoking the platform.
 #### Scenario: First ordinary publication and repeat
 
 - **GIVEN** an empty active configuration and a complete admitted Language,
-  CommonModule, simple Catalog and Document stage
+  CommonModule, Catalog and Document stage with admitted declared members
 - **WHEN** `infobase config apply` runs with the File path and a named
   supported target platform
 - **THEN** active configuration, service state and empty application tables
