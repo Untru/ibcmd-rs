@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 use crate::restructure::caches::{
     facts::localized_pairs,
+    members::Members,
+    registry::{initial_class, initial_object_records},
     root::{collections, kind_of_class},
 };
 use crate::restructure::names::{DbNames, deflate};
@@ -252,10 +254,56 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "duplicate qualified metadata name {}",
                 names.full_name
             );
-            ensure!(
-                names.children.is_empty(),
-                "nested metadata is outside the first-application scope"
-            );
+            if matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+                ibcmd_restructure::descriptor::layout(kind)
+                    .context("missing reference descriptor layout")?
+                    .validate_initial_members(&tree, context.compat >= Compat(8, 3, 27))?;
+                let members = Members::parse(kind, &tree)?;
+                // Independent schema-backed names and cache-model readers
+                // must describe exactly the same inline ownership graph.
+                let mut declared = Vec::new();
+                for attribute in &members.attributes {
+                    declared.push((
+                        format!("{}.Attribute.{}", names.full_name, attribute.name),
+                        attribute.uuid.clone(),
+                    ));
+                }
+                for section in &members.sections {
+                    let qualified = format!("{}.TabularSection.{}", names.full_name, section.name);
+                    declared.push((qualified.clone(), section.uuid.clone()));
+                    for attribute in &section.attributes {
+                        declared.push((
+                            format!("{qualified}.Attribute.{}", attribute.name),
+                            attribute.uuid.clone(),
+                        ));
+                    }
+                }
+                let mut indexed = names.children.clone();
+                for (_, id) in &mut indexed {
+                    *id = wire_uuid(id)?.to_string();
+                }
+                declared.sort();
+                indexed.sort();
+                ensure!(
+                    declared == indexed,
+                    "inline metadata ownership census differs"
+                );
+                for (name, id) in &declared {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "duplicate initial metadata identity"
+                    );
+                    ensure!(
+                        qualified_names.insert(name.to_lowercase()),
+                        "duplicate qualified metadata name {name}"
+                    );
+                }
+            } else {
+                ensure!(
+                    names.children.is_empty(),
+                    "nested metadata is outside the first-application scope"
+                );
+            }
             for generated in &names.types {
                 for id in [&generated.type_id, &generated.value_id] {
                     ensure!(
@@ -304,13 +352,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     for (kind, objects) in root_facts.children {
-        let index = classes.len();
-        classes.push(
-            class_by_kind
-                .get(kind.as_str())
-                .with_context(|| format!("root has no class for {kind}"))?
-                .clone(),
-        );
         for object in objects {
             ensure!(
                 descriptors.insert(object.clone()),
@@ -332,14 +373,18 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         facts.uuid == object,
                         "{kind} descriptor identity differs from staged row {object}"
                     );
-                    let members =
-                        crate::restructure::caches::members::Members::parse(&kind, &tree)?;
+                    let members = Members::parse(&kind, &tree)?;
                     ensure!(
-                        members.attributes.is_empty()
-                            && members.sections.is_empty()
-                            && members.others.is_empty(),
-                        "nested schema or assets are outside the ordinary first-configuration scope"
+                        members.others.is_empty(),
+                        "nested assets are outside the ordinary first-configuration scope"
                     );
+                    records.extend(initial_object_records(
+                        &mut classes,
+                        &kind,
+                        &facts,
+                        &members,
+                        &uuid,
+                    )?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -352,6 +397,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "{kind} descriptor identity {} differs from staged row {object}",
                 header.uuid
             );
+            let index = initial_class(
+                &mut classes,
+                class_by_kind
+                    .get(kind.as_str())
+                    .with_context(|| format!("root has no class for {kind}"))?,
+            )?;
             records.push(NewRecord {
                 uuid: object,
                 parent: uuid.clone(),
@@ -360,14 +411,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 synonyms: escaped_synonyms(header.synonym),
                 flags: (0, 0),
             });
-        }
-    }
-    if !physical_objects.is_empty() {
-        let main = crate::si::parse(&registry_text(&classes, &records))?;
-        for (kind, facts, members) in &physical_objects {
-            records.extend(crate::restructure::caches::registry::object_records(
-                &main, kind, facts, members, &uuid,
-            )?);
         }
     }
     let mut asset_rows = Vec::new();

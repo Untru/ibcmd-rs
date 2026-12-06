@@ -606,6 +606,281 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
     src
 }
 
+#[path = "common/owner_members.rs"]
+mod owner_members;
+
+#[test]
+fn own_file_first_apply_declared_catalog_document_members_on_both_profiles() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("owner-member-first");
+        let source = ordinary_first_source(&dir, modern);
+        for (kind, base, digits) in [("Catalogs", 1000u128, 9u32), ("Documents", 2000u128, 7u32)] {
+            let path = source.join(kind).join("CovTemplate.xml");
+            let xml = fs::read_to_string(&path).unwrap();
+            let mut children = owner_members::attribute_xml(
+                &uuid::Uuid::from_u128(base + 1).to_string(),
+                "OwnText",
+                kind == "Catalogs",
+            );
+            children.push_str(&owner_members::builtin_attributes(
+                base * 100,
+                kind == "Catalogs",
+            ));
+            children.push_str(&owner_members::section_xml(
+                kind,
+                "CovTemplate",
+                base * 10,
+                digits,
+                true,
+            ));
+            fs::write(path, owner_members::append_children(&xml, &children)).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let definition = TableDefinition {
+            name: "APPLYCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        let control = vec![vec![Cell::Binary(vec![17; 16])]];
+        ibcmd_filedb::open_for_write(&db)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &control,
+            }])
+            .unwrap();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.clone().into_os_string(),
+        ]));
+        let staged_export = dir.join("staged");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            staged_export.clone().into_os_string(),
+        ]));
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let report_file = dir.join("apply.json");
+        let mut reportarg = std::ffi::OsString::from("--report=");
+        reportarg.push(&report_file);
+        let args = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+            reportarg,
+        ];
+        ok(&run_without_platform(&args));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_file).unwrap()).unwrap();
+        assert_eq!(report["created_tables"], 4);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let params = stored.config_rows("PARAMS").unwrap();
+        assert_eq!(
+            params
+                .iter()
+                .filter(|row| row.file_name.ends_with(".si"))
+                .count(),
+            16
+        );
+        let names = ibcmd_restructure::names::DbNames::parse_row(
+            &params
+                .iter()
+                .find(|r| r.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        for (base, digits) in [(1000u128, 9u32), (2000u128, 7u32)] {
+            let own = names
+                .number_of(&uuid::Uuid::from_u128(base + 1).to_string(), "Fld")
+                .unwrap();
+            let section_id = uuid::Uuid::from_u128(base * 10).to_string();
+            let vt = names.number_of(&section_id, "VT").unwrap();
+            let line = names.number_of(&section_id, "LineNo").unwrap();
+            let attr = names
+                .number_of(&uuid::Uuid::from_u128(base * 10 + 5).to_string(), "Fld")
+                .unwrap();
+            assert!(stored.tables().any(|t| {
+                t.fields
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case(&format!("_Fld{own}")))
+            }));
+            let table = stored
+                .tables()
+                .find(|t| t.name.to_lowercase().ends_with(&format!("_vt{vt}")))
+                .unwrap();
+            assert!(
+                table
+                    .fields
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case(&format!("_Fld{attr}")))
+            );
+            let field = table
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&format!("_LineNo{line}")))
+                .unwrap();
+            assert_eq!(
+                (field.kind, field.length, field.precision),
+                (FieldKind::Numeric, digits, 0)
+            );
+        }
+        let new_tables = stored
+            .tables()
+            .filter(|t| t.name.starts_with("_Reference") || t.name.starts_with("_Document"))
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(new_tables.len(), 4);
+        for table in new_tables {
+            assert!(stored.rows(&table).unwrap().is_empty());
+            assert_eq!(stored.verify_table_indexes(&table).unwrap(), 0);
+        }
+        assert_eq!(stored.rows("APPLYCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(stored);
+        let active = dir.join("active");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            active.clone().into_os_string(),
+        ]));
+        assert_same_tree(&staged_export, &active, &["ConfigDumpInfo.xml"]);
+        let published = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), published);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+
+        // The same publication consumes ordinary CF prepared and loaded by
+        // ibcmd-rs; neither source route depends on a platform executable.
+        let cf = dir.join("members.cf");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "save".into(),
+            dbarg,
+            platform_arg.clone(),
+            "--db".into(),
+            cf.clone().into_os_string(),
+        ]));
+        let from_cf = dir.join("cf-base");
+        let cfarg = db_path(&from_cf);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            cfarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "load".into(),
+            cfarg.clone(),
+            platform_arg.clone(),
+            cf.into_os_string(),
+        ]));
+        let cf_before = fs::read(from_cf.join("1Cv8.1CD")).unwrap();
+        let apply_args = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            cfarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ];
+        ok(&run_without_platform(&apply_args));
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&from_cf)).unwrap(),
+            cf_before
+        );
+        let mut cf_db = ibcmd_filedb::FileDb::open(&from_cf).unwrap();
+        assert!(cf_db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let cf_params = cf_db.config_rows("PARAMS").unwrap();
+        let cf_names = ibcmd_restructure::names::DbNames::parse_row(
+            &cf_params
+                .iter()
+                .find(|r| r.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        assert_eq!(names, cf_names);
+        for row in params.iter().filter(|r| r.file_name.ends_with(".si")) {
+            let rhs = cf_params
+                .iter()
+                .find(|r| r.file_name == row.file_name)
+                .unwrap();
+            assert_eq!(
+                ibcmd_restructure::names::inflate(&row.binary).unwrap(),
+                ibcmd_restructure::names::inflate(&rhs.binary).unwrap(),
+                "cache {}",
+                row.file_name
+            );
+        }
+        drop(cf_db);
+        let cf_export = dir.join("cf-export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            cfarg,
+            platform_arg,
+            cf_export.clone().into_os_string(),
+        ]));
+        assert_same_tree(&active, &cf_export, &["ConfigDumpInfo.xml"]);
+        let cf_published = fs::read(from_cf.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&apply_args));
+        assert_eq!(fs::read(from_cf.join("1Cv8.1CD")).unwrap(), cf_published);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&from_cf)).unwrap(),
+            cf_before
+        );
+    }
+}
+
 #[test]
 fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {

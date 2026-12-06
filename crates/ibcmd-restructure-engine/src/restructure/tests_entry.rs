@@ -205,6 +205,7 @@ mod synthetic {
 
     fn section(type_id: &str) -> SectionMember {
         SectionMember {
+            line_number_length: ibcmd_restructure::descriptor::LineNumberLength::LEGACY,
             uuid: SECTION.to_owned(),
             name: "Товары".to_owned(),
             synonyms: Vec::new(),
@@ -223,18 +224,33 @@ mod synthetic {
     }
 
     #[test]
-    fn a_document_reference_in_the_section_of_a_document_is_refused() {
-        let error = subtable(
-            &names(),
-            &refs(),
-            Kind::Document,
-            "Document5",
-            &section(DOCUMENT_REF),
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("refers to a document"),
-            "{error:#}"
+    fn a_document_reference_without_explicit_indexing_in_a_document_section_is_refused() {
+        for indexing in [None, Some(0), Some(2), Some(3), Some(-1)] {
+            let mut member = section(DOCUMENT_REF);
+            member.attributes[0].indexing = indexing;
+            let error =
+                subtable(&names(), &refs(), Kind::Document, "Document5", &member).unwrap_err();
+            assert!(
+                error.to_string().contains("refers to a document"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicitly_indexed_document_reference_has_the_generic_complete_section_index() {
+        let mut member = section(DOCUMENT_REF);
+        member.attributes[0].indexing = Some(1);
+        let table = subtable(&names(), &refs(), Kind::Document, "Document5", &member).unwrap();
+        let view = crate::restructure::schema::TableView::new(&table).unwrap();
+        assert_eq!(
+            view.indexes().unwrap(),
+            vec![crate::restructure::schema::IndexEntry {
+                name: "ByFieldFld12".to_owned(),
+                unique: false,
+                clustered: false,
+                fields: vec!["Fld12".to_owned(), "ID".to_owned()]
+            }]
         );
     }
 

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::caches::facts::{localized_pairs, tabular_class};
+use ibcmd_restructure::descriptor::{Coll, LineNumberLength, layout};
 
 /// The attribute collection of a catalog.
 pub const CATALOG_ATTRIBUTES: &str = "cf4abea7-37b2-11d4-940f-008048da11f9";
@@ -58,6 +59,7 @@ pub struct Member {
 /// A tabular section and its attributes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectionMember {
+    pub line_number_length: LineNumberLength,
     pub uuid: String,
     pub name: String,
     pub synonyms: Vec<(String, String)>,
@@ -80,6 +82,20 @@ impl Members {
             attribute_class(kind).with_context(|| format!("no attribute class for {kind}"))?;
         let sections_class =
             tabular_class(kind).with_context(|| format!("no sections for {kind}"))?;
+        let section_wrapper = layout(kind)
+            .context("unknown member owner kind")?
+            .collections
+            .iter()
+            .find_map(|(class, collection)| {
+                if *class != sections_class {
+                    return None;
+                }
+                match collection {
+                    Coll::TabularSections { wrapper, .. } => Some(*wrapper),
+                    _ => None,
+                }
+            })
+            .context("owner has no tabular section envelope schema")?;
         let items = row.as_list().context("a descriptor row is not a list")?;
         let count: usize = items
             .get(2)
@@ -109,7 +125,13 @@ impl Members {
                 }
             } else if class == sections_class {
                 for item in members {
-                    out.sections.push(section(item)?);
+                    let wrapped = item
+                        .as_list()
+                        .and_then(|fields| fields.first())
+                        .and_then(Brace::as_list)
+                        .context("tabular section has no envelope")?;
+                    let length = section_wrapper.line_number_length(wrapped)?;
+                    out.sections.push(section(item, length)?);
                 }
             } else if !members.is_empty() {
                 out.others.push((class, members.len()));
@@ -218,7 +240,7 @@ fn member(item: &Brace) -> Result<Member> {
 }
 
 /// A tabular section item: its own md header and every attribute below it.
-fn section(item: &Brace) -> Result<SectionMember> {
+fn section(item: &Brace, line_number_length: LineNumberLength) -> Result<SectionMember> {
     let (mut bodies, mut headers) = (Vec::new(), Vec::new());
     find(item, &mut bodies, &mut headers);
     let (uuid, name, synonyms) = header(
@@ -246,6 +268,7 @@ fn section(item: &Brace) -> Result<SectionMember> {
         );
     }
     Ok(SectionMember {
+        line_number_length,
         uuid,
         name,
         synonyms,

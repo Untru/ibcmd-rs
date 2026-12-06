@@ -620,7 +620,13 @@ pub fn subtable(
     let mut fields = vec![field(
         &format!("LineNo{line}"),
         false,
-        one("N", 5, 0, "", 0),
+        one(
+            "N",
+            u64::from(section.line_number_length.digits()),
+            0,
+            "",
+            0,
+        ),
     )];
     let mut declared = Vec::new();
     for attribute in &section.attributes {
@@ -632,12 +638,14 @@ pub fn subtable(
         let types = attribute_types(attribute, refs)?;
         // The platform indexes some references to documents in a document's tabular section although the
         // flag says `DontIndex` (two attributes of the БСП demo): what decides it is not known.
+        // Explicit Index uses the same measured declared-index rule as other attributes.
         if types
             .iter()
             .any(|entry| entry.tag == "R" && entry.reference.starts_with("Document"))
             && kind == Kind::Document
         {
-            bail!(
+            anyhow::ensure!(
+                attribute.indexing == Some(1),
                 "attribute {} of section {} refers to a document: whether the platform indexes it is not known",
                 attribute.name,
                 section.name

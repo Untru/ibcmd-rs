@@ -10,6 +10,9 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/common/owner_members.rs"]
+mod owner_members;
+
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
 }
@@ -50,6 +53,22 @@ fn single_source_input(
     nondefault: bool,
     catalogs: Option<usize>,
     document: bool,
+) -> BootstrapInput {
+    member_source_input(profile, nondefault, catalogs, document, None)
+}
+
+#[derive(Clone, Copy)]
+struct MemberSource {
+    line_length: u32,
+    full_types: bool,
+}
+
+fn member_source_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
 ) -> BootstrapInput {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -151,7 +170,34 @@ fn single_source_input(
             } else {
                 native.clone()
             };
-            let xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            if let Some(members) = members {
+                let base = match (kind, name) {
+                    ("Catalogs", "CovTemplate") => 1000u128,
+                    ("Documents", _) => 2000u128,
+                    _ => 3000u128,
+                };
+                let mut children = owner_members::attribute_xml(
+                    &Uuid::from_u128(base + 1).to_string(),
+                    "OwnText",
+                    kind == "Catalogs",
+                );
+                if members.full_types {
+                    children.push_str(&owner_members::builtin_attributes(
+                        base * 100,
+                        kind == "Catalogs",
+                    ));
+                }
+                children.push_str(&owner_members::section_xml(
+                    kind,
+                    name,
+                    base * 10,
+                    members.line_length,
+                    members.full_types,
+                ));
+                xml = owner_members::append_children(&String::from_utf8(xml).unwrap(), &children)
+                    .into_bytes();
+            }
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
     }
@@ -1094,6 +1140,348 @@ fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
         .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
         .unwrap()
         .objects
+}
+
+#[test]
+fn initial_declared_member_lengths_reach_schema_xdto_and_both_sql_renderers() {
+    use ibcmd_restructure::{
+        postgres::Renderer,
+        schema::{SqlType, create_index_sql, create_table_sql},
+        service_cache::rows,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for digits in 5..=9 {
+            let input = member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                Some(MemberSource {
+                    line_length: digits,
+                    full_types: true,
+                }),
+            );
+            let mut opts = options();
+            opts.profile = profile;
+            let result = plan(&input, &opts).unwrap();
+            assert_eq!(result.created_tables.len(), 4);
+            let xdto = result
+                .params
+                .iter()
+                .find(|row| row.name == rows::XDTO)
+                .unwrap();
+            let text =
+                ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel::from_stored(
+                    &xdto.bytes,
+                )
+                .unwrap()
+                .xml;
+            assert_eq!(
+                text.matches(&format!("upperBound=\"{}\"", 10u64.pow(digits) - 1))
+                    .count(),
+                2
+            );
+            for marker in [
+                "xs:boolean",
+                "xs:decimal",
+                "xs:dateTime",
+                "CatalogRef.CovTemplate",
+                "DocumentRef.CovTemplate",
+                "ValueStorage",
+                "UUID",
+                r#"name="Composite" nillable="true""#,
+            ] {
+                assert!(text.contains(marker), "missing XDTO {marker}");
+            }
+            let renderer = Renderer::new(63).unwrap();
+            for (kind, base) in [("Catalog", 1000u128), ("Document", 2000u128)] {
+                let object = descriptor_names(&input, kind).pop().unwrap();
+                let table_kind = if kind == "Catalog" {
+                    "Reference"
+                } else {
+                    "Document"
+                };
+                let owner = result.names.number_of(&object, table_kind).unwrap();
+                let vt = result
+                    .names
+                    .number_of(&Uuid::from_u128(base * 10).to_string(), "VT")
+                    .unwrap();
+                let line = result
+                    .names
+                    .number_of(&Uuid::from_u128(base * 10).to_string(), "LineNo")
+                    .unwrap();
+                let field = result
+                    .names
+                    .number_of(&Uuid::from_u128(base * 10 + 26).to_string(), "Fld")
+                    .unwrap();
+                let table_name = format!("_{table_kind}{owner}_VT{vt}");
+                let table = result
+                    .created_tables
+                    .iter()
+                    .find(|table| table.name == table_name)
+                    .unwrap();
+                let line_name = format!("_LineNo{line}");
+                assert_eq!(
+                    table
+                        .columns
+                        .iter()
+                        .find(|column| column.name == line_name)
+                        .unwrap()
+                        .sql_type,
+                    SqlType::Numeric(digits, 0)
+                );
+                assert_eq!(table.indexes.len(), 2);
+                assert_eq!(
+                    table.indexes[1].columns,
+                    vec![
+                        format!("_Fld{field}RRef"),
+                        format!("_{table_kind}{owner}_IDRRef")
+                    ]
+                );
+                let mssql = create_table_sql(table, "");
+                assert!(
+                    mssql.contains(&line_name) && mssql.contains(&format!("numeric({digits}, 0)"))
+                );
+                let ms_index = create_index_sql(&table.name, &table.indexes[1], "");
+                assert!(ms_index.contains(&format!("_Fld{field}RRef")));
+                let pg = renderer.create_table(table, "").unwrap().join("\n");
+                assert!(
+                    pg.contains(&line_name.to_ascii_lowercase())
+                        && pg.contains(&format!("numeric({digits},0)"))
+                );
+                assert!(pg.contains(&format!("_fld{field}rref")));
+            }
+        }
+    }
+}
+
+#[test]
+fn initial_multiple_members_allocate_mains_first_and_bind_registry_parents() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(2),
+            true,
+            Some(MemberSource {
+                line_length: 9,
+                full_types: false,
+            }),
+        );
+        let mut opts = options();
+        opts.profile = profile;
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(result.created_tables.len(), 6);
+        assert_eq!(result.names.entries.len(), 16);
+        assert_eq!(result.names.max, 70);
+        let mains: Vec<_> = result
+            .names
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind.as_str(), "Reference" | "Document"))
+            .map(|entry| entry.number)
+            .collect();
+        assert_eq!(mains.len(), 3);
+        let first_member = result
+            .names
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind.as_str(), "Fld" | "VT" | "LineNo"))
+            .map(|entry| entry.number)
+            .min()
+            .unwrap();
+        assert!(mains.iter().all(|n| *n < first_member));
+        for base in [1000u128, 2000u128, 3000u128] {
+            let own = result
+                .names
+                .number_of(&Uuid::from_u128(base + 1).to_string(), "Fld")
+                .unwrap();
+            let section = Uuid::from_u128(base * 10).to_string();
+            let vt = result.names.number_of(&section, "VT").unwrap();
+            let line = result.names.number_of(&section, "LineNo").unwrap();
+            let attr = result
+                .names
+                .number_of(&Uuid::from_u128(base * 10 + 5).to_string(), "Fld")
+                .unwrap();
+            assert_eq!([own + 1, own + 2, own + 3], [vt, line, attr]);
+        }
+        let registry = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+        for base in [1000u128, 2000u128, 3000u128] {
+            let section = Uuid::from_u128(base * 10).to_string();
+            let child = Uuid::from_u128(base * 10 + 5).to_string();
+            assert!(
+                registry
+                    .records
+                    .iter()
+                    .any(|record| record.uuid == child && record.parent == section)
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_inline_members_refuse_malformed_counts_duplicate_ids_and_unknown_reference() {
+    use ibcmd_metadata_model::metadata_model::{
+        brace::{Brace, parse_row, serialize_row},
+        export::object_names,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut opts = options();
+        opts.profile = profile;
+        let build = |digits| {
+            member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                Some(MemberSource {
+                    line_length: digits,
+                    full_types: true,
+                }),
+            )
+        };
+        for digits in [0, 4, 10, u32::MAX] {
+            assert!(plan(&build(digits), &opts).is_err());
+        }
+        let initial = build(9);
+        let document = descriptor_names(&initial, "Document").pop().unwrap();
+        let catalog = descriptor_names(&initial, "Catalog").pop().unwrap();
+        let mut damaged = initial.clone();
+        let raw = String::from_utf8(inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
+        damaged.staged_rows.insert(
+            document.clone(),
+            deflate(
+                raw.replace(
+                    &Uuid::from_u128(2001).to_string(),
+                    &Uuid::from_u128(1001).to_string(),
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+        );
+        assert!(
+            format!("{:#}", plan(&damaged, &opts).unwrap_err())
+                .contains("duplicate initial metadata identity")
+        );
+        let mut damaged = initial.clone();
+        let mut tree = parse_row(&inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
+        let Brace::List(fields) = &mut tree else {
+            unreachable!()
+        };
+        let class = ibcmd_restructure_engine::restructure::caches::members::DOCUMENT_ATTRIBUTES;
+        let attr = fields
+            .iter_mut()
+            .find_map(|field| match field {
+                Brace::List(parts) if parts.first().and_then(Brace::as_atom) == Some(class) => {
+                    Some(parts)
+                }
+                _ => None,
+            })
+            .unwrap();
+        attr[1] = Brace::num(0);
+        damaged
+            .staged_rows
+            .insert(document.clone(), deflate(&serialize_row(&tree)).unwrap());
+        assert!(
+            format!("{:#}", plan(&damaged, &opts).unwrap_err())
+                .contains("member collection count mismatch")
+        );
+        let mut damaged = initial.clone();
+        let mut tree = parse_row(&inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
+        let Brace::List(fields) = &mut tree else {
+            unreachable!()
+        };
+        let attributes = fields
+            .iter_mut()
+            .find_map(|field| match field {
+                Brace::List(parts) if parts.first().and_then(Brace::as_atom) == Some(class) => {
+                    Some(parts)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let Brace::List(item) = &mut attributes[2] else {
+            unreachable!()
+        };
+        item[1] = Brace::num(1);
+        damaged
+            .staged_rows
+            .insert(document.clone(), deflate(&serialize_row(&tree)).unwrap());
+        assert!(
+            format!("{:#}", plan(&damaged, &opts).unwrap_err())
+                .contains("unadmitted attribute adoption state")
+        );
+
+        let mut damaged = initial.clone();
+        let mut tree = parse_row(&inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
+        let Brace::List(fields) = &mut tree else {
+            unreachable!()
+        };
+        let sections = fields.iter_mut().find_map(|field| match field {
+            Brace::List(parts)
+                if parts.first().and_then(Brace::as_atom) == Some(ibcmd_restructure_engine::restructure::caches::facts::DOCUMENT_TABULAR_SECTIONS) => Some(parts),
+            _ => None,
+        }).unwrap();
+        let Brace::List(section) = &mut sections[2] else {
+            unreachable!()
+        };
+        let Brace::List(attributes) = &mut section[2] else {
+            unreachable!()
+        };
+        let link = Uuid::from_u128(20026).to_string();
+        let attribute = attributes
+            .iter_mut()
+            .skip(2)
+            .find(|item| {
+                String::from_utf8(serialize_row(item))
+                    .unwrap()
+                    .contains(&link)
+            })
+            .unwrap();
+        let Brace::List(item) = attribute else {
+            unreachable!()
+        };
+        let Brace::List(record) = &mut item[0] else {
+            unreachable!()
+        };
+        record[2] = Brace::num(0);
+        damaged
+            .staged_rows
+            .insert(document.clone(), deflate(&serialize_row(&tree)).unwrap());
+        assert!(
+            format!("{:#}", plan(&damaged, &opts).unwrap_err())
+                .contains("whether the platform indexes it is not known")
+        );
+
+        // Mutate a known reference pattern only, leaving its target's
+        // generated identity intact and every collection count correct.
+        let mut damaged = initial.clone();
+        let tree = parse_row(&inflate(&damaged.staged_rows[&catalog]).unwrap()).unwrap();
+        let ref_type = object_names("Catalog", &tree)
+            .unwrap()
+            .types
+            .into_iter()
+            .find(|t| t.category == "Ref")
+            .unwrap()
+            .type_id;
+        let raw = String::from_utf8(inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
+        assert!(raw.contains(&ref_type));
+        damaged.staged_rows.insert(
+            document.clone(),
+            deflate(
+                raw.replace(&ref_type, &Uuid::from_u128(9000000).to_string())
+                    .as_bytes(),
+            )
+            .unwrap(),
+        );
+        assert!(plan(&damaged, &opts).is_err());
+    }
 }
 
 #[test]

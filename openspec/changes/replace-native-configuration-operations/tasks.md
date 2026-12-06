@@ -102,6 +102,10 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
   preserving complete preparation and active state; reuse the existing typed
   graph and configuration snapshots. [Design](design-portable-config-check.md).
+- [ ] 7j (#886). Publish declared Catalog/Document attributes and tabular
+  members through one shared typed first plan on both profiles. Verify exact
+  File XML/CF cycles and SQL plans/held paths; live SQL remains distinct.
+  [Design](design-first-owner-members-886.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
