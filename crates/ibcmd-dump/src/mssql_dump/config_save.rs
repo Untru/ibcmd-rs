@@ -1997,7 +1997,15 @@ mod tests {
     #[test]
     fn an_unfinished_operation_is_refused_by_name() {
         assert!(refuse_unfinished_operation(["root", "version", "versions", "a.0"]).is_ok());
-        for marker in ["commit", "deleted", "dbStruFinal", "a.0.new"] {
+        for marker in [
+            "commit",
+            "deleted",
+            "dbStruFinal",
+            "a.0.new",
+            "Commit",
+            "DELETED",
+            "a.0.NEW",
+        ] {
             let error = refuse_unfinished_operation(["root", marker])
                 .unwrap_err()
                 .to_string();

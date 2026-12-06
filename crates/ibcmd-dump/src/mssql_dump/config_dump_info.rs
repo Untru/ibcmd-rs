@@ -1715,3 +1715,14 @@ pub fn read_config_dump_info_reusing(
     }
     Ok(bytes)
 }
+#[test]
+fn ordinary_selected_inventory_rejects_dynamic_alias_before_decoding_payload() {
+    let names = BTreeSet::from(["root".to_owned(), "body_DYNUPDATE_unclassified".to_owned()]);
+    let error = validate_ordinary_inventory(b"not a compressed row", &names).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("complete ordinary Config inventory"),
+        "{error:#}"
+    );
+}
