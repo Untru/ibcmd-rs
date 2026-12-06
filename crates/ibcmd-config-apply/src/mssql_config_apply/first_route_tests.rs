@@ -813,7 +813,10 @@ fn exact_851529_existing_module_uses_complete_portable_transaction_not_generic_a
         first_write < post_registration
             && post_registration < script.find("COMMIT TRANSACTION;").unwrap()
     );
-    let scratch = crate::test_scratch::TestScratch::new("portable-existing-module-recovery");
+    let scratch = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+        "ibcmd-portable-existing-module-recovery-{}",
+        Uuid::new_v4().simple()
+    )));
     let recovery = scratch.join("receipt");
     plan.portable
         .as_ref()
