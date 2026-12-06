@@ -246,6 +246,64 @@ fn initial_defined_alias_members_have_same_physical_and_xdto_domains_as_direct_t
     }
 }
 
+#[test]
+fn initial_defined_alias_consumer_refuses_unrepresented_reference_tail() {
+    fn add_tail(value: &mut Brace, defined: &[String]) -> bool {
+        let Some(items) = value.as_list_mut() else {
+            return false;
+        };
+        if items.len() == 2
+            && items[0].as_str() == Some("#")
+            && items[1]
+                .as_atom()
+                .is_some_and(|id| defined.iter().any(|known| known == id))
+        {
+            items.push(Brace::num(17));
+            return true;
+        }
+        items.iter_mut().any(|item| add_tail(item, defined))
+    }
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = cohort(profile, Case::AliasConsumers);
+        assert!(plan(&original, &options).is_ok());
+        let ids = descriptor_names(&original, "DefinedType")
+            .iter()
+            .map(|id| {
+                let row = parse_row_strict(&inflate(&original.staged_rows[id]).unwrap()).unwrap();
+                object_names("DefinedType", &row).unwrap().types[0]
+                    .type_id
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        for kind in ["Catalog", "Document"] {
+            let mut invalid = original.clone();
+            let owner = descriptor_names(&invalid, kind)
+                .into_iter()
+                .find(|id| {
+                    let mut tree =
+                        parse_row_strict(&inflate(&invalid.staged_rows[id]).unwrap()).unwrap();
+                    if !add_tail(&mut tree, &ids) {
+                        return false;
+                    }
+                    invalid
+                        .staged_rows
+                        .insert(id.clone(), deflate(&serialize_row(&tree)).unwrap());
+                    true
+                })
+                .expect("alias consumer");
+            let result = plan(&invalid, &options);
+            assert!(
+                result.is_err(),
+                "unrepresented alias tail admitted: {profile:?}/{owner}"
+            );
+        }
+    }
+}
+
 /// The saved both-profile native member controls show chronological repeated
 /// occurrences, separate hash-ordered global maps and the dependency tail.
 /// Assert exact inventories, payloads and outer key order for this public
