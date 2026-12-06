@@ -162,6 +162,14 @@ pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapsho
     Ok(result)
 }
 
+/// Full physical source for a CF replacement. Unlike an apply, a load
+/// replaces its prior stage rather than interpreting or publishing it.
+pub fn read_for_cf_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_physical(session)?;
+    crate::config_reset::require_ordinary_stage_context(&result.configuration)?;
+    Ok(result)
+}
+
 /// Reset discards a complete prepared stage, rather than applying it. Its
 /// semantic admission is separate from apply (notably a same-generation
 /// ordinary stage may be discarded). The whole descriptor and all physical

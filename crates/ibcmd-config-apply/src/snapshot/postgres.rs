@@ -10,6 +10,78 @@ use crate::sql::{
     postgres::{PgConnection, TransactionMarker, TransactionStatus, query_on_with_tag},
 };
 
+/// The measured blank database DDL in
+/// docs/apply/evidence/native-create-8.3.27/ddl-postgres.sql owns the seven
+/// represented columns of the single relation to be replaced. Other
+/// ordinary core relations are only read, never rewritten.
+const CONFIGSAVE_ADMISSION: &str = r#"
+WITH expected(num, name, ns, ty, rendered) AS (
+    VALUES
+       (1,'filename','public','mvarchar','mvarchar(128)'),
+       (2,'creation','pg_catalog','timestamp','timestamp without time zone'),
+       (3,'modified','pg_catalog','timestamp','timestamp without time zone'),
+       (4,'attributes','pg_catalog','int4','integer'),
+       (5,'datasize','pg_catalog','int8','bigint'),
+       (6,'binarydata','pg_catalog','bytea','bytea'),
+       (7,'partno','pg_catalog','int4','integer')
+), actual AS (
+    SELECT a.attnum::pg_catalog.int4 AS num, a.attname::pg_catalog.text AS name,
+       n.nspname::pg_catalog.text AS ns, t.typname::pg_catalog.text AS ty,
+       CASE WHEN n.nspname='public' AND t.typname='mvarchar'
+         THEN pg_catalog.replace(pg_catalog.format_type(a.atttypid,a.atttypmod),'public.','')
+         ELSE pg_catalog.format_type(a.atttypid,a.atttypmod) END AS rendered
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+    JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
+    WHERE a.attrelid='public.configsave'::pg_catalog.regclass AND a.attnum>0
+      AND a.attnotnull AND NOT a.attisdropped AND NOT a.atthasdef
+      AND a.attidentity='' AND a.attgenerated=''
+)
+SELECT
+    (SELECT pg_catalog.count(*)=7 FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid='public.configsave'::pg_catalog.regclass AND a.attnum>0)
+    AND EXISTS(SELECT 1 FROM pg_catalog.pg_class
+      WHERE oid='public.configsave'::pg_catalog.regclass AND relkind='r' AND relpersistence='p')
+    AND NOT EXISTS (SELECT * FROM actual EXCEPT SELECT * FROM expected)
+    AND NOT EXISTS (SELECT * FROM expected EXCEPT SELECT * FROM actual)
+    AND (SELECT pg_catalog.count(*)=1 AND pg_catalog.bool_and(indisprimary AND indisunique
+      AND indisvalid AND indisready AND indislive AND indpred IS NULL
+      AND indexprs IS NULL AND indnatts=2 AND indnkeyatts=2 AND indkey::pg_catalog.text='1 7')
+      FROM pg_catalog.pg_index WHERE indrelid='public.configsave'::pg_catalog.regclass)
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+      WHERE tgrelid='public.configsave'::pg_catalog.regclass AND tgenabled<>'D')
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE contype='f'
+      AND (conrelid='public.configsave'::pg_catalog.regclass OR confrelid='public.configsave'::pg_catalog.regclass))
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class='public.configsave'::pg_catalog.regclass)
+"#;
+
+pub fn require_configsave_layout(connection: &mut PgConnection) -> Result<()> {
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "reset requires a held PostgreSQL transaction"
+    );
+    let marker = connection
+        .transaction_marker()
+        .context("reset transaction identity missing")?;
+    let mut observed = false;
+    let (_, tag) = query_on_with_tag(connection, CONFIGSAVE_ADMISSION, &[], &mut |row| {
+        ensure!(
+            !observed && row.values.len() == 1 && row.i64(0)? == 1,
+            "reset requires the measured ordinary ConfigSave layout without deletion side effects"
+        );
+        observed = true;
+        Ok(())
+    })?;
+    ensure!(
+        observed
+            && tag.as_deref() == Some("SELECT 1")
+            && connection.transaction_status() == Some(TransactionStatus::InTransaction)
+            && connection.transaction_marker() == Some(marker),
+        "PostgreSQL reset layout observation not confirmed"
+    );
+    Ok(())
+}
+
 fn select_on(
     connection: &mut PgConnection,
     state: TransactionStatus,

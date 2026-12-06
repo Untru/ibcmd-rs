@@ -18,8 +18,10 @@ serialized pairs SHALL receive zero identities. Every other packed archive
 row SHALL remain unchanged. An archived removal list SHALL be discarded in
 favor of the list for the actual destination. Unknown or incomplete formats,
 invalid row ownership, inconsistent counts, duplicate names, unreadable
-payloads or interruption SHALL prevent publication. Ordinary database
-versions readers SHALL retain strict count validation.
+payloads or interruption SHALL prevent publication. Newly generated database
+versions maps SHALL retain strict count validation; existing native database
+counted-prefix maps use their separate measured reader with full physical
+inventory and service owner proof.
 
 #### Scenario: Complete native and own archives
 
@@ -36,7 +38,7 @@ versions readers SHALL retain strict count validation.
 - **WHEN** the database load stages it
 - **THEN** the two unconsumed serialized rows receive zero identities and
   the packed row content stays unchanged
-- **AND** the same malformed counter in an ordinary database row is refused
+- **AND** the generated database map has its precise complete pair count
 
 #### Scenario: Valid large or highly compressed source
 
@@ -55,3 +57,31 @@ versions readers SHALL retain strict count validation.
 - **WHEN** config load validates it
 - **THEN** the existing configuration, stage and backup are unchanged and
   no native or alternative backend operation is invoked
+
+#### Scenario: Unfinished or dynamic archive state
+
+- **GIVEN** a CF containing an unfinished-operation row, dynamic marker
+  or alias, or noncanonical case spelling of the archived removal marker,
+  even if its versions entry matches the physical inventory
+- **WHEN** ordinary database load validates the source
+- **THEN** it refuses before staging and preserves the complete destination
+  and prior backup.
+
+#### Scenario: Cancellation or uncertain receipt at the actual stage publication
+
+- **GIVEN** a complete prepared stage with a held destination preimage
+- **WHEN** cancellation, physical postimage verification or an exact SQL
+  transaction completion check fails during publication
+- **THEN** the operation does not report a successful stage; a precommit
+  refusal preserves the original stage and all retained data, and an
+  uncertain commit receipt is not a claim of rollback.
+
+#### Scenario: Unclassified target relation or active generation
+
+- **GIVEN** a target with an unclassified core relation, changed physical
+  identity, unfinished or dynamic active inventory, unresolved dynamic
+  Params or unsettled schema publication
+- **WHEN** ordinary database load admits the target preimage
+- **THEN** it refuses before replacing the stage; a complete ordinary native
+  counted-prefix active inventory with its mandatory identities remains
+  admissible and its actual physical names define the removal roster.

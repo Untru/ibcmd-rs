@@ -1,7 +1,8 @@
 //! Dedicated TDS transaction completion with a fallible precommit observer.
-use super::{TdsConnection, TdsPool, split_batches, sql_row};
+use super::{TdsConnection, TdsPool, insert_chunks, insert_statement, split_batches, sql_row};
 use crate::sql::{
-    CommitOutcomeUnknown, ScriptVariables, SqlCommitReceipt, SqlParam, SqlRow, SqlSession,
+    CommitOutcomeUnknown, LocalStage, ScriptVariables, SqlCommitReceipt, SqlParam, SqlRow,
+    SqlSession,
 };
 use anyhow::{Result, anyhow, ensure};
 
@@ -99,6 +100,28 @@ impl TdsPool {
         variables: ScriptVariables,
         before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
     ) -> Result<SqlCommitReceipt> {
+        self.run_precommit(None, work, variables, &mut || Ok(()), before_commit)
+    }
+
+    pub fn run_local_stage_with_precommit(
+        &self,
+        stage: &LocalStage<'_>,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
+        self.run_precommit(Some(stage), work, variables, check, before_commit)
+    }
+
+    fn run_precommit(
+        &self,
+        stage: Option<&LocalStage<'_>>,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
         let batches = split_batches(work, variables)?;
         ensure!(!batches.is_empty(), "empty transaction work");
         let mut guard = Guard {
@@ -110,6 +133,28 @@ impl TdsPool {
             initial.idle(),
             "dedicated connection initial transaction state: {initial:?}"
         );
+        if let Some(stage) = stage {
+            validate_local_stage(stage)?;
+            check()?;
+            guard.connection.run_batch(stage.create)?;
+            for chunk in insert_chunks(stage.rows, stage.columns.len()) {
+                check()?;
+                let slice = &stage.rows[chunk];
+                let statement = insert_statement(stage.table, stage.columns, slice.len());
+                let params = slice.iter().flatten().copied().collect::<Vec<_>>();
+                ensure!(
+                    guard.connection.execute(&statement, &params)? == u64::try_from(slice.len())?,
+                    "local temporary stage INSERT count differs"
+                );
+            }
+            ensure!(
+                state(&mut guard.connection)? == initial,
+                "local stage changed the dedicated session state"
+            );
+            check()?;
+            // Any failure above closes the dedicated connection; no durable
+            // work has started and its local temporary table cannot survive.
+        }
         for batch in batches {
             if let Err(error) = guard.connection.run_batch(&batch.text) {
                 return Err(guard.abort(error));
@@ -138,6 +183,9 @@ impl TdsPool {
             }
             Err(e) => return Err(guard.abort(e)),
         }
+        if let Err(error) = check() {
+            return Err(guard.abort(error));
+        }
         let receipt=guard.connection.batch_rows("IF XACT_STATE()<>1 OR @@TRANCOUNT<>1 THROW 57304,'precommit transaction state changed',1; COMMIT TRANSACTION; DECLARE @ibcmd_xact_state int=XACT_STATE(),@ibcmd_trancount int=@@TRANCOUNT; SELECT @ibcmd_xact_state,@ibcmd_trancount,@@SPID,DB_ID();").map_err(CommitOutcomeUnknown)?;
         let confirmed = decode_state(&receipt).map(|receipt| {
             receipt.idle() && receipt.session == prior.session && receipt.database == prior.database
@@ -156,9 +204,54 @@ impl TdsPool {
     }
 }
 
+fn validate_local_stage(stage: &LocalStage<'_>) -> Result<()> {
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    ensure!(
+        stage.table.strip_prefix('#').is_some_and(identifier),
+        "stage must be a local temporary table"
+    );
+    ensure!(
+        !stage.columns.is_empty() && stage.columns.iter().all(|name| identifier(name)),
+        "invalid local stage columns"
+    );
+    ensure!(
+        stage
+            .rows
+            .iter()
+            .all(|row| row.len() == stage.columns.len()),
+        "invalid local stage row width"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_stage_admits_only_single_session_identifiers_and_complete_typed_rows() {
+        let rows = vec![vec![SqlParam::Text("ordinary")]];
+        let mut stage = LocalStage {
+            create: "CREATE TABLE #stage (Name nvarchar(128))",
+            table: "#stage",
+            columns: &["Name"],
+            rows: &rows,
+        };
+        validate_local_stage(&stage).unwrap();
+        for name in ["stage", "##stage", "tempdb.dbo.stage", "#", "#two names"] {
+            stage.table = name;
+            assert!(validate_local_stage(&stage).is_err());
+        }
+        stage.table = "#stage";
+        stage.columns = &["Name", "Value"];
+        assert!(validate_local_stage(&stage).is_err());
+        stage.columns = &["Two Words"];
+        assert!(validate_local_stage(&stage).is_err());
+    }
     #[test]
     fn completion_state_requires_one_committable_transaction_or_idle() {
         let s = State {

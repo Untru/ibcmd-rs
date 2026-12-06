@@ -2,6 +2,15 @@
 use super::{SqlParam, SqlRow};
 use anyhow::Result;
 
+/// Trusted staging DDL and parameter rows for one dedicated SQL Server
+/// session's local temporary table. It is never published to other sessions.
+pub struct LocalStage<'a> {
+    pub create: &'a str,
+    pub table: &'a str,
+    pub columns: &'a [&'a str],
+    pub rows: &'a [Vec<SqlParam<'a>>],
+}
+
 /// The callback borrows the transaction's own connection, never a pool.
 pub trait SqlSession {
     fn read_rows(
@@ -57,6 +66,28 @@ mod tests {
             .run_script_with_precommit(
                 "must not run",
                 crate::sql::ScriptVariables::Refuse,
+                &mut |_| {
+                    called = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(!called);
+        assert!(format!("{error:#}").contains("no script was executed"));
+        let stage = LocalStage {
+            create: "must not run",
+            table: "#stage",
+            columns: &["Name"],
+            rows: &[],
+        };
+        let error = sql
+            .client()
+            .unwrap()
+            .run_local_stage_with_precommit(
+                &stage,
+                "must not run",
+                crate::sql::ScriptVariables::Refuse,
+                &mut || panic!("unsupported client must not reach cancellation callback"),
                 &mut |_| {
                     called = true;
                     Ok(())

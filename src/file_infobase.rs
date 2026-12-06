@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_filedb::{ConfigRow, Timestamp};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
@@ -117,7 +117,7 @@ pub(crate) fn import_source(
 pub(crate) struct Stage {
     /// The rows to write, parts split, `deleted` last when present.
     pub(crate) rows: Vec<ConfigRow>,
-    expected_stage: ibcmd_config_apply::snapshot::StageIdentity,
+    pub(crate) expected_stage: ibcmd_config_apply::snapshot::StageIdentity,
     base_free: bool,
     reason: String,
     target_rows: usize,
@@ -247,22 +247,54 @@ pub(crate) fn load_cf(
     config: &ConnectionConfig,
     input: &Path,
 ) -> Result<InfobaseConfigImportReport> {
+    load_cf_with_check(config, input, &mut || {
+        crate::cancel::check().map_err(Into::into)
+    })
+}
+
+fn load_cf_with_check(
+    config: &ConnectionConfig,
+    input: &Path,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<InfobaseConfigImportReport> {
     let data_file = config
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow!("no file infobase"))?;
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
-    let stage = plan_cf_stage(
-        session
-            .config_rows("CONFIG")
-            .map_err(|err| anyhow!("{err}"))?,
-        input,
-    )?;
-    crate::cancel::check()?;
-    let written = session
-        .replace("CONFIGSAVE", &stage.rows)
+    let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
+    let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
+    source.require_current(&session)?;
+    check()?;
+    // The writer checks once before work and once after the verified
+    // private generation, before it publishes either image or backup.
+    let mut rejected = None;
+    let result = session.mutate_at_snapshot_guarded(
+        source.source_identity(),
+        &[ibcmd_filedb::Mutation::Config {
+            table: "CONFIGSAVE",
+            rows: &stage.rows,
+        }],
+        |_| match check() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                rejected = Some(error);
+                Err(ibcmd_filedb::Error::Refused(message))
+            }
+        },
+    );
+    if let Some(error) = rejected {
+        return Err(error.context("CF File publication refused"));
+    }
+    let mut written = result
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
+    ensure!(
+        written.len() == 1,
+        "CF File publication returned unexpected mutation reports"
+    );
+    let written = written.remove(0);
     Ok(stage.load_report(
         config,
         input,
@@ -276,14 +308,23 @@ pub(crate) fn load_cf(
 /// unchanged except for the measured ordinary archive versions conversion,
 /// then `deleted` naming what the target stores and the file
 /// does not. The file replaces the whole main configuration.
-pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
-    let target = crate::mssql_dump::file_infobase_config(config_rows)?;
+pub(crate) fn plan_cf_stage_from_snapshot(
+    active: &[ibcmd_config_apply::snapshot::StoredRow],
+    input: &Path,
+) -> Result<Stage> {
     let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
         .into_iter()
         .map(|row| (row.file_name, row.blob))
         .collect::<BTreeMap<_, _>>();
-    let deleted = target
-        .stored_names
+    Ok(plan_cf_stage_entries(active, entries)?.0)
+}
+
+pub(crate) fn plan_cf_stage_entries(
+    active: &[ibcmd_config_apply::snapshot::StoredRow],
+    entries: BTreeMap<String, Vec<u8>>,
+) -> Result<(Stage, usize)> {
+    let stored_names = ibcmd_config_apply::config_reset::ordinary_active_inventory(active)?;
+    let deleted = stored_names
         .iter()
         .filter(|name| !entries.contains_key(*name))
         .cloned()
@@ -292,17 +333,63 @@ pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result
         crate::cancel::check().map_err(Into::into)
     })?;
     let expected_stage = stage_identity(&rows)?;
-    Ok(Stage {
-        rows,
-        expected_stage,
-        base_free: true,
-        reason: format!(
-            "the .cf replaces the main configuration ({} elements)",
-            entries.len()
-        ),
-        target_rows: target.stored_names.len(),
-        verification: None,
-    })
+    Ok((
+        Stage {
+            rows,
+            expected_stage,
+            base_free: true,
+            reason: format!(
+                "the .cf replaces the main configuration ({} elements)",
+                entries.len()
+            ),
+            target_rows: stored_names.len(),
+            verification: None,
+        },
+        deleted.len(),
+    ))
+}
+
+/// Verify only the planned CONFIGSAVE mutation on the held SQL connection;
+/// all other represented core bytes and timestamps must be unchanged.
+pub(crate) fn verify_cf_stage_postimage(
+    before: &ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    after: &ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    expected: &[ConfigRow],
+    timestamp: &ibcmd_config_apply::snapshot::StoredTimestamp,
+) -> Result<()> {
+    after.fingerprint()?;
+    ensure!(
+        before.active == after.active
+            && before.params == after.params
+            && before.files == after.files
+            && before.published_schema == after.published_schema
+            && before.schema_storage == after.schema_storage,
+        "CF stage changed retained core rows"
+    );
+    ensure!(
+        after.staged.len() == expected.len(),
+        "CF stage postimage part count differs"
+    );
+    let actual: BTreeMap<_, _> = after
+        .staged
+        .iter()
+        .map(|row| ((row.name.as_str(), row.part), row))
+        .collect();
+    for row in expected {
+        crate::cancel::check()?;
+        let stored = actual
+            .get(&(row.file_name.as_str(), row.part_no))
+            .context("CF stage postimage lacks a planned part")?;
+        ensure!(
+            stored.attributes == row.attributes
+                && stored.data_size == row.data_size
+                && stored.bytes == row.binary
+                && &stored.creation == timestamp
+                && &stored.modified == timestamp,
+            "CF stage postimage differs from a planned part"
+        );
+    }
+    Ok(())
 }
 
 impl Stage {
@@ -501,6 +588,60 @@ fn tree_configuration_uuid(source_root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cf_load_cancelled_at_final_file_gate_preserves_previous_image_and_backup() {
+        use std::io::Read as _;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+        let scratch = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+            "ibcmd-cf-final-file-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        fs::create_dir(&*scratch).unwrap();
+        let path = scratch.join("1Cv8.1CD");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture.join("tiny.1CD.gz")).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+        let config = ConnectionConfig {
+            dbms: "File".into(),
+            db_server: String::new(),
+            db_name: String::new(),
+            db_user: None,
+            db_pwd: None,
+            password_source: None,
+            native_config: None,
+            format: crate::cli::InfobaseConfigFormat::Xml,
+            legacy_adapter: crate::adapters::mssql_legacy::MssqlLegacyAdapter::from_legacy_selector(
+                crate::cli::InfobaseConfigSourceVersion::V2_21,
+            ),
+            xml_version_given: true,
+            file_infobase: Some(path.clone()),
+            postgres_snapshot: None,
+        };
+        let cf = fixture.join("tiny.cf");
+        load_cf(&config, &cf).unwrap();
+        let before = fs::read(&path).unwrap();
+        let backup = ibcmd_filedb::backup_file(&path);
+        let old_backup = fs::read(&backup).unwrap();
+        let mut checks = 0;
+        let error = load_cf_with_check(&config, &cf, &mut || {
+            checks += 1;
+            // First: after plan; second: writer before work; third: verified
+            // private generation immediately before publication.
+            if checks == 3 {
+                return Err(ibcmd_cancel::Cancelled.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(checks, 3);
+        assert!(ibcmd_cancel::is_cancelled(&error), "{error:#}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), old_backup);
+        assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 2);
+    }
 
     #[test]
     fn long_rows_are_split_like_the_platform_splits_them() {
