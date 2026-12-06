@@ -80,6 +80,176 @@ fn named_extensions_match_native_in_active_and_prepared_states() {
     }
 }
 #[test]
+fn native_registry_queries_report_active_digest_in_prepared_and_applied_states() {
+    // Exact native stdout on the already committed clean-room snapshots.
+    let entry = |name: &str, hash: &str| {
+        format!(
+            concat!(
+                "name                         : \"{}\"\n",
+                "version                      : \n",
+                "active                       : yes\n",
+                "purpose                      : customization\n",
+                "safe-mode                    : yes\n",
+                "security-profile-name        : \n",
+                "unsafe-action-protection     : yes\n",
+                "used-in-distributed-infobase : no\n",
+                "scope                        : infobase\n",
+                "hash-sum                     : \"{}\"\n\n",
+            ),
+            name, hash
+        )
+    };
+    let terminator = if cfg!(windows) { "\r\n" } else { "\n" };
+    for state in ["staged", "applied", "mixed"] {
+        let lab = setup("registry-query", state);
+        let before = fs::read(lab.0.join("1Cv8.1CD")).unwrap();
+        let names = ["ТестРасширение", "ДругоеРасширение"];
+        let hashes = if state == "staged" {
+            ["AAAAAAAAAAAAAAAAAAAAAAAAAAA="; 2]
+        } else {
+            [
+                "srijN1vTXmQ5lqDQDucX8cN4Q5E=",
+                "g/xg7NUgjxJuOXyvx4MH5BVWe8c=",
+            ]
+        };
+        let query = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("PATH", "")
+                .args(["infobase", "config", "extension"])
+                .args(args)
+                .arg(format!("--db-path={}", lab.0.display()))
+                .output()
+                .unwrap()
+        };
+        let listed = query(&["list"]);
+        assert!(
+            listed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        assert_eq!(
+            listed.stdout,
+            format!(
+                "{}{}{}",
+                entry(names[0], hashes[0]),
+                entry(names[1], hashes[1]),
+                terminator
+            )
+            .as_bytes()
+        );
+        for (name, hash) in names.into_iter().zip(hashes) {
+            let info = query(&["info", &format!("--name={name}")]);
+            assert!(
+                info.status.success(),
+                "{}",
+                String::from_utf8_lossy(&info.stderr)
+            );
+            assert_eq!(
+                info.stdout,
+                format!("{}{}", entry(name, hash), terminator).as_bytes()
+            );
+        }
+        let missing = query(&["info", "--name=тестрасширение"]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("'тестрасширение' не найдено"));
+        assert_eq!(query(&["info"]).status.code(), Some(2));
+        assert_eq!(
+            query(&["list", "--name=ТестРасширение"]).status.code(),
+            Some(2)
+        );
+        let repeated = query(&["list"]);
+        assert_eq!(repeated.stdout, listed.stdout);
+        assert_eq!(fs::read(lab.0.join("1Cv8.1CD")).unwrap(), before);
+    }
+}
+
+#[test]
+fn empty_and_corrupt_registry_do_not_become_partial_inventory() {
+    let lab = Scratch(
+        std::env::temp_dir().join(format!("file-extension-empty-{}", uuid::Uuid::new_v4())),
+    );
+    fs::create_dir(&lab.0).unwrap();
+    let path = lab.0.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(
+        fs::File::open(fixture().parent().unwrap().join("ru-empty.1CD.gz")).unwrap(),
+    )
+    .read_to_end(&mut bytes)
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let run = |root: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env("PATH", "")
+            .args(["infobase", "config", "extension"])
+            .args(args)
+            .arg(format!("--db-path={}", root.display()))
+            .output()
+            .unwrap()
+    };
+    let empty = run(&lab.0, &["list"]);
+    assert!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(empty.stdout.is_empty());
+    assert_eq!(
+        run(&lab.0, &["info", "--name=Absent"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // Actual own-created modern platform control: no registry rows and no
+    // source import are needed to test the ordinary empty list.
+    let modern = lab.0.join("modern");
+    let created = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "create",
+            "--platform=8.5.1.1529",
+            "--create-database",
+            "--locale=ru_RU",
+        ])
+        .arg(format!("--db-path={}", modern.display()))
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let modern_path = modern.join("1Cv8.1CD");
+    let modern_before = fs::read(&modern_path).unwrap();
+    let empty = run(&modern, &["list"]);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    assert_eq!(
+        run(&modern, &["info", "--name=Absent"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(fs::read(&modern_path).unwrap(), modern_before);
+
+    let corrupted = setup("registry-query-corrupt", "applied");
+    let path = corrupted.0.join("1Cv8.1CD");
+    let mut bytes = fs::read(&path).unwrap();
+    let magic = [0x43, 0xc2, 0x9a, 0x14];
+    let position = bytes
+        .windows(magic.len())
+        .position(|value| value == magic)
+        .unwrap();
+    bytes[position] = 0xff;
+    fs::write(&path, &bytes).unwrap();
+    for args in [&["list"][..], &["info", "--name=ТестРасширение"][..]] {
+        let refused = run(&corrupted.0, args);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("magic"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn missing_extension_does_not_publish_a_tree_or_change_the_database() {
     let root = setup("missing", "applied");
     let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();

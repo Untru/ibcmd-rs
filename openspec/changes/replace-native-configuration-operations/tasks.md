@@ -102,6 +102,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
   preserving complete preparation and active state; reuse the existing typed
   graph and configuration snapshots. [Design](design-portable-config-check.md).
+- [ ] 7j (#890). Read active local extension registry with exact held
+  snapshots and measured native output; keep live SQL acceptance separate.
+  [Design](design-local-extension-inventory-890.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
