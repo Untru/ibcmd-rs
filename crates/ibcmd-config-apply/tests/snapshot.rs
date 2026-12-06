@@ -54,6 +54,16 @@ fn an_empty_active_configuration_has_no_fabricated_generation() {
 }
 
 #[test]
+fn selected_stage_refuses_unresolved_dynamic_params_aliases() {
+    let mut source = snapshot();
+    source.validate_selected_storage().unwrap();
+    for name in ["sample_dynupdate_history", "sample_DYNUPDATE_history"] {
+        source.params = vec![row(name, b"opaque")];
+        assert!(source.validate_selected_storage().is_err());
+    }
+}
+
+#[test]
 fn prepared_stage_identity_binds_whole_parts_independent_of_order_and_storage_clock() {
     let mut s = snapshot();
     let parts = [row("multipart", b"a"), row("multipart", b"b")];

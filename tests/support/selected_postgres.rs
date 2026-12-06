@@ -25,6 +25,7 @@ pub enum Case {
     InvalidInventory,
     NilGeneration,
     SignedRoot,
+    DynamicParamsAlias,
     InvalidRelation,
     Occupied,
     WrongCopiedCount,
@@ -92,6 +93,17 @@ pub fn start(
     if case == Case::Occupied {
         snapshot.staged.push(StoredRow {
             name: "occupied".into(),
+            part: 0,
+            creation: StoredTimestamp::PostgreSql(CLOCK.into()),
+            modified: StoredTimestamp::PostgreSql(CLOCK.into()),
+            attributes: 0,
+            data_size: 1,
+            bytes: vec![42],
+        });
+    }
+    if case == Case::DynamicParamsAlias {
+        snapshot.params.push(StoredRow {
+            name: "sample_DYNUPDATE_history".into(),
             part: 0,
             creation: StoredTimestamp::PostgreSql(CLOCK.into()),
             modified: StoredTimestamp::PostgreSql(CLOCK.into()),

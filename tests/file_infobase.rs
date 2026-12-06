@@ -297,6 +297,34 @@ fn own_portable_import_files_stages_only_existing_module_on_both_profiles() {
             old_backup
         );
         fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        // Refusal must use the Params identity, not just a Config inventory.
+        let dynamic = dir.join("dynamic-params-base");
+        fs::create_dir(&dynamic).unwrap();
+        fs::write(dynamic.join("1Cv8.1CD"), &before).unwrap();
+        let mut params = ibcmd_filedb::FileDb::open(&dynamic)
+            .unwrap()
+            .config_rows("PARAMS")
+            .unwrap();
+        let mut alias = params.first().unwrap().clone();
+        alias.file_name = "sample_DYNUPDATE_history".into();
+        params.push(alias);
+        ibcmd_filedb::open_for_write(&dynamic)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        let dynamic_before = fs::read(dynamic.join("1Cv8.1CD")).unwrap();
+        let dynamic_backup = fs::read(ibcmd_filedb::backup_file(&dynamic)).unwrap();
+        let mut dynamic_args = args.clone();
+        dynamic_args[4] = db_path(&dynamic);
+        assert!(
+            !run_without_platform(&dynamic_args).status.success(),
+            "unresolved Params dynamic alias admitted"
+        );
+        assert_eq!(fs::read(dynamic.join("1Cv8.1CD")).unwrap(), dynamic_before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&dynamic)).unwrap(),
+            dynamic_backup
+        );
         ok(&run_without_platform(&args));
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
@@ -429,6 +457,7 @@ fn exercise_postgres_selected(
         Case::InvalidInventory,
         Case::NilGeneration,
         Case::SignedRoot,
+        Case::DynamicParamsAlias,
         Case::InvalidRelation,
         Case::Occupied,
         Case::WrongCopiedCount,
@@ -477,7 +506,11 @@ fn exercise_postgres_selected(
                 assert_eq!(receipt.queries.len(), 1);
                 assert!(receipt.copied.is_empty());
             }
-            Case::Occupied | Case::InvalidInventory | Case::NilGeneration | Case::SignedRoot => {
+            Case::Occupied
+            | Case::InvalidInventory
+            | Case::NilGeneration
+            | Case::SignedRoot
+            | Case::DynamicParamsAlias => {
                 assert!(receipt.copied.is_empty());
                 assert_eq!(receipt.queries.last().map(String::as_str), Some("ROLLBACK"));
             }
@@ -622,6 +655,22 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             "--locale=en_US".into(),
             "--create-database".into(),
         ]));
+        let check_metadata = || {
+            let file = db.join("1Cv8.1CD");
+            let before = fs::read(&file).unwrap();
+            let backup = ibcmd_filedb::backup_file(&db);
+            let backup_before = fs::read(&backup).ok();
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "check".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+            ]));
+            assert_eq!(fs::read(file).unwrap(), before);
+            assert_eq!(fs::read(backup).ok(), backup_before);
+        };
+        check_metadata();
         ok(&run_without_platform(&[
             "infobase".into(),
             "config".into(),
@@ -630,6 +679,7 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             platform_arg.clone(),
             source.into_os_string(),
         ]));
+        check_metadata();
         let staged_export = dir.join("staged");
         ok(&run_without_platform(&[
             "infobase".into(),
@@ -681,6 +731,7 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             assert_eq!(stored.verify_table_indexes(&name).unwrap(), 0);
         }
         drop(stored);
+        check_metadata();
         let active_export = dir.join("active");
         ok(&run_without_platform(&[
             "infobase".into(),
