@@ -368,6 +368,10 @@ impl Change {
         !self.borrowed.is_empty()
     }
 
+    pub(super) fn proves_catalogue_reference(&self, id: Uuid) -> bool {
+        !self.is_document() && self.adopted == id
+    }
+
     fn is_document(&self) -> bool {
         matches!(self.field_type, FieldType::DocumentString(_))
     }

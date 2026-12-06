@@ -1735,6 +1735,7 @@ fn reference_tables(
     names: &DbNames,
     extension_id: [u8; 16],
     proposed_identities: Option<&IdentityMap>,
+    field_changes: &[adopted_fields::Change],
 ) -> Result<RefTables> {
     let p = param(s, "a07b62f0-1f01-484a-93d9-d42764cedac0.si")?;
     let text = inflate(&p.data).unwrap_or_else(|_| p.data.clone());
@@ -1752,10 +1753,22 @@ fn reference_tables(
                 &facts.generated_type("Ref")?.type_id,
                 &format!("{}{n}", o.table_kind()),
             );
-        } else if o.adopted()?
-            && let Ok(adoption) = ChildlessAdoption::identity(o, &o.label())
-        {
-            aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
+        } else if o.adopted()? {
+            let label = o.label();
+            let id = Uuid::parse_str(&o.uuid)?;
+            // Only opt into the richer alias when its field route proved the
+            // same base object. Retained adoptions can carry unrelated controls.
+            let adoption = if field_changes
+                .iter()
+                .any(|field| field.proves_catalogue_reference(id))
+            {
+                Some(ChildlessAdoption::identity(o, &label)?)
+            } else {
+                ChildlessAdoption::classify(o, &label).ok()
+            };
+            if let Some(adoption) = adoption {
+                aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
+            }
         }
     }
     let mut active_identities = None;
@@ -2525,6 +2538,7 @@ fn plan_with_main_context(
         adoptions
             .as_ref()
             .map(|publication| &publication.identities),
+        &transition.adopted_fields,
     )?;
     let old_context = DescriptorContext::new(
         base,
@@ -3233,6 +3247,7 @@ mod tests {
             &names,
             extension_id,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(refs.get(&base_type), Some("Reference70"));
@@ -3248,6 +3263,7 @@ mod tests {
             &names,
             extension_id,
             None,
+            &[],
         );
         assert!(
             mismatch.is_err(),
@@ -3266,12 +3282,13 @@ mod tests {
             &names,
             extension_id,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(refs.get(type_id), None);
 
         state.services.clear();
-        let refs = reference_tables(&state, &[object], &names, extension_id, None).unwrap();
+        let refs = reference_tables(&state, &[object], &names, extension_id, None, &[]).unwrap();
         assert_eq!(refs.get(type_id), None);
     }
 
