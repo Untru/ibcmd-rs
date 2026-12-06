@@ -1,0 +1,57 @@
+## ADDED Requirements
+
+### Requirement: Ordinary CF load validates and stages the complete main archive
+
+`infobase config load <file.cf>` SHALL use the checked normal Source policy
+on File, PostgreSQL and MSSQL. Container ownership, format, complete raw
+DEFLATE payloads and complete physical archive inventory SHALL remain
+validated. Checked resource accounting and cooperative cancellation SHALL
+replace arbitrary valid-source size and compression-ratio quotas. Existing
+bounded research interfaces SHALL retain their bounded semantics.
+
+The database staging boundary SHALL convert a complete measured ordinary
+CF versions envelope into the strict complete database inventory. Counted
+row identities and the archive generation SHALL be retained; missing
+embedded root/version identities SHALL use the measured zero identity,
+the versions identity SHALL be fresh, and the measured two unconsumed
+serialized pairs SHALL receive zero identities. Every other packed archive
+row SHALL remain unchanged. An archived removal list SHALL be discarded in
+favor of the list for the actual destination. Unknown or incomplete formats,
+invalid row ownership, inconsistent counts, duplicate names, unreadable
+payloads or interruption SHALL prevent publication. Ordinary database
+versions readers SHALL retain strict count validation.
+
+#### Scenario: Complete native and own archives
+
+- **GIVEN** a complete ordinary main configuration CF for a measured profile
+- **WHEN** the standalone config load operates without native tools
+- **THEN** the stage contains every packed non-service row unchanged and the
+  correctly converted complete versions inventory
+- **AND** the shared export reads its complete effective metadata tree
+
+#### Scenario: Measured two-pair deficit in a native CF
+
+- **GIVEN** a complete ordinary archive whose declared versions count is two
+  below its serialized pair count and whose embedded service identities are absent
+- **WHEN** the database load stages it
+- **THEN** the two unconsumed serialized rows receive zero identities and
+  the packed row content stays unchanged
+- **AND** the same malformed counter in an ordinary database row is refused
+
+#### Scenario: Valid large or highly compressed source
+
+- **GIVEN** a complete archive with a valid body exceeding a research decoder's
+  compression-ratio or aggregate size quota
+- **WHEN** the ordinary database loader verifies it
+- **THEN** it must be accepted subject to actual resource availability and
+  checked representable storage sizes
+- **AND** truncated streams, trailing bytes, cancellation and allocation
+  failures are explicit errors before any new stage is published
+
+#### Scenario: Archive proof does not bind the physical inventory
+
+- **GIVEN** a malformed or unclassified archive, missing service row or
+  inconsistent physical version-map inventory
+- **WHEN** config load validates it
+- **THEN** the existing configuration, stage and backup are unchanged and
+  no native or alternative backend operation is invoked

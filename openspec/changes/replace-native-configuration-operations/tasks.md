@@ -68,6 +68,11 @@ and `verify-change` / `review-change` to each integrated increment.
   the complete cycle. Add coverage variants before fixes for mismatches
   originating in typical configurations. Preserve fail-closed validation
   for corrupt input; a supported valid input must be implemented.
+- [ ] 7b (#877). Apply normal checked Source accounting to the complete CF
+  database load; convert the measured native/own archived version inventories
+  to strict complete database row inventories. Verify both profiles on
+  small retained fixtures without platform tools, preservation on refusal,
+  and shared synthetic staging for SQL; retain the live acceptance gap.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

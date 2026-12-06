@@ -233,6 +233,7 @@ pub(crate) fn load_cf(
             .map_err(|err| anyhow!("{err}"))?,
         input,
     )?;
+    crate::cancel::check()?;
     let written = session
         .replace("CONFIGSAVE", &stage.rows)
         .map_err(|err| anyhow!("{err}"))
@@ -246,10 +247,9 @@ pub(crate) fn load_cf(
     ))
 }
 
-/// The stage of a `.cf` over the target's `CONFIG` rows: every element of
-/// the file as it is (the platform's own load keeps them byte for byte:
-/// 8.5.1.1529 into an empty PostgreSQL infobase staged `tiny`'s elements
-/// unchanged), then `deleted` naming what the target stores and the file
+/// The stage of a `.cf` over the target's `CONFIG` rows: packed elements
+/// unchanged except for the measured ordinary archive versions conversion,
+/// then `deleted` naming what the target stores and the file
 /// does not. The file replaces the whole main configuration.
 pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
@@ -264,7 +264,9 @@ pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result
         .cloned()
         .collect::<Vec<_>>();
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows: stage_rows_with_check(&entries, &deleted, &mut || {
+            crate::cancel::check().map_err(Into::into)
+        })?,
         base_free: true,
         reason: format!(
             "the .cf replaces the main configuration ({} elements)",
@@ -400,31 +402,61 @@ pub(crate) fn stage_rows(
     entries: &BTreeMap<String, Vec<u8>>,
     deleted: &[String],
 ) -> Result<Vec<ConfigRow>> {
+    stage_rows_with_check(entries, deleted, &mut || Ok(()))
+}
+
+fn stage_rows_with_check(
+    entries: &BTreeMap<String, Vec<u8>>,
+    deleted: &[String],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<ConfigRow>> {
+    check()?;
     let now = Timestamp::now_utc();
     let deleted_row = crate::mssql::stage_deleted_row(deleted)?;
-    let mut rows = Vec::with_capacity(entries.len() + 1);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(
+        entries
+            .len()
+            .checked_add(1)
+            .context("CONFIGSAVE row count overflow")?,
+    )
+    .context("allocate CONFIGSAVE rows")?;
     let all = entries
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .chain(std::iter::once(("deleted", deleted_row.as_slice())));
     for (name, bytes) in all {
-        let parts: Vec<&[u8]> = if bytes.is_empty() {
-            vec![bytes]
-        } else {
-            bytes.chunks(PART_BYTES).collect()
-        };
-        for (part_no, part) in parts.into_iter().enumerate() {
+        check()?;
+        let data_size = u64::try_from(bytes.len()).context("CONFIGSAVE DataSize overflow")?;
+        for (part_no, part) in bytes
+            .chunks(PART_BYTES)
+            .chain(bytes.is_empty().then_some(bytes))
+            .enumerate()
+        {
+            check()?;
+            rows.try_reserve(1).context("allocate CONFIGSAVE part")?;
+            let mut file_name = String::new();
+            file_name
+                .try_reserve_exact(name.len())
+                .context("allocate CONFIGSAVE row name")?;
+            file_name.push_str(name);
+            let mut binary = Vec::new();
+            binary
+                .try_reserve_exact(part.len())
+                .context("allocate CONFIGSAVE binary part")?;
+            binary.extend_from_slice(part);
             rows.push(ConfigRow {
-                file_name: name.to_string(),
-                part_no: part_no as u32,
+                file_name,
+                part_no: u32::try_from(part_no).context("CONFIGSAVE PartNo overflow")?,
                 creation: now,
                 modified: now,
                 attributes: 0,
-                data_size: bytes.len() as u64,
-                binary: part.to_vec(),
+                data_size,
+                binary,
             });
         }
     }
+    check()?;
     Ok(rows)
 }
 

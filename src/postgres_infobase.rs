@@ -60,6 +60,7 @@ pub(crate) fn load_cf(
     PgClient::new(target).with_session(|connection| {
         begin_stage(connection)?;
         let stage = crate::file_infobase::plan_cf_stage(read_rows(connection, "config")?, input)?;
+        crate::cancel::check()?;
         let before = write_stage(connection, &stage.rows)
             .with_context(|| format!("не удалось записать configsave базы {}", database))?;
         let after = stage.rows.len();
@@ -310,11 +311,14 @@ mod tests {
                         );
                         assert_eq!(copy_frames.pop().unwrap(), (-1i16).to_be_bytes());
                         assert!(copy_frames.len() > 1);
+                        let mut inventory = std::collections::BTreeSet::new();
+                        let mut versions = None;
                         for row in &copy_frames[1..] {
                             let mut fields = row.as_slice();
                             let mut count = [0; 2];
                             fields.read_exact(&mut count).unwrap();
                             assert_eq!(i16::from_be_bytes(count), 5);
+                            let mut columns = Vec::new();
                             for expected in [None, Some(4), Some(8), None, Some(4)] {
                                 let mut length = [0; 4];
                                 fields.read_exact(&mut length).unwrap();
@@ -322,10 +326,32 @@ mod tests {
                                 if let Some(expected) = expected {
                                     assert_eq!(length, expected);
                                 }
+                                columns.push(&fields[..length]);
                                 fields = &fields[length..];
                             }
                             assert!(fields.is_empty());
+                            let name = std::str::from_utf8(columns[0]).unwrap();
+                            assert_eq!(i32::from_be_bytes(columns[4].try_into().unwrap()), 0);
+                            assert_eq!(
+                                i64::from_be_bytes(columns[2].try_into().unwrap()),
+                                columns[3].len() as i64
+                            );
+                            if name != "deleted" {
+                                assert!(inventory.insert(name.to_owned()));
+                            }
+                            if name == "versions" {
+                                versions = Some(columns[3]);
+                            }
                         }
+                        let versions = versions.expect("CF stage contains versions");
+                        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(
+                            versions,
+                        )
+                        .unwrap();
+                        let map =
+                            ibcmd_restructure::configuration_service::parse_versions_plain(&plain)
+                                .unwrap();
+                        map.validate_exact_inventory(&inventory).unwrap();
                         send(&mut stream, b'C', b"COPY\0");
                         send(&mut stream, b'Z', b"T");
                         continue;
@@ -412,6 +438,26 @@ mod tests {
                 .iter()
                 .any(|query| query.starts_with("INSERT INTO configsave"))
         );
+        let versions = queries
+            .iter()
+            .find(|query| {
+                query.starts_with("INSERT INTO configsave")
+                    && query.contains("CAST(E'versions' AS mvarchar)")
+            })
+            .unwrap();
+        let packed = versions
+            .split_once("decode('")
+            .unwrap()
+            .1
+            .split_once("', 'hex')")
+            .unwrap()
+            .0;
+        let packed = ibcmd_postgres::decode_bytea(packed.as_bytes()).unwrap();
+        let plain =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&packed).unwrap();
+        let map = ibcmd_restructure::configuration_service::parse_versions_plain(&plain).unwrap();
+        assert!(map.entries.contains_key("root") && map.entries.contains_key("version"));
+        assert_ne!(map.entries["versions"], ibcmd_restructure::brace::NIL_UUID);
         assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
     }
 
