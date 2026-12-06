@@ -32,7 +32,8 @@ no-op исходного 1CD после повторного apply и settled re
 [MSSQL 8.5.1.1529, существующий модуль](../../openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md),
 [существующие SQL-расширения, чтение, свойства и staging](../../openspec/changes/replace-native-configuration-operations/evidence/live-sql-existing-extension-20261206.md),
 [File, существующие расширения, активация](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-file-20261206.md),
-[MSSQL, собственная активация, транзакционные тесты](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-mssql-20261206.md).
+[MSSQL, собственная активация, транзакционные тесты](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-mssql-20261206.md),
+[MSSQL, живая активация 27/1529](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-integrated-live-20261206.md).
 
 ## Загрузка и применение — разные результаты
 
@@ -65,7 +66,7 @@ no-op исходного 1CD после повторного apply и settled re
 | `config export/import all-extensions`, named CFE save/load | собственный export/stage | собственный export/stage | собственный export/stage | #898/#903: существующие settled local, полный stage без активации; first install отдельно |
 | `config extension list/info` | собственное чтение активного реестра | собственный защищённый снимок | собственный защищённый снимок | #890: точный активный CAS хеш; распределённые/управляемые режимы отдельно |
 | `config extension update` | собственный локальный property update | собственный локальный property update | собственный локальный property update | #902, только измеренные свойства существующего реестра; произвольная модификация не доказана |
-| `config apply --extension` | собственная активация обычного существующего модуля/Version | отказ для локального пути | собственная ограниченная обычная активация*, ранее допущенный управляемый путь зависит от RAS | #909: PostgreSQL, живая SQL Server приёмка, новые/структурные расширения, полная runtime-приёмка |
+| `config apply --extension` | собственная активация обычного существующего модуля/Version | отказ для локального пути | собственная обычная активация на 27.2214 и 1529 (без legacy-маркера), ранее допущенный управляемый путь зависит от RAS | #909: PostgreSQL, неподтверждённый legacy-маркер 1529, новые/структурные расширения, полная runtime-приёмка |
 | `config extension create/delete` | отказ | отказ | отказ в локальном синтаксисе ibcmd | #840: preflight не создаёт регистрацию; #817: точный lifecycle удаления |
 | `config support disable` | отказ | отказ | отказ | #911: собственное изменение поддержки, отдельный точный preimage/postimage без изменения подписи или лицензирования по догадке |
 | `config data-separation list` | собственное чтение деклараций | собственный защищённый снимок* | собственный защищённый снимок* | #882: непустая живая SQL и точная stdout; #910: физическая публикация separator/schema отдельно |
