@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::mssql_config_apply::versions::{VersionsRow, parse_dynamic_history, parse_versions};
 
 pub mod mssql;
+pub mod postgres;
 
 /// Preserve the physical representation, including the backend that owns it.
 /// Converting a File BCD value into SQL text is an executor decision, not a

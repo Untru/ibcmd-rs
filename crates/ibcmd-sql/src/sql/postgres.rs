@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{Dbms, ScriptVariables, SqlClient, SqlParam, SqlRow, SqlValue};
 
-pub use ibcmd_postgres::{PgConnection, PgTarget, decode_bytea};
+pub use ibcmd_postgres::{PgConnection, PgTarget, TransactionStatus, decode_bytea};
 
 /// Built-in PostgreSQL backend for the shared SQL interface.
 pub struct PgClient {
@@ -117,12 +117,33 @@ fn query(
     params: &[SqlParam<'_>],
     each: &mut dyn FnMut(SqlRow) -> Result<()>,
 ) -> Result<u64> {
+    query_on(connection, statement, params, each)
+}
+
+/// Decode rows using the shared SQL types on a caller-owned connection.
+/// Transaction and lock state remain on that connection for the whole operation.
+pub fn query_on(
+    connection: &mut PgConnection,
+    statement: &str,
+    params: &[SqlParam<'_>],
+    each: &mut dyn FnMut(SqlRow) -> Result<()>,
+) -> Result<u64> {
+    query_on_with_tag(connection, statement, params, each).map(|(count, _)| count)
+}
+
+/// Retain the backend command tag as well as the legacy affected-row count.
+pub fn query_on_with_tag(
+    connection: &mut PgConnection,
+    statement: &str,
+    params: &[SqlParam<'_>],
+    each: &mut dyn FnMut(SqlRow) -> Result<()>,
+) -> Result<(u64, Option<String>)> {
     let encoded: Vec<_> = params.iter().copied().map(encode).collect();
     let params: Vec<_> = encoded
         .iter()
         .map(|(oid, bytes)| (*oid, bytes.as_ref()))
         .collect();
-    connection.query_params(statement, &params, |types, fields| {
+    connection.query_params_with_tag(statement, &params, |types, fields| {
         ensure!(
             types.len() == fields.len(),
             "PostgreSQL row width differs from its description"
