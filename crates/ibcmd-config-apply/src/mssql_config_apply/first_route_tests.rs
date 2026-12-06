@@ -63,6 +63,8 @@ mod accumulation_register_source;
 mod initial_constants;
 #[path = "../../../../tests/common/initial_enums.rs"]
 mod initial_enums;
+#[path = "../../../../tests/common/selected_scalar_templates.rs"]
+mod selected_scalar_templates;
 
 fn stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, false, None)
@@ -211,6 +213,71 @@ fn stage_profile_with_objects(
             new_generation_dropped: schema,
         }],
     }
+}
+
+fn scalar_body(extension: &str, bytes: &[u8]) -> Vec<u8> {
+    use ibcmd_compiler_families::compiler::families::template_payload;
+    if extension == "txt" {
+        template_payload::encode_text_source(bytes).unwrap()
+    } else {
+        template_payload::encode_binary_source(bytes).unwrap()
+    }
+}
+
+fn scalar_first_stage_85() -> ConfigurationSnapshot {
+    let mut blank = stage_profile(true);
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let source = fixtures.join("tiny-source");
+    let path = source.join("Configuration.xml");
+    let mut configuration = std::fs::read(&path).unwrap();
+    let mut files = vec![(path, Arc::new(configuration.clone()))];
+    for folder in ["Languages", "CommonModules"] {
+        for item in std::fs::read_dir(source.join(folder)).unwrap() {
+            let path = item.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "xml") {
+                files.push((path.clone(), Arc::new(std::fs::read(path).unwrap())));
+            }
+        }
+    }
+    selected_scalar_templates::append(&fixtures, &source, true, &mut configuration, &mut files);
+    let facts = root::configuration_facts(&configuration).unwrap();
+    let context = DescriptorContext::with_files(&source, "2.21", &files).unwrap();
+    blank
+        .staged
+        .retain(|row| row.name != facts.uuid && row.name != "versions");
+    for entry in context
+        .index
+        .objects
+        .values()
+        .filter(|entry| entry.uuid == facts.uuid || entry.kind == "CommonTemplate")
+    {
+        let xml = &files
+            .iter()
+            .find(|(path, _)| path == &entry.path)
+            .unwrap()
+            .1;
+        blank.staged.push(stored(
+            &entry.uuid,
+            deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap()).unwrap(),
+        ));
+    }
+    for (i, (_, _, extension, id)) in selected_scalar_templates::TEMPLATES.iter().enumerate() {
+        blank.staged.push(stored(
+            &format!("{}.0", Uuid::from_u128(*id)),
+            scalar_body(extension, selected_scalar_templates::INITIAL[i]),
+        ));
+    }
+    let names = blank
+        .staged
+        .iter()
+        .map(|row| row.name.clone())
+        .collect::<Vec<_>>();
+    blank.staged.push(stored(
+        "versions",
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    ));
+    blank
 }
 
 fn text(s: impl Into<String>) -> SqlValue {
@@ -955,6 +1022,119 @@ fn ordinary_existing_module_stage_85() -> ConfigurationSnapshot {
     versions.data_size = versions.bytes.len() as u64;
     source.staged = vec![active("root"), active("version"), body, versions];
     source
+}
+
+#[test]
+fn exact_851529_scalar_template_uses_portable_copy_and_retains_exact_preimages() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let mut source = crate::portable::plan_first(
+        &scalar_first_stage_85(),
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform85,
+            ..Default::default()
+        },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+    )
+    .unwrap()
+    .output()
+    .clone();
+    let active = |name: &str| {
+        source
+            .active
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .clone()
+    };
+    let mut staged = vec![active("root"), active("version")];
+    let mut changed = Vec::new();
+    for (i, (_, _, extension, id)) in selected_scalar_templates::TEMPLATES.iter().enumerate() {
+        let owner = Uuid::from_u128(*id).to_string();
+        let body = format!("{owner}.0");
+        let mut descriptor = active(&owner);
+        descriptor.modified = StoredTimestamp::SqlServer("4026-12-02T00:00:00".into());
+        staged.push(descriptor);
+        staged.push(stored(
+            &body,
+            scalar_body(extension, selected_scalar_templates::CHANGED[i]),
+        ));
+        changed.extend([owner, body]);
+    }
+    staged.push(stored(
+        "versions",
+        ibcmd_module_blob::patch_versions_blob_bytes(&active("versions").bytes, &changed, true)
+            .unwrap()
+            .blob,
+    ));
+    source.staged = staged;
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+    let script = plan.script.as_deref().unwrap();
+    assert_eq!(
+        script
+            .matches("snapshot guard requires a transaction")
+            .count(),
+        2
+    );
+    assert!(script.contains("INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave"));
+    assert!(
+        script.contains("DELETE FROM dbo.ConfigSave;") && script.contains("COMMIT TRANSACTION;")
+    );
+    assert!(
+        !script.contains("INSERT INTO dbo.Params (")
+            && !script.contains("UPDATE dbo.SchemaStorage SET")
+            && !script.to_ascii_lowercase().contains("create table dbo.")
+    );
+    let scratch = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+        "ibcmd-scalar-template-preimages-{}",
+        Uuid::new_v4().simple()
+    )));
+    let recovery = scratch.join("receipt");
+    plan.portable
+        .as_ref()
+        .unwrap()
+        .write_recovery(&options, &recovery, "ordinary-scalar")
+        .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(recovery.join("manifest.json")).unwrap()).unwrap();
+    for name in &changed {
+        assert!(
+            manifest["changed_active_config"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == name)
+        );
+    }
+    let mut bad = source.clone();
+    let name = format!(
+        "{}.0",
+        Uuid::from_u128(selected_scalar_templates::TEMPLATES[0].3)
+    );
+    let mut bytes = bad
+        .active
+        .iter()
+        .find(|r| r.name == name)
+        .unwrap()
+        .bytes
+        .clone();
+    bytes.push(0);
+    for record in bad
+        .active
+        .iter_mut()
+        .chain(&mut bad.staged)
+        .filter(|r| r.name == name)
+    {
+        record.bytes = bytes.clone();
+        record.data_size = bytes.len() as u64;
+    }
+    assert!(plan_with_gate(&mock(bad), &options, &NeverGate).is_err());
 }
 
 #[test]
