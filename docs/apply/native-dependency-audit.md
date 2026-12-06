@@ -33,7 +33,8 @@ no-op исходного 1CD после повторного apply и settled re
 [существующие SQL-расширения, чтение, свойства и staging](../../openspec/changes/replace-native-configuration-operations/evidence/live-sql-existing-extension-20261206.md),
 [File, существующие расширения, активация](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-file-20261206.md),
 [MSSQL, собственная активация, транзакционные тесты](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-mssql-20261206.md),
-[MSSQL, живая активация 27/1529](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-integrated-live-20261206.md).
+[MSSQL, живая активация 27/1529](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-integrated-live-20261206.md),
+[PG, выбранные тела шаблонов и healthy repair](../../openspec/changes/replace-native-configuration-operations/evidence/live-pg-selected-templates-repair-20261206.md).
 
 ## Загрузка и применение — разные результаты
 
@@ -57,12 +58,12 @@ no-op исходного 1CD после повторного apply и settled re
 | `config export` | свой код | свой клиент | свой клиент | сохранить точную классификацию неизвестных форматов и расширений, включая #816 |
 | `config export info/status/objects` | свой маршрут | свой маршрут | свой маршрут | измерены обычные локальные операции; дополнительные варианты и расширения отдельно |
 | `config import`, `config load` | свой CONFIGSAVE | свой configsave | свой ConfigSave | собственное последующее применение и реструктуризация |
-| `config import files` | собственная подготовка существующих модулей | собственная подготовка существующих модулей | свой код с ограничениями, включая исправление collation #904 | #913: обычные выбранные тела шаблонов; остальные виды выбранных файлов/удаление |
+| `config import files` | собственная подготовка существующих модулей и обычных scalar template bodies | собственная подготовка существующих модулей и обычных scalar template bodies | свой код с ограничениями, включая исправление collation #904 | #913: MSSQL выбранные template stage/apply, остальные виды файлов/удаление |
 | `config save` | свой код | свой код | свой код | произвольные CFE/необычные стадии отдельно |
 | `config apply` | первое применение допущенных типов и повторное применение обычных существующих модулей | свой первый и обычный существующий модульный маршрут | собственное первое применение и допущенные существующие изменения, обычный модуль на 8.5.1.1529 | неизвестные семейства, сложные структурные переходы и режимы dynamic/online |
 | `config check` | собственная проверка метаданных | собственный защищённый снимок | собственный защищённый снимок | read-only проверка целого эффективного поколения, не компиляция BSL или аудит прикладной схемы |
 | `config reset` | собственный сброс обычной стадии | собственный сброс обычной стадии | собственный сброс обычной стадии | расширения, удалённые и незавершённые состояния отдельно |
-| `config repair` | доказанное прерванное первое применение с пустыми NG | settled no-op и ограниченное восстановление первой пустой не-seeded генерации* | settled no-op* | #884: живая PG-приёмка, прерванный MSSQL, заполненные/иные NG, поздние фазы |
+| `config repair` | доказанное прерванное первое применение с пустыми NG | живой healthy prepared/settled no-op и ограниченное восстановление первой пустой не-seeded генерации* | settled no-op* | #884: реальное прерванное PG/MSSQL, заполненные/иные NG, поздние фазы |
 | `config export/import all-extensions`, named CFE save/load | собственный export/stage | собственный export/stage | собственный export/stage | #898/#903: существующие settled local, полный stage без активации; first install отдельно |
 | `config extension list/info` | собственное чтение активного реестра | собственный защищённый снимок | собственный защищённый снимок | #890: точный активный CAS хеш; распределённые/управляемые режимы отдельно |
 | `config extension update` | собственный локальный property update | собственный локальный property update | собственный локальный property update | #902, только измеренные свойства существующего реестра; произвольная модификация не доказана |

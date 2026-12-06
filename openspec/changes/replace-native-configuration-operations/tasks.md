@@ -191,9 +191,9 @@ and `verify-change` / `review-change` to each integrated increment.
   declared independent/simultaneous separators. Strict declaration preflight
   is not actual publication. [Design](design-declared-separation-preflight-910.md).
 - [ ] 7af (#913). Own existing selected ordinary scalar CommonTemplate body
-  staging and apply on all three backends and both profiles; File confirmed,
-  PostgreSQL held tests and live acceptance distinct, MSSQL selected stage
-  and full lifecycle still open. [Design](design-selected-scalar-templates-913.md).
+  staging and apply on all three backends and both profiles; File and live
+  PostgreSQL confirmed, MSSQL 1529 dry-plan only, selected stage and full
+  lifecycle still open. [Design](design-selected-scalar-templates-913.md).
 - [ ] 7ag (#911). Replace configuration support removal with an independently
   measured isolated support-only lifecycle, without guessing opaque vendor
   records. Historical mixed measurements are not acceptance.
