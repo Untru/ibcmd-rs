@@ -1,0 +1,337 @@
+//! Native `config extension list/info` is the active registry, not CAS XML.
+use super::{
+    ExtensionRegistryDecodeError, decode_bool, decode_exact_version, validate_metadata_payload,
+};
+use ibcmd_schema::extension_registry::{ExtensionRegistryLayout as L, SqlExtensionStorageLayout};
+use std::{collections::BTreeSet, fmt::Write as _};
+
+/// The display reader knows a variable security profile. Keep this separate
+/// from the old publication decoder: understanding a property is not write
+/// admission and does not authorize changing security settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayEnvelope {
+    digest: [u8; L::DIGEST_BYTES],
+    version: String,
+    active: bool,
+    safe_mode: bool,
+    security_profile_name: String,
+    unsafe_action_protection: bool,
+}
+
+fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionRegistryDecodeError> {
+    let minimum = L::PREFIX_BYTES + L::MIN_BODY_HEADER_BYTES + L::TRAILER_BYTES + 1;
+    if bytes.len() < minimum {
+        return Err(ExtensionRegistryDecodeError::Truncated {
+            actual: bytes.len(),
+            minimum,
+        });
+    }
+    let magic: [u8; L::MAGIC.len()] = bytes[..L::MAGIC.len()].try_into().expect("checked size");
+    if magic != L::MAGIC {
+        return Err(ExtensionRegistryDecodeError::UnsupportedMagic(magic));
+    }
+    let digest = bytes[L::MAGIC.len()..L::PREFIX_BYTES]
+        .try_into()
+        .expect("measured digest");
+    let body = &bytes[L::PREFIX_BYTES..];
+    let unsafe_action_protection = L::unsafe_action_protection(&body[..L::CURRENT_HEADER.len()])
+        .ok_or(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader)?;
+    let safe_mode = decode_bool("safe-mode", body[L::SAFE_MODE])?;
+    let trailer_start = body.len() - L::TRAILER_BYTES;
+    let prefix = &body[..trailer_start];
+    let (security_profile_name, profile_width) =
+        if prefix.get(L::SECURITY_PROFILE) == Some(&L::EMPTY_STRING_MARKER) {
+            (String::new(), 1)
+        } else {
+            decode_counted_string(
+                prefix
+                    .get(L::SECURITY_PROFILE..)
+                    .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+            )?
+        };
+    let metadata_start = L::SECURITY_PROFILE + profile_width;
+    let (_, metadata_width) = decode_counted_string(
+        prefix
+            .get(metadata_start..)
+            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+    )?;
+    let version = decode_exact_version(
+        prefix
+            .get(metadata_start + metadata_width..)
+            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+    )?;
+    let trailer = &body[trailer_start..];
+    if trailer[L::TRAILER_END] != 0x20 || !matches!(trailer[L::TRAILER_FLAG], 0x81 | 0x82) {
+        return Err(ExtensionRegistryDecodeError::UnsupportedTrailer);
+    }
+    let active = decode_bool("active", trailer[L::TRAILER_ACTIVE])?;
+    Ok(DisplayEnvelope {
+        digest,
+        version,
+        active,
+        safe_mode,
+        security_profile_name,
+        unsafe_action_protection,
+    })
+}
+
+fn decode_counted_string(field: &[u8]) -> Result<(String, usize), ExtensionRegistryDecodeError> {
+    let [encoding, units, ..] = field else {
+        return Err(ExtensionRegistryDecodeError::InvalidMetadataLength);
+    };
+    let width = match *encoding {
+        L::UTF8_MARKER => 1,
+        L::UTF16_MARKER => 2,
+        value => {
+            return Err(ExtensionRegistryDecodeError::UnsupportedMetadataEncoding(
+                value,
+            ));
+        }
+    };
+    let end = L::COUNTED_STRING_HEADER_BYTES + usize::from(*units) * width;
+    let payload = field
+        .get(L::COUNTED_STRING_HEADER_BYTES..end)
+        .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?;
+    Ok((validate_metadata_payload(*encoding, payload)?, end))
+}
+
+#[derive(Debug)]
+pub enum RegistryInventoryError {
+    Decode(ExtensionRegistryDecodeError),
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for RegistryInventoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(error) => std::fmt::Display::fmt(error, f),
+            Self::Invalid(reason) => write!(f, "extension inventory: {reason}"),
+        }
+    }
+}
+impl std::error::Error for RegistryInventoryError {}
+impl From<ExtensionRegistryDecodeError> for RegistryInventoryError {
+    fn from(error: ExtensionRegistryDecodeError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRegistryEntry {
+    id: [u8; 16],
+    name: String,
+    order: u32,
+    purpose: u8,
+    scope: u8,
+    distributed: bool,
+    info: DisplayEnvelope,
+}
+
+impl NativeRegistryEntry {
+    pub fn from_fields(
+        id: [u8; 16],
+        name: String,
+        order: i64,
+        purpose: i64,
+        scope: i64,
+        distributed: bool,
+        zipped_info: &[u8],
+    ) -> Result<Self, RegistryInventoryError> {
+        if id == [0; 16] {
+            return Err(RegistryInventoryError::Invalid("empty registry identity"));
+        }
+        if name.is_empty()
+            || name.encode_utf16().count() > SqlExtensionStorageLayout::EXTENSION_NAME_UTF16_UNITS
+        {
+            return Err(RegistryInventoryError::Invalid(
+                "invalid extension name length",
+            ));
+        }
+        let order = u32::try_from(order)
+            .ok()
+            .filter(|value| L::file_number("_EXTENSIONORDER", *value))
+            .ok_or(RegistryInventoryError::Invalid("invalid extension order"))?;
+        let purpose = u8::try_from(purpose)
+            .ok()
+            .filter(|value| L::file_number("_EXTENSIONUSEPURPOSE", u32::from(*value)))
+            .ok_or(ExtensionRegistryDecodeError::UnsupportedPurpose(purpose))?;
+        let scope = u8::try_from(scope)
+            .ok()
+            .filter(|value| L::file_number("_EXTENSIONSCOPE", u32::from(*value)))
+            .ok_or(ExtensionRegistryDecodeError::UnsupportedScope(scope))?;
+        let info = decode_display_envelope(zipped_info)?;
+        // The observed native quoting doubles quotes and keeps backslashes.
+        // Multiline/control-character properties are not a measured field format.
+        if [&name, &info.version, &info.security_profile_name]
+            .into_iter()
+            .any(|value| value.chars().any(char::is_control))
+        {
+            return Err(RegistryInventoryError::Invalid(
+                "unclassified control character in registry string",
+            ));
+        }
+        Ok(Self {
+            id,
+            name,
+            order,
+            purpose,
+            scope,
+            distributed,
+            info,
+        })
+    }
+}
+
+fn quoted(value: &str) -> String {
+    if value.is_empty() {
+        String::new()
+    } else {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// `None` means the requested exact name is absent. An empty list is
+/// `Some("")`. Validate the entire input before rendering any visible bytes.
+pub fn render_native_registry(
+    mut entries: Vec<NativeRegistryEntry>,
+    exact_name: Option<&str>,
+    windows: bool,
+) -> Result<Option<String>, RegistryInventoryError> {
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    for entry in &entries {
+        if !ids.insert(entry.id)
+            || !names.insert(&entry.name)
+            || !orders.insert((entry.purpose, entry.order))
+        {
+            return Err(RegistryInventoryError::Invalid(
+                "ambiguous duplicate registry entry",
+            ));
+        }
+    }
+    drop(names);
+    entries.sort_by_key(|entry| (entry.purpose, entry.order));
+    if let Some(name) = exact_name {
+        entries.retain(|entry| entry.name == name);
+        if entries.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut output = String::new();
+    for entry in entries {
+        let purpose = L::purpose_name(u32::from(entry.purpose)).expect("validated purpose");
+        let scope = L::scope_name(u32::from(entry.scope)).expect("validated scope");
+        for (label, value) in [
+            ("name", quoted(&entry.name)),
+            ("version", quoted(&entry.info.version)),
+            ("active", yes_no(entry.info.active).into()),
+            ("purpose", purpose.into()),
+            ("safe-mode", yes_no(entry.info.safe_mode).into()),
+            (
+                "security-profile-name",
+                quoted(&entry.info.security_profile_name),
+            ),
+            (
+                "unsafe-action-protection",
+                yes_no(entry.info.unsafe_action_protection).into(),
+            ),
+            (
+                "used-in-distributed-infobase",
+                yes_no(entry.distributed).into(),
+            ),
+            ("scope", scope.into()),
+            (
+                "hash-sum",
+                quoted(&ibcmd_1c_text::encode_base64(&entry.info.digest)),
+            ),
+        ] {
+            writeln!(output, "{label:<29}: {value}").expect("String write");
+        }
+        output.push('\n');
+    }
+    if !output.is_empty() {
+        output.push_str(if windows { "\r\n" } else { "\n" });
+    }
+    Ok(Some(output))
+}
+
+#[cfg(test)]
+pub(crate) fn display_fixture(enabled: bool, security: &str) -> Vec<u8> {
+    let mut bytes = L::MAGIC.to_vec();
+    bytes.extend([7; L::DIGEST_BYTES]);
+    let mut body = if enabled {
+        L::UNSAFE_ENABLED_HEADER
+    } else {
+        L::UNSAFE_DISABLED_HEADER
+    }
+    .to_vec();
+    body.resize(L::SAFE_MODE, 0);
+    body.push(0x82);
+    if security.is_empty() {
+        body.push(L::EMPTY_STRING_MARKER);
+    } else {
+        let units = security.encode_utf16().collect::<Vec<_>>();
+        body.extend([L::UTF16_MARKER, units.len() as u8]);
+        for unit in units {
+            body.extend(unit.to_le_bytes());
+        }
+    }
+    body.extend([L::UTF8_MARKER, 2, b'{', b'}']);
+    body.extend([L::UTF8_MARKER, 3, b'1', b'.', b'0']);
+    body.extend([0x82, 0x81, 0x20]);
+    bytes.extend(body);
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_read_only_inventory_decodes_measured_flag_and_variable_security_without_changing_write_reader()
+     {
+        let bytes = display_fixture(false, "Профиль");
+        let info = decode_display_envelope(&bytes).unwrap();
+        assert!(!info.unsafe_action_protection);
+        assert!(info.safe_mode && info.active);
+        assert_eq!(info.security_profile_name, "Профиль");
+        assert_eq!(info.version, "1.0");
+        assert!(super::super::decode_extension_zipped_info(&bytes).is_err());
+        let clean = display_fixture(true, "");
+        assert!(
+            decode_display_envelope(&clean)
+                .unwrap()
+                .unsafe_action_protection
+        );
+        for size in 0..clean.len() {
+            assert!(decode_display_envelope(&clean[..size]).is_err(), "{size}");
+        }
+        let mut invalid = clean;
+        invalid.push(42);
+        assert!(decode_display_envelope(&invalid).is_err());
+    }
+
+    #[test]
+    fn native_inventory_exact_lookup_and_ambiguity_are_not_partial_output() {
+        let blob = display_fixture(true, "");
+        let first =
+            NativeRegistryEntry::from_fields([1; 16], "E".into(), 1, 1, 1, false, &blob).unwrap();
+        let second =
+            NativeRegistryEntry::from_fields([2; 16], "E2".into(), 0, 0, 1, false, &blob).unwrap();
+        let listed = render_native_registry(vec![first.clone(), second], None, false)
+            .unwrap()
+            .unwrap();
+        assert!(listed.find("\"E2\"").unwrap() < listed.find("\"E\"").unwrap());
+        assert!(
+            render_native_registry(vec![first.clone()], Some("e"), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(render_native_registry(vec![first.clone(), first], None, false).is_err());
+    }
+}

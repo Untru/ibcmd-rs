@@ -77,6 +77,50 @@ pub(super) fn with_mssql_reader<T>(
     config: &ConnectionConfig,
     read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
 ) -> Result<T> {
+    with_mssql_pair_reader(common, config, MetadataPair::Main, read)
+}
+
+pub(super) fn with_mssql_registry_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, u64, u64) -> Result<T>,
+) -> Result<T> {
+    with_mssql_pair_reader(
+        common,
+        config,
+        MetadataPair::ExtensionRegistry,
+        |sql, counts| read(sql, counts.config, counts.configsave),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum MetadataPair {
+    Main,
+    ExtensionRegistry,
+}
+
+impl MetadataPair {
+    fn tables(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Main => ("Config", "ConfigSave"),
+            Self::ExtensionRegistry => ("_ExtensionsInfo", "_ExtensionsInfoNGS"),
+        }
+    }
+
+    fn admission(self) -> &'static str {
+        match self {
+            Self::Main => ADMISSION,
+            Self::ExtensionRegistry => REGISTRY_ADMISSION,
+        }
+    }
+}
+
+fn with_mssql_pair_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    pair: MetadataPair,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
     ensure!(
         config.dbms.eq_ignore_ascii_case("MSSQLServer"),
         "unsupported local main metadata backend"
@@ -95,7 +139,7 @@ pub(super) fn with_mssql_reader<T>(
     // Bind the dedicated session's catalog to the selected database.
     target.database = Some(config.db_name.clone());
     let connection = TdsPool::new(target.clone(), 1)?.dedicated()?;
-    held_read(target, connection, &config.db_name, read)
+    held_read_pair(target, connection, &config.db_name, pair, read)
 }
 
 // Existing TDS connection, not a new transport. This internal adapter
@@ -178,6 +222,15 @@ const ADMISSION: &str = "SELECT
  (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'ConfigSave' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
  (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave'))";
 
+// The registry pair uses the same ordinary relation and visibility check;
+// the two exact table names are fixed roles, not caller-controlled input.
+const REGISTRY_ADMISSION: &str = "SELECT
+ CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),
+ CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'_ExtensionsInfo' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'_ExtensionsInfoNGS' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0),
+ (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'_ExtensionsInfo',N'_ExtensionsInfoNGS'))";
+
 fn state(connection: &mut impl Session) -> Result<(i64, i64)> {
     let mut value = None;
     connection.rows(STATUS, &[], &mut |row| {
@@ -222,9 +275,13 @@ fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Res
     Ok(count)
 }
 
-fn admitted_tables(connection: &mut impl Session, database: &str) -> Result<(i64, i64)> {
+fn admitted_tables(
+    connection: &mut impl Session,
+    database: &str,
+    pair: MetadataPair,
+) -> Result<(i64, i64)> {
     let mut observed = None;
-    connection.rows(ADMISSION, &[SqlParam::Text(database)], &mut |row| {
+    connection.rows(pair.admission(), &[SqlParam::Text(database)], &mut |row| {
         ensure!(row.values.len() == 5 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
         ensure!(row.i64(0)? == 1 && row.i64(1)? == 1, "MSSQL generation identity requires visible storage definitions in the selected database");
         let config = row.i64(2).context("missing ordinary Config table")?;
@@ -238,10 +295,21 @@ fn admitted_tables(connection: &mut impl Session, database: &str) -> Result<(i64
     observed.context("missing MSSQL configuration catalog receipt")
 }
 
+#[cfg(test)]
 fn held_read<S: Session, T>(
     target: SqlTarget,
     session: S,
     database: &str,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
+    held_read_pair(target, session, database, MetadataPair::Main, read)
+}
+
+fn held_read_pair<S: Session, T>(
+    target: SqlTarget,
+    session: S,
+    database: &str,
+    pair: MetadataPair,
     read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
 ) -> Result<T> {
     ensure!(
@@ -259,13 +327,14 @@ fn held_read<S: Session, T>(
             started = true;
             session.batch(BEGIN)?;
             require_state(&mut *session, (1, 1))?;
-            let admitted = admitted_tables(&mut *session, database)?;
+            let admitted = admitted_tables(&mut *session, database, pair)?;
+            let (active, staged) = pair.tables();
             let counts = MssqlGenerationCounts {
-                config: lock_table(&mut *session, database, "Config")?,
-                configsave: lock_table(&mut *session, database, "ConfigSave")?,
+                config: lock_table(&mut *session, database, active)?,
+                configsave: lock_table(&mut *session, database, staged)?,
             };
             ensure!(
-                admitted_tables(&mut *session, database)? == admitted,
+                admitted_tables(&mut *session, database, pair)? == admitted,
                 "MSSQL configuration relations changed before held generation read"
             );
             counts
@@ -388,7 +457,7 @@ mod tests {
                     self.tx.1
                 };
                 vec![SqlValue::Int(self.tx.0), SqlValue::Int(xact)]
-            } else if statement == ADMISSION {
+            } else if statement == ADMISSION || statement == REGISTRY_ADMISSION {
                 assert!(matches!(params, [SqlParam::Text("fixture]db")]));
                 self.admission_calls += 1;
                 if self.receipt == Receipt::MissingCatalog {
@@ -429,11 +498,15 @@ mod tests {
                     return Ok(());
                 }
                 assert!(statement.contains("OPTION (EXPAND VIEWS)"));
-                vec![SqlValue::Int(if statement.contains("[ConfigSave]") {
-                    3
-                } else {
-                    17
-                })]
+                vec![SqlValue::Int(
+                    if statement.contains("[ConfigSave]")
+                        || statement.contains("[_ExtensionsInfoNGS]")
+                    {
+                        3
+                    } else {
+                        17
+                    },
+                )]
             } else if statement == "SELECT synthetic" {
                 if self.receipt == Receipt::LostRead {
                     self.tx = (0, 0);
@@ -564,6 +637,79 @@ mod tests {
             2,
             "remote archive relation not excluded in both table proofs"
         );
+    }
+
+    #[test]
+    fn extension_registry_mssql_holds_exact_registry_pair_and_refuses_filtered_or_replaced_tables()
+    {
+        for receipt in [
+            Receipt::Complete,
+            Receipt::Filtered,
+            Receipt::ChangedCatalog,
+            Receipt::UnconfirmedRollback,
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let session = Synthetic {
+                receipt,
+                tx: (0, 0),
+                admission_calls: 0,
+                log: Arc::clone(&log),
+            };
+            let target = SqlTarget {
+                server: "synthetic".into(),
+                database: None,
+                login: SqlLogin::Integrated,
+                trust_server_certificate: false,
+            };
+            let result = held_read_pair(
+                target,
+                session,
+                "fixture]db",
+                MetadataPair::ExtensionRegistry,
+                |sql, counts| {
+                    assert_eq!(
+                        counts,
+                        MssqlGenerationCounts {
+                            config: 17,
+                            configsave: 3
+                        }
+                    );
+                    Ok(sql.client().unwrap().query_rows("SELECT synthetic", &[])?[0].i64(0)?)
+                },
+            );
+            let log = log.lock().unwrap();
+            assert!(
+                log.iter()
+                    .all(|statement| !statement.contains(".dbo.[Config]"))
+            );
+            assert!(REGISTRY_ADMISSION.contains("VIEW SECURITY DEFINITION"));
+            if receipt == Receipt::Complete {
+                assert_eq!(result.unwrap(), 42);
+                assert_eq!(
+                    log.iter()
+                        .filter(|statement| statement.as_str() == REGISTRY_ADMISSION)
+                        .count(),
+                    2
+                );
+                assert!(log.iter().any(|statement| {
+                    statement.contains(".dbo.[_ExtensionsInfo] WITH (TABLOCK,HOLDLOCK)")
+                }));
+                assert!(log.iter().any(|statement| {
+                    statement.contains(".dbo.[_ExtensionsInfoNGS] WITH (TABLOCK,HOLDLOCK)")
+                }));
+            } else {
+                assert!(result.is_err());
+                if receipt == Receipt::Filtered {
+                    assert!(
+                        !log.iter()
+                            .any(|statement| statement.contains("TABLOCK,HOLDLOCK"))
+                    );
+                }
+                if receipt == Receipt::ChangedCatalog {
+                    assert!(!log.iter().any(|statement| statement == "SELECT synthetic"));
+                }
+            }
+        }
     }
 
     #[test]

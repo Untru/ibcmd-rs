@@ -67,6 +67,7 @@ pub enum Opt {
     Base,
     File,
     Extension,
+    ExtensionName,
     Sync,
     Force,
     Threads,
@@ -267,6 +268,7 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// `config load`: the main configuration replaced by a `.cf`; an
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
+const EXTENSION_INFO_OPTIONS: &[OptSpec] = &[valued(Opt::ExtensionName, &["name"], None)];
 
 const REPAIR_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
@@ -321,6 +323,8 @@ pub enum NodeKind {
     /// `infobase config data-separation list` (declared metadata only).
     DataSeparationList,
     Check,
+    ExtensionList,
+    ExtensionInfo,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -487,12 +491,24 @@ pub static INFOBASE: Node = Node {
                 Node {
                     name: "extension",
                     summary: "Управление расширениями конфигурации",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
                     children: &[
                         unsupported("create", "Создание расширения"),
-                        unsupported("info", "Получить информацию о расширении"),
-                        unsupported("list", "Получить список расширений"),
+                        Node {
+                            name: "info",
+                            summary: "Получить информацию о расширении",
+                            kind: NodeKind::ExtensionInfo,
+                            options: EXTENSION_INFO_OPTIONS,
+                            children: &[],
+                        },
+                        Node {
+                            name: "list",
+                            summary: "Получить список расширений",
+                            kind: NodeKind::ExtensionList,
+                            options: &[],
+                            children: &[],
+                        },
                         unsupported("update", "Установить указанные значения свойств расширения"),
                         unsupported("delete", "Удаление расширения"),
                     ],
@@ -804,6 +820,7 @@ pub enum Invocation {
     GenerationId(Common),
     DataSeparationList(Common),
     Check(Common),
+    ExtensionQuery(Common, Option<String>),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1090,7 +1107,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Repair
         | NodeKind::GenerationId
         | NodeKind::DataSeparationList
-        | NodeKind::Check => {}
+        | NodeKind::Check
+        | NodeKind::ExtensionList
+        | NodeKind::ExtensionInfo => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1136,6 +1155,20 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Check {
         return local_main_read(&scan).map(Invocation::Check);
+    }
+    if matches!(node.kind, NodeKind::ExtensionList | NodeKind::ExtensionInfo) {
+        let common = local_main_read(&scan)?;
+        let name = if node.kind == NodeKind::ExtensionInfo {
+            Some(
+                scan.value(Opt::ExtensionName)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| Refusal::MissingValue("name".into()))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        return Ok(Invocation::ExtensionQuery(common, name));
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -2601,6 +2634,12 @@ mod tests {
                 NodeKind::Check => {
                     assert!(matches!(result, Ok(Invocation::Check(_))))
                 }
+                NodeKind::ExtensionList => {
+                    assert!(matches!(result, Ok(Invocation::ExtensionQuery(_, None))))
+                }
+                NodeKind::ExtensionInfo => {
+                    assert_eq!(result, Err(Refusal::MissingValue("name".into())))
+                }
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles
@@ -2693,6 +2732,39 @@ mod tests {
                     parse(&["config", "generation-id", "--db-path=local", option]),
                     Err(Refusal::UnsupportedOption { .. })
                 ),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_inventory_requires_exact_name_and_never_ignores_another_target() {
+        let result = parse(&[
+            "config",
+            "extension",
+            "info",
+            "--db-path=local",
+            "--name=Тест ",
+        ]);
+        assert!(matches!(result, Ok(Invocation::ExtensionQuery(_, Some(name))) if name == "Тест "));
+        for args in [
+            vec!["config", "extension", "info", "--name="],
+            vec!["config", "extension", "list", "--name=E"],
+            vec!["config", "extension", "list", "extra"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        for option in [
+            "--pid=12",
+            "--remote=http://localhost",
+            "--rac=unused",
+            "--user=example",
+            "--password=example",
+            "--report=unused.json",
+            "--sqlcmd=unused",
+        ] {
+            assert!(
+                parse(&["config", "extension", "list", "--db-path=local", option]).is_err(),
                 "{option}"
             );
         }

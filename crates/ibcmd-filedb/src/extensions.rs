@@ -32,6 +32,10 @@ pub struct ExtensionRegistryRow {
     pub physical_id: [u8; 16],
     pub name: String,
     pub zipped_info: Vec<u8>,
+    pub order: u32,
+    pub purpose: u32,
+    pub scope: u32,
+    pub used_in_distributed_infobase: bool,
 }
 
 struct Layout {
@@ -89,13 +93,14 @@ impl Layout {
 pub(crate) fn read_registry(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
+    inventory: bool,
 ) -> Result<Vec<ExtensionRegistryRow>> {
     // A next-generation registry has different selection/lifetime semantics.
     // Its presence must not silently turn a pending operation into active XML.
     let next = tables
         .get("_EXTENSIONSINFONGS")
         .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFONGS registry".into()))?;
-    if !read_table(pager, next)?.is_empty() {
+    if !read_table(pager, next, inventory)?.is_empty() {
         return Err(Error::Unsupported(
             "prepared next-generation extension registry is not supported".into(),
         ));
@@ -103,10 +108,14 @@ pub(crate) fn read_registry(
     let table = tables
         .get("_EXTENSIONSINFO")
         .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFO registry".into()))?;
-    read_table(pager, table)
+    read_table(pager, table, inventory)
 }
 
-fn read_table(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<ExtensionRegistryRow>> {
+fn read_table(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    inventory: bool,
+) -> Result<Vec<ExtensionRegistryRow>> {
     let layout = Layout::measured(table)?;
     let records = Object::open(pager, table.records_page)?;
     if records.len > ((MAX_REGISTRY_ROWS + 1) * layout.record_bytes) as u64 {
@@ -131,7 +140,7 @@ fn read_table(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<ExtensionRegis
         ));
     }
     let blobs = blobs.read_all(pager)?;
-    decode_records_checked(&layout, &records, &blobs, &|| pager.check_read())
+    decode_records_checked(&layout, &records, &blobs, inventory, &|| pager.check_read())
 }
 
 fn binary_value(
@@ -165,13 +174,14 @@ fn decode_records(
     records: &[u8],
     blobs: &[u8],
 ) -> Result<Vec<ExtensionRegistryRow>> {
-    decode_records_checked(layout, records, blobs, &|| Ok(()))
+    decode_records_checked(layout, records, blobs, false, &|| Ok(()))
 }
 
 fn decode_records_checked(
     layout: &Layout,
     records: &[u8],
     blobs: &[u8],
+    inventory: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<ExtensionRegistryRow>> {
     check()?;
@@ -195,22 +205,28 @@ fn decode_records_checked(
         if physical_id == [0; 16] {
             return Err(corrupt("empty extension registry identity"));
         }
-        for (field, digits, maximum) in [
-            ("_EXTENSIONORDER", 9, 999_999_999),
-            ("_EXTENSIONUSEPURPOSE", 2, 2),
-            ("_EXTENSIONSCOPE", 2, 1),
-        ] {
-            if crate::record::unpack_decimal(layout.field(record, field)?, digits)? > maximum {
+        let number = |field, digits, maximum| {
+            let value = crate::record::unpack_decimal(layout.field(record, field)?, digits)?;
+            if value > maximum {
                 return Err(Error::Unsupported(format!(
                     "unsupported extension registry value {field}"
                 )));
             }
-        }
-        if layout.field(record, "_USEDINDISTRIBUTEDINFOBASE")? != [0] {
-            return Err(Error::Unsupported(
-                "distributed file extensions are not supported".into(),
-            ));
-        }
+            u32::try_from(value).map_err(|_| corrupt("extension registry number exceeds u32"))
+        };
+        let order = number("_EXTENSIONORDER", 9, 999_999_999)?;
+        let purpose = number("_EXTENSIONUSEPURPOSE", 2, 2)?;
+        let scope = number("_EXTENSIONSCOPE", 2, 1)?;
+        let distributed = match layout.field(record, "_USEDINDISTRIBUTEDINFOBASE")? {
+            [0] => false,
+            [1] if inventory => true,
+            [1] => {
+                return Err(Error::Unsupported(
+                    "distributed file extensions are not supported".into(),
+                ));
+            }
+            _ => return Err(corrupt("invalid distributed-use registry flag")),
+        };
         let master_ref = layout.field(record, "_MASTERNODE")?;
         if u32::from_le_bytes(master_ref[4..].try_into().unwrap()) != 68 {
             return Err(Error::Unsupported(
@@ -237,6 +253,10 @@ fn decode_records_checked(
             physical_id,
             name,
             zipped_info,
+            order,
+            purpose,
+            scope,
+            used_in_distributed_infobase: distributed,
         });
     }
     Ok(rows)
@@ -340,17 +360,21 @@ mod tests {
             vec![ExtensionRegistryRow {
                 physical_id: [7; 16],
                 name: "Расширение".into(),
-                zipped_info: b"payload".to_vec()
+                zipped_info: b"payload".to_vec(),
+                order: 0,
+                purpose: 0,
+                scope: 0,
+                used_in_distributed_infobase: false,
             }]
         );
-        let refusal = decode_records_checked(&layout, &records, &blobs, &|| {
+        let refusal = decode_records_checked(&layout, &records, &blobs, false, &|| {
             Err(Error::Refused("registry read cancelled".into()))
         });
         assert!(
             matches!(refusal, Err(Error::Refused(message)) if message == "registry read cancelled")
         );
         let checks = std::cell::Cell::new(0);
-        let refusal = decode_records_checked(&layout, &records, &blobs, &|| {
+        let refusal = decode_records_checked(&layout, &records, &blobs, false, &|| {
             checks.set(checks.get() + 1);
             if checks.get() == 4 {
                 Err(Error::Refused("registry block cancelled".into()))

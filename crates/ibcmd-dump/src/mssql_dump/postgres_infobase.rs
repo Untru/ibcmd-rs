@@ -134,6 +134,67 @@ fn protected_snapshot<T>(
     stored_only: bool,
     read: impl FnOnce(&mut PgConnection) -> Result<T>,
 ) -> Result<T> {
+    let scope = if stored_only {
+        MetadataReadScope::StoredMain
+    } else {
+        MetadataReadScope::EffectiveMain
+    };
+    protected_metadata_snapshot(target, scope, read)
+}
+
+#[derive(Clone, Copy)]
+enum MetadataReadScope {
+    StoredMain,
+    EffectiveMain,
+    ExtensionRegistry,
+}
+
+impl MetadataReadScope {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::StoredMain => &["config"],
+            Self::EffectiveMain => &["config", "configsave"],
+            Self::ExtensionRegistry => &["_extensionsinfo", "_extensionsinfongs"],
+        }
+    }
+}
+
+/// Read-only cursor tied to one certified ordinary metadata snapshot.
+#[doc(hidden)]
+pub struct PostgresMetadataReader<'a> {
+    connection: &'a mut PgConnection,
+}
+
+impl PostgresMetadataReader<'_> {
+    /// Each SELECT must produce its exact completion and delivered row count.
+    pub fn select(
+        &mut self,
+        sql: &str,
+        each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            sql.starts_with("SELECT "),
+            "metadata reader only admits SELECT queries"
+        );
+        held_query(self.connection, HeldCommand::Select, sql, each)
+    }
+}
+
+#[doc(hidden)]
+pub fn read_postgres_extension_registry<T>(
+    target: &PgTarget,
+    read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
+) -> Result<T> {
+    protected_metadata_snapshot(target, MetadataReadScope::ExtensionRegistry, |connection| {
+        read(&mut PostgresMetadataReader { connection })
+    })
+}
+
+fn protected_metadata_snapshot<T>(
+    target: &PgTarget,
+    scope: MetadataReadScope,
+    read: impl FnOnce(&mut PgConnection) -> Result<T>,
+) -> Result<T> {
     PgClient::new(target.clone()).with_session(|connection| {
         let result: Result<_> = (|| {
             crate::cancel::check()?;
@@ -145,7 +206,7 @@ fn protected_snapshot<T>(
             // row filtering before LOCK can touch their other relations.
             // This observation is outside BEGIN, so the actual MVCC snapshot
             // is still acquired only after the ONLY locks.
-            let admitted = configuration_relations(connection, stored_only, TransactionStatus::Idle)?;
+            let admitted = configuration_relations(connection, scope, TransactionStatus::Idle)?;
             let tags = connection.query_with_tags(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
                 &mut |_| bail!("unexpected PostgreSQL snapshot BEGIN row"),
@@ -158,7 +219,7 @@ fn protected_snapshot<T>(
             let marker = connection.transaction_marker().context("missing PostgreSQL snapshot identity")?;
             // CONFIG, the CONFIGSAVE census and its lazy payload must belong to
             // the same generation, even when an import/apply commits meanwhile.
-            protect_configuration_reads(connection, stored_only, &admitted)?;
+            protect_configuration_reads(connection, scope, &admitted)?;
             let rows = read(connection)?;
             require_held_snapshot(connection)?;
             crate::cancel::check()?;
@@ -275,16 +336,12 @@ fn certified_query(
 /// query. Carry their catalog identities across acquisition of the locks.
 fn configuration_relations(
     connection: &mut PgConnection,
-    stored_only: bool,
+    scope: MetadataReadScope,
     state: TransactionStatus,
 ) -> Result<BTreeMap<String, u32>> {
     // This is the backend's fixed relation scope, not a metadata object-name
     // rule. Derive the catalog predicate and validation from one set.
-    let expected: &[&str] = if stored_only {
-        &["config"]
-    } else {
-        &["config", "configsave"]
-    };
+    let expected = scope.names();
     let names = format!("('{}')", expected.join("','"));
     let statement = format!(
         "SELECT c.relname::pg_catalog.text, c.oid::pg_catalog.text, (c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN {names} ORDER BY c.relname"
@@ -333,9 +390,9 @@ fn configuration_relations(
 /// Shared admission for the main configuration readers. Called inside a
 /// read-only repeatable-read transaction, before its first MVCC read.
 /// Stored-only save neither reads nor locks ConfigSave.
-pub(super) fn protect_configuration_reads(
+fn protect_configuration_reads(
     connection: &mut PgConnection,
-    stored_only: bool,
+    scope: MetadataReadScope,
     admitted: &BTreeMap<String, u32>,
 ) -> Result<()> {
     held_query(
@@ -350,11 +407,12 @@ pub(super) fn protect_configuration_reads(
         "SET LOCAL row_security=off",
         &mut |_| Ok(()),
     )?;
-    let tables = if stored_only {
-        "ONLY public.config"
-    } else {
-        "ONLY public.config, ONLY public.configsave"
-    };
+    let tables = scope
+        .names()
+        .iter()
+        .map(|name| format!("ONLY public.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     // A repeatable read alone cannot protect a table first accessed after a
     // concurrent TRUNCATE. Hold the selected relations before inspecting them.
     held_query(
@@ -363,8 +421,7 @@ pub(super) fn protect_configuration_reads(
         &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
         &mut |_| Ok(()),
     )?;
-    let current =
-        configuration_relations(connection, stored_only, TransactionStatus::InTransaction)?;
+    let current = configuration_relations(connection, scope, TransactionStatus::InTransaction)?;
     ensure!(
         &current == admitted,
         "PostgreSQL configuration relation identity changed before locked read"

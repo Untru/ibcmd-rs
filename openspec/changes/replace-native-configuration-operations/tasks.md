@@ -102,6 +102,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
   preserving complete preparation and active state; reuse the existing typed
   graph and configuration snapshots. [Design](design-portable-config-check.md).
+- [ ] 7j (#890). Read active local extension registry with exact held
+  snapshots and measured native output; keep live SQL acceptance separate.
+  [Design](design-local-extension-inventory-890.md).
 - [ ] 7k (#884). Recover measured interrupted publication states; verify
   exact stage, schema and pending physical preimages. The empty-pending
   first File and settled-only SQL subroutes do not complete interrupted SQL,
