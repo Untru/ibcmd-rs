@@ -30,3 +30,14 @@ The boundary test covers both admitted collations, the continuation boundary,
 the filename field capacity, unsupported characters and physical key overflow.
 Full Unicode collation and unrepresented physical layouts remain open work;
 this storage correction does not implement extension apply or close #817.
+
+Integrated independent review of #903 with the existing ordinary-table
+writer (#860) found that its composite case-insensitive string component
+had assumed a fixed single secondary byte. A direct raw-key regression
+failed at POSIX 65 characters (the terminating zero was lost before the
+following binary component). Reuse the full shared collation segment,
+including every continuation and its terminator, in both writers. The
+general composite regression passes for 64/65/66/128 characters in both
+measured collations, with independent expected weights and following
+component; the CONFIG width/continuation regression also passes. Existing
+declared physical key capacity remains enforced. No new character admission.

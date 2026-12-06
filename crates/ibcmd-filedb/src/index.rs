@@ -123,6 +123,22 @@ fn verified_char(c: char) -> bool {
 /// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
 /// the run-compressed common secondary weights, `00`, `PARTNO`.
 pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result<Vec<u8>> {
+    let mut key = collation_name_key(collation, file_name)?;
+    key.extend_from_slice(&crate::record::pack_decimal(part_no as u64, 10));
+    if key.len() > CONFIG_KEY_LEN {
+        return Err(Error::Refused(format!(
+            "Имя строки «{file_name}»: ключ занимает {} байт при физическом размере {CONFIG_KEY_LEN}",
+            key.len()
+        )));
+    }
+    key.resize(CONFIG_KEY_LEN, 0);
+    Ok(key)
+}
+
+/// The complete measured secondary-strength string component, including its
+/// terminator. Both CONFIG and ordinary composite indexes concatenate this
+/// segment; the continuation count is not a fixed-width suffix.
+pub(crate) fn collation_name_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
     let count = file_name.encode_utf16().count();
     if count == 0 || count > MAX_KEY_NAME {
         return Err(Error::Refused(format!(
@@ -145,14 +161,6 @@ pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result
     }
     key.push(SECONDARY_COMMON + (remaining - 1) as u8);
     key.push(0x00);
-    key.extend_from_slice(&crate::record::pack_decimal(part_no as u64, 10));
-    if key.len() > CONFIG_KEY_LEN {
-        return Err(Error::Refused(format!(
-            "Имя строки «{file_name}»: ключ занимает {} байт при физическом размере {CONFIG_KEY_LEN}",
-            key.len()
-        )));
-    }
-    key.resize(CONFIG_KEY_LEN, 0);
     Ok(key)
 }
 
