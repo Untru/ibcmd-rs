@@ -127,6 +127,9 @@ impl std::error::Error for OutputDirectoryNotEmpty {}
 pub(crate) enum PlatformNeed<'a> {
     /// The research round trip: the XML version given, else 2.20.
     Given,
+    /// Explicit or configured export platform, otherwise infer from the
+    /// same held extension snapshot (no independent database probe).
+    HeldExtensionExport,
     /// An export into `output_dir`: the settings, then the configuration's
     /// compatibility mode (read through the built-in client, or `sqlcmd`
     /// when given, and only when nothing above decides).
@@ -137,7 +140,7 @@ pub(crate) enum PlatformNeed<'a> {
         overwrite: bool,
         /// `--base`/`--sync`: the directory may hold an earlier export.
         incremental: bool,
-        /// Named PostgreSQL extensions infer their dialect inside the held
+        /// Named File/PostgreSQL extensions infer their dialect inside the held
         /// active CAS snapshot, not through a separate main-tree probe.
         named_extension: bool,
     },
@@ -1269,6 +1272,52 @@ fn resolve_file_infobase(
     Ok(config)
 }
 
+fn note_given_export_platform(
+    config: &ConnectionConfig,
+    request: &ConnectionRequest<'_>,
+) -> Result<()> {
+    // An exact build on the command line spells its own export defaults,
+    // as for `cf export --platform`.
+    let platform = match request.platform {
+        Some(platform) => Some(platform),
+        None => config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?,
+    };
+    if let Some(platform) = platform {
+        crate::platform::note_export_platform(platform);
+    } else {
+        crate::platform::clear_export_platform();
+    }
+    Ok(())
+}
+
+fn settle_held_extension_platform(
+    config: &mut ConnectionConfig,
+    request: &ConnectionRequest<'_>,
+    defaults: &mut Defaults<'_>,
+) -> Result<()> {
+    if config.xml_version_given {
+        return note_given_export_platform(config, request);
+    }
+    crate::platform::clear_export_platform();
+    let resolved = crate::settings::resolve_platform_with_source(
+        None,
+        defaults.get()?,
+        DatabaseTarget::new(Some(&config.db_server), &config.db_name),
+        PlatformHint::None,
+    )?;
+    if resolved.source != SettingSource::Default {
+        crate::platform::note_export_platform(resolved.value);
+        config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
+        config.xml_version_given = true;
+    }
+    Ok(())
+}
+
 /// The XML version the command line and `--settings` left open, from the
 /// platform the settings give the database (`crate::settings`), and the
 /// check of an import's tree against a platform named for it.
@@ -1280,6 +1329,9 @@ fn settle_platform(
     config.postgres_snapshot = None;
     match request.need {
         PlatformNeed::Given => Ok(()),
+        PlatformNeed::HeldExtensionExport => {
+            settle_held_extension_platform(config, request, defaults)
+        }
         PlatformNeed::Export {
             sqlcmd,
             trust_server_certificate,
@@ -1288,43 +1340,14 @@ fn settle_platform(
             incremental,
             named_extension,
         } => {
-            if config.xml_version_given {
-                // An exact build on the command line spells its own
-                // defaults (`platform::note_export_platform`), as for
-                // `cf export --platform`.
-                let platform = match request.platform {
-                    Some(platform) => Some(platform),
-                    None => config
-                        .legacy_adapter
-                        .version_axes()
-                        .platform_build()
-                        .map(|build| crate::platform::parse(&build.to_string()))
-                        .transpose()?,
-                };
-                if let Some(platform) = platform {
-                    crate::platform::note_export_platform(platform);
-                } else {
-                    crate::platform::clear_export_platform();
-                }
-                return Ok(());
-            }
             // Named File/PostgreSQL extension dialect and main-reference inventory
             // must be selected in the same held snapshot as its CAS graph.
             // A separate compatibility probe would observe another generation.
             if named_extension && (is_postgres(&config.dbms) || config.file_infobase.is_some()) {
-                crate::platform::clear_export_platform();
-                let resolved = crate::settings::resolve_platform_with_source(
-                    None,
-                    defaults.get()?,
-                    DatabaseTarget::new(Some(&config.db_server), &config.db_name),
-                    PlatformHint::None,
-                )?;
-                if resolved.source != SettingSource::Default {
-                    crate::platform::note_export_platform(resolved.value);
-                    config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
-                    config.xml_version_given = true;
-                }
-                return Ok(());
+                return settle_held_extension_platform(config, request, defaults);
+            }
+            if config.xml_version_given {
+                return note_given_export_platform(config, request);
             }
             let pending_snapshot = std::cell::RefCell::new(None);
             let platform = {
@@ -2207,6 +2230,68 @@ mod tests {
             config.legacy_source_version().unwrap(),
             InfobaseConfigSourceVersion::V2_20
         );
+    }
+
+    #[test]
+    fn settled_extension_bundle_resolves_platform_without_an_independent_probe() {
+        let scratch = Scratch::new("extension-bundle-platform");
+        let folder = scratch.0.join("bundle_85");
+        fs::create_dir(&folder).unwrap();
+        // This is deliberately not a readable infobase: resolving settings
+        // must never probe any of the three targets.
+        fs::write(folder.join("1Cv8.1CD"), b"not a database").unwrap();
+        fs::write(
+            scratch.0.join("ibcmd-rs.toml"),
+            "[[database]]\nname = \"*bundle_85\"\nplatform = \"8.5.1.1529\"\n",
+        )
+        .unwrap();
+        let load = settings_in(&scratch.0, &[("IBCMD_RS_PLATFORM", "8.3.27.2214")]);
+        let without_settings = Scratch::new("extension-bundle-no-platform");
+        let no_selector = settings_in(&without_settings.0, &[]);
+        let environment = settings_in(&without_settings.0, &[("IBCMD_RS_PLATFORM", "8.5.1.1529")]);
+        for dbms in ["File", "PostgreSQL", "MSSQLServer"] {
+            let mut args = export_args("bundle_85");
+            args.dbms = Some(dbms.into());
+            if dbms == "File" {
+                args.db_path = Some(folder.clone());
+                args.dbms = None;
+                args.db_server = None;
+                args.db_name = None;
+            }
+            let mut request = args.connection();
+            request.need = PlatformNeed::HeldExtensionExport;
+            let configured = resolve_connection_with(request, &load).unwrap();
+            assert!(configured.xml_version_given, "{dbms}");
+            assert_eq!(
+                configured.legacy_source_version().unwrap(),
+                InfobaseConfigSourceVersion::V2_21,
+                "{dbms}"
+            );
+            assert!(configured.postgres_snapshot.is_none());
+
+            let configured_by_environment = resolve_connection_with(request, &environment).unwrap();
+            assert!(configured_by_environment.xml_version_given, "{dbms}");
+            assert_eq!(
+                configured_by_environment.legacy_source_version().unwrap(),
+                InfobaseConfigSourceVersion::V2_21,
+                "{dbms}"
+            );
+            assert!(configured_by_environment.postgres_snapshot.is_none());
+
+            let inferred = resolve_connection_with(request, &no_selector).unwrap();
+            assert!(!inferred.xml_version_given, "{dbms}");
+            assert!(inferred.postgres_snapshot.is_none());
+
+            request.platform = Some(crate::platform::parse("8.3.27.2214").unwrap());
+            let explicit = resolve_connection_with(request, &load).unwrap();
+            assert!(explicit.xml_version_given, "{dbms}");
+            assert_eq!(
+                explicit.legacy_source_version().unwrap(),
+                InfobaseConfigSourceVersion::V2_20,
+                "{dbms}"
+            );
+            assert!(explicit.postgres_snapshot.is_none());
+        }
     }
 
     #[test]

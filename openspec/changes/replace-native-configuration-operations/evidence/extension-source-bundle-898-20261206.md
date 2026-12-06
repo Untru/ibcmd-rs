@@ -55,7 +55,23 @@ Synthetic regressions:
 - `cargo test --locked -p ibcmd-rs --lib dropin::extension_save --no-default-features`: 10/10. Two-profile PostgreSQL real synthetic wire cases publish two exact five-file child trees from one BEGIN/ONLY-lock/captured base graph, and refuse prepared data, a wrong base SELECT receipt, missing late peer and failed COMMIT. SQL Server uses the held-reader-compatible synthetic SqlClient, independent held row counts, exact base header/part and graph receipts on both profiles; missing late peer, malformed base, preparation and an owner late-refusal simulation never publish a prefix. Existing save and named PG cases remain green.
 - `cargo test --locked -p ibcmd-rs --lib dropin::extension_bundle --no-default-features`: 5/5, portable directory names, complete inventory, late failure, unbound child preservation and nested content witness.
 - `cargo test --locked -p ibcmd-rs --lib dropin::parse --no-default-features`: 33/33, new local directory route and rejected incompatible options.
+- Existing routes: `mssql_extensions::inventory` 3/3, `dropin::extension_output` 3/3, `dropin::postgres_extension_export` 1/1, `dropin::extension_query` 2/2, `file_extension_export` root unit tests 2/2, and the actual CLI command inventory regression 1/1. `cargo clippy --locked -p ibcmd-dump --lib -- -D warnings` passed.
 - Strict OpenSpec and physical-adapter policy guard passed. New shared base-reader scanner output is empty; existing guarded files gain no fingerprints. Only the required empty file membership is appended.
+
+Selector parity with normal exports is also verified. The new regression
+`settled_extension_bundle_resolves_platform_without_an_independent_probe`
+failed first (configured 8.5.1 silently ignored by the File bundle's
+previous `PlatformNeed::Given` path). File, PostgreSQL and SQL Server now
+share the held-extension platform resolution used by the named File/PG
+route: explicit selector, configured database, environment/global settings,
+then the actual held image. No separate database probe is made when resolving
+settings. The `infobase::tests` suite passes 30/30 with database-over-env,
+env-only, explicit-over-configured, and no-selector regressions on all three
+backends. The actual modern File CLI regression additionally supplies a
+wrong database-configured dialect (refusal, no output), an explicit override,
+and the correct configured dialect (exact expected child tree in both
+successful cases). The complete File integration suite reruns 19/19,
+and `dropin::extension_save` reruns 10/10 after this correction.
 
 No native executable, real SQL connection, production data or extension
 property/security operation participated in this increment's verification.

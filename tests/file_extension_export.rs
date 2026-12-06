@@ -297,6 +297,54 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
     );
     assert_eq!(hashes(&bundle.join("Современное")), expected);
     assert_eq!(fs::read_dir(&bundle).unwrap().count(), 1);
+
+    // The ordinary database binding applies to bundles as to named exports,
+    // but must not trigger a separate compatibility read of the (empty) main
+    // configuration. A mismatched configured profile fails before publishing.
+    let configured_bundle = |destination: &Path, explicit: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .env("PATH", "")
+            .env_remove("IBCMD_RS_PLATFORM")
+            .current_dir(&lab.0)
+            .args(["infobase", "config", "export", "all-extensions"])
+            .arg(format!("--db-path={}", db.display()));
+        if let Some(platform) = explicit {
+            command.arg(format!("--platform={platform}"));
+        }
+        command.arg(destination).output().unwrap()
+    };
+    let settings_path = lab.0.join("ibcmd-rs.toml");
+    fs::write(
+        &settings_path,
+        "[[database]]\nname = \"*db\"\nplatform = \"8.3.27.2214\"\n",
+    )
+    .unwrap();
+    let wrong_bundle = lab.0.join("wrong-configured-bundle");
+    assert!(!configured_bundle(&wrong_bundle, None).status.success());
+    assert!(!wrong_bundle.exists());
+    let explicit_bundle = lab.0.join("explicit-over-configured-bundle");
+    let run = configured_bundle(&explicit_bundle, Some("8.5.1.1529"));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(hashes(&explicit_bundle.join("Современное")), expected);
+    fs::write(
+        &settings_path,
+        "[[database]]\nname = \"*db\"\nplatform = \"8.5.1.1529\"\n",
+    )
+    .unwrap();
+    let selected_bundle = lab.0.join("configured-bundle");
+    let run = configured_bundle(&selected_bundle, None);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(hashes(&selected_bundle.join("Современное")), expected);
+
     let wrong = lab.0.join("wrong");
     assert!(!named(&wrong, Some("8.3.27.2214")).status.success());
     assert!(!wrong.exists());

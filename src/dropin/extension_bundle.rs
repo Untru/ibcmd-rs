@@ -283,16 +283,12 @@ pub(super) fn run(mut request: super::parse::ExportAllExtensionsRequest) -> i32 
             db_pwd_env: password_env,
             // Each extension's dialect is observed in its own held CAS image;
             // never probe an empty main configuration in a second snapshot.
-            need: PlatformNeed::Given,
+            need: PlatformNeed::HeldExtensionExport,
         })?;
         let requested = config
             .xml_version_given
             .then(|| config.legacy_source_version())
             .transpose()?;
-        crate::platform::clear_export_platform();
-        if let Some(platform) = common.platform {
-            crate::platform::note_export_platform(platform);
-        }
         crate::mssql_dump::model_export::set_quiet_summaries(
             std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
         );
