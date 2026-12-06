@@ -243,7 +243,7 @@ fn prepend_binary_item(tree: &mut Brace) -> usize {
 fn initial_constant_does_not_invent_undefined_value_storage_for_binary_data() {
     let mut accepted = Vec::new();
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-        let mut stage = cohort(profile, false);
+        let stage = cohort(profile, false);
         let options = BootstrapOptions {
             profile,
             ..options()
@@ -252,14 +252,27 @@ fn initial_constant_does_not_invent_undefined_value_storage_for_binary_data() {
         // The non-location String singleton plus unqualified BinaryData.
         // R sorts ahead of the scalar S; the complete simple descriptor can
         // still roundtrip. BinaryData is not the measured ValueStorage type.
-        let owner = initial_constants::owner_id(1);
-        let mut tree = parse_row_strict(&inflate(&stage.staged_rows[&owner]).unwrap()).unwrap();
-        assert_eq!(prepend_binary_item(&mut tree), 1);
-        stage
-            .staged_rows
-            .insert(owner, deflate(&serialize_row(&tree)).unwrap());
-        if plan(&stage, &options).is_ok() {
-            accepted.push(profile);
+        for (owner, context) in [
+            (initial_constants::owner_id(1), "direct"),
+            (
+                Uuid::from_u128(initial_constants::TYPE_ID - 1).to_string(),
+                "alias",
+            ),
+        ] {
+            let mut changed = stage.clone();
+            let mut tree =
+                parse_row_strict(&inflate(&changed.staged_rows[&owner]).unwrap()).unwrap();
+            assert_eq!(prepend_binary_item(&mut tree), 1);
+            changed
+                .staged_rows
+                .insert(owner, deflate(&serialize_row(&tree)).unwrap());
+            match plan(&changed, &options) {
+                Ok(_) => accepted.push((profile, context)),
+                Err(error) => assert!(
+                    format!("{error:#}").contains("BinaryData is not ValueStorage"),
+                    "{context}: {error:#}"
+                ),
+            }
         }
     }
     assert!(
