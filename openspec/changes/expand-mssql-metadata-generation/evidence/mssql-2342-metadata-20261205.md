@@ -533,3 +533,20 @@ Inflating both versions rows showed that only the GUID of the `versions`
 entry itself differed. All other physical part names, numbers, lengths
 and payload hashes matched. The comparison receipt SHA-256 is
 `2ad9fb3a0977b91d8761719d0494ca72e2612aae1f0c9847680577691bed3715`.
+
+## Idle compact LIVE with 509 staged rows
+
+A checksummed copy of the native 509-row stage was restored to a private
+SQL Server 17.0.1155.3 database on the 8.3.27.2342 host. Independent
+inventories of the original and restored ConfigSave matched. The public
+compact LIVE command completed both cycles. A separate public continuation
+returned `already_complete` and did not execute either cycle again.
+
+All 509 active part keys, lengths and SHA-256 digests matched the staged
+payloads. ConfigSave ended empty. Config had no dynamic markers or aliases.
+Native backup headers reported two checksummed, force-offline log sets on
+the same recovery fork. The first set ended at LSN `69000010202400001`,
+where the second began. The test used an idle registration.
+
+The receipt SHA-256 is
+`8227f8cfcb8f3b8439c4ba14158cd2c864fa749c13552fba827758ff63d5373b`.

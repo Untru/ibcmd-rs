@@ -597,6 +597,14 @@ message) and the PowerShell listener inspection, which the scanner detects
 as XML policy because of its regex named capture. These literals describe
 network and process identity.
 
+The extension route on 8.3.27.2342 reuses this local binding. Its refactoring
+changed four fingerprints around the existing endpoint and registration
+literals in `mssql_platform_profile.rs`. The updated hashes are
+`4edf6c3058819b8a245cda09fe3990e2f3d8b3900f748faaa84c6330cdfb2edb`,
+`75bdf78fff531244f8c48fdb153fd17f86f462f10f2e316a550d3ceca52b11a0`,
+`a5eb85d9ca18c376f1dc4c200ff9d602babcc25d1dbc14a3edc297a2f423487a` and
+`f8cb17c0bf149edd5e8c7abf3c5bb17fd1ee9b1763c342cd247fcb4ab2c80a0d`.
+
 The guarded undo capture compares `DataSize<DATALENGTH(BinaryData)` in
 SQL because each native multipart row can carry the total object size.
 The scanner classifies the SQL operator as XML-like text. The added
