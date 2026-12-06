@@ -9,6 +9,8 @@ use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor
 use ibcmd_restructure_engine::restructure::{names::deflate, storage};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/accumulation_register_source.rs"]
+mod accumulation_register_source;
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "../../../tests/support/information_register_source.rs"]
@@ -94,7 +96,7 @@ fn staged_configuration_cohort(
         members,
         static_registry,
         defined,
-        None,
+        (None, None),
     )
 }
 
@@ -105,7 +107,10 @@ fn staged_configuration_additions(
     members: bool,
     static_registry: bool,
     defined: Option<defined_type_source::Case>,
-    registers: Option<information_register_source::Case>,
+    registers: (
+        Option<information_register_source::Case>,
+        Option<accumulation_register_source::Case>,
+    ),
 ) -> (
     ConfigurationSnapshot,
     Vec<static_registry_source::StaticOwner>,
@@ -200,8 +205,19 @@ fn staged_configuration_additions(
         );
         files[0].1 = Arc::new(config.clone());
     }
-    if let Some(case) = registers {
+    if let Some(case) = registers.0 {
         information_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(config.clone());
+    }
+    if let Some(case) = registers.1 {
+        accumulation_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
             profile == BootstrapProfile::Platform85,
@@ -274,6 +290,115 @@ fn staged_configuration_additions(
 }
 
 #[test]
+fn first_publication_accumulation_registers_share_typed_backend_plans() {
+    use accumulation_register_source::Case;
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        postgres::Renderer,
+        schema::{create_index_sql, create_table_sql},
+    };
+    use std::collections::BTreeMap;
+    let pg = Renderer::new(63).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for &case in accumulation_register_source::CONTROL_CASES {
+            let mut reference = None;
+            let mixed = case == Case::Composition;
+            for clock in [
+                StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+                StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+                StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+            ] {
+                let (source, _) = staged_configuration_additions(
+                    profile,
+                    &clock,
+                    true,
+                    false,
+                    false,
+                    None,
+                    (
+                        mixed.then_some(information_register_source::Case::Recorders),
+                        Some(case),
+                    ),
+                );
+                let before = source.clone();
+                let result = plan_first(
+                    &source,
+                    &BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    },
+                    &clock,
+                );
+                assert_eq!(source, before);
+                if matches!(case, Case::LobDimension | Case::MissingRecorder) {
+                    assert!(result.is_err(), "{profile:?}/{case:?}/{clock:?}");
+                    continue;
+                }
+                let plan = result.unwrap();
+                plan.require_source(&source).unwrap();
+                let output = plan.output();
+                assert_eq!(output.active, source.staged);
+                assert!(output.staged.is_empty());
+                assert_eq!(
+                    output.schema_storage[0].current_schema,
+                    output.published_schema
+                );
+                assert!(source.files.iter().all(|row| output.files.contains(row)));
+                assert!(output.params.contains(source.params.last().unwrap()));
+                let payloads = output
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                    .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(payloads.len(), 17);
+                assert!(
+                    plan.created_tables()
+                        .iter()
+                        .any(|t| t.name.starts_with("_AccumRgOpt"))
+                );
+                for table in plan.created_tables() {
+                    let pg_ddl = pg.create_table(table, "NG").unwrap().join("\n");
+                    let ms_ddl = create_table_sql(table, "NG");
+                    assert!(pg_ddl.contains(&format!("{}ng", table.name.to_ascii_lowercase())));
+                    assert!(ms_ddl.contains(&format!("{}NG", table.name)));
+                    for index in &table.indexes {
+                        assert!(create_index_sql(&table.name, index, "NG").contains(&index.name));
+                    }
+                }
+                let split = matches!(case, Case::All | Case::SplitMembers);
+                assert_eq!(plan.initial_rows().len(), usize::from(split));
+                if split {
+                    let seed = &plan.initial_rows()[0];
+                    assert!(seed.table().starts_with("_AccumRgOpt"));
+                    let date =
+                        ibcmd_restructure::initial::InitialDateTime::new([3999, 11, 1, 0, 0, 0])
+                            .unwrap();
+                    assert_eq!(
+                        seed.rows()[0][6],
+                        ibcmd_restructure::initial::InitialValue::LogicalDateTime(date)
+                    );
+                }
+                let model = (
+                    plan.created_tables().to_vec(),
+                    plan.initial_rows().to_vec(),
+                    output.published_schema.clone(),
+                    payloads,
+                );
+                if let Some(expected) = &reference {
+                    assert_eq!(&model, expected, "{profile:?}/{case:?}/{clock:?}");
+                } else {
+                    reference = Some(model);
+                }
+                let mut drift = source;
+                drift.staged[0].attributes += 1;
+                assert!(plan.require_source(&drift).is_err());
+            }
+        }
+    }
+}
+
+#[test]
 fn first_publication_information_registers_share_exact_backend_plans() {
     use ibcmd_restructure::configuration_service::inflate_complete_row;
     use information_register_source::Case;
@@ -300,7 +425,7 @@ fn first_publication_information_registers_share_exact_backend_plans() {
                     case == Case::Complete,
                     false,
                     None,
-                    Some(case),
+                    (Some(case), None),
                 );
                 let preimage = source.clone();
                 let plan = plan_first(

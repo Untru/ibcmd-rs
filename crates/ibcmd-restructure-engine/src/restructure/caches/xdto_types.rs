@@ -283,6 +283,18 @@ impl XdtoModel {
         self.append_initial_types(&block)
     }
 
+    pub(crate) fn append_initial_accumulation_register(
+        &mut self,
+        name: &str,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<()> {
+        let block = ibcmd_restructure::service_cache::accumulation_register_xdto_types(
+            name, properties, keys,
+        )?;
+        self.append_initial_types(&block)
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

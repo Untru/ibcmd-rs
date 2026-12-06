@@ -101,6 +101,22 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** unmeasured indexed/master/recorder/history/owned or dependent
   layouts and unknown or inconsistent metadata refuse before publication.
 
+#### Scenario: Measured initial AccumulationRegister relations
+
+- **GIVEN** an ordinary complete stage with measured balance or turnover
+  accumulation registers, represented document recorders and typed members
+- **WHEN** the portable first-publication plan binds the immutable metadata
+  and storage preconditions
+- **THEN** it constructs measured movement, totals, aggregate and option
+  relations, allocation ledger, physical index keys, registry, generated
+  types, names, recorder-owner map and XDTO state
+- **AND** only the measured split option seed is created, with its logical
+  calendar date encoded in each backend without shifting it twice
+- **AND** unrepresented recorder membership, unbounded index keys,
+  unmeasured resource, splitting/index or dependency combinations and
+  auxiliary/opaque state refuse before publication without changing the
+  existing stage or backup.
+
 #### Scenario: Descriptor and identity scope
 
 - **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state

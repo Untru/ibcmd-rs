@@ -10,6 +10,10 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/accumulation_register_source.rs"]
+mod accumulation_register_source;
+#[path = "bootstrap/accumulation_registers.rs"]
+mod accumulation_registers;
 #[path = "bootstrap/constants.rs"]
 mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
@@ -195,6 +199,7 @@ struct SourceAdditions {
     constants: bool,
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
+    accumulation_registers: Option<accumulation_register_source::Case>,
 }
 
 fn source_with_additions(
@@ -392,6 +397,17 @@ fn source_with_additions(
     }
     if let Some(case) = additions.information_registers {
         information_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.accumulation_registers {
+        accumulation_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
             profile == BootstrapProfile::Platform85,

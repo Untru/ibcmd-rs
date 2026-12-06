@@ -112,28 +112,67 @@ pub fn information_register_xdto_types(
     properties: &[String],
     keys: &[String],
 ) -> anyhow::Result<String> {
+    register_xdto_types(
+        ibcmd_schema::information_register::KIND,
+        name,
+        properties,
+        keys,
+    )
+}
+
+/// AccumulationRegister has the same record/set/key envelope; the measured
+/// recorder and movement fields differ, and are built by the typed planner.
+pub fn accumulation_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    register_xdto_types(
+        ibcmd_schema::accumulation_register::KIND,
+        name,
+        properties,
+        keys,
+    )
+}
+
+/// Standard polymorphic recorder property in a multi-recorder register.
+pub fn polymorphic_recorder_xdto_property() -> String {
+    "\t\t\t<property name=\"Recorder\" nillable=\"true\"/>\r\n".to_owned()
+}
+
+/// Standard balance-register record kind is an enterprise enum.
+pub fn accumulation_record_type_xdto_property() -> String {
+    "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"RecordType\" type=\"d4p1:AccumulationRecordType\"/>\r\n".to_owned()
+}
+
+fn register_xdto_types(
+    family: &str,
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
     const ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
     const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
     const UPPER_BOUND: u64 = 999_999_999; // measured RecordSet protocol cardinality
     anyhow::ensure!(
-        !name.is_empty() && ibcmd_1c_text::is_ncname(&format!("InformationRegisterRecord.{name}")),
+        !name.is_empty() && ibcmd_1c_text::is_ncname(&format!("{family}Record.{name}")),
         "invalid register XDTO identity"
     );
     let name = ibcmd_1c_text::escape_xml_text(name);
-    let object = "InformationRegisterRecord";
+    let object = format!("{family}Record");
     let mut text = format!("\t\t<objectType name=\"{object}.{name}\">\r\n");
     for property in properties {
         text.push_str(property);
     }
     text.push_str(&format!(
-        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordSet.{name}\">\r\n"
+        "\t\t</objectType>\r\n\t\t<objectType name=\"{family}RecordSet.{name}\">\r\n"
     ));
     text.push_str(&format!(
         "\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"
     ));
     text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:{object}.{name}\" lowerBound=\"0\" upperBound=\"{UPPER_BOUND}\"/>\r\n"));
     text.push_str(&format!(
-        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordKey.{name}\">\r\n"
+        "\t\t</objectType>\r\n\t\t<objectType name=\"{family}RecordKey.{name}\">\r\n"
     ));
     for property in keys {
         text.push_str(property);
@@ -295,7 +334,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "f72bc2d7-45ee-4e28-84f8-87e13876a85b",
     "90639d75-0c70-4dce-994e-17840d13a3e3",
     "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
-    "8c14f598-c69f-412d-bc22-8bd651798244",
+    ibcmd_schema::accumulation_register::RECORD_SET_TYPE_SET,
     ibcmd_schema::information_register::RECORD_SET_TYPE_SET,
     "99892482-ed55-4fb5-a7f7-20888820a758",
     "8f03014d-120b-4706-a0d8-d914e8fb56f3",

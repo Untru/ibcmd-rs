@@ -629,6 +629,7 @@ pub(super) fn insert_initial_records(
                 InitialValue::EmptyDateTime => {
                     Some(ibcmd_restructure::initial::EMPTY_POSTGRES_DATETIME_PARAMETER.into())
                 }
+                InitialValue::LogicalDateTime(value) => Some(value.sql_text()),
                 InitialValue::Reference(_)
                 | InitialValue::Binary16(_)
                 | InitialValue::ZeroReferenceType
@@ -745,6 +746,9 @@ pub(super) fn verify_initial_records(
                 InitialValue::EmptyDateTime => {
                     row.take_text(index)?
                         == ibcmd_restructure::initial::EMPTY_POSTGRES_DATETIME_TEXT
+                }
+                InitialValue::LogicalDateTime(value) => {
+                    row.take_text(index)? == value.postgres_text()
                 }
                 InitialValue::ZeroReferenceType => row.take_binary(index)?.as_slice() == [0; 4],
                 InitialValue::UndefinedType => row.take_binary(index)?.as_slice() == [1],

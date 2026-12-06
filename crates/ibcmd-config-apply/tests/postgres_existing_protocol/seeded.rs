@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[path = "seeded_register.rs"]
+mod seeded_register;
+
 type SeedRows = Vec<(Vec<u8>, u64)>;
 type ConstantRow = Vec<Vec<u8>>;
 type ConstantRows = Vec<ConstantRow>;
@@ -14,6 +17,7 @@ struct SeedDb {
     constants: BTreeMap<String, ConstantRows>,
     plain: BTreeSet<(String, String)>,
     clustered: BTreeSet<String>,
+    registers: Option<seeded_register::RegisterModel>,
 }
 
 impl SeedDb {
@@ -23,6 +27,11 @@ impl SeedDb {
             .map(|name| (*name).to_owned())
             .chain(self.tables.keys().cloned())
             .chain(self.constants.keys().cloned())
+            .chain(
+                self.registers
+                    .iter()
+                    .flat_map(|r| r.created.keys().cloned()),
+            )
             .collect()
     }
 
@@ -40,6 +49,13 @@ impl SeedDb {
     }
 
     fn definition(&self, table: &str) -> Value {
+        if let Some(r) = self
+            .registers
+            .as_ref()
+            .filter(|r| r.created.contains_key(table))
+        {
+            return r.definition(table, &self.indexes, &self.plain, &self.clustered);
+        }
         if self.constants.contains_key(table) {
             let (n, i) = constant_number(table);
             let field = format!("_fld{}", n + 1);
@@ -217,6 +233,9 @@ fn expected_rows() -> SeedRows {
 }
 
 fn seed_ddl(working: &mut SeedDb, sql: &str) -> String {
+    if working.registers.is_some() {
+        return seeded_register::ddl(working, sql);
+    }
     if sql.contains("public.\"_const") {
         return constant_ddl(working, sql);
     }
@@ -379,7 +398,22 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
             assert_eq!(receive(&mut socket).unwrap().0, *expected);
         }
         let one = |value: String| vec![vec![value]];
-        if sql.starts_with("INSERT INTO public.\"_const") {
+        if sql.starts_with("INSERT INTO public.\"_accumrgopt")
+            && let Some(registers) = working.registers.as_mut()
+        {
+            assert_eq!(state, b'T');
+            assert!(catalog_lock);
+            registers.insert(sql, params);
+            frame(
+                &mut socket,
+                b'C',
+                if case == SeedCase::WrongInsertCount {
+                    b"INSERT 0 2\0"
+                } else {
+                    b"INSERT 0 1\0"
+                },
+            );
+        } else if sql.starts_with("INSERT INTO public.\"_const") {
             assert_eq!(state, b'T');
             assert!(catalog_lock);
             let table = table_name(sql);
@@ -510,7 +544,24 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                         .collect(),
                 )
             } else if sql.contains("SELECT count(*) FROM") {
-                (&[20], one("0".into()))
+                let n = working
+                    .registers
+                    .as_ref()
+                    .and_then(|r| {
+                        sql.contains("public.\"")
+                            .then(|| table_name(sql))
+                            .and_then(|table| r.created.get(table))
+                    })
+                    .map_or(0, Vec::len);
+                (&[20], one(n.to_string()))
+            } else if sql.contains("FROM public.\"_accumrgopt")
+                && sql.contains(" AS t ORDER BY ")
+                && let Some(registers) = working.registers.as_ref()
+            {
+                (
+                    &[17, 25, 25, 25, 25, 25, 25, 25, 25],
+                    registers.readback(sql, case),
+                )
             } else if sql.contains("FROM public.\"_const") && sql.contains(" AS t ORDER BY ") {
                 let table = table_name(sql);
                 let (_, i) = constant_number(table);
@@ -561,6 +612,12 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                 let table = table_name(sql);
                 if table == "_MiXeDControl" {
                     (&[25], one(json!({"id":17}).to_string()))
+                } else if let Some(r) = working
+                    .registers
+                    .as_ref()
+                    .filter(|r| r.created.contains_key(table))
+                {
+                    (&[25], r.row_json(table))
                 } else if let Some(rows) = working.constants.get(table) {
                     let (_, i) = constant_number(table);
                     (
@@ -652,6 +709,7 @@ fn first_enumerations_are_seeded_in_generation_before_atomic_publish_and_repeat(
                 constants: BTreeMap::new(),
                 plain: BTreeSet::new(),
                 clustered: BTreeSet::new(),
+                registers: None,
             };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(
@@ -781,7 +839,7 @@ fn first_constants_are_seeded_and_verified_on_the_held_postgres_route() {
         .into_iter()
         .chain((0..CONSTANT_TYPES.len()).map(SeedCase::ChangedConstant));
         for case in cases {
-            let (before, _) = first_source_with_cohort(profile, false, true);
+            let (before, _) = first_source_with_cohort(profile, false, true, None);
             assert!(
                 before
                     .staged
@@ -795,6 +853,7 @@ fn first_constants_are_seeded_and_verified_on_the_held_postgres_route() {
                 constants: BTreeMap::new(),
                 plain: BTreeSet::new(),
                 clustered: BTreeSet::new(),
+                registers: None,
             };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(

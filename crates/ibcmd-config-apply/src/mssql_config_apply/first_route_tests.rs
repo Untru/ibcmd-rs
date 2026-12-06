@@ -57,24 +57,31 @@ pub(super) fn stage() -> ConfigurationSnapshot {
     stage_profile(false)
 }
 
+#[path = "../../../../tests/support/accumulation_register_source.rs"]
+mod accumulation_register_source;
 #[path = "../../../../tests/common/initial_constants.rs"]
 mod initial_constants;
 #[path = "../../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 
 fn stage_profile(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_cohort(is85, false, false)
+    stage_profile_with_cohort(is85, false, false, None)
 }
 
 pub(super) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_cohort(is85, true, false)
+    stage_profile_with_cohort(is85, true, false, None)
 }
 
 fn constant_stage_profile(is85: bool) -> ConfigurationSnapshot {
-    stage_profile_with_cohort(is85, false, true)
+    stage_profile_with_cohort(is85, false, true, None)
 }
 
-fn stage_profile_with_cohort(is85: bool, enums: bool, constants: bool) -> ConfigurationSnapshot {
+fn stage_profile_with_cohort(
+    is85: bool,
+    enums: bool,
+    constants: bool,
+    accumulation: Option<accumulation_register_source::Case>,
+) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let source = fixtures.join(if is85 {
@@ -102,6 +109,17 @@ fn stage_profile_with_cohort(is85: bool, enums: bool, constants: bool) -> Config
     }
     if constants {
         initial_constants::append(&fixtures, &source, is85, false, &mut config, &mut files);
+    }
+    if let Some(case) = accumulation {
+        accumulation_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            is85,
+            &mut config,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(config.clone());
     }
     let context =
         DescriptorContext::with_files(&source, if is85 { "2.21" } else { "2.20" }, &files).unwrap();
@@ -210,9 +228,15 @@ impl SqlClient for Mock {
     }
     fn run_script(&self, script: &str, _: ScriptVariables) -> Result<()> {
         if self.fail_seed_receipt {
-            assert!(
-                script.contains("_RecordKey=0x31") && script.contains("IF @seed_count<>1 THROW")
-            );
+            assert!(script.contains("IF @seed_count<>1 THROW"));
+            if script.contains("INSERT INTO dbo._AccumRgOpt") {
+                assert!(
+                    script
+                        .contains("_MinPeriod=CONVERT(datetime2(0),N''5999-11-01T00:00:00'',126)")
+                );
+            } else {
+                assert!(script.contains("_RecordKey=0x31"));
+            }
             assert!(script.contains("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;"));
             bail!("synthetic SQL Server initial records postcondition receipt failed");
         }
@@ -642,6 +666,141 @@ fn first_constant_route_renders_exact_typed_singletons_and_held_postimage() {
             }),
         );
         assert!(plan_with_gate(&sql, &options, &NeverGate).is_err());
+    }
+}
+
+#[test]
+fn first_accumulation_option_renders_typed_seed_and_failed_receipt_preserves_recovery() {
+    use crate::test_scratch::TestScratch;
+    use accumulation_register_source::Case;
+    use ibcmd_restructure::initial::InitialValue;
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    for (is85, profile) in [
+        (false, MssqlNativePlatformProfile::Platform8_3_27_2214),
+        (true, MssqlNativePlatformProfile::Platform8_5_1_1529),
+    ] {
+        let bootstrap = BootstrapOptions {
+            profile: if is85 {
+                BootstrapProfile::Platform85
+            } else {
+                BootstrapProfile::Platform83
+            },
+            ..Default::default()
+        };
+        for case in accumulation_register_source::CONTROL_CASES
+            .iter()
+            .copied()
+            .filter(|case| {
+                matches!(
+                    case,
+                    Case::SplitMembers | Case::LobDimension | Case::MissingRecorder
+                )
+            })
+        {
+            let source = stage_profile_with_cohort(is85, false, false, Some(case));
+            let mut options = ConfigApplyOptions::new(
+                "synthetic",
+                profile,
+                |_, _| bail!("unused adoption reader"),
+                &UnusedActivation,
+            );
+            options.dry_run = true;
+            if case != Case::SplitMembers {
+                assert!(plan_with_gate(&mock(source), &options, &NeverGate).is_err());
+                continue;
+            }
+            let publication = crate::portable::plan_first(
+                &source,
+                &bootstrap,
+                &StoredTimestamp::SqlServer(CLOCK.into()),
+            )
+            .unwrap();
+            let [seed] = publication.initial_rows() else {
+                panic!("one split option seed")
+            };
+            let InitialValue::Binary16(id) = &seed.rows()[0][0] else {
+                panic!("expected GUID")
+            };
+            let guid = id
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>();
+            let name = seed.table();
+            for rehearse in [false, true] {
+                options.rehearse = rehearse;
+                let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate).unwrap();
+                let script = plan.script.unwrap();
+                let insert = format!(
+                    "INSERT INTO dbo.{name} (_RegID,_Period,_ActualPeriod,_Periodicity,_RepetitionFactor,_UseTotals,_MinPeriod,_UseSplitter,_MinCalculatedPeriod) VALUES(0x{guid},CONVERT(datetime2(0),N'2001-01-01T00:00:00',126),0x01,9,1,0,CONVERT(datetime2(0),N'5999-11-01T00:00:00',126),0x01,CONVERT(datetime2(0),N'2001-01-01T00:00:00',126));"
+                );
+                let insert = script
+                    .find(&insert)
+                    .expect("exact typed split option INSERT");
+                let verify=script.find(&format!("SELECT @seed_count=COUNT_BIG(*) FROM dbo.{name} WITH(TABLOCKX,HOLDLOCK) OPTION (EXPAND VIEWS)")).unwrap();
+                let end = script
+                    .find(if rehearse {
+                        "ROLLBACK TRANSACTION;\nEND TRY"
+                    } else {
+                        "COMMIT TRANSACTION;\nEND TRY"
+                    })
+                    .unwrap();
+                assert!(insert < verify && verify < end);
+                assert!(script[verify..end].contains("IF @seed_count<>1 THROW"));
+                for predicate in [
+                    format!("_RegID=0x{guid}"),
+                    "_MinPeriod=CONVERT(datetime2(0),N''5999-11-01T00:00:00'',126)".into(),
+                    "_UseSplitter=0x01".into(),
+                ] {
+                    assert!(script[verify..end].contains(&predicate), "{predicate}");
+                }
+                assert!(
+                    script.contains("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;")
+                        && script.contains("_YearOffset changed since the plan was made")
+                );
+            }
+            options.rehearse = false;
+            let repeat =
+                plan_with_gate(&mock(publication.output().clone()), &options, &NeverGate).unwrap();
+            assert!(repeat.report.nothing_to_apply && repeat.script.is_none());
+            let fingerprint = model::hex_lower(&source.fingerprint().unwrap());
+            let client = SqlExec::with_client(
+                SqlTarget {
+                    server: "synthetic".into(),
+                    database: Some("synthetic".into()),
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                },
+                Box::new(Mock {
+                    source,
+                    stage_drift: false,
+                    fail_seed_receipt: true,
+                }),
+            );
+            let scratch = TestScratch::adopt(std::env::temp_dir().join(format!(
+                "ibcmd-first-accumulation-receipt-{}",
+                Uuid::new_v4().simple()
+            )));
+            let artifact = scratch.join("recovery");
+            options.dry_run = false;
+            options.exclusivity = Exclusivity::Assumed;
+            options.backup = BackupPolicy::Acknowledged;
+            options.recovery_dir = Some(artifact.clone());
+            let err = apply_with_gate(&client, &options, &NeverGate).unwrap_err();
+            assert!(
+                format!("{err:#}")
+                    .contains("synthetic SQL Server initial records postcondition receipt failed")
+            );
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(artifact.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(manifest["source_sha256"], fingerprint);
+            assert_eq!(
+                manifest["initial_rows"],
+                serde_json::to_value(publication.initial_rows()).unwrap()
+            );
+            assert!(artifact.join("changed-preimages.json").is_file());
+            assert!(!artifact.join("restore.sql").exists());
+        }
     }
 }
 
