@@ -14,6 +14,10 @@ use uuid::Uuid;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "../../../tests/support/information_register_source.rs"]
+mod information_register_source;
+#[path = "bootstrap/information_registers.rs"]
+mod information_registers;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "../../../tests/common/owner_members.rs"]
@@ -150,6 +154,7 @@ fn source_with_combined_features(
             static_registry,
             enums,
             defined: None,
+            information_registers: None,
         },
     )
 }
@@ -173,6 +178,7 @@ fn source_with_cohort(
             static_registry,
             enums: false,
             defined,
+            information_registers: None,
         },
     )
 }
@@ -182,6 +188,7 @@ struct SourceAdditions {
     static_registry: bool,
     enums: bool,
     defined: Option<defined_type_source::Case>,
+    information_registers: Option<information_register_source::Case>,
 }
 
 fn source_with_additions(
@@ -348,6 +355,17 @@ fn source_with_additions(
     }
     if let Some(case) = additions.defined {
         defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.information_registers {
+        information_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
             profile == BootstrapProfile::Platform85,

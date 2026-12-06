@@ -83,6 +83,24 @@ changes as one verified operation without invoking native ibcmd.
   layouts refuse before publication; general represented acyclic graph
   traversal has no locally chosen depth limit.
 
+#### Scenario: Measured initial InformationRegister relations
+
+- **GIVEN** a complete ordinary stage with measured independent
+  nonperiodical/periodical or nonperiodical single-recorder
+  InformationRegister descriptors and declared members
+- **WHEN** the portable first plan binds the register members, recorder,
+  generated identities and typed data domains in its closed graph
+- **THEN** it constructs exactly the measured dimension/recorder/period
+  keys, physical and virtual slice relations, allocation census, registry,
+  owner map, TypeIndex/TypeSets, HelpProps and XDTO record/set/key state
+- **AND** the new register relations contain no invented application rows,
+  retaining exact preimage/rollback and repeat guarantees on every backend
+- **AND** only the measured dormant native FillValue and ineffective
+  period-filter encodings may be projected for strict AST comparison;
+  the original staged bytes are preserved
+- **AND** unmeasured indexed/master/recorder/history/owned or dependent
+  layouts and unknown or inconsistent metadata refuse before publication.
+
 #### Scenario: Descriptor and identity scope
 
 - **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state

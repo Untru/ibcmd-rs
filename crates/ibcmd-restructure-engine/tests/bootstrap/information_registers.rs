@@ -1,0 +1,445 @@
+use super::*;
+use ibcmd_metadata_model::metadata_model::export::object_names;
+use ibcmd_restructure::{
+    brace::{Brace, NIL_UUID, parse_row_strict, serialize_row},
+    service_cache::rows,
+};
+use ibcmd_restructure_engine::restructure::{
+    bootstrap::BootstrapPlan,
+    caches::{
+        help_props::HelpProps,
+        names_tables::NamesTables,
+        type_index::TypeIndex,
+        type_sets::{TypeSets, member_id},
+        xdto_types::XdtoModel,
+    },
+};
+use information_register_source::Case;
+
+fn cohort(profile: BootstrapProfile, case: Case) -> BootstrapInput {
+    let mixed = case == Case::Complete;
+    source_with_additions(
+        profile,
+        false,
+        mixed.then_some(1),
+        mixed,
+        None,
+        SourceAdditions {
+            enums: mixed,
+            information_registers: Some(case),
+            ..Default::default()
+        },
+    )
+    .0
+}
+
+fn cache(plan: &BootstrapPlan, key: &str) -> Vec<u8> {
+    inflate(
+        &plan
+            .params
+            .iter()
+            .find(|row| row.name == key)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap()
+}
+
+fn stored_names(
+    input: &BootstrapInput,
+    kind: &str,
+    id: &str,
+) -> ibcmd_metadata_model::metadata_model::export::ObjectNames {
+    object_names(
+        kind,
+        &parse_row_strict(&inflate(&input.staged_rows[id]).unwrap()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn initial_information_registers_cover_measured_independent_periodic_and_recorder_relations() {
+    let mut failures = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for case in [
+            Case::Plain,
+            Case::Periodic,
+            Case::Recorders,
+            Case::Types,
+            Case::Complete,
+        ] {
+            let input = cohort(profile, case);
+            let output = match plan(&input, &opts) {
+                Ok(output) => output,
+                Err(error) => {
+                    failures.push(format!("{profile:?}/{case:?}: {error:#}"));
+                    continue;
+                }
+            };
+            let registry =
+                ibcmd_restructure_engine::si::parse(&cache(&output, rows::REGISTRY)).unwrap();
+            let names = NamesTables::parse(&cache(&output, rows::NAMES_TABLES)).unwrap();
+            let index = TypeIndex::parse(&cache(&output, rows::TYPE_INDEX)).unwrap();
+            let sets = TypeSets::parse(&cache(&output, rows::TYPE_SETS)).unwrap();
+            let xdto = XdtoModel::parse(&cache(&output, rows::XDTO)).unwrap().xml;
+            let help = HelpProps::parse(&cache(&output, rows::HELP_PROPS)).unwrap();
+            let owner = parse_row_strict(&cache(&output, rows::OWNER_MAP)).unwrap();
+            let mut recorder_ids = Vec::new();
+            let ids = descriptor_names(&input, "InformationRegister");
+            assert_eq!(
+                output
+                    .params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si"))
+                    .count(),
+                16
+            );
+            for id in &ids {
+                let facts = stored_names(&input, "InformationRegister", id);
+                let tree = parse_row_strict(&inflate(&input.staged_rows[id]).unwrap()).unwrap();
+                let owner_record = tree.as_list().unwrap()[1].as_list().unwrap();
+                let periodic = owner_record[18].as_atom() != Some("0");
+                let subordinate = owner_record[19].as_atom() == Some("1");
+                let first = periodic && owner_record[35].as_atom() == Some("1");
+                let last = periodic && owner_record[34].as_atom() == Some("1");
+                if subordinate {
+                    recorder_ids.push(id.as_str());
+                }
+                let table_number = output.names.number_of(id, "InfoRg").unwrap();
+                let table_name = format!("InfoRg{table_number}");
+                let schema = output.schema.named(&table_name).unwrap();
+                let table = output
+                    .created_tables
+                    .iter()
+                    .find(|table| table.name == format!("_{table_name}"))
+                    .unwrap();
+                let fields = schema.fields().unwrap();
+                assert!(table.columns.iter().all(|column| !column.nullable));
+                assert_eq!(fields.iter().any(|field| field.name == "Period"), periodic);
+                assert_eq!(
+                    fields.iter().any(|field| field.name == "Recorder"),
+                    subordinate
+                );
+                if subordinate {
+                    assert_eq!(fields[0].name, "Recorder");
+                    assert_eq!(fields[1].name, "LineNo");
+                    assert_eq!(fields[2].name, "Active");
+                }
+                let full_name = &facts.full_name;
+                let members = ["Dimension", "Resource", "Attribute"]
+                    .into_iter()
+                    .flat_map(|kind| {
+                        facts.children.iter().filter(move |(name, _)| {
+                            name.starts_with(&format!("{}.{}.", full_name, kind))
+                        })
+                    })
+                    .map(|(_, child)| {
+                        format!("Fld{}", output.names.number_of(child, "Fld").unwrap())
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    fields
+                        .iter()
+                        .filter(|field| field.name.starts_with("Fld"))
+                        .map(|f| f.name.clone())
+                        .collect::<Vec<_>>(),
+                    members
+                );
+                let indexes = schema.indexes().unwrap();
+                let dims = indexes.iter().find(|i| i.name == "ByDims").unwrap();
+                assert_eq!(dims.unique, !subordinate);
+                assert_eq!(dims.clustered, !subordinate);
+                assert_eq!(indexes.len(), if periodic || subordinate { 2 } else { 1 });
+                if periodic {
+                    assert!(indexes.iter().any(|i| i.name == "ByPeriod"
+                        && i.unique
+                        && !i.clustered
+                        && i.fields[0] == "Period"));
+                }
+                if subordinate {
+                    assert!(indexes.iter().any(|i| i.name == "ByRecorder"
+                        && i.unique
+                        && i.clustered
+                        && i.fields == ["Recorder", "LineNo"]));
+                }
+                for (kind, present) in [
+                    ("InfoRgOpt", first || last),
+                    ("InfoRgSL", last),
+                    ("InfoRgSF", first),
+                ] {
+                    assert_eq!(
+                        output.names.number_of(id, kind).is_some(),
+                        present,
+                        "{kind} for {}",
+                        facts.full_name
+                    );
+                    if let Some(no) = output.names.number_of(id, kind) {
+                        assert!(
+                            output
+                                .created_tables
+                                .iter()
+                                .any(|t| t.name == format!("_{kind}{no}"))
+                        );
+                    }
+                }
+                assert!(
+                    output
+                        .initial_rows
+                        .iter()
+                        .all(|r| r.definition().name != table.name)
+                );
+                let record = registry.records.iter().find(|r| r.uuid == *id).unwrap();
+                assert_eq!(
+                    registry.classes[record.kind],
+                    "13134201-f60b-11d5-a3c7-0050bae0a776"
+                );
+                let actual = registry
+                    .records
+                    .iter()
+                    .filter(|r| r.parent == *id)
+                    .map(|r| r.uuid.as_str())
+                    .collect::<Vec<_>>();
+                let grouped = ["Resource", "Attribute", "Dimension"]
+                    .into_iter()
+                    .flat_map(|kind| {
+                        facts.children.iter().filter(move |(name, _)| {
+                            name.starts_with(&format!("{}.{}.", full_name, kind))
+                        })
+                    })
+                    .map(|(_, child)| child.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, grouped);
+                let slot = index
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries)
+                    .find(|e| e.object == *id)
+                    .unwrap();
+                assert_eq!(slot.types.len(), 7);
+                for (i, (actual, expected)) in slot.types.iter().zip(&facts.types).enumerate() {
+                    assert_eq!(actual.index, i as u32);
+                    assert_eq!(actual.type_id, expected.type_id);
+                    assert_eq!(actual.value_id, expected.value_id);
+                }
+                let record_set = sets
+                    .sets
+                    .iter()
+                    .find(|(id, _)| id == "07a69271-b204-40d7-842e-a5ce48c0c9bc")
+                    .unwrap();
+                assert!(
+                    record_set
+                        .1
+                        .iter()
+                        .any(|m| member_id(m) == Some(slot.types[4].type_id.as_str()))
+                );
+                let entries = names
+                    .entries
+                    .iter()
+                    .filter(|e| e.object == *id)
+                    .collect::<Vec<_>>();
+                assert_eq!(entries.len(), if periodic { 3 } else { 1 });
+                assert_eq!(entries[0].name, facts.full_name);
+                assert_eq!(entries[0].table.as_ref().unwrap().number, table_number);
+                assert_eq!(entries[0].table.as_ref().unwrap().type_id, NIL_UUID);
+                if periodic {
+                    assert_eq!(entries[1].name, format!("{}.SliceFirst", facts.full_name));
+                    assert_eq!(entries[2].name, format!("{}.SliceLast", facts.full_name));
+                    assert!(entries[1].table.is_none() && entries[2].table.is_none());
+                }
+                let p = help.entries.iter().find(|e| e.key == *id).unwrap();
+                assert_eq!(
+                    p.props[0],
+                    (
+                        "7".to_owned(),
+                        Brace::List(vec![Brace::str("N"), Brace::flag(subordinate)])
+                    )
+                );
+                let name = facts.full_name.split_once('.').unwrap().1;
+                for kind in ["Record", "RecordSet", "RecordKey"] {
+                    assert!(xdto.contains(&format!(
+                        "<objectType name=\"InformationRegister{kind}.{name}\">"
+                    )));
+                }
+            }
+            recorder_ids.sort_unstable();
+            let actual = owner.as_list().unwrap()[1].as_list().unwrap();
+            assert_eq!(
+                actual[0].as_atom().unwrap().parse::<usize>().unwrap(),
+                recorder_ids.len()
+            );
+            if !recorder_ids.is_empty() {
+                let recorder = descriptor_names(&input, "Document")
+                    .into_iter()
+                    .find(|id| {
+                        stored_names(&input, "Document", id).full_name == "Document.CovRsRecorder"
+                    })
+                    .unwrap();
+                for (record, id) in actual[1..].chunks_exact(3).zip(recorder_ids) {
+                    assert_eq!(record[0].as_atom(), Some(id));
+                    assert_eq!(record[1].as_atom(), Some("1"));
+                    assert_eq!(record[2].as_atom(), Some(recorder.as_str()));
+                }
+            }
+            if case == Case::Plain {
+                assert_eq!(output.created_tables.len(), 1);
+                assert_eq!(output.names.max, 55);
+                assert_eq!(output.names.number_of(NIL_UUID, "Consts"), Some(55));
+            }
+            if matches!(case, Case::Types | Case::Complete) {
+                assert!(xdto.contains("name=\"TypedValue\" type=\"xs:string\""));
+                assert!(xdto.contains("name=\"Value\" type=\"xs:base64Binary\""));
+                let id = descriptor_names(&input, "DefinedType")
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                let ty = &stored_names(&input, "DefinedType", &id).types[0].type_id;
+                assert!(
+                    help.entries
+                        .iter()
+                        .any(|e| e.key == *ty && e.props.iter().any(|(id, _)| id == "23"))
+                );
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "measured initial InformationRegister refused: {failures:?}"
+    );
+}
+
+fn register_id(input: &BootstrapInput, name: &str) -> String {
+    descriptor_names(input, "InformationRegister")
+        .into_iter()
+        .find(|id| {
+            stored_names(input, "InformationRegister", id).full_name
+                == format!("InformationRegister.{name}")
+        })
+        .unwrap()
+}
+
+fn alter(input: &mut BootstrapInput, id: &str, f: impl FnOnce(&mut Brace)) {
+    let mut tree = parse_row_strict(&inflate(&input.staged_rows[id]).unwrap()).unwrap();
+    f(&mut tree);
+    input
+        .staged_rows
+        .insert(id.into(), deflate(&serialize_row(&tree)).unwrap());
+}
+
+fn slot<'a>(tree: &'a mut Brace, path: &[usize]) -> &'a mut Brace {
+    path.iter()
+        .fold(tree, |node, &index| &mut node.as_list_mut().unwrap()[index])
+}
+
+#[test]
+fn initial_register_dormant_native_projection_keeps_original_stage_and_rejects_other_drift() {
+    use ibcmd_metadata_model::metadata_model::types::{empty_string_value, undefined};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = cohort(profile, Case::Complete);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let control = plan(&input, &opts).unwrap();
+        let mut staged = input.clone();
+        let mut changed = Vec::new();
+        for name in [
+            "CovNetworkOptions",
+            "CovDefinedResourceTemplate",
+            "CovResourceStorageTemplate",
+        ] {
+            let id = register_id(&staged, name);
+            alter(&mut staged, &id, |tree| {
+                let fill = slot(tree, &[3, 2, 0, 1, 19]);
+                assert_eq!(*fill, undefined());
+                *fill = empty_string_value();
+            });
+            changed.push(id);
+        }
+        let filter_id = register_id(&staged, "CovMainFilterOnPeriod_true");
+        alter(&mut staged, &filter_id, |tree| {
+            let flag = slot(tree, &[1, 23]);
+            assert_eq!(*flag, Brace::flag(false));
+            *flag = Brace::flag(true);
+        });
+        let preimage = staged.staged_rows.clone();
+        let actual = plan(&staged, &opts).unwrap();
+        assert_eq!(staged.staged_rows, preimage);
+        assert_eq!(actual.schema.to_text(), control.schema.to_text());
+        assert_eq!(actual.names.to_text(), control.names.to_text());
+        assert_eq!(actual.created_tables, control.created_tables);
+        for key in ibcmd_restructure::service_cache::CACHE_ORDER {
+            assert_eq!(
+                cache(&actual, key),
+                cache(&control, key),
+                "{profile:?}/{key}"
+            );
+        }
+        for (id, path, invalid) in [
+            (
+                &changed[0],
+                &[3, 2, 0, 1, 19][..],
+                Brace::list(vec![Brace::str("S"), Brace::str(""), Brace::num(99)]),
+            ),
+            (&filter_id, &[1, 23][..], Brace::num(2)),
+            (&changed[0], &[1, 0][..], Brace::num(999)),
+        ] {
+            let mut corrupt = staged.clone();
+            alter(&mut corrupt, id, |tree| *slot(tree, path) = invalid);
+            assert!(plan(&corrupt, &opts).is_err(), "{profile:?}/{path:?}");
+        }
+    }
+}
+
+#[test]
+fn unmeasured_register_mutations_fail_closed_before_any_plan() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = cohort(profile, Case::Plain);
+        let id = register_id(&input, "CovTemplate");
+        assert!(plan(&input, &opts).is_ok());
+        for (path, value) in [
+            (&[5, 2, 0, 2][..], Brace::flag(true)), // master dimension
+            (&[5, 2, 0, 4][..], Brace::num(1)),     // indexed dimension
+            (&[1, 19][..], Brace::num(1)),          // missing recorder
+            (
+                &[1, 1][..],
+                Brace::uuid("07a69271-b204-40d7-842e-a5ce48c0c9bc"),
+            ), // reserved generated type
+            (
+                &[5, 2, 0, 1, 1, 2][..],
+                Brace::list(vec![
+                    Brace::str("Pattern"),
+                    Brace::list(vec![Brace::str("S"), Brace::num(0), Brace::num(1)]),
+                ]),
+            ), // unlimited dimension
+        ] {
+            let mut bad = input.clone();
+            alter(&mut bad, &id, |row| *slot(row, path) = value);
+            assert!(plan(&bad, &opts).is_err(), "{profile:?}/{path:?}");
+        }
+        let mut no_dimension = input.clone();
+        alter(&mut no_dimension, &id, |row| {
+            let dims = slot(row, &[5]).as_list_mut().unwrap();
+            dims.truncate(2);
+            dims[1] = Brace::num(0);
+        });
+        assert!(plan(&no_dimension, &opts).is_err());
+        let mut asset = input.clone();
+        asset.staged_rows.insert(format!("{id}.13"), vec![1, 2, 3]);
+        regenerate_versions(&mut asset);
+        assert!(plan(&asset, &opts).is_err());
+        let mut periodic_recorder = cohort(profile, Case::Recorders);
+        let id = register_id(&periodic_recorder, "CovRsBeta");
+        alter(&mut periodic_recorder, &id, |row| {
+            *slot(row, &[1, 18]) = Brace::num(4)
+        });
+        assert!(plan(&periodic_recorder, &opts).is_err());
+    }
+}
