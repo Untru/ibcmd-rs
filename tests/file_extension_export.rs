@@ -230,6 +230,92 @@ fn empty_and_corrupt_registry_do_not_become_partial_inventory() {
     );
     assert_eq!(fs::read(&modern_path).unwrap(), modern_before);
 
+    // A synthetic measured registry row on a genuinely own-created 8.5
+    // physical file. This tests the nonempty modern reader without claiming
+    // that extension installation/activation has been performed.
+    use ibcmd_filedb::{Cell, Mutation, Timestamp};
+    use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+    let mut registry_blob = L::MAGIC.to_vec();
+    registry_blob.extend([7; L::DIGEST_BYTES]);
+    let mut envelope = L::UNSAFE_DISABLED_HEADER.to_vec();
+    envelope.resize(L::SAFE_MODE, 0);
+    envelope.push(0x82);
+    let security = "Профиль".encode_utf16().collect::<Vec<_>>();
+    envelope.extend([L::UTF16_MARKER, security.len() as u8]);
+    for unit in security {
+        envelope.extend(unit.to_le_bytes());
+    }
+    envelope.extend([
+        L::UTF8_MARKER,
+        2,
+        b'{',
+        b'}',
+        L::UTF8_MARKER,
+        3,
+        b'1',
+        b'.',
+        b'0',
+        0x82,
+        0x81,
+        0x20,
+    ]);
+    registry_blob.extend(envelope);
+    let reader = ibcmd_filedb::FileDb::open(&modern).unwrap();
+    let row = reader
+        .table("_EXTENSIONSINFO")
+        .unwrap()
+        .fields
+        .iter()
+        .map(|field| match field.name.as_str() {
+            "_IDRREF" => Cell::Binary(vec![1; 16]),
+            "_EXTENSIONORDER" => Cell::Number("1".into()),
+            "_EXTNAME" => Cell::String("Современное".into()),
+            "_UPDATETIME" => Cell::DateTime(Timestamp::new(2026, 1, 1, 0, 0, 0).unwrap()),
+            "_EXTENSIONUSEPURPOSE" => Cell::Number("1".into()),
+            "_EXTENSIONSCOPE" => Cell::Number("1".into()),
+            "_EXTENSIONZIPPEDINFO" => Cell::Binary(registry_blob.clone()),
+            "_MASTERNODE" => Cell::String(L::EMPTY_FILE_MASTER_NODE.into()),
+            "_USEDINDISTRIBUTEDINFOBASE" => Cell::Bool(false),
+            "_VERSION" => Cell::RowVersion([1; 16]),
+            unknown => panic!("unclassified modern registry field: {unknown}"),
+        })
+        .collect::<Vec<_>>();
+    drop(reader);
+    ibcmd_filedb::open_for_write(&modern)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table: "_EXTENSIONSINFO",
+            rows: &[row],
+        }])
+        .unwrap();
+    let indexed = ibcmd_filedb::FileDb::open(&modern)
+        .unwrap()
+        .verify_table_indexes("_EXTENSIONSINFO")
+        .unwrap();
+    assert_eq!(indexed, 1);
+    let nonempty_before = fs::read(&modern_path).unwrap();
+    let backup_before = fs::read(ibcmd_filedb::backup_file(&modern)).unwrap();
+    let listed = run(&modern, &["list"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let text = String::from_utf8(listed.stdout.clone()).unwrap();
+    assert!(text.contains("name                         : \"Современное\""));
+    assert!(text.contains("security-profile-name        : \"Профиль\""));
+    assert!(text.contains("unsafe-action-protection     : no"));
+    assert!(text.contains(&ibcmd_1c_text::encode_base64(&[7; L::DIGEST_BYTES])));
+    assert_eq!(
+        run(&modern, &["info", "--name=Современное"]).stdout,
+        listed.stdout
+    );
+    assert_eq!(fs::read(&modern_path).unwrap(), nonempty_before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&modern)).unwrap(),
+        backup_before
+    );
+
     let corrupted = setup("registry-query-corrupt", "applied");
     let path = corrupted.0.join("1Cv8.1CD");
     let mut bytes = fs::read(&path).unwrap();
