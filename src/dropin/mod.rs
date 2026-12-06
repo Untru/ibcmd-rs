@@ -37,6 +37,7 @@ mod data_separation;
 mod export_queries;
 mod extension;
 mod extension_query;
+mod extension_save;
 mod file_apply;
 mod first_profile;
 mod generation_id;
@@ -906,8 +907,19 @@ fn run_save(mut request: SaveRequest) -> i32 {
         SAVE.start();
         return SAVE.fail_with(&message, report.as_deref());
     }
-    let args = save_args(&request);
     SAVE.start();
+    if request.common.extension.is_some() {
+        return match extension_save::save(&request) {
+            Ok(value) => {
+                let path = request.path.to_string_lossy();
+                #[cfg(windows)]
+                let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+                SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+            }
+            Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
+    let args = save_args(&request);
     match crate::infobase::save_config(&args) {
         Ok(value) => {
             let path = request.path.to_string_lossy();

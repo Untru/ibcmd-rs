@@ -81,6 +81,63 @@ impl ExtensionRegistryLayout {
 pub struct SqlExtensionStorageLayout;
 
 impl SqlExtensionStorageLayout {
+    pub const POSTGRES_STORED_MAIN_RELATIONS: &'static [&'static str] = &["config"];
+    pub const POSTGRES_EFFECTIVE_MAIN_RELATIONS: &'static [&'static str] =
+        &["config", "configsave"];
+    pub const POSTGRES_REGISTRY_RELATIONS: &'static [&'static str] =
+        &["_extensionsinfo", "_extensionsinfongs"];
+    /// Fixed ordinary relation scope of a settled active CFE read.
+    pub const POSTGRES_ACTIVE_RELATIONS: &'static [&'static str] = &[
+        "config",
+        "configsave",
+        "configcas",
+        "configcassave",
+        "params",
+        "dbschema",
+        "schemastorage",
+        "_extensionsinfo",
+        "_extensionsinfongs",
+        "_extensionsrestruct",
+        "_extensionsrestructngs",
+        "_yearoffset",
+    ];
+    pub const MSSQL_ACTIVE_RELATIONS: &'static [&'static str] = &[
+        "Config",
+        "ConfigSave",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "Params",
+        "DBSchema",
+        "SchemaStorage",
+        "_ExtensionsInfo",
+        "_ExtensionsInfoNGS",
+        "_ExtensionsRestruct",
+        "_ExtensionsRestructNGS",
+    ];
+    /// Measured Config-family multipart column layout, including CAS.
+    pub const MSSQL_STORAGE_COLUMNS: &'static [(&'static str, &'static str, i64, i64, i64)] = &[
+        ("FileName", "nvarchar", 256, 0, 0),
+        ("Creation", "datetime2", 6, 19, 0),
+        ("Modified", "datetime2", 6, 19, 0),
+        ("Attributes", "smallint", 2, 5, 0),
+        ("DataSize", "bigint", 8, 19, 0),
+        ("BinaryData", "varbinary", -1, 0, 0),
+        ("PartNo", "int", 4, 10, 0),
+    ];
+    pub const POSTGRES_STORAGE_COLUMNS: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        i64,
+    )] = &[
+        ("filename", "public", "mvarchar", 128),
+        ("creation", "pg_catalog", "timestamp", -1),
+        ("modified", "pg_catalog", "timestamp", -1),
+        ("attributes", "pg_catalog", "int4", -1),
+        ("datasize", "pg_catalog", "int8", -1),
+        ("binarydata", "pg_catalog", "bytea", -1),
+        ("partno", "pg_catalog", "int4", -1),
+    ];
     pub const FILE_NAME_UTF16_UNITS: usize = 128;
     pub const EXTENSION_NAME_UTF16_UNITS: usize = 255;
 

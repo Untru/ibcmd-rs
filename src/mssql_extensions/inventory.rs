@@ -201,20 +201,7 @@ pub fn render_native_registry(
     exact_name: Option<&str>,
     windows: bool,
 ) -> Result<Option<String>, RegistryInventoryError> {
-    let mut ids = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    let mut orders = BTreeSet::new();
-    for entry in &entries {
-        if !ids.insert(entry.id)
-            || !names.insert(&entry.name)
-            || !orders.insert((entry.purpose, entry.order))
-        {
-            return Err(RegistryInventoryError::Invalid(
-                "ambiguous duplicate registry entry",
-            ));
-        }
-    }
-    drop(names);
+    validate_inventory(&entries)?;
     entries.sort_by_key(|entry| (entry.purpose, entry.order));
     if let Some(name) = exact_name {
         entries.retain(|entry| entry.name == name);
@@ -226,38 +213,86 @@ pub fn render_native_registry(
     for entry in entries {
         let purpose = L::purpose_name(u32::from(entry.purpose)).expect("validated purpose");
         let scope = L::scope_name(u32::from(entry.scope)).expect("validated scope");
-        for (label, value) in [
-            ("name", quoted(&entry.name)),
-            ("version", quoted(&entry.info.version)),
-            ("active", yes_no(entry.info.active).into()),
-            ("purpose", purpose.into()),
-            ("safe-mode", yes_no(entry.info.safe_mode).into()),
-            (
-                "security-profile-name",
-                quoted(&entry.info.security_profile_name),
-            ),
-            (
-                "unsafe-action-protection",
-                yes_no(entry.info.unsafe_action_protection).into(),
-            ),
-            (
-                "used-in-distributed-infobase",
-                yes_no(entry.distributed).into(),
-            ),
-            ("scope", scope.into()),
-            (
-                "hash-sum",
-                quoted(&ibcmd_1c_text::encode_base64(&entry.info.digest)),
-            ),
-        ] {
-            writeln!(output, "{label:<29}: {value}").expect("String write");
-        }
-        output.push('\n');
+        render_entry(&mut output, &entry, purpose, scope);
     }
     if !output.is_empty() {
         output.push_str(if windows { "\r\n" } else { "\n" });
     }
     Ok(Some(output))
+}
+
+fn validate_inventory(entries: &[NativeRegistryEntry]) -> Result<(), RegistryInventoryError> {
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    for entry in entries {
+        if !ids.insert(entry.id)
+            || !names.insert(&entry.name)
+            || !orders.insert((entry.purpose, entry.order))
+        {
+            return Err(RegistryInventoryError::Invalid(
+                "ambiguous duplicate registry entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Select the exact local address without interpreting or changing the
+/// registry's opaque security/activation fields. The use flag does not
+/// discard a stored active image.
+pub fn named_local_active_digest(
+    entries: &[NativeRegistryEntry],
+    name: &str,
+) -> Result<Option<[u8; L::DIGEST_BYTES]>, RegistryInventoryError> {
+    validate_inventory(entries)?;
+    let mut folded = BTreeSet::new();
+    for entry in entries {
+        if !folded.insert(entry.name.trim_end_matches(' ').to_lowercase()) {
+            return Err(RegistryInventoryError::Invalid(
+                "ambiguous extension registry name",
+            ));
+        }
+    }
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    if entry.scope != 1 || entry.distributed || entry.info.digest == [0; L::DIGEST_BYTES] {
+        return Err(RegistryInventoryError::Invalid(
+            "selected extension has no classified local active CAS image",
+        ));
+    }
+    Ok(Some(entry.info.digest))
+}
+
+fn render_entry(output: &mut String, entry: &NativeRegistryEntry, purpose: &str, scope: &str) {
+    for (label, value) in [
+        ("name", quoted(&entry.name)),
+        ("version", quoted(&entry.info.version)),
+        ("active", yes_no(entry.info.active).into()),
+        ("purpose", purpose.into()),
+        ("safe-mode", yes_no(entry.info.safe_mode).into()),
+        (
+            "security-profile-name",
+            quoted(&entry.info.security_profile_name),
+        ),
+        (
+            "unsafe-action-protection",
+            yes_no(entry.info.unsafe_action_protection).into(),
+        ),
+        (
+            "used-in-distributed-infobase",
+            yes_no(entry.distributed).into(),
+        ),
+        ("scope", scope.into()),
+        (
+            "hash-sum",
+            quoted(&ibcmd_1c_text::encode_base64(&entry.info.digest)),
+        ),
+    ] {
+        writeln!(output, "{label:<29}: {value}").expect("String write");
+    }
+    output.push('\n');
 }
 
 #[cfg(test)]

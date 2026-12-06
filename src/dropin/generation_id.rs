@@ -1,6 +1,9 @@
 //! Native main-configuration generation identity, without producing an export.
 use anyhow::{Context, Result, bail, ensure};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use super::{EXIT_FAILED, parse::Common, read_requested_password, sql_server_name};
 use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve_connection};
@@ -97,20 +100,38 @@ pub(super) fn with_mssql_registry_reader<T>(
 enum MetadataPair {
     Main,
     ExtensionRegistry,
+    ActiveExtension,
 }
 
 impl MetadataPair {
-    fn tables(self) -> (&'static str, &'static str) {
+    fn tables(self) -> &'static [&'static str] {
         match self {
-            Self::Main => ("Config", "ConfigSave"),
-            Self::ExtensionRegistry => ("_ExtensionsInfo", "_ExtensionsInfoNGS"),
+            Self::Main => &["Config", "ConfigSave"],
+            Self::ExtensionRegistry => &["_ExtensionsInfo", "_ExtensionsInfoNGS"],
+            Self::ActiveExtension => {
+                ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_ACTIVE_RELATIONS
+            }
         }
     }
 
-    fn admission(self) -> &'static str {
+    fn admission(self) -> String {
         match self {
-            Self::Main => ADMISSION,
-            Self::ExtensionRegistry => REGISTRY_ADMISSION,
+            Self::Main => ADMISSION.to_owned(),
+            Self::ExtensionRegistry => REGISTRY_ADMISSION.to_owned(),
+            Self::ActiveExtension => {
+                // Only the fixed ordinary relation roles above enter the
+                // catalog predicate. No input identifier or setting is changed.
+                let tables = self.tables();
+                let names = tables
+                    .iter()
+                    .map(|name| format!("N'{name}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let columns=tables.iter().map(|name|format!("(SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'{name}' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0)")).collect::<Vec<_>>().join(",");
+                format!(
+                    "SELECT CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),{columns},(SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names}))"
+                )
+            }
         }
     }
 }
@@ -120,6 +141,32 @@ fn with_mssql_pair_reader<T>(
     config: &ConnectionConfig,
     pair: MetadataPair,
     read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
+    with_mssql_scope_reader(common, config, pair, |sql, counts| {
+        let tables = pair.tables();
+        read(
+            sql,
+            MssqlGenerationCounts {
+                config: counts[tables[0]],
+                configsave: counts[tables[1]],
+            },
+        )
+    })
+}
+
+pub(super) fn with_mssql_active_extension_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
+) -> Result<T> {
+    with_mssql_scope_reader(common, config, MetadataPair::ActiveExtension, read)
+}
+
+fn with_mssql_scope_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    pair: MetadataPair,
+    read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
 ) -> Result<T> {
     ensure!(
         config.dbms.eq_ignore_ascii_case("MSSQLServer"),
@@ -139,7 +186,7 @@ fn with_mssql_pair_reader<T>(
     // Bind the dedicated session's catalog to the selected database.
     target.database = Some(config.db_name.clone());
     let connection = TdsPool::new(target.clone(), 1)?.dedicated()?;
-    held_read_pair(target, connection, &config.db_name, pair, read)
+    held_read_scope(target, connection, &config.db_name, pair, read)
 }
 
 // Existing TDS connection, not a new transport. This internal adapter
@@ -279,16 +326,21 @@ fn admitted_tables(
     connection: &mut impl Session,
     database: &str,
     pair: MetadataPair,
-) -> Result<(i64, i64)> {
+) -> Result<Vec<i64>> {
     let mut observed = None;
-    connection.rows(pair.admission(), &[SqlParam::Text(database)], &mut |row| {
-        ensure!(row.values.len() == 5 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
+    let count = pair.tables().len();
+    connection.rows(&pair.admission(), &[SqlParam::Text(database)], &mut |row| {
+        ensure!(row.values.len() == count+3 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
         ensure!(row.i64(0)? == 1 && row.i64(1)? == 1, "MSSQL generation identity requires visible storage definitions in the selected database");
-        let config = row.i64(2).context("missing ordinary Config table")?;
-        let saved = row.i64(3).context("missing ordinary ConfigSave table")?;
-        ensure!(config > 0 && saved > 0 && config != saved, "unclassified MSSQL configuration relations");
-        ensure!(row.i64(4)? == 0, "MSSQL generation identity cannot prove complete unfiltered storage visibility");
-        observed = Some((config, saved));
+        let mut ids=Vec::new();
+        ids.try_reserve_exact(count)?;
+        for index in 0..count {
+            let id=row.i64(index+2).context("missing ordinary metadata relation")?;
+            ensure!(id>0 && !ids.contains(&id),"unclassified MSSQL metadata relation identities");
+            ids.push(id);
+        }
+        ensure!(row.i64(count+2)? == 0, "MSSQL generation identity cannot prove complete unfiltered storage visibility");
+        observed = Some(ids);
         Ok(())
     })?;
     require_state(connection, (1, 1))?;
@@ -305,12 +357,32 @@ fn held_read<S: Session, T>(
     held_read_pair(target, session, database, MetadataPair::Main, read)
 }
 
+#[cfg(test)]
 fn held_read_pair<S: Session, T>(
     target: SqlTarget,
     session: S,
     database: &str,
     pair: MetadataPair,
     read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
+    held_read_scope(target, session, database, pair, |sql, counts| {
+        let tables = pair.tables();
+        read(
+            sql,
+            MssqlGenerationCounts {
+                config: counts[tables[0]],
+                configsave: counts[tables[1]],
+            },
+        )
+    })
+}
+
+fn held_read_scope<S: Session, T>(
+    target: SqlTarget,
+    session: S,
+    database: &str,
+    pair: MetadataPair,
+    read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
 ) -> Result<T> {
     ensure!(
         !database.is_empty() && !database.contains('\0'),
@@ -328,11 +400,10 @@ fn held_read_pair<S: Session, T>(
             session.batch(BEGIN)?;
             require_state(&mut *session, (1, 1))?;
             let admitted = admitted_tables(&mut *session, database, pair)?;
-            let (active, staged) = pair.tables();
-            let counts = MssqlGenerationCounts {
-                config: lock_table(&mut *session, database, active)?,
-                configsave: lock_table(&mut *session, database, staged)?,
-            };
+            let mut counts = BTreeMap::new();
+            for &table in pair.tables() {
+                counts.insert(table, lock_table(&mut *session, database, table)?);
+            }
             ensure!(
                 admitted_tables(&mut *session, database, pair)? == admitted,
                 "MSSQL configuration relations changed before held generation read"
@@ -340,7 +411,7 @@ fn held_read_pair<S: Session, T>(
             counts
         };
         let sql = SqlExec::with_client(target, Box::new(HeldReader(Arc::clone(&shared))));
-        let result = read(&sql, counts)?;
+        let result = read(&sql, &counts)?;
         drop(sql);
         crate::cancel::check()?;
         let mut session = shared
@@ -491,6 +562,36 @@ mod tests {
                         values[3] = SqlValue::Int(12)
                     }
                     _ => {}
+                }
+                values
+            } else if statement == MetadataPair::ActiveExtension.admission() {
+                assert!(matches!(params, [SqlParam::Text("fixture]db")]));
+                self.admission_calls += 1;
+                let names = MetadataPair::ActiveExtension.tables();
+                if self.receipt == Receipt::MissingCatalog {
+                    return Ok(());
+                }
+                assert_eq!(statement.matches("t.is_external=0").count(), names.len());
+                assert_eq!(
+                    statement
+                        .matches("t.is_remote_data_archive_enabled=0")
+                        .count(),
+                    names.len()
+                );
+                let mut values = vec![
+                    SqlValue::Int(1),
+                    SqlValue::Int(i64::from(self.receipt != Receipt::UnknownVisibility)),
+                ];
+                values.extend((0..names.len()).map(|index| SqlValue::Int(10 + index as i64)));
+                values.push(SqlValue::Int(i64::from(self.receipt == Receipt::Filtered)));
+                if matches!(
+                    self.receipt,
+                    Receipt::AbsentTable | Receipt::ExternalTable | Receipt::RemoteArchiveTable
+                ) {
+                    values[4] = SqlValue::Null;
+                }
+                if self.receipt == Receipt::ChangedCatalog && self.admission_calls > 1 {
+                    values[4] = SqlValue::Int(500);
                 }
                 values
             } else if statement.contains("COUNT_BIG(*)") {
@@ -709,6 +810,69 @@ mod tests {
                     assert!(!log.iter().any(|statement| statement == "SELECT synthetic"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn active_extension_mssql_binds_every_guard_and_cas_relation_before_payload() {
+        let pair = MetadataPair::ActiveExtension;
+        for receipt in [
+            Receipt::Complete,
+            Receipt::Filtered,
+            Receipt::ExternalTable,
+            Receipt::RemoteArchiveTable,
+            Receipt::ChangedCatalog,
+            Receipt::MissingLock,
+            Receipt::UnconfirmedRollback,
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let session = Synthetic {
+                receipt,
+                tx: (0, 0),
+                admission_calls: 0,
+                log: Arc::clone(&log),
+            };
+            let target = SqlTarget {
+                server: "synthetic".into(),
+                database: None,
+                login: SqlLogin::Integrated,
+                trust_server_certificate: false,
+            };
+            let result = held_read_scope(target, session, "fixture]db", pair, |sql, counts| {
+                assert_eq!(counts.len(), pair.tables().len());
+                for name in pair.tables() {
+                    assert!(counts.contains_key(name));
+                }
+                Ok(sql.client().unwrap().query_rows("SELECT synthetic", &[])?[0].i64(0)?)
+            });
+            let log = log.lock().unwrap();
+            if receipt == Receipt::Complete {
+                assert_eq!(result.unwrap(), 42);
+                let admitted = log
+                    .iter()
+                    .rposition(|query| query == &pair.admission())
+                    .unwrap();
+                let read = log
+                    .iter()
+                    .position(|query| query == "SELECT synthetic")
+                    .unwrap();
+                assert!(admitted < read);
+                for name in pair.tables() {
+                    let lock = log
+                        .iter()
+                        .position(|query| {
+                            query.contains(&format!(".dbo.[{name}] WITH (TABLOCK,HOLDLOCK)"))
+                        })
+                        .unwrap();
+                    assert!(lock < admitted);
+                }
+            } else {
+                assert!(result.is_err());
+                if receipt != Receipt::UnconfirmedRollback {
+                    assert!(!log.iter().any(|query| query == "SELECT synthetic"));
+                }
+            }
+            assert!(log.iter().any(|query| query == ROLLBACK));
         }
     }
 

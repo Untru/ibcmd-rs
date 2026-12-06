@@ -94,13 +94,14 @@ pub(crate) fn read_registry(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     inventory: bool,
+    bounded: bool,
 ) -> Result<Vec<ExtensionRegistryRow>> {
     // A next-generation registry has different selection/lifetime semantics.
     // Its presence must not silently turn a pending operation into active XML.
     let next = tables
         .get("_EXTENSIONSINFONGS")
         .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFONGS registry".into()))?;
-    if !read_table(pager, next, inventory)?.is_empty() {
+    if !read_table(pager, next, inventory, bounded)?.is_empty() {
         return Err(Error::Unsupported(
             "prepared next-generation extension registry is not supported".into(),
         ));
@@ -108,17 +109,18 @@ pub(crate) fn read_registry(
     let table = tables
         .get("_EXTENSIONSINFO")
         .ok_or_else(|| Error::Unsupported("missing _EXTENSIONSINFO registry".into()))?;
-    read_table(pager, table, inventory)
+    read_table(pager, table, inventory, bounded)
 }
 
 fn read_table(
     pager: &mut Pager<'_>,
     table: &Table,
     inventory: bool,
+    bounded: bool,
 ) -> Result<Vec<ExtensionRegistryRow>> {
     let layout = Layout::measured(table)?;
     let records = Object::open(pager, table.records_page)?;
-    if records.len > ((MAX_REGISTRY_ROWS + 1) * layout.record_bytes) as u64 {
+    if bounded && records.len > ((MAX_REGISTRY_ROWS + 1) * layout.record_bytes) as u64 {
         return Err(Error::Refused(
             "extension registry exceeds its row budget".into(),
         ));
@@ -134,13 +136,15 @@ fn read_table(
         return Err(corrupt("invalid extension registry record-zero header"));
     }
     let blobs = Object::open(pager, table.blob_page)?;
-    if blobs.len > MAX_REGISTRY_BYTES {
+    if bounded && blobs.len > MAX_REGISTRY_BYTES {
         return Err(Error::Refused(
             "extension registry exceeds its blob budget".into(),
         ));
     }
     let blobs = blobs.read_all(pager)?;
-    decode_records_checked(&layout, &records, &blobs, inventory, &|| pager.check_read())
+    decode_records_checked(&layout, &records, &blobs, inventory, bounded, &|| {
+        pager.check_read()
+    })
 }
 
 fn binary_value(
@@ -148,6 +152,7 @@ fn binary_value(
     record: &[u8],
     blobs: &[u8],
     name: &str,
+    bounded: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<u8>> {
     let value = layout.field(record, name)?;
@@ -160,7 +165,7 @@ fn binary_value(
         len.try_into()
             .map_err(|_| corrupt("invalid registry blob length"))?,
     );
-    if u64::from(len) > MAX_REGISTRY_BYTES {
+    if bounded && u64::from(len) > MAX_REGISTRY_BYTES {
         return Err(Error::Refused(
             "extension registry value exceeds its budget".into(),
         ));
@@ -174,7 +179,7 @@ fn decode_records(
     records: &[u8],
     blobs: &[u8],
 ) -> Result<Vec<ExtensionRegistryRow>> {
-    decode_records_checked(layout, records, blobs, false, &|| Ok(()))
+    decode_records_checked(layout, records, blobs, false, true, &|| Ok(()))
 }
 
 fn decode_records_checked(
@@ -182,6 +187,7 @@ fn decode_records_checked(
     records: &[u8],
     blobs: &[u8],
     inventory: bool,
+    bounded: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<ExtensionRegistryRow>> {
     check()?;
@@ -237,18 +243,28 @@ fn decode_records_checked(
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        if binary_value(layout, record, blobs, "_MASTERNODE", check)? != expected_master {
+        if binary_value(layout, record, blobs, "_MASTERNODE", bounded, check)? != expected_master {
             return Err(Error::Unsupported(
                 "distributed file extensions are not supported".into(),
             ));
         }
-        let zipped_info = binary_value(layout, record, blobs, "_EXTENSIONZIPPEDINFO", check)?;
+        let zipped_info = binary_value(
+            layout,
+            record,
+            blobs,
+            "_EXTENSIONZIPPEDINFO",
+            bounded,
+            check,
+        )?;
         retained_bytes = retained_bytes
             .checked_add(zipped_info.len() as u64)
-            .filter(|n| *n <= MAX_REGISTRY_BYTES)
+            .filter(|n| !bounded || *n <= MAX_REGISTRY_BYTES)
             .ok_or_else(|| {
                 Error::Refused("extension registry exceeds its retained-value budget".into())
             })?;
+        rows.try_reserve(1).map_err(|error| {
+            Error::Refused(format!("cannot allocate extension inventory: {error}"))
+        })?;
         rows.push(ExtensionRegistryRow {
             physical_id,
             name,
@@ -367,14 +383,14 @@ mod tests {
                 used_in_distributed_infobase: false,
             }]
         );
-        let refusal = decode_records_checked(&layout, &records, &blobs, false, &|| {
+        let refusal = decode_records_checked(&layout, &records, &blobs, false, true, &|| {
             Err(Error::Refused("registry read cancelled".into()))
         });
         assert!(
             matches!(refusal, Err(Error::Refused(message)) if message == "registry read cancelled")
         );
         let checks = std::cell::Cell::new(0);
-        let refusal = decode_records_checked(&layout, &records, &blobs, false, &|| {
+        let refusal = decode_records_checked(&layout, &records, &blobs, false, true, &|| {
             checks.set(checks.get() + 1);
             if checks.get() == 4 {
                 Err(Error::Refused("registry block cancelled".into()))

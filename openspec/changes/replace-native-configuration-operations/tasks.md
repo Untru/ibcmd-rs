@@ -113,11 +113,22 @@ and `verify-change` / `review-change` to each integrated increment.
   members through one shared typed first plan on both profiles. Verify exact
   File XML/CF cycles and SQL plans/held paths; live SQL remains distinct.
   [Design](design-first-owner-members-886.md).
-- [ ] 7k (#889). Publish the measured initial Enumeration cohort with
+- [ ] 7m (#888). Publish measured descriptor-only registry families with
+  complete staged descriptor roundtrip and native root order, without
+  changing application schema or other service payloads.
+- [ ] 7n (#889). Publish the measured initial Enumeration cohort with
   definition-bound typed generated rows. Verify actual File cycles on both
   profiles and SQL transaction/rendered postimages; live SQL, further seed
   families and interrupted recovery remain distinct.
   [Design](design-first-enumeration-889.md).
+- [ ] 7o (#891). Save the settled local active named CFE on File and SQL
+  through exact reachable CAS and one held read snapshot, with no source
+  writes. Verify native-free File and synthetic SQL; prepared and live SQL
+  acceptance remain separate. [Design](design-active-extension-save-891.md).
+- [ ] 7p (#892). Publish measured DefinedType graphs and declared type
+  usage for Catalog/Document consumers. Check complete service and
+  physical state on both profiles, with real SQL acceptance separate.
+  [Design](design-initial-defined-type-892.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
