@@ -15,6 +15,110 @@ fn run(args: &[&str]) -> Output {
     run_with_stdin(args, None)
 }
 
+#[test]
+fn actual_file_existing_extension_bundle_and_cfe_stage_without_platform() {
+    let scratch = TempDir::new("existing-extension-stage-cli");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-infobase/extensions-8327/applied.1CD.gz");
+    let mut original = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+        .read_to_end(&mut original)
+        .unwrap();
+    let db = scratch.path().join("1Cv8.1CD");
+    fs::write(&db, &original).unwrap();
+    let dbarg = format!("--db-path={}", scratch.arg());
+    let profile = "--platform=8.3.27.2214";
+    let temp = scratch.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    let temparg = format!("--temp={}", temp.display());
+    let cfe = scratch.path().join("selected.cfe");
+    let cfe_arg = cfe.to_str().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let bundle_arg = bundle.to_str().unwrap();
+    let ok = |args: &[&str]| {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            text(&result.stderr)
+        );
+    };
+    ok(&[
+        "infobase",
+        "config",
+        "save",
+        &dbarg,
+        profile,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    ok(&[
+        "infobase",
+        "config",
+        "load",
+        &dbarg,
+        profile,
+        &temparg,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    assert_eq!(fs::read(&db).unwrap(), original);
+    ok(&[
+        "infobase",
+        "config",
+        "export",
+        "all-extensions",
+        &dbarg,
+        profile,
+        bundle_arg,
+    ]);
+    let import = [
+        "infobase",
+        "config",
+        "import",
+        "all-extensions",
+        &dbarg,
+        profile,
+        &temparg,
+        bundle_arg,
+    ];
+    ok(&import);
+    assert_eq!(fs::read(&db).unwrap(), original);
+    for (name, module) in [
+        ("ТестРасширение", "ТестРасширение_Модуль"),
+        ("ДругоеРасширение", "ДругоеРасширение_Модуль"),
+    ] {
+        let path = bundle
+            .join(name)
+            .join("CommonModules")
+            .join(module)
+            .join("Ext/Module.bsl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"\r\n// ordinary source stage CLI\r\n")
+            .unwrap();
+    }
+    ok(&import);
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let stage = reader.config_rows("CONFIGCASSAVE").unwrap();
+    assert_eq!(
+        stage
+            .iter()
+            .filter(|row| row.file_name.ends_with("__configinfo"))
+            .count(),
+        2
+    );
+    assert_eq!(reader.verify_index("CONFIGCASSAVE").unwrap(), stage.len());
+    drop(reader);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), original);
+    let post = fs::read(&db).unwrap();
+    assert!(!run(&import).status.success());
+    assert_eq!(fs::read(&db).unwrap(), post);
+    assert_eq!(fs::read_dir(temp).unwrap().count(), 0);
+}
+
 fn run_with_stdin(args: &[&str], stdin: Option<&str>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(args)
@@ -182,7 +286,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExtensionInfo => {
+            NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
                 assert_malformed(&args, "Не указано значение параметра: name");
             }
             NodeKind::ExportInfo
@@ -197,7 +301,12 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_malformed(&args, "Указана неполная команда");
             }
             // served: without its path it asks for one
-            NodeKind::Export | NodeKind::Import | NodeKind::Save | NodeKind::Load => {
+            NodeKind::Export
+            | NodeKind::ExportAllExtensions
+            | NodeKind::ImportAllExtensions
+            | NodeKind::Import
+            | NodeKind::Save
+            | NodeKind::Load => {
                 assert_malformed(&args, "Не указано значение параметра");
             }
             // served: without its directory it asks for one
@@ -650,6 +759,35 @@ fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert!(!cfe.exists());
+}
+
+#[test]
+fn complete_extension_bundle_report_is_protected_even_on_refusal() {
+    let root = TempDir::new("extension-bundle-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let destination = root.path().join("bundle");
+    let invoke = |report: &Path| {
+        let flag = format!("--report={}", report.display());
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "all-extensions",
+            &absent_db,
+            &flag,
+            destination.to_str().unwrap(),
+        ])
+    };
+    let inside = destination.join("receipt.json");
+    let failure = invoke(&inside);
+    assert_eq!(failure.status.code(), Some(FAILED));
+    assert!(text(&failure.stderr).contains("extension report overlaps"));
+    assert!(!destination.exists());
+    let outside = root.path().join("reports/receipt.json");
+    assert_eq!(invoke(&outside).status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(outside).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(!destination.exists());
 }
 
 #[test]

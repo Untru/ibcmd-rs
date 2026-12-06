@@ -266,7 +266,96 @@ pub fn generate_container_configinfo_manifest(
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
 
+    let bytes = write_manifest(identity, &entries)?;
+    if bytes.len() > MAX_CONFIGINFO_BYTES {
+        return Err(ExtensionStageError::LimitExceeded(format!(
+            "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
+            bytes.len()
+        )));
+    }
+    validate_configinfo_manifest(&bytes)?;
+    Ok(bytes)
+}
+
+/// Complete Source manifest writer for a new stage of an existing measured
+/// extension. The caller owns the captured manifest identity and must prove
+/// the full graph and safety of the proposed transition, and supplies the
+/// storage schema's content-name admission for normalized keys. This is not the old
+/// standalone compatibility or SQL script path.
+pub fn generate_source_configinfo_manifest(
+    identity: &ConfigInfoIdentity,
+    rows: &[ExtensionStageRow],
+    source_content_name: impl Fn(&str) -> bool,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<u8>, ExtensionStageError> {
+    if !READABLE_CONFIGINFO_STORAGE_FORMATS_85.contains(&identity.storage_format)
+        || identity.configuration_id.is_nil()
+    {
+        return Err(ExtensionStageError::InvalidConfigInfo(
+            "unclassified Source extension profile or identity".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(rows.len()).map_err(|error| {
+        ExtensionStageError::Io(format!("cannot allocate manifest entries: {error}"))
+    })?;
+    for row in rows {
+        check().map_err(ExtensionStageError::Io)?;
+        validate_logical_name(&row.logical_name)?;
+        let key = row.logical_name.trim_end_matches(' ').to_lowercase();
+        if row.attributes != 0
+            || row.part_no != 0
+            || row.logical_name.trim_end_matches(' ') != row.logical_name
+            || !source_content_name(&key)
+            || !seen.insert(key)
+        {
+            return Err(ExtensionStageError::InvalidRow(
+                "unclassified or ambiguous Source extension content row".into(),
+            ));
+        }
+        let mut digest = Sha1::new();
+        for chunk in row.binary_data.chunks(8192) {
+            check().map_err(ExtensionStageError::Io)?;
+            digest.update(chunk);
+        }
+        entries.push(ConfigInfoEntry {
+            logical_name: row.logical_name.clone(),
+            packed_sha1: digest.finalize().into(),
+        });
+    }
+    entries.sort_by(|a, b| a.logical_name.cmp(&b.logical_name));
+    let bytes = write_manifest(identity, &entries)?;
+    let actual = validate_source_configinfo_manifest(&bytes, check)?;
+    if &actual.identity != identity || actual.entries != entries {
+        return Err(ExtensionStageError::InvalidConfigInfo(
+            "generated Source manifest differs from its complete mapping".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_manifest(
+    identity: &ConfigInfoIdentity,
+    entries: &[ConfigInfoEntry],
+) -> Result<Vec<u8>, ExtensionStageError> {
     let mut text = String::new();
+    let capacity = identity
+        .descriptor
+        .len()
+        .checked_mul(2)
+        .and_then(|n| {
+            entries
+                .iter()
+                .try_fold(n.checked_add(256)?, |total, entry| {
+                    total.checked_add(entry.logical_name.len().checked_mul(2)?.checked_add(64)?)
+                })
+        })
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo("manifest output size overflow".into())
+        })?;
+    text.try_reserve_exact(capacity)
+        .map_err(|error| ExtensionStageError::Io(format!("cannot allocate manifest: {error}")))?;
     text.push('\u{feff}');
     write!(
         text,
@@ -277,7 +366,7 @@ pub fn generate_container_configinfo_manifest(
         entries.len()
     )
     .expect("writing to String cannot fail");
-    for entry in &entries {
+    for entry in entries {
         write!(
             text,
             ",\"{}\",{}",
@@ -287,17 +376,7 @@ pub fn generate_container_configinfo_manifest(
         .expect("writing to String cannot fail");
     }
     text.push('}');
-    if text.len() > MAX_CONFIGINFO_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
-            text.len()
-        )));
-    }
-    let bytes = text.into_bytes();
-    // Keep generation and validation coupled so malformed future formatting
-    // changes fail before any SQL can be produced.
-    validate_configinfo_manifest(&bytes)?;
-    Ok(bytes)
+    Ok(text.into_bytes())
 }
 
 /// Parses and validates the evidenced three-record 8.3.27 configinfo shape.
@@ -1363,6 +1442,50 @@ mod tests {
         );
         let expected_digest: [u8; 20] = Sha1::digest([1]).into();
         assert_eq!(parsed.entries[0].packed_sha1, expected_digest);
+    }
+
+    #[test]
+    fn existing_source_manifest_keeps_complete_identity_without_compatibility_quota() {
+        let content_name =
+            |key: &str| !["configinfo", "root", "version", "versions"].contains(&key);
+        for format in READABLE_CONFIGINFO_STORAGE_FORMATS_85 {
+            let mut identity = identity();
+            identity.storage_format = format;
+            identity.descriptor = vec![17; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
+            let rows = content_rows();
+            let manifest =
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Ok(()))
+                    .unwrap();
+            let decoded = validate_source_configinfo_manifest(&manifest, &mut || Ok(())).unwrap();
+            assert_eq!(decoded.identity, identity);
+            assert_eq!(decoded.entries.len(), rows.len());
+            assert!(generate_container_configinfo_manifest(&identity, &rows).is_err());
+            for name in [
+                "configinfo",
+                "root",
+                "version",
+                "VERSIONS",
+                "6A5F6DAC-3040-4142-B853-482F745E1E4B",
+            ] {
+                let mut invalid = rows.clone();
+                invalid.push(ExtensionStageRow::new(name, vec![7]));
+                assert!(
+                    generate_source_configinfo_manifest(
+                        &identity,
+                        &invalid,
+                        content_name,
+                        &mut || Ok(())
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Err(
+                    "cancelled".into()
+                ))
+                .is_err()
+            );
+        }
     }
 
     #[test]

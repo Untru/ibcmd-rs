@@ -16,6 +16,7 @@ use crate::{
                 reference_property,
             },
         },
+        common::CommonAttributes,
         create::Created,
         entry::{RefTables, pattern_types},
         names::DbNames,
@@ -311,11 +312,22 @@ impl InformationRegister {
         }
         Ok(records)
     }
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    pub(super) fn bind_common(&self, common: &CommonAttributes) -> Result<()> {
+        ensure!(
+            common
+                .applying(&self.header.uuid)
+                .iter()
+                .all(|attribute| attribute.indexing == 0),
+            "indexed information register common-attribute layout is not independently measured"
+        );
+        Ok(())
+    }
+    pub(super) fn allocate(&self, running: &mut Running, common: &CommonAttributes) -> Result<()> {
         running.allocate(&self.header.uuid, l::TABLE_KIND)?;
         for member in self.physical_members() {
             running.allocate(&member.header.uuid, "Fld")?;
         }
+        super::physical::allocate_shared_fields(&self.header.uuid, running, common)?;
         if self.slice_first || self.slice_last {
             running.allocate(&self.header.uuid, l::OPTION_KIND)?;
         }
@@ -367,6 +379,7 @@ impl InformationRegister {
         names: &DbNames,
         refs: &RefTables,
         created: &[Created],
+        common: &CommonAttributes,
         schema: &mut DbSchema,
         tables: &mut Vec<PhysicalTable>,
     ) -> Result<()> {
@@ -389,6 +402,16 @@ impl InformationRegister {
             } else {
                 values.push(field);
             }
+        }
+        for attribute in common.applying(&self.header.uuid) {
+            let number = names
+                .number_of(&attribute.uuid, "Fld")
+                .context("information register common attribute field missing")?;
+            values.push(FieldEntry::new(
+                &format!("Fld{number}"),
+                false,
+                attribute.types.clone(),
+            ));
         }
         let recorder = self
             .recorder(created)?
@@ -424,6 +447,7 @@ impl InformationRegister {
         &self,
         created: &[Created],
         refs: &RefNames<'_>,
+        common: &CommonAttributes,
         model: &mut XdtoModel,
     ) -> Result<()> {
         let mut properties = Vec::new();
@@ -460,16 +484,28 @@ impl InformationRegister {
                 keys.push(property(true)?);
             }
         }
+        for attribute in common.applying(&self.header.uuid) {
+            unique(&attribute.name)?;
+            let property =
+                information_register_property(&attribute.name, &attribute.pattern, false, refs)?;
+            keys.push(property.clone());
+            properties.push(property);
+        }
         model.append_initial_information_register(&self.header.name, &properties, &keys)
     }
 }
 
 /// An ordinary Document.RegisterRecords declaration is only admitted when
 /// the corresponding register is represented and owns that single recorder.
-pub(super) fn bind_recorders(items: &[InformationRegister], created: &[Created]) -> Result<()> {
+pub(super) fn bind_recorders(
+    items: &[InformationRegister],
+    accumulations: &[super::accumulation_registers::AccumulationRegister],
+    created: &[Created],
+) -> Result<()> {
     let ids = items
         .iter()
         .map(|item| item.header.uuid.as_str())
+        .chain(accumulations.iter().map(|item| item.header.uuid.as_str()))
         .collect::<BTreeSet<_>>();
     for doc in created
         .iter()
@@ -486,6 +522,9 @@ pub(super) fn bind_recorders(items: &[InformationRegister], created: &[Created])
     }
     for register in items {
         register.recorder(created)?;
+    }
+    for register in accumulations {
+        register.validate_recorders(created)?;
     }
     Ok(())
 }

@@ -22,7 +22,9 @@
 //! the object (`Description`, or `Code` when there is none, and `ID`, `Marked`; `Date_Time`, `ID`, `Marked`
 //! for a document, whose `ByDocDate` also lists the field).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::schema::common_attribute_layout::DOCUMENT_INDEX_KIND;
+use ibcmd_restructure::schema::field_columns;
 
 use crate::brace_list;
 use crate::metadata_model::brace::Brace;
@@ -229,6 +231,16 @@ fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
     FieldEntry::new(name, nullable, types).to_brace()
 }
 
+pub(super) fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
+    ensure!(
+        field_columns(entry)?
+            .iter()
+            .all(|column| !column.sql_type.is_unbounded()),
+        "{role} physical key {name} contains an unindexable unlimited field"
+    );
+    Ok(())
+}
+
 fn one(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Vec<TypeEntry> {
     vec![TypeEntry::new(tag, a, b, reference, k)]
 }
@@ -357,6 +369,7 @@ impl Layout {
         name: &str,
         mode: i64,
         extras: &[String],
+        index_name: Option<&str>,
         out: &mut Vec<Brace>,
     ) -> Result<()> {
         let additional = match mode {
@@ -402,7 +415,8 @@ impl Layout {
         }
         let mut keys = vec![name];
         keys.extend(&tail);
-        out.push(index(&format!("ByField{name}"), true, &keys));
+        let default_name = format!("ByField{name}");
+        out.push(index(index_name.unwrap_or(&default_name), true, &keys));
         Ok(())
     }
 }
@@ -589,13 +603,17 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             );
         let types = attribute_types(attribute, input.refs)?;
         let mode = attribute.indexing.unwrap_or(0);
-        fields.push(field(&name, nullable, types));
+        let entry = FieldEntry::new(&name, nullable, types);
+        if mode != 0 {
+            verify_index_key(&entry, &name, "indexed attribute")?;
+        }
+        fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
             .filter(|other| **other != name)
             .cloned()
             .collect();
-        layout.field_indexes(&name, mode, &others, &mut declared)?;
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
         if kind == Kind::Document && mode == 2 {
             date_extra.push(name);
         }
@@ -610,9 +628,23 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             &attribute.uuid,
             &format!("common attribute {}", attribute.name),
         )?;
-        fields.push(field(&name, false, attribute.types.clone()));
-        layout.field_indexes(&name, attribute.indexing, &additional, &mut declared)?;
-        if kind == Kind::Document && attribute.indexing == 2 {
+        let entry = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&entry, &name, "indexed common attribute")?;
+        }
+        fields.push(entry.to_brace());
+        let index_name = (kind == Kind::Document && attribute.indexing != 0)
+            .then(|| input.names.number_of(&attribute.uuid, DOCUMENT_INDEX_KIND))
+            .flatten()
+            .map(|number| format!("{DOCUMENT_INDEX_KIND}{number}"));
+        layout.field_indexes(
+            &name,
+            attribute.indexing,
+            &additional,
+            index_name.as_deref(),
+            &mut declared,
+        )?;
+        if kind == Kind::Document && attribute.indexing == 2 && index_name.is_none() {
             date_extra.push(name.clone());
         }
         if attribute.separates_data {

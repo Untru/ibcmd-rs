@@ -22,15 +22,16 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::Brace;
-use crate::module_blob::{decode_base64_mime, encode_base64};
+use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
 use crate::restructure::entry::RefTables;
 use crate::restructure::names::{deflate, inflate};
+use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
+use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
 
-const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
-const SUFFIX: &str = "}\r\n}\r\n}";
-const LINE: usize = 64;
+const PREFIX: &str = "{2,1,\r\n{\r\n";
+const SUFFIX: &str = "\r\n}\r\n}";
 const SEPARATOR: &str = "\r\r\n";
 
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -71,7 +72,7 @@ pub(crate) struct InitialEnumeration<'a> {
 fn object_block(definition: &InitialObject<'_>) -> String {
     let mut block = definition.section_blocks.concat();
     let object = definition.family.object();
-    let name = definition.name;
+    let name = escape_xml_text(definition.name);
     block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
     for line in definition
         .standard_lines
@@ -86,6 +87,7 @@ fn object_block(definition: &InitialObject<'_>) -> String {
 
 fn reference_line(family: Family, name: &str) -> String {
     let reference = family.reference();
+    let name = escape_xml_text(name);
     format!(
         "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
     )
@@ -94,6 +96,37 @@ fn reference_line(family: Family, name: &str) -> String {
 #[cfg(test)]
 mod initial_enumeration_tests {
     use super::*;
+
+    #[test]
+    fn exact_native_base64_full_line_has_terminal_break() {
+        let xml = format!("<model>{}</model>", "x".repeat(30));
+        let model = XdtoModel::from_xml(&xml);
+        assert_eq!(xml.len() + 3, 48);
+        let row = model.render();
+        assert!(
+            std::str::from_utf8(&row)
+                .unwrap()
+                .ends_with("\r\r\n}\r\n}\r\n}")
+        );
+        assert_eq!(XdtoModel::parse(&row).unwrap(), model);
+    }
+
+    #[test]
+    fn xdto_property_xml_name_and_escaping_match_native_domain() {
+        let string =
+            crate::metadata_model::brace::parse_row_strict(b"{\"Pattern\",{\"S\",10,1}}").unwrap();
+        let refs = RefNames::default();
+        assert!(attribute_property("Sales & Service", &string, false, &refs).is_err());
+        assert!(attribute_property("Продажи-Сервис.2026", &string, false, &refs).is_ok());
+        assert!(
+            primitive_property("Sales & Service", "xs:string", false)
+                .contains("Sales &amp; Service")
+        );
+        assert!(
+            reference_property("Name", "CatalogRef.Sales & Service", false)
+                .contains("CatalogRef.Sales &amp; Service")
+        );
+    }
 
     #[test]
     fn empty_and_ordered_enumerations_use_exact_native_xdto_value_types() {
@@ -283,6 +316,18 @@ impl XdtoModel {
         self.append_initial_types(&block)
     }
 
+    pub(crate) fn append_initial_accumulation_register(
+        &mut self,
+        name: &str,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<()> {
+        let block = ibcmd_restructure::service_cache::accumulation_register_xdto_types(
+            name, properties, keys,
+        )?;
+        self.append_initial_types(&block)
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -293,6 +338,8 @@ impl XdtoModel {
         let body = text
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(SUFFIX))
+            .and_then(|rest| rest.strip_prefix("{#base64:"))
+            .and_then(|rest| rest.strip_suffix('}'))
             .context("the row is not an XDTO model ({2,1,{{#base64:...}}})")?;
         let stripped: String = body.split(SEPARATOR).collect();
         let bytes = decode_base64_mime(&stripped).context("the model is not base64")?;
@@ -306,16 +353,10 @@ impl XdtoModel {
         let mut xml = Vec::with_capacity(self.xml.len() + 3);
         xml.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         xml.extend_from_slice(self.xml.as_bytes());
-        let encoded = encode_base64(&xml);
-        let mut text = String::with_capacity(encoded.len() + encoded.len() / LINE * 3 + 64);
+        let token = platform_base64_token(&xml);
+        let mut text = String::with_capacity(PREFIX.len() + token.len() + SUFFIX.len());
         text.push_str(PREFIX);
-        let mut lines = encoded.as_bytes().chunks(LINE).peekable();
-        while let Some(line) = lines.next() {
-            text.push_str(std::str::from_utf8(line).unwrap_or_default());
-            if lines.peek().is_some() {
-                text.push_str(SEPARATOR);
-            }
-        }
+        text.push_str(&token);
         text.push_str(SUFFIX);
         let mut out = Vec::with_capacity(text.len() + 3);
         if self.bom {
@@ -707,6 +748,8 @@ pub fn section_row_block(
     row_lines: &[String],
 ) -> String {
     let row = family.row();
+    let owner = escape_xml_text(owner);
+    let section = escape_xml_text(section);
     let mut block = format!("\t\t<objectType name=\"{row}.{owner}.{section}\">\r\n");
     for line in row_lines {
         block.push_str(line);
@@ -717,6 +760,8 @@ pub fn section_row_block(
 
 /// `<property name="<name>" type="<type>"[ lowerBound="0"]/>` at the indent of an object type.
 pub fn primitive_property(name: &str, xsd_type: &str, lower_bound_zero: bool) -> String {
+    let name = escape_xml_text(name);
+    let xsd_type = escape_xml_text(xsd_type);
     let lower = if lower_bound_zero {
         " lowerBound=\"0\""
     } else {
@@ -736,6 +781,8 @@ pub fn reference_property(name: &str, type_name: &str, lower_bound_zero: bool) -
 }
 
 fn bounded_reference_property(name: &str, type_name: &str, lower: &str) -> String {
+    let name = escape_xml_text(name);
+    let type_name = escape_xml_text(type_name);
     format!(
         "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
     )
@@ -853,6 +900,10 @@ fn attribute_property_with_binary(
     refs: &RefNames<'_>,
     binary: bool,
 ) -> Result<String> {
+    ensure!(
+        is_ncname(name),
+        "XDTO property name {name:?} is not an XML NCName"
+    );
     let items = pattern.as_list().context("a pattern is not a list")?;
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
@@ -873,6 +924,7 @@ fn attribute_property_with_binary(
         }
     };
     let Some(item) = item else {
+        let name = escape_xml_text(name);
         return Ok(format!(
             "\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n"
         ));
@@ -900,6 +952,7 @@ fn attribute_property_with_binary(
                 .context("a type item has no id")?
                 .to_ascii_lowercase();
             let core = |type_name: &str| {
+                let name = escape_xml_text(name);
                 format!(
                     "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
                 )
@@ -909,6 +962,10 @@ fn attribute_property_with_binary(
             } else if id == UUID_TYPE {
                 core("UUID")
             } else if let Some(reference) = refs.get(&id) {
+                ensure!(
+                    is_ncname(reference),
+                    "XDTO reference type {reference:?} is not an XML NCName"
+                );
                 reference_property(name, reference, nullable)
             } else {
                 bail!(

@@ -15,7 +15,8 @@ use crate::restructure::{
 };
 
 use super::{
-    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
+    accumulation_registers::AccumulationRegister, constants::Constant, generated_types::Generated,
+    information_registers::InformationRegister,
 };
 
 pub(super) struct Dependencies {
@@ -70,6 +71,7 @@ impl Dependencies {
         constants: &[Constant],
         generated: &[Generated],
         registers: &[InformationRegister],
+        accumulations: &[AccumulationRegister],
     ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
@@ -157,6 +159,14 @@ impl Dependencies {
                 add_use(&[&member.header.uuid], refs)?;
             }
             add_use(&[&register.header.uuid], owner_refs)?;
+        }
+        for register in accumulations {
+            for member in &register.members {
+                ensure!(
+                    direct_refs(&member.pattern, &declared)?.is_empty(),
+                    "accumulation register defined-type dependency has no measured service contract"
+                );
+            }
         }
         Ok(Self { uses, dependants })
     }

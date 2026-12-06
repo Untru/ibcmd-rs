@@ -9,16 +9,18 @@ use std::{collections::BTreeSet, fmt::Write as _};
 /// from the old publication decoder: understanding a property is not write
 /// admission and does not authorize changing security settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DisplayEnvelope {
-    digest: [u8; L::DIGEST_BYTES],
-    version: String,
-    active: bool,
-    safe_mode: bool,
-    security_profile_name: String,
-    unsafe_action_protection: bool,
+pub(super) struct DisplayEnvelope {
+    pub(super) digest: [u8; L::DIGEST_BYTES],
+    pub(super) version: String,
+    pub(super) active: bool,
+    pub(super) safe_mode: bool,
+    pub(super) security_profile_name: String,
+    pub(super) unsafe_action_protection: bool,
 }
 
-fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionRegistryDecodeError> {
+pub(super) fn decode_display_envelope(
+    bytes: &[u8],
+) -> Result<DisplayEnvelope, ExtensionRegistryDecodeError> {
     let minimum = L::PREFIX_BYTES + L::MIN_BODY_HEADER_BYTES + L::TRAILER_BYTES + 1;
     if bytes.len() < minimum {
         return Err(ExtensionRegistryDecodeError::Truncated {
@@ -39,16 +41,11 @@ fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionReg
     let safe_mode = decode_bool("safe-mode", body[L::SAFE_MODE])?;
     let trailer_start = body.len() - L::TRAILER_BYTES;
     let prefix = &body[..trailer_start];
-    let (security_profile_name, profile_width) =
-        if prefix.get(L::SECURITY_PROFILE) == Some(&L::EMPTY_STRING_MARKER) {
-            (String::new(), 1)
-        } else {
-            decode_counted_string(
-                prefix
-                    .get(L::SECURITY_PROFILE..)
-                    .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
-            )?
-        };
+    let (security_profile_name, profile_width) = decode_security_profile(
+        prefix
+            .get(L::SECURITY_PROFILE..)
+            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+    )?;
     let metadata_start = L::SECURITY_PROFILE + profile_width;
     let (_, metadata_width) = decode_counted_string(
         prefix
@@ -73,6 +70,16 @@ fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionReg
         security_profile_name,
         unsafe_action_protection,
     })
+}
+
+pub(super) fn decode_security_profile(
+    field: &[u8],
+) -> Result<(String, usize), ExtensionRegistryDecodeError> {
+    if field.first() == Some(&L::EMPTY_STRING_MARKER) {
+        Ok((String::new(), 1))
+    } else {
+        decode_counted_string(field)
+    }
 }
 
 fn decode_counted_string(field: &[u8]) -> Result<(String, usize), ExtensionRegistryDecodeError> {
@@ -125,6 +132,7 @@ pub struct NativeRegistryEntry {
     scope: u8,
     distributed: bool,
     info: DisplayEnvelope,
+    empty_profile_marker: bool,
 }
 
 impl NativeRegistryEntry {
@@ -178,8 +186,33 @@ impl NativeRegistryEntry {
             scope,
             distributed,
             info,
+            empty_profile_marker: zipped_info.get(L::PREFIX_BYTES + L::SECURITY_PROFILE)
+                == Some(&L::EMPTY_STRING_MARKER),
         })
     }
+}
+
+/// Complete existing ordinary-local staging identities, without generating
+/// registration data or changing the original envelope. Named security
+/// profiles and other unmeasured registry scopes remain read-only.
+pub(crate) fn local_stage_members(
+    entries: &[NativeRegistryEntry],
+) -> Result<Vec<(String, [u8; 16], [u8; L::DIGEST_BYTES])>, RegistryInventoryError> {
+    let roots = all_local_active_digests(entries)?;
+    let mut result = Vec::new();
+    for (name, digest) in roots {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("complete validated inventory");
+        if !entry.empty_profile_marker || !entry.info.security_profile_name.is_empty() {
+            return Err(RegistryInventoryError::Invalid(
+                "named security profile staging is not measured",
+            ));
+        }
+        result.push((name, entry.id, digest));
+    }
+    Ok(result)
 }
 
 fn quoted(value: &str) -> String {
@@ -245,6 +278,34 @@ pub fn named_local_active_digest(
     entries: &[NativeRegistryEntry],
     name: &str,
 ) -> Result<Option<[u8; L::DIGEST_BYTES]>, RegistryInventoryError> {
+    validate_unambiguous_inventory(entries)?;
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    Ok(Some(local_active_digest(entry, false)?))
+}
+
+/// Local property updates may explicitly change the distributed-use flag,
+/// without making distributed images admissible to other operations.
+pub(crate) fn named_local_active_digest_for_update(
+    entries: &[NativeRegistryEntry],
+    name: &str,
+) -> Result<Option<[u8; L::DIGEST_BYTES]>, RegistryInventoryError> {
+    if entries.iter().any(|entry| entry.scope != 1) {
+        return Err(RegistryInventoryError::Invalid(
+            "unclassified local registry scope",
+        ));
+    }
+    validate_unambiguous_inventory(entries)?;
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    Ok(Some(local_active_digest(entry, true)?))
+}
+
+fn validate_unambiguous_inventory(
+    entries: &[NativeRegistryEntry],
+) -> Result<(), RegistryInventoryError> {
     validate_inventory(entries)?;
     let mut folded = BTreeSet::new();
     for entry in entries {
@@ -254,15 +315,36 @@ pub fn named_local_active_digest(
             ));
         }
     }
-    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
-        return Ok(None);
-    };
-    if entry.scope != 1 || entry.distributed || entry.info.digest == [0; L::DIGEST_BYTES] {
+    Ok(())
+}
+
+fn local_active_digest(
+    entry: &NativeRegistryEntry,
+    admit_distributed: bool,
+) -> Result<[u8; L::DIGEST_BYTES], RegistryInventoryError> {
+    if entry.scope != 1
+        || (!admit_distributed && entry.distributed)
+        || entry.info.digest == [0; L::DIGEST_BYTES]
+    {
         return Err(RegistryInventoryError::Invalid(
             "selected extension has no classified local active CAS image",
         ));
     }
-    Ok(Some(entry.info.digest))
+    Ok(entry.info.digest)
+}
+
+/// A complete bundle refuses any unclassified peer; it never filters a
+/// registered extension out and publishes a partial directory.
+pub fn all_local_active_digests(
+    entries: &[NativeRegistryEntry],
+) -> Result<Vec<(String, [u8; L::DIGEST_BYTES])>, RegistryInventoryError> {
+    validate_unambiguous_inventory(entries)?;
+    let mut roots = entries
+        .iter()
+        .map(|entry| Ok((entry.name.clone(), local_active_digest(entry, false)?)))
+        .collect::<Result<Vec<_>, RegistryInventoryError>>()?;
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(roots)
 }
 
 fn render_entry(output: &mut String, entry: &NativeRegistryEntry, purpose: &str, scope: &str) {
@@ -368,5 +450,49 @@ mod tests {
                 .is_none()
         );
         assert!(render_native_registry(vec![first.clone(), first], None, false).is_err());
+    }
+
+    #[test]
+    fn complete_active_bundle_never_filters_an_unclassified_peer() {
+        let blob = display_fixture(true, "");
+        let first =
+            NativeRegistryEntry::from_fields([1; 16], "E".into(), 1, 1, 1, false, &blob).unwrap();
+        let second =
+            NativeRegistryEntry::from_fields([2; 16], "F".into(), 2, 1, 1, false, &blob).unwrap();
+        assert_eq!(
+            all_local_active_digests(&[second.clone(), first.clone()]).unwrap(),
+            [
+                ("E".into(), [7; L::DIGEST_BYTES]),
+                ("F".into(), [7; L::DIGEST_BYTES])
+            ]
+        );
+        assert!(all_local_active_digests(&[]).unwrap().is_empty());
+        for peer in [
+            NativeRegistryEntry {
+                scope: 2,
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                distributed: true,
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                name: "e ".into(),
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                id: first.id,
+                ..second.clone()
+            },
+        ] {
+            assert!(all_local_active_digests(&[first.clone(), peer]).is_err());
+        }
+        let mut pending = second;
+        pending.info.digest.fill(0);
+        assert!(all_local_active_digests(&[first.clone(), pending.clone()]).is_err());
+        assert_eq!(
+            named_local_active_digest(&[first, pending], "E").unwrap(),
+            Some([7; L::DIGEST_BYTES])
+        );
     }
 }

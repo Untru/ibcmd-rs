@@ -7,7 +7,7 @@
 //! first one's insertion order is not the root's (7 entries, not decoded), so the section is found by
 //! its keys and the others are kept as they are.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::restructure::caches::order::iteration_order;
@@ -29,29 +29,87 @@ impl OwnerMap {
     /// Initial catalog-owner map. The register/composite-type sections are empty;
     /// native first-apply probes on both supported profiles establish this order.
     pub fn initial_catalogs(entries: Vec<Entry>) -> Result<Self> {
-        Self::initial_relations(Vec::new(), entries)
+        Self::initial_relations(Vec::new(), entries, &[])
     }
 
-    /// Native recorder-register keys are UUID ordered; catalog owners
-    /// retain their distinct native insertion/hash-map ordering.
-    pub fn initial_relations(mut registers: Vec<Entry>, entries: Vec<Entry>) -> Result<Self> {
-        registers.sort_by(|a, b| a.object.cmp(&b.object));
-        let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
-        let ordered = order
-            .into_iter()
+    /// Register owners are visited in root document order. Each document's
+    /// UUID-sorted RegisterRecords list populates an independent hash map;
+    /// its iteration inserts the keys of the global map. Independent
+    /// registers do not contribute an entry.
+    pub fn initial_relations(
+        registers: Vec<Entry>,
+        catalogs: Vec<Entry>,
+        recorder_order: &[String],
+    ) -> Result<Self> {
+        fn ordered(entries: &[Entry]) -> Result<Vec<Brace>> {
+            let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
+            let values = order
+                .into_iter()
+                .map(|key| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.object == key)
+                        .expect("input key")
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            Ok(OwnerMap::render_flat(&values))
+        }
+        let keys = registers
+            .iter()
+            .map(|entry| entry.object.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let docs = recorder_order
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            keys.len() == registers.len() && docs.len() == recorder_order.len(),
+            "duplicate initial recorder identity"
+        );
+        for entry in &registers {
+            ensure!(
+                !entry.owners.is_empty()
+                    && recorder_order
+                        .iter()
+                        .filter(|doc| entry.owners.contains(doc))
+                        .eq(entry.owners.iter()),
+                "invalid initial recorder ownership or order"
+            );
+        }
+        let mut inserted = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for doc in recorder_order {
+            let mut per_doc = registers
+                .iter()
+                .filter(|entry| entry.owners.contains(doc))
+                .map(|entry| entry.object.as_str())
+                .collect::<Vec<_>>();
+            per_doc.sort_unstable();
+            for key in iteration_order(per_doc)? {
+                if seen.insert(key) {
+                    inserted.push(key);
+                }
+            }
+        }
+        ensure!(
+            inserted.len() == registers.len(),
+            "unrepresented initial recorder owner"
+        );
+        let registers = inserted
+            .iter()
             .map(|key| {
-                entries
+                registers
                     .iter()
-                    .find(|entry| entry.object == key)
+                    .find(|entry| entry.object == *key)
                     .expect("input key")
                     .clone()
             })
             .collect::<Vec<_>>();
         Ok(Self {
             sections: vec![
-                Self::render_flat(&registers),
+                ordered(&registers)?,
                 vec![Brace::num(0)],
-                Self::render_flat(&ordered),
+                ordered(&catalogs)?,
             ],
         })
     }

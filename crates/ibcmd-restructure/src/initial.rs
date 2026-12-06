@@ -80,9 +80,72 @@ pub enum InitialValue {
     EmptyString,
     EmptyFixedString,
     UndefinedValueStorage,
+    /// A measured logical configuration date, before a backend year offset.
+    LogicalDateTime(InitialDateTime),
     EmptyDateTime,
     UndefinedType,
     ConstantRecordKey,
+}
+
+/// Whole-second logical calendar seed; deserialized values are revalidated
+/// with the definition before any executor writes a record.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct InitialDateTime([u16; 6]);
+
+impl InitialDateTime {
+    pub fn new(parts: [u16; 6]) -> Result<Self> {
+        let value = Self(parts);
+        ensure!(
+            value.is_valid(),
+            "invalid initial record calendar date/time"
+        );
+        Ok(value)
+    }
+
+    fn is_valid(self) -> bool {
+        let [year, month, day, hour, minute, second] = self.0;
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => 0,
+        };
+        (1..=9999).contains(&year)
+            && (1..=days).contains(&day)
+            && hour < 24
+            && minute < 60
+            && second < 60
+    }
+
+    pub fn with_year_offset(self, offset: i64) -> Result<Self> {
+        ensure!(self.is_valid(), "invalid logical initial record date/time");
+        let mut parts = self.0;
+        let year = i64::from(parts[0])
+            .checked_add(offset)
+            .filter(|year| (1..=9999).contains(year))
+            .context("logical date is outside the database calendar")?;
+        parts[0] = year as u16;
+        Self::new(parts)
+    }
+
+    pub fn sql_text(self) -> String {
+        let [year, month, day, hour, minute, second] = self.0;
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
+    }
+
+    pub fn postgres_text(self) -> String {
+        format!("{}.000000 AD", self.sql_text())
+    }
+
+    pub fn bcd(self) -> [u8; 7] {
+        let [year, month, day, hour, minute, second] = self.0;
+        [year / 100, year % 100, month, day, hour, minute, second]
+            .map(|value| (((value / 10) << 4) | (value % 10)) as u8)
+    }
 }
 
 impl InitialValue {
@@ -105,12 +168,42 @@ impl InitialValue {
             (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
+            (Self::LogicalDateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
             (Self::UndefinedType, SqlType::Binary(1)) => column.name.ends_with("_TYPE"),
             (Self::ConstantRecordKey, SqlType::Binary(1)) => column.name == "_RecordKey",
             _ => false,
         }
     }
+}
+
+/// Exact deferred-totals option row of an initial splitting balance
+/// register. `register_id` is the descriptor's RFC UUID, not a reference
+/// field; the measured relation stores its GUID in little-endian order.
+pub fn accumulation_split_option_seed(
+    number: u64,
+    register_id: uuid::Uuid,
+) -> Result<InitialTableRows> {
+    ensure!(!register_id.is_nil(), "nil accumulation register identity");
+    let entry = crate::schema::accumulation_option_entry(number)?;
+    let tables = crate::schema::physical_tables(&crate::schema::TableView::new(&entry)?)?;
+    let [table] = tables.as_slice() else {
+        anyhow::bail!("accumulation option is not one physical table")
+    };
+    let values = vec![
+        InitialValue::Binary16(register_id.to_bytes_le()),
+        InitialValue::EmptyDateTime,
+        InitialValue::Boolean(true),
+        InitialValue::UnsignedDecimal(9),
+        InitialValue::UnsignedDecimal(1),
+        InitialValue::UnsignedDecimal(0),
+        InitialValue::LogicalDateTime(InitialDateTime::new(
+            crate::schema::accumulation_register_layout::SPLIT_MIN_PERIOD,
+        )?),
+        InitialValue::Boolean(true),
+        InitialValue::EmptyDateTime,
+    ];
+    InitialTableRows::new(table, vec![values])
 }
 
 /// A complete set of rows for one newly created relation, in descriptor
@@ -394,6 +487,30 @@ fn default_attribute_value(column: &Column) -> Result<InitialValue> {
 mod tests {
     use super::*;
     use crate::schema::{Column, IndexDef};
+
+    #[test]
+    fn accumulation_split_seed_has_exact_logical_date_and_rejects_invalid_calendar() {
+        let id = uuid::Uuid::from_u128(0x01020304050607080910111213141516);
+        let group = accumulation_split_option_seed(55, id).unwrap();
+        assert_eq!(group.table(), "_AccumRgOpt55");
+        assert_eq!(group.rows()[0][0], InitialValue::Binary16(id.to_bytes_le()));
+        let InitialValue::LogicalDateTime(date) = group.rows()[0][6] else {
+            panic!("measured logical date")
+        };
+        assert_eq!(date.bcd(), [0x39, 0x99, 0x11, 0x01, 0, 0, 0]);
+        assert_eq!(date.sql_text(), "3999-11-01T00:00:00");
+        assert_eq!(date.postgres_text(), "3999-11-01T00:00:00.000000 AD");
+        assert_eq!(
+            date.with_year_offset(2000).unwrap().sql_text(),
+            "5999-11-01T00:00:00"
+        );
+        assert!(date.with_year_offset(6001).is_err());
+        assert!(date.with_year_offset(i64::MAX).is_err());
+        let mut invalid = group.clone();
+        invalid.rows[0][6] = InitialValue::LogicalDateTime(InitialDateTime([3999, 2, 29, 0, 0, 0]));
+        assert!(invalid.validate(group.definition()).is_err());
+        assert!(accumulation_split_option_seed(55, uuid::Uuid::nil()).is_err());
+    }
 
     fn relation(name: &str) -> PhysicalTable {
         PhysicalTable {

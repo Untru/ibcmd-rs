@@ -332,7 +332,64 @@ pub(super) struct ModelIndexReport {
 pub(super) struct ModelExport {
     context: ExportContext,
     plan: ModelPlan,
+    source_directories: HashMap<String, PathBuf>,
     pub(super) report: ModelIndexReport,
+}
+
+/// The metadata root and owner graph already establish every path boundary.
+/// A logical name can itself contain dots, so splitting its display form on
+/// dots loses valid names and can even mistake a name for an owner kind.
+fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> Result<HashMap<String, PathBuf>> {
+    let mut paths = HashMap::with_capacity(plan.kinds.len() + plan.owned.len());
+    let mut claimed = HashMap::with_capacity(paths.capacity());
+    fn record(
+        paths: &mut HashMap<String, PathBuf>,
+        claimed: &mut HashMap<String, String>,
+        id: &str,
+        parent: &Path,
+        folder: &str,
+        name: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            ibcmd_1c_text::is_source_path_segment(name),
+            "metadata descriptor has a nonportable source name: {id}"
+        );
+        let path = parent.join(folder).join(name);
+        // Preserve exact spelling for output, but refuse ambiguous portable
+        // paths before any descriptor is written.
+        let key = path.to_string_lossy().to_lowercase();
+        anyhow::ensure!(
+            claimed.insert(key, id.to_owned()).is_none(),
+            "metadata descriptors have an ambiguous source path: {}",
+            path.display()
+        );
+        paths.insert(id.to_owned(), path);
+        Ok(())
+    }
+    for (id, kind) in &plan.kinds {
+        if let (Some(folder), Some(full)) = (kind_folder(kind), names.name(id))
+            && let Some(name) = full.strip_prefix(&format!("{kind}."))
+        {
+            record(&mut paths, &mut claimed, id, Path::new(""), &folder, name)?;
+        }
+    }
+    // The plan explicitly orders owners before the descriptors they own.
+    for (owner, kind, id) in &plan.owned {
+        if paths.contains_key(id) {
+            continue;
+        }
+        if let (Some(parent), Some(folder), Some(parent_name), Some(full)) = (
+            paths.get(owner),
+            kind_folder(kind),
+            names.name(owner),
+            names.name(id),
+        ) && let Some(name) = full.strip_prefix(&format!("{parent_name}.{kind}."))
+        {
+            let parent = parent.clone();
+            record(&mut paths, &mut claimed, id, &parent, &folder, name)?;
+        }
+    }
+    Ok(paths)
 }
 
 impl ModelExport {
@@ -531,6 +588,7 @@ impl ModelExport {
         report.names = names;
         report.types = types;
         report.predefined = predefined;
+        let source_directories = descriptor_directories(&plan, &index)?;
         Ok(Self {
             context: ExportContext {
                 names: index,
@@ -538,6 +596,7 @@ impl ModelExport {
                 compat: plan.compat,
             },
             plan,
+            source_directories,
             report,
         })
     }
@@ -606,17 +665,9 @@ impl ModelExport {
         if kind == "Configuration" {
             return Some(PathBuf::from("Configuration.xml"));
         }
-        let full_name = self.context.names.name(file_name)?;
-        let parts = full_name.split('.').collect::<Vec<_>>();
-        if parts.len() < 2 || parts.len() % 2 != 0 {
-            return None;
-        }
-        let mut path = PathBuf::new();
-        for pair in parts.chunks(2) {
-            path.push(kind_folder(pair[0])?);
-            path.push(sanitize_source_path_segment(pair[1]));
-        }
-        Some(path.with_extension("xml"))
+        let mut path = self.source_directories.get(file_name)?.clone();
+        path.as_mut_os_string().push(".xml");
+        Some(path)
     }
 
     /// One line on stderr: what the index holds and where it came from.
@@ -1083,5 +1134,92 @@ mod tests {
             assert_eq!(kind_folder(kind).as_deref(), Some(folder), "{kind}");
         }
         assert_eq!(kind_folder("Configuration"), None);
+    }
+
+    #[test]
+    fn descriptor_paths_keep_dots_in_actual_root_and_owned_names() {
+        let attribute = "11111111-1111-1111-1111-111111111111";
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let form = "33333333-3333-3333-3333-333333333333";
+        let mut names = NameIndex::default();
+        names.insert_name(attribute, "CommonAttribute.Продажи-Сервис.2026");
+        names.insert_name(catalog, "Catalog.Owner.2026");
+        names.insert_name(form, "Catalog.Owner.2026.Form.Form.1");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([
+                (attribute.into(), "CommonAttribute"),
+                (catalog.into(), "Catalog"),
+            ]),
+            owned: vec![(catalog.into(), "Form", form.into())],
+            owned_kinds: HashMap::from([(form.into(), "Form")]),
+        };
+        let source_directories = descriptor_directories(&plan, &names).unwrap();
+        let export = ModelExport {
+            context: ExportContext {
+                names,
+                version: "2.20".into(),
+                compat: Compat(8, 3, 27),
+            },
+            plan,
+            source_directories,
+            report: ModelIndexReport::default(),
+        };
+        assert_eq!(
+            export.relative_path(attribute, "CommonAttribute"),
+            Some(PathBuf::from("CommonAttributes/Продажи-Сервис.2026.xml"))
+        );
+        assert_eq!(
+            export.relative_path(form, "Form"),
+            Some(PathBuf::from("Catalogs/Owner.2026/Forms/Form.1.xml"))
+        );
+    }
+
+    #[test]
+    fn descriptor_paths_reject_nonportable_owner_names() {
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let mut names = NameIndex::default();
+        names.insert_name(catalog, "Catalog.Owner.");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([(catalog.into(), "Catalog")]),
+            owned: vec![],
+            owned_kinds: HashMap::new(),
+        };
+        assert!(descriptor_directories(&plan, &names).is_err());
+    }
+
+    #[test]
+    fn descriptor_paths_reject_ambiguous_and_nonportable_children() {
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let first = "33333333-3333-3333-3333-333333333333";
+        let second = "44444444-4444-4444-4444-444444444444";
+        let mut names = NameIndex::default();
+        names.insert_name(catalog, "Catalog.Owner.2026");
+        names.insert_name(first, "Catalog.Owner.2026.Form.Form.1");
+        names.insert_name(second, "Catalog.Owner.2026.Form.form.1");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([(catalog.into(), "Catalog")]),
+            owned: vec![
+                (catalog.into(), "Form", first.into()),
+                (catalog.into(), "Form", second.into()),
+            ],
+            owned_kinds: HashMap::from([(first.into(), "Form"), (second.into(), "Form")]),
+        };
+        assert!(descriptor_directories(&plan, &names).is_err());
+        names.set_name(second, "Catalog.Owner.2026.Form.Other.");
+        assert!(descriptor_directories(&plan, &names).is_err());
+        names.set_name(second, "Catalog.Owner.2026.Form.Other.2");
+        assert!(descriptor_directories(&plan, &names).is_ok());
     }
 }

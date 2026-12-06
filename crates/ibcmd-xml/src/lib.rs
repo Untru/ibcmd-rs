@@ -15,6 +15,7 @@ mod form_choice_parameters;
 pub mod import_forms;
 pub mod import_synonyms;
 pub mod metadata;
+pub mod names;
 mod node;
 pub mod palette;
 mod reader;

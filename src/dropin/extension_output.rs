@@ -1,4 +1,8 @@
 //! Common atomic source tree publication for named and bundled extensions.
+mod tree;
+pub(crate) use tree::seal_tree;
+pub(crate) use tree::{TreeWitness, certify_report, verify_tree};
+
 use crate::{
     infobase::{OutputDirectoryNotEmpty, export_commands::validate_unlinked_path},
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
@@ -13,7 +17,7 @@ use std::{
 /// An unclassified staging tree must be preserved for inspection instead of
 /// being recursively removed as owned scratch.
 #[derive(Debug)]
-pub(super) struct UnboundOutputTree;
+pub(crate) struct UnboundOutputTree;
 impl std::fmt::Display for UnboundOutputTree {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("extension output staging custody could not be confirmed")
@@ -142,6 +146,80 @@ impl Drop for Stage {
                 );
             }
         }
+    }
+}
+
+/// One private, owned comparison payload. The callback must not publish
+/// database state. Its source custody is checked before scratch is released.
+pub(super) fn with_private_payload<T>(
+    requested: Option<&Path>,
+    render: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let parent = std::path::absolute(
+        requested
+            .map(Path::to_owned)
+            .unwrap_or_else(std::env::temp_dir),
+    )?;
+    validate_unlinked_path(&parent)?;
+    let guard = open_parent_guard(&parent)?;
+    ensure!(
+        guard.metadata()?.is_dir(),
+        "extension scratch parent is not a directory"
+    );
+    let path = crate::mssql_extension_export::prepare_atomic_staging_root(
+        &parent.join("extension-transition"),
+    )?;
+    let identity = directory_identity(&path)?;
+    let mut stage = Stage {
+        path,
+        identity,
+        payload_identity: None,
+        preserve: false,
+    };
+    let (payload, payload_identity) = stage.create_payload()?;
+    let stage_guard = open_parent_guard(&stage.path)?;
+    let payload_guard = open_parent_guard(&payload)?;
+    let result = render(&payload);
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.downcast_ref::<UnboundOutputTree>().is_some())
+    {
+        stage.preserve = true;
+        return result.context(format!(
+            "unbound comparison scratch preserved: {}",
+            stage.path.display()
+        ));
+    }
+    if let Err(error) = stage
+        .require_payload(&payload, &payload_identity)
+        .and_then(|()| stage.cleanup_owned())
+    {
+        stage.preserve = true;
+        return Err(error.context(format!(
+            "comparison scratch preserved: {}",
+            stage.path.display()
+        )));
+    }
+    drop(payload_guard);
+    drop(stage_guard);
+    drop(guard);
+    let cleanup = stage.cleanup_owned().and_then(|()| {
+        fs::remove_dir_all(&stage.path)?;
+        ensure!(matches!(fs::symlink_metadata(&stage.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound), "comparison scratch still exists");
+        Ok(())
+    });
+    stage.preserve = true;
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error.context(format!(
+            "comparison scratch cleanup blocked at {}",
+            stage.path.display()
+        ))),
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "comparison scratch cleanup blocked at {}: {cleanup:#}",
+            stage.path.display()
+        ))),
     }
 }
 
@@ -347,7 +425,7 @@ impl Drop for NewParents {
     }
 }
 
-pub(super) fn atomic_output_verified<P, T>(
+pub(crate) fn atomic_output_verified<P, T>(
     output: &Path,
     prepare: impl FnOnce() -> Result<P>,
     render: impl FnOnce(P, &Path) -> Result<T>,

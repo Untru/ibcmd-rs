@@ -36,9 +36,12 @@ mod create_apply;
 mod data_separation;
 mod export_queries;
 mod extension;
-mod extension_output;
+pub(crate) mod extension_bundle;
+mod extension_bundle_import;
+pub(crate) mod extension_output;
 mod extension_query;
-mod extension_save;
+pub(crate) mod extension_save;
+mod extension_update;
 mod file_apply;
 mod first_profile;
 mod generation_id;
@@ -134,11 +137,14 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
+        Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
+        Ok(Invocation::ImportAllExtensions(request)) => extension_bundle_import::run_all(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
         Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
+        Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
@@ -972,6 +978,12 @@ fn run_load(mut request: LoadRequest) -> i32 {
     }
     let args = load_args(&request);
     LOAD.start();
+    if request.common.extension.is_some() {
+        return match extension_bundle_import::load(&request) {
+            Ok(value) => LOAD.succeed(report.as_deref(), &value),
+            Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
     match crate::infobase::load_config(&args) {
         Ok(value) => LOAD.succeed(report.as_deref(), &value),
         Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),

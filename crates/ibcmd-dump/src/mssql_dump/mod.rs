@@ -1073,7 +1073,8 @@ pub use file_infobase::{
     FileInfobaseConfig, file_extension_base_provider, file_infobase_config, file_infobase_effective,
 };
 pub use postgres_infobase::{
-    PostgresExportSnapshot, PostgresMetadataReader, read_postgres_active_extension,
+    PostgresExportSnapshot, PostgresExtensionPropertyWriter, PostgresExtensionStageScope,
+    PostgresMetadataReader, mutate_postgres_active_extension, read_postgres_active_extension,
     read_postgres_extension_registry,
 };
 mod form;
@@ -14469,14 +14470,16 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             .get(uuid)
             .map(|subsystem_ref| subsystem_ref.relative_path.clone())
             .unwrap_or_else(|| {
-                PathBuf::from(folder)
-                    .join(sanitize_source_path_segment(&header.name))
-                    .with_extension("xml")
+                PathBuf::from(folder).join(format!(
+                    "{}.xml",
+                    sanitize_source_path_segment(&header.name)
+                ))
             })
     } else {
-        PathBuf::from(folder)
-            .join(sanitize_source_path_segment(&header.name))
-            .with_extension("xml")
+        PathBuf::from(folder).join(format!(
+            "{}.xml",
+            sanitize_source_path_segment(&header.name)
+        ))
     };
     let mut nested_commands = if metadata_kind_can_own_commands(kind)
         && !matches!(

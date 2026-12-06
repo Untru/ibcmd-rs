@@ -97,6 +97,20 @@ pub trait SqlClient: Send + Sync {
         )
     }
 
+    /// Same dedicated transaction, with a cancellation check after the
+    /// receipt check and immediately before the explicit COMMIT.
+    fn run_script_with_precommit_guarded(
+        &self,
+        _work: &str,
+        _variables: ScriptVariables,
+        _check: &mut dyn FnMut() -> Result<()>,
+        _before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
+        bail!(
+            "dedicated guarded transaction is not supported by this SQL client; no script was executed"
+        )
+    }
+
     /// Populate a local temporary parameterized stage, run the guarded
     /// transaction, then verify its actual postimage before COMMIT.
     fn run_local_stage_with_precommit(

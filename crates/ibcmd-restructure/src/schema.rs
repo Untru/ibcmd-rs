@@ -377,7 +377,14 @@ impl IndexEntry {
     }
 }
 
+mod accumulation;
 mod information_register;
+pub use accumulation::{
+    AccumulationAggregateRelations, AccumulationRegisterRelations, accumulation_option_entry,
+    accumulation_register_entries,
+};
+pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
+pub use ibcmd_schema::common_attribute as common_attribute_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
 pub use information_register::{InformationRegisterRelations, information_register_entries};
 

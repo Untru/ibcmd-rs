@@ -1,5 +1,28 @@
 ## ADDED Requirements
 
+### Requirement: Publish admitted ordinary initial common attributes
+
+An ordinary first-publication plan SHALL verify the complete CommonAttribute
+descriptor and content/use map in the held configuration graph. It SHALL allocate
+each applicable shared field and measured index identity once and include its
+typed physical fields and XDTO properties in the admitted owner family. It SHALL
+not change existing incremental admission or infer a separator system schema.
+
+#### Scenario: Ordinary shared fields and indexes
+
+- **GIVEN** a complete ordinary first configuration with common attributes and admitted physical owners
+- **WHEN** the shared first-publication plan is generated on either measured profile
+- **THEN** each applicable shared field has one native name and the measured owner layout and indexes
+- **AND** unused and explicitly excluded attributes remain absent from those physical owners
+- **AND** File, PostgreSQL and MSSQL use the same typed publication model.
+- **AND** admitted Catalog/Document layouts, unindexed InformationRegister shared attributes and measured non-splitting AccumulationRegister shared indexes retain their distinct native field and index identities.
+
+#### Scenario: Unsupported owner, separator or malformed shared field
+
+- **WHEN** the content/use map requires an unrepresented physical owner or data separation, or a shared indexed field has an invalid key or XDTO name
+- **THEN** the plan refuses before publication without modifying the held stage, security or tenant state.
+- **AND** unmeasured register index combinations and duplicate emitted XDTO property names refuse rather than silently omitting a declared index or property.
+
 ### Requirement: Generate first-configuration service state
 
 First application SHALL produce a backend-independent plan containing the
@@ -100,6 +123,22 @@ changes as one verified operation without invoking native ibcmd.
   the original staged bytes are preserved
 - **AND** unmeasured indexed/master/recorder/history/owned or dependent
   layouts and unknown or inconsistent metadata refuse before publication.
+
+#### Scenario: Measured initial AccumulationRegister relations
+
+- **GIVEN** an ordinary complete stage with measured balance or turnover
+  accumulation registers, represented document recorders and typed members
+- **WHEN** the portable first-publication plan binds the immutable metadata
+  and storage preconditions
+- **THEN** it constructs measured movement, totals, aggregate and option
+  relations, allocation ledger, physical index keys, registry, generated
+  types, names, recorder-owner map and XDTO state
+- **AND** only the measured split option seed is created, with its logical
+  calendar date encoded in each backend without shifting it twice
+- **AND** unrepresented recorder membership, unbounded index keys,
+  unmeasured resource, splitting/index or dependency combinations and
+  auxiliary/opaque state refuse before publication without changing the
+  existing stage or backup.
 
 #### Scenario: Descriptor and identity scope
 
@@ -278,3 +317,25 @@ or service changes.
 
 - **WHEN** a resource has malformed descriptor or payload framing, an unknown template kind, conflicting identity or an undeclared suffix
 - **THEN** the plan refuses before any backend publication
+
+### Requirement: Publish measured initial command groups and common commands
+
+The ordinary first-publication planner SHALL prove the complete stored
+CommandGroup and CommonCommand descriptors and derive their native registry,
+HelpProps and command properties in the measured insertion order, without
+changing unrelated schema, DBNames or service state. It SHALL preserve any
+verified declared CommonCommand command module unchanged.
+
+#### Scenario: Named and native command group with measured properties
+
+- **GIVEN** an admitted first stage containing complete CommandGroup and CommonCommand descriptors, optionally a declared command module and measured picture/parameter references
+- **WHEN** the own first-publication plan is made
+- **THEN** it emits the typed command properties and group HelpProps in native hash order, preserves descriptor and verified module/picture payloads, and consumes the same held stage atomically
+- **AND** repeating exclusive apply with no stage changes no state
+
+#### Scenario: Unrepresented command state
+
+- **WHEN** a command group reference is unbound, its descriptor or module framing is malformed, its explicit picture/parameter identity is invalid or an asset is outside the measured role
+- **THEN** the plan refuses before publication and preserves all original state
+- **AND** measured explicit opaque picture and parameter UUIDs are preserved as identities, not treated as missing named metadata or guessed owners
+- **AND** command help bodies, command interfaces, owned physical commands and later-generation recovery remain outside this contract

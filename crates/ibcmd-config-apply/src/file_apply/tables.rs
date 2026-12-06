@@ -98,6 +98,9 @@ pub(super) fn initial_records(
                     Cell::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES.to_vec())
                 }
                 InitialValue::EmptyDateTime => Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])),
+                InitialValue::LogicalDateTime(value) => {
+                    Cell::DateTime(ibcmd_filedb::Timestamp(value.bcd()))
+                }
                 InitialValue::UndefinedType => Cell::Binary(vec![1]),
                 InitialValue::ConstantRecordKey => {
                     Cell::Binary(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES.to_vec())

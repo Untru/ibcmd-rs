@@ -1,6 +1,7 @@
 //! Closed, fully reconstructed initial descriptors. Static owners contribute
 //! only a registry row; generated and singleton owners return typed facts.
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
@@ -13,7 +14,9 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND, StaticRegistryKind,
+        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
+        StaticRegistryKind,
+        command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
     },
 };
 use std::{
@@ -23,6 +26,8 @@ use std::{
 };
 
 use super::{
+    accumulation_registers::{self, AccumulationRegister},
+    command_groups, common_commands,
     constants::{self, Constant},
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
@@ -33,9 +38,15 @@ pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
         || matches!(
             kind,
-            DEFINED_TYPE_KIND | CONSTANT_KIND | FUNCTIONAL_OPTION_KIND
+            DEFINED_TYPE_KIND
+                | CONSTANT_KIND
+                | FUNCTIONAL_OPTION_KIND
+                | COMMAND_GROUP_KIND
+                | COMMON_COMMAND_KIND
         )
         || kind == information_registers::KIND
+        || kind == accumulation_registers::KIND
+        || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
 }
 
 struct Candidate {
@@ -57,6 +68,9 @@ pub(super) struct VerifiedDescriptor {
     pub constant: Option<Constant>,
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
+    pub accumulation_register: Option<AccumulationRegister>,
+    pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
+    pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -130,7 +144,16 @@ pub(super) fn verify(
                 header.uuid == *object,
                 "descriptor identity differs from staged owner"
             );
-            validate_registry_identity(&header.name, &header.synonym)?;
+            // Common attributes' native registry names are not BSL identifiers.
+            // An applying field is checked against the XML NCName domain by the
+            // XDTO writer. Preserve the independent synonym-language checks.
+            let registry_name = if kind == ibcmd_restructure::schema::common_attribute_layout::KIND
+            {
+                kind
+            } else {
+                &header.name
+            };
+            validate_registry_identity(registry_name, &header.synonym)?;
             ensure!(
                 ibcmd_1c_text::is_source_path_segment(&header.name),
                 "descriptor has an unrepresentable source name"
@@ -143,6 +166,43 @@ pub(super) fn verify(
             files.push((path.clone(), xml.clone()));
             if !admitted(kind) {
                 continue;
+            }
+            if kind == ibcmd_restructure::schema::common_attribute_layout::KIND {
+                // Only ordinary shared fields enter the initial physical graph.
+                ensure!(
+                    properties.child_text("DataSeparation")
+                        == Some(ibcmd_restructure::schema::common_attribute_layout::DataSeparation::DontUse.xml_name()),
+                    "initial common attribute data-separation service generation is not implemented"
+                );
+                for property in [
+                    "DataSeparationValue",
+                    "DataSeparationUse",
+                    "ConditionalSeparation",
+                ] {
+                    ensure!(
+                        properties.child_text(property).is_some_and(str::is_empty),
+                        "initial common attribute separation reference is not implemented"
+                    );
+                }
+                for property in [
+                    "UsersSeparation",
+                    "AuthenticationSeparation",
+                    "ConfigurationExtensionsSeparation",
+                ] {
+                    ensure!(
+                        properties.child_text(property) == Some("DontUse"),
+                        "initial common attribute separation setting is not implemented"
+                    );
+                }
+                let content = properties
+                    .child("Content")
+                    .context("common attribute content")?;
+                ensure!(
+                    content.children.iter().all(|item| item
+                        .child_text("ConditionalSeparation")
+                        .is_some_and(str::is_empty)),
+                    "initial common attribute conditional owner use is not implemented"
+                );
             }
             let family = StaticRegistryKind::from_kind(kind);
             if family == Some(StaticRegistryKind::PaletteColor) {
@@ -174,7 +234,7 @@ pub(super) fn verify(
                     "constant has unrepresented child or type definition"
                 );
                 None
-            } else if kind == information_registers::KIND {
+            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
                 register_names = Some(identities);
                 None
             } else {
@@ -249,7 +309,7 @@ pub(super) fn verify(
                     )
                 })?;
         let rebuilt = parse_row_strict(&encoded)?;
-        let matches = if candidate.register_names.is_some() {
+        let matches = if candidate.kind == information_registers::KIND {
             ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
         } else {
             rebuilt == candidate.tree
@@ -278,16 +338,32 @@ pub(super) fn verify(
         } else {
             None
         };
-        let information_register = candidate
-            .register_names
-            .map(|names| {
-                information_registers::decode(
+        let mut information_register = None;
+        let mut accumulation_register = None;
+        if let Some(names) = candidate.register_names {
+            if candidate.kind == information_registers::KIND {
+                information_register = Some(information_registers::decode(
                     &candidate.xml,
                     candidate.header.clone(),
                     names,
                     &compiler,
-                )
-            })
+                )?);
+            } else if candidate.kind == accumulation_registers::KIND {
+                accumulation_register = Some(accumulation_registers::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    names,
+                    &compiler,
+                )?);
+            } else {
+                anyhow::bail!("unclassified register descriptor");
+            }
+        }
+        let command_group = (candidate.kind == COMMAND_GROUP_KIND)
+            .then(|| command_groups::decode(&candidate.xml, &candidate.path, &compiler))
+            .transpose()?;
+        let common_command = (candidate.kind == COMMON_COMMAND_KIND)
+            .then(|| common_commands::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
         let header = candidate.header;
         ensure!(
@@ -300,6 +376,9 @@ pub(super) fn verify(
                         constant,
                         functional_option,
                         information_register,
+                        accumulation_register,
+                        command_group,
+                        common_command,
                     }
                 )
                 .is_none(),
@@ -307,9 +386,14 @@ pub(super) fn verify(
         );
     }
     for name in staged.keys() {
-        if let Some((owner, _)) = name.rsplit_once('.') {
+        if let Some((owner, suffix)) = name.rsplit_once('.')
+            && let Some(descriptor) = headers.get(owner)
+        {
             ensure!(
-                !headers.contains_key(owner),
+                descriptor.common_command.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_COMMAND_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

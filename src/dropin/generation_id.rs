@@ -101,6 +101,8 @@ enum MetadataPair {
     Main,
     ExtensionRegistry,
     ActiveExtension,
+    ActiveExtensionUpdate,
+    ExtensionStage,
 }
 
 impl MetadataPair {
@@ -111,6 +113,12 @@ impl MetadataPair {
             Self::ActiveExtension => {
                 ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_ACTIVE_RELATIONS
             }
+            Self::ActiveExtensionUpdate => {
+                ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_PROPERTY_UPDATE_RELATIONS
+            }
+            Self::ExtensionStage => {
+                ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_STAGE_RELATIONS
+            }
         }
     }
 
@@ -118,7 +126,7 @@ impl MetadataPair {
         match self {
             Self::Main => ADMISSION.to_owned(),
             Self::ExtensionRegistry => REGISTRY_ADMISSION.to_owned(),
-            Self::ActiveExtension => {
+            Self::ActiveExtension | Self::ActiveExtensionUpdate | Self::ExtensionStage => {
                 // Only the fixed ordinary relation roles above enter the
                 // catalog predicate. No input identifier or setting is changed.
                 let tables = self.tables();
@@ -160,6 +168,19 @@ pub(super) fn with_mssql_active_extension_reader<T>(
     read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
 ) -> Result<T> {
     with_mssql_scope_reader(common, config, MetadataPair::ActiveExtension, read)
+}
+
+pub(super) fn with_mssql_extension_stage_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
+) -> Result<T> {
+    with_mssql_scope_reader(common, config, MetadataPair::ExtensionStage, read)
+}
+
+/// Fixed ordinary storage admission reused for the independent stage writer.
+pub(super) fn mssql_extension_stage_admission() -> String {
+    MetadataPair::ExtensionStage.admission()
 }
 
 fn with_mssql_scope_reader<T>(
@@ -307,10 +328,7 @@ fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Res
     // A shared table lock under HOLDLOCK/serializable survives until the
     // owner's rollback. COUNT_BIG supplies one complete receipt even for an
     // empty table. No database or server configuration is changed.
-    let database = database.replace(']', "]]");
-    let statement = format!(
-        "SELECT COUNT_BIG(*) FROM [{database}].dbo.[{table}] WITH (TABLOCK,HOLDLOCK) OPTION (EXPAND VIEWS)"
-    );
+    let statement = lock_statement(database, table, false);
     let mut count = None;
     connection.rows(&statement, &[], &mut |row| {
         ensure!(
@@ -326,6 +344,47 @@ fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Res
     Ok(count)
 }
 
+fn lock_statement(database: &str, table: &str, exclusive: bool) -> String {
+    let database = database.replace(']', "]]");
+    let lock = if exclusive { "TABLOCKX" } else { "TABLOCK" };
+    format!(
+        "SELECT COUNT_BIG(*) FROM [{database}].dbo.[{table}] WITH ({lock},HOLDLOCK) OPTION (EXPAND VIEWS)"
+    )
+}
+
+fn catalog_row(row: SqlRow, count: usize, observed: &mut Option<Vec<i64>>) -> Result<()> {
+    ensure!(
+        row.values.len() == count + 4 && observed.is_none(),
+        "invalid MSSQL configuration catalog receipt"
+    );
+    ensure!(
+        row.i64(0)? == 1 && row.i64(1)? == 1,
+        "MSSQL generation identity requires visible storage definitions in the selected database"
+    );
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count)?;
+    for index in 0..count {
+        let id = row
+            .i64(index + 2)
+            .context("missing ordinary metadata relation")?;
+        ensure!(
+            id > 0 && !ids.contains(&id),
+            "unclassified MSSQL metadata relation identities"
+        );
+        ids.push(id);
+    }
+    ensure!(
+        row.i64(count + 2)? == 0,
+        "MSSQL generation identity cannot prove complete unfiltered storage visibility"
+    );
+    ensure!(
+        row.i64(count + 3)? == 0,
+        "MSSQL generation identity cannot prove complete unmasked storage visibility"
+    );
+    *observed = Some(ids);
+    Ok(())
+}
+
 fn admitted_tables(
     connection: &mut impl Session,
     database: &str,
@@ -334,22 +393,81 @@ fn admitted_tables(
     let mut observed = None;
     let count = pair.tables().len();
     connection.rows(&pair.admission(), &[SqlParam::Text(database)], &mut |row| {
-        ensure!(row.values.len() == count+4 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
-        ensure!(row.i64(0)? == 1 && row.i64(1)? == 1, "MSSQL generation identity requires visible storage definitions in the selected database");
-        let mut ids=Vec::new();
-        ids.try_reserve_exact(count)?;
-        for index in 0..count {
-            let id=row.i64(index+2).context("missing ordinary metadata relation")?;
-            ensure!(id>0 && !ids.contains(&id),"unclassified MSSQL metadata relation identities");
-            ids.push(id);
-        }
-        ensure!(row.i64(count+2)? == 0, "MSSQL generation identity cannot prove complete unfiltered storage visibility");
-        ensure!(row.i64(count+3)? == 0, "MSSQL generation identity cannot prove complete unmasked storage visibility");
-        observed = Some(ids);
-        Ok(())
+        catalog_row(row, count, &mut observed)
     })?;
     require_state(connection, (1, 1))?;
     observed.context("missing MSSQL configuration catalog receipt")
+}
+
+/// Reuse the active CFE read relation/visibility proof in the dedicated
+/// precommit writer, with an exclusive lock on its sole mutable relation.
+pub(super) fn protect_mssql_extension_write(
+    session: &mut dyn crate::sql::SqlSession,
+    database: &str,
+) -> Result<BTreeMap<&'static str, u64>> {
+    let pair = MetadataPair::ActiveExtensionUpdate;
+    let require_active = |session: &mut dyn crate::sql::SqlSession| -> Result<()> {
+        let rows = session.query_rows(STATUS, &[])?;
+        ensure!(
+            rows.len() == 1
+                && rows[0].values.len() == 2
+                && rows[0].i64(0)? == 1
+                && rows[0].i64(1)? == 1,
+            "MSSQL extension update lost its held transaction"
+        );
+        Ok(())
+    };
+    let admit = |session: &mut dyn crate::sql::SqlSession| -> Result<Vec<i64>> {
+        let mut observed = None;
+        session.read_rows(&pair.admission(), &[SqlParam::Text(database)], &mut |row| {
+            catalog_row(row, pair.tables().len(), &mut observed)
+        })?;
+        require_active(session)?;
+        observed.context("missing MSSQL extension update catalog receipt")
+    };
+    let before = admit(session)?;
+    let mut counts = BTreeMap::new();
+    for &table in pair.tables() {
+        crate::cancel::check()?;
+        let rows = session.query_rows(
+            &lock_statement(database, table, table == "_ExtensionsInfo"),
+            &[],
+        )?;
+        ensure!(
+            rows.len() == 1 && rows[0].values.len() == 1,
+            "invalid MSSQL extension update lock receipt"
+        );
+        counts.insert(table, u64::try_from(rows[0].i64(0)?)?);
+        require_active(session)?;
+    }
+    ensure!(
+        admit(session)? == before,
+        "MSSQL extension relation identity changed before held lock"
+    );
+    let triggers=session.query_rows("SELECT COUNT_BIG(*) FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo._ExtensionsInfo',N'U') AND is_disabled=0",&[])?;
+    ensure!(
+        triggers.len() == 1 && triggers[0].values.len() == 1 && triggers[0].i64(0)? == 0,
+        "unclassified SQL Server extension registry trigger"
+    );
+    // An indexed view or cascading relationship would make the sole-row
+    // mutation affect state beyond the measured ordinary registry.
+    let dependencies=session.query_rows("SELECT COUNT_BIG(*) FROM sys.foreign_keys WHERE (parent_object_id=OBJECT_ID(N'dbo._ExtensionsInfo',N'U') OR referenced_object_id=OBJECT_ID(N'dbo._ExtensionsInfo',N'U')) AND is_disabled=0",&[])?;
+    ensure!(
+        dependencies.len() == 1
+            && dependencies[0].values.len() == 1
+            && dependencies[0].i64(0)? == 0,
+        "unclassified SQL Server extension registry relation dependency"
+    );
+    let views = session.query_rows(
+        "SELECT COUNT_BIG(*) FROM sys.sql_expression_dependencies d JOIN sys.views v ON v.object_id=d.referencing_id JOIN sys.indexes i ON i.object_id=v.object_id AND i.index_id>0 WHERE d.referenced_id=OBJECT_ID(N'dbo._ExtensionsInfo',N'U')",
+        &[],
+    )?;
+    ensure!(
+        views.len() == 1 && views[0].values.len() == 1 && views[0].i64(0)? == 0,
+        "unclassified indexed view of SQL Server extension registry"
+    );
+    require_active(session)?;
+    Ok(counts)
 }
 
 #[cfg(test)]

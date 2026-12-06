@@ -48,7 +48,9 @@ use std::path::{Path, PathBuf};
 pub use config::ConfigRow;
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
-pub use extensions::ExtensionRegistryRow;
+pub use extensions::{
+    ExtensionRegistryRow, ExtensionRegistryWriteEntry, ExtensionRegistryWriteSnapshot,
+};
 pub use general::{Cell, Row};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
@@ -476,6 +478,20 @@ pub fn open_for_write(db_path: &Path) -> Result<WriteSession> {
     open_for_write_budget(db_path, None, &mut |_| Ok(()))
 }
 
+/// Source operation with the same guarded writer and checked representable
+/// read accounting. No legacy compatibility byte quota is added.
+pub fn open_for_write_source(
+    db_path: &Path,
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Result<WriteSession> {
+    check()?;
+    open_for_write_budget(
+        db_path,
+        Some(read_limits::ReadBudget::source(check)),
+        &mut |_| Ok(()),
+    )
+}
+
 /// Bounded write-session preflight. The identity guard receives the actual
 /// locked descriptor BEFORE parsing any database descriptors. The budget is
 /// cumulative across metadata, indexes, repeated row reads and copy verification.
@@ -612,6 +628,33 @@ impl WriteSession {
         read_rows(&mut pager, &self.tables, table, true)
     }
 
+    /// Exact selected CONFIG-family parts from the same locked descriptor.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        let mut pager = self.pager(&self.file)?;
+        Ok(config::read_records_named(&mut pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
+    }
+
+    /// Existing local stage inventory; no registry write or epoch allocation.
+    pub fn extension_registry_stage_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        let mut pager = self.pager(&self.file)?;
+        for name in ["_EXTENSIONSINFO", "_EXTENSIONSINFONGS"] {
+            let table = self
+                .tables
+                .get(name)
+                .ok_or_else(|| Error::Refused(format!("missing existing registry table {name}")))?;
+            general::verify(&mut pager, table, self.collation)?;
+        }
+        extensions::read_registry(&mut pager, &self.tables, false, false)
+    }
+
     /// General records read through the same descriptor that owns the write lock.
     pub fn rows(&mut self, table: &str) -> Result<Vec<Row>> {
         let table = self
@@ -625,6 +668,11 @@ impl WriteSession {
     pub fn config_headers(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         let mut pager = self.pager(&self.file)?;
         read_rows(&mut pager, &self.tables, table, false)
+    }
+
+    /// Complete ordinary registry preimage and generation from this write session.
+    pub fn extension_registry_write_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
+        extensions::read_write_snapshot(&mut self.pager(&self.file)?, &self.tables, self.collation)
     }
 
     /// Digest of the locked data file including its filesystem identity.
@@ -755,7 +803,7 @@ impl WriteSession {
         mutations: &[Mutation<'_>],
         check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<Vec<ReplaceReport>> {
-        self.mutate_with_snapshot(None, mutations, check)
+        self.mutate_with_snapshot(None, mutations, None, check)
     }
 
     /// Publish only if the same complete physical source still owns this session.
@@ -775,7 +823,28 @@ impl WriteSession {
         mutations: &[Mutation<'_>],
         check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<Vec<ReplaceReport>> {
-        self.mutate_with_snapshot(Some(source_identity), mutations, check)
+        self.mutate_with_snapshot(Some(source_identity), mutations, None, check)
+    }
+
+    /// Publish the measured registry-only postimage. In addition to the
+    /// normal exact row/index check, verify the native records-object epoch
+    /// in the private candidate before replacing the original data file.
+    pub fn mutate_registry_at_snapshot_guarded(
+        self,
+        source_identity: &str,
+        rows: &[Row],
+        expected_counter: u32,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_with_snapshot(
+            Some(source_identity),
+            &[Mutation::Rows {
+                table: "_EXTENSIONSINFO",
+                rows,
+            }],
+            Some(expected_counter),
+            check,
+        )
     }
 
     fn require_snapshot(&self, expected: Option<&str>) -> Result<()> {
@@ -791,6 +860,7 @@ impl WriteSession {
         self,
         source_identity: Option<&str>,
         mutations: &[Mutation<'_>],
+        registry_epoch: Option<u32>,
         mut check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<Vec<ReplaceReport>> {
         check(&self.file.metadata()?)?;
@@ -873,7 +943,7 @@ impl WriteSession {
             }
             Err(err) => return Err(Error::Io(err)),
         };
-        let result = self.write_mutation_copy(mutations, &mut copy, &backup);
+        let result = self.write_mutation_copy(mutations, &mut copy, &backup, registry_epoch);
         let report = match result {
             Ok(report) => report,
             Err(err) => {
@@ -950,6 +1020,7 @@ impl WriteSession {
         mutations: &[Mutation<'_>],
         copy: &mut File,
         backup: &Path,
+        registry_epoch: Option<u32>,
     ) -> Result<Vec<ReplaceReport>> {
         let mut original = &self.file;
         original.seek(SeekFrom::Start(0))?;
@@ -1123,6 +1194,14 @@ impl WriteSession {
                 pages_after,
                 backup: backup.to_path_buf(),
             });
+        }
+        if let Some(expected) = registry_epoch {
+            let actual = extensions::read_write_snapshot(&mut pager, &tables, self.collation)?;
+            if actual.record_counter != expected {
+                return Err(Error::Corrupt(
+                    "extension registry records-object epoch differs after write".into(),
+                ));
+            }
         }
         Ok(reports)
     }

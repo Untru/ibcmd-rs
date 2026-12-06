@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod characteristics;
+pub mod command_service_cache;
 pub mod common_resource;
 pub mod configuration_mobile;
 pub mod configuration_rights;
@@ -19625,6 +19626,7 @@ pub mod websocket_client;
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
 
+pub mod accumulation_register;
 pub mod dcs_picture_values;
 pub mod information_register;
 pub mod information_register_policy;

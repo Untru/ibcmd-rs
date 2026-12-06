@@ -147,8 +147,8 @@ pub fn infobase_help(program: &str) -> String {
                     Экспортировать расширение конфигурации с этим именем, а не
                     конфигурацию. Выгружается то состояние расширения, которое
                     выгружает ibcmd: подготовленное к применению, если оно есть
-                    (File/MSSQL). В PostgreSQL пока допущено завершённое
-                    активное локальное состояние; неподтверждённое отклоняется.
+                    (File 8.3.27/MSSQL). Для File 8.5.1 и PostgreSQL допущено
+                    завершённое активное локальное состояние.
 
                 --threads=<n> | -T <n>
                     Количество потоков, используемых при экспорте
@@ -193,6 +193,13 @@ pub fn infobase_help(program: &str) -> String {
                     Выбранные объекты по полному имени. Дочерние объекты
                     включаются только с --recursive. Без ConfigDumpInfo.xml.
 
+                all-extensions [--report=<file>] <directory>
+                    Полный набор активных локальных расширений: File,
+                    PostgreSQL, MSSQLServer. Публикуется единое полное дерево
+                    только после подтверждения всех расширений; подготовленное
+                    состояние и непустой каталог отклоняются.
+                    Отчёт — только новый файл вне каталога выгрузки.
+
                 <path>
                     путь к каталогу файлов конфигурации
 
@@ -219,6 +226,14 @@ pub fn infobase_help(program: &str) -> String {
                     путь к каталогу с файлами конфигурации
 
                 Дополнительные команды:
+                    all-extensions <directory>
+                        Подготовить все уже зарегистрированные локальные
+                        расширения File, PostgreSQL или SQL Server одним
+                        атомарным изменением ConfigCASSave.
+                        Только полный набор исходников, правки обычных BSL
+                        и скалярной версии; незавершённые, новые и структурные
+                        расширения отклоняются.
+
                     files
                         Импорт выбранных файлов конфигурации из XML: в
                         ConfigSave записываются только строки, которые
@@ -348,6 +363,11 @@ pub fn infobase_help(program: &str) -> String {
                 config apply (для первого применения PostgreSQL — ibcmd-rs).
                 Файловая база (--db-path), PostgreSQL и SQL Server
 
+                --extension=<name>
+                    Подготовить совместимый полный CFE существующего
+                    локального расширения File, PostgreSQL или SQL Server
+                    без активации и изменения схемы.
+
                 <path>
                     путь к файлу конфигурации
 
@@ -389,6 +409,14 @@ pub fn infobase_help(program: &str) -> String {
 
             extension info --name=<name>
                 Информация об одном расширении по точному имени из того же реестра.
+
+            extension update --name=<name>
+                Установить только явно заданные свойства существующего локального
+                расширения: --active=yes|no, --safe-mode=yes|no,
+                --unsafe-action-protection=yes|no, --security-profile-name=<name>,
+                --used-in-distributed-infobase=yes|no. --scope=infobase сохраняет
+                текущую область; смена области не поддержана. Не меняет CAS или
+                схему, отклоняет неподтверждённую или подготовленную стадию.
 
 Параметры ibcmd-rs (у ibcmd их нет):
 
@@ -455,7 +483,7 @@ pub fn infobase_help(program: &str) -> String {
 
 {unsupported}
         параметры export --file, --archive; --base и --sync с --extension
-        параметр import --out; --extension у import files и config load
+        параметр import --out; --extension у import files
         параметр apply --sqlcmd для основной конфигурации
         сохранение подготовленного или незавершённого расширения
         общие параметры --pid, --remote
@@ -485,7 +513,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config repair, config generation-id, config data-separation list, config extension list/info
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config repair, config generation-id, config data-separation list, config extension list/info/update
 
 Привязка RAS для import/apply --extension:
 
@@ -520,10 +548,8 @@ mod tests {
         let help = infobase_help("ibcmd");
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
-            "ibcmd infobase config extension update",
             "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
@@ -532,7 +558,10 @@ mod tests {
         assert!(!help.contains("ibcmd infobase create"));
         assert!(help.contains("extension info --name=<name>"));
         assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config import all-extensions"));
         assert!(!help.contains("ibcmd infobase config extension info"));
+        assert!(!help.contains("ibcmd infobase config extension update"));
+        assert!(help.contains("extension update --name=<name>"));
         for word in [
             "--locale=<name>",
             "--date-offset=<years>",

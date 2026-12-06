@@ -3,7 +3,7 @@
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
     facts::tabular_class,
-    help_props::HelpProps,
+    help_props::{Entry as HelpEntry, HelpProps},
     members::catalog_attribute_nullable,
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
@@ -22,6 +22,7 @@ use crate::restructure::caches::{
     },
 };
 use crate::restructure::{
+    common::{COMMON_ATTRIBUTE_CLASS, CommonAttributes},
     create,
     entry::RefTables,
     names::DbNames,
@@ -30,18 +31,39 @@ use crate::restructure::{
     schema::{DbSchema, PhysicalTable},
 };
 use anyhow::{Context as _, Result, ensure};
+use ibcmd_restructure::schema::common_attribute_layout::DOCUMENT_INDEX_KIND;
 use ibcmd_restructure::service_cache::{
     CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
 };
 use std::collections::BTreeMap;
 
-use super::{constants, generated_types, information_registers, type_dependencies::Dependencies};
+use super::{
+    accumulation_registers, constants, generated_types, information_registers,
+    type_dependencies::Dependencies,
+};
 
 pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
     pub names: DbNames,
     pub tables: Vec<PhysicalTable>,
     pub initial_rows: Vec<ibcmd_restructure::initial::InitialTableRows>,
+}
+
+pub(super) fn allocate_shared_fields(
+    owner: &str,
+    running: &mut Running,
+    common: &CommonAttributes,
+) -> Result<()> {
+    for attribute in common.applying(owner) {
+        if running
+            .names_after
+            .number_of(&attribute.uuid, "Fld")
+            .is_none()
+        {
+            running.allocate(&attribute.uuid, "Fld")?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct PhysicalInput<'a, 'b> {
@@ -53,6 +75,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
+    pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub command_group_help: &'a [HelpEntry],
 }
 
 pub(super) fn build(
@@ -71,6 +95,8 @@ pub(super) fn build(
         functional_options,
         configuration_uuid,
         information_registers,
+        accumulation_registers,
+        command_group_help,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -83,10 +109,42 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let common_order = all
+        .iter()
+        .find(|collection| collection.class == COMMON_ATTRIBUTE_CLASS)
+        .map(|collection| collection.objects.as_slice())
+        .unwrap_or_default();
+    let common = CommonAttributes::descriptors_from_rows(common_order, &|id| {
+        image.new_descriptors.get(id).and_then(|row| {
+            let bytes = ibcmd_restructure::configuration_service::inflate_complete_row(row).ok()?;
+            crate::metadata_model::brace::parse_row_strict(&bytes).ok()
+        })
+    })?;
+    for attribute in &common.attributes {
+        ensure!(
+            !attribute.separates_data
+                && attribute
+                    .content
+                    .keys()
+                    .all(|id| created.iter().any(|owner| owner.uuid == *id)
+                        || information_registers
+                            .iter()
+                            .any(|owner| owner.header.uuid == *id)
+                        || accumulation_registers
+                            .iter()
+                            .any(|owner| owner.header.uuid == *id)),
+            "initial common attribute use map has an unrepresented owner or data-separation effect"
+        );
+        ensure!(
+            (0..=2).contains(&attribute.indexing),
+            "unknown common attribute indexing"
+        );
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
+        && accumulation_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -115,6 +173,18 @@ pub(super) fn build(
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
+        if !command_group_help.is_empty() {
+            let mut help = command_group_help.to_vec();
+            let [global] =
+                <[_; 1]>::try_from(HelpProps::parse(&service[rows::HELP_PROPS])?.entries)
+                    .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
+            ensure!(
+                global.key == NIL_UUID,
+                "missing initial global property owner"
+            );
+            help.push(global);
+            service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
@@ -139,12 +209,19 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    information_registers::bind_recorders(information_registers, &created)?;
+    information_registers::bind_recorders(information_registers, accumulation_registers, &created)?;
+    for register in information_registers {
+        register.bind_common(&common)?;
+    }
+    for register in accumulation_registers {
+        register.bind_common(&common)?;
+    }
     let type_dependencies = Dependencies::build(
         &created,
         constants,
         &generated_owners,
         information_registers,
+        accumulation_registers,
     )?;
     let register_allocations = information_registers
         .iter()
@@ -152,6 +229,44 @@ pub(super) fn build(
             sum.checked_add(register.allocation_count()?)
         })
         .context("initial information register allocation overflow")?;
+    let accumulation_allocations = accumulation_registers
+        .iter()
+        .try_fold(
+            usize::from(
+                accumulation_registers
+                    .iter()
+                    .any(|register| register.turnover()),
+            ),
+            |sum, register| sum.checked_add(register.allocation_count()?),
+        )
+        .context("initial accumulation register allocation overflow")?;
+    let common_allocations = common
+        .attributes
+        .iter()
+        .try_fold(0usize, |count, attribute| {
+            let field = created
+                .iter()
+                .any(|owner| attribute.applies_to(&owner.uuid))
+                || information_registers
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || accumulation_registers
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
+            let document_index = attribute.indexing != 0
+                && created.iter().any(|owner| {
+                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                });
+            let accumulation_index = attribute.indexing == 1
+                && accumulation_registers
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
+            count
+                .checked_add(usize::from(field))?
+                .checked_add(usize::from(document_index))?
+                .checked_add(usize::from(accumulation_index))
+        })
+        .context("initial common attribute allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -172,6 +287,8 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(enumerations.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
+        .and_then(|count| count.checked_add(accumulation_allocations))
+        .and_then(|count| count.checked_add(common_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -199,11 +316,24 @@ pub(super) fn build(
         for attribute in &item.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
         }
+        allocate_shared_fields(&item.uuid, &mut running, &common)?;
         for section in &item.members.sections {
             running.allocate(&section.uuid, "VT")?;
             running.allocate(&section.uuid, "LineNo")?;
             for attribute in &section.attributes {
                 running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+        if item.kind == ObjectKind::Document {
+            for attribute in common.applying(&item.uuid) {
+                if attribute.indexing != 0
+                    && running
+                        .names_after
+                        .number_of(&attribute.uuid, DOCUMENT_INDEX_KIND)
+                        .is_none()
+                {
+                    running.allocate(&attribute.uuid, DOCUMENT_INDEX_KIND)?;
+                }
             }
         }
     }
@@ -212,7 +342,13 @@ pub(super) fn build(
         running.allocate(&item.uuid, CONSTANT_VALUE_KIND)?;
     }
     for register in information_registers {
-        register.allocate(&mut running)?;
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accumulation_registers {
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accumulation_registers {
+        register.allocate_option(&mut running)?;
     }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
@@ -262,6 +398,9 @@ pub(super) fn build(
     for register in information_registers {
         register.append_names(&running.names_after, &mut table_names)?;
     }
+    for register in accumulation_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
     constants::append_names(
         constants,
         &running.names_after,
@@ -284,7 +423,7 @@ pub(super) fn build(
         cache_rows: vec![(rows::NAMES_TABLES.to_owned(), table_names.render())],
         ..Default::default()
     };
-    let context = create::context(&inputs)?;
+    let context = create::initial_context(&inputs)?;
     for option in functional_options {
         let constant = constants
             .iter()
@@ -297,7 +436,7 @@ pub(super) fn build(
     }
     let mut tables = vec![];
     for item in &created {
-        let (object, entry) = create::plan_created(&running, &schema, &inputs, &context, item)?;
+        let (object, entry) = create::plan_initial_created(&running, &schema, &context, item)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
     }
@@ -330,8 +469,29 @@ pub(super) fn build(
             &running.names_after,
             &context.refs,
             &created,
+            &context.common,
             &mut schema,
             &mut tables,
+        )?;
+    }
+    let mut first_turnover = true;
+    for register in accumulation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            first_turnover,
+            &mut schema,
+            &mut tables,
+        )?;
+        first_turnover &= !register.turnover();
+    }
+    for register in accumulation_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
         )?;
     }
     let mut sections = Vec::new();
@@ -461,6 +621,40 @@ pub(super) fn build(
                 )?);
             }
             let mut section_blocks = Vec::new();
+            // Shared properties join this owner's exact XDTO namespace,
+            // not its tabular-section row namespace.
+            let mut occupied = item
+                .members
+                .attributes
+                .iter()
+                .map(|attribute| attribute.name.to_lowercase())
+                .chain(
+                    item.members
+                        .sections
+                        .iter()
+                        .map(|section| section.name.to_lowercase()),
+                )
+                .collect::<std::collections::BTreeSet<_>>();
+            for attribute in context.common.applying(&item.uuid) {
+                let name = attribute.name.to_lowercase();
+                // standard_lines come only from the typed standard-property
+                // writers above (no source XML parsing or heuristic).
+                let token = format!(" name=\"{}\"", ibcmd_1c_text::escape_xml_text(&name));
+                ensure!(
+                    occupied.insert(name)
+                        && !standard_lines
+                            .iter()
+                            .any(|line| line.to_lowercase().contains(&token)),
+                    "duplicate shared XDTO property in {}",
+                    facts.name
+                );
+                attribute_lines.push(attribute_property(
+                    &attribute.name,
+                    &attribute.pattern,
+                    false,
+                    &refs,
+                )?);
+            }
             for section in &item.members.sections {
                 attribute_lines.push(section_property_line(
                     family,
@@ -499,6 +693,13 @@ pub(super) fn build(
         &mut sets,
         &mut synonyms,
         &mut register_help,
+    )?;
+    accumulation_registers::append_caches(
+        accumulation_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
     )?;
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
@@ -563,6 +764,7 @@ pub(super) fn build(
     // before deferred enum; keep the previous Enum-only route unchanged.
     help.entries.extend(register_help);
     help.entries.extend(deferred_enum_help);
+    help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     let index = ordered_type_index(sections)?;
@@ -570,19 +772,7 @@ pub(super) fn build(
     let [global] = <[_; 1]>::try_from(global_help)
         .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
     type_dependencies.append(&mut help.entries, global)?;
-    let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
-    let help = HelpProps {
-        entries: help_order
-            .into_iter()
-            .map(|key| {
-                help.entries
-                    .iter()
-                    .find(|entry| entry.key == key)
-                    .expect("input property")
-                    .clone()
-            })
-            .collect(),
-    };
+    let help = ordered_help(help.entries)?;
     service.insert(rows::TYPE_INDEX, index.render());
     let mut recorders = Vec::new();
     for register in information_registers {
@@ -590,9 +780,17 @@ pub(super) fn build(
             recorders.push(owner);
         }
     }
+    for register in accumulation_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
+    let recorder_order = created
+        .iter()
+        .filter(|doc| doc.kind == ObjectKind::Document)
+        .map(|doc| doc.uuid.clone())
+        .collect::<Vec<_>>();
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_relations(recorders, owner_entries)?.render(),
+        OwnerMap::initial_relations(recorders, owner_entries, &recorder_order)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
@@ -616,7 +814,10 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
     for register in information_registers {
-        register.append_xdto(&created, &refs, &mut model)?;
+        register.append_xdto(&created, &refs, &context.common, &mut model)?;
+    }
+    for register in accumulation_registers {
+        register.append_xdto(&created, &refs, &context.common, &mut model)?;
     }
     constants::append_xdto(constants, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());
@@ -625,6 +826,30 @@ pub(super) fn build(
         names: running.names_after,
         tables,
         initial_rows,
+    })
+}
+
+fn ordered_help(entries: Vec<HelpEntry>) -> Result<HelpProps> {
+    let order = iteration_order(entries.iter().map(|entry| entry.key.as_str()))?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut by_key = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            by_key.insert(entry.key.clone(), entry).is_none(),
+            "duplicate initial HelpProps owner"
+        );
+    }
+    Ok(HelpProps {
+        entries: order
+            .into_iter()
+            .map(|key| {
+                by_key
+                    .remove(&key)
+                    .context("missing initial HelpProps owner")
+            })
+            .collect::<Result<_>>()?,
     })
 }
 

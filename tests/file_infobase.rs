@@ -9,6 +9,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/accumulation_register_source.rs"]
+mod accumulation_register_source;
+#[path = "support/common_attribute_source.rs"]
+mod common_attribute_source;
 #[path = "support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "support/information_register_source.rs"]
@@ -682,8 +686,246 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
     src
 }
 
+#[path = "common/initial_commands.rs"]
+mod initial_commands;
 #[path = "common/initial_resources.rs"]
 mod initial_resources;
+
+#[test]
+fn own_file_first_commands_xml_cf_on_both_profiles() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    use ibcmd_restructure::service_cache::{CACHE_E05C0074, rows::HELP_PROPS};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("initial-commands");
+        let source = ordinary_first_source(&dir, modern);
+        let root = source.join("Configuration.xml");
+        let mut configuration = fs::read(&root).unwrap();
+        let mut files = Vec::new();
+        initial_commands::append(
+            &fixtures(),
+            &source,
+            modern,
+            true,
+            &mut configuration,
+            &mut files,
+        );
+        fs::write(root, configuration).unwrap();
+        for (path, bytes) in files {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes.as_slice()).unwrap();
+        }
+        let module = source.join("CommonCommands/InitialCommandNative/Ext/CommandModule.bsl");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(module, initial_commands::MODULE).unwrap();
+        let picture = source.join("CommonPictures/InitialCommandPicture/Ext");
+        fs::create_dir_all(picture.join("Picture")).unwrap();
+        fs::write(
+            picture.join("Picture/Picture.png"),
+            ibcmd_1c_text::decode_base64_mime_lenient(initial_commands::PNG_BASE64).unwrap(),
+        )
+        .unwrap();
+        let dialect = if modern { "2.21" } else { "2.20" };
+        fs::write(picture.join("Picture.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}"><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture></ExtPicture>"#)).unwrap();
+        let db = dir.join("base");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        let create = |db: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(db),
+                platform_arg.clone(),
+                "--locale=en_US".into(),
+                "--create-database".into(),
+            ]))
+        };
+        let import = |db: &Path, source: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(db),
+                platform_arg.clone(),
+                source.as_os_str().to_owned(),
+            ])
+        };
+        let export = |db: &Path, output: &Path| {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(db),
+                platform_arg.clone(),
+                output.as_os_str().to_owned(),
+            ]))
+        };
+        let args = |db: &Path| {
+            [
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(db),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+            ]
+        };
+        let control = vec![vec![Cell::Binary(vec![0x90; 16])]];
+        let definition = TableDefinition {
+            name: "COMMANDCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        let add_control = |db: &Path| {
+            ibcmd_filedb::open_for_write(db)
+                .unwrap()
+                .mutate(&[Mutation::Define {
+                    definition: &definition,
+                    rows: &control,
+                }])
+                .unwrap();
+        };
+        let snapshot = |db: &Path| {
+            let mut session = ibcmd_filedb::open_for_write(db).unwrap();
+            ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration
+        };
+        let assets = [
+            format!(
+                "{}.2",
+                uuid::Uuid::from_u128(initial_commands::COMMAND_BASE)
+            ),
+            format!("{}.0", uuid::Uuid::from_u128(initial_commands::PICTURE_ID)),
+        ];
+        let apply = |db: &Path| {
+            let stage = snapshot(db);
+            let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args(db)));
+            let backup = ibcmd_filedb::backup_file(db);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+            let after = snapshot(db);
+            assert!(after.staged.is_empty());
+            for asset in &assets {
+                let get = |rows: &[ibcmd_config_apply::snapshot::StoredRow]| {
+                    rows.iter()
+                        .find(|r| r.name == *asset)
+                        .unwrap()
+                        .bytes
+                        .clone()
+                };
+                assert_eq!(get(&after.active), get(&stage.staged));
+            }
+            let params = after
+                .params
+                .iter()
+                .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            let registry = ibcmd_restructure_engine::si::parse(&params[REGISTRY]).unwrap();
+            let command = HelpProps::parse(&params[CACHE_E05C0074]).unwrap();
+            let help = HelpProps::parse(&params[HELP_PROPS]).unwrap();
+            for offset in 0..3 {
+                let group =
+                    uuid::Uuid::from_u128(initial_commands::GROUP_BASE + offset).to_string();
+                let command_id =
+                    uuid::Uuid::from_u128(initial_commands::COMMAND_BASE + offset).to_string();
+                assert!(registry.records.iter().any(|r| r.uuid == group));
+                assert!(registry.records.iter().any(|r| r.uuid == command_id));
+                assert!(help.entries.iter().any(|r| r.key == group));
+                assert!(command.entries.iter().any(|r| r.key == group));
+                assert!(command.entries.iter().any(|r| r.key == command_id));
+            }
+            let active = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args(db)));
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+            assert_eq!(fs::read(backup).unwrap(), before);
+            (params, after.published_schema)
+        };
+        create(&db);
+        add_control(&db);
+        ok(&import(&db, &source));
+        let stage = dir.join("staged");
+        export(&db, &stage);
+        assert_eq!(
+            fs::read(stage.join("CommonCommands/InitialCommandNative/Ext/CommandModule.bsl"))
+                .unwrap(),
+            initial_commands::MODULE
+        );
+        let expected = apply(&db);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.rows("COMMANDCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("COMMANDCONTROL").unwrap(), 1);
+        drop(stored);
+        let active = dir.join("active");
+        export(&db, &active);
+        assert_same_tree(&stage, &active, &["ConfigDumpInfo.xml"]);
+        let cf = dir.join("commands.cf");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "save".into(),
+            db_path(&db),
+            platform_arg.clone(),
+            "--db".into(),
+            cf.clone().into_os_string(),
+        ]));
+        let cfdb = dir.join("cf-db");
+        create(&cfdb);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "load".into(),
+            db_path(&cfdb),
+            platform_arg.clone(),
+            cf.into_os_string(),
+        ]));
+        assert_eq!(apply(&cfdb), expected);
+        let cf_tree = dir.join("cf-tree");
+        export(&cfdb, &cf_tree);
+        assert_same_tree(&active, &cf_tree, &["ConfigDumpInfo.xml"]);
+
+        // Unknown explicit category must never silently enter native caches.
+        let command_path = source.join("CommonCommands/InitialCommandNamed.xml");
+        let bad_xml = fs::read_to_string(&command_path).unwrap().replace(
+            "CommandGroup.InitialGroupNamed",
+            "0:00000000-0000-0000-0000-000000a90103",
+        );
+        fs::write(command_path, bad_xml).unwrap();
+        let bad = dir.join("bad");
+        create(&bad);
+        ok(&import(&bad, &source));
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&bad);
+        let prior = fs::read(&backup).ok();
+        let result = run_without_platform(&args(&bad));
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("common command group is not a declared owner or native group")
+        );
+        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).ok(), prior);
+    }
+}
 #[path = "common/owner_members.rs"]
 mod owner_members;
 
@@ -2219,14 +2461,243 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
     }
 }
 
-#[test]
-fn own_file_first_information_register_publication_xml_and_cf_both_profiles() {
+/// Shared compact first-publication File XML/CF custody. The cohort-specific
+/// callback verifies the exact physical postimage on both routes.
+fn own_first_register_roundtrip(
+    dir: &Path,
+    source: PathBuf,
+    platform: &str,
+    modern: bool,
+    check_tables: impl Fn(&ibcmd_config_apply::portable::PublicationPlan, &mut ibcmd_filedb::FileDb),
+) {
     use ibcmd_config_apply::{
         portable::plan_first,
         restructure::bootstrap::{BootstrapOptions, BootstrapProfile},
         snapshot::{ConfigurationSnapshot, StoredTimestamp},
     };
     use ibcmd_restructure::configuration_service::inflate_complete_row;
+    let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+    let profile = if modern {
+        BootstrapProfile::Platform85
+    } else {
+        BootstrapProfile::Platform83
+    };
+    let create = |path: &Path| {
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(path),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]))
+    };
+    let export = |path: &Path, out: &Path| {
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(path),
+            platform_arg.clone(),
+            out.as_os_str().to_owned(),
+        ]))
+    };
+    let read = |path: &Path| {
+        let mut session = ibcmd_filedb::open_for_write(path).unwrap();
+        ibcmd_config_apply::snapshot::file::read(&mut session)
+            .unwrap()
+            .configuration
+    };
+    let payloads = |s: &ConfigurationSnapshot| {
+        s.params
+            .iter()
+            .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+            .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let apply = |path: &Path, tag: &str| {
+        let staged = read(path);
+        let staged_export = dir.join(format!("{tag}-staged"));
+        export(path, &staged_export);
+        let expected = plan_first(
+            &staged,
+            &BootstrapOptions {
+                profile,
+                ..Default::default()
+            },
+            &StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+        )
+        .unwrap();
+        let db_file = path.join("1Cv8.1CD");
+        let before = fs::read(&db_file).unwrap();
+        let backup = ibcmd_filedb::backup_file(path);
+        let old_backup = fs::read(&backup).unwrap();
+        let args = [
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(path),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ];
+        let result = run_without_platform(&args);
+        if !result.status.success() {
+            assert_eq!(fs::read(&db_file).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), old_backup);
+        }
+        ok(&result);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        let active = read(path);
+        let actual = payloads(&active);
+        assert_eq!(actual.len(), 17);
+        assert_eq!(actual, payloads(expected.output()));
+        assert_eq!(active.published_schema, expected.output().published_schema);
+        assert!(active.staged.is_empty());
+        let active_rows = |s: &ConfigurationSnapshot| {
+            s.active
+                .iter()
+                .map(|r| ((r.name.clone(), r.part), r.bytes.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(active_rows(&active), active_rows(expected.output()));
+        let mut stored = ibcmd_filedb::FileDb::open(path).unwrap();
+        check_tables(&expected, &mut stored);
+        drop(stored);
+        let active_export = dir.join(format!("{tag}-active"));
+        export(path, &active_export);
+        assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
+        let published = fs::read(&db_file).unwrap();
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(&db_file).unwrap(), published);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        (actual, active.published_schema, active_export)
+    };
+    let xml_db = dir.join("xml");
+    create(&xml_db);
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        db_path(&xml_db),
+        platform_arg.clone(),
+        source.into_os_string(),
+    ]));
+    let (xml_params, xml_schema, xml_export) = apply(&xml_db, "xml");
+    let cf = dir.join("registers.cf");
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "save".into(),
+        db_path(&xml_db),
+        platform_arg.clone(),
+        "--db".into(),
+        cf.clone().into_os_string(),
+    ]));
+    let cf_db = dir.join("cf");
+    create(&cf_db);
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "load".into(),
+        db_path(&cf_db),
+        platform_arg.clone(),
+        cf.into_os_string(),
+    ]));
+    let (cf_params, cf_schema, cf_export) = apply(&cf_db, "cf");
+    assert_eq!(xml_params, cf_params);
+    assert_eq!(xml_schema, cf_schema);
+    assert_same_tree(&xml_export, &cf_export, &["ConfigDumpInfo.xml"]);
+}
+
+#[test]
+fn own_file_first_common_attribute_publication_xml_and_cf_both_profiles() {
+    use common_attribute_source::Mode;
+    use ibcmd_restructure::{configuration_service::inflate_complete_row, names::DbNames};
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        for (mode, ir, ar) in [
+            (Mode::Automatic, true, true),
+            (Mode::PlainIndex, false, true),
+            (Mode::Indexed, false, false),
+        ] {
+            let dir = scratch("own-first-common-attribute");
+            let source = ordinary_first_source(&dir, modern);
+            let path = source.join("Configuration.xml");
+            let mut root = fs::read(&path).unwrap();
+            let coverage = fixtures().join("../1c-fixtures/coverage");
+            let mut files = Vec::new();
+            if ir {
+                information_register_source::append(
+                    &source,
+                    &coverage,
+                    modern,
+                    &mut root,
+                    &mut files,
+                    information_register_source::Case::Plain,
+                );
+            }
+            if ar {
+                accumulation_register_source::append(
+                    &source,
+                    &coverage,
+                    modern,
+                    &mut root,
+                    &mut files,
+                    accumulation_register_source::Case::Plain,
+                );
+            }
+            common_attribute_source::append(
+                &source, &coverage, modern, &mut root, &mut files, mode,
+            );
+            fs::write(path, root).unwrap();
+            for (path, bytes) in files {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes.as_slice()).unwrap();
+            }
+            own_first_register_roundtrip(&dir, source, platform, modern, |expected, stored| {
+                let names = expected
+                    .output()
+                    .params
+                    .iter()
+                    .find(|r| r.name == "DBNames")
+                    .unwrap();
+                let names = DbNames::parse(&inflate_complete_row(&names.bytes).unwrap()).unwrap();
+                let id = uuid::Uuid::from_u128(if mode == Mode::PlainIndex {
+                    0x820001
+                } else {
+                    0x820002
+                })
+                .to_string();
+                let prefix = format!("_Fld{}", names.number_of(&id, "Fld").unwrap());
+                for table in expected.created_tables() {
+                    assert_eq!(
+                        stored.verify_table_indexes(&table.name).unwrap(),
+                        stored.rows(&table.name).unwrap().len()
+                    );
+                }
+                for family in ["_Reference", "_Document", "_InfoRg", "_AccumRg"] {
+                    if (family == "_InfoRg" && !ir) || (family == "_AccumRg" && !ar) {
+                        continue;
+                    }
+                    assert!(
+                        expected
+                            .created_tables()
+                            .iter()
+                            .filter(|table| table.name.starts_with(family)
+                                && !table.name.contains("_VT"))
+                            .any(|table| table
+                                .columns
+                                .iter()
+                                .any(|column| column.name.starts_with(&prefix))),
+                        "{platform}/{mode:?}/{family}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn own_file_first_information_register_publication_xml_and_cf_both_profiles() {
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
         let dir = scratch("own-first-information-register");
         let source = ordinary_first_source(&dir, modern);
@@ -2246,91 +2717,8 @@ fn own_file_first_information_register_publication_xml_and_cf_both_profiles() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes.as_slice()).unwrap();
         }
-        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
-        let profile = if modern {
-            BootstrapProfile::Platform85
-        } else {
-            BootstrapProfile::Platform83
-        };
-        let create = |path: &Path| {
-            ok(&run_without_platform(&[
-                "infobase".into(),
-                "create".into(),
-                db_path(path),
-                platform_arg.clone(),
-                "--locale=en_US".into(),
-                "--create-database".into(),
-            ]))
-        };
-        let export = |path: &Path, out: &Path| {
-            ok(&run_without_platform(&[
-                "infobase".into(),
-                "config".into(),
-                "export".into(),
-                db_path(path),
-                platform_arg.clone(),
-                out.as_os_str().to_owned(),
-            ]))
-        };
-        let read = |path: &Path| {
-            let mut session = ibcmd_filedb::open_for_write(path).unwrap();
-            ibcmd_config_apply::snapshot::file::read(&mut session)
-                .unwrap()
-                .configuration
-        };
-        let payloads = |s: &ConfigurationSnapshot| {
-            s.params
-                .iter()
-                .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
-                .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let apply = |path: &Path, tag: &str| {
-            let staged = read(path);
-            let staged_export = dir.join(format!("{tag}-staged"));
-            export(path, &staged_export);
-            let expected = plan_first(
-                &staged,
-                &BootstrapOptions {
-                    profile,
-                    ..Default::default()
-                },
-                &StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
-            )
-            .unwrap();
-            let db_file = path.join("1Cv8.1CD");
-            let before = fs::read(&db_file).unwrap();
-            let backup = ibcmd_filedb::backup_file(path);
-            let old_backup = fs::read(&backup).unwrap();
-            let args = [
-                "infobase".into(),
-                "config".into(),
-                "apply".into(),
-                db_path(path),
-                platform_arg.clone(),
-                "--dynamic=disable".into(),
-            ];
-            let result = run_without_platform(&args);
-            if !result.status.success() {
-                assert_eq!(fs::read(&db_file).unwrap(), before);
-                assert_eq!(fs::read(&backup).unwrap(), old_backup);
-            }
-            ok(&result);
-            assert_eq!(fs::read(&backup).unwrap(), before);
-            let active = read(path);
-            let actual = payloads(&active);
-            assert_eq!(actual.len(), 17);
-            assert_eq!(actual, payloads(expected.output()));
-            assert_eq!(active.published_schema, expected.output().published_schema);
-            assert!(active.staged.is_empty());
-            let active_rows = |s: &ConfigurationSnapshot| {
-                s.active
-                    .iter()
-                    .map(|r| ((r.name.clone(), r.part), r.bytes.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            };
-            assert_eq!(active_rows(&active), active_rows(expected.output()));
-            let mut stored = ibcmd_filedb::FileDb::open(path).unwrap();
+
+        own_first_register_roundtrip(&dir, source, platform, modern, |expected, stored| {
             assert!(
                 expected
                     .created_tables()
@@ -2362,51 +2750,165 @@ fn own_file_first_information_register_publication_xml_and_cf_both_profiles() {
                     table.name
                 );
             }
-            drop(stored);
-            let active_export = dir.join(format!("{tag}-active"));
-            export(path, &active_export);
-            assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
-            let published = fs::read(&db_file).unwrap();
-            ok(&run_without_platform(&args));
-            assert_eq!(fs::read(&db_file).unwrap(), published);
-            assert_eq!(fs::read(&backup).unwrap(), before);
-            (actual, active.published_schema, active_export)
-        };
-        let xml_db = dir.join("xml");
-        create(&xml_db);
-        ok(&run_without_platform(&[
-            "infobase".into(),
-            "config".into(),
-            "import".into(),
-            db_path(&xml_db),
-            platform_arg.clone(),
-            source.into_os_string(),
-        ]));
-        let (xml_params, xml_schema, xml_export) = apply(&xml_db, "xml");
-        let cf = dir.join("registers.cf");
-        ok(&run_without_platform(&[
-            "infobase".into(),
-            "config".into(),
-            "save".into(),
-            db_path(&xml_db),
-            platform_arg.clone(),
-            "--db".into(),
-            cf.clone().into_os_string(),
-        ]));
-        let cf_db = dir.join("cf");
-        create(&cf_db);
-        ok(&run_without_platform(&[
-            "infobase".into(),
-            "config".into(),
-            "load".into(),
-            db_path(&cf_db),
-            platform_arg.clone(),
-            cf.into_os_string(),
-        ]));
-        let (cf_params, cf_schema, cf_export) = apply(&cf_db, "cf");
-        assert_eq!(xml_params, cf_params);
-        assert_eq!(xml_schema, cf_schema);
-        assert_same_tree(&xml_export, &cf_export, &["ConfigDumpInfo.xml"]);
+        });
+    }
+}
+
+#[test]
+fn own_file_first_accumulation_register_publication_xml_and_cf_both_profiles() {
+    use accumulation_register_source::Case;
+    use ibcmd_filedb::{Cell, FieldKind, Timestamp};
+    use ibcmd_restructure::{
+        initial::InitialValue,
+        schema::{DbSchema, declared_indexes_lossless, implicit_indexes},
+    };
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        for case in accumulation_register_source::CONTROL_CASES
+            .iter()
+            .copied()
+            .filter(|case| {
+                matches!(
+                    case,
+                    Case::All
+                        | Case::MembersTurnover
+                        | Case::SplitMembers
+                        | Case::IndexedPlain
+                        | Case::Collision
+                )
+            })
+        {
+            let dir = scratch("own-first-accumulation-register");
+            let source = ordinary_first_source(&dir, modern);
+            let path = source.join("Configuration.xml");
+            let mut root = fs::read(&path).unwrap();
+            let mut files = Vec::new();
+            accumulation_register_source::append(
+                &source,
+                &fixtures().join("../1c-fixtures/coverage"),
+                modern,
+                &mut root,
+                &mut files,
+                case,
+            );
+            fs::write(path, root).unwrap();
+            for (path, bytes) in files {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes.as_slice()).unwrap();
+            }
+            own_first_register_roundtrip(&dir, source, platform, modern, |expected, stored| {
+                let schema = DbSchema::parse(&expected.output().published_schema).unwrap();
+                let split = matches!(case, Case::All | Case::SplitMembers);
+                assert_eq!(expected.initial_rows().len(), usize::from(split));
+                assert!(
+                    expected
+                        .created_tables()
+                        .iter()
+                        .any(|t| t.name.starts_with("_AccumRgOpt"))
+                );
+                for table in expected.created_tables() {
+                    let rows = expected
+                        .initial_rows_for(&table.name)
+                        .map(|group| {
+                            group
+                                .rows()
+                                .iter()
+                                .map(|row| {
+                                    row.iter()
+                                        .map(|v| match v {
+                                            InitialValue::Binary16(bytes) => {
+                                                Cell::Binary(bytes.to_vec())
+                                            }
+                                            InitialValue::Boolean(value) => Cell::Bool(*value),
+                                            InitialValue::UnsignedDecimal(value) => {
+                                                Cell::Number(value.to_string())
+                                            }
+                                            InitialValue::EmptyDateTime => {
+                                                Cell::DateTime(Timestamp([0; 7]))
+                                            }
+                                            InitialValue::LogicalDateTime(value) => {
+                                                assert_eq!(
+                                                    value.bcd(),
+                                                    [0x39, 0x99, 0x11, 0x01, 0, 0, 0]
+                                                );
+                                                Cell::DateTime(Timestamp(value.bcd()))
+                                            }
+                                            _ => panic!("unexpected accumulation seed type {v:?}"),
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let stored_rows = stored.rows(&table.name).unwrap();
+                    assert_eq!(stored_rows, rows, "{platform}/{case:?}/{}", table.name);
+                    if table.name.starts_with("_AccumRg") {
+                        let actual = stored.table(&table.name).unwrap();
+                        let view = schema.named(table.name.strip_prefix('_').unwrap()).unwrap();
+                        let mut indexes = declared_indexes_lossless(&view, None).unwrap();
+                        indexes.extend(implicit_indexes(&view, None).unwrap());
+                        assert_eq!(
+                            actual
+                                .fields
+                                .iter()
+                                .map(|f| f.name.as_str())
+                                .collect::<Vec<_>>(),
+                            table
+                                .columns
+                                .iter()
+                                .map(|c| c.name.to_uppercase())
+                                .collect::<Vec<_>>()
+                        );
+                        assert_eq!(
+                            actual.indexes.len(),
+                            indexes.len(),
+                            "{case:?}/{}",
+                            table.name
+                        );
+                        for (index, expected_index) in actual.indexes.iter().zip(&indexes) {
+                            assert_eq!(index.name, expected_index.name.to_uppercase());
+                            assert_eq!(index.unique, expected_index.unique);
+                            let expected_fields = expected_index
+                                .columns
+                                .iter()
+                                .map(|name| {
+                                    let name = name.to_uppercase();
+                                    let field =
+                                        actual.fields.iter().find(|f| f.name == name).unwrap();
+                                    (
+                                        name,
+                                        if matches!(
+                                            field.kind,
+                                            FieldKind::Binary
+                                                | FieldKind::FixedString
+                                                | FieldKind::VarString
+                                        ) {
+                                            field.length
+                                        } else {
+                                            0
+                                        },
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(
+                                index
+                                    .fields
+                                    .iter()
+                                    .map(|f| (f.name.clone(), f.length))
+                                    .collect::<Vec<_>>(),
+                                expected_fields
+                            );
+                        }
+                        assert_eq!(
+                            stored.verify_table_indexes(&table.name).unwrap(),
+                            rows.len() * indexes.len()
+                        );
+                    } else {
+                        assert!(stored_rows.is_empty());
+                        assert_eq!(stored.verify_table_indexes(&table.name).unwrap(), 0);
+                    }
+                }
+            });
+        }
     }
 }
 

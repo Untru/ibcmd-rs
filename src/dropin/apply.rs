@@ -1058,6 +1058,9 @@ mod tests {
         let initial = profile("8.5.1.1529");
         assert_eq!(initial, MssqlNativePlatformProfile::Platform8_5_1_1529);
         initial.require_initial_config_apply_supported().unwrap();
+        initial
+            .require_portable_existing_module_supported()
+            .unwrap();
         assert!(initial.require_config_apply_supported().is_err());
         assert!(initial.require_config_apply_dynamic_supported().is_err());
         // Known XML builds are not evidence for another native write protocol.

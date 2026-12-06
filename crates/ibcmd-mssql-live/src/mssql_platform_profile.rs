@@ -26,6 +26,9 @@ pub const CAPABILITY_MAIN_WRITE: &str = "mssql.main.write";
 pub const CAPABILITY_CONFIG_APPLY: &str = "mssql.config.apply";
 /// First publication into an explicitly uninitialized database only.
 pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
+/// Exact-profile own ordinary-module route, not a generic native-parity gate.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_MODULE_PORTABLE: &str =
+    "mssql.config.apply.existing-module.portable";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -109,6 +112,12 @@ impl MssqlNativePlatformProfile {
     pub fn require_initial_config_apply_supported(self) -> Result<()> {
         self.require_config_apply_supported()
             .or_else(|_| self.require_capability(CAPABILITY_CONFIG_APPLY_INITIAL))
+    }
+
+    /// The shared, complete portable module planner has a separate functional
+    /// admission. It never grants native-equivalent general or dynamic apply.
+    pub fn require_portable_existing_module_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_MODULE_PORTABLE)
     }
 
     /// The dynamic apply requires that its generation, its change registrations and
@@ -1810,6 +1819,9 @@ esac
         );
         let initial = MssqlNativePlatformProfile::Platform8_5_1_1529;
         initial.require_initial_config_apply_supported().unwrap();
+        initial
+            .require_portable_existing_module_supported()
+            .unwrap();
         assert_ne!(initial, exact);
         assert!(initial.require_config_apply_supported().is_err());
         assert!(initial.require_config_apply_dynamic_supported().is_err());

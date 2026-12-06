@@ -556,13 +556,7 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
                     component.length.min(field.length)
                 };
                 let text: std::string::String = value.chars().take(length as usize).collect();
-                let encoded = index::config_key(collation, &text, 0)?;
-                let end = encoded
-                    .iter()
-                    .position(|b| *b == 1)
-                    .ok_or_else(|| corrupt("missing collation separator"))?
-                    + 3;
-                key.extend_from_slice(&encoded[..end]);
+                key.extend(index::collation_name_key(collation, &text)?);
                 capacity += length as usize * 3 + 2;
             }
             _ => {
@@ -849,6 +843,70 @@ mod tests {
         io::Read,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    #[test]
+    fn long_general_collation_component_preserves_secondary_run_terminator() {
+        let definition = IndexDefinition {
+            name: "BYNAMEANDID".into(),
+            unique: true,
+            fields: vec![
+                IndexField {
+                    name: "NAME".into(),
+                    length: 128,
+                },
+                IndexField {
+                    name: "ID".into(),
+                    length: 2,
+                },
+            ],
+        };
+        let table = Table {
+            name: "TESTKEYS".into(),
+            fields: vec![
+                Field {
+                    name: "NAME".into(),
+                    kind: FieldKind::VarString,
+                    nullable: false,
+                    length: 128,
+                    precision: 0,
+                    case_insensitive: true,
+                },
+                Field {
+                    name: "ID".into(),
+                    kind: FieldKind::Binary,
+                    nullable: false,
+                    length: 2,
+                    precision: 0,
+                    case_insensitive: false,
+                },
+            ],
+            index_names: vec![definition.name.clone()],
+            indexes: vec![definition.clone()],
+            records_page: 0,
+            blob_page: 0,
+            index_page: 0,
+        };
+        for (collation, primary) in [
+            (Collation::Posix, &[0x28, 0x25][..]),
+            (Collation::Russian, &[0x27][..]),
+        ] {
+            for (length, secondary) in [
+                (64, &[0x44][..]),
+                (65, &[0x45, 0x05][..]),
+                (66, &[0x45, 0x06][..]),
+                (128, &[0x45, 0x44][..]),
+            ] {
+                let row = vec![String("A".repeat(length)), Binary(vec![0xA5, 0x5A])];
+                let actual = key(&table, &definition, &row, collation).unwrap();
+                let mut expected = primary.repeat(length);
+                expected.push(1);
+                expected.extend_from_slice(secondary);
+                expected.extend_from_slice(&[0, 0xA5, 0x5A]);
+                expected.resize(128 * 3 + 2 + 2, 0);
+                assert_eq!(actual, expected, "{collation:?}/{length}");
+            }
+        }
+    }
 
     fn fixture() -> TestScratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);

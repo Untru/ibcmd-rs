@@ -10,6 +10,16 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/accumulation_register_source.rs"]
+mod accumulation_register_source;
+#[path = "bootstrap/accumulation_registers.rs"]
+mod accumulation_registers;
+#[path = "bootstrap/commands.rs"]
+mod commands;
+#[path = "../../../tests/support/common_attribute_source.rs"]
+mod common_attribute_source;
+#[path = "bootstrap/common_attributes.rs"]
+mod common_attributes;
 #[path = "bootstrap/constants.rs"]
 mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
@@ -20,6 +30,8 @@ mod defined_types;
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
 mod information_registers;
+#[path = "../../../tests/common/initial_commands.rs"]
+mod initial_commands;
 #[path = "../../../tests/common/initial_constants.rs"]
 mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
@@ -195,6 +207,9 @@ struct SourceAdditions {
     constants: bool,
     defined: Option<defined_type_source::Case>,
     information_registers: Option<information_register_source::Case>,
+    accumulation_registers: Option<accumulation_register_source::Case>,
+    commands: Option<commands::Case>,
+    common_attributes: Option<common_attribute_source::Mode>,
 }
 
 fn source_with_additions(
@@ -401,6 +416,40 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(case) = additions.accumulation_registers {
+        accumulation_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.commands {
+        commands::append_source(
+            case,
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = additions.common_attributes {
+        common_attribute_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -422,6 +471,26 @@ fn source_with_additions(
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
         }
+    }
+    if additions.commands == Some(commands::Case::Compact) {
+        let module =
+            ibcmd_module_blob::pack_module_blob_bytes_base_free(initial_commands::MODULE, None)
+                .unwrap();
+        staged_rows.insert(
+            format!("{}.2", Uuid::from_u128(initial_commands::COMMAND_BASE)),
+            module.blob,
+        );
+        staged_rows.insert(
+            format!("{}.0", Uuid::from_u128(initial_commands::PICTURE_ID)),
+            deflate(
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    initial_commands::PNG_BASE64
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+        );
     }
     staged_rows.insert(
         "version".into(),

@@ -35,6 +35,12 @@ use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
 use ibcmd_core::storage::StorageImage;
+
+pub(super) mod base_snapshot;
+pub use base_snapshot::{
+    file_active_extension_base_provider, file_active_extension_base_provider_for_write,
+    mssql_active_extension_base_provider,
+};
 use sha1::{Digest, Sha1};
 
 use super::{
@@ -1162,6 +1168,7 @@ pub fn export_active_extension_rows_to_source(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
     base: BaseIndexProvider,
+    source_profile: &'static str,
 ) -> Result<StorageImageSourceExportReport> {
     use super::cas::CasManifest;
     use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
@@ -1225,7 +1232,7 @@ pub fn export_active_extension_rows_to_source(
     let physical_entries = records.len();
     export_extension_records_to_source(
         records,
-        Some("storage:postgres-configcas".to_owned()),
+        Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
         false,
