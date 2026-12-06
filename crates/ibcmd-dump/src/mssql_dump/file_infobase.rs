@@ -137,6 +137,27 @@ pub(super) fn load_generation_with_stored_names(
     load_with_assembler(db_path, assemble_checked)
 }
 
+/// Read only the ordinary active metadata of one locked File descriptor.
+/// A prepared stage is not a settled declaration inventory.
+pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet<String>)> {
+    crate::cancel::check()?;
+    let mut db = open(db_path)?;
+    ensure!(
+        db.config_headers("CONFIGSAVE")?.is_empty(),
+        "prepared main configuration is not admitted for separator inventory"
+    );
+    let config = assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?;
+    let names = config.keys().cloned().collect();
+    Ok((
+        OfflineRows::from_memory(
+            config
+                .into_iter()
+                .map(|(name, bytes)| (name, Arc::new(bytes))),
+        ),
+        names,
+    ))
+}
+
 type Assemble = fn(Vec<ConfigRow>, &str) -> Result<BTreeMap<String, Vec<u8>>>;
 
 fn load_with_assembler(

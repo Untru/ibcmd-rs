@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::sync::{Arc, Mutex};
 
 use super::{EXIT_FAILED, parse::Common, read_requested_password, sql_server_name};
-use crate::infobase::{ConnectionRequest, PlatformNeed, resolve_connection};
+use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve_connection};
 use crate::mssql_dump::config_save::MssqlGenerationCounts;
 use crate::sql::{
     Dbms, ScriptVariables, SqlClient, SqlExec, SqlOptions, SqlParam, SqlRow, SqlTarget,
@@ -65,9 +65,21 @@ fn read(common: &Common) -> Result<String> {
             postgres.as_ref(),
         );
     }
+    with_mssql_reader(common, &config, |sql, counts| {
+        crate::mssql_dump::config_save::read_mssql_generation_id(sql, &config.db_name, counts)
+    })
+}
+
+/// Reuse the same dedicated local metadata-only transaction and checked
+/// physical table count receipts for the declaration inventory.
+pub(super) fn with_mssql_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
     ensure!(
         config.dbms.eq_ignore_ascii_case("MSSQLServer"),
-        "unsupported generation identity backend"
+        "unsupported local main metadata backend"
     );
     let server = sql_server_name(&config.db_server);
     let sql = SqlExec::from_options(SqlOptions {
@@ -76,16 +88,14 @@ fn read(common: &Common) -> Result<String> {
         server: &server,
         user: config.db_user.as_deref(),
         password: config.db_pwd.as_deref(),
-        password_env,
+        password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
         trust_server_certificate: common.trust_server_certificate,
     })?;
     let mut target = sql.target().clone();
     // Bind the dedicated session's catalog to the selected database.
     target.database = Some(config.db_name.clone());
     let connection = TdsPool::new(target.clone(), 1)?.dedicated()?;
-    held_read(target, connection, &config.db_name, |sql, counts| {
-        crate::mssql_dump::config_save::read_mssql_generation_id(sql, &config.db_name, counts)
-    })
+    held_read(target, connection, &config.db_name, read)
 }
 
 // Existing TDS connection, not a new transport. This internal adapter

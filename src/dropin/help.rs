@@ -356,6 +356,11 @@ pub fn infobase_help(program: &str) -> String {
                 Полная подготовка ConfigSave имеет приоритет над Config.
                 Операция только читает, не создаёт выгрузку.
 
+            data-separation list
+                Имена объявленных разделителей основной конфигурации.
+                Только обычное активное состояние, без подготовленной стадии.
+                Не читает значения разделителей или данные пользователей.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -451,7 +456,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id, config data-separation list
 
 Привязка RAS для import/apply --extension:
 

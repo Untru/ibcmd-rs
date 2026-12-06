@@ -245,7 +245,7 @@ fn common_attribute(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
         enumerated(
             properties.child_text("DataSeparation"),
             "DataSeparation",
-            &[("Separate", 0), ("DontUse", 1)]
+            ibcmd_schema::common_attribute::DataSeparation::XML_CODES
         )?,
         enumerated(
             properties.child_text("AutoUse"),

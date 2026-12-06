@@ -88,7 +88,7 @@ pub(super) fn load_published(
 /// The configuration the database publishes, as offline rows; with
 /// `stored_only` its `config` table alone (`config save --db`).
 pub(crate) fn load(target: &PgTarget, stored_only: bool) -> Result<OfflineRows> {
-    Ok(load_snapshot(target, stored_only)?.0)
+    Ok(load_snapshot(target, stored_only, false)?.0)
 }
 
 /// Preserve the actual Config inventory for save's unfinished-operation gate,
@@ -97,10 +97,20 @@ pub(super) fn load_with_stored_names(
     target: &PgTarget,
     stored_only: bool,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
-    load_snapshot(target, stored_only)
+    load_snapshot(target, stored_only, false)
 }
 
-fn load_snapshot(target: &PgTarget, stored_only: bool) -> Result<(OfflineRows, BTreeSet<String>)> {
+/// The declaration inventory is read only from a settled active generation,
+/// with the same ordinary-relation admission and certified held receipts.
+pub(super) fn load_settled_main(target: &PgTarget) -> Result<(OfflineRows, BTreeSet<String>)> {
+    load_snapshot(target, false, true)
+}
+
+fn load_snapshot(
+    target: &PgTarget,
+    stored_only: bool,
+    require_settled: bool,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
     PgClient::new(target.clone()).with_session(|connection| {
         let result: Result<_> = (|| {
             crate::cancel::check()?;
@@ -126,7 +136,7 @@ fn load_snapshot(target: &PgTarget, stored_only: bool) -> Result<(OfflineRows, B
             // CONFIG, the CONFIGSAVE census and its lazy payload must belong to
             // the same generation, even when an import/apply commits meanwhile.
             protect_configuration_reads(connection, stored_only, &admitted)?;
-            let rows = read_published(connection, stored_only)?;
+            let rows = read_published(connection, stored_only, require_settled)?;
             require_held_snapshot(connection)?;
             crate::cancel::check()?;
             ensure!(connection.transaction_marker() == Some(marker), "PostgreSQL configuration snapshot replaced");
@@ -342,6 +352,7 @@ pub(super) fn protect_configuration_reads(
 fn read_published(
     connection: &mut PgConnection,
     stored_only: bool,
+    require_settled: bool,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
     let config = read_table(connection, "config")?;
     let stored_names = config.keys().cloned().collect();
@@ -374,6 +385,10 @@ fn read_published(
             Ok(())
         },
     )?;
+    ensure!(
+        !require_settled || saved_names.is_empty(),
+        "prepared main configuration is not admitted for separator inventory"
+    );
     let genuinely_empty = config.is_empty() && saved_names.is_empty();
     let rows = super::file_infobase::publish(config, &saved_names, || {
         let staged = read_table(connection, "configsave")?;
@@ -677,6 +692,8 @@ mod tests {
         ConfigCountMismatch,
         SavedCensusMissing,
         SavedPartsCountMismatch,
+        SettledEmpty,
+        SettledPending,
     }
 
     fn capture_with_completion(
@@ -733,7 +750,9 @@ mod tests {
                             data_row(&mut stream, &[b"configsave", b"101", ordinary]);
                         }
                     } else if query.starts_with("SELECT DISTINCT") {
-                        data_row(&mut stream, &[b"versions"]);
+                        if completion != Completion::SettledEmpty {
+                            data_row(&mut stream, &[b"versions"]);
+                        }
                     } else if query.ends_with("FROM ONLY public.configsave") {
                         // An invalid inventory still exercises the lazy payload read;
                         // publication safely falls back to the stored configuration.
@@ -771,6 +790,11 @@ mod tests {
                                 b"T"
                             },
                         ),
+                        _ if query.starts_with("SELECT DISTINCT")
+                            && completion == Completion::SettledEmpty =>
+                        {
+                            (b"SELECT 0\0", b"T")
+                        }
                         _ => (b"SELECT 1\0", b"T"),
                     };
                     let receipt = match (completion, query.as_str()) {
@@ -825,12 +849,39 @@ mod tests {
                 Ok(())
             })()
             .is_ok()
+        } else if matches!(
+            completion,
+            Completion::SettledEmpty | Completion::SettledPending
+        ) {
+            load_settled_main(&target).is_ok()
         } else if save {
             load_with_stored_names(&target, stored_only).is_ok()
         } else {
             load(&target, stored_only).is_ok()
         };
         (ok, server.join().unwrap())
+    }
+
+    #[test]
+    fn postgres_settled_metadata_refuses_preparation_before_reading_saved_payload() {
+        for (completion, expected, final_command) in [
+            (Completion::SettledEmpty, true, "COMMIT"),
+            (Completion::SettledPending, false, "ROLLBACK"),
+        ] {
+            let (ok, queries) =
+                capture_with_completion(false, false, false, false, true, completion);
+            assert_eq!(ok, expected);
+            assert!(
+                queries
+                    .iter()
+                    .any(|q| q == "SELECT DISTINCT filename::text FROM ONLY public.configsave")
+            );
+            assert!(
+                !queries.iter().any(|q| q.starts_with("SELECT filename")
+                    && q.ends_with("FROM ONLY public.configsave"))
+            );
+            assert_eq!(queries.last().map(String::as_str), Some(final_command));
+        }
     }
 
     #[test]

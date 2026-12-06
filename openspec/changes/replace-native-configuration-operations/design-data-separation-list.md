@@ -29,9 +29,13 @@ admission; never interpret application-auth/user/session/remote or extension
 flags as a local administrator. No user, tenant, partition value, session,
 application row, credentials, security profile or license is enumerated.
 Do not change access policies, authenticate as a different principal or
-query filtered configuration tables. PostgreSQL and MSSQL hold ordinary,
-unfiltered, authorized configuration reads through one transaction, and
-File through one read-only locked descriptor. Refuse unclassified pending
+query filtered configuration tables. PostgreSQL and MSSQL reuse the checked
+generation readers and hold ordinary, unfiltered, authorized configuration
+reads through one transaction, and File through one read-only locked
+descriptor. File and PostgreSQL capture their immutable active configuration
+rows using the shared snapshot provider; the descriptor decoder consumes
+only the root, service rows and declared common attributes. The MSSQL reader
+checks the physical census and fetches only those selected payloads. Refuse unclassified pending
 stages, physical names/parts and incomplete metadata before printing any
 names. Bind root pointer, versions inventory and each declared common
 attribute to the same snapshot and use the existing typed family decoder

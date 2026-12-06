@@ -306,6 +306,8 @@ pub enum NodeKind {
     Reset,
     /// `infobase config generation-id`.
     GenerationId,
+    /// `infobase config data-separation list` (declared metadata only).
+    DataSeparationList,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -450,12 +452,15 @@ pub static INFOBASE: Node = Node {
                 Node {
                     name: "data-separation",
                     summary: "Получение информации о разделителях информационной базы",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
-                    children: &[unsupported(
-                        "list",
-                        "Вывод списка разделителей информационной базы",
-                    )],
+                    children: &[Node {
+                        name: "list",
+                        summary: "Вывод списка имён разделителей информационной базы",
+                        kind: NodeKind::DataSeparationList,
+                        options: &[],
+                        children: &[],
+                    }],
                 },
                 Node {
                     name: "extension",
@@ -775,6 +780,7 @@ pub enum Invocation {
     Load(LoadRequest),
     Reset(Common),
     GenerationId(Common),
+    DataSeparationList(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1058,7 +1064,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Save
         | NodeKind::Load
         | NodeKind::Reset
-        | NodeKind::GenerationId => {}
+        | NodeKind::GenerationId
+        | NodeKind::DataSeparationList => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1085,7 +1092,10 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         return parse_reset(&scan);
     }
     if node.kind == NodeKind::GenerationId {
-        return parse_generation_id(&scan);
+        return local_main_read(&scan).map(Invocation::GenerationId);
+    }
+    if node.kind == NodeKind::DataSeparationList {
+        return local_main_read(&scan).map(Invocation::DataSeparationList);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1443,7 +1453,7 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
 
 /// The main local configuration only. Refuse any selector whose semantics
 /// would switch the target to an unimplemented remote or managed route.
-fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
+fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
@@ -1504,7 +1514,7 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(extra) = scan.arguments.first() {
         return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
     }
-    Ok(Invocation::GenerationId(common(scan)?))
+    common(scan)
 }
 
 /// `infobase config save`: one file argument, `--db`, and the connection.
@@ -2542,6 +2552,9 @@ mod tests {
                 NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::GenerationId => {
                     assert!(matches!(result, Ok(Invocation::GenerationId(_))))
+                }
+                NodeKind::DataSeparationList => {
+                    assert!(matches!(result, Ok(Invocation::DataSeparationList(_))))
                 }
                 NodeKind::Export
                 | NodeKind::Import

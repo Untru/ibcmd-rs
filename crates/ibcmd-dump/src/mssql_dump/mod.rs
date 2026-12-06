@@ -1052,6 +1052,7 @@ pub use config_dump_info::{
 mod config_dump_info;
 mod config_rows;
 pub mod config_save;
+mod data_separation;
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,

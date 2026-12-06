@@ -335,6 +335,84 @@ pub fn read_mssql_generation_id(
     read_generation_id_inner(sql, database, None, None, Some(counts))
 }
 
+/// Declarative common attribute names from the already checked File or PG
+/// reader. The caller owns the engine guard throughout offline activation.
+pub fn read_separator_list(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    file: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        offline_rows::active().is_none() && !super::fetch::row_overrides_configured(),
+        "separator inventory cannot use research or another operation's rows"
+    );
+    let _views = dynamic_generation::StorageViewScope::begin(database);
+    let (rows, names) = match (file, postgres) {
+        (Some(path), None) => super::file_infobase::load_settled_main(path)?,
+        (None, Some(target)) => super::postgres_infobase::load_settled_main(target)?,
+        _ => bail!("separator inventory requires exactly one local File or PostgreSQL target"),
+    };
+    let _offline = offline_rows::activate_rows(rows)?;
+    let table = MssqlConfigurationTableRole::Current.sql_name();
+    let sizes =
+        checked_generation_headers(&fetch_row_headers(sql, database, table, &BTreeSet::new())?)?;
+    anyhow::ensure!(
+        sizes.keys().eq(names.iter()),
+        "settled metadata census differs from held rows"
+    );
+    settled_separator_names(sql, database, table, &sizes)
+}
+
+/// Same held MSSQL physical count receipts as generation-id; never use the
+/// unprotected pooled reader or a staged effective generation.
+pub fn read_mssql_separator_list(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    counts: MssqlGenerationCounts,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        offline_rows::active().is_none() && !super::fetch::row_overrides_configured(),
+        "separator inventory cannot use research or another operation's rows"
+    );
+    anyhow::ensure!(
+        counts.configsave == 0,
+        "prepared main configuration is not admitted for separator inventory"
+    );
+    let _views = dynamic_generation::StorageViewScope::begin(database);
+    let census = checked_mssql_generation_census(sql, database, counts)?;
+    let sizes = checked_generation_headers(&census.config)?;
+    settled_separator_names(
+        sql,
+        database,
+        MssqlConfigurationTableRole::Current.sql_name(),
+        &sizes,
+    )
+}
+
+fn settled_separator_names(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    sizes: &BTreeMap<String, i64>,
+) -> Result<Vec<String>> {
+    let names = sizes.keys().cloned().collect::<BTreeSet<_>>();
+    anyhow::ensure!(
+        names.iter().all(|name| {
+            !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_MARKER_ROW)
+                && !dynamic_generation::is_dynamic_generation_alias(&name.to_ascii_lowercase())
+                && !name.to_ascii_lowercase().ends_with(STAGE_NEW_SUFFIX)
+                && !ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES
+                    .iter()
+                    .any(|unfinished| name.eq_ignore_ascii_case(unfinished))
+        }),
+        "unclassified dynamic or unfinished configuration inventory"
+    );
+    super::data_separation::collect_names(&names, |selected| {
+        generation_rows(sql, database, table, sizes, selected)
+    })
+}
+
 fn read_generation_id_inner(
     sql: &crate::sql::SqlExec,
     database: &str,
@@ -761,6 +839,15 @@ mod generation_tests {
         staged: BTreeMap<String, Vec<u8>>,
         fault: PhysicalFault,
     ) -> (Result<String>, Vec<String>) {
+        sql_fixture_read(active, staged, fault, read_mssql_generation_id)
+    }
+
+    fn sql_fixture_read<T>(
+        active: BTreeMap<String, Vec<u8>>,
+        staged: BTreeMap<String, Vec<u8>>,
+        fault: PhysicalFault,
+        read: impl FnOnce(&SqlExec, &str, MssqlGenerationCounts) -> Result<T>,
+    ) -> (Result<T>, Vec<String>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let counts = MssqlGenerationCounts {
             config: active.len() as u64
@@ -782,9 +869,50 @@ mod generation_tests {
                 fault,
             }),
         );
-        let result = read_mssql_generation_id(&sql, "synthetic", counts);
+        let result = read(&sql, "synthetic", counts);
         let calls = calls.lock().unwrap().clone();
         (result, calls)
+    }
+
+    #[test]
+    fn data_separation_mssql_uses_held_metadata_only_and_refuses_nonempty_stage() {
+        let _engine = ibcmd_cancel::engine();
+        for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+            let active = super::super::data_separation::tests::fixture(profile, dialect);
+            let (result, calls) = sql_fixture_read(
+                active.clone(),
+                BTreeMap::new(),
+                PhysicalFault::None,
+                read_mssql_separator_list,
+            );
+            assert_eq!(result.unwrap(), ["ZРазделитель", "ASeparator"]);
+            assert!(calls.iter().all(
+                |query| query.contains(".dbo.[Config]") || query.contains(".dbo.[ConfigSave]")
+            ));
+            let mut unclassified = active.clone();
+            unclassified.insert("asset_DYNUPDATE_unclassified".into(), vec![1]);
+            let (refused, calls) = sql_fixture_read(
+                unclassified,
+                BTreeMap::new(),
+                PhysicalFault::None,
+                read_mssql_separator_list,
+            );
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unclassified dynamic")
+            );
+            assert_eq!(calls.len(), 2, "only the raw census may be read on refusal");
+            let (refused, calls) = sql_fixture_read(
+                active.clone(),
+                active,
+                PhysicalFault::None,
+                read_mssql_separator_list,
+            );
+            assert!(refused.is_err());
+            assert!(calls.is_empty());
+        }
     }
 
     #[test]
@@ -1055,6 +1183,19 @@ mod generation_tests {
         active: BTreeMap<String, Vec<u8>>,
         staged: BTreeMap<String, Vec<u8>>,
     ) -> (Result<String>, Vec<String>) {
+        pg_fixture_read(active, staged, read_generation_id)
+    }
+
+    fn pg_fixture_read<T>(
+        active: BTreeMap<String, Vec<u8>>,
+        staged: BTreeMap<String, Vec<u8>>,
+        read: impl FnOnce(
+            &SqlExec,
+            &str,
+            Option<&Path>,
+            Option<&crate::sql::postgres::PgTarget>,
+        ) -> Result<T>,
+    ) -> (Result<T>, Vec<String>) {
         use std::io::Read;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1151,13 +1292,39 @@ mod generation_tests {
             }
             calls
         });
-        let result = read_generation_id(
+        let result = read(
             &SqlExec::detached("local PostgreSQL synthetic fixture"),
             "synthetic",
             None,
             Some(&target),
         );
         (result, worker.join().unwrap())
+    }
+
+    #[test]
+    fn data_separation_postgres_uses_one_checked_settled_snapshot() {
+        let _engine = ibcmd_cancel::engine();
+        for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+            let active = super::super::data_separation::tests::fixture(profile, dialect);
+            let (listed, calls) =
+                pg_fixture_read(active.clone(), BTreeMap::new(), read_separator_list);
+            assert_eq!(listed.unwrap(), ["ZРазделитель", "ASeparator"]);
+            assert_eq!(calls.last().map(String::as_str), Some("COMMIT"));
+            assert!(calls.iter().all(|query| query.starts_with("SELECT")
+                || query.starts_with("BEGIN")
+                || query.starts_with("LOCK TABLE")
+                || query.starts_with("SET LOCAL")
+                || query == "COMMIT"));
+            let (refused, calls) = pg_fixture_read(active.clone(), active, read_separator_list);
+            assert!(refused.is_err());
+            assert_eq!(calls.last().map(String::as_str), Some("ROLLBACK"));
+            assert!(
+                !calls
+                    .iter()
+                    .any(|query| query.starts_with("SELECT filename")
+                        && query.ends_with("public.configsave"))
+            );
+        }
     }
 
     #[test]
