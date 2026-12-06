@@ -112,7 +112,7 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
     // wants a preimage assertion, rather than an apply admission decision.
     snapshot.fingerprint()?;
     let mut sql = String::from(
-        "IF @@TRANCOUNT = 0 THROW 57304, 'snapshot guard requires a transaction', 1;\nDECLARE @ibcmd817_snapshot_touch int;\n",
+        "IF @@TRANCOUNT = 0 THROW 57304, 'snapshot guard requires a transaction', 1;\nDECLARE @ibcmd817_snapshot_count bigint;\n",
     );
     for (table, rows) in [
         ("Config", &snapshot.active),
@@ -120,8 +120,10 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
         ("Params", &snapshot.params),
         ("Files", &snapshot.files),
     ] {
-        writeln!(sql, "SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK);").unwrap();
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table}) <> {} THROW 57304, '{table} snapshot row count changed', 1;", rows.len()).unwrap();
+        // Bind the observed count to the lock on the actual base table.
+        // A constant projection can be optimized away; EXPAND VIEWS keeps
+        // the optimizer from substituting an otherwise equivalent view.
+        locked_count(&mut sql, table, rows.len());
         if rows.is_empty() {
             continue;
         }
@@ -165,13 +167,18 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
         // if a damaged source table has lost uniqueness of its physical key.
         writeln!(sql, "IF EXISTS ({actual} EXCEPT SELECT * FROM {expected}) OR EXISTS (SELECT * FROM {expected} EXCEPT {actual}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
     }
-    sql.push_str("SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.DBSchema WITH (TABLOCKX,HOLDLOCK);\nSELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.SchemaStorage WITH (TABLOCKX,HOLDLOCK);\n");
-    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.DBSchema) <> 1 OR NOT EXISTS (SELECT 1 FROM dbo.DBSchema WHERE HASHBYTES('SHA2_256',SerializedData) = {}) THROW 57304, 'DBSchema snapshot changed', 1;", digest(&snapshot.published_schema)).unwrap();
-    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.SchemaStorage) <> {} THROW 57304, 'SchemaStorage snapshot row count changed', 1;", snapshot.schema_storage.len()).unwrap();
+    locked_count(&mut sql, "DBSchema", 1);
+    locked_count(&mut sql, "SchemaStorage", snapshot.schema_storage.len());
+    writeln!(sql, "IF NOT EXISTS (SELECT 1 FROM dbo.DBSchema WHERE HASHBYTES('SHA2_256',SerializedData) = {}) THROW 57304, 'DBSchema snapshot changed', 1;", digest(&snapshot.published_schema)).unwrap();
     for state in &snapshot.schema_storage {
         writeln!(sql, "IF NOT EXISTS (SELECT 1 FROM dbo.SchemaStorage WHERE SchemaID = {} AND Status = {} AND HASHBYTES('SHA2_256',CurrentSchema) = {} AND HASHBYTES('SHA2_256',NewGenCreated) = {} AND HASHBYTES('SHA2_256',NewGenDropped) = {}) THROW 57304, 'SchemaStorage snapshot changed', 1;", state.id, state.status, digest(&state.current_schema), digest(&state.new_generation_created), digest(&state.new_generation_dropped)).unwrap();
     }
     Ok(sql)
+}
+
+fn locked_count(sql: &mut String, table: &str, count: usize) {
+    writeln!(sql, "SELECT @ibcmd817_snapshot_count = COUNT_BIG(*) FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK) OPTION (EXPAND VIEWS);").unwrap();
+    writeln!(sql, "IF @ibcmd817_snapshot_count <> {count} THROW 57304, '{table} snapshot row count changed', 1;").unwrap();
 }
 
 #[cfg(test)]

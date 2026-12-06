@@ -230,14 +230,24 @@ fn mssql_guard_compares_each_complete_physical_row_set_in_both_directions() {
         let actual = format!(
             "SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}"
         );
-        assert!(sql.contains(&format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)")));
         assert!(sql.contains(&format!(
-            "(SELECT COUNT_BIG(*) FROM dbo.{table}) <> {count}"
+            "SELECT @ibcmd817_snapshot_count = COUNT_BIG(*) FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK) OPTION (EXPAND VIEWS);"
+        )));
+        assert!(sql.contains(&format!(
+            "IF @ibcmd817_snapshot_count <> {count} THROW 57304, '{table} snapshot row count changed'"
         )));
         assert!(sql.contains(&format!("{actual} EXCEPT SELECT * FROM {expected}")));
         assert!(
             sql.contains(&format!("SELECT * FROM {expected} EXCEPT {actual}")),
             "{table} is missing expected-minus-actual comparison"
         );
+    }
+    for (table, count) in [("DBSchema", 1), ("SchemaStorage", s.schema_storage.len())] {
+        assert!(sql.contains(&format!(
+            "SELECT @ibcmd817_snapshot_count = COUNT_BIG(*) FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK) OPTION (EXPAND VIEWS);"
+        )));
+        assert!(sql.contains(&format!(
+            "IF @ibcmd817_snapshot_count <> {count} THROW 57304, '{table} snapshot row count changed'"
+        )));
     }
 }

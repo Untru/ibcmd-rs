@@ -217,6 +217,15 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                     "[INFO] Обновление конфигурации базы данных...\n"
                 );
             }
+            NodeKind::Reset => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Возврат к конфигурации базы данных...\n"
+                );
+            }
         }
     }
     assert_malformed(&["infobase"], "Указана неполная команда");

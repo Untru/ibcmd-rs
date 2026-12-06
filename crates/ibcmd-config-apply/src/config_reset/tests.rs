@@ -378,6 +378,15 @@ fn mssql_reset_binds_held_before_and_after_then_requires_precommit() {
                 .count(),
             2
         );
+        for flag in [
+            "t.is_ms_shipped=0",
+            "t.is_memory_optimized=0",
+            "t.is_external=0",
+            "t.is_remote_data_archive_enabled=0",
+        ] {
+            assert_eq!(work.matches(flag).count(), 2);
+        }
+        assert_eq!(work.matches("OPTION (EXPAND VIEWS)").count(), 12);
         assert_eq!(work.contains("DELETE FROM dbo.ConfigSave;"), !empty);
         assert!(!work.contains("COMMIT TRANSACTION"));
         assert!(!work.contains("DELETE FROM dbo.Config;"));
