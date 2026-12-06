@@ -59,3 +59,65 @@ All current tests use the own library/CLI only. No native tool, Designer,
 EDT, live application data mutation, security/instance/licence changes, vendor
 adaptation or new external/internal Cargo dependency. Native index and manifest
 format constants remain in their owner; the physical-adapter baseline is unchanged.
+
+## Exact checked build and regression receipts
+
+Code commit `7c0f1faca500b2f8d8dccf8ebb1cc7fb8b9dffe8`, tree
+`424237d6fbc5da59afdaedf0e4451c2996104a80` (following evidence-only
+commits cannot change the tested implementation):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --locked -p ibcmd-rs --lib --no-default-features dropin::` with exact frozen 85 control | 122 passed; no ignored, both actual File profiles |
+| `cargo test --locked -p ibcmd-rs --test integration --no-default-features dropin_cli:: -- --test-threads=1` | 20 passed including actual PATH-empty own CLI File 27 save/load/import and atomic changed two-peer stage |
+| `cargo test --locked -p ibcmd-filedb -p ibcmd-mssql-extensions -p ibcmd-xml -p ibcmd-schema --lib` | 43 File DB + 19 manifest + 380 XML + 137 schema passed, one pre-existing ignored XML test |
+| `cargo test --locked -p ibcmd-dump --lib postgres_infobase::` | 25 passed |
+| `cargo clippy --locked -p ibcmd-filedb -p ibcmd-mssql-extensions -p ibcmd-xml -p ibcmd-schema -p ibcmd-dump --all-targets -- -D warnings` | PASS |
+| `cargo fmt --all -- --check`; `cargo xtask affected --base f4dc830bb2ac694c620b6b6052b8c953688429b7` | PASS; full closure requires integrated `xtask ci`, not substituted by the targeted local evidence |
+| Physical-adapter guard and `-SelfTest` | PASS unchanged baseline |
+| `openspec validate replace-native-configuration-operations --strict --no-interactive` | PASS |
+
+Within the 122 root cases, actual PostgreSQL wire adapter covers 11
+controls per profile (complete changed stage, empty no-op, changed OID,
+wrong target layout, malformed multipart state, existing preparation,
+missing INSERT completion, wrong stage postimage, retained drift, late
+source refusal and uncertain COMMIT). MSSQL actual dedicated callback
+covers 13 per profile (same class of controls including ordinary catalog,
+column layout and changed held preimage). Every prepublication refusal has
+zero durable staged rows in the peer model. These are synthetic receipts,
+not a live populated SQL measurement.
+
+The isolated submodule was intentionally not cloned. Initial affected XML
+suite failed solely on a missing public fixture read; the required two
+`corpus-mobile-permission-messages/native/Configuration.xml` blobs from
+exact fixture pin `e059932b527bc6e7e3f33916a30c225039076588` were copied
+after verifying the Git blob identities (22,035 bytes total) and the full
+four-crate rerun passed. The copied fixture directory was removed
+immediately; absence verified. The dump test compile similarly needed
+one unchanged 1,332-byte pinned `corpus-native-right-order` fixture;
+this was verified against the same pin and reused solely for the next
+immediate compilation check. No fixture was committed or modified.
+
+## Temporary-resource ledger
+
+Every File cycle used its own `TestScratch`/CLI temporary directory; the
+own test temporary root was verified empty after every completed or failed
+cycle. No real SQL database was created by this increment, and the wire
+peers operate only on in-memory synthetic state. Both external frozen
+originals and their reference pin remain immutable. The small copied pins
+(22,035 and 1,332 bytes) were removed and their exact absence verified after
+the last respective test/compile use. Policy scratch was empty and removed.
+
+The single isolated `F:/ibcmd-903-extension-bundle-import-target` belonged
+only to this branch (three build jobs), was retained solely for the next
+imminent regression, and was retired immediately after the last check.
+Resolved exact paths, no active owned processes or reparse points; 23,052
+files, 9,799,177,812 bytes before removal, `cargo clean` reported 9.1 GiB
+removed. Actual absence verified for target, test and policy temporary
+roots. Free bytes C/E/F before final target cleanup:
+26,779,713,536 / 270,568,992,768 / 242,862,714,880; afterwards
+26,778,202,112 / 270,568,955,904 / 251,905,380,352. Concurrent agents also
+use these volumes; numbers are point-in-time receipts, not an estimate of
+their activity. The owned worktree (105,733,051 bytes before this evidence
+addition) is cleanly retired after the evidence commit; the branch and
+its compact Git evidence remain for independent integration/review.
