@@ -162,3 +162,12 @@ F: free at start 248,692,400,128 bytes; immediately before target cleanup
 34,265,210,880 / 34,264,813,568 bytes (no agent-owned C scratch); disk space
 also varies due to other agents' independent concurrent builds. No
 database, full corpus copy, cache or native artifact is retained.
+
+Integrated review regression `9c9f13605`: a three-field defined-type
+consumer reference was wrongly admitted on Platform83, while 43 other
+bootstrap tests passed. `b199dea15` now rejects the unrepresented tail both
+before alias expansion and at dependence extraction, preserving known
+two-field references. Integrated `81ebd44c3` passed all 44 bootstrap tests
+(including both-profile Enumeration/DefinedType/static/member composition)
+and 169 engine unit tests (3 established ignores). Both owned temporary
+roots were empty and removed after RED/GREEN; their absence was verified.
