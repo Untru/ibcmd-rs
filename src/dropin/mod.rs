@@ -31,7 +31,7 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
-mod create_file_apply;
+mod create_apply;
 mod export_queries;
 mod extension;
 mod file_apply;
@@ -680,19 +680,15 @@ fn run_create(mut request: CreateRequest) -> i32 {
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
     CREATE.start();
-    if request.apply && request.common.db_path.is_none() && !is_postgres(&request.common) {
-        return CREATE.refuse_with(
-            "create --apply пока поддерживается для File и явного PostgreSQL",
-            report.as_deref(),
-        );
-    }
     if request.apply
-        && request.common.db_path.is_none()
-        && let Err(error) = postgres_apply::require_unmanaged_main(&request.common)
+        && let Err(error) = create_apply::preflight(&request.common)
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
     if request.apply {
+        if let Err(error) = create_apply::bind_sql_target(&mut request.common) {
+            return CREATE.fail_with(&format!("{error:#}"), report.as_deref());
+        }
         match first_profile::for_create(&request.common) {
             Ok(Some(platform)) => request.common.platform = Some(platform),
             Ok(None) => {}
@@ -701,21 +697,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     }
     let args = create_args(&request);
     match crate::infobase_create::create_infobase(&args) {
-        Ok(value) if request.apply && request.common.db_path.is_some() => {
-            create_file_apply::finish(&request, value)
-        }
-        Ok(value) if request.apply => {
-            let result =
-                postgres_apply::execute_create(&request.common, &value).and_then(|applied| {
-                    let mut json = serde_json::to_value(&value)?;
-                    json["apply"] = serde_json::to_value(&applied)?;
-                    Ok(json)
-                });
-            match result {
-                Ok(json) => CREATE.succeed(report.as_deref(), &json),
-                Err(error) => CREATE.fail_with(&format!("База создана и конфигурация загружена, но применение не подтверждено: {error:#}"), report.as_deref()),
-            }
-        }
+        Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }

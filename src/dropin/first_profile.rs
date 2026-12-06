@@ -136,7 +136,11 @@ pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
             })?
         }
     } else {
-        existing_platform(common, &postgres_apply::resolve(common)?)?
+        let config = postgres_apply::resolve(common)?;
+        if !crate::infobase::is_postgres(&config.dbms) {
+            crate::infobase::ensure_mssql(&config.dbms)?;
+        }
+        existing_platform(common, &config)?
     };
     if let Some(platform) = chosen {
         as_profile(platform)?;

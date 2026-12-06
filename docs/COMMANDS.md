@@ -56,7 +56,7 @@
 
 | Штатная команда | File | SQL Server | PostgreSQL | Границы |
 |---|---|---|---|---|
-| `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--apply` для первого применения File и PostgreSQL; `--restore` не поддержан |
+| `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--apply` для собственного первого применения File, MSSQLServer и PostgreSQL в допущенной области; `--restore` не поддержан |
 | `infobase config export` | Да | Да | Да | Основная конфигурация; полная выгрузка расширения только в измеренной области File/SQL; `--file`, `--archive`, `all-extensions` отклоняются |
 | `infobase config export info/status/objects` | Да | Да | Да* | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL: синтетическая проверка, реальная приёмка открыта (#874) |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
@@ -93,11 +93,14 @@ ibcmd infobase create --db-path=/srv/ib/new --platform=8.3.27 --locale=ru_RU
 
 `--import=<каталог>` загружает исходники, `--load=<файл.cf>` — CF; эти
 параметры взаимоисключающие. Загруженная конфигурация остаётся в ConfigSave
-до отдельного `config apply`. Для File с `--db-path` и PostgreSQL с явным `--dbms=PostgreSQL`
+до отдельного `config apply`. Для File с `--db-path`, MSSQLServer и PostgreSQL
 можно добавить `--apply` после `--import` или `--load`: сначала создаётся
 база и подготавливается ConfigSave, затем выполняется собственное первое
 применение. Если применение отклонено, создание и подготовка остаются,
 но команда не сообщает об успешном применении.
+Для SQL используется фактическая созданная база и тот же профиль, без
+подмены другим сервером или повторного вывода версии из XML. Отчёт `--report`
+содержит отдельные `create` и `apply`, также при отказе второго шага.
 Для EDT к `--import` добавьте
 `--source-format=edt --source-profile=edt-2025.2.3-xml-2.20` либо профиль
 `edt-2025.2.3-xml-2.21`. Такой же явный выбор EDT доступен у

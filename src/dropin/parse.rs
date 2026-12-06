@@ -1472,14 +1472,12 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
     }
     if scan.has(Opt::Apply)
         && !scan.has(Opt::DbPath)
-        && !scan
-            .value(Opt::Dbms)
-            .is_some_and(crate::infobase::is_postgres)
+        && scan.value(Opt::Dbms).is_some_and(|dbms| {
+            !crate::infobase::is_postgres(dbms) && crate::infobase::ensure_mssql(dbms).is_err()
+        })
     {
         return Err(Refusal::Unsupported(
-            "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-             создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                .to_string(),
+            "Параметр `--apply` команды `infobase create` поддерживается для File, MSSQLServer и PostgreSQL".to_string(),
         ));
     }
     if scan.has(Opt::Apply)
@@ -1488,12 +1486,13 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         && !scan.has(Opt::Load)
     {
         return Err(Refusal::NativeMalformed(
-            "Параметр `--apply` PostgreSQL требует `--import` или `--load`".to_string(),
+            "Параметр `--apply` для SQL-базы требует `--import` или `--load`".to_string(),
         ));
     }
-    if scan.has(Opt::Apply) && scan.has(Opt::DbPath) && scan.has(Opt::Sqlcmd) {
+    if scan.has(Opt::Apply) && scan.has(Opt::Sqlcmd) {
         return Err(Refusal::Unsupported(
-            "Параметр `--sqlcmd` не поддерживается с File `infobase create --apply`".to_string(),
+            "Параметр `--sqlcmd` не поддерживается с собственным `infobase create --apply`"
+                .to_string(),
         ));
     }
     if scan.has(Opt::Import) && scan.has(Opt::Load) {
