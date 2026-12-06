@@ -9853,11 +9853,14 @@ fn bulk_stage_table_name(database: &str) -> String {
 }
 
 fn build_bulk_stage_prepare_sql(table: &str) -> String {
+    // Native storage file names are exact identifiers. tempdb can have a
+    // different collation from the actual infobase; keep the stage's grouping
+    // and both Config joins independent of either database's default.
     format!(
         "SET NOCOUNT ON;\n\
          USE tempdb;\n\
          IF OBJECT_ID(N'tempdb.dbo.{name}', N'U') IS NOT NULL DROP TABLE dbo.{table};\n\
-         CREATE TABLE dbo.{table} (FileName nvarchar(128) NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
+         CREATE TABLE dbo.{table} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
         name = quote_string(&quote_ident(table)),
         table = quote_ident(table),
     )
@@ -9866,7 +9869,8 @@ fn build_bulk_stage_prepare_sql(table: &str) -> String {
 /// The per-row batches' semantics in one statement: `root` and `version`
 /// copied from Config, every staged row taking its Attributes from the Config
 /// row of the same name (required for Kind 1, else 0), PartNo 0, and the
-/// same final row count.
+/// same final row count. SQL Server also pads text equality with spaces, even
+/// under BIN2; compare the actual UTF-16 byte lengths as part of the identity.
 fn build_bulk_stage_apply_sql(
     database: &str,
     table: &str,
@@ -9906,7 +9910,7 @@ fn build_bulk_stage_apply_body(
          IF EXISTS (SELECT 1 FROM {stage} GROUP BY FileName, DataSize HAVING SUM(DATALENGTH(BinaryData)) <> DataSize)\n\
              THROW 55003, 'A staged row lost bytes on its way in', 1;\n\
          IF EXISTS (SELECT 1 FROM {stage} s WHERE s.Kind = 1 AND NOT EXISTS\n\
-                    (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName AND c.PartNo = 0))\n\
+                    (SELECT 1 FROM dbo.Config c WHERE c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0))\n\
              THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
          BEGIN TRAN;\n\
          {empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
@@ -9918,7 +9922,7 @@ fn build_bulk_stage_apply_body(
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
          FROM {stage} s\n\
-         LEFT JOIN dbo.Config c ON c.FileName = s.FileName AND c.PartNo = 0;\n\
+         LEFT JOIN dbo.Config c ON c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0;\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {expected_total_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
          COMMIT;\n\
@@ -11974,6 +11978,12 @@ mod tests {
             "both existence and attribute joins must use the same exact identity"
         );
         assert!(!apply.contains("c.FileName = s.FileName"));
+        assert_eq!(
+            apply
+                .matches("DATALENGTH(c.FileName) = DATALENGTH(s.FileName)")
+                .count(),
+            2
+        );
     }
 
     #[test]
