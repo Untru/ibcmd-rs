@@ -254,6 +254,9 @@ pub fn infobase_help(program: &str) -> String {
                 Language/CommonModule и простых Catalog/Document, без
                 изменений существующей конфигурации и расширений. Публикация
                 монопольна и сохраняет исходный файл в .ibcmd-rs.bak.
+                Для первого применения задайте --platform=8.3.27 или 8.5.1
+                (либо platform-version в настройках); пустой ConfigSave
+                не требует выбора профиля и не меняет файл.
 
                 --extension=<name> | -e <name>
                     Монопольно применить выбранное SQL-расширение на точных

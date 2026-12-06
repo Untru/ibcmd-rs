@@ -93,16 +93,23 @@ pub(super) fn execute(
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no File infobase"))?;
-    let profile = if config.xml_version_given {
-        Some(match config.legacy_source_version()?.as_str() {
-            "2.20" => BootstrapProfile::Platform83,
-            "2.21" => BootstrapProfile::Platform85,
-            other => bail!(
-                "Для собственного File apply не задан профиль формата {other}: используются 8.3.27 и 8.5.1"
-            ),
-        })
-    } else {
-        None
+    // An XML dialect by itself (or its default) is not a target platform.
+    // Retain the named CLI/settings platform, not the source codec selector.
+    let platform = match common.platform {
+        Some(platform) => Some(platform),
+        None => config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?,
     };
+    let profile = platform
+        .map(|platform| match platform.release() {
+            [8, 3, 27] => Ok(BootstrapProfile::Platform83),
+            [8, 5, 1] => Ok(BootstrapProfile::Platform85),
+            _ => bail!("File apply profile is not represented for {platform}"),
+        })
+        .transpose()?;
     ibcmd_config_apply::file_apply::apply(path, profile)
 }

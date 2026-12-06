@@ -323,6 +323,103 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
 }
 
 #[test]
+fn own_file_first_apply_requires_platform_for_nonempty_stage_even_at_low_compatibility() {
+    // 8.5.1 can store configurations at 8.3.27 compatibility. Compatibility
+    // and XML dialect alone must not identify the target publication profile.
+    for (platform, modern) in [("8.5.1.1529", true), ("8.3.27.2214", false)] {
+        let dir = scratch("named-first-profile");
+        let source = ordinary_first_source(&dir, modern);
+        if modern {
+            let configuration = source.join("Configuration.xml");
+            let xml = fs::read_to_string(&configuration).unwrap();
+            let original = "<CompatibilityMode>Version8_5_1</CompatibilityMode>";
+            let lower = "<CompatibilityMode>Version8_3_27</CompatibilityMode>";
+            assert!(xml.contains(original));
+            fs::write(configuration, xml.replace(original, lower)).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup_path = ibcmd_filedb::backup_file(&db);
+        let backup = fs::read(&backup_path).unwrap();
+        let omitted = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+        ];
+        let mut xml_only = omitted.clone();
+        xml_only.push(if modern {
+            "--source-version=2.21".into()
+        } else {
+            "--source-version=2.20".into()
+        });
+        let settings = dir.join("settings.json");
+        fs::write(
+            &settings,
+            if modern {
+                r#"{"source-version":"2.21"}"#
+            } else {
+                r#"{"source-version":"2.20"}"#
+            },
+        )
+        .unwrap();
+        let mut settings_arg = std::ffi::OsString::from("--settings=");
+        settings_arg.push(&settings);
+        let mut settings_xml_only = omitted.clone();
+        settings_xml_only.push(settings_arg.clone());
+        for arguments in [&omitted, &xml_only, &settings_xml_only] {
+            let result = run_without_platform(arguments);
+            assert!(
+                !result.status.success(),
+                "unnamed target platform was admitted for {platform}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("explicit target platform"),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(fs::read(&backup_path).unwrap(), backup);
+        }
+        let mut named = omitted.clone();
+        if modern {
+            named.push(platform_arg);
+        } else {
+            fs::write(&settings, format!(r#"{{"platform-version":"{platform}"}}"#)).unwrap();
+            named.push(settings_arg);
+        }
+        ok(&run_without_platform(&named));
+        let mut opened = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(opened.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(!opened.config_rows("CONFIG").unwrap().is_empty());
+        drop(opened);
+        let active = fs::read(db.join("1Cv8.1CD")).unwrap();
+        assert_eq!(fs::read(&backup_path).unwrap(), before);
+        ok(&run_without_platform(&omitted));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+        assert_eq!(fs::read(&backup_path).unwrap(), before);
+    }
+}
+
+#[test]
 fn create_import_or_load_and_apply_use_own_file_executor_on_exact_paths() {
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
         let dir = scratch("create-and-apply");

@@ -5,7 +5,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ibcmd_config_apply::snapshot::{ActiveConfiguration, StoredTimestamp, file};
+use ibcmd_config_apply::{
+    restructure::bootstrap::BootstrapProfile,
+    snapshot::{ActiveConfiguration, StoredTimestamp, file},
+};
 use ibcmd_filedb::{ConfigRow, FileDb, Timestamp, open_for_write};
 
 struct Scratch(PathBuf);
@@ -47,6 +50,10 @@ fn staged_tiny() -> Scratch {
         .unwrap();
     empty
 }
+
+// The retained empty/tiny native fixtures were created by 8.5.1.1150,
+// independently of any configuration compatibility mode.
+const FIXTURE_PROFILE: BootstrapProfile = BootstrapProfile::Platform85;
 
 fn refusal_preserves_file(
     scratch: &Scratch,
@@ -96,7 +103,7 @@ fn first_file_apply_refuses_unresolved_cas_even_through_public_plan_executor() {
                     )?;
                     file_apply::apply_plan(session, &source, &plan)
                 } else {
-                    file_apply::apply(&scratch.0, None)
+                    file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
                 }
             });
         }
@@ -133,8 +140,62 @@ fn first_file_apply_refuses_unclassified_empty_registry_definition() {
             }])
             .unwrap();
         refusal_preserves_file(&scratch, "registry layout", || {
-            ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
         });
+    }
+}
+
+#[test]
+fn first_file_apply_refuses_native_fields_with_unclassified_registry_indexes() {
+    use ibcmd_config_apply::{
+        file_apply, portable::plan_first, restructure::bootstrap::BootstrapOptions,
+    };
+    use ibcmd_filedb::{Mutation, TableDefinition};
+    for name in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+    ] {
+        for direct in [false, true] {
+            let scratch = staged_tiny();
+            let session = open_for_write(&scratch.0).unwrap();
+            let table = session.table(name).unwrap();
+            let mut indexes = table.indexes.clone();
+            assert!(
+                !indexes.is_empty(),
+                "retained native registry has no indexes: {name}"
+            );
+            indexes.pop();
+            let definition = TableDefinition {
+                name: name.into(),
+                fields: table.fields.clone(),
+                indexes,
+            };
+            session
+                .mutate(&[Mutation::Define {
+                    definition: &definition,
+                    rows: &[],
+                }])
+                .unwrap();
+            refusal_preserves_file(&scratch, "registry layout", || {
+                if direct {
+                    let mut session = open_for_write(&scratch.0)?;
+                    let source = file::read(&mut session)?;
+                    let plan = plan_first(
+                        &source.configuration,
+                        &BootstrapOptions {
+                            profile: FIXTURE_PROFILE,
+                            ..Default::default()
+                        },
+                        &StoredTimestamp::File(Timestamp::now_utc().0),
+                    )?;
+                    file_apply::apply_plan(session, &source, &plan)
+                } else {
+                    file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+                }
+            });
+        }
     }
 }
 
@@ -189,7 +250,7 @@ fn first_file_apply_refuses_nonempty_registry_and_non_main_schema() {
             }])
             .unwrap();
         refusal_preserves_file(&scratch, "unresolved", || {
-            ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
         });
     }
 }
@@ -293,7 +354,7 @@ fn malformed_first_stage_preserves_file_and_prior_backup() {
         .replace("CONFIGSAVE", &rows)
         .unwrap();
     refusal_preserves_file(&scratch, "version", || {
-        ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
     });
 }
 

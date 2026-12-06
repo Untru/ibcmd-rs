@@ -65,9 +65,12 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
         state.is_first_application(),
         "File first publication requires an empty active configuration; an existing-configuration change is not admitted"
     );
-    let profile = profile
-        .map(Ok)
-        .unwrap_or_else(|| infer_profile(&source.configuration))?;
+    // Compatibility and the stored descriptor tuple are not the target
+    // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
+    // The empty-stage return above is independent of the publication profile.
+    let profile = profile.context(
+        "first File publication requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or a named platform-version in settings); XML source version and configuration compatibility do not identify it",
+    )?;
     let options = BootstrapOptions {
         profile,
         ..BootstrapOptions::default()
@@ -75,45 +78,6 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = plan_first(&source.configuration, &options, &now)?;
     apply_plan(session, &source, &plan)
-}
-
-fn logical(rows: &[StoredRow], name: &str) -> Option<Vec<u8>> {
-    let mut parts: Vec<_> = rows
-        .iter()
-        .filter(|row| row.name.eq_ignore_ascii_case(name))
-        .collect();
-    if parts.is_empty() {
-        return None;
-    }
-    parts.sort_by_key(|row| row.part);
-    Some(
-        parts
-            .into_iter()
-            .flat_map(|row| row.bytes.iter().copied())
-            .collect(),
-    )
-}
-
-/// Match the repository's unnamed-export default: compatibility chooses the
-/// 8.3.27 or 8.5 source family unless a CLI/settings profile already names it.
-fn infer_profile(snapshot: &ConfigurationSnapshot) -> Result<BootstrapProfile> {
-    use crate::restructure::plan::{configuration_uuid, row_bytes};
-    use ibcmd_metadata_model::metadata_model::{
-        brace::parse_row, root::export::configuration_service_facts,
-    };
-    let root = logical(&snapshot.staged, "root")
-        .or_else(|| logical(&snapshot.active, "root"))
-        .context("configuration has no root")?;
-    let uuid = configuration_uuid(&root)?;
-    let descriptor = logical(&snapshot.staged, &uuid)
-        .or_else(|| logical(&snapshot.active, &uuid))
-        .context("configuration has no root descriptor")?;
-    let facts = configuration_service_facts(&parse_row(&row_bytes(&descriptor))?)?;
-    Ok(if facts.compatibility >= 80500 {
-        BootstrapProfile::Platform85
-    } else {
-        BootstrapProfile::Platform83
-    })
 }
 
 /// The backend consumes a shared semantic plan; it does not manufacture schema

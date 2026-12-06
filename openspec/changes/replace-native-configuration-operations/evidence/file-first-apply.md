@@ -163,3 +163,57 @@ The current evidence does not establish complete native platform reopen or
 byte-identical schema/service parity on either platform, Linux execution,
 other metadata families, existing-configuration changes or full integrated
 CI. These remain separate acceptance work.
+
+## Independent review follow-up
+
+Base of this follow-up: `c9a2040e3e47fb1a9fccd7de740503e5afcad45e`.
+Two failing-first controls reproduced the review findings before editing
+production code:
+
+- `cargo test --locked --offline -p ibcmd-config-apply --test file_snapshot first_file_apply_refuses_native_fields_with_unclassified_registry_indexes -- --test-threads=1`
+  failed (0 passed, 1 failed): the executor returned a successful
+  `FileApplyReport` for an empty registry with all correct native fields but
+  the retained index removed.
+- `cargo test --locked --offline -p ibcmd-rs --test integration file_infobase::own_file_first_apply_requires_platform_for_nonempty_stage_even_at_low_compatibility --no-default-features -- --test-threads=1`
+  failed (0 passed, 1 failed): create/import succeeded, then the
+  unnamed first apply was admitted for 8.5.1.1529 at 8.3.27 compatibility.
+  Only the source's main CompatibilityMode was changed; normal import
+  verification remained enabled.
+
+The independently retained 8.5.1.1150 `empty.1CD.gz` native File description
+has the exact ID reference indexes for the two ExtensionsInfo registries
+and both ordered indexes for each ExtensionsRestruct registry, with the
+fields, prefix lengths and uniqueness represented by the independently
+retained 8.3.27 creation schema and the File renderer. Admission now compares
+both complete fields and complete index definitions before reading records.
+The negative regression removes a real index from each of the four empty
+registries and exercises both the high-level and public plan executor;
+all eight refusals retain the source and its prior backup bytes.
+
+The shared root codec evidence explicitly distinguishes compatibility,
+stored tuple shape and platform. 8.5 reads 8.3 tuples and can produce a
+76 tuple at compatibility 8.3.27; `version` follows compatibility rather
+than target engine. No engine profile is inferred from those properties
+or from opaque instance-owned Params. A nonempty first stage requires
+`--platform` naming 8.3.27/8.5.1 or an explicit `platform-version` in
+settings. Source XML version alone, including settings XML version, does
+not identify the target. Combined creation continues to use the actual
+created profile; a checked empty stage needs no publication profile.
+
+Final scoped Windows verification:
+
+- `cargo test --locked --offline -p ibcmd-config-apply --test file_snapshot -- --test-threads=1`:
+  16 passed, 0 failed, 0 ignored.
+- `cargo test --locked --offline -p ibcmd-rs --test integration file_infobase:: --no-default-features -- --test-threads=1`:
+  26 passed, 0 failed, 0 ignored. This includes real own CLI create/import
+  on both supported platform profiles, with 8.5.1 kept at 8.3.27 compatibility,
+  rejection of both omitted and XML-only (CLI/settings) target selection
+  before file/backup replacement, admitted publication with explicit
+  CLI/settings target, and unnamed read-only repeat preserving exact
+  database and backup. Existing combined create/import and create/load
+  with apply continue to pass on both profiles with PATH empty.
+- The original physical-adapter baseline is unchanged; formatting, policy,
+  strict OpenSpec and Git whitespace checks pass.
+
+No new dependency or external platform executable was used. These are
+own-File publication results, not new native File parity measurements.

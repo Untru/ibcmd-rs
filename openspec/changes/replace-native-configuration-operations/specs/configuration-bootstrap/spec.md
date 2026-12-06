@@ -75,15 +75,24 @@ and the complete pre-publication backup, without invoking the platform.
 
 - **GIVEN** an empty active configuration and a complete admitted Language,
   CommonModule, simple Catalog and Document stage
-- **WHEN** `infobase config apply` runs with the File path
+- **WHEN** `infobase config apply` runs with the File path and a named
+  supported target platform
 - **THEN** active configuration, service state and empty application tables
   verify, the stage is consumed, and the pre-publication file is the backup
 - **AND** repeating apply with no stage changes neither file nor backup
 
+#### Scenario: Ambiguous first-publication target profile
+
+- **GIVEN** a nonempty first stage, including an 8.5.1 target with a
+  configuration kept in 8.3.27 compatibility
+- **WHEN** the target platform is omitted or only a source XML dialect is named
+- **THEN** publication is refused without replacing the file or backup
+- **AND** a checked no-op with an empty stage does not require a publication profile
+
 #### Scenario: Unclassified extension state or existing change
 
 - **WHEN** a first-file stage has unresolved extension/CAS rows, unclassified
-  registry layouts, a non-main schema generation, a changed preimage, or
+  registry field or index definitions, a non-main schema generation, a changed preimage, or
   conflicting application table names
 - **THEN** publication is refused without replacing the source or backup
 - **AND** an existing-configuration change or a forced dynamic operation is

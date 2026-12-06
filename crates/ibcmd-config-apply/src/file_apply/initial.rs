@@ -56,7 +56,7 @@ pub(super) fn require_environment(
                 .table(&native_name)
                 .with_context(|| format!("first File publication lacks {native_name}"))?;
             ensure!(
-                actual.fields == definition.fields,
+                actual.fields == definition.fields && actual.indexes == definition.indexes,
                 "first File publication has an unsupported {native_name} registry layout"
             );
             ensure!(
