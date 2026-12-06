@@ -68,6 +68,10 @@ fn stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, false, None)
 }
 
+pub(crate) fn repair_stage(is85: bool) -> ConfigurationSnapshot {
+    stage_profile_with_objects(is85, false, false, None, true)
+}
+
 pub(super) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, true, false, None)
 }
@@ -81,6 +85,16 @@ fn stage_profile_with_cohort(
     enums: bool,
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
+) -> ConfigurationSnapshot {
+    stage_profile_with_objects(is85, enums, constants, accumulation, false)
+}
+
+fn stage_profile_with_objects(
+    is85: bool,
+    enums: bool,
+    constants: bool,
+    accumulation: Option<accumulation_register_source::Case>,
+    repair: bool,
 ) -> ConfigurationSnapshot {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -120,6 +134,23 @@ fn stage_profile_with_cohort(
             case,
         );
         files[0].1 = Arc::new(config.clone());
+    }
+    if repair {
+        config = String::from_utf8(config).unwrap().replace(
+            "</ChildObjects>",
+            "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
+        ).into_bytes();
+        files[0].1 = Arc::new(config.clone());
+        let coverage = fixtures.join("../1c-fixtures/coverage");
+        for (family, folder) in [("Catalogs", "catalogs"), ("Documents", "documents")] {
+            let native = if is85 {
+                coverage.join("8.5.1.1529/combined")
+            } else {
+                coverage.join("8.3.27.2342").join(folder)
+            };
+            let relative = format!("{family}/CovTemplate.xml");
+            files.push((source.join(&relative), Arc::new(std::fs::read(native.join("native").join(relative)).unwrap())));
+        }
     }
     let context =
         DescriptorContext::with_files(&source, if is85 { "2.21" } else { "2.20" }, &files).unwrap();

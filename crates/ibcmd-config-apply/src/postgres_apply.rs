@@ -5,6 +5,8 @@ mod catalog;
 mod context;
 mod physical;
 mod recovery;
+#[cfg(test)]
+mod repair;
 mod selected_stage;
 pub use selected_stage::stage_selected;
 

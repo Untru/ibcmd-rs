@@ -38,6 +38,13 @@ refuse before any write.
 - **WHEN** repair is requested
 - **THEN** repair SHALL refuse without changing the preimage or its prior backup.
 
+#### Scenario: Early PostgreSQL first publication with empty pending relations
+
+- **GIVEN** an explicit supported platform, the exact measured empty core schema and name book, complete physical first copies, only the represented prospective mobile record, and the exact empty declared initial tables
+- **WHEN** repair is requested before any old-relation removal
+- **THEN** a single held transaction SHALL remove only the independently proven pending relations and reset the idle schema markers, retaining every other physical row and relation
+- **AND** own first apply SHALL prove the retained stage and core under the same publication locks before resuming, and repair after completion SHALL be a no-op.
+
 Settled SQL no-op support SHALL certify the held complete core storage and
 transaction completion. This bounded slice does not claim interrupted
 SQL publication recovery, populated native seed handling, later File phases
