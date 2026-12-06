@@ -350,6 +350,12 @@ pub fn infobase_help(program: &str) -> String {
                 Config и схему; пустая стадия не записывается. Незавершённые
                 операции, расширения и управляемые/удалённые режимы отклоняются.
 
+            repair [--commit|--rollback] [--fix-metadata]
+                Восстановление измеренного прерванного первого применения File:
+                удаляются только доказанные пустые таблицы NG, сохраняется стадия.
+                В SQL пока только проверенный неизменяющийся settled-режим.
+                Другие прерванные состояния и расширения отклоняются.
+
             generation-id
                 Идентификатор эффективного поколения основной конфигурации
                 File/PostgreSQL/MSSQL: 40 шестнадцатеричных символов.
@@ -456,7 +462,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id, config data-separation list
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config repair, config generation-id, config data-separation list
 
 Привязка RAS для import/apply --extension:
 

@@ -86,6 +86,9 @@ pub enum Opt {
     Dynamic,
     SessionTerminate,
     SessionTerminateMessage,
+    Commit,
+    Rollback,
+    FixMetadata,
     // ibcmd-rs's own (no native spelling)
     Report,
     Platform,
@@ -265,6 +268,13 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 
+const REPAIR_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Commit, &["commit"], None),
+    flag(Opt::Rollback, &["rollback"], None),
+    flag(Opt::FixMetadata, &["fix-metadata"], None),
+];
+
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
     flag(Opt::Force, &["force"], Some('F')),
@@ -304,6 +314,8 @@ pub enum NodeKind {
     Load,
     /// `infobase config reset`.
     Reset,
+    /// `infobase config repair`.
+    Repair,
     /// `infobase config generation-id`.
     GenerationId,
     /// `infobase config data-separation list` (declared metadata only).
@@ -386,10 +398,13 @@ pub static INFOBASE: Node = Node {
                     options: LOAD_OPTIONS,
                     children: &[],
                 },
-                unsupported(
-                    "repair",
-                    "Восстановление конфигурации после незавершенной операции",
-                ),
+                Node {
+                    name: "repair",
+                    summary: "Восстановление конфигурации после незавершенной операции",
+                    kind: NodeKind::Repair,
+                    options: REPAIR_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "export",
                     summary: "Экспорт конфигурации в XML",
@@ -776,6 +791,7 @@ pub enum Invocation {
     Save(SaveRequest),
     Load(LoadRequest),
     Reset(Common),
+    Repair(Common),
     GenerationId(Common),
     DataSeparationList(Common),
 }
@@ -1061,6 +1077,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Save
         | NodeKind::Load
         | NodeKind::Reset
+        | NodeKind::Repair
         | NodeKind::GenerationId
         | NodeKind::DataSeparationList => {}
     }
@@ -1087,6 +1104,18 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Reset {
         return parse_reset(&scan);
+    }
+    if node.kind == NodeKind::Repair {
+        let common = local_main_read(&scan)?;
+        if scan.has(Opt::Commit) && scan.has(Opt::Rollback) {
+            return Err(Refusal::Conflict {
+                first: "commit".into(),
+                second: "rollback".into(),
+            });
+        }
+        // All six valid flag combinations have the same measured outcome
+        // within the admitted repair states. Later states refuse, not guess.
+        return Ok(Invocation::Repair(common));
     }
     if node.kind == NodeKind::GenerationId {
         return local_main_read(&scan).map(Invocation::GenerationId);
@@ -2547,6 +2576,7 @@ mod tests {
                 }
                 NodeKind::ExportStatus | NodeKind::ExportObjects => assert!(result.is_err()),
                 NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
+                NodeKind::Repair => assert!(matches!(result, Ok(Invocation::Repair(_)))),
                 NodeKind::GenerationId => {
                     assert!(matches!(result, Ok(Invocation::GenerationId(_))))
                 }
@@ -2730,6 +2760,45 @@ mod tests {
             parse(&["config", "export", "objects", "-r", "Catalog.A"]),
             Err(Refusal::MissingValue("out".to_string()))
         );
+    }
+
+    #[test]
+    fn repair_modes_are_measured_and_remote_or_managed_selectors_refuse() {
+        for mode in [
+            &[][..],
+            &["--commit"][..],
+            &["--rollback"][..],
+            &["--fix-metadata"][..],
+            &["--commit", "--fix-metadata"][..],
+            &["--rollback", "--fix-metadata"][..],
+        ] {
+            let mut args = vec!["config", "repair", "--db-path=local"];
+            args.extend(mode.iter().copied());
+            assert!(matches!(parse(&args), Ok(Invocation::Repair(_))));
+        }
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
+                "--db-path=local",
+                "--commit",
+                "--rollback"
+            ]),
+            Err(Refusal::Conflict { .. })
+        ));
+        for unsupported in [
+            "--force",
+            "--extension=E",
+            "--user=u",
+            "--password=p",
+            "--remote=http://localhost",
+            "--sqlcmd=unused",
+        ] {
+            assert!(
+                parse(&["config", "repair", "--db-path=local", unsupported]).is_err(),
+                "{unsupported}"
+            );
+        }
     }
 
     #[test]

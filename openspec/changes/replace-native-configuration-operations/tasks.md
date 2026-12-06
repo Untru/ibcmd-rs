@@ -97,6 +97,10 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7h (#881). Stage selected existing module files on File and PostgreSQL
   without full-tree reconstruction, preserving unselected rows; complete
   other selected-owner families and live SQL acceptance separately.
+- [ ] 7j (#884). Recover measured interrupted publication states; verify
+  exact stage, schema and pending physical preimages. The empty-pending
+  first File and settled-only SQL subroutes do not complete interrupted SQL,
+  populated File generations or later-phase acceptance.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

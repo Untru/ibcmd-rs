@@ -8,6 +8,9 @@ pub const KIND: &str = "ExternalDataSource";
 pub const COLLECTION: &str = "ExternalDataSources";
 /// Declared root-reference prefix; descriptor identity still needs validation.
 pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
+/// Prospective Files records measured during native first publication.
+pub const FILE_OWNER_PREFIX: &str = "EDB_";
+pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
 pub const OUTER_ARITY: usize = 6;
 pub const BODY_ARITY: usize = 10;
 pub const RECORD_CODE: &str = "2";

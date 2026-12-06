@@ -33,6 +33,18 @@ impl FileSnapshot {
         );
         Ok(())
     }
+
+    /// Plan from a proved first-generation projection without changing the
+    /// descriptor identity of the interrupted physical source.
+    pub(crate) fn project(&self, configuration: ConfigurationSnapshot) -> Result<Self> {
+        configuration.validate()?;
+        let configuration_fingerprint = configuration.fingerprint()?;
+        Ok(Self {
+            configuration,
+            configuration_fingerprint,
+            source_identity: self.source_identity.clone(),
+        })
+    }
 }
 
 fn stored(row: ConfigRow) -> StoredRow {

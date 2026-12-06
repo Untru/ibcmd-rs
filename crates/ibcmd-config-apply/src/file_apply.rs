@@ -1,6 +1,7 @@
 //! Configuration publication in a closed File base, without platform executables.
 
 mod initial;
+mod repair;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -52,7 +53,8 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
 /// Plan from the same physical descriptor that will publish the result.
 pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let source = file::read(&mut session)?;
+    let raw = file::read_physical(&mut session)?;
+    let (source, pending_mobile) = repair::resume(&mut session, raw)?;
     let state = source.configuration.validate()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
@@ -80,7 +82,17 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
         let context = read_change_context(&mut session, &source, profile)?;
         plan_change(&source.configuration, &context, &now)?
     };
+    if let Some(mobile) = pending_mobile {
+        repair::require_fresh_mobile(&plan, mobile)?;
+    }
     apply_plan(session, &source, &plan)
+}
+
+pub fn repair_first(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+) -> Result<crate::config_repair::Report> {
+    repair::repair(path, profile)
 }
 
 /// Read real registration and extension-state facts through the same locked

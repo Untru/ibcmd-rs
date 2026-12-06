@@ -48,6 +48,34 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// Repair for the genuinely settled SQL state only. The complete actual
+/// catalog is locked before reading the source, and the normal transaction
+/// owner must confirm both the retained preimage and successful completion.
+pub(crate) fn repair_settled(client: &PgClient) -> Result<crate::config_repair::Report> {
+    client.with_session(|connection| {
+        let discovered = physical::relations(connection)?;
+        let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
+        let transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
+        crate::config_repair::require_settled_sql(transaction.snapshot())?;
+        ensure!(
+            !discovered.iter().any(|name| name
+                .to_ascii_uppercase()
+                .ends_with(ibcmd_restructure_engine::restructure::storage::NEW_GENERATION_SUFFIX)),
+            "repair refuses unclassified pending PostgreSQL relation"
+        );
+        transaction.commit(|connection, source| {
+            ensure!(
+                &read(connection)? == source,
+                "repair changed the retained PostgreSQL snapshot"
+            );
+            Ok(())
+        })?;
+        Ok(crate::config_repair::Report::noop(
+            "postgres-own-settled-repair",
+        ))
+    })
+}
+
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing

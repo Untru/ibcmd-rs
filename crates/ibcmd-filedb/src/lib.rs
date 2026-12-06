@@ -63,6 +63,21 @@ pub const DATA_FILE: &str = "1Cv8.1CD";
 pub const BACKUP_SUFFIX: &str = ".ibcmd-rs.bak";
 const WORK_SUFFIX: &str = ".ibcmd-rs.tmp";
 
+/// Inspect only physical table definitions from an independent complete
+/// in-memory File seed. No file identity, records or mutation handle escape.
+pub fn catalog_from_image(image: Vec<u8>) -> Result<Vec<TableDefinition>> {
+    let mut pager = Pager::new(std::io::Cursor::new(image))?;
+    let (_, tables) = descr::read_tables(&mut pager)?;
+    Ok(tables
+        .into_values()
+        .map(|table| TableDefinition {
+            name: table.name,
+            fields: table.fields,
+            indexes: table.indexes,
+        })
+        .collect())
+}
+
 /// The tables a write may replace.
 pub const CONFIG_TABLES: [&str; 6] = [
     "CONFIG",
