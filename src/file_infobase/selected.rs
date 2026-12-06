@@ -328,8 +328,10 @@ fn plan_stage(
     // The descriptor case above rejects any deletion of a stored role.
     let mut rows = super::stage_rows(&delta, &[])?;
     rows.retain(|row| row.file_name != "deleted");
+    let expected_stage = super::stage_identity(&rows)?;
     Ok(Stage {
         rows,
+        expected_stage,
         base_free: false,
         reason: "selected existing ordinary metadata roles".into(),
         target_rows: names.len(),
