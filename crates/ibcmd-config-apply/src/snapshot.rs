@@ -131,6 +131,10 @@ fn group_rows<'a>(table: &str, rows: &'a [StoredRow]) -> Result<RowGroups<'a>> {
     Ok(groups)
 }
 
+pub(crate) fn validate_parts(table: &str, rows: &[StoredRow]) -> Result<()> {
+    group_rows(table, rows).map(|_| ())
+}
+
 fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     groups.get(name).map(|parts| {
         parts

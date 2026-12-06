@@ -237,30 +237,39 @@ fn load_cf_with_check(
         .as_deref()
         .ok_or_else(|| anyhow!("no file infobase"))?;
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
-    let stage = plan_cf_stage(
-        session
-            .config_rows("CONFIG")
-            .map_err(|err| anyhow!("{err}"))?,
-        input,
-    )?;
+    let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
+    let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
+    source.require_current(&session)?;
     check()?;
     // The writer checks once before work and once after the verified
     // private generation, before it publishes either image or backup.
     let mut rejected = None;
-    let result = session.replace_checked("CONFIGSAVE", &stage.rows, || match check() {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let message = error.to_string();
-            rejected = Some(error);
-            Err(ibcmd_filedb::Error::Refused(message))
-        }
-    });
+    let result = session.mutate_at_snapshot_guarded(
+        source.source_identity(),
+        &[ibcmd_filedb::Mutation::Config {
+            table: "CONFIGSAVE",
+            rows: &stage.rows,
+        }],
+        |_| match check() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                rejected = Some(error);
+                Err(ibcmd_filedb::Error::Refused(message))
+            }
+        },
+    );
     if let Some(error) = rejected {
         return Err(error.context("CF File publication refused"));
     }
-    let written = result
+    let mut written = result
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
+    ensure!(
+        written.len() == 1,
+        "CF File publication returned unexpected mutation reports"
+    );
+    let written = written.remove(0);
     Ok(stage.load_report(
         config,
         input,
@@ -274,21 +283,23 @@ fn load_cf_with_check(
 /// unchanged except for the measured ordinary archive versions conversion,
 /// then `deleted` naming what the target stores and the file
 /// does not. The file replaces the whole main configuration.
-pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
+pub(crate) fn plan_cf_stage_from_snapshot(
+    active: &[ibcmd_config_apply::snapshot::StoredRow],
+    input: &Path,
+) -> Result<Stage> {
     let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
         .into_iter()
         .map(|row| (row.file_name, row.blob))
         .collect::<BTreeMap<_, _>>();
-    Ok(plan_cf_stage_entries(config_rows, entries)?.0)
+    Ok(plan_cf_stage_entries(active, entries)?.0)
 }
 
 pub(crate) fn plan_cf_stage_entries(
-    config_rows: Vec<ConfigRow>,
+    active: &[ibcmd_config_apply::snapshot::StoredRow],
     entries: BTreeMap<String, Vec<u8>>,
 ) -> Result<(Stage, usize)> {
-    let target = crate::mssql_dump::file_infobase_config(config_rows)?;
-    let deleted = target
-        .stored_names
+    let stored_names = ibcmd_config_apply::config_reset::ordinary_active_inventory(active)?;
+    let deleted = stored_names
         .iter()
         .filter(|name| !entries.contains_key(*name))
         .cloned()
@@ -303,37 +314,11 @@ pub(crate) fn plan_cf_stage_entries(
                 "the .cf replaces the main configuration ({} elements)",
                 entries.len()
             ),
-            target_rows: target.stored_names.len(),
+            target_rows: stored_names.len(),
             verification: None,
         },
         deleted.len(),
     ))
-}
-
-/// SQL snapshot rows are already bound to their exact physical fingerprint;
-/// the common stage planner reads only names and logical content.
-pub(crate) fn planning_config_rows(
-    rows: &[ibcmd_config_apply::snapshot::StoredRow],
-) -> Result<Vec<ConfigRow>> {
-    let now = Timestamp::now_utc();
-    let mut output = Vec::new();
-    output.try_reserve_exact(rows.len())?;
-    for row in rows {
-        crate::cancel::check()?;
-        let mut binary = Vec::new();
-        binary.try_reserve_exact(row.bytes.len())?;
-        binary.extend_from_slice(&row.bytes);
-        output.push(ConfigRow {
-            file_name: row.name.clone(),
-            part_no: row.part,
-            creation: now,
-            modified: now,
-            attributes: row.attributes,
-            data_size: row.data_size,
-            binary,
-        });
-    }
-    Ok(output)
 }
 
 /// Verify only the planned CONFIGSAVE mutation on the held SQL connection;

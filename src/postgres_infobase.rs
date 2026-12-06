@@ -12,6 +12,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_config_apply::snapshot::{StoredTimestamp, postgres as snapshot};
 use ibcmd_filedb::{ConfigRow, Timestamp};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cli::InfobaseConfigImportArgs;
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport};
@@ -72,13 +73,17 @@ fn load_cf_with_check(
         .ok_or_else(|| anyhow!("no PostgreSQL database"))?;
     let database = target.database.clone();
     PgClient::new(target).with_session(|connection| {
-        let tx = snapshot::LockedSnapshot::begin(connection)?;
-        let stage = crate::file_infobase::plan_cf_stage(
-            crate::file_infobase::planning_config_rows(&tx.snapshot().active)?,
-            input,
-        )?;
+        let identities = core_identities(connection)?;
+        let mut tx = snapshot::LockedSnapshot::begin(connection)?;
+        ensure!(
+            core_identities(tx.connection())? == identities,
+            "PostgreSQL CF core relation identities changed"
+        );
+        ibcmd_config_apply::config_reset::require_ordinary_stage_context(tx.snapshot())?;
+        let stage =
+            crate::file_infobase::plan_cf_stage_from_snapshot(&tx.snapshot().active, input)?;
         check()?;
-        let before = write_stage(tx, &stage.rows, check)
+        let before = write_stage(tx, &stage.rows, &identities, check)
             .with_context(|| format!("не удалось записать configsave базы {}", database))?;
         let after = stage.rows.len();
         Ok(stage.load_report(
@@ -89,6 +94,60 @@ fn load_cf_with_check(
             None,
         ))
     })
+}
+
+/// Pre-admit ordinary local physical tables before name-based locks, then
+/// compare OIDs under the held snapshot and again before publication.
+fn core_identities(connection: &mut PgConnection) -> Result<BTreeMap<String, u32>> {
+    const CORE: [&str; 6] = [
+        "config",
+        "configsave",
+        "dbschema",
+        "files",
+        "params",
+        "schemastorage",
+    ];
+    let names = CORE.join("','");
+    let query = format!(
+        "SELECT c.relname::pg_catalog.text, c.oid::pg_catalog.text, (c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('{names}') ORDER BY c.relname"
+    );
+    let state = connection
+        .transaction_status()
+        .context("CF catalog session undrained")?;
+    ensure!(
+        matches!(
+            state,
+            TransactionStatus::Idle | TransactionStatus::InTransaction
+        ),
+        "CF catalog session failed"
+    );
+    let marker = connection.transaction_marker();
+    let mut identities = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let (_, tag) = query_on_with_tag(connection, &query, &[], &mut |mut row| {
+        ensure!(
+            row.values.len() == 3 && row.i64(2)? == 1,
+            "nonordinary PostgreSQL CF core relation"
+        );
+        let name = row.take_text(0)?;
+        let oid = row.take_text(1)?.parse::<u32>()?;
+        ensure!(
+            oid != 0
+                && CORE.contains(&name.as_str())
+                && seen.insert(oid)
+                && identities.insert(name, oid).is_none(),
+            "invalid PostgreSQL CF relation identity"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        identities.len() == CORE.len()
+            && tag.as_deref() == Some("SELECT 6")
+            && connection.transaction_status() == Some(state)
+            && connection.transaction_marker() == marker,
+        "incomplete PostgreSQL CF relation census"
+    );
+    Ok(identities)
 }
 
 /// Hold the configuration generation stable until its replacement stage commits.
@@ -262,6 +321,7 @@ fn stage_params(row: &ConfigRow) -> [Result<SqlParam<'_>>; 5] {
 fn write_stage(
     mut tx: snapshot::LockedSnapshot<'_>,
     rows: &[ConfigRow],
+    identities: &BTreeMap<String, u32>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<usize> {
     let before = tx.snapshot().staged.len();
@@ -356,6 +416,10 @@ fn write_stage(
         let after = snapshot::read(connection)?;
         crate::file_infobase::verify_cf_stage_postimage(before, &after, rows, &timestamp)?;
         require_insert_layout(connection, marker)?;
+        ensure!(
+            core_identities(connection)? == *identities,
+            "PostgreSQL CF core relation identities changed"
+        );
         check()
     })?;
     Ok(before)

@@ -35,6 +35,10 @@ enum Case {
     CancelFallback,
     BadCommit,
     Layout,
+    NonordinaryRelation,
+    ChangedIdentity,
+    DynamicParams,
+    UnsettledSchema,
 }
 fn frame(socket: &mut TcpStream, tag: u8, body: &[u8]) {
     socket.write_all(&[tag]).unwrap();
@@ -160,6 +164,7 @@ fn serve(
     let mut stage = old.clone();
     let mut copied = Vec::new();
     let mut deleted = false;
+    let mut admission_reads = 0;
     let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/file-infobase/tiny.cf");
     let mut active = crate::mssql::cf_load_stage::cf_load_rows(&input)
@@ -292,6 +297,30 @@ fn serve(
         }
         let (oids, rows): (&[u32], Vec<Vec<String>>) = if sql.contains("current_setting") {
             (&[25], vec![vec!["63".into()]])
+        } else if sql.contains("c.oid::pg_catalog.text") {
+            admission_reads += 1;
+            (
+                &[25, 25, 16],
+                CORE.iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        vec![
+                            (*name).into(),
+                            (i + 1
+                                + usize::from(
+                                    case == Case::ChangedIdentity && admission_reads > 1,
+                                ))
+                            .to_string(),
+                            if case == Case::NonordinaryRelation && i == 0 {
+                                "f"
+                            } else {
+                                "t"
+                            }
+                            .into(),
+                        ]
+                    })
+                    .collect(),
+            )
         } else if sql.contains("WITH expected(num, name, ns, ty, rendered)") {
             (
                 &[16],
@@ -329,7 +358,12 @@ fn serve(
                 &[23, 23, 17, 17, 17],
                 vec![vec![
                     "0".into(),
-                    "100".into(),
+                    if case == Case::UnsettledSchema {
+                        "101"
+                    } else {
+                        "100"
+                    }
+                    .into(),
                     binary(schema),
                     binary(schema),
                     binary(schema),
@@ -347,7 +381,11 @@ fn serve(
                 result
             } else if sql.contains("FROM public.params ") {
                 vec![values(
-                    "retained-param",
+                    if case == Case::DynamicParams {
+                        "DynamicallyUpdated"
+                    } else {
+                        "retained-param"
+                    },
                     "{ordinary}",
                     if deleted && case == Case::Drift {
                         "1"
@@ -427,8 +465,16 @@ fn actual_cf_load_locks_and_replaces_with_exact_copy_or_parameterized_insert() {
         assert_eq!(report.format, "cf");
         assert_ne!(old, durable);
         assert_eq!(log.last().unwrap(), "COMMIT");
-        assert!(log[1].starts_with("BEGIN"));
-        assert!(log[2].starts_with("LOCK TABLE"));
+        let first = log
+            .iter()
+            .position(|q| q.contains("c.oid::pg_catalog.text"))
+            .unwrap();
+        let begin = log.iter().position(|q| q.starts_with("BEGIN")).unwrap();
+        let lock = log
+            .iter()
+            .position(|q| q.starts_with("LOCK TABLE"))
+            .unwrap();
+        assert!(first < begin && begin < lock);
         assert_eq!(
             log.iter().any(|sql| sql.starts_with("COPY ")),
             case == Case::Copy
@@ -502,4 +548,25 @@ fn fallback_uses_raw_typed_parameters_even_for_quoted_name_and_binary_bytes() {
     assert!(matches!(params[3],SqlParam::Binary(bytes) if bytes==[0,0xab]));
     row.part_no = u32::MAX;
     assert!(stage_params(&row)[4].is_err());
+}
+
+#[test]
+fn cf_stage_preflight_refuses_nonordinary_or_replaced_relations() {
+    for case in [
+        Case::NonordinaryRelation,
+        Case::ChangedIdentity,
+        Case::DynamicParams,
+        Case::UnsettledSchema,
+    ] {
+        let (result, log, old, durable) = run(case);
+        assert!(result.is_err(), "{case:?} unexpectedly published");
+        assert_eq!(old, durable);
+        assert!(!log.iter().any(|q| q.starts_with("DELETE FROM")));
+        if case == Case::NonordinaryRelation {
+            assert!(
+                !log.iter()
+                    .any(|q| q.starts_with("LOCK TABLE") || q.contains("FROM public.config "))
+            );
+        }
+    }
 }

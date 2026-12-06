@@ -11,7 +11,10 @@ use ibcmd_restructure::{
     },
     service_cache::configuration_rows as service,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use crate::{
     mssql_config_apply::sqlgen::UNFINISHED_NAMES,
@@ -227,14 +230,7 @@ pub fn admit(source: &ConfigurationSnapshot) -> Result<usize> {
     source
         .fingerprint()
         .context("reset refuses incomplete physical configuration preimage")?;
-    source.validate_schema()?;
-    ensure!(
-        !source
-            .params
-            .iter()
-            .any(|row| is_dynamic(&row.name.to_ascii_lowercase())),
-        "reset refuses unresolved dynamic configuration service state"
-    );
+    require_ordinary_stage_context(source)?;
     let active = RowSet::checked("Config", &source.active, false)?;
     let stage = RowSet::checked("ConfigSave", &source.staged, true)?;
     if !active.rows.is_empty() {
@@ -246,6 +242,38 @@ pub fn admit(source: &ConfigurationSnapshot) -> Result<usize> {
     }
     crate::cancel::check()?;
     Ok(source.staged.len())
+}
+
+/// A complete ordinary ConfigSave replacement must not race an unfinished
+/// schema publication or unresolved dynamic configuration generation in
+/// Params. This checks existing state only; it does not generate it.
+pub fn require_ordinary_stage_context(source: &ConfigurationSnapshot) -> Result<()> {
+    source.validate_schema()?;
+    ensure!(
+        !source
+            .params
+            .iter()
+            .any(|row| is_dynamic(&row.name.to_ascii_lowercase())),
+        "ordinary stage operation refuses unresolved dynamic configuration service state"
+    );
+    Ok(())
+}
+
+/// Ordinary replacement (CF load) needs the complete physical active roster,
+/// not just the logical export of rows visible through an overlay. Reuse the
+/// native database counted-prefix parser and its full owner/inventory proof;
+/// unfinished and dynamic rows cannot become ordinary planned removals.
+pub fn ordinary_active_inventory(rows: &[StoredRow]) -> Result<BTreeSet<String>> {
+    snapshot::validate_parts("Config", rows)?;
+    let active = RowSet::checked("Config", rows, false)?;
+    if !active.rows.is_empty() {
+        inventory(&active.versions()?, &active, None)?;
+    }
+    Ok(active
+        .rows
+        .values()
+        .map(|parts| parts[&0].name.clone())
+        .collect())
 }
 
 /// File publication is bound to the entire locked descriptor and uses the

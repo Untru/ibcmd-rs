@@ -24,8 +24,8 @@ removal list via the existing backend-specific staging path.
 
 Existing File private-generation replacement and PostgreSQL transaction
 staging only consume a successfully prepared row set. MSSQL similarly
-completes archive intake before writing its bulk stage. Keep the strict normal
-database versions parser unchanged. Do not synthesize service caches or
+completes archive intake before writing its bulk stage. Keep the strict own
+generated database versions parser unchanged. Do not synthesize service caches or
 admit new first-publication or extension states in this load increment.
 
 An ordinary archive may carry the canonical archived `deleted` removal
@@ -47,6 +47,21 @@ check only measured ordinary target layout, verify all actual prepared and
 retained records, then check cancellation before the explicit COMMIT. An
 unsupported client cannot execute any of that work. Script-only extraction
 retains its separate bounded renderer/artefact contract.
+
+Before name-based SQL locks or metadata reads, admit the six ordinary local
+core table identities, including complete unfiltered row visibility. Compare
+these identities under locks and before publication. MSSQL's source read
+uses a dedicated held transaction and the subsequent writing transaction
+rebinds the same IDs and complete physical preimage; PostgreSQL compares
+catalog OIDs against the held snapshot. Refuse a nonordinary or replaced
+relation rather than querying/publishing against an unrecognized storage
+layout. The ordinary active roster uses the existing measured native
+database counted-prefix parser (distinct from the generated strict archive
+conversion) and complete physical/service owner proof shared with reset.
+Unfinished, unlisted or dynamic active content cannot become `deleted`.
+Preserve settled schema and reject unresolved dynamic Params or unfinished
+schema generation; File checks the same physical context on the same locked
+descriptor. No service state is synthesized to make admission pass.
 
 The existing native measurements are historical evidence; re-run only
 small retained and synthetic fixtures with the candidate and no platform

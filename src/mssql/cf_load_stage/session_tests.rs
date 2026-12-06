@@ -21,6 +21,11 @@ enum Case {
     Cancel,
     Layout,
     Incomplete,
+    NonordinaryRelation,
+    ChangedIdentity,
+    ActiveAlias,
+    DynamicParams,
+    UnsettledSchema,
 }
 fn stored(name: &str, bytes: &[u8]) -> StoredRow {
     let clock = StoredTimestamp::SqlServer(CLOCK.into());
@@ -92,6 +97,12 @@ fn read(
     query: &str,
     each: &mut dyn FnMut(SqlRow) -> Result<()>,
 ) -> Result<()> {
+    if query == CORE_OBJECT_SELECT {
+        for (i, name) in CORE_TABLES.iter().enumerate() {
+            each(sqlrow(vec![text(name), int(i as i64 + 1)]))?;
+        }
+        return Ok(());
+    }
     for (table, rows) in [
         ("Config", &source.active),
         ("ConfigSave", &source.staged),
@@ -165,6 +176,30 @@ impl SqlClient for Client {
     fn run_script(&self, _: &str, _: ScriptVariables) -> Result<()> {
         bail!("legacy work is not permitted")
     }
+    fn run_script_with_precommit(
+        &self,
+        work: &str,
+        _: ScriptVariables,
+        observe: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
+        let first = work
+            .find("ordinary core storage tables")
+            .expect("preflight before locks");
+        let lock = work.find("TABLOCK").expect("read lock");
+        let recheck = work
+            .find("CF core relation identity changed")
+            .expect("identity after locks");
+        assert!(first < lock && lock < recheck);
+        assert!(!work.contains("DELETE FROM") && !work.contains("INSERT INTO dbo."));
+        if matches!(self.case, Case::NonordinaryRelation | Case::ChangedIdentity) {
+            bail!("synthetic catalog refusal")
+        }
+        observe(&mut Session(self.source.clone()))?;
+        Ok(SqlCommitReceipt {
+            session_id: 1,
+            database_id: 2,
+        })
+    }
     fn execute(&self, _: &str, _: &[SqlParam<'_>]) -> Result<u64> {
         bail!("legacy execute is not permitted")
     }
@@ -176,11 +211,11 @@ impl SqlClient for Client {
     }
     fn read_rows(
         &self,
-        query: &str,
+        _: &str,
         _: &[SqlParam<'_>],
-        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+        _: &mut dyn FnMut(SqlRow) -> Result<()>,
     ) -> Result<()> {
-        read(&self.source, query, each)
+        bail!("ordinary CF load must not read through a pooled session")
     }
     fn run_local_stage_with_precommit(
         &self,
@@ -201,6 +236,10 @@ impl SqlClient for Client {
         assert!(work.contains("BEGIN TRANSACTION") && !work.contains("COMMIT TRANSACTION"));
         assert!(
             work.contains("sp_getapplock") && work.contains("ConfigSave snapshot preimage changed")
+        );
+        assert!(
+            work.contains("CF source relation identity changed")
+                && work.contains("CF core relation identity changed")
         );
         assert!(
             work.contains("Config snapshot preimage changed")
@@ -257,6 +296,59 @@ impl SqlClient for Client {
             session_id: 1,
             database_id: 2,
         })
+    }
+}
+
+#[test]
+fn cf_load_refuses_nonordinary_replaced_core_and_active_dynamic_alias_before_write() {
+    let _engine = ibcmd_cancel::engine();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.cf");
+    for case in [
+        Case::NonordinaryRelation,
+        Case::ChangedIdentity,
+        Case::ActiveAlias,
+        Case::DynamicParams,
+        Case::UnsettledSchema,
+    ] {
+        let rows = cf_load_rows(&input).unwrap();
+        let mut source = fixture(&rows);
+        if case == Case::ActiveAlias {
+            let name = "ordinary_dynupdate_tail";
+            source.active.push(stored(name, &[0]));
+            let version = source
+                .active
+                .iter_mut()
+                .find(|row| row.name == "versions")
+                .unwrap();
+            let patched = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+                &version.bytes,
+                &[name.into()],
+                false,
+            )
+            .unwrap();
+            version.data_size = patched.blob.len() as u64;
+            version.bytes = patched.blob;
+            source.active.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        if case == Case::DynamicParams {
+            source
+                .params
+                .push(stored("DynamicallyUpdated", b"ordinary test marker"));
+        }
+        if case == Case::UnsettledSchema {
+            source.schema_storage[0].status = 101;
+        }
+        let client = Client {
+            source: source.clone(),
+            case,
+            durable: Mutex::new(source.clone()),
+            late: AtomicBool::new(false),
+            used: AtomicBool::new(false),
+        };
+        let result = load_with_client(&client, "synthetic", rows, &mut || Ok(()));
+        assert!(result.is_err(), "{case:?} unexpectedly published");
+        assert!(!client.used.load(Ordering::SeqCst));
+        assert_eq!(*client.durable.lock().unwrap(), source);
     }
 }
 #[test]

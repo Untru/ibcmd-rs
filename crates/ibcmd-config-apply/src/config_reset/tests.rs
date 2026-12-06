@@ -91,6 +91,60 @@ fn same_generation_complete_stage_is_discardable_but_not_an_apply_input() {
 }
 
 #[test]
+fn cf_replacement_roster_requires_complete_ordinary_active_rows_and_keeps_native_tail() {
+    let mut active = ordinary(G0);
+    active[3] = row(
+        service::VERSIONS,
+        &format!("{{1,1,\"\",{G0},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
+    );
+    active.push(row(BODY, "{ordinary body}"));
+    let names = ordinary_active_inventory(&active).unwrap();
+    assert!(names.contains(BODY));
+    assert!(names.contains(OWNER));
+    assert!(ordinary_active_inventory(&[]).unwrap().is_empty());
+    for marker in [
+        "commit",
+        "DYNAMICCOMMIT",
+        "dbStruFinal",
+        "ordinary.NEW",
+        "DynamicallyUpdated",
+        "ordinary_dynupdate_tail",
+        "deleted",
+    ] {
+        let mut bad = active.clone();
+        bad[3] = row(
+            service::VERSIONS,
+            &format!("{{1,1,\"\",{G0},\"{OWNER}\",{G0},\"{BODY}\",{G1},\"{marker}\",{G0}}}"),
+        );
+        bad.push(row(marker, "{synthetic marker}"));
+        assert!(ordinary_active_inventory(&bad).is_err(), "{marker}");
+    }
+    let mut unbound = active.clone();
+    unbound.pop();
+    assert!(ordinary_active_inventory(&unbound).is_err());
+    let mut unlisted = active.clone();
+    unlisted.push(row("unlisted", "{ordinary}"));
+    assert!(ordinary_active_inventory(&unlisted).is_err());
+    let mut incomplete = active;
+    incomplete[0].data_size += 1;
+    assert!(ordinary_active_inventory(&incomplete).is_err());
+}
+
+#[test]
+fn cf_context_preserves_settled_schema_and_refuses_unfinished_context() {
+    let source = fixture(false);
+    require_ordinary_stage_context(&source).unwrap();
+    let mut dynamic = source.clone();
+    dynamic
+        .params
+        .push(row("DynamicallyUpdated", "{ordinary test marker}"));
+    assert!(require_ordinary_stage_context(&dynamic).is_err());
+    let mut unsettled = source;
+    unsettled.schema_storage[0].status = 101;
+    assert!(require_ordinary_stage_context(&unsettled).is_err());
+}
+
+#[test]
 fn native_counted_prefix_binds_all_active_and_prepared_pairs() {
     // Native database maps omit embedded service pairs, but may have a
     // one-/two-pair count deficit (measured in #390's database controls).
