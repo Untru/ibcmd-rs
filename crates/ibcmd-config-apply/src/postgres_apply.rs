@@ -58,7 +58,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         } else {
             Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or an explicit target setting)")?)
         };
-        let state = transaction.snapshot().validate()?;
+        let state = transaction.snapshot().validate_for_portable_apply()?;
         let existing = state.staged.is_some() && !state.is_first_application();
         let mut report = Report {
             backend: if existing { "postgres-own-change-apply" } else { "postgres-own-first-apply" },
@@ -247,7 +247,11 @@ fn verify(
 ) -> Result<()> {
     crate::cancel::check()?;
     let actual = read(connection)?;
-    actual.validate()?;
+    if plan.context_binding().is_some() {
+        actual.validate_for_portable_apply()?;
+    } else {
+        actual.validate()?;
+    }
     ensure!(
         actual.fingerprint()? == plan.output().fingerprint()?,
         "PostgreSQL publication differs from the complete planned postimage"

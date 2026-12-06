@@ -93,7 +93,9 @@ and `verify-change` / `review-change` to each integrated increment.
   and wider state acceptance remain separate. [Design](design-data-separation-list.md).
 - [ ] 7g (#880). Publish changes of existing ordinary modules on File and
   PostgreSQL with exact held snapshots and retained application records.
-  Complete existing native database compatibility and real SQL acceptance.
+  Measured native counted-prefix inventory compatibility is implemented;
+  broader native database compatibility and real SQL acceptance remain.
+  [Counted-prefix evidence](evidence/existing-module-native-counted-prefix-880-20261206.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

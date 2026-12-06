@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
-    ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp,
+    ConfigurationSnapshot, PortableConfigurationState, StoredRow, StoredTimestamp,
     file::{self, FileSnapshot},
 };
 
@@ -52,15 +52,12 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
 /// Plan from the same physical descriptor that will publish the result.
 pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let source = file::read(&mut session)?;
-    let state = source.configuration.validate()?;
+    let source = file::read_physical(&mut session)?;
+    let state = source.configuration.validate_for_portable_apply()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
         result.nothing_to_apply = true;
-        result.generation = match state.active {
-            ActiveConfiguration::Applied(versions) => Some(versions.generation.to_string()),
-            ActiveConfiguration::Uninitialized => None,
-        };
+        result.generation = state.active.map(|generation| generation.to_string());
         return Ok(result);
     }
     // Compatibility and the stored descriptor tuple are not the target
@@ -126,19 +123,26 @@ pub fn apply_plan(
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
     plan.require_context_binding(source.source_identity())?;
-    let first = source.configuration.validate()?.is_first_application();
+    let first = source
+        .configuration
+        .validate_for_portable_apply()?
+        .is_first_application();
     ensure!(
         first || plan.context_binding().is_some(),
         "existing File plan has no bound backend context"
     );
     initial::require_environment(&mut session, &source.configuration)?;
     let output = plan.output();
-    let state = output.validate()?;
+    let state = if first {
+        PortableConfigurationState::from(output.validate()?)
+    } else {
+        output.validate_for_portable_apply()?
+    };
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
     );
-    let generation_matches = matches!(state.active, ActiveConfiguration::Applied(ref versions) if versions.generation == plan.generation());
+    let generation_matches = state.active == Some(plan.generation());
     ensure!(
         generation_matches,
         "File publication output has a different active generation"
