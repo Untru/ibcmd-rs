@@ -13,10 +13,13 @@ use ibcmd_apply_check::apply_check::{
     roles::{RowName, parse_row_name},
 };
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry};
+use ibcmd_metadata_model::metadata_model::root::{
+    export::configuration_service_facts, validate_service_version_plain,
+};
 use ibcmd_restructure::{
     configuration_service::{
-        ConfigurationVersions, inflate_complete_row, parse_root_plain, parse_version_plain,
-        parse_versions_plain,
+        ConfigurationVersions, inflate_complete_row, parse_native_database_versions_plain,
+        parse_root_plain, parse_version_plain,
     },
     service_cache::configuration_rows as service,
 };
@@ -106,7 +109,7 @@ impl<'a> Rows<'a> {
     }
 
     fn versions(&self) -> Result<ConfigurationVersions> {
-        parse_versions_plain(
+        parse_native_database_versions_plain(
             &self
                 .plain(service::VERSIONS)?
                 .context("missing complete versions map")?,
@@ -122,6 +125,7 @@ fn inventory(
     active: &Rows<'_>,
     stage: Option<&Rows<'_>>,
     versions: &ConfigurationVersions,
+    profile: Option<BootstrapProfile>,
 ) -> Result<()> {
     let effective_contains =
         |name: &str| active.contains(name) || stage.is_some_and(|rows| rows.contains(name));
@@ -169,12 +173,33 @@ fn inventory(
             .with_context(|| format!("missing service {name}"))
     };
     let root = parse_root_plain(&plain(service::ROOT)?)?;
-    parse_version_plain(&plain(service::VERSION)?)?;
     let owner = &root.configuration_uuid;
     ensure!(
-        listed.contains_key(owner) && effective_contains(owner),
+        !uuid::Uuid::parse_str(owner)?.is_nil()
+            && listed
+                .get(owner)
+                .is_some_and(|stamp| uuid::Uuid::parse_str(stamp).is_ok_and(|uuid| !uuid.is_nil()))
+            && effective_contains(owner),
         "ordinary versions lacks its root descriptor"
     );
+    let descriptor = ibcmd_restructure::brace::parse_row_strict(&plain(owner)?)?;
+    let facts = configuration_service_facts(&descriptor)?;
+    ensure!(
+        facts.uuid == *owner,
+        "ordinary root and configuration descriptor identities differ"
+    );
+    let version = plain(service::VERSION)?;
+    // A repeated empty-stage no-op need not identify a target platform.
+    // Bind the service compatibility even then, without inferring its target.
+    // Actual publication checks the full selected profile's service contract.
+    if let Some(profile) = profile {
+        validate_service_version_plain(&version, facts.compatibility, xml_dialect(profile))?;
+    } else {
+        ensure!(
+            parse_version_plain(&version)?.compatibility == facts.compatibility,
+            "configuration version compatibility differs from its descriptor"
+        );
+    }
     if stage.is_some() {
         let old_root = parse_root_plain(
             &active
@@ -188,6 +213,30 @@ fn inventory(
         );
         // The checker below interprets the complete empty/removal marker
         // using the existing shared rule. Do not duplicate its protocol.
+    }
+    Ok(())
+}
+
+fn xml_dialect(profile: BootstrapProfile) -> &'static str {
+    match profile {
+        BootstrapProfile::Platform83 => "2.20",
+        BootstrapProfile::Platform85 => "2.21",
+    }
+}
+
+/// Complete effective inventory and typed root binding for a native dispatch
+/// or repeated empty-stage check. Path is entered only after the ordinary
+/// physical inventory/reset guard has admitted every named native pair.
+pub(crate) fn validate_native_inventory_bindings(
+    source: &ConfigurationSnapshot,
+    active: &ConfigurationVersions,
+    staged: Option<&ConfigurationVersions>,
+) -> Result<()> {
+    let old = Rows::new(&source.active)?;
+    inventory(&old, None, active, None)?;
+    if let Some(versions) = staged {
+        let stage = Rows::new(&source.staged)?;
+        inventory(&old, Some(&stage), versions, None)?;
     }
     Ok(())
 }
@@ -248,8 +297,16 @@ pub(super) fn check_change(
     let staged = Rows::new(&source.staged)?;
     let old_versions = old.versions()?;
     let new_versions = staged.versions()?;
-    inventory(&old, None, &old_versions)?;
-    inventory(&old, Some(&staged), &new_versions)?;
+    inventory(&old, None, &old_versions, Some(profile))?;
+    inventory(&old, Some(&staged), &new_versions, Some(profile))?;
+    let active_generation = uuid::Uuid::parse_str(&old_versions.generation)?;
+    let staged_generation = uuid::Uuid::parse_str(&new_versions.generation)?;
+    ensure!(
+        !active_generation.is_nil()
+            && !staged_generation.is_nil()
+            && active_generation != staged_generation,
+        "ordinary module generation is nil or reuses the active generation"
+    );
     let members = |versions: &ConfigurationVersions| {
         versions
             .entries
@@ -271,13 +328,7 @@ pub(super) fn check_change(
         "metadata descriptor changes require a typed service transition"
     );
     let inputs = Inputs {
-        xml_version: Some(
-            match profile {
-                BootstrapProfile::Platform83 => "2.20",
-                BootstrapProfile::Platform85 => "2.21",
-            }
-            .into(),
-        ),
+        xml_version: Some(xml_dialect(profile).into()),
         old_descriptors,
         old_root: old.plain(service::ROOT)?,
         old_version: old.plain(service::VERSION)?,

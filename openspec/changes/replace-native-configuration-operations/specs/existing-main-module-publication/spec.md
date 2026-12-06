@@ -30,6 +30,18 @@ operation is used.
 - **WHEN** apply is requested
 - **THEN** it refuses without publishing changes or replacing a File backup.
 
+#### Scenario: Ordinary native counted-prefix inventory
+
+- **GIVEN** an existing ordinary main configuration and module-only stage
+  whose native database versions row declares the measured counted prefix
+  and retains all complete named pairs
+- **WHEN** both maps are bound to every held physical inventory, root
+  descriptor and service version
+- **THEN** the own apply consumes the stage and preserves the complete
+  native map and unrelated physical rows
+- **AND** invalid, unbound or dynamic maps and non-exact generated first
+  publication inventories remain refused.
+
 #### Scenario: Publication failure
 
 - **GIVEN** an admitted stage and a guarded publication

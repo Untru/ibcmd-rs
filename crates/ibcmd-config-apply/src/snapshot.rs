@@ -161,6 +161,32 @@ impl ConfigurationState {
     }
 }
 
+/// Only the generation identities needed by the portable dispatcher. Native
+/// counted-prefix maps have a different declared-count contract; do not
+/// manufacture a strict `VersionsRow` with a guessed count or stored order.
+pub(crate) struct PortableConfigurationState {
+    pub(crate) active: Option<uuid::Uuid>,
+    pub(crate) staged: Option<uuid::Uuid>,
+}
+
+impl PortableConfigurationState {
+    pub(crate) fn is_first_application(&self) -> bool {
+        self.active.is_none() && self.staged.is_some()
+    }
+}
+
+impl From<ConfigurationState> for PortableConfigurationState {
+    fn from(state: ConfigurationState) -> Self {
+        Self {
+            active: match state.active {
+                ActiveConfiguration::Uninitialized => None,
+                ActiveConfiguration::Applied(versions) => Some(versions.generation),
+            },
+            staged: state.staged.map(|versions| versions.generation),
+        }
+    }
+}
+
 type RowGroups<'a> = BTreeMap<String, BTreeMap<u32, &'a StoredRow>>;
 
 fn group_rows<'a>(table: &str, rows: &'a [StoredRow]) -> Result<RowGroups<'a>> {
@@ -252,6 +278,41 @@ impl ConfigurationSnapshot {
             "selected ordinary import found dynamic generation state"
         );
         Ok(())
+    }
+
+    /// Portable dispatch admits a native counted-prefix map only for an
+    /// existing ordinary configuration. The first/generated and dynamic
+    /// snapshot contract remains the exact-count `validate` path.
+    pub(crate) fn validate_for_portable_apply(&self) -> Result<PortableConfigurationState> {
+        match self.validate() {
+            Ok(state) => Ok(state.into()),
+            Err(error) if self.active.is_empty() => Err(error),
+            Err(strict) => {
+                let (active, staged) = crate::config_reset::admit_ordinary_maps(self)
+                    .with_context(|| format!("ordinary native apply admission after strict snapshot rejection: {strict:#}"))?;
+                let active = active.context(
+                    "native module publication requires an existing ordinary configuration",
+                )?;
+                crate::portable::validate_native_inventory_bindings(
+                    self,
+                    &active,
+                    staged.as_ref(),
+                )?;
+                let active = uuid::Uuid::parse_str(&active.generation)?;
+                ensure!(!active.is_nil(), "ordinary native active generation is nil");
+                let staged = staged
+                    .map(|versions| uuid::Uuid::parse_str(&versions.generation))
+                    .transpose()?;
+                ensure!(
+                    staged.is_none_or(|generation| !generation.is_nil() && generation != active),
+                    "ordinary native staged generation is nil or reuses the active generation"
+                );
+                Ok(PortableConfigurationState {
+                    active: Some(active),
+                    staged,
+                })
+            }
+        }
     }
 
     /// Validate initial/applied state, without admitting any schema mutation.

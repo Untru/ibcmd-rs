@@ -700,6 +700,99 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
 
 #[test]
 fn own_file_existing_module_apply_on_both_exact_profiles() {
+    exercise_file_existing_module_apply(false);
+}
+
+#[test]
+fn own_file_existing_module_apply_accepts_native_counted_prefix_on_both_profiles() {
+    exercise_file_existing_module_apply(true);
+}
+
+/// Reproduce the native ordinary database map from #390: no embedded
+/// service pairs and a measured one-/two-pair count deficit. Every physical
+/// object and body entry is retained; this is not a generated first map.
+fn native_counted_prefix(rows: &mut [ibcmd_filedb::ConfigRow], deficit: usize) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+    let mut versions =
+        ibcmd_restructure::configuration_service::parse_versions_plain(&plain).unwrap();
+    versions
+        .entries
+        .retain(|name, _| !matches!(name.as_str(), "root" | "version" | "versions"));
+    let count = versions.entries.len() + 1 - deficit;
+    assert!(count > 0);
+    let mut text = format!("\u{feff}{{1,{count},\"\",{}", versions.generation);
+    for (name, generation) in versions.entries {
+        text.push_str(&format!(",\"{name}\",{generation}"));
+    }
+    text.push('}');
+    row.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+    row.data_size = row.binary.len() as u64;
+}
+
+fn assert_refused_apply_preserves_file(db: &Path, platform: &std::ffi::OsString) {
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(db)).unwrap();
+    let result = run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "apply".into(),
+        db_path(db),
+        platform.clone(),
+        "--dynamic=disable".into(),
+    ]);
+    assert!(
+        !result.status.success(),
+        "inconsistent ordinary stage was published"
+    );
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(db)).unwrap(), backup);
+}
+
+fn corrupt_native_prefix(
+    rows: &mut [ibcmd_filedb::ConfigRow],
+    what: &str,
+    active_generation: &str,
+) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+    let mut text = String::from_utf8(plain).unwrap();
+    match what {
+        "count" => {
+            let map =
+                ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+                    text.as_bytes(),
+                )
+                .unwrap();
+            let start = text.find("{1,").unwrap() + 3;
+            let end = start + text[start..].find(',').unwrap();
+            text.replace_range(start..end, &(map.entries.len() + 2).to_string());
+        }
+        "unbound" => {
+            assert_eq!(text.pop(), Some('}'));
+            text.push_str(
+                ",\"00000000-0000-4000-8000-000000000099\",00000000-0000-4000-8000-000000000098}",
+            );
+        }
+        "reuse" => {
+            let start = text.find(",\"\",").unwrap() + 4;
+            text.replace_range(start..start + 36, active_generation);
+        }
+        _ => unreachable!(),
+    }
+    row.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+    row.data_size = row.binary.len() as u64;
+}
+
+fn exercise_file_existing_module_apply(native_prefix: bool) {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
     };
@@ -777,6 +870,18 @@ fn own_file_existing_module_apply_on_both_exact_profiles() {
             ])
         };
         ok(&import(&source));
+        if native_prefix {
+            // Native prefix admission only applies to an existing ordinary
+            // database; an own generated first map must retain exact count.
+            let rejected = dir.join("native-prefix-first-refusal");
+            fs::create_dir(&rejected).unwrap();
+            fs::copy(db.join("1Cv8.1CD"), rejected.join("1Cv8.1CD")).unwrap();
+            let mut session = ibcmd_filedb::open_for_write(&rejected).unwrap();
+            let mut stage = session.config_rows("CONFIGSAVE").unwrap();
+            native_counted_prefix(&mut stage, 1);
+            session.replace("CONFIGSAVE", &stage).unwrap();
+            assert_refused_apply_preserves_file(&rejected, &platformarg);
+        }
         ok(&apply());
 
         // Ordinary unrelated user data and an index must be preserved exactly.
@@ -820,6 +925,57 @@ fn own_file_existing_module_apply_on_both_exact_profiles() {
         fs::write(baseline.join(path), changed.as_bytes()).unwrap();
         // Import the fresh own export using normal verification (not a native fallback).
         ok(&import(&baseline));
+        if native_prefix {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let mut active = session.config_rows("CONFIG").unwrap();
+            let mut staged = session.config_rows("CONFIGSAVE").unwrap();
+            native_counted_prefix(&mut active, 1);
+            native_counted_prefix(&mut staged, 2);
+            session
+                .replace_tables(&[("CONFIG", &active), ("CONFIGSAVE", &staged)])
+                .unwrap();
+            let active_versions = active
+                .iter()
+                .find(|row| row.file_name == "versions")
+                .unwrap();
+            let active_map =
+                ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+                    &ibcmd_restructure::configuration_service::inflate_complete_row(
+                        &active_versions.binary,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            for what in ["count", "unbound", "reuse", "compatibility"] {
+                let rejected = dir.join(format!("native-prefix-{what}-refusal"));
+                fs::create_dir(&rejected).unwrap();
+                fs::copy(db.join("1Cv8.1CD"), rejected.join("1Cv8.1CD")).unwrap();
+                let mut session = ibcmd_filedb::open_for_write(&rejected).unwrap();
+                let mut active = session.config_rows("CONFIG").unwrap();
+                let mut stage = session.config_rows("CONFIGSAVE").unwrap();
+                if what == "compatibility" {
+                    let wrong = if platform.starts_with("8.3.") {
+                        "{{216,0,{80324,0}}}"
+                    } else {
+                        "{{216,0,{80327,0}}}"
+                    };
+                    for row in active
+                        .iter_mut()
+                        .chain(&mut stage)
+                        .filter(|row| row.file_name == "version")
+                    {
+                        row.binary = ibcmd_module_blob::deflate_raw(wrong.as_bytes()).unwrap();
+                        row.data_size = row.binary.len() as u64;
+                    }
+                } else {
+                    corrupt_native_prefix(&mut stage, what, &active_map.generation);
+                }
+                session
+                    .replace_tables(&[("CONFIG", &active), ("CONFIGSAVE", &stage)])
+                    .unwrap();
+                assert_refused_apply_preserves_file(&rejected, &platformarg);
+            }
+        }
         let staged_export = dir.join("staged-export");
         ok(&export(&staged_export));
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
@@ -884,7 +1040,19 @@ fn own_file_existing_module_apply_on_both_exact_profiles() {
         assert_same_tree(&staged_export, &output, &[]);
         assert_eq!(fs::read(output.join(path)).unwrap(), changed.as_bytes());
         let applied = fs::read(db.join("1Cv8.1CD")).unwrap();
-        ok(&apply());
+        if native_prefix {
+            // Empty-stage native repeat is read-only and does not infer or
+            // require the target profile used for the preceding publication.
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                "--dynamic=disable".into(),
+            ]));
+        } else {
+            ok(&apply());
+        }
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
     }

@@ -8,6 +8,7 @@ mod change;
 mod check;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, plan_change};
+pub(crate) use check::validate_native_inventory_bindings;
 
 use std::collections::BTreeMap;
 

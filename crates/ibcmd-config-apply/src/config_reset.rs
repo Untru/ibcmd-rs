@@ -220,6 +220,17 @@ fn validate_removal_marker(stage: &RowSet<'_>) -> Result<()> {
 /// schema generation and both version maps must be coherent. No object bodies
 /// or opaque platform state are decoded or rewritten.
 pub fn admit(source: &ConfigurationSnapshot) -> Result<usize> {
+    admit_ordinary_maps(source)?;
+    Ok(source.staged.len())
+}
+
+/// The complete ordinary database maps, including native counted-prefix
+/// tails. Reset and the existing-module apply's native admission share this
+/// physical inventory proof, but apply separately checks generation freshness,
+/// actual root/descriptor/version identity and its module-only transition.
+pub(crate) fn admit_ordinary_maps(
+    source: &ConfigurationSnapshot,
+) -> Result<(Option<ConfigurationVersions>, Option<ConfigurationVersions>)> {
     crate::cancel::check()?;
     // Apply cannot publish the already-active generation. Reset may discard
     // even that complete ordinary stage: generation reuse is not a write.
@@ -237,15 +248,23 @@ pub fn admit(source: &ConfigurationSnapshot) -> Result<usize> {
     );
     let active = RowSet::checked("Config", &source.active, false)?;
     let stage = RowSet::checked("ConfigSave", &source.staged, true)?;
-    if !active.rows.is_empty() {
-        inventory(&active.versions()?, &active, None)?;
-    }
-    if !stage.rows.is_empty() {
+    let active_versions = if active.rows.is_empty() {
+        None
+    } else {
+        let versions = active.versions()?;
+        inventory(&versions, &active, None)?;
+        Some(versions)
+    };
+    let staged_versions = if stage.rows.is_empty() {
+        None
+    } else {
+        let versions = stage.versions()?;
         validate_removal_marker(&stage)?;
-        inventory(&stage.versions()?, &active, Some(&stage))?;
-    }
+        inventory(&versions, &active, Some(&stage))?;
+        Some(versions)
+    };
     crate::cancel::check()?;
-    Ok(source.staged.len())
+    Ok((active_versions, staged_versions))
 }
 
 /// File publication is bound to the entire locked descriptor and uses the

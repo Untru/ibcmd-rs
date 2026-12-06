@@ -26,6 +26,21 @@ transaction fails before commit, it rolls back; an uncertain commit is
 not reported as a success and retains the recovery evidence. Repeat of an
 empty stage is read-only and does not require a publication profile.
 
+The native ordinary database `versions` map can declare a counted prefix
+instead of the total number of complete file pairs (the #390 evidence
+retained by #876). For an already applied configuration only, the portable
+dispatcher may enter the complete native ordinary inventory admission when
+the strict snapshot rejects the count. Reuse the #876 physical inventory and
+typed native parser; retain all counted and uncounted entries. Do not convert
+the native map into a fabricated exact-count `VersionsRow`. The dispatcher
+only needs the two validated generation identities. Bind both effective maps
+to the actual Configuration descriptor UUID and its service compatibility;
+the module planner also checks service format/features against the explicitly
+selected target profile. Dynamic/unfinished maps, generation reuse and
+unbound nonnil entries remain refused. First publication and the public
+strict snapshot/parser retain exact generated counts. Keep the complete raw
+staged native map as the postimage rather than rewriting its count.
+
 The scope is the bounded existing module-only route at both exact platform
 profiles. Native tools are not needed. The broader existing data-bearing,
 structural, registry, distributed, extension and protected-module lifecycle

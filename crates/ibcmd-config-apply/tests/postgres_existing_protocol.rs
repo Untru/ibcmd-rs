@@ -395,12 +395,66 @@ fn csv_row(bytes: &[u8]) -> StoredRow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Success,
+    NativePrefix,
+    NativeBadCount,
+    NativeUnboundTail,
+    NativeCompatibilityMismatch,
+    NativeRootMismatch,
+    NativeDynamicAlias,
     Rehearsal,
     Registration,
     BadDelete,
     BadCopy,
     RetainedDrift,
     CommitRolledBack,
+}
+
+impl Scenario {
+    fn successful(self) -> bool {
+        matches!(self, Self::Success | Self::NativePrefix)
+    }
+
+    fn native(self) -> bool {
+        matches!(
+            self,
+            Self::NativePrefix
+                | Self::NativeBadCount
+                | Self::NativeUnboundTail
+                | Self::NativeCompatibilityMismatch
+                | Self::NativeRootMismatch
+                | Self::NativeDynamicAlias
+        )
+    }
+}
+
+fn native_prefix(rows: &mut [StoredRow], deficit: usize, scenario: Scenario) {
+    let row = rows.iter_mut().find(|row| row.name == "versions").unwrap();
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(&row.bytes).unwrap();
+    let mut map = ibcmd_restructure::configuration_service::parse_versions_plain(&plain).unwrap();
+    map.entries
+        .retain(|name, _| !matches!(name.as_str(), "root" | "version" | "versions"));
+    let count = if scenario == Scenario::NativeBadCount {
+        map.entries.len() + 2
+    } else {
+        map.entries.len() + 1 - deficit
+    };
+    if scenario == Scenario::NativeUnboundTail {
+        assert!(
+            map.entries
+                .insert(
+                    "00000000-0000-4000-8000-000000000099".into(),
+                    "00000000-0000-4000-8000-000000000098".into()
+                )
+                .is_none()
+        );
+    }
+    let mut text = format!("\u{feff}{{1,{count},\"\",{}", map.generation);
+    for (name, generation) in map.entries {
+        text.push_str(&format!(",\"{name}\",{generation}"));
+    }
+    text.push('}');
+    row.bytes = deflate(text.as_bytes()).unwrap();
+    row.data_size = row.bytes.len() as u64;
 }
 
 fn serve(
@@ -647,6 +701,16 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
     for (profile, scenario) in [
         (BootstrapProfile::Platform83, Scenario::Success),
         (BootstrapProfile::Platform85, Scenario::Success),
+        (BootstrapProfile::Platform83, Scenario::NativePrefix),
+        (BootstrapProfile::Platform85, Scenario::NativePrefix),
+        (BootstrapProfile::Platform83, Scenario::NativeBadCount),
+        (BootstrapProfile::Platform85, Scenario::NativeUnboundTail),
+        (
+            BootstrapProfile::Platform85,
+            Scenario::NativeCompatibilityMismatch,
+        ),
+        (BootstrapProfile::Platform83, Scenario::NativeRootMismatch),
+        (BootstrapProfile::Platform85, Scenario::NativeDynamicAlias),
         (BootstrapProfile::Platform85, Scenario::Rehearsal),
         (BootstrapProfile::Platform85, Scenario::Registration),
         (BootstrapProfile::Platform85, Scenario::BadDelete),
@@ -654,7 +718,53 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
         (BootstrapProfile::Platform85, Scenario::RetainedDrift),
         (BootstrapProfile::Platform85, Scenario::CommitRolledBack),
     ] {
-        let before = fixture(profile);
+        let mut before = fixture(profile);
+        if scenario.native() {
+            native_prefix(&mut before.active, 1, Scenario::NativePrefix);
+            native_prefix(&mut before.staged, 2, scenario);
+            if scenario == Scenario::NativeCompatibilityMismatch {
+                let version = before
+                    .active
+                    .iter_mut()
+                    .find(|row| row.name == "version")
+                    .unwrap();
+                // Valid 8.3 service envelope, but it is not the stored 8.5
+                // descriptor's actual compatibility. No staged version is
+                // needed to expose this mismatch in the effective state.
+                version.bytes = deflate(b"{{216,0,{80327,0}}}").unwrap();
+                version.data_size = version.bytes.len() as u64;
+            }
+            if scenario == Scenario::NativeRootMismatch {
+                // A real listed CommonModule descriptor is not the root
+                // Configuration descriptor, even if every pair is bound.
+                let owner = before
+                    .active
+                    .iter()
+                    .find_map(|row| row.name.strip_suffix(".0"))
+                    .unwrap()
+                    .to_owned();
+                let root = before
+                    .active
+                    .iter_mut()
+                    .find(|row| row.name == "root")
+                    .unwrap();
+                root.bytes = deflate(format!("\u{feff}{{2,{owner},}}").as_bytes()).unwrap();
+                root.data_size = root.bytes.len() as u64;
+            }
+            if scenario == Scenario::NativeDynamicAlias {
+                // An ordinary native count-prefix fallback must never
+                // reinterpret a dynamic physical alias as a plain row.
+                let mut alias = before
+                    .active
+                    .iter()
+                    .find(|row| row.name.ends_with(".0"))
+                    .unwrap()
+                    .clone();
+                let owner = alias.name.strip_suffix(".0").unwrap();
+                alias.name = format!("{owner}_dynupdate_00000000-0000-4000-8000-000000000099.0");
+                before.active.push(alias);
+            }
+        }
         let initial = before.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = PgTarget::new(
@@ -668,7 +778,7 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
             let mut durable = initial;
             let log = serve(listener.accept().unwrap().0, &mut durable, scenario);
             let first = durable.clone();
-            let repeat = if scenario == Scenario::Success {
+            let repeat = if scenario.successful() {
                 serve(
                     listener.accept().unwrap().0,
                     &mut durable,
@@ -692,13 +802,17 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
         };
         let client = PgClient::new(target);
         let result = apply(&client, &options);
-        let repeat_result = if scenario == Scenario::Success {
-            Some(apply(&client, &options))
+        let repeat_result = if scenario.successful() {
+            let mut repeat_options = options.clone();
+            if scenario == Scenario::NativePrefix {
+                repeat_options.bootstrap = None;
+            }
+            Some(apply(&client, &repeat_options))
         } else {
             None
         };
         let (published, repeated, log, repeat) = worker.join().unwrap();
-        if scenario == Scenario::Success {
+        if scenario.successful() {
             let report = result.unwrap();
             assert_eq!(report.backend, "postgres-own-change-apply");
             assert!(report.executed && report.created_tables == 0);
@@ -763,7 +877,7 @@ fn existing_module_commit_repeat_and_failure_keep_complete_postimages() {
                 assert!(result.is_err());
             }
             assert_eq!(published, before, "transaction retained its full preimage");
-            if scenario == Scenario::Registration {
+            if scenario == Scenario::Registration || scenario.native() {
                 assert!(
                     log.iter()
                         .all(|query| !query.starts_with("DELETE") && !query.starts_with("COPY"))

@@ -19,7 +19,7 @@ use super::{
     check::{Rows, check_change},
     same_backend,
 };
-use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp};
+use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
 /// Only a held backend reader in this crate can construct these facts.
 /// The semantic source fingerprint alone does not prove that registration
@@ -89,10 +89,11 @@ pub fn plan_change(
         source.fingerprint()? == context.source,
         "existing publication context belongs to a different snapshot"
     );
-    let state = source.validate()?;
-    let ActiveConfiguration::Applied(_) = state.active else {
-        anyhow::bail!("existing publication requires an applied configuration");
-    };
+    let state = source.validate_for_portable_apply()?;
+    ensure!(
+        state.active.is_some(),
+        "existing publication requires an applied configuration"
+    );
     let staged = state.staged.context("existing publication has no stage")?;
     ensure!(
         source.schema_storage.iter().all(|row| row.id == 0),
@@ -147,14 +148,14 @@ pub fn plan_change(
         warnings
             .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
     }
-    output.validate()?;
+    output.validate_for_portable_apply()?;
     output.fingerprint()?;
     Ok(PublicationPlan {
         source: context.source,
         output,
         created_tables: Vec::new(),
         preserved_platform_state: vec!["application and extension records"],
-        generation: staged.generation,
+        generation: staged,
         context: Some(context.publication_binding.clone()),
         warnings,
     })
