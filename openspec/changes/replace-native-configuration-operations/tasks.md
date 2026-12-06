@@ -151,6 +151,10 @@ and `verify-change` / `review-change` to each integrated increment.
   graph from the same held snapshot and protected destination publication.
   Both dialects are checked locally; live SQL and wider extension states remain.
   [Design](design-postgres-extension-export-897.md).
+- [ ] 7u (#902). Implement a measured local active extension property
+  update with bound prior-version stamps, complete settled CAS custody and
+  one verified File/PostgreSQL/MSSQL mutation. Reject unclassified scope and
+  lifecycle states. [Design](design-extension-update-902.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
