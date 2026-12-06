@@ -424,8 +424,9 @@ fn read_mssql_bundle(
     let client = sql
         .client()
         .context("extension bundle requires a held own MSSQL reader")?;
-    mssql_layout(client)?;
-    mssql_settled(client, counts)?;
+    let mut reader = ClientReadSession(client);
+    mssql_layout(&mut reader)?;
+    mssql_settled(&mut reader, counts)?;
     let roots = all_digests(&mssql_inventory(
         sql,
         counts["_ExtensionsInfo"],
@@ -442,7 +443,7 @@ fn read_mssql_bundle(
         let archive = read_archive(root, requested, |hashes| {
             hashes
                 .iter()
-                .map(|&hash| Ok((hash, mssql_parts(client, hash, counts["ConfigCAS"])?)))
+                .map(|&hash| Ok((hash, mssql_parts(&mut reader, hash, counts["ConfigCAS"])?)))
                 .collect()
         })?;
         writer.write_archive(&name, archive, base.clone(), "storage:mssql-configcas")?;
