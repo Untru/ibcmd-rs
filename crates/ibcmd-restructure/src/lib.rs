@@ -2,6 +2,7 @@
 
 pub mod brace;
 pub mod names;
+pub mod postgres;
 pub mod schema;
 
 pub mod extension;

@@ -844,11 +844,17 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
 mod tests {
     use super::*;
     use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
-    use std::{fs, io::Read};
+    use std::{
+        fs,
+        io::Read,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     fn fixture() -> TestScratch {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "ibcmd-general-verifier-{}-{}",
+            "ibcmd-general-verifier-{}-{sequence}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
