@@ -2054,6 +2054,7 @@ mod tests {
         ) {
             return;
         }
+        let _engine = ibcmd_cancel::engine();
         use crate::mssql_dump::MetadataSourceFailureClass;
         use crate::mssql_dump::configuration_interface_pair_tests::{fixture, physical, tuple_mut};
         use ibcmd_metadata_model::metadata_model::brace::Brace;
@@ -2102,11 +2103,8 @@ mod tests {
         use flate2::{Compression, write::DeflateEncoder};
         use std::io::Write as _;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        // The isolated child still uses the engine's shared global-state lock.
+        let _engine = ibcmd_cancel::engine();
 
         const ROOT: &str = "6a5f6dac-3040-4142-b853-482f745e1e4b";
         const LANGUAGE: &str = "efc14f05-e4ab-4235-8c63-9082143c3ca9";
@@ -2443,11 +2441,7 @@ mod tests {
         let dir = root.join(case);
         let image = upstream_image(&dir)?;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let out = std::env::temp_dir().join(format!(
             "ibcmd-upstream-{}-{}",
             std::process::id(),
