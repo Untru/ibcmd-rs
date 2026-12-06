@@ -36,6 +36,7 @@ mod export_queries;
 mod extension;
 mod file_apply;
 mod first_profile;
+mod generation_id;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
@@ -129,6 +130,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
+        Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {

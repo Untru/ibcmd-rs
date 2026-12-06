@@ -84,6 +84,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7d (#876). Reset the complete ordinary prepared main configuration
   using held File/SQL snapshots. Confirm unchanged retained data and
   postconditions before publication, including real SQL acceptance.
+- [ ] 7e (#875). Read the checked effective main configuration generation
+  identifier on File, PostgreSQL and MSSQL without export or modification.
+  Preserve complete physical admission and complete real SQL acceptance.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
