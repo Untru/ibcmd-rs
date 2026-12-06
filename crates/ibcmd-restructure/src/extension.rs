@@ -156,7 +156,34 @@ pub fn allocate_new_extension_names(
     )?;
     for names in [main, system].into_iter().chain(other.iter()) {
         headers.push(names.max);
+        let mut identities = BTreeSet::new();
+        let mut physical = BTreeSet::new();
         for entry in &names.entries {
+            anyhow::ensure!(
+                is_uuid(&entry.uuid)
+                    && !entry.kind.is_empty()
+                    && entry
+                        .kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid retained DBNames mapping identity"
+            );
+            let uuid = uuid::Uuid::parse_str(&entry.uuid)?;
+            let kind = entry.kind.to_ascii_lowercase();
+            // Nil denotes an anonymous service mapping rather than an owned
+            // allocation identity. It cannot be requested for new names.
+            anyhow::ensure!(
+                uuid.is_nil() || identities.insert((uuid, kind.clone())),
+                "ambiguous retained DBNames identity: {}:{}",
+                entry.uuid,
+                entry.kind
+            );
+            anyhow::ensure!(
+                physical.insert((kind, entry.number)),
+                "ambiguous retained DBNames physical suffix: {}{}",
+                entry.kind,
+                entry.number
+            );
             anyhow::ensure!(
                 entry.number <= names.max,
                 "DBNames entry is above its header: {} > {}",
@@ -1045,6 +1072,7 @@ mod tests {
                 entry(mapped, "Fld", 6),
                 entry(other, "VT", 5),
                 entry("00000000-0000-0000-0000-000000000000", "Service", 7),
+                entry("00000000-0000-0000-0000-000000000000", "Service", 8),
             ],
         };
         assert!(allocate_new_extension_names(&valid, &names(20), &[], &[request]).is_ok());

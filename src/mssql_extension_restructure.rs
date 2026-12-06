@@ -1362,6 +1362,15 @@ fn allocate_fresh_namespace(
             "ambiguous DBNames census row: {name}"
         );
         if name != "DBNames" && name != "DBNames-Ext-1" {
+            let suffix = name
+                .strip_prefix("DBNames-Ext-")
+                .context("invalid retained extension namespace prefix")?;
+            let id =
+                Uuid::parse_str(suffix).context("invalid retained extension namespace UUID")?;
+            anyhow::ensure!(
+                !id.is_nil() && id.to_string().eq_ignore_ascii_case(suffix),
+                "invalid retained extension namespace identity"
+            );
             other.try_reserve(1)?;
             other.push(parse(name)?);
         }

@@ -34,3 +34,10 @@ bind the complete main, system and neighboring ledgers before allocation.
 - **GIVEN** a malformed, incomplete, ambiguous, underreported or colliding physical namespace census
 - **WHEN** fresh namespace planning is requested
 - **THEN** the planner refuses before any structural or service publication
+
+The retained ledger checks SHALL use canonical UUID identities and unique
+physical kind/number mappings within each ledger. A real identity can have
+multiple distinct kinds, while nil is an anonymous service identity and
+cannot be requested for a new allocation. A neighboring ledger SHALL have a
+canonical nonnil extension UUID suffix or the measured shared `DBNames-Ext-1`
+name; arbitrary ledger names SHALL NOT be admitted.
