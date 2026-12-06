@@ -793,10 +793,14 @@ pub fn decode_bytea(text: &[u8]) -> Result<Vec<u8>> {
             _ => bail!("bytea value holds a non-hex digit"),
         })
     };
-    digits
-        .chunks_exact(2)
-        .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
-        .collect()
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(digits.len() / 2)
+        .context("cannot allocate PostgreSQL bytea")?;
+    for pair in digits.chunks_exact(2) {
+        bytes.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(bytes)
 }
 
 fn put_cstr(out: &mut Vec<u8>, text: &str) {

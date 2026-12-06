@@ -2221,6 +2221,17 @@ impl<'a> ConfigTable<'a> {
         ))
     }
 
+    /// Native selection can distinguish genuine empty PostgreSQL storage
+    /// from an empty overlay of a pending/incomplete configuration. Other
+    /// backends keep their existing selection protocol.
+    pub fn names_for_postgres_selection(&self) -> Result<(BTreeSet<String>, bool)> {
+        let names = self.names()?;
+        let genuinely_empty = self.main_configuration
+            && names.is_empty()
+            && offline_rows::active().is_some_and(|rows| rows.empty_postgres_main());
+        Ok((names, genuinely_empty))
+    }
+
     /// The named rows as stored (raw deflate for most), each assembled from
     /// its parts; a name the table lacks is left out.
     pub fn rows(&self, names: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>> {

@@ -196,6 +196,21 @@ impl ConnectionConfig {
         .map(Some)
     }
 
+    /// Move a query's implicit platform-probe generation into its own dump.
+    /// A present but consumed carrier must not silently permit a second read.
+    fn take_postgres_query_snapshot(
+        &self,
+    ) -> Result<Option<crate::mssql_dump::PostgresExportSnapshot>> {
+        self.postgres_snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .transfer()?
+                    .context("PostgreSQL query snapshot already consumed")
+            })
+            .transpose()
+    }
+
     pub(crate) fn legacy_source_version(&self) -> Result<InfobaseConfigSourceVersion> {
         self.legacy_adapter.legacy_selector().ok_or_else(|| {
             anyhow!(
@@ -1077,8 +1092,12 @@ pub(crate) fn resolve_export_query_connection(
     command: &str,
 ) -> Result<ConnectionConfig> {
     resolve_connection_with_guard(request, &Settings::load, |config| {
-        if is_postgres(&config.dbms) {
-            return Err(UnsupportedExportQuery(crate::dropin::postgres_refusal(command)).into());
+        if !is_postgres(&config.dbms) && ensure_mssql(&config.dbms).is_err() {
+            return Err(UnsupportedExportQuery(format!(
+                "Команда `{command}` для {} не поддерживается в этой версии ibcmd-rs",
+                config.dbms
+            ))
+            .into());
         }
         Ok(())
     })

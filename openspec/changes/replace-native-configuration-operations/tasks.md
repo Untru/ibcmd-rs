@@ -68,6 +68,11 @@ and `verify-change` / `review-change` to each integrated increment.
   the complete cycle. Add coverage variants before fixes for mismatches
   originating in typical configurations. Preserve fail-closed validation
   for corrupt input; a supported valid input must be implemented.
+- [ ] 7a (#874). Expose native main `config export info/status/objects`
+  on PostgreSQL with one protected read-only generation and exact physical
+  read receipts, reusing the existing native output and selection contract.
+  Verify synthetic both-profile routes without native tools; actual
+  disposable PostgreSQL acceptance remains required.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

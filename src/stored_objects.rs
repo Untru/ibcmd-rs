@@ -743,7 +743,23 @@ pub(crate) fn stored_rows_selected(
     names: &[String],
     recursive: Option<bool>,
 ) -> Result<BTreeSet<String>> {
-    let mut inventory = Inventory::read(table, table.names()?)?;
+    let stored_names = if recursive.is_some() {
+        let (names_in_storage, genuinely_empty) = table.names_for_postgres_selection()?;
+        if genuinely_empty
+            && let Some(name) = names.first()
+            // The empty configuration's generated Configuration/Language
+            // export is not evidence of their selected-object semantics.
+            && !name.trim().split('.').next().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("Configuration") || kind.eq_ignore_ascii_case("Language")
+            })
+        {
+            return Err(UnknownObject(name.clone()).into());
+        }
+        names_in_storage
+    } else {
+        table.names()?
+    };
+    let mut inventory = Inventory::read(table, stored_names)?;
     let mut rows = BTreeSet::new();
     for name in names {
         let object = inventory.resolve(table, name)?;
