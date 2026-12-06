@@ -42,6 +42,8 @@ The native catalogue of batches is subordinate and already has a widened field b
 
 Start from the exact active extension table descriptor when a peer already routes the catalogue to X1. Preserve its existing column descriptors, indexes and all peer contributor slots. A shared native service row places the earlier extension registry order first for contributors of the same purpose. Validate that order against the active registry, then guard both the registry and the original service row again in the publication transaction. An ambiguous owner, order or service envelope stops admission. When no extension has routed the base table, use the same measured field and index shape in the original relocation plan.
 
+This date-index route is scoped to subordinate adopted catalogues with the measured ownership layout. Ordinary configuration restructuring keeps its existing admission. Before moving rows, verify both table definitions under the source lock. Creating the destination can execute SQL Server DDL triggers inside the publication transaction, so preflight alone cannot certify the final source shape.
+
 ## New owned constants without data separation
 
 The native global extension owns 33 constant tables. Each constant UUID has one `Const` and one `Fld` allocation, in that order. The native extension schema has a non-nullable value of one type and a single binary `RecordKey` with a unique clustered `ByKey` index. The witness contains exactly one row for each constant, with key `0x31`. Untouched constants show the type's empty reference, false, zero or empty string. Explicit application settings are stored as values after activation.

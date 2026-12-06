@@ -382,7 +382,7 @@ fn validate_adopted_catalog_append(
         && !added.nullable
         && added.types == [crate::schema::TypeEntry::new("T", 0, 0, "", 0)]
     {
-        crate::schema::add_field_indexes(&mut expected, &added.name, false)?;
+        crate::schema::add_adopted_catalogue_date_indexes(&mut expected, &added.name)?;
     }
     if &expected != proposed {
         bail!("adopted catalogue {name} changes indexes, subtables or other metadata");
@@ -566,6 +566,13 @@ impl TablePlan {
         )
     }
 
+    fn assert_supported_copy_table(sql: &mut String, table: &PhysicalTable, suffix: &str) {
+        let target = format!("{}{suffix}", table.name);
+        sql.push_str(&Self::row_security_check(&target));
+        sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
+        assert_structure(sql, table, suffix);
+    }
+
     fn preflight(&self) -> String {
         let mut sql = String::new();
         let target = format!("{}X1", self.after.name);
@@ -576,9 +583,7 @@ impl TablePlan {
         if let Some(old) = &self.before {
             let target = format!("{}{}", old.name, self.source_suffix());
             sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
-            sql.push_str(&Self::row_security_check(&target));
-            sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
-            assert_structure(&mut sql, old, self.source_suffix());
+            Self::assert_supported_copy_table(&mut sql, old, self.source_suffix());
         }
         sql
     }
@@ -598,14 +603,15 @@ impl TablePlan {
             sql.push_str(&create_index_sql(&self.after.name, index, suffix));
             sql.push('\n');
         }
-        assert_structure(&mut sql, &self.after, suffix);
         if let Some(old) = &self.before {
             let source = format!("{}{}", old.name, self.source_suffix());
-            // Hold the source lock while checking policies and moving rows.
+            // Creation of the destination may invoke database DDL triggers.
+            // Recheck both table definitions under the source lock before copying.
             sql.push_str(&format!(
                 "SELECT TOP (1) @ExtensionSourceLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK);\n"
             ));
-            sql.push_str(&Self::row_security_check(&source));
+            Self::assert_supported_copy_table(&mut sql, old, self.source_suffix());
+            Self::assert_supported_copy_table(&mut sql, &self.after, suffix);
             let prior: BTreeSet<_> = old.columns.iter().map(|c| c.name.as_str()).collect();
             let columns: Vec<_> = self
                 .after
@@ -651,6 +657,8 @@ impl TablePlan {
                     index.name, index.name
                 ));
             }
+        } else {
+            assert_structure(&mut sql, &self.after, suffix);
         }
         Ok(sql)
     }
@@ -1040,8 +1048,9 @@ mod tests {
         let mut extended = catalogue.clone();
         let date = FieldEntry::new("Fld99", false, vec![TypeEntry::new("T", 0, 0, "", 0)]);
         crate::schema::insert_field(&mut extended, 4, &date).unwrap();
+        assert!(crate::schema::add_field_indexes(&mut extended.clone(), "Fld99", false).is_err());
         assert_eq!(
-            crate::schema::add_field_indexes(&mut extended, "Fld99", false).unwrap(),
+            crate::schema::add_adopted_catalogue_date_indexes(&mut extended, "Fld99").unwrap(),
             ["ByOwnerFieldFld99", "ByFieldFld99"],
         );
         let before = DbSchema::from_tables(vec![catalogue.clone()]).to_text();
@@ -1064,6 +1073,13 @@ mod tests {
         let copy = sql.find("INSERT dbo._Reference7X1NG").unwrap();
         let drop_table = sql.find("DROP TABLE dbo._Reference7X1;").unwrap();
         assert!(lock < policy && policy < copy && copy < drop_table);
+        let guarded_copy = &sql[lock..copy];
+        assert!(guarded_copy.contains("the columns of dbo._Reference7X1 are not the model"));
+        assert!(
+            guarded_copy.contains(
+                "sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo._Reference7X1')"
+            )
+        );
     }
 
     #[test]

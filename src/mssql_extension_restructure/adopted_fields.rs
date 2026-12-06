@@ -5,7 +5,7 @@ use ibcmd_restructure::extension_routing::{
     AdoptedCatalogEnumField, document_field_order, merge_catalogue_contributor,
     merge_document_contributor,
 };
-use ibcmd_restructure::schema::{TypeEntry, add_field_indexes, insert_field};
+use ibcmd_restructure::schema::{TypeEntry, add_adopted_catalogue_date_indexes, insert_field};
 
 pub(super) struct Change {
     adopted: Uuid,
@@ -824,7 +824,7 @@ pub(super) fn route(
             &FieldEntry::new(&field_name, nullable, vec![entry_type]),
         )?;
         if indexed_date {
-            add_field_indexes(&mut after, &field_name, false)?;
+            add_adopted_catalogue_date_indexes(&mut after, &field_name)?;
         }
         routes.push(Route {
             label: change.label.clone(),

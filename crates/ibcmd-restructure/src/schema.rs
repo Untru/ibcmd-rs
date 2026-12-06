@@ -600,6 +600,30 @@ pub fn add_field_indexes(
     field: &str,
     additional_order: bool,
 ) -> Result<Vec<String>> {
+    add_field_indexes_in_layout(table, field, additional_order, false)
+}
+
+/// Measured index pair for a non-nullable date of a subordinate adopted catalogue.
+pub fn add_adopted_catalogue_date_indexes(table: &mut Brace, field: &str) -> Result<Vec<String>> {
+    let fields = TableView::new(table)?.fields()?;
+    anyhow::ensure!(
+        fields.iter().any(|entry| entry.name == "OwnerID")
+            && fields.iter().any(|entry| {
+                entry.name == field
+                    && !entry.nullable
+                    && entry.types == [TypeEntry::new("T", 0, 0, "", 0)]
+            }),
+        "expected a non-nullable date on a subordinate adopted catalogue"
+    );
+    add_field_indexes_in_layout(table, field, false, true)
+}
+
+fn add_field_indexes_in_layout(
+    table: &mut Brace,
+    field: &str,
+    additional_order: bool,
+    subordinate_date: bool,
+) -> Result<Vec<String>> {
     let view = TableView::new(table)?;
     let fields: Vec<String> = view.fields()?.into_iter().map(|entry| entry.name).collect();
     let position_of = |name: &str| fields.iter().position(|candidate| candidate == name);
@@ -616,7 +640,8 @@ pub fn add_field_indexes(
     let hierarchical = has("ParentID");
     let subordinate = has("OwnerID");
     if subordinate
-        && (document
+        && (!subordinate_date
+            || document
             || hierarchical
             || additional_order
             || !existing.iter().any(|index| {
