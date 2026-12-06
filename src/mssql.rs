@@ -11957,6 +11957,26 @@ mod tests {
     }
 
     #[test]
+    fn bulk_stage_uses_exact_file_name_identity_across_database_collations() {
+        // An actual local SQL Server uses Latin1_General_CI_AS in tempdb
+        // and Cyrillic_General_CI_AS in the newly created infobase. Neither
+        // setting may dictate the identity of a staged native file name.
+        let prepare = super::build_bulk_stage_prepare_sql("ibcmd_rs_stage_Db_1");
+        assert!(
+            prepare.contains("FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL")
+        );
+        let apply = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true);
+        assert_eq!(
+            apply
+                .matches("c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName")
+                .count(),
+            2,
+            "both existence and attribute joins must use the same exact identity"
+        );
+        assert!(!apply.contains("c.FileName = s.FileName"));
+    }
+
+    #[test]
     fn bcp_command_adds_trust_cert_only_when_requested() {
         use std::path::Path;
         let collect_args = |trust: bool| -> Vec<String> {
