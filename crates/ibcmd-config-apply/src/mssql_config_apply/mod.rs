@@ -29,7 +29,7 @@ pub mod dynamic_platform85;
 pub mod errors;
 mod first;
 #[cfg(test)]
-mod first_route_tests;
+pub(crate) mod first_route_tests;
 pub mod gate;
 pub mod model;
 pub mod objects;

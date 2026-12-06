@@ -35,14 +35,60 @@ an NG table is currently outside scope and refuses. Only the proved pending
 tables and SchemaStorage marker update are sent to one locked atomic File
 mutation, retaining all other pages and the prior image as the backup.
 
-SQL owns only genuinely settled no-op in this slice. SQL Server uses the
+The initial SQL slice owned only genuinely settled no-op. SQL Server uses the
 existing dedicated transaction/precommit receipt and the complete guarded
 core snapshot, with ordinary local relation and storage-visibility proof.
 PostgreSQL uses the shared complete-inventory lockset and exact completion
-receipt, with a retained postimage read under the same transaction. Neither
-executor issues an interrupted SQL recovery or database DDL.
+receipt, with a retained postimage read under the same transaction.
 
-## Historical prerequisites still missing
+## Bounded PostgreSQL continuation
+
+At `07802add` the typed first-record planner exists. Its empty ordinary
+Catalog/Document slice can now be proved without importing the historical
+complete seed/EDS executor. The original `DBSchema` and inflated `DBNames`
+must be the coherent measured creation pair, and `DBNamesVersion` must be a
+non-nil native value. Only complete exact physical copies with a single
+non-nil prospective mobile record and optional complete `DBNames.New` /
+`.sinew` set matching the planned book/SI bytes can project to the first
+planner. Existing extension and extension-restructure rows, EDS state,
+any plan bearing generated row groups, malformed prospective parts, or
+unrepresented names refuse. Neither a compatibility mode nor XML dialect
+can select the target profile. These restrictions deliberately refuse the
+full historical mixed EDS/seed captures.
+
+Discovery binds all ordinary exact table OIDs before any payload read. A
+nonmutating preview can select status 200, then releases its locks; the
+destructive transaction acquires the original complete table set and all
+persistent catalog locks before its first read, and binds the same raw
+preimage/OIDs. The measured 72-core-relation digests are recovered verbatim
+from `fc720370f` (independent native core attestation, normalized cross-DB
+identities). The exact pending declaration must be an independently planned
+logical table and its typed physical `NG` tables, with no extra live
+relations. Under those locks, each table must be empty and have precisely
+the same column/default/storage/index/constraint definitions as a fresh
+typed renderer witness created and removed transactionally. Normalization
+changes only the exact generated names, not physical index key semantics.
+The disposal guard additionally refuses grants, foreign ownership,
+comments, security labels, extension membership and unclassified dependent
+objects; no `CASCADE` or permissions modifications are issued. The witness
+must leave the exact original public relation/index/type OID census.
+
+Each declared pending removal requires an exact `DROP TABLE` receipt; only
+status and the created-generation blob are changed by one exact held
+`UPDATE 1`. Before `COMMIT` the executor compares all raw snapshot rows,
+old core physical definitions and preserved table state, and the complete
+remaining ordinary-table and public object identities. In idle status 100
+this same stage projection proves a no-op. Subsequent own first apply uses
+the projected planner but binds the **raw** physical source, core catalog
+and OIDs again under the publication lockset; its durable preimages retain
+the actual `.new` and prospective service rows. The original combined
+create-and-apply `StageIdentity` guard is not relaxed by continuation.
+
+The compact tests use generated native-shaped fixtures and the synthetic
+wire owner for command receipts and rollback. They do not constitute fresh
+SQL catalog execution or the frozen full native-equivalent acceptance.
+
+## Historical prerequisites for the broader scope
 
 The base `e205825527fbbe22e74d1a92a1b53fe5d7938e05` deliberately lacks
 the broader first generated-record publication scope. Avoid cherry-picking
@@ -52,13 +98,13 @@ all historical work merely to expose repair.
 |---|---|
 | `784f29a01` File repair/resume | `portable::plan_first_with_empty_extension_store`, `PublicationPlan::initial_rows_for`, `ibcmd_restructure::initial::{InitialTableRows, InitialValue, InitialDateTime}`, `file_apply::tables::initial_records` and structural first tests; `snapshot/repair/pending_seed.rs` proofs of current-node identifiers, native job activation stream, typed row prefixes. Pending external-source Files owner/vector proofs require the corresponding EDS generation plan. |
 | `ce1881e41`, `547390a4d`, `d621a4907` MSSQL | The interrupted executor and resume require the above shared typed seed/EDS planner, full `require_core_schema` **and** coherent core DBNames/DBSchema creation pairing, `core_catalog_guard_sql`, exact ordinary SQL catalog/index definitions and dependency/session visibility proofs, typed `require_seeds`, and first planner/render changes that retain the raw SQL preimage while planning from the admitted projection. `d621a4907` specifically added ordinary catalog/service visibility checks; do not resurrect only the earlier deletion path. |
-| `cd3a99fa9`, `fc720370f` PostgreSQL | The historical `postgres_apply/shape.rs` renderer/physical proof, `repair_core.sql` and `docs/apply/evidence/native-create-8.3.27/postgres-repair-core-sha256.json` core catalog attestation, `planning_source`/`project_settled` pending `DBNames.New`, `.sinew`, temporary SI and Files owner registry proofs, type-specific table/seed admission and raw recovery artifact binding. Even the compact **empty** pending-table native SQL controls require the prospective service-name/version proof. |
-| `f44c13cbb` CLI | Earlier broad SQL/File profile inference from XML dialect is not used: the current File interrupted planner needs an explicitly named target profile; paired SQL interrupted routes remain refused until their own admission is ported. |
+| `cd3a99fa9`, `fc720370f` PostgreSQL | The current narrow slice recovers `repair_core.sql`, the exact 72 retained hashes, ordinary complete-empty typed table proof and raw-source binding. The full historical `shape.rs` / index-type restoration, reserved EDS DBNames-prefix admission, EDS owner and vector proofs, and type-specific populated pending seed witnesses remain unported. |
+| `f44c13cbb` CLI | Earlier broad SQL/File profile inference from XML dialect is not used: File and PostgreSQL interrupted planners require an explicitly named target profile. SQL Server interrupted routes remain refused until their own admission is ported. |
 
-The compact current test is a generated native-shaped interruption from
+The compact current tests are generated native-shaped interruptions from
 the own represented stage and separately applied donor, not a fresh native
 interruption measurement. Populated generations, EDS, unrepresented
 prospective service records, later 400/500 states, active dynamic generation,
-and SQL interruption remain outside the safe write scope. Keep #884 open
+and SQL Server interruption remain outside the safe write scope. Keep #884 open
 until the independent native-equivalent SQL and complete File recovery gates
 are proven; the settled no-op is not that acceptance.

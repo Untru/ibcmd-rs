@@ -635,97 +635,107 @@ fn serve(
                 .as_bytes(),
             );
         } else {
-            let (oids, rows): (&[u32], Vec<Vec<String>>) =
-                if sql.contains("current_setting('max_identifier_length')") {
-                    (&[25], one("63".into()))
-                } else if sql.contains("ORDER BY c.relname") {
-                    (
-                        &[25],
-                        RELATIONS
-                            .iter()
-                            .map(|name| vec![name.to_string()])
-                            .collect(),
-                    )
-                } else if sql.contains("pg_inherits") {
-                    (
-                        &[25, 16, 16, 16],
-                        RELATIONS
-                            .iter()
-                            .map(|name| vec![name.to_string(), "t".into(), "t".into(), "f".into()])
-                            .collect(),
-                    )
-                } else if sql.contains("json_build_object") {
-                    let binding = std::str::from_utf8(&params[0]).unwrap();
-                    let table = table_name(binding);
-                    (&[25], one(definition(table).to_string()))
-                } else if sql.contains("FROM pg_catalog.pg_database") {
-                    (
-                        &[25, 20, 25, 23],
-                        vec![vec![
-                            "synthetic".into(),
-                            "42".into(),
-                            "127.0.0.1/32".into(),
-                            "5432".into(),
-                        ]],
-                    )
-                } else if sql.contains("SELECT count(*) FROM") {
-                    let table = table_name(sql);
-                    let count =
-                        usize::from(table == "_configchngr" && scenario == Scenario::Registration);
-                    (&[20], one(count.to_string()))
-                } else if sql.contains("SELECT row_to_json(t)::text") {
-                    let table = table_name(sql);
-                    if table == "_MiXeDControl" {
-                        let value = if writes && scenario == Scenario::RetainedDrift {
-                            18
-                        } else {
-                            17
-                        };
-                        (&[25], one(json!({"id":value}).to_string()))
-                    } else if table == "_configchngr" && scenario == Scenario::Registration {
-                        (&[25], one(json!({"id":1}).to_string()))
+            let (oids, rows): (&[u32], Vec<Vec<String>>) = if sql
+                .contains("current_setting('max_identifier_length')")
+            {
+                (&[25], one("63".into()))
+            } else if sql.contains("c.oid::pg_catalog.text") {
+                (
+                    &[25, 25, 16],
+                    RELATIONS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| vec![name.to_string(), (101 + i).to_string(), "t".into()])
+                        .collect(),
+                )
+            } else if sql.contains("ORDER BY c.relname") {
+                (
+                    &[25],
+                    RELATIONS
+                        .iter()
+                        .map(|name| vec![name.to_string()])
+                        .collect(),
+                )
+            } else if sql.contains("pg_inherits") {
+                (
+                    &[25, 16, 16, 16],
+                    RELATIONS
+                        .iter()
+                        .map(|name| vec![name.to_string(), "t".into(), "t".into(), "f".into()])
+                        .collect(),
+                )
+            } else if sql.contains("json_build_object") {
+                let binding = std::str::from_utf8(&params[0]).unwrap();
+                let table = table_name(binding);
+                (&[25], one(definition(table).to_string()))
+            } else if sql.contains("FROM pg_catalog.pg_database") {
+                (
+                    &[25, 20, 25, 23],
+                    vec![vec![
+                        "synthetic".into(),
+                        "42".into(),
+                        "127.0.0.1/32".into(),
+                        "5432".into(),
+                    ]],
+                )
+            } else if sql.contains("SELECT count(*) FROM") {
+                let table = table_name(sql);
+                let count =
+                    usize::from(table == "_configchngr" && scenario == Scenario::Registration);
+                (&[20], one(count.to_string()))
+            } else if sql.contains("SELECT row_to_json(t)::text") {
+                let table = table_name(sql);
+                if table == "_MiXeDControl" {
+                    let value = if writes && scenario == Scenario::RetainedDrift {
+                        18
                     } else {
-                        (&[25], vec![])
-                    }
-                } else if sql.contains("LOCALTIMESTAMP") {
-                    (&[25], one(PUBLISH_CLOCK.into()))
-                } else if sql.contains("FROM public.dbschema") {
-                    (&[17], one(bytea(&working.published_schema)))
-                } else if sql.contains("FROM public.schemastorage") {
-                    (
-                        &[23, 23, 17, 17, 17],
-                        working
-                            .schema_storage
-                            .iter()
-                            .map(|row| {
-                                vec![
-                                    row.id.to_string(),
-                                    row.status.to_string(),
-                                    bytea(&row.current_schema),
-                                    bytea(&row.new_generation_created),
-                                    bytea(&row.new_generation_dropped),
-                                ]
-                            })
-                            .collect(),
-                    )
-                } else if sql.contains("octet_length(binarydata)") {
-                    let table = sql
-                        .split_once("FROM public.")
-                        .unwrap()
-                        .1
-                        .split_whitespace()
-                        .next()
-                        .unwrap();
-                    (
-                        &[25, 23, 25, 25, 23, 20, 17, 23],
-                        row_set(&mut working, table)
-                            .iter()
-                            .map(row_values)
-                            .collect(),
-                    )
+                        17
+                    };
+                    (&[25], one(json!({"id":value}).to_string()))
+                } else if table == "_configchngr" && scenario == Scenario::Registration {
+                    (&[25], one(json!({"id":1}).to_string()))
                 } else {
-                    panic!("unexpected synthetic SELECT {sql}")
-                };
+                    (&[25], vec![])
+                }
+            } else if sql.contains("LOCALTIMESTAMP") {
+                (&[25], one(PUBLISH_CLOCK.into()))
+            } else if sql.contains("FROM public.dbschema") {
+                (&[17], one(bytea(&working.published_schema)))
+            } else if sql.contains("FROM public.schemastorage") {
+                (
+                    &[23, 23, 17, 17, 17],
+                    working
+                        .schema_storage
+                        .iter()
+                        .map(|row| {
+                            vec![
+                                row.id.to_string(),
+                                row.status.to_string(),
+                                bytea(&row.current_schema),
+                                bytea(&row.new_generation_created),
+                                bytea(&row.new_generation_dropped),
+                            ]
+                        })
+                        .collect(),
+                )
+            } else if sql.contains("octet_length(binarydata)") {
+                let table = sql
+                    .split_once("FROM public.")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                (
+                    &[25, 23, 25, 25, 23, 20, 17, 23],
+                    row_set(&mut working, table)
+                        .iter()
+                        .map(row_values)
+                        .collect(),
+                )
+            } else {
+                panic!("unexpected synthetic SELECT {sql}")
+            };
             send_rows(&mut socket, oids, rows);
         }
         assert_eq!(receive(&mut socket).unwrap().0, b'S');
