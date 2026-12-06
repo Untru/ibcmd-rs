@@ -37,6 +37,20 @@ fn direct_capacity(page_size: usize) -> usize {
 }
 
 impl Object {
+    /// Allocates an object exclusively at the end of the private file generation.
+    pub(crate) fn create(pager: &mut Pager<'_>, content: &[u8]) -> Result<Self> {
+        let mut object = Self {
+            header_page: pager.append_page()?,
+            fat: 0,
+            counter: 0,
+            length_counter: 0,
+            len: 0,
+            pages: Vec::new(),
+            tables: Vec::new(),
+        };
+        object.rewrite(pager, content)?;
+        Ok(object)
+    }
     pub(crate) fn open(pager: &mut Pager<'_>, header_page: u32) -> Result<Object> {
         pager.check_page(header_page, "Заголовок объекта")?;
         let page = pager.read_page(header_page)?;
