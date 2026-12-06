@@ -21,6 +21,9 @@ pub mod configuration_rows {
     pub const VERSIONS: &str = "versions";
     /// Incomplete import rows are not ordinary prepared module bodies.
     pub const STAGE_NEW_SUFFIX: &str = ".new";
+    /// Persisted native online publication markers.
+    pub const DYNAMIC_MARKER: &str = "dynamicallyupdated";
+    pub const DYNAMIC_ALIAS_INFIX: &str = "_dynupdate_";
 }
 
 pub const DB_NAMES: &str = "DBNames";
@@ -30,6 +33,11 @@ pub const DB_NAMES_EXTENSION_VERSION_PREFIX: &str = "DBNamesVersion-DBNames-Ext-
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+/// The native prospective Files/Params publication suffix.
+pub const PROSPECTIVE_SERVICE_SUFFIX: &str = "NEW";
+pub use ibcmd_schema::external_data_source::{
+    FILE_OWNER_PREFIX as EDS_FILE_OWNER_PREFIX, FILE_OWNER_VECTOR as EDS_FILE_OWNER_VECTOR,
+};
 
 /// The empty configuration's XDTO model, before any family contributes
 /// generated types. Its imports are platform vocabulary, not application data.

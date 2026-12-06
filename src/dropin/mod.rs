@@ -42,6 +42,7 @@ mod generation_id;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
+mod repair;
 mod reset;
 
 use std::ffi::OsString;
@@ -141,6 +142,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Save(request)) => run_save(request),
         Ok(Invocation::Load(request)) => run_load(request),
         Ok(Invocation::Reset(common)) => reset::run(common),
+        Ok(Invocation::Repair(common)) => repair::run(common),
         Err(refusal) => {
             print_refusal(&refusal, &program_name());
             refusal_exit_code(&refusal)

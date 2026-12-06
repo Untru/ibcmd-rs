@@ -393,6 +393,17 @@ impl<'a> TableView<'a> {
         self.items[1].as_str().unwrap_or_default()
     }
 
+    /// Native top-level system allocation number.
+    pub fn number(&self) -> Result<u64> {
+        unsigned(&self.items[2], "a table number")
+    }
+
+    /// Compare the complete schema-owned declaration except its assigned
+    /// number. Unknown fields remain part of the equality proof.
+    pub fn same_definition_except_number(&self, other: &Self) -> bool {
+        self.items[..2] == other.items[..2] && self.items[3..] == other.items[3..]
+    }
+
     /// The owner's name for a sub-table.
     pub fn owner_name(&self) -> &'a str {
         self.items[3].as_str().unwrap_or_default()

@@ -64,6 +64,7 @@
 | `infobase config save` | Да | Да | Да* | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано. PostgreSQL: синтетическая проверка #873, живой прогон текущего коммита открыт |
 | `infobase config load` | Да | Да | Да | CF → подготовка ConfigSave, не автоматическое применение |
 | `infobase config reset` | Да, обычная стадия | Да, обычная стадия* | Да, обычная стадия* | Удалить только подготовленную основную ConfigSave; не исправляет незавершённые операции; реальная SQL-приёмка открыта (#876) |
+| `infobase config repair` | Ограниченное измеренное первое применение | Только settled no-op* | Только settled no-op* | File: точные копии `.new`, status 200 и пустые доказанные NG; последующее собственное apply. Прерванные SQL-фазы, заполненные NG и другие неизвестные состояния отклоняются (#884 остаётся открытым) |
 | `infobase config generation-id` | Да | Да* | Да* | Чтение целого эффективного поколения основной конфигурации; реальная SQL-приёмка открыта (#875) |
 | `infobase config data-separation list` | Да | Да* | Да* | Имена декларативных разделителей обычной активной конфигурации, без runtime-значений; живая SQL-приёмка открыта (#882) |
 | `infobase config check` | Да | Да* | Да* | Проверка эффективных метаданных без записи и без платформы; не компиляция BSL, живая SQL-приёмка открыта (#885) |
@@ -734,7 +735,7 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
   `mobile-client`, `session`, `lock`, `binary-data-storage`;
 - команды `infobase dump`, `restore`, `clear`, `replicate` и параметр
   `infobase create --restore`;
-- `infobase config repair`,
+- неподдерживаемые состояния `infobase config repair`,
   `support`, не реализованные режимы `data-separation`, `extension`, `sign`;
 - `config generation-id` для расширений, удалённого/управляемого соединения
   или аутентификации внутреннего пользователя 1С;

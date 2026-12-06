@@ -102,6 +102,10 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
   preserving complete preparation and active state; reuse the existing typed
   graph and configuration snapshots. [Design](design-portable-config-check.md).
+- [ ] 7k (#884). Recover measured interrupted publication states; verify
+  exact stage, schema and pending physical preimages. The empty-pending
+  first File and settled-only SQL subroutes do not complete interrupted SQL,
+  populated File generations or later-phase acceptance.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

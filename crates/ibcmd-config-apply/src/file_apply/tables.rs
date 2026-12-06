@@ -135,7 +135,7 @@ fn native_indexes(schema: &DbSchema, name: &str) -> Result<Vec<IndexDef>> {
     anyhow::bail!("File table {name} has no lossless index source")
 }
 
-fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinition> {
+pub(super) fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinition> {
     let source = source_fields(schema, &table.name)?;
     let fields = table
         .columns

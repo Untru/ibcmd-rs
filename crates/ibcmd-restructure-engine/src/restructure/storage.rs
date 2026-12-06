@@ -25,6 +25,8 @@ pub const STATUS_IDLE: i64 = 100;
 pub const STATUS_CREATED: i64 = 200;
 pub const STATUS_LOADED: i64 = 400;
 pub const STATUS_DROPPED: i64 = 500;
+/// Physical table suffix of the native pending generation.
+pub const NEW_GENERATION_SUFFIX: &str = "NG";
 
 /// `NewGenCreated` / `NewGenDropped` when nothing is in flight: BOM + `{0,` CRLF `{0}` CRLF `}`.
 pub const EMPTY_GENERATION: &[u8] = b"\xEF\xBB\xBF{0,\r\n{0}\r\n}";

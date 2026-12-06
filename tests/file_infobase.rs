@@ -677,6 +677,412 @@ fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
 }
 
 #[test]
+fn repair_resumes_measured_empty_first_file_generation_on_both_profiles() {
+    use ibcmd_config_apply::snapshot::file as snapshot;
+    use ibcmd_filedb::{Cell, FieldKind, Mutation, TableDefinition, Timestamp, open_for_write};
+    use ibcmd_restructure::schema::{DbSchema, TableView, physical_tables};
+    use ibcmd_restructure::service_cache::MOBILE_VERSIONS;
+    use ibcmd_restructure_engine::restructure::storage;
+
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("first-repair");
+        let source = ordinary_first_source(&dir, modern);
+        let base = dir.join("base.1CD");
+        let donor = dir.join("donor.1CD");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            source.clone().into_os_string(),
+        ]));
+        let mut session = open_for_write(&base).unwrap();
+        let staged = session.config_rows("CONFIGSAVE").unwrap();
+        let mut params = session.config_rows("PARAMS").unwrap();
+        let mut files = session.config_rows("FILES").unwrap();
+        let mut retained = staged[0].clone();
+        retained.file_name = "retained-param-fixture".into();
+        retained.attributes = 7;
+        params.push(retained.clone());
+        retained.file_name = "retained-file-fixture".into();
+        files.push(retained);
+        session
+            .mutate(&[
+                Mutation::Config {
+                    table: "PARAMS",
+                    rows: &params,
+                },
+                Mutation::Config {
+                    table: "FILES",
+                    rows: &files,
+                },
+            ])
+            .unwrap();
+        let mut session = open_for_write(&base).unwrap();
+        let prepared = snapshot::read(&mut session).unwrap().configuration;
+        let params = session.config_rows("PARAMS").unwrap();
+        let mut files = session.config_rows("FILES").unwrap();
+        let old_schema_rows = session.rows("DBSCHEMA").unwrap();
+        drop(session);
+        fs::copy(&base, &donor).unwrap();
+        let apply = |target: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(target),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+            ])
+        };
+        let repair = |mode: &[&str]| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                "repair".into(),
+                db_path(&base),
+                platform_arg.clone(),
+            ];
+            args.extend(mode.iter().map(std::ffi::OsString::from));
+            run_without_platform(&args)
+        };
+        let assert_refused = |reason: &str| {
+            let before = fs::read(&base).unwrap();
+            let backup = fs::read(ibcmd_filedb::backup_file(&base)).unwrap();
+            let result = repair(&[]);
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(reason),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&base).unwrap(), before);
+            assert_eq!(fs::read(ibcmd_filedb::backup_file(&base)).unwrap(), backup);
+        };
+        // Native settled repair is not a graph check. Preserve even a missing
+        // descriptor; refuse malformed protocol and dynamic/unknown markers.
+        let root = staged.iter().find(|row| row.file_name == "root").unwrap();
+        let owner = ibcmd_restructure::configuration_service::parse_root_plain(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(&root.binary).unwrap(),
+        )
+        .unwrap()
+        .configuration_uuid;
+        let missing = staged
+            .iter()
+            .filter(|row| row.file_name != owner)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(missing.len() < staged.len());
+        ibcmd_filedb::replace_config_table(&base, "CONFIGSAVE", &missing).unwrap();
+        let before = fs::read(&base).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&base)).unwrap();
+        ok(&repair(&["--fix-metadata"]));
+        assert_eq!(fs::read(&base).unwrap(), before);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&base)).unwrap(), backup);
+        let mut malformed = staged.clone();
+        let deleted = malformed
+            .iter_mut()
+            .find(|row| row.file_name == "deleted")
+            .unwrap();
+        deleted.binary = ibcmd_module_blob::deflate_raw(b"1").unwrap();
+        deleted.data_size = deleted.binary.len() as u64;
+        ibcmd_filedb::replace_config_table(&base, "CONFIGSAVE", &malformed).unwrap();
+        assert_refused("deletion count differs");
+        let mut dynamic = staged.clone();
+        let mut marker = root.clone();
+        marker.file_name = "DynamicallyUpdated".into();
+        dynamic.push(marker);
+        ibcmd_filedb::replace_config_table(&base, "CONFIGSAVE", &dynamic).unwrap();
+        assert_refused("unclassified recovery marker");
+        ibcmd_filedb::replace_config_table(&base, "CONFIGSAVE", &staged).unwrap();
+        ok(&apply(&donor));
+        let mut donor_session = open_for_write(&donor).unwrap();
+        let donor_snapshot = snapshot::read(&mut donor_session).unwrap().configuration;
+        let old = DbSchema::parse(&prepared.published_schema).unwrap();
+        let intended = DbSchema::parse(&donor_snapshot.published_schema).unwrap();
+        let pending = DbSchema::from_tables(
+            intended
+                .tables()
+                .iter()
+                .filter(|entry| {
+                    old.position(TableView::new(entry).unwrap().name())
+                        .is_none()
+                })
+                .cloned()
+                .collect(),
+        );
+        assert!(!pending.is_empty());
+        let mut definitions = Vec::new();
+        for position in 0..pending.len() {
+            for physical in physical_tables(&pending.view(position).unwrap()).unwrap() {
+                let actual = donor_session
+                    .tables()
+                    .find(|table| table.name.eq_ignore_ascii_case(&physical.name))
+                    .unwrap_or_else(|| panic!("missing donor relation {}", physical.name));
+                definitions.push(TableDefinition {
+                    name: format!("{}NG", actual.name.to_uppercase()),
+                    fields: actual.fields.clone(),
+                    indexes: actual.indexes.clone(),
+                });
+            }
+        }
+        let mut mobile = donor_session
+            .config_rows("FILES")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.file_name == MOBILE_VERSIONS)
+            .unwrap();
+        mobile.file_name.push_str("NEW");
+        files.push(mobile);
+        drop(donor_session);
+        let clones: Vec<_> = staged
+            .iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row.file_name.push_str(".new");
+                row
+            })
+            .collect();
+        let session = open_for_write(&base).unwrap();
+        session
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: &clones,
+                },
+                Mutation::Config {
+                    table: "FILES",
+                    rows: &files,
+                },
+            ])
+            .unwrap();
+        let mut bad_clones = clones.clone();
+        bad_clones[0].attributes ^= 1;
+        ibcmd_filedb::replace_config_table(&base, "CONFIG", &bad_clones).unwrap();
+        assert_refused("prepublication physical copy differs");
+        ibcmd_filedb::replace_config_table(&base, "CONFIG", &clones).unwrap();
+        let mut bad_files = files.clone();
+        let mobile = bad_files
+            .iter_mut()
+            .find(|row| row.file_name == format!("{MOBILE_VERSIONS}NEW"))
+            .unwrap();
+        mobile.creation = Timestamp([0xff; 7]);
+        mobile.modified = mobile.creation;
+        ibcmd_filedb::replace_config_table(&base, "FILES", &bad_files).unwrap();
+        assert_refused("pending mobile clock");
+        ibcmd_filedb::replace_config_table(&base, "FILES", &files).unwrap();
+        let early = fs::read(&base).unwrap();
+        let early_backup = fs::read(ibcmd_filedb::backup_file(&base)).unwrap();
+        for mode in [
+            &[][..],
+            &["--commit"][..],
+            &["--rollback"][..],
+            &["--fix-metadata"][..],
+            &["--commit", "--fix-metadata"][..],
+            &["--rollback", "--fix-metadata"][..],
+        ] {
+            ok(&repair(mode));
+            assert_eq!(fs::read(&base).unwrap(), early);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&base)).unwrap(),
+                early_backup
+            );
+        }
+        let mut session = open_for_write(&base).unwrap();
+        let table = session.table("SCHEMASTORAGE").unwrap();
+        let status = table
+            .fields
+            .iter()
+            .position(|field| field.name == "STATUS")
+            .unwrap();
+        let created = table
+            .fields
+            .iter()
+            .position(|field| field.name == "NEWGENCREATED")
+            .unwrap();
+        let mut schemas = session.rows("SCHEMASTORAGE").unwrap();
+        assert_eq!(schemas.len(), 1);
+        schemas[0][status] = Cell::Number(storage::STATUS_CREATED.to_string());
+        schemas[0][created] = Cell::Binary(pending.to_text());
+        let mut mutations = vec![Mutation::Rows {
+            table: "SCHEMASTORAGE",
+            rows: &schemas,
+        }];
+        mutations.extend(definitions.iter().map(|definition| Mutation::Define {
+            definition,
+            rows: &[],
+        }));
+        session.mutate(&mutations).unwrap();
+        let interrupted = fs::read(&base).unwrap();
+        // An extra NG relation is not licensed by its suffix alone.
+        let mut extra = definitions[0].clone();
+        extra.name = "_UNCLASSIFIEDNG".into();
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &extra,
+                rows: &[],
+            }])
+            .unwrap();
+        let bad = fs::read(&base).unwrap();
+        let bad_backup = fs::read(ibcmd_filedb::backup_file(&base)).unwrap();
+        assert!(!repair(&[]).status.success());
+        assert_eq!(fs::read(&base).unwrap(), bad);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&base)).unwrap(),
+            bad_backup
+        );
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Drop { table: &extra.name }])
+            .unwrap();
+        let mut later = schemas.clone();
+        later[0][status] = Cell::Number(storage::STATUS_LOADED.to_string());
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &later,
+            }])
+            .unwrap();
+        assert_refused("unclassified recovery status");
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &schemas,
+            }])
+            .unwrap();
+        let populated = definitions[0]
+            .fields
+            .iter()
+            .map(|field| {
+                if field.nullable {
+                    return Cell::Null;
+                }
+                match field.kind {
+                    FieldKind::Binary => Cell::Binary(vec![0; field.length as usize]),
+                    FieldKind::Bool => Cell::Bool(false),
+                    FieldKind::Numeric => Cell::Number("0".into()),
+                    FieldKind::FixedString | FieldKind::VarString | FieldKind::Text => {
+                        Cell::String("x".into())
+                    }
+                    FieldKind::RowVersion => Cell::RowVersion([1; 16]),
+                    FieldKind::Image => Cell::Binary(vec![]),
+                    FieldKind::DateTime => {
+                        Cell::DateTime(Timestamp::new(2026, 1, 1, 0, 0, 0).unwrap())
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        let table = definitions[0].name.as_str();
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table,
+                rows: &[populated],
+            }])
+            .unwrap();
+        assert_refused("contains unrepresented initial/application rows");
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Rows { table, rows: &[] }])
+            .unwrap();
+        let before_repair = fs::read(&base).unwrap();
+        ok(&repair(&["--rollback"]));
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&base)).unwrap(),
+            before_repair
+        );
+        let repaired = fs::read(&base).unwrap();
+        assert_ne!(repaired, interrupted);
+        let mut session = open_for_write(&base).unwrap();
+        for definition in &definitions {
+            assert!(session.table(&definition.name).is_none());
+        }
+        assert_eq!(session.config_rows("CONFIG").unwrap(), clones);
+        assert_eq!(session.config_rows("CONFIGSAVE").unwrap(), staged);
+        assert_eq!(session.config_rows("FILES").unwrap(), files);
+        assert_eq!(session.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(session.rows("DBSCHEMA").unwrap(), old_schema_rows);
+        let schema_rows = session.rows("SCHEMASTORAGE").unwrap();
+        let mut expected_schema_rows = schemas.clone();
+        expected_schema_rows[0][status] = Cell::Number(storage::STATUS_IDLE.to_string());
+        expected_schema_rows[0][created] = Cell::Binary(storage::EMPTY_GENERATION.to_vec());
+        assert_eq!(schema_rows, expected_schema_rows);
+        assert_eq!(
+            schema_rows[0][status],
+            Cell::Number(storage::STATUS_IDLE.to_string())
+        );
+        assert_eq!(
+            schema_rows[0][created],
+            Cell::Binary(storage::EMPTY_GENERATION.to_vec())
+        );
+        drop(session);
+        ok(&repair(&[]));
+        assert_eq!(fs::read(&base).unwrap(), repaired);
+        ok(&apply(&base));
+        let mut session = open_for_write(&base).unwrap();
+        let published = snapshot::read(&mut session).unwrap().configuration;
+        assert!(published.staged.is_empty());
+        assert!(
+            published
+                .active
+                .iter()
+                .all(|row| !row.name.ends_with(".new"))
+        );
+        assert!(published.files.iter().all(|row| !row.name.ends_with("NEW")));
+        assert_eq!(published.published_schema, donor_snapshot.published_schema);
+        let version = |state: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
+            state
+                .active
+                .iter()
+                .filter(|row| row.name == "versions")
+                .map(|row| {
+                    (
+                        row.name.clone(),
+                        row.part,
+                        row.bytes.clone(),
+                        row.data_size,
+                        row.attributes,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Both candidates publish the exact original prepared generation;
+        // their new active timestamps need not be equal.
+        assert_eq!(version(&published), version(&donor_snapshot));
+        drop(session);
+        let first_export = dir.join("donor-export");
+        let resumed_export = dir.join("resumed-export");
+        for (path, output) in [(&donor, &first_export), (&base, &resumed_export)] {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(path),
+                platform_arg.clone(),
+                output.clone().into_os_string(),
+            ]));
+        }
+        assert_same_tree(&first_export, &resumed_export, &["ConfigDumpInfo.xml"]);
+        let done = fs::read(&base).unwrap();
+        ok(&repair(&[]));
+        ok(&apply(&base));
+        assert_eq!(fs::read(&base).unwrap(), done);
+    }
+}
+
+#[test]
 fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
         let dir = scratch("own-first-apply");
