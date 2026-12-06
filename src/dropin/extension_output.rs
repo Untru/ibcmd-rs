@@ -1,4 +1,9 @@
 //! Common atomic source tree publication for named and bundled extensions.
+mod tree;
+#[cfg(test)]
+pub(crate) use tree::seal_tree;
+pub(crate) use tree::{TreeWitness, certify_report, verify_tree};
+
 use crate::{
     infobase::{OutputDirectoryNotEmpty, export_commands::validate_unlinked_path},
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
@@ -13,7 +18,7 @@ use std::{
 /// An unclassified staging tree must be preserved for inspection instead of
 /// being recursively removed as owned scratch.
 #[derive(Debug)]
-pub(super) struct UnboundOutputTree;
+pub(crate) struct UnboundOutputTree;
 impl std::fmt::Display for UnboundOutputTree {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("extension output staging custody could not be confirmed")
@@ -347,7 +352,7 @@ impl Drop for NewParents {
     }
 }
 
-pub(super) fn atomic_output_verified<P, T>(
+pub(crate) fn atomic_output_verified<P, T>(
     output: &Path,
     prepare: impl FnOnce() -> Result<P>,
     render: impl FnOnce(P, &Path) -> Result<T>,

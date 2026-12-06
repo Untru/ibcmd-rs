@@ -1,7 +1,7 @@
 //! Exact active File CAS capture on one held read descriptor.
 use super::{
-    ActiveArchive, CasPart, Version, read_archive, require_no_dynamic, require_settled_schema,
-    selected_digest,
+    ActiveArchive, CasPart, Version, all_digests, read_archive, require_no_dynamic,
+    require_settled_schema, selected_digest,
 };
 use crate::{mssql_dump::cas::CasHash, mssql_extensions::inventory::NativeRegistryEntry};
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +19,41 @@ pub(super) fn capture(
     let mut db = FileDb::open_source(path, || {
         crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
     })?;
+    capture_on(&mut db, name, requested)
+}
+
+pub(super) fn capture_on(
+    db: &mut FileDb,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<ActiveArchive> {
+    let entries = settled_inventory(db)?;
+    let root = selected_digest(&entries, name)?;
+    let headers = db.config_headers("CONFIGCAS")?;
+    read_file_archive(db, &headers, root, requested)
+}
+
+pub(super) fn capture_bundle(
+    db: &mut FileDb,
+    requested: Option<Version>,
+    writer: &mut crate::dropin::extension_bundle::BundleWriter,
+) -> Result<()> {
+    let roots = all_digests(&settled_inventory(db)?)?;
+    writer.register_names(roots.iter().map(|(name, _)| name.as_str()))?;
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let base = crate::mssql_dump::extension::file_active_extension_base_provider(db)?;
+    let headers = db.config_headers("CONFIGCAS")?;
+    for (name, root) in roots {
+        crate::cancel::check()?;
+        let archive = read_file_archive(db, &headers, root, requested)?;
+        writer.write_archive(&name, archive, base.clone(), "storage:file-configcas")?;
+    }
+    Ok(())
+}
+
+fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         ensure!(
             db.config_headers(table)?.is_empty(),
@@ -92,15 +127,22 @@ pub(super) fn capture(
             &row.zipped_info,
         )?);
     }
-    let root = selected_digest(&entries, name)?;
-    let headers = db.config_headers("CONFIGCAS")?;
+    Ok(entries)
+}
+
+fn read_file_archive(
+    db: &mut FileDb,
+    headers: &[ibcmd_filedb::ConfigRow],
+    root: CasHash,
+    requested: Option<Version>,
+) -> Result<ActiveArchive> {
     read_archive(root, requested, |hashes| {
         let names = hashes
             .iter()
             .map(|hash| hash.to_hex())
             .collect::<BTreeSet<_>>();
         let mut expected = BTreeMap::new();
-        for row in &headers {
+        for row in headers {
             crate::cancel::check()?;
             let folded = row.file_name.to_ascii_lowercase();
             if names.contains(&folded) {

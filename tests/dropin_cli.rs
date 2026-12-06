@@ -197,7 +197,11 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_malformed(&args, "Указана неполная команда");
             }
             // served: without its path it asks for one
-            NodeKind::Export | NodeKind::Import | NodeKind::Save | NodeKind::Load => {
+            NodeKind::Export
+            | NodeKind::ExportAllExtensions
+            | NodeKind::Import
+            | NodeKind::Save
+            | NodeKind::Load => {
                 assert_malformed(&args, "Не указано значение параметра");
             }
             // served: without its directory it asks for one
@@ -650,6 +654,27 @@ fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert!(!cfe.exists());
+}
+
+#[test]
+fn complete_extension_bundle_report_is_protected_even_on_refusal() {
+    let root = TempDir::new("extension-bundle-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let destination = root.path().join("bundle");
+    let invoke = |report: &Path| {
+        let flag = format!("--report={}", report.display());
+        run(&["infobase", "config", "export", "all-extensions", &absent_db, &flag, destination.to_str().unwrap()])
+    };
+    let inside = destination.join("receipt.json");
+    let failure = invoke(&inside);
+    assert_eq!(failure.status.code(), Some(FAILED));
+    assert!(text(&failure.stderr).contains("extension report overlaps"));
+    assert!(!destination.exists());
+    let outside = root.path().join("reports/receipt.json");
+    assert_eq!(invoke(&outside).status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(outside).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(!destination.exists());
 }
 
 #[test]
