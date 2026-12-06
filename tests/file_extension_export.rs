@@ -58,6 +58,427 @@ fn hashes(root: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Two independently named compact active CAS images in an actual own
+/// created 1CD. The extension setup is a test-only physical fixture, not
+/// an extension-install command.
+fn property_fixture(platform: &str, format: u32) -> Scratch {
+    use ibcmd_dump::mssql_dump::cas::CasHash;
+    use ibcmd_filedb::{
+        Cell, ConfigRow, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+        Timestamp,
+    };
+    use ibcmd_mssql_extensions::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    };
+    use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+    let root = Scratch(
+        std::env::temp_dir().join(format!("file-extension-property-{}", uuid::Uuid::new_v4())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-infobase")
+        .join(if format == 80327 {
+            "empty-xml-8.3.27"
+        } else {
+            "tiny-source"
+        });
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "create",
+            "--create-database",
+            "--locale=en_US",
+            "--apply",
+        ])
+        .arg(format!("--db-path={}", root.0.display()))
+        .arg(format!("--platform={platform}"))
+        .arg(format!("--import={}", source.display()))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut cas = Vec::new();
+    let mut registry = Vec::new();
+    for (i, name) in ["E", "Other"].into_iter().enumerate() {
+        let owner = uuid::Uuid::from_u128(0x902100 + i as u128);
+        let payload =
+            ibcmd_module_blob::deflate_raw(format!("clean-room extension body {i}").as_bytes())
+                .unwrap();
+        let content = CasHash::for_packed_bytes(&payload);
+        let identity = ConfigInfoIdentity {
+            storage_format: format,
+            configuration_id: owner,
+            descriptor: vec![],
+        };
+        let manifest = ibcmd_module_blob::deflate_raw(
+            &generate_container_configinfo_manifest(
+                &identity,
+                &[ExtensionStageRow::new(owner.to_string(), payload.clone())],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let root_hash = CasHash::for_packed_bytes(&manifest);
+        for (hash, binary) in [(content, payload), (root_hash, manifest)] {
+            cas.push(ConfigRow {
+                file_name: hash.to_hex(),
+                part_no: 0,
+                creation: Timestamp([0; 7]),
+                modified: Timestamp([0; 7]),
+                attributes: 0,
+                data_size: binary.len() as u64,
+                binary,
+            });
+        }
+        let mut blob = property_witnesses()[0].clone();
+        blob[L::MAGIC.len()..L::PREFIX_BYTES].copy_from_slice(root_hash.as_bytes());
+        blob[L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.start
+            ..L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.end]
+            .fill(0);
+        let mut version = [0; 16];
+        version[..4].copy_from_slice(&1u32.to_le_bytes());
+        version[8..12].copy_from_slice(&1u32.to_le_bytes());
+        registry.push(vec![
+            Cell::Binary(
+                uuid::Uuid::from_u128(0x902200 + i as u128)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            Cell::Number((i + 1).to_string()),
+            Cell::String(name.into()),
+            Cell::DateTime(Timestamp([0; 7])),
+            Cell::Number("2".into()),
+            Cell::Number("1".into()),
+            Cell::Binary(blob),
+            Cell::String(L::EMPTY_FILE_MASTER_NODE.into()),
+            Cell::Bool(false),
+            Cell::RowVersion(version),
+        ]);
+    }
+    let control = TableDefinition {
+        name: "EXTCONTROL".into(),
+        fields: vec![Field {
+            name: "ID".into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length: 16,
+            precision: 0,
+            case_insensitive: false,
+        }],
+        indexes: vec![IndexDefinition {
+            name: "CONTROLKEY".into(),
+            unique: true,
+            fields: vec![IndexField {
+                name: "ID".into(),
+                length: 16,
+            }],
+        }],
+    };
+    ibcmd_filedb::open_for_write(&root.0)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIGCAS",
+                rows: &cas,
+            },
+            Mutation::Rows {
+                table: "_EXTENSIONSINFO",
+                rows: &registry,
+            },
+            Mutation::Define {
+                definition: &control,
+                rows: &[vec![Cell::Binary(vec![0x42; 16])]],
+            },
+        ])
+        .unwrap();
+    root
+}
+
+fn property_witnesses() -> [Vec<u8>; 7] {
+    // The two native profiles agreed after normalizing only CAS digest and
+    // metadata UUID. These rows are measured, not generated by the planner.
+    [
+      "43c29a141111111111111111111111111111111111111111a19a08000000030000000081819a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81818220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000a0000000081819a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81818220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000b0000000082819a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81818220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000c0000000082819a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81828220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000d0000000082970b22043504410442041f0440043e04440438043b044c049a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81828220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000e00000000829a1350726f6265202251756f746564225c506174689a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81828220",
+      "43c29a141111111111111111111111111111111111111111a29a080000000f00000000829a1350726f6265202251756f746564225c506174689a307b2223222c30303030303030302d303030302d343030302d383030302d3030303030303030303061612c0a7b307d0a7d81828220",
+    ].map(|hex|hex.as_bytes().chunks_exact(2).map(|pair|u8::from_str_radix(std::str::from_utf8(pair).unwrap(),16).unwrap()).collect())
+}
+
+#[test]
+fn own_extension_property_update_exact_epochs_and_rows_on_both_file_profiles() {
+    use ibcmd_filedb::{Cell, FileDb, Mutation, Row};
+    use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+    for (platform, format) in [("8.3.27.2214", 80327), ("8.5.1.1529", 80501)] {
+        let lab = property_fixture(platform, format);
+        let file = lab.0.join("1Cv8.1CD");
+        let backup = ibcmd_filedb::backup_file(&lab.0);
+        let capture = || {
+            let mut db = FileDb::open(&lab.0).unwrap();
+            let names = db.tables().map(|t| t.name.clone()).collect::<Vec<_>>();
+            names
+                .into_iter()
+                .map(|n| {
+                    let rows = db.rows(&n).unwrap();
+                    (n, rows)
+                })
+                .collect::<BTreeMap<String, Vec<Row>>>()
+        };
+        let query = |name: &str, args: &[&str], profile: &str| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("PATH", "")
+                .args(["infobase", "config", "extension", "update"])
+                .arg(format!("--name={name}"))
+                .arg(format!("--db-path={}", lab.0.display()))
+                .arg(format!("--platform={profile}"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let snapshot = || {
+            ibcmd_filedb::open_for_write(&lab.0)
+                .unwrap()
+                .extension_registry_write_snapshot()
+                .unwrap()
+        };
+        let base = capture();
+        let initial = snapshot();
+        let original_digest =
+            initial.entries[0].entry.zipped_info[L::MAGIC.len()..L::PREFIX_BYTES].to_vec();
+        let args = [
+            "--unsafe-action-protection=yes",
+            "--safe-mode=yes",
+            "--active=yes",
+            "--security-profile-name=ТестПрофиль",
+            "--security-profile-name=Probe \"Quoted\"\\Path",
+            "--used-in-distributed-infobase=yes",
+        ];
+        for (i, arg) in args.into_iter().enumerate() {
+            let before = fs::read(&file).unwrap();
+            let previous = snapshot();
+            let old = previous
+                .entries
+                .iter()
+                .find(|e| e.entry.name == "E")
+                .unwrap();
+            let old_counter = u32::from_le_bytes(old.row_version[8..12].try_into().unwrap());
+            let result = query("E", &[arg], platform);
+            assert!(
+                result.status.success(),
+                "{platform}/{arg}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let after = snapshot();
+            let selected = after.entries.iter().find(|e| e.entry.name == "E").unwrap();
+            assert_eq!(after.record_counter, previous.record_counter + 1);
+            assert_eq!(&selected.row_version[..8], &old.row_version[..8]);
+            assert_eq!(
+                &selected.row_version[8..12],
+                &after.record_counter.to_le_bytes()
+            );
+            assert_eq!(&selected.row_version[12..], [0; 4]);
+            let mut expected = property_witnesses()[i + 1].clone();
+            expected[L::MAGIC.len()..L::PREFIX_BYTES].copy_from_slice(&original_digest);
+            expected[L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.start
+                ..L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.end]
+                .copy_from_slice(&(u64::from(old_counter) << 32).to_be_bytes());
+            assert_eq!(selected.entry.zipped_info, expected, "{platform}/{arg}");
+            assert_eq!(selected.entry.used_in_distributed_infobase, i == 5);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+            let actual = capture();
+            assert_eq!(
+                actual.keys().collect::<Vec<_>>(),
+                base.keys().collect::<Vec<_>>()
+            );
+            for (name, rows) in &base {
+                if name != "_EXTENSIONSINFO" {
+                    assert_eq!(&actual[name], rows, "{platform}/{name}");
+                }
+            }
+            assert_eq!(actual["_EXTENSIONSINFO"][1], base["_EXTENSIONSINFO"][1]);
+            assert_eq!(
+                actual["_EXTENSIONSINFO"][0][3],
+                Cell::DateTime(ibcmd_filedb::Timestamp([0; 7]))
+            );
+            let written = fs::read(&file).unwrap();
+            let again = query("E", &[arg], platform);
+            assert!(
+                again.status.success(),
+                "{}",
+                String::from_utf8_lossy(&again.stderr)
+            );
+            assert_eq!(fs::read(&file).unwrap(), written);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+        }
+        let settled = fs::read(&file).unwrap();
+        let saved = fs::read(&backup).unwrap();
+        let scope = query("E", &["--scope=infobase"], platform);
+        assert!(
+            scope.status.success(),
+            "{}",
+            String::from_utf8_lossy(&scope.stderr)
+        );
+        assert_eq!(fs::read(&file).unwrap(), settled);
+        assert_eq!(fs::read(&backup).unwrap(), saved);
+        for (name, args, profile) in [
+            ("e", vec!["--active=no"], platform),
+            ("E", vec!["--scope=data-separation"], platform),
+            ("E", vec!["--active=yes", "--active=no"], platform),
+            ("E", vec!["--security-profile-name=bad\nprofile"], platform),
+            (
+                "E",
+                vec!["--active=no"],
+                if format == 80327 {
+                    "8.5.1.1529"
+                } else {
+                    "8.3.27.2214"
+                },
+            ),
+        ] {
+            assert!(
+                !query(name, &args, profile).status.success(),
+                "{name}/{args:?}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), settled);
+            assert_eq!(fs::read(&backup).unwrap(), saved);
+        }
+        // A pending stage must not be mistaken for a settled registry.
+        // The private candidate's physical record epoch is also an admission
+        // receipt. A wrong expected epoch cannot publish the candidate.
+        let mut session = ibcmd_filedb::open_for_write(&lab.0).unwrap();
+        let source = session.snapshot().unwrap();
+        let preimage = session.extension_registry_write_snapshot().unwrap();
+        let selected = preimage.entries[0].clone();
+        let wrong_epoch = preimage.record_counter + 2;
+        let candidate = preimage
+            .replace_selected(
+                selected.entry.physical_id,
+                selected.entry.zipped_info,
+                selected.entry.used_in_distributed_infobase,
+                selected.row_version,
+            )
+            .unwrap();
+        assert!(
+            session
+                .mutate_registry_at_snapshot_guarded(&source, &candidate, wrong_epoch, |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), settled);
+        assert_eq!(fs::read(&backup).unwrap(), saved);
+        let mut session = ibcmd_filedb::open_for_write(&lab.0).unwrap();
+        let config = session.config_rows("CONFIG").unwrap();
+        assert!(!config.is_empty());
+        session
+            .mutate(&[Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &config,
+            }])
+            .unwrap();
+        let pending = fs::read(&file).unwrap();
+        let saved = fs::read(&backup).unwrap();
+        assert!(!query("E", &["--active=no"], platform).status.success());
+        assert_eq!(fs::read(&file).unwrap(), pending);
+        assert_eq!(fs::read(&backup).unwrap(), saved);
+    }
+}
+
+#[test]
+fn own_extension_update_changes_the_tracked_native_file_registry_and_nothing_else() {
+    use ibcmd_filedb::{Cell, FileDb, Row};
+    let lab = setup("property-native", "applied");
+    let file = lab.0.join("1Cv8.1CD");
+    let initial = fs::read(&file).unwrap();
+    let capture = || {
+        let mut db = FileDb::open(&lab.0).unwrap();
+        let names = db.tables().map(|t| t.name.clone()).collect::<Vec<_>>();
+        names
+            .into_iter()
+            .map(|name| {
+                let rows = db.rows(&name).unwrap();
+                (name, rows)
+            })
+            .collect::<BTreeMap<String, Vec<Row>>>()
+    };
+    let before = capture();
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "config",
+            "extension",
+            "update",
+            "--name=ТестРасширение",
+            "--active=no",
+            "--safe-mode=no",
+            "--unsafe-action-protection=no",
+            "--security-profile-name=ТестПрофиль",
+            "--used-in-distributed-infobase=yes",
+        ])
+        .arg(format!("--db-path={}", lab.0.display()))
+        .arg("--platform=8.3.27.2214")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let after = capture();
+    for (name, rows) in before.iter() {
+        if name != "_EXTENSIONSINFO" {
+            assert_eq!(rows, &after[name], "{name}");
+        }
+    }
+    for (old, new) in before["_EXTENSIONSINFO"]
+        .iter()
+        .zip(&after["_EXTENSIONSINFO"])
+    {
+        if old[2] != Cell::String("ТестРасширение".into()) {
+            assert_eq!(old, new);
+        } else {
+            for n in [0, 1, 2, 4, 5, 7] {
+                assert_eq!(old[n], new[n]);
+            }
+            assert_eq!(new[3], Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])));
+            assert_eq!(new[8], Cell::Bool(true));
+            let (Cell::Binary(old_blob), Cell::Binary(new_blob)) = (&old[6], &new[6]) else {
+                panic!("invalid registry blob")
+            };
+            assert_eq!(&old_blob[..24], &new_blob[..24]);
+            assert_ne!(old[9], new[9]);
+        }
+    }
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&lab.0)).unwrap(),
+        initial
+    );
+    let info = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "config",
+            "extension",
+            "info",
+            "--name=ТестРасширение",
+        ])
+        .arg(format!("--db-path={}", lab.0.display()))
+        .output()
+        .unwrap();
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    assert!(String::from_utf8_lossy(&info.stdout).contains("ТестПрофиль"));
+}
+
 #[test]
 fn own_named_save_retains_active_cfe_graph_without_platform() {
     use ibcmd_cf::archive::decode_packed_archive;

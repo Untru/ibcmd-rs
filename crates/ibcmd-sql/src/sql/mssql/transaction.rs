@@ -103,6 +103,16 @@ impl TdsPool {
         self.run_precommit(None, work, variables, &mut || Ok(()), before_commit)
     }
 
+    pub fn run_script_with_precommit_guarded(
+        &self,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
+        self.run_precommit(None, work, variables, check, before_commit)
+    }
+
     pub fn run_local_stage_with_precommit(
         &self,
         stage: &LocalStage<'_>,

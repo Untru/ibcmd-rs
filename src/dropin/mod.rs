@@ -39,6 +39,7 @@ mod extension;
 mod extension_output;
 mod extension_query;
 mod extension_save;
+mod extension_update;
 mod file_apply;
 mod first_profile;
 mod generation_id;
@@ -138,6 +139,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
         Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
+        Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {

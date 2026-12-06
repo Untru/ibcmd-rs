@@ -1,5 +1,9 @@
 //! Native active extension property transition (no storage mutation).
-use super::{ExtensionRegistryDecodeError, decode_extension_zipped_info};
+use super::{
+    ExtensionRegistryDecodeError,
+    inventory::{decode_display_envelope, decode_security_profile},
+};
+use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegistryPropertyUpdate {
@@ -56,20 +60,173 @@ impl From<ExtensionRegistryDecodeError> for RegistryUpdateError {
 
 pub fn plan_registry_property_update(
     current: &[u8],
-    _previous_epoch: [u8; 8],
+    previous_epoch: [u8; 8],
     distributed: bool,
     request: &RegistryPropertyUpdate,
 ) -> Result<RegistryPropertyPlan, RegistryUpdateError> {
-    decode_extension_zipped_info(current)?;
     if request.is_empty() {
         return Err(RegistryUpdateError::MissingProperties);
     }
-    // Initial read-only predecessor: the native witness below requires a
-    // property transition and exact preservation of all unselected bytes.
+    let before = validated_preimage(current, previous_epoch)?;
+    let epoch_range = epoch_range();
+    let active = request.active.unwrap_or(before.active);
+    let safe = request.safe_mode.unwrap_or(before.safe_mode);
+    let unsafe_action = request
+        .unsafe_action_protection
+        .unwrap_or(before.unsafe_action_protection);
+    let profile = request
+        .security_profile_name
+        .as_deref()
+        .unwrap_or(&before.security_profile_name);
+    let new_distributed = request.used_in_distributed_infobase.unwrap_or(distributed);
+    let new_profile = encode_security_profile(profile)?;
+    let changed = active != before.active
+        || safe != before.safe_mode
+        || unsafe_action != before.unsafe_action_protection
+        || profile != before.security_profile_name
+        || new_distributed != distributed;
+    if !changed {
+        return Ok(RegistryPropertyPlan {
+            zipped_info: current.to_vec(),
+            used_in_distributed_infobase: distributed,
+            changed: false,
+        });
+    }
+    let mut bytes = current.to_vec();
+    let unsafe_header = if unsafe_action {
+        L::UNSAFE_ENABLED_HEADER
+    } else {
+        L::UNSAFE_DISABLED_HEADER
+    };
+    bytes[L::PREFIX_BYTES..L::PREFIX_BYTES + unsafe_header.len()].copy_from_slice(&unsafe_header);
+    bytes[epoch_range].copy_from_slice(&previous_epoch);
+    bytes[L::PREFIX_BYTES + L::SAFE_MODE] = bool_marker(safe);
+    let profile_start = L::PREFIX_BYTES + L::SECURITY_PROFILE;
+    let trailer_start = current.len() - L::TRAILER_BYTES;
+    let (_, old_profile_width) = decode_security_profile(&current[profile_start..trailer_start])?;
+    // Preserve the original encoded profile when it was not changed and all
+    // metadata, version and opaque trailer bytes without reserialization.
+    if profile != before.security_profile_name {
+        bytes.splice(
+            profile_start..profile_start + old_profile_width,
+            new_profile,
+        );
+    }
+    let active_slot = bytes.len() - L::TRAILER_BYTES + L::TRAILER_ACTIVE;
+    bytes[active_slot] = bool_marker(active);
+    let decoded = decode_display_envelope(&bytes)?;
+    if decoded.digest != before.digest
+        || decoded.version != before.version
+        || decoded.active != active
+        || decoded.safe_mode != safe
+        || decoded.unsafe_action_protection != unsafe_action
+        || decoded.security_profile_name != profile
+    {
+        return Err(RegistryUpdateError::InvalidProfile);
+    }
     Ok(RegistryPropertyPlan {
-        zipped_info: current.to_vec(),
-        used_in_distributed_infobase: distributed,
-        changed: false,
+        zipped_info: bytes,
+        used_in_distributed_infobase: new_distributed,
+        changed: true,
+    })
+}
+
+fn bool_marker(value: bool) -> u8 {
+    if value { L::BOOL_TRUE } else { L::BOOL_FALSE }
+}
+
+fn epoch_range() -> std::ops::Range<usize> {
+    L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.start..L::PREFIX_BYTES + L::PRIOR_ROW_VERSION.end
+}
+
+fn validated_preimage(
+    current: &[u8],
+    previous_epoch: [u8; 8],
+) -> Result<super::inventory::DisplayEnvelope, RegistryUpdateError> {
+    let before = decode_display_envelope(current)?;
+    if before.digest == [0; L::DIGEST_BYTES] {
+        return Err(RegistryUpdateError::NoActiveImage);
+    }
+    if previous_epoch == [0; 8] || current[epoch_range()] >= previous_epoch[..] {
+        return Err(RegistryUpdateError::InvalidEpoch);
+    }
+    encode_security_profile(&before.security_profile_name)?;
+    Ok(before)
+}
+
+/// Scope-only no-op and every untouched row still require an actual
+/// classified prior rowversion and complete active envelope.
+pub(crate) fn require_registry_epoch(
+    current: &[u8],
+    previous_epoch: [u8; 8],
+) -> Result<(), RegistryUpdateError> {
+    validated_preimage(current, previous_epoch).map(|_| ())
+}
+
+fn encode_security_profile(profile: &str) -> Result<Vec<u8>, RegistryUpdateError> {
+    if profile.chars().any(char::is_control) {
+        return Err(RegistryUpdateError::InvalidProfile);
+    }
+    if profile.is_empty() {
+        return Ok(vec![L::EMPTY_STRING_MARKER]);
+    }
+    let mut bytes = Vec::new();
+    if profile.is_ascii() {
+        bytes.extend([
+            L::UTF8_MARKER,
+            u8::try_from(profile.len()).map_err(|_| RegistryUpdateError::InvalidProfile)?,
+        ]);
+        bytes.extend(profile.as_bytes());
+    } else {
+        let count = u8::try_from(profile.encode_utf16().count())
+            .map_err(|_| RegistryUpdateError::InvalidProfile)?;
+        bytes.extend([L::UTF16_MARKER, count]);
+        bytes.extend(profile.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    Ok(bytes)
+}
+
+/// Exact version transition of a File registry update. The prior selected
+/// current pair becomes the envelope stamp; the table object advances once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRegistryEpoch {
+    pub prior_stamp: [u8; 8],
+    pub new_row_version: [u8; 16],
+}
+
+pub fn file_registry_update_epoch(
+    old: [u8; 16],
+    object_counter: u32,
+) -> Result<FileRegistryEpoch, RegistryUpdateError> {
+    let (creation, current) = old.split_at(L::FILE_VERSION_HALF_BYTES);
+    let pair = |bytes: &[u8]| {
+        (
+            u32::from_le_bytes(bytes[..L::FILE_VERSION_COUNTER_BYTES].try_into().unwrap()),
+            u32::from_le_bytes(bytes[L::FILE_VERSION_COUNTER_BYTES..].try_into().unwrap()),
+        )
+    };
+    let (born, born_sequence) = pair(creation);
+    let (previous, previous_sequence) = pair(current);
+    if born == 0
+        || born > previous
+        || previous > object_counter
+        || born_sequence != 0
+        || previous_sequence != 0
+    {
+        return Err(RegistryUpdateError::InvalidEpoch);
+    }
+    let next = object_counter
+        .checked_add(1)
+        .ok_or(RegistryUpdateError::InvalidEpoch)?;
+    let mut prior_stamp = [0; 8];
+    prior_stamp[..L::FILE_VERSION_COUNTER_BYTES].copy_from_slice(&previous.to_be_bytes());
+    let mut new_row_version = old;
+    new_row_version
+        [L::FILE_VERSION_HALF_BYTES..L::FILE_VERSION_HALF_BYTES + L::FILE_VERSION_COUNTER_BYTES]
+        .copy_from_slice(&next.to_le_bytes());
+    Ok(FileRegistryEpoch {
+        prior_stamp,
+        new_row_version,
     })
 }
 
@@ -83,6 +240,78 @@ mod tests {
             .chunks_exact(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn physical_epoch_requires_exact_selected_previous_and_records_counter() {
+        let old: [u8; 16] = decode("01000000000000000300000000000000")
+            .try_into()
+            .unwrap();
+        let plan = file_registry_update_epoch(old, 9).unwrap();
+        assert_eq!(plan.prior_stamp, decode("0000000300000000").as_slice());
+        assert_eq!(
+            plan.new_row_version,
+            decode("01000000000000000a00000000000000").as_slice()
+        );
+        assert!(file_registry_update_epoch(old, 2).is_err());
+        assert!(file_registry_update_epoch(old, u32::MAX).is_err());
+        let mut changed = old;
+        changed[12] = 1;
+        assert!(file_registry_update_epoch(changed, 9).is_err());
+    }
+
+    #[test]
+    fn update_refuses_invalid_epochs_profiles_and_envelopes_without_broadening_publication() {
+        let before = super::super::inventory::display_fixture(true, "ASCII");
+        let previous = 4u64.to_be_bytes();
+        let keep = RegistryPropertyUpdate {
+            security_profile_name: Some("ASCII".into()),
+            ..Default::default()
+        };
+        let plan = plan_registry_property_update(&before, previous, false, &keep).unwrap();
+        assert!(!plan.changed);
+        assert_eq!(plan.zipped_info, before);
+        assert!(
+            super::super::decode_extension_zipped_info(&before).is_err(),
+            "compatibility decoder must remain narrow"
+        );
+        let change = RegistryPropertyUpdate {
+            active: Some(false),
+            ..Default::default()
+        };
+        let plan = plan_registry_property_update(&before, previous, false, &change).unwrap();
+        let mut expected = before.clone();
+        expected[epoch_range()].copy_from_slice(&previous);
+        let active = expected.len() - L::TRAILER_BYTES + L::TRAILER_ACTIVE;
+        expected[active] = L::BOOL_FALSE;
+        assert_eq!(
+            plan.zipped_info, expected,
+            "unselected counted UTF16 ASCII profile must stay byte-identical"
+        );
+        assert!(plan_registry_property_update(&before, [0; 8], false, &change).is_err());
+        assert!(plan_registry_property_update(&expected, previous, false, &change).is_err());
+        assert!(
+            plan_registry_property_update(
+                &before,
+                previous,
+                false,
+                &RegistryPropertyUpdate::default()
+            )
+            .is_err()
+        );
+        let mut broken = before.clone();
+        broken[L::MAGIC.len()..L::PREFIX_BYTES].fill(0);
+        assert!(plan_registry_property_update(&broken, previous, false, &change).is_err());
+        for n in 0..before.len() {
+            assert!(plan_registry_property_update(&before[..n], previous, false, &change).is_err());
+        }
+        for invalid in ["bad\nprofile".into(), "Ю".repeat(256)] {
+            let p = RegistryPropertyUpdate {
+                security_profile_name: Some(invalid),
+                ..Default::default()
+            };
+            assert!(plan_registry_property_update(&before, previous, false, &p).is_err());
+        }
     }
 
     #[test]

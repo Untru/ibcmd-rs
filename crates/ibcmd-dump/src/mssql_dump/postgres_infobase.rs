@@ -18,6 +18,8 @@ use super::offline_rows::OfflineRows;
 use crate::sql::postgres::{PgClient, PgConnection, PgTarget, TransactionStatus, decode_bytea};
 
 mod extension_base;
+mod extension_update;
+pub use extension_update::{PostgresExtensionPropertyWriter, mutate_postgres_active_extension};
 
 /// A single export operation's retained PostgreSQL rows. Clones share the same
 /// single-use slot; neither a target key nor credentials enter shared state.
@@ -300,6 +302,7 @@ enum HeldCommand {
     Set,
     LockTable,
     Select,
+    UpdateOne,
 }
 
 impl HeldCommand {
@@ -311,6 +314,7 @@ impl HeldCommand {
             Self::Set => rows == 0 && tags == ["SET"],
             Self::LockTable => rows == 0 && tags == ["LOCK TABLE"],
             Self::Select => tags == [format!("SELECT {rows}")],
+            Self::UpdateOne => rows == 0 && tags == ["UPDATE 1"],
         }
     }
 }
@@ -430,6 +434,15 @@ fn protect_configuration_reads(
     scope: MetadataReadScope,
     admitted: &BTreeMap<String, u32>,
 ) -> Result<()> {
+    protect_configuration_relations(connection, scope, admitted, "ACCESS SHARE MODE")
+}
+
+fn protect_configuration_relations(
+    connection: &mut PgConnection,
+    scope: MetadataReadScope,
+    admitted: &BTreeMap<String, u32>,
+    lock_mode: &str,
+) -> Result<()> {
     held_query(
         connection,
         HeldCommand::Set,
@@ -453,7 +466,7 @@ fn protect_configuration_reads(
     held_query(
         connection,
         HeldCommand::LockTable,
-        &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
+        &format!("LOCK TABLE {tables} IN {lock_mode}"),
         &mut |_| Ok(()),
     )?;
     let current = configuration_relations(connection, scope, TransactionStatus::InTransaction)?;

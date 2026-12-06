@@ -40,6 +40,14 @@ impl ExtensionRegistryLayout {
     pub const MAGIC: [u8; 4] = [0x43, 0xc2, 0x9a, 0x14];
     pub const DIGEST_BYTES: usize = 20;
     pub const PREFIX_BYTES: usize = Self::MAGIC.len() + Self::DIGEST_BYTES;
+    /// Big-endian prior native rowversion, preceding safe-mode in the body.
+    pub const PRIOR_ROW_VERSION: std::ops::Range<usize> = 3..11;
+    /// File physical row version consists of creation and current halves,
+    /// each a little-endian records-object counter and ordinal.
+    pub const FILE_VERSION_HALF_BYTES: usize = 8;
+    pub const FILE_VERSION_COUNTER_BYTES: usize = 4;
+    pub const BOOL_FALSE: u8 = 0x81;
+    pub const BOOL_TRUE: u8 = 0x82;
     pub const SAFE_MODE: usize = 11;
     pub const SECURITY_PROFILE: usize = 12;
     pub const TRAILER_ACTIVE: usize = 0;
@@ -113,6 +121,21 @@ impl SqlExtensionStorageLayout {
         "_ExtensionsInfoNGS",
         "_ExtensionsRestruct",
         "_ExtensionsRestructNGS",
+    ];
+    /// Property-only update also binds the native SQL Server date offset.
+    pub const MSSQL_PROPERTY_UPDATE_RELATIONS: &'static [&'static str] = &[
+        "Config",
+        "ConfigSave",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "Params",
+        "DBSchema",
+        "SchemaStorage",
+        "_ExtensionsInfo",
+        "_ExtensionsInfoNGS",
+        "_ExtensionsRestruct",
+        "_ExtensionsRestructNGS",
+        "_YearOffset",
     ];
     /// Measured Config-family multipart column layout, including CAS.
     pub const MSSQL_STORAGE_COLUMNS: &'static [(&'static str, &'static str, i64, i64, i64)] = &[

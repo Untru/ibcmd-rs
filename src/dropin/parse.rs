@@ -68,6 +68,12 @@ pub enum Opt {
     File,
     Extension,
     ExtensionName,
+    ExtensionActive,
+    ExtensionSafeMode,
+    ExtensionSecurityProfile,
+    ExtensionUnsafeActionProtection,
+    ExtensionDistributedUse,
+    ExtensionScope,
     Sync,
     Force,
     Threads,
@@ -269,6 +275,27 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 const EXTENSION_INFO_OPTIONS: &[OptSpec] = &[valued(Opt::ExtensionName, &["name"], None)];
+const EXTENSION_UPDATE_OPTIONS: &[OptSpec] = &[
+    valued(Opt::ExtensionName, &["name"], None),
+    valued(Opt::ExtensionActive, &["active"], None),
+    valued(Opt::ExtensionSafeMode, &["safe-mode"], None),
+    valued(
+        Opt::ExtensionSecurityProfile,
+        &["security-profile-name"],
+        None,
+    ),
+    valued(
+        Opt::ExtensionUnsafeActionProtection,
+        &["unsafe-action-protection"],
+        None,
+    ),
+    valued(
+        Opt::ExtensionDistributedUse,
+        &["used-in-distributed-infobase"],
+        None,
+    ),
+    valued(Opt::ExtensionScope, &["scope"], None),
+];
 
 const REPAIR_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
@@ -332,6 +359,7 @@ pub enum NodeKind {
     Check,
     ExtensionList,
     ExtensionInfo,
+    ExtensionUpdate,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -516,7 +544,13 @@ pub static INFOBASE: Node = Node {
                             options: &[],
                             children: &[],
                         },
-                        unsupported("update", "Установить указанные значения свойств расширения"),
+                        Node {
+                            name: "update",
+                            summary: "Установить указанные значения свойств расширения",
+                            kind: NodeKind::ExtensionUpdate,
+                            options: EXTENSION_UPDATE_OPTIONS,
+                            children: &[],
+                        },
                         unsupported("delete", "Удаление расширения"),
                     ],
                 },
@@ -810,6 +844,20 @@ pub struct CreateRequest {
     pub no_verify: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionScopeRequest {
+    Infobase,
+    DataSeparation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionUpdateRequest {
+    pub common: Common,
+    pub name: String,
+    pub properties: crate::mssql_extensions::update::RegistryPropertyUpdate,
+    pub scope: Option<ExtensionScopeRequest>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
@@ -828,6 +876,7 @@ pub enum Invocation {
     DataSeparationList(Common),
     Check(Common),
     ExtensionQuery(Common, Option<String>),
+    ExtensionUpdate(ExtensionUpdateRequest),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1116,7 +1165,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::DataSeparationList
         | NodeKind::Check
         | NodeKind::ExtensionList
-        | NodeKind::ExtensionInfo => {}
+        | NodeKind::ExtensionInfo
+        | NodeKind::ExtensionUpdate => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1176,6 +1226,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
             None
         };
         return Ok(Invocation::ExtensionQuery(common, name));
+    }
+    if node.kind == NodeKind::ExtensionUpdate {
+        return parse_extension_update(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1536,6 +1589,61 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
 /// would switch the target to an unimplemented remote or managed route.
 fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
     local_read(scan, false)
+}
+
+fn parse_extension_update(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_main_read(scan)?;
+    let name = scan
+        .value(Opt::ExtensionName)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| Refusal::MissingValue("name".into()))?
+        .to_owned();
+    for (index, (opt, spelling, _)) in scan.options.iter().enumerate() {
+        if scan.options[..index]
+            .iter()
+            .any(|(prior, _, _)| prior == opt)
+        {
+            return Err(Refusal::NativeMalformed(format!(
+                "Повторный параметр: {spelling}"
+            )));
+        }
+    }
+    let flag = |opt, option: &str| match scan.value(opt) {
+        None => Ok(None),
+        Some("yes") => Ok(Some(true)),
+        Some("no") => Ok(Some(false)),
+        Some(_) => Err(Refusal::BadValue(option.into())),
+    };
+    let properties = crate::mssql_extensions::update::RegistryPropertyUpdate {
+        active: flag(Opt::ExtensionActive, "active")?,
+        safe_mode: flag(Opt::ExtensionSafeMode, "safe-mode")?,
+        unsafe_action_protection: flag(
+            Opt::ExtensionUnsafeActionProtection,
+            "unsafe-action-protection",
+        )?,
+        security_profile_name: scan.value(Opt::ExtensionSecurityProfile).map(str::to_owned),
+        used_in_distributed_infobase: flag(
+            Opt::ExtensionDistributedUse,
+            "used-in-distributed-infobase",
+        )?,
+    };
+    let scope = match scan.value(Opt::ExtensionScope) {
+        None => None,
+        Some("infobase") => Some(ExtensionScopeRequest::Infobase),
+        Some("data-separation") => Some(ExtensionScopeRequest::DataSeparation),
+        Some(_) => return Err(Refusal::BadValue("scope".into())),
+    };
+    if properties.is_empty() && scope.is_none() {
+        return Err(Refusal::NativeMalformed(
+            "Не указаны свойства расширения для изменения".into(),
+        ));
+    }
+    Ok(Invocation::ExtensionUpdate(ExtensionUpdateRequest {
+        common,
+        name,
+        properties,
+        scope,
+    }))
 }
 
 fn local_read(scan: &Scan, named_save: bool) -> Result<Common, Refusal> {
@@ -2655,7 +2763,7 @@ mod tests {
                 NodeKind::ExtensionList => {
                     assert!(matches!(result, Ok(Invocation::ExtensionQuery(_, None))))
                 }
-                NodeKind::ExtensionInfo => {
+                NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
                     assert_eq!(result, Err(Refusal::MissingValue("name".into())))
                 }
                 NodeKind::Export
@@ -2783,6 +2891,75 @@ mod tests {
         ] {
             assert!(
                 parse(&["config", "extension", "list", "--db-path=local", option]).is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_update_parses_explicit_measured_properties_only() {
+        let request = parse(&[
+            "config",
+            "extension",
+            "update",
+            "--db-path=local",
+            "--name=E",
+            "--active=no",
+            "--safe-mode=yes",
+            "--unsafe-action-protection=no",
+            "--used-in-distributed-infobase=yes",
+            "--security-profile-name=ТестПрофиль",
+            "--scope=infobase",
+        ])
+        .unwrap();
+        let Invocation::ExtensionUpdate(request) = request else {
+            panic!("expected update")
+        };
+        assert_eq!(request.properties.active, Some(false));
+        assert_eq!(request.properties.safe_mode, Some(true));
+        assert_eq!(request.properties.unsafe_action_protection, Some(false));
+        assert_eq!(request.properties.used_in_distributed_infobase, Some(true));
+        assert_eq!(
+            request.properties.security_profile_name.as_deref(),
+            Some("ТестПрофиль")
+        );
+        assert_eq!(request.scope, Some(ExtensionScopeRequest::Infobase));
+        assert!(
+            parse(&[
+                "config",
+                "extension",
+                "update",
+                "--db-path=local",
+                "--name=E"
+            ])
+            .is_err()
+        );
+        for option in [
+            "--pid=1",
+            "--remote=http://localhost",
+            "--rac=unused",
+            "--user=example",
+            "--password=example",
+            "--name=another",
+            "--active=yes",
+            "--safe-mode=maybe",
+            "--scope=other",
+            "--database-path=other",
+            "--report=unused.json",
+            "--sqlcmd=unused",
+            "extra",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "extension",
+                    "update",
+                    "--db-path=local",
+                    "--name=E",
+                    "--active=no",
+                    option
+                ])
+                .is_err(),
                 "{option}"
             );
         }

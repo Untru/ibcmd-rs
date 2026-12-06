@@ -5,13 +5,15 @@ use super::{
 };
 use crate::{
     dropin::{
-        extension_query::{mssql_inventory, pg_binary, pg_number, pg_text, postgres_inventory},
+        extension_query::{
+            ClientReadSession, mssql_inventory, pg_binary, pg_number, pg_text, postgres_inventory,
+        },
         generation_id::with_mssql_active_extension_reader,
         parse::Common,
     },
     infobase::ConnectionConfig,
     mssql_dump::{PostgresMetadataReader, cas::CasHash, read_postgres_active_extension},
-    sql::{SqlClient, SqlExec, SqlParam, postgres::PgTarget},
+    sql::{SqlExec, SqlParam, SqlSession, postgres::PgTarget},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as L;
@@ -19,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use crate::sql::SqlClient;
 
 const MSSQL_STORAGE: &[&str] = &[
     "Config",
@@ -35,7 +39,7 @@ const PG_STORAGE: &[&str] = &[
     "params",
 ];
 
-fn mssql_layout(client: &dyn SqlClient) -> Result<()> {
+pub(in crate::dropin) fn mssql_layout(client: &mut dyn SqlSession) -> Result<()> {
     let relations = MSSQL_STORAGE
         .iter()
         .map(|name| format!("OBJECT_ID(N'dbo.{name}',N'U')"))
@@ -77,7 +81,7 @@ fn mssql_layout(client: &dyn SqlClient) -> Result<()> {
     Ok(())
 }
 
-fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+pub(in crate::dropin) fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     let relations = PG_STORAGE
         .iter()
         .map(|name| format!("'public.{name}'::regclass"))
@@ -118,7 +122,10 @@ fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn mssql_settled(client: &dyn SqlClient, counts: &BTreeMap<&'static str, u64>) -> Result<()> {
+pub(in crate::dropin) fn mssql_settled(
+    client: &mut dyn SqlSession,
+    counts: &BTreeMap<&'static str, u64>,
+) -> Result<()> {
     for table in [
         "ConfigSave",
         "ConfigCASSave",
@@ -195,7 +202,7 @@ fn pg_count(reader: &mut PostgresMetadataReader<'_>, query: &str) -> Result<u64>
     count.context("missing PostgreSQL count receipt")
 }
 
-fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+pub(in crate::dropin) fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     for table in [
         "configsave",
         "configcassave",
@@ -242,7 +249,11 @@ fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn mssql_parts(client: &dyn SqlClient, hash: CasHash, total_rows: u64) -> Result<Vec<CasPart>> {
+pub(in crate::dropin) fn mssql_parts(
+    client: &mut dyn SqlSession,
+    hash: CasHash,
+    total_rows: u64,
+) -> Result<Vec<CasPart>> {
     let name = hash.to_hex();
     let census = client.query_rows(
         "SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WHERE LOWER(FileName)=@P1 OPTION (EXPAND VIEWS)",
@@ -278,7 +289,10 @@ fn mssql_parts(client: &dyn SqlClient, hash: CasHash, total_rows: u64) -> Result
     Ok(parts)
 }
 
-fn pg_parts(reader: &mut PostgresMetadataReader<'_>, hash: CasHash) -> Result<Vec<CasPart>> {
+pub(in crate::dropin) fn pg_parts(
+    reader: &mut PostgresMetadataReader<'_>,
+    hash: CasHash,
+) -> Result<Vec<CasPart>> {
     // Hash is a checked 40-character lowercase hexadecimal address, not
     // caller-supplied SQL or an arbitrary object identifier.
     let name = hash.to_hex();
@@ -347,8 +361,9 @@ fn read_mssql(
     let client = sql
         .client()
         .context("active CFE save requires a held own MSSQL reader")?;
-    mssql_layout(client)?;
-    mssql_settled(client, counts)?;
+    let mut reader = ClientReadSession(client);
+    mssql_layout(&mut reader)?;
+    mssql_settled(&mut reader, counts)?;
     let root = selected_digest(
         &mssql_inventory(sql, counts["_ExtensionsInfo"], counts["_ExtensionsInfoNGS"])?,
         name,
@@ -356,7 +371,7 @@ fn read_mssql(
     read_archive(root, requested, |hashes| {
         hashes
             .iter()
-            .map(|&hash| Ok((hash, mssql_parts(client, hash, counts["ConfigCAS"])?)))
+            .map(|&hash| Ok((hash, mssql_parts(&mut reader, hash, counts["ConfigCAS"])?)))
             .collect()
     })
 }

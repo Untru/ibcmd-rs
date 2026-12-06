@@ -88,6 +88,17 @@ impl SqlClient for MssqlClient {
             .run_local_stage_with_precommit(stage, work, variables, check, before_commit)
     }
 
+    fn run_script_with_precommit_guarded(
+        &self,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn super::SqlSession) -> Result<()>,
+    ) -> Result<super::SqlCommitReceipt> {
+        self.pool
+            .run_script_with_precommit_guarded(work, variables, check, before_commit)
+    }
+
     fn execute(&self, statement: &str, params: &[SqlParam<'_>]) -> Result<u64> {
         self.pool
             .with(|connection| connection.execute(statement, params))

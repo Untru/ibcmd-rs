@@ -37,6 +37,10 @@ fn direct_capacity(page_size: usize) -> usize {
 }
 
 impl Object {
+    pub(crate) fn change_counter(&self) -> u32 {
+        self.counter
+    }
+
     /// Allocates an object exclusively at the end of the private file generation.
     pub(crate) fn create(pager: &mut Pager<'_>, content: &[u8]) -> Result<Self> {
         let mut object = Self {

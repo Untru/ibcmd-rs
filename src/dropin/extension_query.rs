@@ -6,7 +6,7 @@ use super::{
 use crate::mssql_extensions::inventory::{NativeRegistryEntry, render_native_registry};
 use crate::{
     mssql_dump::{PostgresMetadataReader, read_postgres_extension_registry},
-    sql::{SqlClient, SqlExec, postgres::decode_bytea},
+    sql::{SqlClient, SqlExec, SqlParam, SqlRow, SqlSession, postgres::decode_bytea},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_schema::extension_registry::{
@@ -118,10 +118,11 @@ pub(super) fn mssql_inventory(
         next == 0,
         "prepared next-generation extension registry is not supported"
     );
-    let session = sql
+    let client = sql
         .client()
         .context("extension inventory requires a held own MSSQL reader")?;
-    mssql_layout(session)?;
+    let mut session = ClientReadSession(client);
+    mssql_layout(&mut session)?;
     let census = session.query_rows("SELECT COUNT_BIG(*), COALESCE(MAX(DATALENGTH(_ExtName)),0), COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0), COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo OPTION (EXPAND VIEWS)", &[])?;
     let [census] = census.as_slice() else {
         bail!("invalid extension registry census");
@@ -155,7 +156,21 @@ pub(super) fn mssql_inventory(
     Ok(entries)
 }
 
-fn mssql_layout(session: &dyn SqlClient) -> Result<()> {
+/// Adapt the read-only held client to the same typed query seam as a
+/// dedicated precommit transaction. This does not grant write access.
+pub(super) struct ClientReadSession<'a>(pub &'a dyn SqlClient);
+impl SqlSession for ClientReadSession<'_> {
+    fn read_rows(
+        &mut self,
+        query: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()> {
+        self.0.read_rows(query, params, each)
+    }
+}
+
+pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
     let mut seen = BTreeSet::new();
     session.read_rows("SELECT OBJECT_NAME(c.object_id),CONVERT(bigint,c.column_id),c.name,t.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CONVERT(bigint,CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND t.is_user_defined=0 THEN 1 ELSE 0 END) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id WHERE c.object_id IN (OBJECT_ID(N'dbo._ExtensionsInfo',N'U'),OBJECT_ID(N'dbo._ExtensionsInfoNGS',N'U'))", &[], &mut |row| {
         ensure!(row.values.len()==8, "invalid extension registry catalog result");
@@ -250,7 +265,7 @@ pub(super) fn postgres_inventory(
     Ok(entries)
 }
 
-fn postgres_layout(connection: &mut PostgresMetadataReader<'_>) -> Result<()> {
+pub(super) fn postgres_layout(connection: &mut PostgresMetadataReader<'_>) -> Result<()> {
     let mut seen = BTreeSet::new();
     connection.select(
         "SELECT c.relname::text,a.attnum,a.attname::text,n.nspname::text,t.typname::text,a.atttypmod,CASE WHEN a.attnotnull AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity='' THEN 1 ELSE 0 END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE c.oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND a.attnum>0",
