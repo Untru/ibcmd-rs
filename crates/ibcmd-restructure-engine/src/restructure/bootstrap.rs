@@ -80,6 +80,45 @@ impl BootstrapProfile {
     }
 }
 
+/// The shared measured decoder for an already retained ordinary scalar
+/// CommonTemplate descriptor. Callers must independently bind the root's
+/// owner graph and the exact old/effective descriptor preimages.
+pub fn retained_scalar_template_kind(
+    profile: BootstrapProfile,
+    compatibility: u32,
+    owner: &str,
+    descriptor: &[u8],
+) -> Result<protocol::ScalarTemplateKind> {
+    let (header, body) = resources::decode(
+        COMMON_TEMPLATE_KIND,
+        descriptor,
+        &profile.context(compatibility)?,
+    )?;
+    ensure!(
+        header.uuid == owner && !Uuid::parse_str(owner)?.is_nil(),
+        "retained CommonTemplate descriptor identity differs"
+    );
+    let resources::Body::Template(kind) = body else {
+        bail!("retained descriptor is not a scalar template");
+    };
+    Ok(kind)
+}
+
+/// Verify the complete prior/new measured scalar wire, using exactly the
+/// first-publication codec (including the zero-byte binary envelope).
+pub fn validate_retained_scalar_template_body(
+    kind: protocol::ScalarTemplateKind,
+    suffix: &str,
+    blob: &[u8],
+) -> Result<()> {
+    resources::validate(
+        COMMON_TEMPLATE_KIND,
+        resources::Body::Template(kind),
+        suffix,
+        blob,
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct BootstrapInput {
     pub active_rows: BTreeMap<String, Vec<u8>>,
