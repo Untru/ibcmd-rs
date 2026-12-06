@@ -42,6 +42,7 @@ use crate::restructure::schema::{DbSchema, FieldEntry, IndexEntry, TableView};
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
+mod catalogue_fields;
 mod owned_types;
 
 const TABLELESS: &[&str] = &[
@@ -530,6 +531,7 @@ struct Transition {
     owned_types: Vec<owned_types::Change>,
     catalogue_registration: Option<RegistrationChange>,
     childless_adoptions: Vec<ChildlessAdoption>,
+    catalogue_fields: Vec<catalogue_fields::Change>,
 }
 
 impl Transition {
@@ -539,6 +541,7 @@ impl Transition {
             && self.owned_types.is_empty()
             && self.catalogue_registration.is_none()
             && self.childless_adoptions.is_empty()
+            && self.catalogue_fields.is_empty()
     }
 }
 
@@ -681,6 +684,12 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     .find(|o| format!("{}/{}.xml", o.family, o.name) == *path)
                     .with_context(|| format!("extension update removes data object {path}"))?;
                 if let Some(o) = old.iter().find(|o| o.uuid == n.uuid) {
+                    if n.kind == "Catalog" && n.adopted()? && !equal(&o.element, &n.element) {
+                        changed
+                            .catalogue_fields
+                            .push(catalogue_fields::Change::classify(o, n)?);
+                        continue;
+                    }
                     validate_object_update(o, n)?;
                 } else {
                     if n.adopted()? {
@@ -2187,6 +2196,20 @@ pub(crate) fn prepare(
                     version,
                 )?)
             };
+            let catalogue_fields = if transition.catalogue_fields.is_empty() {
+                None
+            } else {
+                anyhow::ensure!(
+                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                    "catalogue field relocation is measured only on platform 8.3.27.2214"
+                );
+                Some(catalogue_fields::prove(
+                    &transition.catalogue_fields,
+                    sql,
+                    database,
+                    version,
+                )?)
+            };
             let plan = plan_with_main_context(
                 &base,
                 &next,
@@ -2199,6 +2222,7 @@ pub(crate) fn prepare(
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
                     childless_adoptions: childless_adoptions.as_ref(),
+                    catalogue_fields: catalogue_fields.as_deref(),
                     allow_first_namespace: profile
                         == MssqlNativePlatformProfile::Platform8_3_27_2214,
                 },
@@ -2247,6 +2271,7 @@ struct PlanningContext<'a> {
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
     childless_adoptions: Option<&'a ChildlessAdoptionProof>,
+    catalogue_fields: Option<&'a [u8]>,
     allow_first_namespace: bool,
 }
 
@@ -2265,6 +2290,16 @@ fn plan_with_main_context(
     let transition = classify(base, next, &old, &new)?;
     if transition.is_empty() {
         return Ok(None);
+    }
+    if !transition.catalogue_fields.is_empty() {
+        anyhow::ensure!(
+            transition.objects.is_empty()
+                && transition.defined_type.is_none()
+                && transition.owned_types.is_empty()
+                && transition.catalogue_registration.is_none()
+                && transition.childless_adoptions.is_empty(),
+            "catalogue field relocation combined with another structural transition has no measured route"
+        );
     }
     let adoptions = if transition.childless_adoptions.is_empty() {
         None
@@ -2308,7 +2343,13 @@ fn plan_with_main_context(
     let system_name = "DBNames-Ext-1";
     let target = target_namespace_rows(s, &target_name)?;
     let system = param(s, system_name)?;
-    let steps = allocation_steps(&old, &new, &changed)?;
+    let mut steps = allocation_steps(&old, &new, &changed)?;
+    steps.extend(
+        transition
+            .catalogue_fields
+            .iter()
+            .map(catalogue_fields::Change::allocate),
+    );
     let names = if let Some((row, _)) = target {
         DbNames::parse_row(&row.data)?
     } else {
@@ -2330,6 +2371,26 @@ fn plan_with_main_context(
         .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
         .collect::<Result<Vec<_>>>()?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
+    let catalogue_routes = if transition.catalogue_fields.is_empty() {
+        Vec::new()
+    } else {
+        anyhow::ensure!(
+            target.is_some(),
+            "catalogue field relocation requires an existing extension storage namespace"
+        );
+        context
+            .catalogue_fields
+            .context("catalogue field relocation requires verified active base metadata")?;
+        catalogue_fields::route(
+            &transition.catalogue_fields,
+            &old,
+            s,
+            extension_id,
+            &names,
+            &new_names,
+            &before_schema,
+        )?
+    };
     let refs = reference_tables(
         s,
         &new,
@@ -2404,6 +2465,7 @@ fn plan_with_main_context(
     let has_own_schema_changes =
         !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
     if !has_own_schema_changes
+        && catalogue_routes.is_empty()
         && adoptions.is_none()
         && transition.defined_type.is_none()
         && transition.owned_types.is_empty()
@@ -2516,6 +2578,12 @@ fn plan_with_main_context(
     } else {
         None
     };
+    if let Some(fingerprint) = context.catalogue_fields {
+        writeln!(phase, "DECLARE @CatalogueFieldMainFingerprint varbinary(32)=({}); IF @CatalogueFieldMainFingerprint IS NULL OR @CatalogueFieldMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before catalogue field publication',1;",
+            main_metadata_fingerprint_sql(true), hex_upper(fingerprint)).unwrap();
+    }
+    labels.extend(catalogue_routes.iter().map(|route| route.label.clone()));
+    changes.extend(catalogue_routes.iter().map(|route| route.schema.clone()));
     let tables_to_relocate: Vec<_> = routing
         .iter()
         .flat_map(|group| group.tables.iter().map(String::as_str))
@@ -2524,6 +2592,7 @@ fn plan_with_main_context(
                 .iter()
                 .map(|registration| registration.table.as_str()),
         )
+        .chain(catalogue_routes.iter().map(|route| route.table.as_str()))
         .collect();
     let mut plan = if tables_to_relocate.is_empty() {
         SchemaPlan::build(&schema.current, &changes)?
@@ -2561,6 +2630,16 @@ fn plan_with_main_context(
         }
     }
     phase.push_str(&plan.ddl()?);
+    for route in &catalogue_routes {
+        publish_service(
+            &mut phase,
+            &scope,
+            route.service_key,
+            0,
+            None,
+            &route.service,
+        );
+    }
     if let Some(routing) = &routing {
         phase.push_str(&routing.publication);
     }
@@ -2746,7 +2825,11 @@ fn plan_with_main_context(
         &plan.after,
         "",
     );
-    if after_scheduled_jobs.is_some() || routing.is_some() || registration.is_some() {
+    if after_scheduled_jobs.is_some()
+        || routing.is_some()
+        || registration.is_some()
+        || !catalogue_routes.is_empty()
+    {
         tables.push("_ExtensionsRestruct".to_owned());
     }
     Ok(Some(ExtensionRestructurePlan {
@@ -3015,6 +3098,57 @@ mod tests {
         state.services.clear();
         let refs = reference_tables(&state, &[object], &names, extension_id, None).unwrap();
         assert_eq!(refs.get(type_id), None);
+    }
+
+    #[test]
+    fn classifies_the_first_owned_enum_field_on_a_retained_adopted_catalogue() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        let catalog = |children: &str| {
+            format!(
+                r#"<MetaDataObject version="2.20" xmlns:cfg="urn:cfg" xmlns:v8="urn:v8" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Catalog uuid="00000000-0000-4000-8000-000000000001">
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Stock</Name>
+                <ExtendedConfigurationObject>00000000-0000-4000-8000-000000000002</ExtendedConfigurationObject></Properties>
+                <ChildObjects>{children}</ChildObjects></Catalog></MetaDataObject>"#
+            )
+        };
+        let field = r#"<Attribute uuid="00000000-0000-4000-8000-000000000003"><Properties>
+            <Name>State</Name><Type><v8:Type>cfg:EnumRef.StockState</v8:Type></Type>
+            <FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:nil="true"/><FillChecking>DontCheck</FillChecking>
+            <Use>ForItem</Use><Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch><DataHistory>Use</DataHistory>
+            </Properties></Attribute>"#;
+        let object = |xml: &str| {
+            let metadata = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let element = metadata.object().unwrap().clone();
+            Object {
+                family: "Catalogs".into(),
+                kind: "Catalog".into(),
+                uuid: id(&element).unwrap(),
+                name: "Stock".into(),
+                element,
+                row: Brace::num(0),
+            }
+        };
+        let before = catalog("");
+        let after = catalog(field);
+        for (directory, xml) in [(&active.0, &before), (&proposed.0, &after)] {
+            std::fs::create_dir(directory.join("Catalogs")).unwrap();
+            std::fs::write(directory.join("Catalogs/Stock.xml"), xml).unwrap();
+        }
+        let old = [object(&before)];
+        let new = [object(&after)];
+        assert!(
+            !classify(&active.0, &proposed.0, &old, &new)
+                .unwrap()
+                .is_empty()
+        );
+
+        let unsupported = after.replace(
+            "<Indexing>DontIndex</Indexing>",
+            "<Indexing>Index</Indexing>",
+        );
+        std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &unsupported).unwrap();
+        assert!(classify(&active.0, &proposed.0, &old, &[object(&unsupported)]).is_err());
     }
 
     #[test]
