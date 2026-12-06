@@ -35,7 +35,10 @@ use ibcmd_restructure::service_cache::{
 };
 use std::collections::BTreeMap;
 
-use super::{constants, generated_types, information_registers, type_dependencies::Dependencies};
+use super::{
+    accumulation_registers, constants, generated_types, information_registers,
+    type_dependencies::Dependencies,
+};
 
 pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
@@ -53,6 +56,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
+    pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
 }
 
 pub(super) fn build(
@@ -71,6 +75,7 @@ pub(super) fn build(
         functional_options,
         configuration_uuid,
         information_registers,
+        accumulation_registers,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -87,6 +92,7 @@ pub(super) fn build(
         && enumerations.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
+        && accumulation_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -139,12 +145,13 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    information_registers::bind_recorders(information_registers, &created)?;
+    information_registers::bind_recorders(information_registers, accumulation_registers, &created)?;
     let type_dependencies = Dependencies::build(
         &created,
         constants,
         &generated_owners,
         information_registers,
+        accumulation_registers,
     )?;
     let register_allocations = information_registers
         .iter()
@@ -152,6 +159,17 @@ pub(super) fn build(
             sum.checked_add(register.allocation_count()?)
         })
         .context("initial information register allocation overflow")?;
+    let accumulation_allocations = accumulation_registers
+        .iter()
+        .try_fold(
+            usize::from(
+                accumulation_registers
+                    .iter()
+                    .any(|register| register.turnover()),
+            ),
+            |sum, register| sum.checked_add(register.allocation_count()?),
+        )
+        .context("initial accumulation register allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -172,6 +190,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(enumerations.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
+        .and_then(|count| count.checked_add(accumulation_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -213,6 +232,12 @@ pub(super) fn build(
     }
     for register in information_registers {
         register.allocate(&mut running)?;
+    }
+    for register in accumulation_registers {
+        register.allocate(&mut running)?;
+    }
+    for register in accumulation_registers {
+        register.allocate_option(&mut running)?;
     }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
@@ -260,6 +285,9 @@ pub(super) fn build(
         );
     }
     for register in information_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in accumulation_registers {
         register.append_names(&running.names_after, &mut table_names)?;
     }
     constants::append_names(
@@ -332,6 +360,26 @@ pub(super) fn build(
             &created,
             &mut schema,
             &mut tables,
+        )?;
+    }
+    let mut first_turnover = true;
+    for register in accumulation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &created,
+            first_turnover,
+            &mut schema,
+            &mut tables,
+        )?;
+        first_turnover &= !register.turnover();
+    }
+    for register in accumulation_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
         )?;
     }
     let mut sections = Vec::new();
@@ -500,6 +548,13 @@ pub(super) fn build(
         &mut synonyms,
         &mut register_help,
     )?;
+    accumulation_registers::append_caches(
+        accumulation_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+    )?;
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         sections.push(Section {
@@ -590,9 +645,17 @@ pub(super) fn build(
             recorders.push(owner);
         }
     }
+    for register in accumulation_registers {
+        recorders.push(register.recorder_owner(&created)?);
+    }
+    let recorder_order = created
+        .iter()
+        .filter(|doc| doc.kind == ObjectKind::Document)
+        .map(|doc| doc.uuid.clone())
+        .collect::<Vec<_>>();
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_relations(recorders, owner_entries)?.render(),
+        OwnerMap::initial_relations(recorders, owner_entries, &recorder_order)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
@@ -616,6 +679,9 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
     for register in information_registers {
+        register.append_xdto(&created, &refs, &mut model)?;
+    }
+    for register in accumulation_registers {
         register.append_xdto(&created, &refs, &mut model)?;
     }
     constants::append_xdto(constants, &refs, &mut model)?;

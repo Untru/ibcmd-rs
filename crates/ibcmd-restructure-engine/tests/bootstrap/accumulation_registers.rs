@@ -82,7 +82,11 @@ fn accumulation_register_first_publication_builds_movement_totals_and_options() 
             profile,
             ..options()
         };
-        for mode in [Case::Plain, Case::All] {
+        for mode in accumulation_register_source::CONTROL_CASES
+            .iter()
+            .copied()
+            .filter(|mode| matches!(mode, Case::Plain | Case::All))
+        {
             let input = input(profile, mode);
             let result = match plan(&input, &options) {
                 Ok(plan) => plan,

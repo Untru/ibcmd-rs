@@ -31,6 +31,26 @@ pub enum Case {
     MissingRecorder,
 }
 
+/// Exhaustive compact source controls shared by the planner and executor tests.
+pub const CONTROL_CASES: &[Case] = &[
+    Case::Plain,
+    Case::All,
+    Case::MembersBalance,
+    Case::MembersTurnover,
+    Case::SplitMembers,
+    Case::Indexed,
+    Case::IndexedPlain,
+    Case::TurnoverNoTotals,
+    Case::TurnoverReference,
+    Case::BalanceExcluded,
+    Case::BooleanResource,
+    Case::MultiRecorder,
+    Case::Collision,
+    Case::Composition,
+    Case::LobDimension,
+    Case::MissingRecorder,
+];
+
 pub fn names(mode: Case) -> Vec<&'static str> {
     match mode {
         Case::All => vec![

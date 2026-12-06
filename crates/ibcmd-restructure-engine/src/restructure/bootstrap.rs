@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod accumulation_registers;
 mod constants;
 mod enumerations;
 mod functional_options;
@@ -349,7 +350,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
-            } else if kind == information_registers::KIND {
+            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
                 // The closed register decoder independently verifies the exact
                 // member census; bind every member in the global identity graph.
                 for (name, id) in &names.children {
@@ -411,6 +412,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
     let mut information_registers = Vec::new();
+    let mut accumulation_registers = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -468,6 +470,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         records.extend(register.records(&mut classes, &uuid)?);
                         information_registers.try_reserve(1)?;
                         information_registers.push(register);
+                        continue;
+                    }
+                    if let Some(register) = verified.accumulation_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "accumulation register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        accumulation_registers.try_reserve(1)?;
+                        accumulation_registers.push(register);
                         continue;
                     }
                     verified.header
@@ -645,6 +657,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             information_registers: &information_registers,
+            accumulation_registers: &accumulation_registers,
         },
         names,
         schema,

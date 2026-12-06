@@ -23,6 +23,7 @@ use std::{
 };
 
 use super::{
+    accumulation_registers::{self, AccumulationRegister},
     constants::{self, Constant},
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
@@ -36,6 +37,7 @@ pub(super) fn admitted(kind: &str) -> bool {
             DEFINED_TYPE_KIND | CONSTANT_KIND | FUNCTIONAL_OPTION_KIND
         )
         || kind == information_registers::KIND
+        || kind == accumulation_registers::KIND
 }
 
 struct Candidate {
@@ -57,6 +59,7 @@ pub(super) struct VerifiedDescriptor {
     pub constant: Option<Constant>,
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
+    pub accumulation_register: Option<AccumulationRegister>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -174,7 +177,7 @@ pub(super) fn verify(
                     "constant has unrepresented child or type definition"
                 );
                 None
-            } else if kind == information_registers::KIND {
+            } else if kind == information_registers::KIND || kind == accumulation_registers::KIND {
                 register_names = Some(identities);
                 None
             } else {
@@ -249,7 +252,7 @@ pub(super) fn verify(
                     )
                 })?;
         let rebuilt = parse_row_strict(&encoded)?;
-        let matches = if candidate.register_names.is_some() {
+        let matches = if candidate.kind == information_registers::KIND {
             ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
         } else {
             rebuilt == candidate.tree
@@ -278,17 +281,27 @@ pub(super) fn verify(
         } else {
             None
         };
-        let information_register = candidate
-            .register_names
-            .map(|names| {
-                information_registers::decode(
+        let mut information_register = None;
+        let mut accumulation_register = None;
+        if let Some(names) = candidate.register_names {
+            if candidate.kind == information_registers::KIND {
+                information_register = Some(information_registers::decode(
                     &candidate.xml,
                     candidate.header.clone(),
                     names,
                     &compiler,
-                )
-            })
-            .transpose()?;
+                )?);
+            } else if candidate.kind == accumulation_registers::KIND {
+                accumulation_register = Some(accumulation_registers::decode(
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    names,
+                    &compiler,
+                )?);
+            } else {
+                anyhow::bail!("unclassified register descriptor");
+            }
+        }
         let header = candidate.header;
         ensure!(
             headers
@@ -300,6 +313,7 @@ pub(super) fn verify(
                         constant,
                         functional_option,
                         information_register,
+                        accumulation_register,
                     }
                 )
                 .is_none(),

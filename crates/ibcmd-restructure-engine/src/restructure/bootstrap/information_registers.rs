@@ -466,10 +466,15 @@ impl InformationRegister {
 
 /// An ordinary Document.RegisterRecords declaration is only admitted when
 /// the corresponding register is represented and owns that single recorder.
-pub(super) fn bind_recorders(items: &[InformationRegister], created: &[Created]) -> Result<()> {
+pub(super) fn bind_recorders(
+    items: &[InformationRegister],
+    accumulations: &[super::accumulation_registers::AccumulationRegister],
+    created: &[Created],
+) -> Result<()> {
     let ids = items
         .iter()
         .map(|item| item.header.uuid.as_str())
+        .chain(accumulations.iter().map(|item| item.header.uuid.as_str()))
         .collect::<BTreeSet<_>>();
     for doc in created
         .iter()
@@ -486,6 +491,9 @@ pub(super) fn bind_recorders(items: &[InformationRegister], created: &[Created])
     }
     for register in items {
         register.recorder(created)?;
+    }
+    for register in accumulations {
+        register.validate_recorders(created)?;
     }
     Ok(())
 }
