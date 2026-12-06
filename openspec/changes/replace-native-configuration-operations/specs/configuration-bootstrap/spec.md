@@ -15,11 +15,13 @@ not change existing incremental admission or infer a separator system schema.
 - **THEN** each applicable shared field has one native name and the measured owner layout and indexes
 - **AND** unused and explicitly excluded attributes remain absent from those physical owners
 - **AND** File, PostgreSQL and MSSQL use the same typed publication model.
+- **AND** admitted Catalog/Document layouts, unindexed InformationRegister shared attributes and measured non-splitting AccumulationRegister shared indexes retain their distinct native field and index identities.
 
 #### Scenario: Unsupported owner, separator or malformed shared field
 
 - **WHEN** the content/use map requires an unrepresented physical owner or data separation, or a shared indexed field has an invalid key or XDTO name
 - **THEN** the plan refuses before publication without modifying the held stage, security or tenant state.
+- **AND** unmeasured register index combinations and duplicate emitted XDTO property names refuse rather than silently omitting a declared index or property.
 
 ### Requirement: Generate first-configuration service state
 
