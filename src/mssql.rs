@@ -4219,7 +4219,9 @@ fn stage_source_objects_patch(
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
         match timed_stage_step("compare the tree with the target's export", || {
-            delta_stage::plan(args, &sql, &manifest, &prepared, &mut plan, &aliases)
+            delta_stage::plan(
+                args, &sql, &manifest, original, &prepared, &mut plan, &aliases,
+            )
         })? {
             delta_stage::Outcome::Active(found) => delta = Some(found),
             delta_stage::Outcome::Off(reason) => all_rows_because = Some(reason),
@@ -4497,6 +4499,7 @@ fn stage_source_objects_patch(
                     args,
                     &sql,
                     &manifest,
+                    original,
                     &staged,
                     &additions.deleted_names,
                 )

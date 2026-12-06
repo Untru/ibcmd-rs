@@ -341,6 +341,8 @@ struct FlowchartXmlItem {
 pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// The canonical root the tree was opened at.
     fn canonical_root(&self) -> &Path;
+    /// Path spelling and digest from the original census, without loading bodies.
+    fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_>;
     /// The captured bytes of `path`, a path under the root, or why there are
     /// none: the path is outside the root or the census, or the file changed
     /// while it was read. An absent census member reports an I/O NotFound.
@@ -495,6 +497,11 @@ impl MetadataSourceContext {
             original_source: Some(source.clone()),
             ..Self::new(source.canonical_root().to_owned())
         }
+    }
+
+    #[doc(hidden)]
+    pub fn original_source(&self) -> Option<&dyn OriginalSourceTree> {
+        self.original_source.as_deref()
     }
 
     #[doc(hidden)]

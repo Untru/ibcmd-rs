@@ -326,6 +326,14 @@ impl crate::module_blob::OriginalSourceTree for HeldSourceRoot {
         HeldSourceRoot::canonical_root(self)
     }
 
+    fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_> {
+        Box::new(
+            self.baseline
+                .files()
+                .map(|file| (file.path.as_str(), &file.sha256)),
+        )
+    }
+
     fn read_original_path(&self, path: &Path) -> anyhow::Result<Arc<Vec<u8>>> {
         HeldSourceRoot::read_original_path(self, path).map_err(|error| match error {
             SourceChangeError::SelectedBodyDoesNotExist(_) => {
@@ -1759,7 +1767,7 @@ fn paths_equal_windows(left: &Path, right: &Path) -> bool {
 // Physical roots follow the host's path rules, independently of the Windows
 // names used to match metadata in an inventory. Case folding on Unix could
 // accept an ancestor link redirected to a different, case-distinct directory.
-fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         paths_equal_windows(left, right)

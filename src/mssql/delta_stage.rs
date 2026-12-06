@@ -161,6 +161,7 @@ fn removed_object_modules(
     root: &Path,
     xmls: &[&Path],
     differences: &[FileDifference],
+    original: Option<&super::MetadataSourceContext>,
 ) -> Result<HashSet<String>> {
     let missing = differences
         .iter()
@@ -179,7 +180,8 @@ fn removed_object_modules(
         {
             continue;
         }
-        let owner = super::parse_simple_metadata_xml_properties(&fs::read(xml)?)?;
+        let owner =
+            super::parse_simple_metadata_xml_properties(&super::read_stage_source(original, xml)?)?;
         if let Some((suffix, _)) = super::object_module_body_suffixes(&owner.kind)
             .into_iter()
             .find(|(_, file)| *file == "ObjectModule.bsl")
@@ -199,14 +201,15 @@ pub(super) fn plan(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    original: Option<&super::MetadataSourceContext>,
     xmls: &[&Path],
     overrides: &mut Plan,
     aliases: &BTreeMap<String, String>,
 ) -> Result<Outcome> {
-    let comparison = compare_tree_with_target(args, sql, manifest)?;
+    let comparison = compare_tree_with_target(args, sql, manifest, original)?;
     if args.path_prefix.is_empty() {
         overrides.removed_modules =
-            removed_object_modules(&args.source_root, xmls, &comparison.differences)?;
+            removed_object_modules(&args.source_root, xmls, &comparison.differences, original)?;
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
@@ -664,7 +667,7 @@ mod tests {
             path: path.into(),
             difference: Difference::OnlyInState,
         });
-        let rows = removed_object_modules(&root, &[&xml], &differences).unwrap();
+        let rows = removed_object_modules(&root, &[&xml], &differences, None).unwrap();
         assert_eq!(
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])

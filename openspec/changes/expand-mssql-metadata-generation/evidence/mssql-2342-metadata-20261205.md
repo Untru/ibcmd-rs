@@ -577,3 +577,21 @@ where the second began. The test used an idle registration.
 
 The receipt SHA-256 is
 `8227f8cfcb8f3b8439c4ba14158cd2c864fa749c13552fba827758ff63d5373b`.
+
+## Held-source comparison and extension staging names
+
+The patch and delta comparisons can check the scanned files against the
+held source census. Matching digests use only the census. Semantic XML
+comparison reads the original bytes from the same held tree. Regression
+fixtures check unequal digests, missing and extra files, and an explicitly
+selected module below a directory skipped by a recursive walk. This covers
+the comparator. The full public source intake and retained SQL session
+criteria remain open.
+
+An isolated SQL Server 17.0.1155.3 control ran the rendered extension stage
+row guard against a temporary table with a case-insensitive `FileName`
+column. The captured spelling passed. Changing only the case or appending
+a space preserved ordinary SQL equality and returned error 57203 from
+the guarded comparison. The control measured the row predicate in
+isolation. The 8.3.27.2342 client observation above covers publication
+with an unchanged stage.
