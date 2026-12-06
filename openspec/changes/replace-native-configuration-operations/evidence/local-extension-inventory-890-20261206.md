@@ -17,3 +17,8 @@ and rollback. The old publication decoder remains narrow.
 No native IBCMD, Designer or EDT was invoked. The SQL scenarios are
 synthetic, not real-server acceptance. No extension publication or
 security setting was changed to obtain this inventory.
+
+Integrated commit `4cf539115` additionally passed the modern File
+nonempty-registry test: a synthetic active registry in an own-created
+8.5.1 image, exact list/info output, unchanged database bytes and no
+backup. This is registry-read evidence, not proof of extension install.

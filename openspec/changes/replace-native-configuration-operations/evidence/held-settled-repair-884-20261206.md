@@ -17,3 +17,10 @@ physical read and transaction completion without persistent SQL writes.
 These are synthetic protocol checks, not live SQL acceptance. SQL repair
 still supports only the genuinely settled no-op. Interrupted SQL,
 populated File generations and later repair phases remain open.
+
+The integrated `4cf539115` also passed the File initial repair and
+existing-module counted-prefix tests. The isolated RED/GREEN cycle's
+2,615,921,478-byte target, temporary fixture copies and worktree were
+removed and their absence checked. The empty temporary directory was
+retained because the filesystem returned an error on removal; no
+diagnostic database or export was retained.
