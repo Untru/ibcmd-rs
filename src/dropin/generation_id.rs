@@ -129,7 +129,7 @@ impl MetadataPair {
                     .join(",");
                 let columns=tables.iter().map(|name|format!("(SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'{name}' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0)")).collect::<Vec<_>>().join(",");
                 format!(
-                    "SELECT CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),{columns},(SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names}))"
+                    "SELECT CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),{columns},(SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names})),(SELECT COUNT_BIG(*) FROM sys.masked_columns m JOIN sys.tables t ON t.object_id=m.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names}) AND m.is_masked=1)"
                 )
             }
         }
@@ -260,14 +260,17 @@ const BEGIN: &str =
     "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET LOCK_TIMEOUT 0; BEGIN TRANSACTION;";
 const ROLLBACK: &str = "ROLLBACK TRANSACTION;";
 // The same normal metadata visibility rule as #872: do not infer absence
-// of a security predicate when the login cannot see the database's storage
-// definitions. No authorization or server setting is changed.
+// of a security predicate or masked column when the login cannot see the
+// database's storage definitions. In particular, accepting a complete row
+// count is insufficient when the returned column values can be masked.
+// No authorization or server setting is changed.
 const ADMISSION: &str = "SELECT
  CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),
- CONVERT(bigint,ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)),
+ CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),
  (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'Config' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
  (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'ConfigSave' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
- (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave'))";
+ (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave')),
+ (SELECT COUNT_BIG(*) FROM sys.masked_columns m JOIN sys.tables t ON t.object_id=m.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave') AND m.is_masked=1)";
 
 // The registry pair uses the same ordinary relation and visibility check;
 // the two exact table names are fixed roles, not caller-controlled input.
@@ -276,7 +279,8 @@ const REGISTRY_ADMISSION: &str = "SELECT
  CONVERT(bigint,CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1 AND (NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1) THEN 1 ELSE 0 END),
  (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'_ExtensionsInfo' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0),
  (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'_ExtensionsInfoNGS' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0),
- (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'_ExtensionsInfo',N'_ExtensionsInfoNGS'))";
+ (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'_ExtensionsInfo',N'_ExtensionsInfoNGS')),
+ (SELECT COUNT_BIG(*) FROM sys.masked_columns m JOIN sys.tables t ON t.object_id=m.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'_ExtensionsInfo',N'_ExtensionsInfoNGS') AND m.is_masked=1)";
 
 fn state(connection: &mut impl Session) -> Result<(i64, i64)> {
     let mut value = None;
@@ -330,7 +334,7 @@ fn admitted_tables(
     let mut observed = None;
     let count = pair.tables().len();
     connection.rows(&pair.admission(), &[SqlParam::Text(database)], &mut |row| {
-        ensure!(row.values.len() == count+3 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
+        ensure!(row.values.len() == count+4 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
         ensure!(row.i64(0)? == 1 && row.i64(1)? == 1, "MSSQL generation identity requires visible storage definitions in the selected database");
         let mut ids=Vec::new();
         ids.try_reserve_exact(count)?;
@@ -340,6 +344,7 @@ fn admitted_tables(
             ids.push(id);
         }
         ensure!(row.i64(count+2)? == 0, "MSSQL generation identity cannot prove complete unfiltered storage visibility");
+        ensure!(row.i64(count+3)? == 0, "MSSQL generation identity cannot prove complete unmasked storage visibility");
         observed = Some(ids);
         Ok(())
     })?;
@@ -470,6 +475,9 @@ mod tests {
         Filtered,
         Masked,
         MaskedAfterLock,
+        MissingMaskCount,
+        InvalidMaskCount,
+        NullMaskCount,
         UnknownVisibility,
         AbsentTable,
         ExternalTable,
@@ -486,6 +494,23 @@ mod tests {
         tx: (i64, i64),
         admission_calls: usize,
         log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Synthetic {
+        fn append_mask_count(&self, statement: &str, values: &mut Vec<SqlValue>) {
+            if !statement.contains("sys.masked_columns")
+                || self.receipt == Receipt::MissingMaskCount
+            {
+                return;
+            }
+            values.push(match self.receipt {
+                Receipt::InvalidMaskCount => SqlValue::Int(-1),
+                Receipt::NullMaskCount => SqlValue::Null,
+                Receipt::Masked => SqlValue::Int(1),
+                Receipt::MaskedAfterLock if self.admission_calls > 1 => SqlValue::Int(1),
+                _ => SqlValue::Int(0),
+            });
+        }
     }
 
     impl Session for Synthetic {
@@ -565,13 +590,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                if statement.contains("sys.masked_columns") {
-                    values.push(SqlValue::Int(i64::from(
-                        self.receipt == Receipt::Masked
-                            || (self.receipt == Receipt::MaskedAfterLock
-                                && self.admission_calls > 1),
-                    )));
-                }
+                self.append_mask_count(statement, &mut values);
                 values
             } else if statement == MetadataPair::ActiveExtension.admission() {
                 assert!(matches!(params, [SqlParam::Text("fixture]db")]));
@@ -593,13 +612,7 @@ mod tests {
                 ];
                 values.extend((0..names.len()).map(|index| SqlValue::Int(10 + index as i64)));
                 values.push(SqlValue::Int(i64::from(self.receipt == Receipt::Filtered)));
-                if statement.contains("sys.masked_columns") {
-                    values.push(SqlValue::Int(i64::from(
-                        self.receipt == Receipt::Masked
-                            || (self.receipt == Receipt::MaskedAfterLock
-                                && self.admission_calls > 1),
-                    )));
-                }
+                self.append_mask_count(statement, &mut values);
                 if matches!(
                     self.receipt,
                     Receipt::AbsentTable | Receipt::ExternalTable | Receipt::RemoteArchiveTable
@@ -646,7 +659,13 @@ mod tests {
             MetadataPair::ExtensionRegistry,
             MetadataPair::ActiveExtension,
         ] {
-            for receipt in [Receipt::Masked, Receipt::MaskedAfterLock] {
+            for receipt in [
+                Receipt::Masked,
+                Receipt::MaskedAfterLock,
+                Receipt::MissingMaskCount,
+                Receipt::InvalidMaskCount,
+                Receipt::NullMaskCount,
+            ] {
                 let log = Arc::new(Mutex::new(Vec::new()));
                 let session = Synthetic {
                     receipt,
@@ -676,6 +695,34 @@ mod tests {
                     receipt == Receipt::MaskedAfterLock
                 );
             }
+        }
+    }
+
+    #[test]
+    fn held_mssql_metadata_mask_census_covers_exactly_each_held_scope() {
+        for pair in [
+            MetadataPair::Main,
+            MetadataPair::ExtensionRegistry,
+            MetadataPair::ActiveExtension,
+        ] {
+            let query = pair.admission();
+            let names = pair
+                .tables()
+                .iter()
+                .map(|name| format!("N'{name}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(query.matches("sys.masked_columns").count(), 1);
+            assert!(query.contains(&format!(
+                "(SELECT COUNT_BIG(*) FROM sys.masked_columns m JOIN sys.tables t ON t.object_id=m.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names}) AND m.is_masked=1)"
+            )));
+            assert!(query.contains(&format!(
+                "(SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN({names}))"
+            )));
+            assert!(query.contains(
+                "ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)=1"
+            ));
+            assert!(query.contains("NOT EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION') OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)=1"));
         }
     }
 
