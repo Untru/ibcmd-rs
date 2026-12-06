@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::families::{
-    assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_picture},
+    assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, verify_picture_source},
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
@@ -90,7 +90,7 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
                     && route.codec() == SourceAssetCodec::Picture,
                 "initial picture asset role is unsupported"
             );
-            decode_picture(blob)?;
+            verify_picture_source(blob)?;
         }
         Body::Template(template) => {
             ensure!(
@@ -99,10 +99,10 @@ pub(super) fn validate(kind: &str, body: Body, suffix: &str, blob: &[u8]) -> Res
             );
             match template {
                 ScalarTemplateKind::Text => {
-                    template_payload::decode_text(blob)?;
+                    template_payload::verify_text_source(blob)?;
                 }
                 ScalarTemplateKind::Binary => {
-                    template_payload::decode_binary(blob)?;
+                    template_payload::verify_binary_source(blob)?;
                 }
             }
         }

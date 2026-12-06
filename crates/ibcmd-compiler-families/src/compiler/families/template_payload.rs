@@ -49,6 +49,11 @@ pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     inflate(blob).map_err(Into::into)
 }
 
+/// Verify the raw stored text before publishing its unchanged bytes.
+pub fn verify_text_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
+    decode_text(blob).map(|_| ())
+}
+
 pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     let plain = format!(
         "\u{feff}{{{},\r\n{}\r\n}}",
@@ -77,6 +82,11 @@ pub fn decode_binary(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     )
 }
 
+/// Verify the complete framed binary template before publication.
+pub fn verify_binary_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
+    decode_binary(blob).map(|_| ())
+}
+
 pub fn decode_base64_wrapper(
     value: &NativeValue,
     field: &'static str,
@@ -88,4 +98,45 @@ pub fn decode_base64_wrapper(
         .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} wrapper is invalid")))?;
     decode_base64_mime_lenient(payload)
         .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} is invalid base64")))
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use ibcmd_cf::payload::{PayloadEncoding, encode_payload_with_policy};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+
+    fn packed(plain: &[u8]) -> Vec<u8> {
+        encode_payload_with_policy(
+            PayloadEncoding::RawDeflate,
+            plain,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_text_publication_has_no_compatibility_ratio_ceiling() {
+        let packed = packed(&vec![b'Z'; 2_400_000]);
+        assert!(decode_text(&packed).is_err());
+        verify_text_source(&packed).unwrap();
+        let mut tail = packed.clone();
+        tail.push(0);
+        assert!(verify_text_source(&tail).is_err());
+        assert!(verify_text_source(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn source_binary_publication_has_no_compatibility_ratio_ceiling() {
+        let plain = format!("\u{feff}{{1,{{#base64:{}}}}}", "A".repeat(2_400_000));
+        let packed = packed(plain.as_bytes());
+        assert!(decode_binary(&packed).is_err());
+        verify_binary_source(&packed).unwrap();
+        let mut tail = packed.clone();
+        tail.push(0);
+        assert!(verify_binary_source(&tail).is_err());
+        assert!(verify_binary_source(&packed[..packed.len() - 1]).is_err());
+    }
 }
