@@ -1838,6 +1838,13 @@ mod tests {
         // Independent synthetic native 27/85 import/apply produced this BOM envelope.
         let native = deflate_bytes(plain.as_bytes()).unwrap();
         assert_eq!(decode_picture(&native).unwrap(), pixel);
+        for header in ["{1,0,-1,-1}", "{1,0,3,4}"] {
+            let transparent = plain.replace("{0,0,-1,-1}", header);
+            assert_eq!(
+                decode_picture(&deflate_bytes(transparent.as_bytes()).unwrap()).unwrap(),
+                pixel
+            );
+        }
         let asset = Asset::from_bytes(pixel.to_vec(), "image/png").unwrap();
         let legacy = encode_picture(&asset).unwrap();
         assert!(!inflate(&legacy).unwrap().starts_with(b"\xef\xbb\xbf"));
@@ -1846,6 +1853,11 @@ mod tests {
         for malformed in [
             double_bom,
             plain.replace("{0,0,-1,-1}", "{0,0,-1}"),
+            plain.replace("{0,0,-1,-1}", "{0,0,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{2,0,-1,-1}"),
+            plain.replace("{0,0,-1,-1}", "{1,1,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,-1,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,3,unknown}"),
             plain.replace("{1,", "{999,"),
             format!("{plain}{{0}}"),
             plain.replace("ggg==", "ggh=="),

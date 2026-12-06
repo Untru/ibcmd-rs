@@ -406,6 +406,8 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             deflate(b"{1,{0,0,-1,-1},{{#base64:AQID}}}").unwrap(),
             deflate(b"\xef\xbb\xbfresource\r\n").unwrap(),
             deflate(b"\xef\xbb\xbf{1,\r\n{#base64:AP8B}\r\n}").unwrap(),
+            deflate(b"{1,{1,0,-1,-1},{{#base64:AQID}}}").unwrap(),
+            deflate(b"{1,{1,0,0,0},{{#base64:AQID}}}").unwrap(),
         ];
         for ((_, _, _, id), body) in initial_resources::RESOURCES.iter().zip(packed) {
             input
@@ -449,6 +451,47 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             );
             assert!(published.asset_rows.contains(&format!("{id}.0")));
         }
+        let picture = Uuid::from_u128(initial_resources::RESOURCES[0].3).to_string();
+        let mut malformed = input.clone();
+        let mut tree = ibcmd_restructure::brace::parse_row_strict(
+            &inflate(&malformed.staged_rows[&picture]).unwrap(),
+        )
+        .unwrap();
+        tree.as_list_mut()
+            .unwrap()
+            .push(ibcmd_restructure::brace::Brace::num(99));
+        malformed.staged_rows.insert(
+            picture.clone(),
+            deflate(&ibcmd_restructure::brace::serialize_row(&tree)).unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "unrepresented resource descriptor field admitted"
+        );
+        let mut malformed = input.clone();
+        malformed.staged_rows.insert(
+            format!("{picture}.0"),
+            deflate(b"{1,{0,0,3,4},{{#base64:AQID}}}").unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "inconsistent transparency admitted"
+        );
+        let mut malformed = input.clone();
+        let blob = malformed
+            .staged_rows
+            .remove(&format!("{picture}.0"))
+            .unwrap();
+        malformed.staged_rows.insert(format!("{picture}.9"), blob);
+        let names = malformed.staged_rows.keys().cloned().collect::<Vec<_>>();
+        malformed.staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "unknown resource suffix admitted"
+        );
         let bad_name = format!("{}.0", Uuid::from_u128(initial_resources::RESOURCES[2].3));
         input
             .staged_rows

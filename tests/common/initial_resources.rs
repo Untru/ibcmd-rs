@@ -7,7 +7,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const RESOURCES: [(&str, &str, &str, u128); 3] = [
+pub const RESOURCES: [(&str, &str, &str, u128); 5] = [
     ("CommonPictures", "CovTemplate", "InitialPicture", 0xd101),
     (
         "CommonTemplates",
@@ -20,6 +20,18 @@ pub const RESOURCES: [(&str, &str, &str, u128); 3] = [
         "CovTemplateType_BinaryData",
         "InitialBinary",
         0xd103,
+    ),
+    (
+        "CommonPictures",
+        "CovTemplate",
+        "InitialPictureTransparent",
+        0xd004,
+    ),
+    (
+        "CommonPictures",
+        "CovTemplate",
+        "InitialPicturePixel",
+        0xd105,
     ),
 ];
 
@@ -41,13 +53,24 @@ pub fn append(
         .unwrap();
         let doc = MetadataXml::parse(&bytes).unwrap();
         let old_id = doc.object().unwrap().attr("uuid").unwrap();
-        let xml = String::from_utf8(bytes.clone())
+        let mut xml = String::from_utf8(bytes.clone())
             .unwrap()
             .replace(old_id, &Uuid::from_u128(identity).to_string())
             .replace(
                 &format!("<Name>{template}</Name>"),
                 &format!("<Name>{name}</Name>"),
             );
+        if name == "InitialPictureTransparent" {
+            xml = xml.replace(
+                "<AvailabilityForChoice>false",
+                "<AvailabilityForChoice>true",
+            );
+        } else if name == "InitialPicturePixel" {
+            xml = xml.replace(
+                "<AvailabilityForAppearance>false",
+                "<AvailabilityForAppearance>true",
+            );
+        }
         files.push((
             source.join(format!("{collection}/{name}.xml")),
             Arc::new(xml.into_bytes()),
