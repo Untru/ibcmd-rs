@@ -269,11 +269,10 @@ impl ConfigurationSnapshot {
     /// The source compiler validates the native inventory it actually stages.
     pub fn validate_selected_storage(&self) -> Result<()> {
         self.fingerprint()?;
-        self.validate_schema()?;
+        crate::config_reset::require_ordinary_stage_context(self)?;
         ensure!(
             self.active
                 .iter()
-                .chain(&self.params)
                 .all(|row| !row.name.eq_ignore_ascii_case("DynamicallyUpdated")),
             "selected ordinary import found dynamic generation state"
         );
