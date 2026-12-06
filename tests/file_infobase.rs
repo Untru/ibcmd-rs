@@ -964,6 +964,26 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes.as_slice()).unwrap();
         }
+        // Exercise the exact zero-byte scalar wrapper as a distinct template.
+        let empty_owner = uuid::Uuid::from_u128(0xd106);
+        let source_root = source.join("Configuration.xml");
+        let configuration = fs::read_to_string(&source_root).unwrap().replace(
+            "</ChildObjects>",
+            "<CommonTemplate>InitialEmptyBinary</CommonTemplate></ChildObjects>",
+        );
+        fs::write(&source_root, configuration).unwrap();
+        let empty_descriptor = fs::read_to_string(source.join("CommonTemplates/InitialBinary.xml"))
+            .unwrap()
+            .replace(
+                &uuid::Uuid::from_u128(0xd103).to_string(),
+                &empty_owner.to_string(),
+            )
+            .replace("InitialBinary", "InitialEmptyBinary");
+        fs::write(
+            source.join("CommonTemplates/InitialEmptyBinary.xml"),
+            empty_descriptor,
+        )
+        .unwrap();
         let png = ibcmd_1c_text::decode_base64_mime_lenient("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3YQAAAAASUVORK5CYII=").unwrap();
         let dialect = if modern { "2.21" } else { "2.20" };
         for (name, transparent, pixel) in [
@@ -994,6 +1014,7 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
                 "CommonTemplates/InitialBinary/Ext/Template.bin",
                 binary_payload.as_slice(),
             ),
+            ("CommonTemplates/InitialEmptyBinary/Ext/Template.bin", &[]),
         ] {
             let path = source.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1086,6 +1107,10 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         assert_eq!(
             fs::read(staged.join("CommonTemplates/InitialBinary/Ext/Template.bin")).unwrap(),
             binary_payload
+        );
+        assert_eq!(
+            fs::read(staged.join("CommonTemplates/InitialEmptyBinary/Ext/Template.bin")).unwrap(),
+            Vec::<u8>::new()
         );
         let expected_service = apply(&db);
         let active = dir.join("active");

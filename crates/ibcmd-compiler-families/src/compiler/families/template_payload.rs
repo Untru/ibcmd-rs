@@ -120,6 +120,13 @@ fn binary_wrapper(native: &NativeValue) -> Result<&NativeValue, TemplatePayloadE
 /// Verify the complete framed binary template before publication.
 pub fn verify_binary_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
     let plain = inflate_source(blob)?;
+    // The scalar writer's canonical zero-byte representation has an empty
+    // base64 atom. The generic native parser intentionally rejects empty atoms;
+    // admit only this exact framed binary-template encoding, not empty atoms
+    // in unrelated native values or alternate wrappers.
+    if plain == binary_plain(&[]).as_bytes() {
+        return Ok(());
+    }
     let native = parse_source_body(
         &plain,
         BinaryTemplateBody::MAX_DEPTH,
@@ -197,6 +204,8 @@ mod source_tests {
             "{1,{#base64:AA=A}}",
             "{1,{{#base64:AA==}}}",
             "{1,{#base64:AA==}}{0}",
+            "{1,{#base64:},0}",
+            "{2,{#base64:}}",
         ] {
             assert!(
                 verify_binary_source(&super::deflate_bytes(malformed.as_bytes()).unwrap()).is_err()
@@ -231,5 +240,11 @@ mod source_tests {
                 encode_binary(bytes).unwrap()
             );
         }
+        let empty = encode_binary_source(&[]).unwrap();
+        assert_eq!(
+            inflate_source(&empty).unwrap(),
+            b"\xef\xbb\xbf{1,\r\n{#base64:}\r\n}"
+        );
+        assert!(decode_binary(&empty).is_err());
     }
 }
