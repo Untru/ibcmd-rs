@@ -118,7 +118,25 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
     // guard before any SQL connection or external program. A managed request
     // still fails its verified-target binding guard, never falling back to
     // the platform.
-    let output = run(&["infobase", "config", "apply", "--extension=E"]);
+    let missing_target = run(&["infobase", "config", "apply", "--extension=E"]);
+    assert_eq!(
+        missing_target.status.code(),
+        Some(if cfg!(windows) { -1 } else { 255 })
+    );
+    assert!(
+        String::from_utf8(missing_target.stderr)
+            .unwrap()
+            .contains("не указана информационная база")
+    );
+    let output = run(&[
+        "infobase",
+        "config",
+        "apply",
+        "--extension=E",
+        "--dbms=MSSQLServer",
+        "--db-server=localhost",
+        "--db-name=ibcmd_rs_boundary",
+    ]);
     assert_eq!(
         output.status.code(),
         Some(if cfg!(windows) { -1 } else { 255 })
