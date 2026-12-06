@@ -179,6 +179,16 @@ fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
         }
         _ => bail!("enumeration value revision differs from configuration compatibility"),
     };
+    enum_header(header)
+}
+
+/// The measured enumeration owner and values share the same metadata header
+/// framing. Require the complete payload, including the reserved fields.
+pub fn validate_initial_enumeration_header(header: &Brace) -> Result<()> {
+    enum_header(header).map(|_| ())
+}
+
+fn enum_header(header: &Brace) -> Result<EnumValueIdentity<'_>> {
     let Some(
         [
             version,
@@ -193,10 +203,10 @@ fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
         ],
     ) = header.as_list()
     else {
-        bail!("invalid enumeration value header");
+        bail!("invalid enumeration metadata header");
     };
     let Some([identity_version, identity_kind, uuid]) = identity.as_list() else {
-        bail!("invalid enumeration value identity envelope");
+        bail!("invalid enumeration metadata identity envelope");
     };
     ensure!(
         version.as_atom() == Some("3")
@@ -206,7 +216,7 @@ fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
             && reserved.as_atom() == Some("0")
             && nil.as_atom() == Some(NIL_UUID)
             && tail.as_atom() == Some("0"),
-        "unknown enumeration value header or reserved state"
+        "unknown enumeration metadata header or reserved state"
     );
     let uuid = uuid.as_atom().context("enumeration value has no UUID")?;
     let name = name.as_str().context("enumeration value has no name")?;
