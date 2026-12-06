@@ -21,6 +21,15 @@ data under the transaction or locked File publication proof.
 - **AND** a complete ordinary same-generation preparation can be discarded
   without treating it as an admissible apply.
 
+#### Scenario: Native database versions counted prefix
+
+- **GIVEN** an ordinary active or prepared native database `versions` row
+  whose declared pair count describes a prefix of its complete physical pairs
+- **WHEN** reset checks the complete held inventory
+- **THEN** it includes every stored pair, including the uncounted tail
+- **AND** the mandatory owner, complete physical names and service coverage
+  still bind; invalid, incomplete or unbound pairs are not ignored.
+
 #### Scenario: Empty preparation
 
 - **GIVEN** a valid ordinary state with an empty ConfigSave

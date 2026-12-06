@@ -14,6 +14,7 @@ use crate::{
 };
 
 const OWNER: &str = "aaaaaaaa-2222-4222-8222-222222222222";
+const BODY: &str = "bbbbbbbb-2222-4222-8222-222222222222";
 const G0: &str = "11111111-1111-4111-8111-111111111111";
 const G1: &str = "33333333-3333-4333-8333-333333333333";
 
@@ -87,6 +88,59 @@ fn same_generation_complete_stage_is_discardable_but_not_an_apply_input() {
     source.staged[0] = versions(G0);
     assert!(source.validate().is_err());
     assert_eq!(admit(&source).unwrap(), source.staged.len());
+}
+
+#[test]
+fn native_counted_prefix_binds_all_active_and_prepared_pairs() {
+    // Native database maps omit embedded service pairs, but may have a
+    // one-/two-pair count deficit (measured in #390's database controls).
+    let mut source = fixture(false);
+    let map = |generation, count| {
+        row(
+            service::VERSIONS,
+            &format!("{{1,{count},\"\",{generation},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
+        )
+    };
+    source.active[3] = map(G0, 2);
+    source.active.push(row(BODY, "{ordinary body}"));
+    for generation in [G1, G0] {
+        source.staged[0] = map(generation, 1);
+        let before = source.clone();
+        assert_eq!(admit(&source).unwrap(), source.staged.len());
+        let mut after = source.clone();
+        after.staged.clear();
+        assert_eq!(admit(&after).unwrap(), 0);
+        require_retained(&before, &after).unwrap();
+    }
+
+    // The tail is real inventory, never optional garbage past the count.
+    let mut unbound = source.clone();
+    unbound.active.pop();
+    assert!(admit(&unbound).is_err());
+    let mut missing_owner = source.clone();
+    missing_owner.active.retain(|row| row.name != OWNER);
+    assert!(admit(&missing_owner).is_err());
+    let mut unlisted = source.clone();
+    unlisted.staged.push(row("unlisted", "{unlisted}"));
+    assert!(admit(&unlisted).is_err());
+    for invalid in [
+        format!("{{1,0,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
+        format!("{{1,4,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
+        format!("{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\"}}"),
+        format!("{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",bad}}"),
+        format!(
+            "{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1},\"{}\",{G0}}}",
+            BODY.to_uppercase()
+        ),
+        // Lagged maps with writer-expanded service pairs are not measured.
+        format!("{{1,1,\"\",{G1},\"root\",{G0},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
+        // Physically present object data is required for a non-nil entry.
+        format!("{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1},\"missing\",{G0}}}"),
+    ] {
+        let mut bad = source.clone();
+        bad.staged[0] = row(service::VERSIONS, &invalid);
+        assert!(admit(&bad).is_err(), "accepted {invalid}");
+    }
 }
 
 #[test]
