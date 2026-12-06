@@ -1,13 +1,58 @@
 //! Configuration-generated records for a newly created physical relation.
 //!
-//! The values below are the initially measured reference/ordinal shape, not
-//! SQL expressions. A new storage role requires its own native evidence.
+//! The values below are measured reference/ordinal and singleton defaults,
+//! not SQL expressions. A new storage role requires its own native evidence.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 use crate::schema::{Column, PhysicalTable, SqlType};
+
+/// The measured singleton key is ASCII '1', not the type discriminator.
+pub const CONSTANT_RECORD_KEY_BYTES: &[u8] = b"1";
+/// Native value storage containing Undefined; byte-for-byte measured.
+pub const UNDEFINED_VALUE_STORAGE_BYTES: &[u8] = &[
+    0x01, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBB, 0xBF, 0x7B, 0x22, 0x55,
+    0x22, 0x7D,
+];
+pub const EMPTY_POSTGRES_DATETIME_PARAMETER: &str = "0001-01-01T00:00:00";
+pub const EMPTY_POSTGRES_DATETIME_TEXT: &str = "0001-01-01T00:00:00.000000 AD";
+
+/// The exact scale-preserving text of a typed PostgreSQL numeric zero.
+pub fn postgres_zero_decimal(text: &str, scale: u32) -> bool {
+    if scale == 0 {
+        text == "0"
+    } else {
+        text.split_once('.').is_some_and(|(whole, fraction)| {
+            whole == "0" && fraction.len() == scale as usize && fraction.bytes().all(|b| b == b'0')
+        })
+    }
+}
+
+/// The measured singleton seed domain is stricter than the general physical
+/// field lowerer. In particular an unqualified BinaryData pattern and a
+/// ValueStorage pattern can both lower to VarBinaryMax, but only the latter
+/// was measured to contain the Undefined ValueStorage record. Check the
+/// effective domain (after declared-type expansion) before lowering it.
+pub fn validate_constant_pattern_items(items: &[&crate::brace::Brace]) -> Result<()> {
+    ensure!(
+        !items.is_empty(),
+        "constant effective type pattern is empty"
+    );
+    for item in items {
+        let tag = item
+            .as_list()
+            .and_then(|fields| fields.first())
+            .and_then(crate::brace::Brace::as_str)
+            .context("constant effective type has no tag")?;
+        ensure!(
+            matches!(tag, "B" | "S" | "N" | "D" | "#"),
+            "unmeasured initial constant type {tag} (BinaryData is not ValueStorage)"
+        );
+    }
+    Ok(())
+}
 
 /// Convert RFC UUID octets into the platform's reference storage order.
 /// This representation is identical in the File, PostgreSQL and MSSQL
@@ -28,6 +73,16 @@ pub fn reference_storage_bytes(uuid: &[u8; 16]) -> [u8; 16] {
 pub enum InitialValue {
     Reference([u8; 16]),
     UnsignedDecimal(u64),
+    ZeroDecimal,
+    Binary16([u8; 16]),
+    ZeroReferenceType,
+    Boolean(bool),
+    EmptyString,
+    EmptyFixedString,
+    UndefinedValueStorage,
+    EmptyDateTime,
+    UndefinedType,
+    ConstantRecordKey,
 }
 
 impl InitialValue {
@@ -35,12 +90,24 @@ impl InitialValue {
         Self::Reference(reference_storage_bytes(uuid))
     }
 
-    fn fits(&self, ty: &SqlType) -> bool {
-        match (self, ty) {
+    fn fits(&self, column: &Column) -> bool {
+        match (self, &column.sql_type) {
             (Self::Reference(_), SqlType::Reference) => true,
             (Self::UnsignedDecimal(number), SqlType::Numeric(precision, 0)) => {
                 number.checked_ilog10().map_or(1, |digits| digits + 1) <= *precision
             }
+            (Self::ZeroDecimal, SqlType::Numeric(precision, scale)) => {
+                *precision > 0 && *scale <= *precision
+            }
+            (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
+            (Self::Boolean(_), SqlType::Boolean) => true,
+            (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
+            (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
+            (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
+            (Self::EmptyDateTime, SqlType::DateTime2) => true,
+            (Self::UndefinedType, SqlType::Binary(1)) => column.name.ends_with("_TYPE"),
+            (Self::ConstantRecordKey, SqlType::Binary(1)) => column.name == "_RecordKey",
             _ => false,
         }
     }
@@ -106,8 +173,18 @@ impl InitialTableRows {
             ensure!(
                 !column.identity
                     && !column.nullable
-                    && (column.sql_type == SqlType::Reference
-                        || matches!(column.sql_type, SqlType::Numeric(1.., 0))),
+                    && matches!(
+                        column.sql_type,
+                        SqlType::Reference
+                            | SqlType::Binary(1 | 4 | 16)
+                            | SqlType::Numeric(1.., _)
+                            | SqlType::Boolean
+                            | SqlType::NVarChar(1..)
+                            | SqlType::NVarCharMax
+                            | SqlType::NChar(1..)
+                            | SqlType::DateTime2
+                            | SqlType::VarBinaryMax
+                    ),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name
@@ -121,7 +198,7 @@ impl InitialTableRows {
             );
             for (value, column) in row.iter().zip(&definition.columns) {
                 ensure!(
-                    value.fits(&column.sql_type),
+                    value.fits(column),
                     "{}: initial record value cannot be represented in {}",
                     self.table(),
                     column.name
@@ -232,10 +309,12 @@ pub fn validate_initial_tables(
 /// Exact native schema entry and initial records for an enumeration. The
 /// caller owns descriptor validation and supplies its value UUIDs in the
 /// schema-declared collection order. No backend invents a data row.
-pub struct InitialEnumTable {
+pub struct InitialRelation {
     pub schema_entry: crate::brace::Brace,
     pub records: InitialTableRows,
 }
+
+pub type InitialEnumTable = InitialRelation;
 
 pub fn enumeration(number: u64, values: &[[u8; 16]]) -> Result<InitialEnumTable> {
     use crate::schema::{TableView, enum_main_entry, physical_tables};
@@ -260,6 +339,54 @@ pub fn enumeration(number: u64, values: &[[u8; 16]]) -> Result<InitialEnumTable>
     Ok(InitialEnumTable {
         schema_entry,
         records: InitialTableRows::new(definition, rows)?,
+    })
+}
+
+/// Exact native singleton schema and its only initial record.
+pub fn constant(
+    number: u64,
+    field_number: u64,
+    types: Vec<crate::schema::TypeEntry>,
+) -> Result<InitialRelation> {
+    use crate::schema::{TableView, constant_main_entry, physical_tables};
+    let schema_entry = constant_main_entry(number, field_number, types)?;
+    let tables = physical_tables(&TableView::new(&schema_entry)?)?;
+    let [definition] = tables.as_slice() else {
+        anyhow::bail!("constant schema must lower to one singleton relation");
+    };
+    let (key, columns) = definition
+        .columns
+        .split_last()
+        .context("constant has no record key")?;
+    ensure!(
+        key.name == "_RecordKey" && key.sql_type == SqlType::Binary(1) && !columns.is_empty(),
+        "constant singleton key or value shape differs"
+    );
+    let mut values = columns
+        .iter()
+        .map(default_attribute_value)
+        .collect::<Result<Vec<_>>>()?;
+    values.push(InitialValue::ConstantRecordKey);
+    Ok(InitialRelation {
+        schema_entry,
+        records: InitialTableRows::new(definition, vec![values])?,
+    })
+}
+
+fn default_attribute_value(column: &Column) -> Result<InitialValue> {
+    Ok(match column.sql_type {
+        SqlType::NVarChar(_) | SqlType::NVarCharMax => InitialValue::EmptyString,
+        SqlType::NChar(_) => InitialValue::EmptyFixedString,
+        SqlType::Boolean => InitialValue::Boolean(false),
+        SqlType::Numeric(_, 0) => InitialValue::UnsignedDecimal(0),
+        SqlType::Numeric(_, _) => InitialValue::ZeroDecimal,
+        SqlType::DateTime2 => InitialValue::EmptyDateTime,
+        SqlType::Reference => InitialValue::Reference([0; 16]),
+        SqlType::Binary(16) => InitialValue::Binary16([0; 16]),
+        SqlType::Binary(4) if column.name.ends_with("_RTRef") => InitialValue::ZeroReferenceType,
+        SqlType::VarBinaryMax => InitialValue::UndefinedValueStorage,
+        SqlType::Binary(1) if column.name.ends_with("_TYPE") => InitialValue::UndefinedType,
+        _ => anyhow::bail!("unmeasured initial attribute default for {}", column.name),
     })
 }
 
@@ -357,6 +484,51 @@ mod tests {
         assert!(enumeration(0, &[]).is_err());
         assert!(enumeration(54, &[[0; 16]]).is_err());
         assert!(enumeration(54, &[first, first]).is_err());
+    }
+
+    #[test]
+    fn constant_singleton_refuses_key_and_discriminator_substitution() {
+        use crate::schema::TypeEntry;
+        let types = vec![
+            TypeEntry::new("E", 0, 0, "", 0),
+            TypeEntry::new("L", 0, 0, "", 0),
+        ];
+        let generated = constant(53, 54, types.clone()).unwrap();
+        let group = &generated.records;
+        assert_eq!(
+            group.rows(),
+            [vec![
+                InitialValue::UndefinedType,
+                InitialValue::Boolean(false),
+                InitialValue::ConstantRecordKey
+            ]]
+        );
+        assert_eq!(
+            group
+                .columns()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_Fld54_TYPE", "_Fld54_L", "_RecordKey"]
+        );
+        let mut swapped = group.rows()[0].clone();
+        swapped.swap(0, 2);
+        assert!(InitialTableRows::new(group.definition(), vec![swapped]).is_err());
+        assert!(
+            InitialTableRows::new(
+                group.definition(),
+                vec![group.rows()[0].clone(), group.rows()[0].clone()]
+            )
+            .is_err()
+        );
+        let mut changed = group.definition().clone();
+        changed.indexes[0].unique = false;
+        assert!(group.validate(&changed).is_err());
+        assert!(constant(53, 55, types).is_err());
+        assert!(postgres_zero_decimal("0.00", 2));
+        for invalid in ["0", "0.0", "0.000", "0.01", "-0.00", "NaN", "000.00"] {
+            assert!(!postgres_zero_decimal(invalid, 2), "{invalid}");
+        }
     }
 
     #[test]

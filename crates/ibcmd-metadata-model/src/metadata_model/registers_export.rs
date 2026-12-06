@@ -38,6 +38,7 @@ use crate::metadata_model::export::{
 use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::standard_pictures::standard_picture_name;
 use crate::metadata_model::xml::Element;
+use ibcmd_schema::information_register_policy as ir_policy;
 
 /// Rows up to compatibility 8.3.24 keep the older child wrappers (see
 /// `registers_parts::Generation`).
@@ -542,6 +543,67 @@ fn object(
         .child(el("ChildObjects").children(children))
 }
 
+fn effective_main_filter_on_period(owner: &[Brace]) -> Result<bool> {
+    let stored_filter =
+        bool_text(item(owner, ir_policy::MAIN_FILTER_ON_PERIOD_SLOT)?)?.parse::<bool>()?;
+    let periodicity = code_text(
+        item(owner, ir_policy::PERIODICITY_SLOT)?,
+        INFORMATION_REGISTER_PERIODICITY,
+    )?;
+    let write_mode = code_text(item(owner, ir_policy::WRITE_MODE_SLOT)?, WRITE_MODE)?;
+    ir_policy::main_filter_on_period(stored_filter, periodicity, write_mode)
+        .ok_or_else(|| anyhow!("unsupported information-register filter policy"))
+}
+
+/// Compare the complete rebuilt descriptor against only the measured native
+/// dormant projection on a private copy. Callers still promote original
+/// ConfigSave bytes. Unknown framing or any unrelated changed field refuses.
+pub fn matches_native_information_register_projection(
+    stored: &Brace,
+    rebuilt: &Brace,
+    context: &ExportContext,
+) -> Result<bool> {
+    if stored == rebuilt {
+        return Ok(true);
+    }
+    let mut projected = stored.clone();
+    let root = projected
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("not a register descriptor"))?;
+    let [_, Brace::List(owner), _, collections @ ..] = root.as_mut_slice() else {
+        bail!("not a register descriptor");
+    };
+    let filter = effective_main_filter_on_period(owner)?;
+    owner[ir_policy::MAIN_FILTER_ON_PERIOD_SLOT] = Brace::flag(filter);
+    for collection in collections {
+        let fields = collection
+            .as_list_mut()
+            .ok_or_else(|| anyhow!("not a register collection"))?;
+        let [class, _, members @ ..] = fields.as_mut_slice() else {
+            bail!("not a register collection");
+        };
+        if ![IR_RESOURCES, IR_ATTRIBUTES, IR_DIMENSIONS].contains(&atom(class)?) {
+            continue;
+        }
+        for member in members {
+            let wrapper = member
+                .as_list_mut()
+                .ok_or_else(|| anyhow!("not a register member"))?;
+            let [Brace::List(record), _] = wrapper.as_mut_slice() else {
+                bail!("not a register member");
+            };
+            let [_, body, ..] = record.as_mut_slice() else {
+                bail!("not a register member record");
+            };
+            crate::metadata_model::attribute::export::project_native_fill_value(
+                body,
+                &context.names,
+            )?;
+        }
+    }
+    Ok(projected == *rebuilt)
+}
+
 fn information_register(row: &Brace, context: &ExportContext) -> Result<Element> {
     let row = Row::new(row)?;
     let kind = "InformationRegister";
@@ -581,17 +643,15 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
     }
     let periodicity = code(
         "InformationRegisterPeriodicity",
-        row.slot(18)?,
+        row.slot(ir_policy::PERIODICITY_SLOT)?,
         INFORMATION_REGISTER_PERIODICITY,
     )?;
-    let write_mode = code("WriteMode", row.slot(19)?, WRITE_MODE)?;
-    let stored_filter = bool_text(row.slot(23)?)?.parse::<bool>()?;
-    let effective_filter = ibcmd_schema::information_register_policy::main_filter_on_period(
-        stored_filter,
-        &periodicity.text,
-        &write_mode.text,
-    )
-    .ok_or_else(|| anyhow!("unsupported information-register filter policy"))?;
+    let write_mode = code(
+        "WriteMode",
+        row.slot(ir_policy::WRITE_MODE_SLOT)?,
+        WRITE_MODE,
+    )?;
+    let effective_filter = effective_main_filter_on_period(row.owner)?;
     let properties = properties
         .child(periodicity)
         .child(write_mode)

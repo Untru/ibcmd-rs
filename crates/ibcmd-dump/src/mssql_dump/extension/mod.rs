@@ -1153,6 +1153,88 @@ pub fn export_extension_image_to_source(
     )
 }
 
+/// Database-style extension export from the exact assembled active CAS
+/// archive. Retain Source accounting rather than constructing a second,
+/// compatibility-bounded in-memory StorageImage of the same payloads.
+#[doc(hidden)]
+pub fn export_active_extension_rows_to_source(
+    mut rows: BTreeMap<String, Vec<u8>>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    base: BaseIndexProvider,
+) -> Result<StorageImageSourceExportReport> {
+    use super::cas::CasManifest;
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{
+        limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::StorageBuildError,
+    };
+    let packed_manifest = rows
+        .remove("configinfo")
+        .context("active CAS archive has no manifest")?;
+    let manifest = CasManifest::decode_source(&packed_manifest)?;
+    let identity = manifest.identity();
+    let observed = match identity.storage_format {
+        80_327 => InfobaseConfigSourceVersion::V2_20,
+        80_501 => InfobaseConfigSourceVersion::V2_21,
+        _ => bail!("unclassified active CAS archive profile"),
+    };
+    anyhow::ensure!(
+        observed == source_version && !identity.configuration_id.is_nil(),
+        "active CAS archive identity or profile differs"
+    );
+    let root = identity.configuration_id.hyphenated().to_string();
+    let mut decoder =
+        PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
+    let mut records = Vec::new();
+    records.try_reserve_exact(manifest.entries().len())?;
+    for entry in manifest.entries() {
+        crate::cancel::check()?;
+        let packed = rows
+            .remove(&entry.logical_name)
+            .context("active CAS archive is missing a manifest body")?;
+        entry.content_hash.verify_source_bytes(&packed)?;
+        decoder.verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        })?;
+        if entry.logical_name == root {
+            let descriptor = normalize_row(&packed)?
+                .context("active extension configuration root has no adopted header")?;
+            anyhow::ensure!(
+                descriptor.is_root,
+                "active extension manifest identity is not a configuration root"
+            );
+        }
+        records.push((
+            DirectStorageExportRecord {
+                logical_name: entry.logical_name.clone(),
+                logical_key: entry.logical_name.clone(),
+                part_count: 1,
+                packed_bytes: packed.len(),
+            },
+            packed,
+        ));
+    }
+    anyhow::ensure!(
+        rows.is_empty()
+            && records
+                .iter()
+                .any(|(record, _)| record.logical_name == root),
+        "active CAS archive contains an incomplete or unclassified manifest inventory"
+    );
+    let physical_entries = records.len();
+    export_extension_records_to_source(
+        records,
+        Some("storage:postgres-configcas".to_owned()),
+        physical_entries,
+        output_dir,
+        false,
+        source_version,
+        Some(base),
+        true,
+    )
+}
+
 /// File and database extensions share the same adoption normalization and XML
 /// projection. A CFE's manifest is checked against the exact packed payloads
 /// before it is accepted; it is a container index, not an XML source asset.
@@ -1431,6 +1513,9 @@ fn export_extension_records_to_source(
         }
     }
     entries.extend(refused);
+    // Successful projection only rewrites paths already in the writer's
+    // receipt. Removal on a projection error is paired with a failed row;
+    // a strict source caller cannot authorize that incomplete receipt.
     report.storage = StorageExportReport::from_parts(
         report.storage.source_profile.clone(),
         report.storage.physical_entries,
@@ -1550,10 +1635,31 @@ pub(crate) fn base_indexes_from_rows(
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
     let texts = super::build_metadata_text_rows(rows);
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    base_indexes_from_texts(&texts, source_version)
+}
+
+/// A closed declared base graph cannot silently lose a descriptor while it
+/// is converted to the indexes used by the extension renderer.
+pub(super) fn base_indexes_from_rows_checked(
+    rows: &[super::ConfigRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<ResolvedIndexes> {
+    let audit = super::build_metadata_text_rows_audited(rows);
+    anyhow::ensure!(
+        audit.rows.len() == rows.len() && audit.misses.is_empty(),
+        "incomplete extension base metadata index"
+    );
+    Ok(base_indexes_from_texts(&audit.rows, source_version))
+}
+
+fn base_indexes_from_texts(
+    texts: &[super::MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> ResolvedIndexes {
+    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
-        &texts,
+        texts,
         &objects.references,
         &types.references,
     );
@@ -1596,7 +1702,7 @@ pub(crate) fn base_indexes_from_rows(
         catalog_fields,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
-            &texts,
+            texts,
             source_version,
         ),
         ..ResolvedIndexes::default()

@@ -304,16 +304,37 @@ pub(super) fn capture_pg(
     name: &str,
     requested: Option<Version>,
 ) -> Result<ActiveArchive> {
+    read_postgres_active_extension(target, |reader| read_pg(reader, name, requested))
+}
+
+fn read_pg(
+    reader: &mut PostgresMetadataReader<'_>,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<ActiveArchive> {
+    pg_layout(reader)?;
+    pg_settled(reader)?;
+    let root = selected_digest(&postgres_inventory(reader)?, name)?;
+    read_archive(root, requested, |hashes| {
+        hashes
+            .iter()
+            .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
+            .collect()
+    })
+}
+
+pub(super) fn capture_pg_export(
+    target: &PgTarget,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<(
+    ActiveArchive,
+    crate::mssql_dump::extension::BaseIndexProvider,
+)> {
     read_postgres_active_extension(target, |reader| {
-        pg_layout(reader)?;
-        pg_settled(reader)?;
-        let root = selected_digest(&postgres_inventory(reader)?, name)?;
-        read_archive(root, requested, |hashes| {
-            hashes
-                .iter()
-                .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
-                .collect()
-        })
+        let archive = read_pg(reader, name, requested)?;
+        let base = reader.extension_base_provider()?;
+        Ok((archive, base))
     })
 }
 

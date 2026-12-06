@@ -21,10 +21,16 @@ use crate::restructure::caches::root::Collection;
 
 /// The property a section holds, for the reference objects.
 pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
+    (
+        ibcmd_restructure::service_cache::CONSTANT_EXTENDED_PRESENTATION,
+        0,
+    ),
     ("ListPresentation", 1),
     ("ExtendedListPresentation", 2),
     ("ObjectPresentation", 3),
     ("ExtendedObjectPresentation", 4),
+    ("RecordPresentation", 5),
+    ("ExtendedRecordPresentation", 6),
     ("Explanation", 7),
 ];
 

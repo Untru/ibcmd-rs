@@ -10,12 +10,22 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/constants.rs"]
+mod constants;
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "../../../tests/support/information_register_source.rs"]
+mod information_register_source;
+#[path = "bootstrap/information_registers.rs"]
+mod information_registers;
+#[path = "../../../tests/common/initial_constants.rs"]
+mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
+#[path = "../../../tests/common/initial_resources.rs"]
+mod initial_resources;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -149,7 +159,7 @@ fn source_with_combined_features(
         SourceAdditions {
             static_registry,
             enums,
-            defined: None,
+            ..Default::default()
         },
     )
 }
@@ -171,8 +181,8 @@ fn source_with_cohort(
         members,
         SourceAdditions {
             static_registry,
-            enums: false,
             defined,
+            ..Default::default()
         },
     )
 }
@@ -181,7 +191,10 @@ fn source_with_cohort(
 struct SourceAdditions {
     static_registry: bool,
     enums: bool,
+    resources: bool,
+    constants: bool,
     defined: Option<defined_type_source::Case>,
+    information_registers: Option<information_register_source::Case>,
 }
 
 fn source_with_additions(
@@ -346,8 +359,39 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.resources {
+        initial_resources::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+        );
+    }
     if let Some(case) = additions.defined {
         defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.constants {
+        initial_constants::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.information_registers {
+        information_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
             profile == BootstrapProfile::Platform85,
@@ -398,6 +442,196 @@ fn source_with_additions(
         },
         owners,
     )
+}
+
+#[test]
+fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let members = Some(MemberSource {
+            line_length: 5,
+            full_types: false,
+        });
+        let additions = SourceAdditions {
+            static_registry: true,
+            enums: true,
+            constants: true,
+            defined: Some(defined_type_source::Case::Standalone),
+            information_registers: Some(information_register_source::Case::Plain),
+            ..Default::default()
+        };
+        let (control, _) = source_with_additions(profile, false, Some(1), true, members, additions);
+        let (mut input, _) = source_with_additions(
+            profile,
+            false,
+            Some(1),
+            true,
+            members,
+            SourceAdditions {
+                resources: true,
+                ..additions
+            },
+        );
+        let control = plan(&control, &options).unwrap();
+        let constant_ids = (0..initial_constants::SCALARS.len() + initial_constants::REFS.len())
+            .map(initial_constants::owner_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let last_constant = control
+            .names
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == ibcmd_restructure::service_cache::CONSTANT_VALUE_KIND
+                    && constant_ids.contains(&entry.uuid)
+            })
+            .map(|entry| entry.number)
+            .max()
+            .unwrap();
+        let first_register = control
+            .names
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "InfoRg")
+            .map(|entry| entry.number)
+            .min()
+            .unwrap();
+        assert!(
+            last_constant < first_register,
+            "measured mixed first-allocation phase drift"
+        );
+        let empty =
+            plan(&input, &options).expect("ordinary resource descriptor publication must work");
+        let packed = [
+            deflate(b"{1,{0,0,-1,-1},{{#base64:AQID}}}").unwrap(),
+            deflate(b"\xef\xbb\xbfresource\r\n").unwrap(),
+            deflate(b"\xef\xbb\xbf{1,\r\n{#base64:AP8B}\r\n}").unwrap(),
+            deflate(b"{1,{1,0,-1,-1},{{#base64:AQID}}}").unwrap(),
+            deflate(b"{1,{1,0,0,0},{{#base64:AQID}}}").unwrap(),
+        ];
+        for ((_, _, _, id), body) in initial_resources::RESOURCES.iter().zip(packed) {
+            input
+                .staged_rows
+                .insert(format!("{}.0", Uuid::from_u128(*id)), body);
+        }
+        let names = input.staged_rows.keys().cloned().collect::<Vec<_>>();
+        input.staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        let published =
+            plan(&input, &options).expect("ordinary scalar resource bodies must be admitted");
+        assert_eq!(published.initial_rows, control.initial_rows);
+        assert_eq!(published.created_tables, control.created_tables);
+        assert_eq!(published.schema.to_text(), control.schema.to_text());
+        assert_eq!(published.names.to_text(), control.names.to_text());
+        let caches = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params
+                .iter()
+                .filter(|row| row.name.ends_with(".si") && row.name != REGISTRY)
+                .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(caches(&published), caches(&control));
+        assert_eq!(caches(&empty), caches(&control));
+        let registry = published
+            .params
+            .iter()
+            .find(|row| row.name == REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+        for (_, _, name, id) in initial_resources::RESOURCES {
+            let id = Uuid::from_u128(id).to_string();
+            assert!(
+                registry
+                    .records
+                    .iter()
+                    .any(|row| row.uuid == id && row.name == name)
+            );
+            assert!(published.asset_rows.contains(&format!("{id}.0")));
+        }
+        // The production publication path, unlike the compatibility decoder,
+        // must accept measured shallow resource shapes at any source ratio.
+        let mut compressible = input.clone();
+        for (index, plain) in [
+            (
+                0,
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    "A".repeat(2_400_000)
+                )
+                .into_bytes(),
+            ),
+            (1, vec![b'Z'; 2_400_000]),
+            (
+                2,
+                format!("{{1,{{#base64:{}}}}}", "A".repeat(2_400_000)).into_bytes(),
+            ),
+        ] {
+            let id = Uuid::from_u128(initial_resources::RESOURCES[index].3);
+            compressible
+                .staged_rows
+                .insert(format!("{id}.0"), deflate(&plain).unwrap());
+        }
+        let large =
+            plan(&compressible, &options).expect("valid compressible resources must not be capped");
+        assert_eq!(large.asset_rows, published.asset_rows);
+        assert_eq!(large.schema.to_text(), published.schema.to_text());
+        assert_eq!(large.names.to_text(), published.names.to_text());
+        let picture = Uuid::from_u128(initial_resources::RESOURCES[0].3).to_string();
+        let mut malformed = input.clone();
+        let mut tree = ibcmd_restructure::brace::parse_row_strict(
+            &inflate(&malformed.staged_rows[&picture]).unwrap(),
+        )
+        .unwrap();
+        tree.as_list_mut()
+            .unwrap()
+            .push(ibcmd_restructure::brace::Brace::num(99));
+        malformed.staged_rows.insert(
+            picture.clone(),
+            deflate(&ibcmd_restructure::brace::serialize_row(&tree)).unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "unrepresented resource descriptor field admitted"
+        );
+        let mut malformed = input.clone();
+        malformed.staged_rows.insert(
+            format!("{picture}.0"),
+            deflate(b"{1,{0,0,3,4},{{#base64:AQID}}}").unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "inconsistent transparency admitted"
+        );
+        let mut malformed = input.clone();
+        let blob = malformed
+            .staged_rows
+            .remove(&format!("{picture}.0"))
+            .unwrap();
+        malformed.staged_rows.insert(format!("{picture}.9"), blob);
+        let names = malformed.staged_rows.keys().cloned().collect::<Vec<_>>();
+        malformed.staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        assert!(
+            plan(&malformed, &options).is_err(),
+            "unknown resource suffix admitted"
+        );
+        let bad_name = format!("{}.0", Uuid::from_u128(initial_resources::RESOURCES[2].3));
+        input
+            .staged_rows
+            .insert(bad_name, deflate(b"{1,{#base64:AP8B},0}").unwrap());
+        assert!(
+            plan(&input, &options).is_err(),
+            "malformed binary body admitted"
+        );
+    }
 }
 
 #[test]

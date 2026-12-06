@@ -16,6 +16,14 @@ pub(crate) fn keep_fixtures() -> bool {
     std::env::var_os("IBCMD_TEST_KEEP_FIXTURES").is_some_and(|value| value == "1")
 }
 
+/// Root tests that invoke the process-global extension export context must
+/// serialize their own complete operation. Production still rejects a
+/// concurrent exporter; Cargo's parallel test harness must not race it.
+pub(crate) fn extension_export_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A directory or file under the temporary directory that one test owns.
 pub(crate) struct TestScratch(PathBuf);
 

@@ -9,9 +9,12 @@
 //! `docs/apply/derived-caches.md`. These are native protocol facts, not EDT
 //! metadata-object slots or per-application identities.
 
+pub use ibcmd_schema::common_resource::ScalarTemplateKind;
+pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    LANGUAGE_KIND, StaticRegistryKind,
+    CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONSTANT_CLASS,
+    CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
+    FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, StaticRegistryKind,
 };
 
 pub mod configuration_rows {
@@ -28,6 +31,17 @@ pub mod configuration_rows {
 }
 
 pub const DB_NAMES: &str = "DBNames";
+pub const CONSTANT_TABLE_KIND: &str = "Const";
+pub const CONSTANT_VALUE_KIND: &str = "Fld";
+pub const CONSTANTS_GROUP_KIND: &str = "Consts";
+pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
+pub const CONSTANT_EXTENDED_PRESENTATION: &str = "ExtendedPresentation";
+pub const FUNCTIONAL_OPTION_CONTENT_MEMBER: &str = "Object";
+pub const CONSTANT_GENERATED_CATEGORIES: &[(&str, &str)] = &[
+    ("Manager", "ConstantManager"),
+    ("ValueManager", "ConstantValueManager"),
+    ("ValueKey", "ConstantValueKey"),
+];
 pub const DB_NAMES_VERSION: &str = "DBNamesVersion-DBNames";
 pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const DB_NAMES_EXTENSION_VERSION_PREFIX: &str = "DBNamesVersion-DBNames-Ext-";
@@ -49,6 +63,7 @@ pub const EMPTY_XDTO_XML: &str = concat!(
     "\t\t<import namespace=\"http://v8.1c.ru/8.1/data/enterprise\"/>\r\n",
     "\t</package>\r\n</model>"
 );
+pub const XDTO_PACKAGE_END: &str = "\t</package>";
 
 /// Native XDTO value-type envelope for a first Enumeration. The empty
 /// enumeration member is a protocol element, followed by named values in
@@ -74,6 +89,82 @@ pub fn enumeration_xdto_type(name: &str, values: &[String]) -> anyhow::Result<St
     }
     block.push_str("\t\t</valueType>\r\n");
     Ok(block)
+}
+
+/// The prefixed names, rather than the bare metadata segment, are XML NCNames.
+pub fn constant_xdto_types(name: &str, value: &str) -> anyhow::Result<String> {
+    let manager = format!("ConstantValueManager.{name}");
+    let key = format!("ConstantValueKey.{name}");
+    anyhow::ensure!(
+        !name.is_empty() && ibcmd_1c_text::is_ncname(&manager) && ibcmd_1c_text::is_ncname(&key),
+        "invalid constant XDTO name"
+    );
+    Ok(format!(
+        "\t\t<objectType name=\"{manager}\">\r\n{value}\t\t</objectType>\r\n\t\t<objectType name=\"{key}\"/>\r\n"
+    ))
+}
+
+/// Native first InformationRegister XDTO envelope. The physical planner
+/// supplies the already typed, validated member/key property lines; this
+/// protocol owner controls the standard fields and exact wire formatting.
+pub fn information_register_xdto_types(
+    name: &str,
+    properties: &[String],
+    keys: &[String],
+) -> anyhow::Result<String> {
+    const ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
+    const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+    const UPPER_BOUND: u64 = 999_999_999; // measured RecordSet protocol cardinality
+    anyhow::ensure!(
+        !name.is_empty() && ibcmd_1c_text::is_ncname(&format!("InformationRegisterRecord.{name}")),
+        "invalid register XDTO identity"
+    );
+    let name = ibcmd_1c_text::escape_xml_text(name);
+    let object = "InformationRegisterRecord";
+    let mut text = format!("\t\t<objectType name=\"{object}.{name}\">\r\n");
+    for property in properties {
+        text.push_str(property);
+    }
+    text.push_str(&format!(
+        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordSet.{name}\">\r\n"
+    ));
+    text.push_str(&format!(
+        "\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"
+    ));
+    text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:{object}.{name}\" lowerBound=\"0\" upperBound=\"{UPPER_BOUND}\"/>\r\n"));
+    text.push_str(&format!(
+        "\t\t</objectType>\r\n\t\t<objectType name=\"InformationRegisterRecordKey.{name}\">\r\n"
+    ));
+    for property in keys {
+        text.push_str(property);
+    }
+    text.push_str("\t\t</objectType>\r\n");
+    Ok(text)
+}
+
+#[cfg(test)]
+#[test]
+fn constant_xdto_prefix_uses_measured_xml_name_domain() {
+    for name in ["1Leading", "-Dash", "Name.With.Dot", "Константа"] {
+        let value = constant_xdto_types(name, "value").unwrap();
+        assert!(value.contains(&format!("ConstantValueManager.{name}")));
+        assert!(value.contains(&format!("ConstantValueKey.{name}")));
+    }
+    for name in ["", "Hash#Inside", "white space", "Namespace:Name"] {
+        assert!(constant_xdto_types(name, "value").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn register_xdto_prefix_uses_measured_xml_name_domain() {
+    for name in ["1Leading", "-Dash", "Name.With.Dot", "Регистр"] {
+        let value = information_register_xdto_types(name, &[], &[]).unwrap();
+        assert!(value.contains(&format!("InformationRegisterRecord.{name}")));
+    }
+    for name in ["", "Hash#Inside", "white space", "Namespace:Name"] {
+        assert!(information_register_xdto_types(name, &[], &[]).is_err());
+    }
 }
 
 pub mod rows {
@@ -103,6 +194,7 @@ pub const CONFIGURATION_CLASS: &str = "cf4abeab-37b2-11d4-940f-008048da11f9";
 pub const TYPE_PATTERN_CLASS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
 pub const TYPE_DEPENDANTS_PROPERTY: &str = "23";
 pub const TYPE_DEPENDENCIES_PROPERTY: &str = "24";
+pub const ENUM_QUICK_CHOICE_PROPERTY: &str = "10";
 pub const GLOBAL_PROPERTY_IDS: &[&str] = &[TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY];
 
 /// Native siVersions order, independent of registry or hash-map order.
@@ -204,7 +296,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "90639d75-0c70-4dce-994e-17840d13a3e3",
     "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
     "8c14f598-c69f-412d-bc22-8bd651798244",
-    "07a69271-b204-40d7-842e-a5ce48c0c9bc",
+    ibcmd_schema::information_register::RECORD_SET_TYPE_SET,
     "99892482-ed55-4fb5-a7f7-20888820a758",
     "8f03014d-120b-4706-a0d8-d914e8fb56f3",
     "214fa4d8-6ba4-4748-a5e1-6332b5887780",

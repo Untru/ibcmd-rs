@@ -29,6 +29,13 @@ impl OwnerMap {
     /// Initial catalog-owner map. The register/composite-type sections are empty;
     /// native first-apply probes on both supported profiles establish this order.
     pub fn initial_catalogs(entries: Vec<Entry>) -> Result<Self> {
+        Self::initial_relations(Vec::new(), entries)
+    }
+
+    /// Native recorder-register keys are UUID ordered; catalog owners
+    /// retain their distinct native insertion/hash-map ordering.
+    pub fn initial_relations(mut registers: Vec<Entry>, entries: Vec<Entry>) -> Result<Self> {
+        registers.sort_by(|a, b| a.object.cmp(&b.object));
         let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
         let ordered = order
             .into_iter()
@@ -42,7 +49,7 @@ impl OwnerMap {
             .collect::<Vec<_>>();
         Ok(Self {
             sections: vec![
-                vec![Brace::num(0)],
+                Self::render_flat(&registers),
                 vec![Brace::num(0)],
                 Self::render_flat(&ordered),
             ],

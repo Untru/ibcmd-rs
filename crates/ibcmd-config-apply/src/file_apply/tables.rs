@@ -33,18 +33,15 @@ pub(super) fn initial_records(
         group.table() == definition.name && group.columns().len() == definition.fields.len(),
         "File initial record relation differs from its definition"
     );
-    for (column, field) in group.columns().iter().zip(&definition.fields) {
-        let shape = match &column.sql_type {
-            SqlType::Reference => field.kind == FieldKind::Binary && field.length == 16,
-            SqlType::Numeric(width, 0) => {
-                field.kind == FieldKind::Numeric && field.length == *width && field.precision == 0
-            }
-            _ => false,
-        };
+    for (column, actual) in group.columns().iter().zip(&definition.fields) {
+        let expected = field(column, &[])?;
         ensure!(
-            column.name.eq_ignore_ascii_case(&field.name)
-                && field.nullable == column.nullable
-                && shape,
+            actual.name.eq_ignore_ascii_case(&expected.name)
+                && actual.nullable == expected.nullable
+                && actual.kind == expected.kind
+                && actual.length == expected.length
+                && actual.precision == expected.precision
+                && actual.case_insensitive == expected.case_insensitive,
             "File initial record column {} differs from its definition",
             column.name
         );
@@ -77,7 +74,7 @@ pub(super) fn initial_records(
         record.try_reserve_exact(row.len())?;
         for cell in row {
             record.push(match cell {
-                InitialValue::Reference(bytes) => {
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
                     let mut binary = Vec::new();
                     binary.try_reserve_exact(bytes.len())?;
                     binary.extend_from_slice(bytes);
@@ -90,6 +87,20 @@ pub(super) fn initial_records(
                     )?;
                     write!(number, "{value}")?;
                     Cell::Number(number)
+                }
+                InitialValue::ZeroDecimal => Cell::Number("0".into()),
+                InitialValue::Boolean(value) => Cell::Bool(*value),
+                InitialValue::EmptyString | InitialValue::EmptyFixedString => {
+                    Cell::String(String::new())
+                }
+                InitialValue::ZeroReferenceType => Cell::Binary(vec![0; 4]),
+                InitialValue::UndefinedValueStorage => {
+                    Cell::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES.to_vec())
+                }
+                InitialValue::EmptyDateTime => Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])),
+                InitialValue::UndefinedType => Cell::Binary(vec![1]),
+                InitialValue::ConstantRecordKey => {
+                    Cell::Binary(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES.to_vec())
                 }
             });
         }

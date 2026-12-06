@@ -77,9 +77,14 @@ impl RefTables {
         let mut tables = Self::default();
         for entry in &names.entries {
             if let Some(table) = &entry.table {
-                tables
-                    .by_type
-                    .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
+                if !table
+                    .type_id
+                    .eq_ignore_ascii_case(crate::metadata_model::brace::NIL_UUID)
+                {
+                    tables
+                        .by_type
+                        .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
+                }
                 tables
                     .by_object
                     .insert(entry.object.to_ascii_lowercase(), table.sql.clone());

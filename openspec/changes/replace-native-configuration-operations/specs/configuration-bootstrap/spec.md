@@ -83,6 +83,24 @@ changes as one verified operation without invoking native ibcmd.
   layouts refuse before publication; general represented acyclic graph
   traversal has no locally chosen depth limit.
 
+#### Scenario: Measured initial InformationRegister relations
+
+- **GIVEN** a complete ordinary stage with measured independent
+  nonperiodical/periodical or nonperiodical single-recorder
+  InformationRegister descriptors and declared members
+- **WHEN** the portable first plan binds the register members, recorder,
+  generated identities and typed data domains in its closed graph
+- **THEN** it constructs exactly the measured dimension/recorder/period
+  keys, physical and virtual slice relations, allocation census, registry,
+  owner map, TypeIndex/TypeSets, HelpProps and XDTO record/set/key state
+- **AND** the new register relations contain no invented application rows,
+  retaining exact preimage/rollback and repeat guarantees on every backend
+- **AND** only the measured dormant native FillValue and ineffective
+  period-filter encodings may be projected for strict AST comparison;
+  the original staged bytes are preserved
+- **AND** unmeasured indexed/master/recorder/history/owned or dependent
+  layouts and unknown or inconsistent metadata refuse before publication.
+
 #### Scenario: Descriptor and identity scope
 
 - **GIVEN** a first stage with an unclassified signature, unadmitted nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
@@ -198,6 +216,29 @@ declared target before creation and preserve the actual created profile.
 - **AND** a subsequent apply refusal retains the created database and reports
   both outcomes, without silently switching to another backend
 
+### Requirement: Publish measured initial singleton Constants and FunctionalOptions
+
+The portable first-publication planner SHALL generate a complete typed
+singleton relation for each admitted Constant. The executor SHALL bind
+each seed, relation definition and complete postimage to the same held
+source and ordinary publication guard. FunctionalOptions SHALL require
+an admitted Boolean Constant location and a closed registered content graph.
+
+#### Scenario: Ordinary singleton first application
+
+- **GIVEN** a first ordinary stage containing measured Constant types and optionally FunctionalOptions stored in Boolean Constants, including a declared Boolean type
+- **WHEN** the first configuration is applied
+- **THEN** adjacent table/field allocations, native default cells and singleton record keys, indexes, generated types, declared-type use, visibility and service caches verify before publication
+- **AND** visible Content targets follow measured registry/hash traversal without losing the complete descriptor, unrelated records or the original preimage
+- **AND** repeating the exclusive apply with no stage changes no state
+
+#### Scenario: Unrepresented singleton or option state
+
+- **GIVEN** a malformed or unrepresented Constant descriptor, unsupported form or history effect, unresolved/non-Boolean option location, unadmitted content identity or a changed seed preimage/postimage
+- **WHEN** the planner or executor checks the first stage
+- **THEN** it refuses without publication or loss of unrelated data
+- **AND** populated pending-generation repair, register-backed stores and later structural changes remain outside this contract
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state
@@ -216,3 +257,24 @@ preserved without re-encoding, including protected modules.
 
 - **WHEN** a row is neither an admitted descriptor, a required service row nor a declared asset of an admitted owner
 - **THEN** bootstrap fails before publication instead of silently promoting that row
+
+### Requirement: Publish measured ordinary common resources
+
+An ordinary first-publication plan SHALL admit completely described common
+pictures and TextDocument/BinaryData common templates using the same payload
+codecs as source conversion. It SHALL preserve each verified packed body and
+generate only the corresponding registry records, with no unrelated physical
+or service changes.
+
+#### Scenario: Empty and populated resources on both profiles
+
+- **GIVEN** an otherwise admitted first configuration containing common pictures and scalar templates
+- **WHEN** its own first-publication plan is generated
+- **THEN** each owner has its measured ordinary registry entry in native root order
+- **AND** every declared body is validated and promoted without re-encoding
+- **AND** empty resources without a body remain valid, and all unrelated application rows and services remain unchanged
+
+#### Scenario: Ambiguous or unmeasured resource
+
+- **WHEN** a resource has malformed descriptor or payload framing, an unknown template kind, conflicting identity or an undeclared suffix
+- **THEN** the plan refuses before any backend publication

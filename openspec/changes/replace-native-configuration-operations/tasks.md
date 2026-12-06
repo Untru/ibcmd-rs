@@ -130,6 +130,27 @@ and `verify-change` / `review-change` to each integrated increment.
   usage for Catalog/Document consumers. Check complete service and
   physical state on both profiles, with real SQL acceptance separate.
   [Design](design-initial-defined-type-892.md).
+- [ ] 7q (#896). Publish measured CommonPicture and scalar CommonTemplate
+  descriptors and packed bodies with exact Source grammar, independent of
+  standalone compatibility byte/ratio quotas. Verify File XML/CF and shared
+  plans; live SQL and other resource families/lifecycles remain open.
+  [Design](design-first-common-resources-896.md).
+- [ ] 7r (#894). Publish measured initial Constant singleton records and
+  FunctionalOption Boolean stores/content. Reuse the bound typed first
+  plan and DefinedType dependencies; verify real File XML/CF and synthetic
+  SQL postimages, keeping live SQL and populated recovery acceptance separate.
+  [Design](design-initial-constant-894.md).
+  [Local evidence](evidence/initial-constant-894-20261206.md).
+- [ ] 7s (#895). Publish measured independent and single-recorder
+  InformationRegister storage, dimensions/resources/attributes and generated
+  service data through the shared first-publication plan on both profiles.
+  Keep narrower measured recorder/period/filter scope and live SQL separate.
+  [Design](design-initial-information-register-895.md).
+- [ ] 7t (#897). Export the settled local active named PostgreSQL extension
+  as a complete XML tree and ConfigDumpInfo, using the CAS and base reference
+  graph from the same held snapshot and protected destination publication.
+  Both dialects are checked locally; live SQL and wider extension states remain.
+  [Design](design-postgres-extension-export-897.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

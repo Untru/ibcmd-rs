@@ -14,7 +14,9 @@ use crate::restructure::{
     create::Created,
 };
 
-use super::generated_types::Generated;
+use super::{
+    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
+};
 
 pub(super) struct Dependencies {
     uses: Vec<(String, Vec<String>)>,
@@ -63,7 +65,12 @@ impl Dependencies {
     /// The measured native traversal is Catalog then Document in complete
     /// root collection order. Attribute, section and enclosing owner uses
     /// retain repeated occurrences across distinct members.
-    pub(super) fn build(created: &[Created], generated: &[Generated]) -> Result<Self> {
+    pub(super) fn build(
+        created: &[Created],
+        constants: &[Constant],
+        generated: &[Generated],
+        registers: &[InformationRegister],
+    ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
         if generated.is_empty() {
@@ -111,6 +118,14 @@ impl Dependencies {
             }
             Ok(())
         };
+        // Independent native dual-profile mixed controls put singleton
+        // consumers first, then C/D members, then information registers.
+        for constant in constants {
+            add_use(
+                &[&constant.uuid],
+                direct_refs(constant.type_pattern(), &declared)?,
+            )?;
+        }
         for item in created {
             for attribute in &item.members.attributes {
                 add_use(
@@ -126,6 +141,22 @@ impl Dependencies {
                     )?;
                 }
             }
+        }
+        // Registers differ from C/D enclosing usage: visit each member,
+        // then the owner once for each distinct declared alias identity.
+        for register in registers {
+            let mut owner_refs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for member in &register.members {
+                let refs = direct_refs(&member.pattern, &declared)?;
+                for id in &refs {
+                    if seen.insert(id.clone()) {
+                        owner_refs.push(id.clone());
+                    }
+                }
+                add_use(&[&member.header.uuid], refs)?;
+            }
+            add_use(&[&register.header.uuid], owner_refs)?;
         }
         Ok(Self { uses, dependants })
     }

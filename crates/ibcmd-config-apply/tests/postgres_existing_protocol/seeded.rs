@@ -3,12 +3,17 @@ use super::*;
 use std::collections::BTreeSet;
 
 type SeedRows = Vec<(Vec<u8>, u64)>;
+type ConstantRow = Vec<Vec<u8>>;
+type ConstantRows = Vec<ConstantRow>;
 
 #[derive(Clone)]
 struct SeedDb {
     snapshot: ConfigurationSnapshot,
     tables: BTreeMap<String, SeedRows>,
     indexes: BTreeSet<String>,
+    constants: BTreeMap<String, ConstantRows>,
+    plain: BTreeSet<(String, String)>,
+    clustered: BTreeSet<String>,
 }
 
 impl SeedDb {
@@ -17,6 +22,7 @@ impl SeedDb {
             .iter()
             .map(|name| (*name).to_owned())
             .chain(self.tables.keys().cloned())
+            .chain(self.constants.keys().cloned())
             .collect()
     }
 
@@ -34,6 +40,20 @@ impl SeedDb {
     }
 
     fn definition(&self, table: &str) -> Value {
+        if self.constants.contains_key(table) {
+            let (n, i) = constant_number(table);
+            let field = format!("_fld{}", n + 1);
+            let ty = CONSTANT_TYPES[i].replace("public.", "");
+            let plain = self.plain.contains(&(table.into(), field.clone()));
+            let key_plain = self.plain.contains(&(table.into(), "_recordkey".into()));
+            let ix = format!("_const{n}_1");
+            assert!(self.indexes.contains(&ix));
+            let columns = json!([
+                {"name":field,"ty":ty,"not_null":true,"default":null,"storage":if plain {"p"}else{"x"},"plain_storage":plain,"identity":"","generated":""},
+                {"name":"_recordkey","ty":"bytea","not_null":true,"default":null,"storage":if key_plain {"p"}else{"x"},"plain_storage":key_plain,"identity":"","generated":""},
+            ]);
+            return json!({"columns":columns,"indexes":[{"name":ix,"unique":true,"primary":false,"clustered":self.clustered.contains(&ix),"valid":true,"predicate":false,"expression":false,"columns":["_recordkey"],"definition":"synthetic singleton key"}],"constraints":[],"triggers":0,"rules":0,"foreign_keys":0,"row_security":false,"permanent":true,"extra":{"synthetic":table}});
+        }
         if !self.tables.contains_key(table) {
             return super::definition(table);
         }
@@ -57,6 +77,130 @@ enum SeedCase {
     Changed,
     Extra,
     CommitRolledBack,
+    ChangedConstant(usize),
+    WrongKey,
+}
+
+// Native measured independent column types and scalar default cells.
+const CONSTANT_TYPES: [&str; 8] = [
+    "boolean",
+    "public.mvarchar(10)",
+    "numeric(12,2)",
+    "timestamp without time zone",
+    "public.mchar(5)",
+    "public.mvarchar",
+    "bytea",
+    "bytea",
+];
+
+fn constant_number(table: &str) -> (usize, usize) {
+    let n = table
+        .strip_prefix("_const")
+        .unwrap()
+        .trim_end_matches("ng")
+        .parse::<usize>()
+        .unwrap();
+    assert!((53..=67).contains(&n) && !n.is_multiple_of(2));
+    (n, (n - 53) / 2)
+}
+
+fn constant_bind(i: usize) -> ConstantRow {
+    let value = match i {
+        0 => b"false".to_vec(),
+        1 | 4 | 5 => vec![],
+        2 => b"0".to_vec(),
+        3 => b"0001-01-01T00:00:00".to_vec(),
+        6 => vec![0; 16],
+        7 => vec![
+            1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0xef, 0xbb, 0xbf, 0x7b, 0x22, 0x55, 0x22, 0x7d,
+        ],
+        _ => unreachable!(),
+    };
+    vec![value, vec![0x31]]
+}
+
+fn constant_display(i: usize, row: &[Vec<u8>]) -> Vec<String> {
+    let value = match i {
+        2 => format!("{}.00", std::str::from_utf8(&row[0]).unwrap()),
+        3 => format!("{}.000000 AD", std::str::from_utf8(&row[0]).unwrap()),
+        4 => " ".repeat(5),
+        6 | 7 => bytea(&row[0]),
+        _ => std::str::from_utf8(&row[0]).unwrap().to_owned(),
+    };
+    vec![value, bytea(&row[1])]
+}
+
+fn constant_ddl(working: &mut SeedDb, sql: &str) -> String {
+    let table = table_name(sql);
+    if sql.starts_with("ALTER INDEX ") {
+        let name = table.trim_end_matches("ng").to_owned();
+        assert_eq!(
+            sql.rsplit_once(" RENAME TO ")
+                .unwrap()
+                .1
+                .trim_matches(['"', ';']),
+            name
+        );
+        assert!(working.indexes.remove(table) && working.indexes.insert(name.clone()));
+        assert!(working.clustered.remove(table) && working.clustered.insert(name));
+        return "ALTER INDEX".into();
+    }
+    let (n, i) = constant_number(table);
+    if sql.starts_with("CREATE TABLE ") {
+        assert!(table.ends_with("ng"));
+        assert!(sql.contains(&format!("\"_fld{}\" {} NOT NULL", n + 1, CONSTANT_TYPES[i])));
+        assert!(sql.contains("\"_recordkey\" bytea NOT NULL") && !sql.contains("PRIMARY KEY"));
+        assert!(working.constants.insert(table.into(), vec![]).is_none());
+        "CREATE TABLE".into()
+    } else if sql.starts_with("CREATE UNIQUE INDEX ") {
+        let name = sql.split('"').nth(1).unwrap();
+        assert_eq!(name, format!("_const{n}_1ng"));
+        assert!(sql.contains("USING btree (\"_recordkey\")"));
+        assert!(working.constants.contains_key(table) && working.indexes.insert(name.into()));
+        "CREATE INDEX".into()
+    } else if sql.contains(" SET STORAGE PLAIN") {
+        let column = sql
+            .split_once(" ALTER COLUMN ")
+            .unwrap()
+            .1
+            .split('"')
+            .nth(1)
+            .unwrap();
+        assert!(column == "_recordkey" || (i == 6 && column == format!("_fld{}", n + 1)));
+        assert!(working.plain.insert((table.into(), column.into())));
+        "ALTER TABLE".into()
+    } else if sql.contains(" CLUSTER ON ") {
+        let index = sql
+            .split_once(" CLUSTER ON ")
+            .unwrap()
+            .1
+            .split('"')
+            .nth(1)
+            .unwrap();
+        assert_eq!(index, format!("_const{n}_1ng"));
+        assert!(working.indexes.contains(index) && working.clustered.insert(index.into()));
+        "ALTER TABLE".into()
+    } else if sql.contains(" RENAME TO ") {
+        let name = table.trim_end_matches("ng");
+        assert_eq!(
+            sql.rsplit_once(" RENAME TO ")
+                .unwrap()
+                .1
+                .trim_matches(['"', ';']),
+            name
+        );
+        let rows = working.constants.remove(table).unwrap();
+        assert_eq!(rows, vec![constant_bind(i)]);
+        assert!(working.constants.insert(name.into(), rows).is_none());
+        for column in ["_recordkey".to_owned(), format!("_fld{}", n + 1)] {
+            if working.plain.remove(&(table.into(), column.clone())) {
+                assert!(working.plain.insert((name.into(), column)));
+            }
+        }
+        "ALTER TABLE".into()
+    } else {
+        panic!("unexpected constant DDL {sql}")
+    }
 }
 
 fn expected_rows() -> SeedRows {
@@ -73,6 +217,9 @@ fn expected_rows() -> SeedRows {
 }
 
 fn seed_ddl(working: &mut SeedDb, sql: &str) -> String {
+    if sql.contains("public.\"_const") {
+        return constant_ddl(working, sql);
+    }
     if sql.starts_with("CREATE TABLE ") {
         let table = table_name(sql).to_owned();
         assert!(matches!(table.as_str(), "_enum53ng" | "_enum54ng"));
@@ -232,7 +379,33 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
             assert_eq!(receive(&mut socket).unwrap().0, *expected);
         }
         let one = |value: String| vec![vec![value]];
-        if sql.starts_with("INSERT INTO public.\"_enum") {
+        if sql.starts_with("INSERT INTO public.\"_const") {
+            assert_eq!(state, b'T');
+            assert!(catalog_lock);
+            let table = table_name(sql);
+            let (n, i) = constant_number(table);
+            let cast = if i == 2 { "numeric" } else { CONSTANT_TYPES[i] };
+            assert_eq!(
+                sql,
+                format!(
+                    "INSERT INTO public.\"_const{n}ng\" (\"_fld{}\",\"_recordkey\") VALUES ($1::{cast},$2::bytea)",
+                    n + 1
+                )
+            );
+            assert_eq!(params, constant_bind(i));
+            let target = working.constants.get_mut(table).unwrap();
+            assert!(target.is_empty());
+            target.push(params);
+            frame(
+                &mut socket,
+                b'C',
+                if case == SeedCase::WrongInsertCount {
+                    b"INSERT 0 2\0"
+                } else {
+                    b"INSERT 0 1\0"
+                },
+            );
+        } else if sql.starts_with("INSERT INTO public.\"_enum") {
             assert_eq!(state, b'T');
             assert!(catalog_lock);
             assert_eq!(
@@ -338,6 +511,32 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                 )
             } else if sql.contains("SELECT count(*) FROM") {
                 (&[20], one("0".into()))
+            } else if sql.contains("FROM public.\"_const") && sql.contains(" AS t ORDER BY ") {
+                let table = table_name(sql);
+                let (_, i) = constant_number(table);
+                let mut rows = working.constants[table]
+                    .iter()
+                    .map(|row| constant_display(i, row))
+                    .collect::<Vec<_>>();
+                if i == 0 {
+                    match case {
+                        SeedCase::Missing => rows.clear(),
+                        SeedCase::Extra => rows.push(rows[0].clone()),
+                        SeedCase::WrongKey => rows[0][1] = bytea(&[0x01]),
+                        _ => {}
+                    }
+                }
+                if case == SeedCase::ChangedConstant(i) {
+                    rows[0][0] = match i {
+                        0 => "true".into(),
+                        1 | 4 | 5 => "X".into(),
+                        2 => "0.01".into(),
+                        3 => "0001-01-01T00:00:01.000000 AD".into(),
+                        6 | 7 => bytea(&[0x55]),
+                        _ => unreachable!(),
+                    };
+                }
+                (if i >= 6 { &[17, 17] } else { &[25, 17] }, rows)
             } else if sql.contains("SELECT t.\"_idrref\"") {
                 let table = table_name(sql);
                 let mut rows = working.rows(table).clone();
@@ -362,6 +561,14 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                 let table = table_name(sql);
                 if table == "_MiXeDControl" {
                     (&[25], one(json!({"id":17}).to_string()))
+                } else if let Some(rows) = working.constants.get(table) {
+                    let (_, i) = constant_number(table);
+                    (
+                        &[25],
+                        rows.iter()
+                            .map(|row| vec![json!(constant_display(i, row)).to_string()])
+                            .collect(),
+                    )
                 } else if working.tables.contains_key(table) {
                     (
                         &[25],
@@ -442,6 +649,9 @@ fn first_enumerations_are_seeded_in_generation_before_atomic_publish_and_repeat(
                 snapshot: before.clone(),
                 tables: BTreeMap::new(),
                 indexes: BTreeSet::new(),
+                constants: BTreeMap::new(),
+                plain: BTreeSet::new(),
+                clustered: BTreeSet::new(),
             };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = PgTarget::new(
@@ -547,6 +757,164 @@ fn first_enumerations_are_seeded_in_generation_before_atomic_publish_and_repeat(
                 } else {
                     assert_eq!(log.last().unwrap(), "ROLLBACK");
                 }
+                if case != SeedCase::CommitRolledBack {
+                    assert!(options.recovery_root.read_dir().unwrap().next().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_constants_are_seeded_and_verified_on_the_held_postgres_route() {
+    let _engine = ibcmd_cancel::engine();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let cases = [
+            SeedCase::Commit,
+            SeedCase::Rehearse,
+            SeedCase::WrongInsertCount,
+            SeedCase::Missing,
+            SeedCase::Extra,
+            SeedCase::WrongKey,
+            SeedCase::CommitRolledBack,
+        ]
+        .into_iter()
+        .chain((0..CONSTANT_TYPES.len()).map(SeedCase::ChangedConstant));
+        for case in cases {
+            let (before, _) = first_source_with_cohort(profile, false, true);
+            assert!(
+                before
+                    .staged
+                    .iter()
+                    .any(|r| r.name == initial_constants::owner_id(0))
+            );
+            let initial = SeedDb {
+                snapshot: before.clone(),
+                tables: BTreeMap::new(),
+                indexes: BTreeSet::new(),
+                constants: BTreeMap::new(),
+                plain: BTreeSet::new(),
+                clustered: BTreeSet::new(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = PgTarget::new(
+                &listener.local_addr().unwrap().to_string(),
+                "synthetic",
+                None,
+                None,
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut durable = initial;
+                let log = serve_seeded(listener.accept().unwrap().0, &mut durable, case);
+                let first = durable.clone();
+                let repeat = if case == SeedCase::Commit {
+                    serve_seeded(listener.accept().unwrap().0, &mut durable, SeedCase::Commit)
+                } else {
+                    vec![]
+                };
+                (first, durable, log, repeat)
+            });
+            let scratch = test_scratch::TestScratch::adopt(
+                std::env::temp_dir()
+                    .join(format!("ibcmd-pg-constants-{}", Uuid::new_v4().simple())),
+            );
+            let options = Options {
+                bootstrap: Some(BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                }),
+                recovery_root: scratch.join("recovery"),
+                rehearse: case == SeedCase::Rehearse,
+            };
+            let client = PgClient::new(target);
+            let result = apply(&client, &options);
+            let repeated = if case == SeedCase::Commit {
+                let mut repeat = options.clone();
+                repeat.bootstrap = None;
+                Some(apply(&client, &repeat))
+            } else {
+                None
+            };
+            let (first, after, log, repeat) = worker.join().unwrap();
+            assert!(
+                log.iter()
+                    .any(|q| q.starts_with("LOCK TABLE ONLY pg_catalog."))
+            );
+            if case == SeedCase::Commit {
+                let report = result.unwrap();
+                assert!(report.executed);
+                assert_eq!(report.created_tables, 8);
+                assert_eq!(first.constants.len(), 8);
+                assert!(first.snapshot.staged.is_empty());
+                for (i, n) in (53..=67).step_by(2).enumerate() {
+                    assert_eq!(
+                        first.constants[&format!("_const{n}")],
+                        vec![constant_bind(i)]
+                    );
+                }
+                assert_eq!(first.constants, after.constants);
+                assert_eq!(first.snapshot, after.snapshot);
+                assert_eq!(first.plain, after.plain);
+                assert_eq!(first.clustered, after.clustered);
+                for name in ["unrelated-param", "unrelated-file"] {
+                    let old = before
+                        .params
+                        .iter()
+                        .chain(&before.files)
+                        .find(|row| row.name == name)
+                        .unwrap();
+                    assert!(
+                        first
+                            .snapshot
+                            .params
+                            .iter()
+                            .chain(&first.snapshot.files)
+                            .any(|row| row == old)
+                    );
+                }
+                let artifact = report.recovery_dir.unwrap();
+                let manifest: Value =
+                    serde_json::from_slice(&std::fs::read(artifact.join("manifest.json")).unwrap())
+                        .unwrap();
+                assert_eq!(manifest["initial_rows"].as_array().unwrap().len(), 8);
+                let post: Value = serde_json::from_slice(
+                    &std::fs::read(artifact.join("postimage.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    post.as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|state| state["rows"] == 1)
+                );
+                assert!(repeated.unwrap().unwrap().nothing_to_apply);
+                assert!(repeat.iter().all(|q| !q.starts_with("CREATE")
+                    && !q.starts_with("INSERT")
+                    && !q.starts_with("UPDATE")
+                    && !q.starts_with("COPY")));
+            } else {
+                if case == SeedCase::Rehearse {
+                    assert!(!result.unwrap().executed);
+                } else {
+                    assert!(result.is_err(), "accepted {profile:?}/{case:?}");
+                }
+                assert_eq!(first.snapshot, before);
+                assert_eq!(after.snapshot, before);
+                assert!(
+                    first.constants.is_empty()
+                        && first.indexes.is_empty()
+                        && first.plain.is_empty()
+                        && first.clustered.is_empty()
+                );
+                assert_eq!(
+                    log.last().unwrap(),
+                    if case == SeedCase::CommitRolledBack {
+                        "COMMIT"
+                    } else {
+                        "ROLLBACK"
+                    }
+                );
                 if case != SeedCase::CommitRolledBack {
                     assert!(options.recovery_root.read_dir().unwrap().next().is_none());
                 }

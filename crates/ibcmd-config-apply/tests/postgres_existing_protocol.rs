@@ -23,6 +23,8 @@ use ibcmd_sql::sql::postgres::{PgClient, PgTarget};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "../../../tests/common/initial_constants.rs"]
+mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "postgres_existing_protocol/seeded.rs"]
@@ -63,6 +65,14 @@ fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
 }
 
 fn first_source(profile: BootstrapProfile, enums: bool) -> (ConfigurationSnapshot, String) {
+    first_source_with_cohort(profile, enums, false)
+}
+
+fn first_source_with_cohort(
+    profile: BootstrapProfile,
+    enums: bool,
+    constants: bool,
+) -> (ConfigurationSnapshot, String) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let modern = profile == BootstrapProfile::Platform85;
@@ -103,6 +113,11 @@ fn first_source(profile: BootstrapProfile, enums: bool) -> (ConfigurationSnapsho
     if enums {
         let mut bytes = config.into_bytes();
         initial_enums::append(&fixtures, &source, modern, &mut bytes, &mut files);
+        config = String::from_utf8(bytes).unwrap();
+    }
+    if constants {
+        let mut bytes = config.into_bytes();
+        initial_constants::append(&fixtures, &source, modern, false, &mut bytes, &mut files);
         config = String::from_utf8(bytes).unwrap();
     }
     let context =

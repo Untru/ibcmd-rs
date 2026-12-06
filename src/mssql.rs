@@ -50,7 +50,7 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_picture_policy,
+    compile_evidenced_template_with_picture_policy, compile_scalar_source_template,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
@@ -5898,6 +5898,8 @@ fn prepare_raw_template_body_row(
     };
     let compiled = if kind == TemplateKind::DataCompositionSchema {
         compile_dcs_template_file(&body_path, &bytes, source)
+    } else if kind == TemplateKind::TextDocument {
+        compile_scalar_source_template(kind, &bytes).map_err(anyhow::Error::from)
     } else {
         compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).map_err(anyhow::Error::from)
     };
@@ -6082,13 +6084,12 @@ fn prepare_binary_template_body_row(
             body_path.display()
         )
     })?;
-    let blob =
-        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).with_context(|| {
-            format!(
-                "failed to pack binary Template body {}",
-                body_path.display()
-            )
-        })?;
+    let blob = compile_scalar_source_template(kind, &bytes).with_context(|| {
+        format!(
+            "failed to pack binary Template body {}",
+            body_path.display()
+        )
+    })?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,

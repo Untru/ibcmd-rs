@@ -4,10 +4,14 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod constants;
 mod enumerations;
+mod functional_options;
 mod generated_types;
+mod information_registers;
 mod physical;
 mod registry_only;
+mod resources;
 mod seeds;
 mod type_dependencies;
 
@@ -24,8 +28,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    LANGUAGE_KIND, configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
+    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -234,7 +238,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     for (kind, objects) in &root_facts.children {
         let supported_kind = matches!(
             kind.as_str(),
-            LANGUAGE_KIND | COMMON_MODULE_KIND | CATALOG_KIND | DOCUMENT_KIND | ENUM_KIND
+            LANGUAGE_KIND
+                | COMMON_MODULE_KIND
+                | CATALOG_KIND
+                | DOCUMENT_KIND
+                | ENUM_KIND
+                | COMMON_PICTURE_KIND
+                | COMMON_TEMPLATE_KIND
         ) || registry_only::admitted(kind);
         ensure!(
             supported_kind,
@@ -339,6 +349,19 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == information_registers::KIND {
+                // The closed register decoder independently verifies the exact
+                // member census; bind every member in the global identity graph.
+                for (name, id) in &names.children {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "duplicate initial metadata identity"
+                    );
+                    ensure!(
+                        qualified_names.insert(name.to_lowercase()),
+                        "duplicate qualified metadata name {name}"
+                    );
+                }
             } else {
                 ensure!(
                     names.children.is_empty(),
@@ -382,8 +405,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
+    let mut constants = Vec::new();
+    let mut functional_options = Vec::new();
     let mut physical_objects = Vec::new();
+    let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
+    let mut information_registers = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -407,8 +434,17 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let blob = staged
                 .get(&object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
+            let mut flags = (0, 0);
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+                COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
+                    let (header, body) = resources::decode(&kind, blob, &context)?;
+                    ensure!(
+                        common_resources.insert(object.clone(), body).is_none(),
+                        "duplicate common resource owner"
+                    );
+                    header
+                }
                 kind if registry_only::admitted(kind) => {
                     let verified = registry_only_headers
                         .remove(&object)
@@ -416,6 +452,23 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
+                    }
+                    if let Some(constant) = verified.constant {
+                        flags.1 = u8::from(constant.use_standard_commands);
+                        constants.push(constant);
+                    }
+                    if let Some(option) = verified.functional_option {
+                        functional_options.push(option);
+                    }
+                    if let Some(register) = verified.information_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "information register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        information_registers.try_reserve(1)?;
+                        information_registers.push(register);
+                        continue;
                     }
                     verified.header
                 }
@@ -483,7 +536,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 kind: index,
                 name: header.name,
                 synonyms: escaped_synonyms(header.synonym),
-                flags: (0, 0),
+                flags,
             });
         }
     }
@@ -511,6 +564,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if let Some(body) = common_resources.get(owner) {
+                resources::validate(kind, *body, suffix, staged[name])
+                    .with_context(|| format!("invalid common resource body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             ensure!(
                 kind != ENUM_KIND,
                 "initial enumeration assets are not implemented"
@@ -549,6 +608,32 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     parse_row_strict(&registry).context("generated initial registry has invalid framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
+    if !functional_options.is_empty() {
+        let registered = records
+            .iter()
+            .enumerate()
+            .map(|(position, record)| {
+                Ok((
+                    wire_uuid(&record.uuid)?,
+                    (
+                        classes
+                            .get(record.kind)
+                            .context("unbound registry class")?
+                            .as_str(),
+                        position,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(
+            registered.len() == records.len(),
+            "duplicate registered metadata identity"
+        );
+        service.insert(
+            protocol::CACHE_CF8B5E0F,
+            functional_options::content_cache(&functional_options, &registered)?,
+        );
+    }
     let original_names_max = names.max;
     let physical = physical::build(
         physical::PhysicalInput {
@@ -556,6 +641,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            constants: &constants,
+            functional_options: &functional_options,
+            configuration_uuid: &uuid,
+            information_registers: &information_registers,
         },
         names,
         schema,
