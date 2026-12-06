@@ -31,6 +31,8 @@ mod initial_constants;
 mod initial_enums;
 #[path = "postgres_existing_protocol/seeded.rs"]
 mod seeded;
+#[path = "../../../tests/common/selected_scalar_templates.rs"]
+mod selected_scalar_templates;
 #[path = "../src/test_scratch.rs"]
 mod test_scratch;
 
@@ -75,6 +77,16 @@ fn first_source_with_cohort(
     enums: bool,
     constants: bool,
     accumulation: Option<accumulation_register_source::Case>,
+) -> (ConfigurationSnapshot, String) {
+    first_source_with_objects(profile, enums, constants, accumulation, false)
+}
+
+fn first_source_with_objects(
+    profile: BootstrapProfile,
+    enums: bool,
+    constants: bool,
+    accumulation: Option<accumulation_register_source::Case>,
+    templates: bool,
 ) -> (ConfigurationSnapshot, String) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -136,6 +148,11 @@ fn first_source_with_cohort(
         files[0].1 = Arc::new(bytes.clone());
         config = String::from_utf8(bytes).unwrap();
     }
+    if templates {
+        let mut bytes = config.into_bytes();
+        selected_scalar_templates::append(&fixtures, &source, modern, &mut bytes, &mut files);
+        config = String::from_utf8(bytes).unwrap();
+    }
     let context =
         DescriptorContext::with_files(&source, if modern { "2.21" } else { "2.20" }, &files)
             .unwrap();
@@ -169,6 +186,16 @@ fn first_source_with_cohort(
             ));
         }
     }
+    if templates {
+        for (i, (_, _, extension, identity)) in
+            selected_scalar_templates::TEMPLATES.iter().enumerate()
+        {
+            staged.push(row(
+                &format!("{}.0", Uuid::from_u128(*identity)),
+                scalar_body(extension, selected_scalar_templates::INITIAL[i]),
+            ));
+        }
+    }
     assert!(!module_name.is_empty());
     let names = staged.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
     staged.push(row(
@@ -194,6 +221,60 @@ fn first_source_with_cohort(
         }],
     };
     (blank, module_name)
+}
+
+fn scalar_body(extension: &str, bytes: &[u8]) -> Vec<u8> {
+    use ibcmd_compiler_families::compiler::families::template_payload;
+    if extension == "txt" {
+        template_payload::encode_text_source(bytes).unwrap()
+    } else {
+        template_payload::encode_binary_source(bytes).unwrap()
+    }
+}
+
+fn scalar_fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
+    let (blank, _) = first_source_with_objects(profile, false, false, None, true);
+    let mut source = plan_first(
+        &blank,
+        &BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        &StoredTimestamp::PostgreSql(CLOCK.into()),
+    )
+    .unwrap()
+    .output()
+    .clone();
+    let active = |name: &str| {
+        source
+            .active
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .clone()
+    };
+    let mut stage = vec![active("root"), active("version")];
+    let mut changed = Vec::new();
+    for (i, (_, _, extension, identity)) in selected_scalar_templates::TEMPLATES.iter().enumerate()
+    {
+        let owner = Uuid::from_u128(*identity).to_string();
+        let body = format!("{owner}.0");
+        stage.push(active(&owner));
+        stage.push(row(
+            &body,
+            scalar_body(extension, selected_scalar_templates::CHANGED[i]),
+        ));
+        changed.extend([owner, body]);
+    }
+    stage.push(row(
+        "versions",
+        ibcmd_module_blob::patch_versions_blob_bytes(&active("versions").bytes, &changed, true)
+            .unwrap()
+            .blob,
+    ));
+    source.staged = stage;
+    source.validate().unwrap();
+    source
 }
 
 fn fixture(profile: BootstrapProfile) -> ConfigurationSnapshot {
@@ -437,7 +518,7 @@ fn csv_row(bytes: &[u8]) -> StoredRow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scenario {
     Success,
     NativePrefix,
@@ -738,6 +819,181 @@ fn keyed(rows: &[StoredRow]) -> BTreeMap<(&str, u32), &StoredRow> {
     rows.iter()
         .map(|row| ((row.name.as_str(), row.part), row))
         .collect()
+}
+
+#[test]
+fn scalar_template_commit_repeat_and_refusals_keep_complete_postimages() {
+    let _engine = ibcmd_cancel::engine();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (scenario, invalid) in [
+            (Scenario::Success, None),
+            (Scenario::BadCopy, None),
+            (Scenario::RetainedDrift, None),
+            (Scenario::CommitRolledBack, None),
+            (Scenario::Success, Some("prior")),
+            (Scenario::Success, Some("next")),
+            (Scenario::Success, Some("identical-bad")),
+            (Scenario::Success, Some("owner")),
+            (Scenario::Success, Some("version")),
+        ] {
+            let mut before = scalar_fixture(profile);
+            let owner = Uuid::from_u128(selected_scalar_templates::TEMPLATES[0].3).to_string();
+            let body = format!("{owner}.0");
+            match invalid {
+                Some("prior") => {
+                    let record = before.active.iter_mut().find(|r| r.name == body).unwrap();
+                    record.bytes.push(0);
+                    record.data_size = record.bytes.len() as u64;
+                }
+                Some("next") => {
+                    let record = before.staged.iter_mut().find(|r| r.name == body).unwrap();
+                    record.bytes.pop();
+                    record.data_size = record.bytes.len() as u64;
+                }
+                Some("identical-bad") => {
+                    // A different selected template really changes. This one
+                    // is byte-identical across generations but invalid in
+                    // both; identity alone cannot admit its typed copy.
+                    let mut bytes = before
+                        .active
+                        .iter()
+                        .find(|r| r.name == body)
+                        .unwrap()
+                        .bytes
+                        .clone();
+                    bytes.push(0);
+                    for record in before
+                        .active
+                        .iter_mut()
+                        .chain(&mut before.staged)
+                        .filter(|r| r.name == body)
+                    {
+                        record.bytes = bytes.clone();
+                        record.data_size = bytes.len() as u64;
+                    }
+                }
+                Some("owner") => before.staged.retain(|r| r.name != owner),
+                Some("version") => {
+                    let changed: Vec<_> = before
+                        .staged
+                        .iter()
+                        .filter(|r| {
+                            r.name != body
+                                && !matches!(r.name.as_str(), "root" | "version" | "versions")
+                        })
+                        .map(|r| r.name.clone())
+                        .collect();
+                    let active = &before
+                        .active
+                        .iter()
+                        .find(|r| r.name == "versions")
+                        .unwrap()
+                        .bytes;
+                    let next = ibcmd_module_blob::patch_versions_blob_bytes(active, &changed, true)
+                        .unwrap()
+                        .blob;
+                    let version = before
+                        .staged
+                        .iter_mut()
+                        .find(|r| r.name == "versions")
+                        .unwrap();
+                    version.bytes = next;
+                    version.data_size = version.bytes.len() as u64;
+                }
+                _ => {}
+            }
+            let successful = scenario == Scenario::Success && invalid.is_none();
+            let initial = before.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = PgTarget::new(
+                &listener.local_addr().unwrap().to_string(),
+                "synthetic",
+                None,
+                None,
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut durable = initial;
+                let log = serve(listener.accept().unwrap().0, &mut durable, scenario);
+                let first = durable.clone();
+                let repeat = if successful {
+                    serve(
+                        listener.accept().unwrap().0,
+                        &mut durable,
+                        Scenario::Success,
+                    )
+                } else {
+                    vec![]
+                };
+                (first, durable, log, repeat)
+            });
+            let scratch = test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+                "ibcmd-pg-existing-scalar-{}",
+                Uuid::new_v4().simple()
+            )));
+            let options = Options {
+                bootstrap: Some(BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                }),
+                recovery_root: scratch.join("preimages"),
+                rehearse: false,
+            };
+            let client = PgClient::new(target);
+            let result = apply(&client, &options);
+            let repeat = if successful {
+                Some(apply(&client, &options))
+            } else {
+                None
+            };
+            let (published, repeated, log, repeat_log) = worker.join().unwrap();
+            if successful {
+                let report = result.unwrap();
+                assert!(report.executed && report.created_tables == 0);
+                assert!(
+                    report
+                        .recovery_dir
+                        .unwrap()
+                        .join("postimage.json")
+                        .is_file()
+                );
+                assert!(published.staged.is_empty());
+                let mut expected = keyed(&before.active);
+                expected.extend(keyed(&before.staged));
+                assert_eq!(keyed(&published.active), expected);
+                assert_eq!(published.params, before.params);
+                assert_eq!(published.published_schema, before.published_schema);
+                assert_eq!(published.schema_storage, before.schema_storage);
+                assert_eq!(published, repeated);
+                assert!(repeat.unwrap().unwrap().nothing_to_apply);
+                assert!(
+                    repeat_log
+                        .iter()
+                        .all(|q| !q.starts_with("DELETE") && !q.starts_with("COPY"))
+                );
+            } else {
+                assert!(result.is_err(), "{profile:?}/{scenario:?}/{invalid:?}");
+                assert_eq!(published, before);
+                if invalid.is_some() {
+                    assert!(
+                        log.iter()
+                            .all(|q| !q.starts_with("DELETE") && !q.starts_with("COPY"))
+                    );
+                }
+                assert_eq!(
+                    log.last().map(String::as_str),
+                    Some(if scenario == Scenario::CommitRolledBack {
+                        "COMMIT"
+                    } else {
+                        "ROLLBACK"
+                    })
+                );
+            }
+            assert!(log.iter().all(|q| !q.starts_with("CREATE")
+                && !q.starts_with("ALTER")
+                && !q.starts_with("UPDATE")));
+        }
+    }
 }
 
 #[test]
