@@ -4,6 +4,7 @@
 - [x] Generate the exact synthetic 1.2.0.7 → 1.2.0.8 inputs; own CFE compiler and strict export reproduce all 57 proposed files on the three builds (not an SQL acceptance).
 - [x] Implement and white-box test pure first-install identity/registry preflight, including duplicates and malformed identity (4/4 focused tests, physical-adapter guard PASS; no SQL writes).
 - [x] Implement the standalone CFE/CAS graph validator and strict own-source proof adapter, sharing graph validation with the existing extension activation path; keep publication explicitly unadmitted.
+  [Outer Configuration UUID verification](evidence/standalone-root-identity.md) additionally binds the manifest to the retained root descriptor, distinct from its internal module-group header.
 - [x] Expose and verify the read-only first-install diagnostic: nine strict package checks and three live exact-build read-only registry observations; preserve the distinction between an unlocked observation and an admitted publication preimage.
 - [x] Independently verify runtime applicability of original and updated own CFE packages on the three exact licensed servers: 9/9 in-memory checks including retained controls, explicit InfoBase scope, no persistent installation.
 - [x] Seed and independently re-read existing main-configuration control records on all three disposable SQL targets, retaining their reference UUIDs before first installation; this does not replace extension-owned update records.
