@@ -97,6 +97,15 @@ impl Renderer {
             | SqlType::VarBinary(0)
             | SqlType::NVarChar(0)
             | SqlType::NChar(0) => bail!("{} has a zero-sized bounded type", column.name),
+            SqlType::NVarChar(n) | SqlType::NChar(n) => {
+                // Integer typmod inputs are parsed as signed int32 in
+                // PostgreSQL, not as the schema model's unsigned width.
+                ensure!(
+                    i32::try_from(n).is_ok(),
+                    "{} has a string length outside PostgreSQL's integer typmod range",
+                    column.name
+                );
+            }
             SqlType::Numeric(p, s) => {
                 ensure!(p > 0 && p <= 1000 && s <= p, "invalid numeric({p},{s})");
             }
@@ -116,6 +125,17 @@ impl Renderer {
     /// and index clustering preference. The result is returned only after the
     /// whole model passes validation. The caller owns the transaction.
     pub fn create_table(&self, table: &PhysicalTable, suffix: &str) -> Result<Vec<String>> {
+        let (statements, _) = self.create_generation(table, suffix)?;
+        Ok(statements)
+    }
+
+    /// Return the validated statements and the occupied relation namespace
+    /// of this table generation, including relations kept by publication.
+    fn create_generation(
+        &self,
+        table: &PhysicalTable,
+        suffix: &str,
+    ) -> Result<(Vec<String>, BTreeSet<String>)> {
         ensure!(!table.columns.is_empty(), "{} has no columns", table.name);
         let name = format!("{}{suffix}", table.name);
         let relation = self.relation(&name)?;
@@ -230,29 +250,40 @@ impl Renderer {
             definitions.join(",\n")
         )];
         statements.extend(trailing);
-        Ok(statements)
+        Ok((statements, object_names))
     }
 
     /// Publish an already verified new-generation table. The caller drops the
     /// replaced table first, in the same transaction. Primary-key constraint
     /// names retain the generation suffix, matching native PostgreSQL apply;
-    /// separately declared indexes receive their final names.
+    /// owned sequences also remain named as created. Separately declared
+    /// indexes receive their final names. The caller must separately check
+    /// unrelated catalog names.
     pub fn publish_generation(&self, table: &PhysicalTable, suffix: &str) -> Result<Vec<String>> {
         ensure!(!suffix.is_empty(), "empty PostgreSQL generation suffix");
         // Validate the complete model and its generated names before returning
         // any executable publication statements.
-        self.create_table(table, suffix)?;
-        let mut statements = vec![format!(
-            "ALTER TABLE {} RENAME TO {};",
-            self.relation(&format!("{}{suffix}", table.name))?,
-            self.identifier(&table.name)?
-        )];
+        let (_, mut occupied) = self.create_generation(table, suffix)?;
+        // Execute the namespace transition in the exact statement order.
+        // Every destination must be unoccupied when its rename would run,
+        // including names of retained primary keys and identity sequences.
+        let mut rename = |kind: &str, name: &str| -> Result<String> {
+            let from = format!("{name}{suffix}");
+            let source = self.relation(&from)?;
+            let destination = self.identifier(name)?;
+            ensure!(
+                occupied.remove(&from.to_ascii_lowercase()),
+                "PostgreSQL generation relation {from} is absent"
+            );
+            ensure!(
+                occupied.insert(name.to_ascii_lowercase()),
+                "cannot rename PostgreSQL generation relation {from} to occupied name {name}"
+            );
+            Ok(format!("ALTER {kind} {source} RENAME TO {destination};"))
+        };
+        let mut statements = vec![rename("TABLE", &table.name)?];
         for index in &table.indexes {
-            statements.push(format!(
-                "ALTER INDEX {} RENAME TO {};",
-                self.relation(&format!("{}{suffix}", index.name))?,
-                self.identifier(&index.name)?
-            ));
+            statements.push(rename("INDEX", &index.name)?);
         }
         Ok(statements)
     }
@@ -656,6 +687,113 @@ mod tests {
                 .identifier(&"a".repeat(64))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn review_publication_refuses_retained_primary_key_relation() {
+        let mut model = table();
+        model.inline_pk = Some(model.columns[0].name.clone());
+        model.indexes[0].clustered = false;
+        model.indexes[0].name = "_REFERENCE1Ng_PKEY".into();
+        assert!(renderer().create_table(&model, "NG").is_ok());
+        assert!(renderer().publish_generation(&model, "NG").is_err());
+    }
+
+    #[test]
+    fn review_publication_refuses_retained_identity_sequence_relation() {
+        let mut model = table();
+        model.columns[0].sql_type = SqlType::Int;
+        model.columns[0].identity = true;
+        model.indexes[0].name = "_REFERENCE1ng__FLD1_SEQ".into();
+        assert!(renderer().create_table(&model, "NG").is_ok());
+        assert!(renderer().publish_generation(&model, "NG").is_err());
+    }
+
+    #[test]
+    fn review_publication_refuses_a_table_target_occupied_by_an_ng_index() {
+        let mut model = table();
+        model.name.push_str("nG");
+        model.indexes[0].name = "_REFERENCE1".into();
+        assert!(renderer().create_table(&model, "NG").is_ok());
+        assert!(renderer().publish_generation(&model, "NG").is_err());
+    }
+
+    #[test]
+    fn review_publication_refuses_early_index_target_occupied_by_a_later_ng_index() {
+        let mut model = table();
+        let original = model.indexes[0].name.clone();
+        model.indexes[0].name.push_str("nG");
+        model.indexes.push(IndexDef {
+            name: original,
+            clustered: false,
+            ..model.indexes[0].clone()
+        });
+        assert!(renderer().create_table(&model, "NG").is_ok());
+        assert!(renderer().publish_generation(&model, "NG").is_err());
+
+        // The same names in valid rename order can use a vacated relation
+        // name, so checking the union of source/target names would be wrong.
+        model.indexes.reverse();
+        assert!(renderer().publish_generation(&model, "NG").is_ok());
+    }
+
+    #[test]
+    fn review_publication_can_use_the_vacated_generation_table_name() {
+        let mut model = table();
+        model.indexes[0].name = "_REFERENCE1Ng".into();
+        assert_eq!(
+            renderer().publish_generation(&model, "NG").unwrap(),
+            [
+                "ALTER TABLE public.\"_reference1ng\" RENAME TO \"_reference1\";",
+                "ALTER INDEX public.\"_reference1ngng\" RENAME TO \"_reference1ng\";",
+            ]
+        );
+    }
+
+    #[test]
+    fn review_publication_preserves_unconflicted_primary_key_and_sequence_names() {
+        let mut model = table();
+        model.columns[0].sql_type = SqlType::Int;
+        model.columns[0].identity = true;
+        model.inline_pk = Some(model.columns[0].name.clone());
+        model.indexes[0].clustered = false;
+        assert_eq!(
+            renderer().publish_generation(&model, "NG").unwrap(),
+            [
+                "ALTER TABLE public.\"_reference1ng\" RENAME TO \"_reference1\";",
+                "ALTER INDEX public.\"_reference1_1ng\" RENAME TO \"_reference1_1\";",
+            ]
+        );
+    }
+
+    #[test]
+    fn review_fixed_string_typmod_requires_signed_representation() {
+        for bound in [i32::MAX as u32 + 1, u32::MAX] {
+            let mut model = table();
+            model.columns[1].sql_type = SqlType::NChar(bound);
+            assert!(renderer().column_type(&model.columns[1]).is_err());
+            assert!(renderer().create_table(&model, "NG").is_err());
+            assert!(
+                renderer()
+                    .value(&model.columns[1], Value::Text("x"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn review_variable_string_typmod_requires_signed_representation() {
+        for bound in [i32::MAX as u32 + 1, u32::MAX] {
+            let mut model = table();
+            model.columns[1].sql_type = SqlType::NVarChar(bound);
+            assert!(renderer().column_type(&model.columns[1]).is_err());
+            assert!(renderer().create_table(&model, "NG").is_err());
+            assert!(
+                renderer()
+                    .value(&model.columns[1], Value::Text("x"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

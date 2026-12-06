@@ -159,3 +159,52 @@ here. The historical catalog counts and hashes above describe the original
 lab measurements, not a fresh live run. No fixture submodule or dependency
 change is needed. Full integrated CI, independent review and PostgreSQL
 transaction/executor acceptance remain separate gates.
+
+## Independent review correction (#861)
+
+Base `e87eafa9c443b3a4c50ed54eaaf074651d076cfc`. The relation namespace
+validated during creation of a table generation is also the starting
+namespace for its publication. PostgreSQL shares names across tables,
+indexes and sequences within a schema (see the official
+[CREATE TABLE](https://www.postgresql.org/docs/16/sql-createtable.html) and
+[CREATE INDEX](https://www.postgresql.org/docs/16/sql-createindex.html)
+references). The renderer now checks every rename in statement order,
+retaining the primary-key index and owned-sequence names. This catches
+final-name conflicts even when all the suffixed creation names were
+distinct. An earlier rename may free a name for a later operation; the
+renderer does not reject those legal transitions. Names of unrelated
+database objects are outside a single table model and must be checked by
+the transaction executor.
+
+Bounded `mchar` and `mvarchar` columns now reject lengths exceeding the
+signed 32-bit integer modifier representation. PostgreSQL's integer
+type-modifier parser converts input with `pg_strtoint32` (see
+[`ArrayGetIntegerTypmods`](https://doxygen.postgresql.org/arrayutils_8c_source.html))
+and its parser stores the result as `int32` (see
+[`typenameTypeMod`](https://doxygen.postgresql.org/parse__type_8c_source.html)).
+The check is on the declared bounded type, not a new arbitrary size limit
+for user data. Unbounded `mvarchar`, bytea and SQL Server rendering are
+unchanged. It does not infer an extension-specific smaller maximum.
+
+Failing-first with only the new tests applied:
+
+```text
+cargo test --locked --offline -p ibcmd-restructure --lib postgres::tests::review_ -- --test-threads=1
+```
+
+RED: 1 passed, 6 failed. The positive vacated-name transition passed;
+the existing renderer accepted each of four colliding rename scenarios
+(retained primary-key index, retained owned sequence, a table target
+occupied by an NG index, and an early index target occupied by a later NG
+index) and accepted out-of-range fixed/variable string modifiers.
+
+After correction, `cargo test --locked --offline -p ibcmd-restructure
+--all-targets -- --test-threads=1` passed **46 tests, 0 failures, 0 ignored**,
+including eight review tests and the unchanged committed 52-table PostgreSQL
+structure comparison. The inspection example also compiles. The tests
+exercise both legal vacated-name orders and retain the original successful
+table/index rename sequence with unconflicted primary key and sequence.
+`cargo clippy --locked --offline -p ibcmd-restructure --all-targets -- -D warnings`,
+`cargo fmt --all --check`, the unchanged physical-adapter policy and
+`git diff --cached --check` all passed.
+No SQL process, native tools, dependency changes or fresh native claim.

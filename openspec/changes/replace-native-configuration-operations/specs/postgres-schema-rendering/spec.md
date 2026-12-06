@@ -32,6 +32,13 @@ row versions, bytea storage and clustered-index preference.
 - **WHEN** PostgreSQL DDL is requested
 - **THEN** rendering SHALL fail without returning a partial mutation script.
 
+#### Scenario: A bounded string modifier is too large for PostgreSQL
+
+- **GIVEN** an `NChar` or `NVarChar` length that cannot be represented by a
+  positive signed 32-bit integer modifier
+- **WHEN** a table or a typed column value is rendered
+- **THEN** rendering SHALL fail before returning executable SQL.
+
 #### Scenario: A new-generation table receives its final name
 
 - **GIVEN** a verified new-generation table and its separately declared indexes
@@ -39,6 +46,18 @@ row versions, bytea storage and clustered-index preference.
 - **THEN** the table and declared indexes SHALL receive their final names
 - **AND** its automatically named primary-key constraint SHALL retain the
   generation name, matching the native PostgreSQL apply.
+
+#### Scenario: A publication name conflicts within the modeled generation
+
+- **GIVEN** a generation whose final relation name conflicts with a retained
+  primary-key index, an owned identity sequence or a relation that has not
+  yet been renamed
+- **WHEN** its publication statements are rendered
+- **THEN** the renderer SHALL reject the entire publication before returning
+  executable statements
+- **AND** it SHALL allow reuse of a name vacated by an earlier rename in the
+  same valid sequence. Unrelated catalog names remain a checked-executor
+  precondition.
 
 ### Requirement: PostgreSQL migration defaults are typed values
 
