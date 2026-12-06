@@ -27,6 +27,7 @@ enum Case {
     RollbackWrongTag,
     RowPanic,
     ApplyNoop,
+    ApplyUnnamedStage,
     ApplyIncompleteInventory,
     ApplyBadCommit,
 }
@@ -35,7 +36,10 @@ impl Case {
     fn apply_noop(self) -> bool {
         matches!(
             self,
-            Self::ApplyNoop | Self::ApplyIncompleteInventory | Self::ApplyBadCommit
+            Self::ApplyNoop
+                | Self::ApplyUnnamedStage
+                | Self::ApplyIncompleteInventory
+                | Self::ApplyBadCommit
         )
     }
 }
@@ -235,6 +239,18 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             }
             &[23, 23, 17, 17, 17]
         } else {
+            if sql.contains("FROM public.configsave ") && case == Case::ApplyUnnamedStage {
+                rows.push(vec![
+                    "root",
+                    "0",
+                    "2026-01-01T00:00:00.000000 AD",
+                    "2026-01-01T00:00:00.000000 AD",
+                    "0",
+                    "1",
+                    "\\x01",
+                    "1",
+                ]);
+            }
             if sql.contains("FROM public.config ") && !case.apply_noop() {
                 config_reads += 1;
                 rows.push(vec![
@@ -327,6 +343,48 @@ fn apply_noop_requires_complete_inventory_and_commit_without_writes() {
         }));
         assert!(!scratch.exists());
     }
+}
+
+#[test]
+fn nonempty_stage_requires_named_target_profile_before_planning() {
+    use ibcmd_config_apply::postgres_apply::{Options, apply};
+    use ibcmd_sql::sql::postgres::PgClient;
+    let _engine = ibcmd_cancel::engine();
+    let scratch = test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+        "ibcmd-pg-no-profile-{}",
+        uuid::Uuid::new_v4().simple()
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = PgTarget::new(
+        &listener.local_addr().unwrap().to_string(),
+        "synthetic",
+        None,
+        None,
+    )
+    .unwrap();
+    let worker =
+        std::thread::spawn(move || serve(listener.accept().unwrap().0, Case::ApplyUnnamedStage));
+    let error = apply(
+        &PgClient::new(target),
+        &Options {
+            bootstrap: Default::default(),
+            recovery_root: scratch.join("preimages"),
+            rehearse: false,
+        },
+    )
+    .unwrap_err();
+    let log = worker.join().unwrap();
+    assert!(
+        format!("{error:#}").contains("explicit target platform"),
+        "{error:#}"
+    );
+    assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+    assert!(log.iter().all(|query| {
+        ["SELECT", "BEGIN", "LOCK TABLE", "ROLLBACK"]
+            .iter()
+            .any(|prefix| query.starts_with(prefix))
+    }));
+    assert!(!scratch.exists());
 }
 
 fn session<T>(case: Case, action: impl FnOnce(&mut PgConnection) -> T) -> (T, Vec<String>) {
