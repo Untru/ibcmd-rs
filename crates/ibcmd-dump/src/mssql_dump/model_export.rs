@@ -1157,4 +1157,21 @@ mod tests {
             Some(PathBuf::from("Catalogs/Owner.2026/Forms/Form.1.xml"))
         );
     }
+
+    #[test]
+    fn descriptor_paths_reject_nonportable_owner_names() {
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let mut names = NameIndex::default();
+        names.insert_name(catalog, "Catalog.Owner.");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([(catalog.into(), "Catalog")]),
+            owned: vec![],
+            owned_kinds: HashMap::new(),
+        };
+        assert!(descriptor_directories(&plan, &names).is_empty());
+    }
 }
