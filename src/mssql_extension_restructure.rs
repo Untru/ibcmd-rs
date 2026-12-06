@@ -1046,10 +1046,14 @@ impl ServiceScope {
         })
     }
     fn registry_predicate(&self) -> String {
-        let mut value = format!(
-            "ctx._IDRRef=0x{} AND ctx._ExtensionScope=1",
-            hex_upper(&self.extension_id)
-        );
+        format!(
+            "ctx._IDRRef=0x{} AND {}",
+            hex_upper(&self.extension_id),
+            self.registry_context_predicate()
+        )
+    }
+    fn registry_context_predicate(&self) -> String {
+        let mut value = String::from("ctx._ExtensionScope=1");
         for col in &self.use_columns {
             write!(value, " AND ctx.{col}=0x00").unwrap();
         }
@@ -2261,6 +2265,7 @@ pub(crate) fn prepare(
                     sql,
                     database,
                     version,
+                    &ServiceScope::from_schemas(&s.schemas, extension_id)?,
                 )?)
             };
             let plan = plan_with_main_context(
@@ -2275,7 +2280,7 @@ pub(crate) fn prepare(
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
                     childless_adoptions: childless_adoptions.as_ref(),
-                    catalogue_fields: catalogue_fields.as_deref(),
+                    catalogue_fields: catalogue_fields.as_ref(),
                     measured_8_3_27_storage: profile
                         == MssqlNativePlatformProfile::Platform8_3_27_2214,
                 },
@@ -2324,7 +2329,7 @@ struct PlanningContext<'a> {
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
     childless_adoptions: Option<&'a ChildlessAdoptionProof>,
-    catalogue_fields: Option<&'a [u8]>,
+    catalogue_fields: Option<&'a catalogue_fields::Proof>,
     measured_8_3_27_storage: bool,
 }
 
@@ -2436,7 +2441,7 @@ fn plan_with_main_context(
     let catalogue_routes = if transition.catalogue_fields.is_empty() {
         Vec::new()
     } else {
-        context
+        let proof = context
             .catalogue_fields
             .context("catalogue field relocation requires verified active base metadata")?;
         catalogue_fields::route(
@@ -2452,6 +2457,7 @@ fn plan_with_main_context(
             &names,
             &new_names,
             &before_schema,
+            proof,
         )?
     };
     let refs = reference_tables(
@@ -2655,9 +2661,10 @@ fn plan_with_main_context(
     } else {
         None
     };
-    if let Some(fingerprint) = context.catalogue_fields {
+    if let Some(proof) = context.catalogue_fields {
         writeln!(phase, "DECLARE @CatalogueFieldMainFingerprint varbinary(32)=({}); IF @CatalogueFieldMainFingerprint IS NULL OR @CatalogueFieldMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before catalogue field publication',1;",
-            main_metadata_fingerprint_sql(true), hex_upper(fingerprint)).unwrap();
+            main_metadata_fingerprint_sql(true), hex_upper(&proof.metadata_fingerprint)).unwrap();
+        proof.guard_registry(&mut phase, &scope);
     }
     labels.extend(catalogue_routes.iter().map(|route| route.label.clone()));
     changes.extend(catalogue_routes.iter().map(|route| route.schema.clone()));
@@ -2669,7 +2676,12 @@ fn plan_with_main_context(
                 .iter()
                 .map(|registration| registration.table.as_str()),
         )
-        .chain(catalogue_routes.iter().map(|route| route.table.as_str()))
+        .chain(
+            catalogue_routes
+                .iter()
+                .filter(|route| route.relocate)
+                .map(|route| route.table.as_str()),
+        )
         .collect();
     let mut plan = if tables_to_relocate.is_empty() {
         SchemaPlan::build(&schema.current, &changes)?
@@ -2713,7 +2725,7 @@ fn plan_with_main_context(
             &scope,
             route.service_key,
             0,
-            None,
+            route.original_service.as_deref(),
             &route.service,
         );
     }
@@ -2919,7 +2931,8 @@ fn plan_with_main_context(
         admission_sql: (target.is_none()
             || adoptions.is_some()
             || owned_preflight.is_some()
-            || !tables_to_relocate.is_empty())
+            || !tables_to_relocate.is_empty()
+            || !catalogue_routes.is_empty())
         .then(|| {
             let mut sql = owned_preflight.unwrap_or_default().to_owned();
             sql.push_str(&plan.preflight_sql());
@@ -3243,6 +3256,19 @@ mod tests {
         let changed_default = boolean.replace(">false</FillValue>", ">true</FillValue>");
         std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &changed_default).unwrap();
         assert!(classify(&active.0, &proposed.0, &old, &[object(&changed_default)]).is_err());
+
+        let indexed_date = after
+            .replace(
+                "<v8:Type>cfg:EnumRef.StockState</v8:Type>",
+                "<v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions></v8:DateQualifiers>",
+            )
+            .replace("<Indexing>DontIndex</Indexing>", "<Indexing>Index</Indexing>");
+        std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &indexed_date).unwrap();
+        assert!(
+            !classify(&active.0, &proposed.0, &old, &[object(&indexed_date)])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

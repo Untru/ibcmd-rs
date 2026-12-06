@@ -350,6 +350,7 @@ impl ObjectDeltaContext {
             &format!("REF(Enum{})", field.enum_number),
             field.name,
             field.synonyms,
+            false,
         )
     }
 
@@ -361,7 +362,18 @@ impl ObjectDeltaContext {
         name: &str,
         synonyms: &[(&str, &str)],
     ) -> Result<Vec<u8>> {
-        self.catalogue_field(id, field_number, "BOOLEAN", name, synonyms)
+        self.catalogue_field(id, field_number, "BOOLEAN", name, synonyms, false)
+    }
+
+    /// Native service payload for an indexed date-time item field.
+    pub fn catalogue_indexed_date_field(
+        &self,
+        id: Uuid,
+        field_number: u64,
+        name: &str,
+        synonyms: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        self.catalogue_field(id, field_number, "DATETIME", name, synonyms, true)
     }
 
     fn catalogue_field(
@@ -371,6 +383,7 @@ impl ObjectDeltaContext {
         descriptor: &str,
         name: &str,
         synonyms: &[(&str, &str)],
+        indexed: bool,
     ) -> Result<Vec<u8>> {
         checked_id(id)?;
         if number == 0 || name.is_empty() {
@@ -388,7 +401,7 @@ impl ObjectDeltaContext {
                 Brace::str(descriptor),
                 Brace::str(name),
                 Brace::num(0),
-                Brace::num(0),
+                Brace::flag(indexed),
                 counted(localized, synonyms.len()),
                 Brace::num(1),
                 Brace::num(0)
@@ -450,6 +463,90 @@ impl ObjectDeltaContext {
             brace_list![Brace::uuid(Layout::REGISTER_TAIL), empty()],
         ])
     }
+}
+
+/// Add one catalogue owner to a shared service record without interpreting
+/// or rewriting the other owners' contributions. The callback returns each
+/// owner's active registry order and purpose.
+pub fn merge_catalogue_contributor(
+    existing: &[u8],
+    added: &[u8],
+    rank: impl Fn(Uuid) -> Option<(i64, i64)>,
+) -> Result<Vec<u8>> {
+    fn contributors(payload: &[u8]) -> Result<Vec<Brace>> {
+        let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
+        let body = parse_row(
+            payload
+                .strip_prefix(prefix.as_bytes())
+                .context("not an object service record")?,
+        )?;
+        let Some([count, items @ .., tail]) = body.as_list() else {
+            bail!("incomplete shared catalogue service record");
+        };
+        if items.is_empty()
+            || count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                != Some(items.len())
+            || *tail != empty()
+        {
+            bail!("unmeasured shared catalogue service envelope");
+        }
+        for item in items {
+            let Some([owner, correlation, collections, _, _, _]) = item.as_list() else {
+                bail!("unmeasured shared catalogue contributor");
+            };
+            checked_id(parse_id(owner)?)?;
+            checked_id(parse_id(correlation)?)?;
+            let Some([count, members @ ..]) = collections.as_list() else {
+                bail!("invalid shared catalogue collections");
+            };
+            if count.as_atom() != Some("2")
+                || !members
+                    .iter()
+                    .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
+                    .eq(CatalogueLayout::COLLECTIONS.iter().copied().map(Some))
+            {
+                bail!("invalid shared catalogue collection families");
+            }
+        }
+        Ok(items.to_vec())
+    }
+
+    let owner = |item: &Brace| parse_id(item.at(&[0]).context("contributor has no owner")?);
+    let registry =
+        |id: Uuid| rank(id).with_context(|| format!("missing registry order for contributor {id}"));
+    let mut original = contributors(existing)?;
+    let additions = contributors(added)?;
+    let [addition] = additions.as_slice() else {
+        bail!("expected exactly one added catalogue contributor");
+    };
+    let new_owner = owner(addition)?;
+    let (order, purpose) = registry(new_owner)?;
+    let mut previous_order = None;
+    let mut position = original.len();
+    let mut owners = BTreeSet::new();
+    for (index, item) in original.iter().enumerate() {
+        let old_owner = owner(item)?;
+        let (old_order, old_purpose) = registry(old_owner)?;
+        if old_owner == new_owner
+            || !owners.insert(old_owner)
+            || old_purpose != purpose
+            || old_order == order
+            || previous_order.is_some_and(|previous| previous >= old_order)
+        {
+            bail!("ambiguous order or duplicate owner in shared catalogue service record");
+        }
+        if old_order > order && position == original.len() {
+            position = index;
+        }
+        previous_order = Some(old_order);
+    }
+    original.insert(position, addition.clone());
+    let mut body = vec![Brace::atom(original.len())];
+    body.extend(original);
+    body.push(empty());
+    Ok(encode(Layout::OBJECT_DELTA, &Brace::list(body)))
 }
 
 fn pattern(reference_type: Uuid) -> Brace {
@@ -790,6 +887,54 @@ mod tests {
             ObjectDeltaContext::from_catalogue_services(context.registry_id, [register.as_slice()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shared_catalogue_date_preserves_the_peer_in_registry_order() {
+        let new_owner = Uuid::from_u128(40);
+        let existing_owner = Uuid::from_u128(10);
+        let correlation_id = Uuid::from_u128(30);
+        let old = ObjectDeltaContext {
+            registry_id: existing_owner,
+            correlation_id,
+        }
+        .catalogue_boolean_field(Uuid::from_u128(50), 5, "Flag", &[])
+        .unwrap();
+        let date = ObjectDeltaContext {
+            registry_id: new_owner,
+            correlation_id,
+        }
+        .catalogue_indexed_date_field(Uuid::from_u128(60), 6, "Date", &[])
+        .unwrap();
+
+        let rank = |id| match id {
+            id if id == new_owner => Some((1, 1)),
+            id if id == existing_owner => Some((4, 1)),
+            _ => None,
+        };
+        let merged = merge_catalogue_contributor(&old, &date, rank).unwrap();
+        let body = |bytes: &[u8]| {
+            let (_, body) = std::str::from_utf8(bytes)
+                .unwrap()
+                .split_once(",\r\n")
+                .unwrap();
+            parse_row(body.as_bytes()).unwrap()
+        };
+        let date_body = body(&date);
+        assert_eq!(
+            date_body.at(&[1, 2, 1, 2, 1, 2]).unwrap().as_str(),
+            Some("DATETIME")
+        );
+        assert_eq!(
+            date_body.at(&[1, 2, 1, 2, 1, 5]).unwrap().as_atom(),
+            Some("1")
+        );
+        let merged_body = body(&merged);
+        assert_eq!(merged_body.at(&[0]), Some(&Brace::num(2)));
+        assert_eq!(merged_body.at(&[1]), date_body.at(&[1]));
+        assert_eq!(merged_body.at(&[2]), body(&old).at(&[1]));
+        assert!(merge_catalogue_contributor(&merged, &date, rank).is_err());
+        assert!(merge_catalogue_contributor(&old, &date, |_| Some((1, 1))).is_err());
     }
 
     #[test]

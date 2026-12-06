@@ -308,9 +308,9 @@ impl SchemaPlan {
     /// Read-only shape checks, also re-run under the publication transaction.
     pub fn preflight_sql(&self) -> String {
         let mut sql = String::new();
-        if self.tables.iter().any(|table| table.base_relocation) {
+        if self.tables.iter().any(|table| table.before.is_some()) {
             // Object-level metadata visibility cannot prove that no policy exists.
-            sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'ALTER ANY SECURITY POLICY'),0)<>1 THROW 57507,N'Base relocation requires visibility of all row-level security policies',1;\n");
+            sql.push_str("IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'ALTER ANY SECURITY POLICY'),0)<>1 THROW 57507,N'Table migration requires visibility of all row-level security policies',1;\n");
         }
         for table in &self.tables {
             sql.push_str(&table.preflight());
@@ -322,8 +322,8 @@ impl SchemaPlan {
     /// Every table uses the measured extension namespace X1.
     pub fn ddl(&self) -> Result<String> {
         let mut sql = self.preflight_sql();
-        if self.tables.iter().any(|table| table.base_relocation) {
-            sql.push_str("DECLARE @BaseRelocationLock bit;\n");
+        if self.tables.iter().any(|table| table.before.is_some()) {
+            sql.push_str("DECLARE @ExtensionSourceLock bit;\n");
         }
         for table in &self.tables {
             sql.push_str(&table.ddl()?);
@@ -377,6 +377,12 @@ fn validate_adopted_catalog_append(
     }
     let mut expected = entry.clone();
     crate::schema::insert_field(&mut expected, original.len(), added)?;
+    if before.indexes()? != after.indexes()?
+        && !added.nullable
+        && added.types == [crate::schema::TypeEntry::new("T", 0, 0, "", 0)]
+    {
+        crate::schema::add_field_indexes(&mut expected, &added.name, false)?;
+    }
     if &expected != proposed {
         bail!("adopted catalogue {name} changes indexes, subtables or other metadata");
     }
@@ -529,9 +535,9 @@ impl TablePlan {
         if self.base_relocation { "" } else { "X1" }
     }
 
-    fn base_row_security_check(source: &str) -> String {
+    fn row_security_check(source: &str) -> String {
         format!(
-            "IF EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo.{source}')) THROW 57507,N'Row-level security on base table {source}',1;\n"
+            "IF EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo.{source}')) THROW 57507,N'Row-level security on migration source table {source}',1;\n"
         )
     }
 
@@ -545,9 +551,7 @@ impl TablePlan {
         if let Some(old) = &self.before {
             let target = format!("{}{}", old.name, self.source_suffix());
             sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
-            if self.base_relocation {
-                sql.push_str(&Self::base_row_security_check(&target));
-            }
+            sql.push_str(&Self::row_security_check(&target));
             sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
             assert_structure(&mut sql, old, self.source_suffix());
         }
@@ -572,11 +576,11 @@ impl TablePlan {
         assert_structure(&mut sql, &self.after, suffix);
         if let Some(old) = &self.before {
             let source = format!("{}{}", old.name, self.source_suffix());
-            if self.base_relocation {
-                // Hold the source lock while checking policies and moving rows.
-                sql.push_str(&format!("SELECT TOP (1) @BaseRelocationLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK);\n"));
-                sql.push_str(&Self::base_row_security_check(&source));
-            }
+            // Hold the source lock while checking policies and moving rows.
+            sql.push_str(&format!(
+                "SELECT TOP (1) @ExtensionSourceLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK);\n"
+            ));
+            sql.push_str(&Self::row_security_check(&source));
             let prior: BTreeSet<_> = old.columns.iter().map(|c| c.name.as_str()).collect();
             let columns: Vec<_> = self
                 .after
@@ -958,7 +962,7 @@ mod tests {
             let policy_check = sql.rfind(&predicate).unwrap();
             let lock = sql
                 .find(&format!(
-                    "@BaseRelocationLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK)"
+                    "@ExtensionSourceLock=1 FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK)"
                 ))
                 .unwrap();
             let copy = sql.find(&format!("INSERT dbo.{source}X1")).unwrap();
@@ -970,6 +974,47 @@ mod tests {
             sql.contains("CONVERT(binary(16),0x) FROM dbo._Reference7 WITH(TABLOCKX,HOLDLOCK)")
         );
         assert!(!sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn shared_catalogue_rebuild_copies_x1_and_keeps_owner_indexes() {
+        let source = br#"{"Reference7","N",7,"",
+{4,
+{"ID",0,{1,{"R",0,0,"Reference7",1}},"",0},
+{"OwnerID",0,{1,{"R",0,0,"Reference1",1}},"",0},
+{"Description",0,{1,{"S",60,0,"",0}},"",0},
+{"Fld12",0,{1,{"S",8,0,"",0}},"",0}
+},{0},
+{1,{"OwnerDescr",0,{3,"OwnerID","Description","ID"},0,0,0,{0},0,0}},
+1,"R",{0},{0},"",0,0}"#;
+        let catalogue = crate::brace::parse_row(source).unwrap();
+        let mut extended = catalogue.clone();
+        let date = FieldEntry::new("Fld99", false, vec![TypeEntry::new("T", 0, 0, "", 0)]);
+        crate::schema::insert_field(&mut extended, 4, &date).unwrap();
+        assert_eq!(
+            crate::schema::add_field_indexes(&mut extended, "Fld99", false).unwrap(),
+            ["ByOwnerFieldFld99", "ByFieldFld99"],
+        );
+        let before = DbSchema::from_tables(vec![catalogue.clone()]).to_text();
+        let plan = SchemaPlan::build(
+            &before,
+            &[TableChange {
+                before: Some(catalogue),
+                after: extended,
+            }],
+        )
+        .unwrap();
+        let guard =
+            "sys.security_predicates WHERE target_object_id=OBJECT_ID(N'dbo._Reference7X1')";
+        assert!(plan.preflight_sql().contains(guard));
+        let sql = plan.ddl().unwrap();
+        let lock = sql
+            .find("FROM dbo._Reference7X1 WITH(TABLOCKX,HOLDLOCK)")
+            .unwrap();
+        let policy = sql.rfind(guard).unwrap();
+        let copy = sql.find("INSERT dbo._Reference7X1NG").unwrap();
+        let drop_table = sql.find("DROP TABLE dbo._Reference7X1;").unwrap();
+        assert!(lock < policy && policy < copy && copy < drop_table);
     }
 
     #[test]

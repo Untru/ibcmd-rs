@@ -1,8 +1,8 @@
 //! First persistent field on a borrowed catalogue on the measured SQL profile.
 
 use super::*;
-use ibcmd_restructure::extension_routing::AdoptedCatalogEnumField;
-use ibcmd_restructure::schema::{TypeEntry, insert_field};
+use ibcmd_restructure::extension_routing::{AdoptedCatalogEnumField, merge_catalogue_contributor};
+use ibcmd_restructure::schema::{TypeEntry, add_field_indexes, insert_field};
 
 pub(super) struct Change {
     adopted: Uuid,
@@ -18,6 +18,7 @@ pub(super) struct Change {
 enum FieldType {
     Enumeration(String),
     Boolean,
+    IndexedDate,
 }
 
 struct Borrowed {
@@ -231,38 +232,59 @@ impl Change {
             ("FillFromFillingValue", "false"),
             ("FillChecking", "DontCheck"),
             ("Use", "ForItem"),
-            ("Indexing", "DontIndex"),
             ("FullTextSearch", "Use"),
             ("DataHistory", "Use"),
         ];
         let declared = properties
             .child("Type")
-            .and_then(|node| match node.children.as_slice() {
-                [ty] if ty.name == "Type" => Some(ty.text.trim()),
-                _ => None,
-            })
+            .map(|node| node.children.as_slice())
             .with_context(|| format!("{label} attribute must declare one measured type"))?;
         let fill = properties
             .child("FillValue")
             .context("catalogue attribute lacks its default")?;
-        let field_type = if declared == "xs:boolean"
-            && fill.attr("type") == Some("xs:boolean")
-            && fill.text.trim() == "false"
-        {
-            FieldType::Boolean
-        } else if let Some(name) = declared.strip_prefix("cfg:EnumRef.")
-            && !name.is_empty()
-            && fill.attr("nil") == Some("true")
-            && fill.text.trim().is_empty()
-        {
-            FieldType::Enumeration(name.to_owned())
+        let nil_default = fill.attr("nil") == Some("true") && fill.text.trim().is_empty();
+        let field_type = match declared {
+            [ty] if ty.name == "Type"
+                && ty.text.trim() == "xs:boolean"
+                && fill.attr("type") == Some("xs:boolean")
+                && fill.text.trim() == "false" =>
+            {
+                FieldType::Boolean
+            }
+            [ty] if ty.name == "Type" && nil_default => FieldType::Enumeration(
+                ty.text
+                    .trim()
+                    .strip_prefix("cfg:EnumRef.")
+                    .filter(|name| !name.is_empty())
+                    .with_context(|| {
+                        format!("{label} declares an unmeasured catalogue field type")
+                    })?
+                    .to_owned(),
+            ),
+            [ty, qualifiers]
+                if ty.name == "Type"
+                    && ty.text.trim() == "xs:dateTime"
+                    && qualifiers.name == "DateQualifiers"
+                    && qualifiers.children.len() == 1
+                    && qualifiers.child_text("DateFractions") == Some("DateTime")
+                    && nil_default =>
+            {
+                FieldType::IndexedDate
+            }
+            _ => bail!(
+                "{label} declares an unmeasured type or default for the owned catalogue field"
+            ),
+        };
+        let indexing = if matches!(field_type, FieldType::IndexedDate) {
+            "Index"
         } else {
-            bail!("{label} declares an unmeasured type or default for the owned catalogue field");
+            "DontIndex"
         };
         anyhow::ensure!(
             requires
                 .iter()
                 .all(|(key, expected)| properties.child_text(key) == Some(expected))
+                && properties.child_text("Indexing") == Some(indexing)
                 && fill.children.is_empty(),
             "{label} attribute defaults or indexing differ from the measured catalogue field"
         );
@@ -396,13 +418,57 @@ impl Change {
     }
 }
 
+pub(super) struct Proof {
+    pub(super) metadata_fingerprint: Vec<u8>,
+    registry: BTreeMap<Uuid, RegistryEntry>,
+}
+
+struct RegistryEntry {
+    storage_id: [u8; 16],
+    order: i64,
+    purpose: i64,
+}
+
+impl Proof {
+    pub(super) fn guard_registry(&self, sql: &mut String, scope: &ServiceScope) {
+        let context = scope.registry_context_predicate();
+        for entry in self.registry.values() {
+            writeln!(sql,
+                "IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {context} AND ctx._IDRRef=0x{} AND ctx._ExtensionOrder={} AND ctx._ExtensionUsePurpose={})<>1 THROW 57500,N'Catalogue contributor registry order changed',1;",
+                hex_upper(&entry.storage_id), entry.order, entry.purpose
+            ).unwrap();
+        }
+    }
+}
+
 pub(super) fn prove(
     changes: &[Change],
     sql: &SqlExec,
     database: &str,
     version: crate::cli::InfobaseConfigSourceVersion,
-) -> Result<Vec<u8>> {
+    scope: &ServiceScope,
+) -> Result<Proof> {
     let fingerprint = main_metadata_fingerprint(sql, database)?;
+    let mut registry = BTreeMap::new();
+    if changes
+        .iter()
+        .any(|change| matches!(change.field_type, FieldType::IndexedDate))
+    {
+        let client = sql
+            .client()
+            .context("catalogue contributor resolution requires the built-in SQL client")?;
+        let db = quote_ident(database)?;
+        client.read_rows(
+            &format!("USE {db}; SELECT ctx._IDRRef, CONVERT(bigint,ctx._ExtensionOrder), CONVERT(bigint,ctx._ExtensionUsePurpose) FROM dbo._ExtensionsInfo ctx WHERE {}", scope.registry_context_predicate()),
+            &[],
+            &mut |mut row| {
+                let storage_id = row.take_binary(0)?.try_into().map_err(|_| anyhow::anyhow!("invalid registry identifier"))?;
+                let id = Uuid::parse_str(&extension_namespace_prefix(storage_id))?;
+                anyhow::ensure!(registry.insert(id, RegistryEntry { storage_id, order: row.i64(1)?, purpose: row.i64(2)? }).is_none(), "duplicate global extension registry identifier {id}");
+                Ok(())
+            },
+        )?;
+    }
     let ids = changes
         .iter()
         .filter(|change| change.adds_adoption())
@@ -435,7 +501,10 @@ pub(super) fn prove(
         main_metadata_fingerprint(sql, database)? == fingerprint,
         "main metadata changed during catalogue field resolution"
     );
-    Ok(fingerprint)
+    Ok(Proof {
+        metadata_fingerprint: fingerprint,
+        registry,
+    })
 }
 
 pub(super) struct Route {
@@ -444,6 +513,8 @@ pub(super) struct Route {
     pub(super) schema: TableChange,
     pub(super) service_key: [u8; 16],
     pub(super) service: Vec<u8>,
+    pub(super) original_service: Option<Vec<u8>>,
+    pub(super) relocate: bool,
 }
 
 pub(super) fn route(
@@ -457,6 +528,7 @@ pub(super) fn route(
     active_names: &DbNames,
     proposed_names: &DbNames,
     extension_schema: &DbSchema,
+    proof: &Proof,
 ) -> Result<Vec<Route>> {
     let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
     let active_identity = identity_service_row(state, extension_id)?
@@ -494,18 +566,43 @@ pub(super) fn route(
             change.label
         );
         let service_key = change.base.to_bytes_le();
-        anyhow::ensure!(
-            state
-                .services
-                .iter()
-                .all(|(key, ..)| key.as_slice() != service_key),
-            "{} already has an object service record",
-            change.label
-        );
         let table = format!(
             "Reference{}",
             allocated_base_table(&main_names, change.base, "Reference", &change.label)?
         );
+        let main = &main_schema.tables()[main_schema
+            .position(&table)
+            .context("catalogue has no active main schema entry")?];
+        let indexed_date = matches!(change.field_type, FieldType::IndexedDate);
+        let records: Vec<_> = state
+            .services
+            .iter()
+            .filter(|(key, ..)| key.as_slice() == service_key)
+            .collect();
+        let (before, original_service) =
+            match (extension_schema.position(&table), records.as_slice()) {
+                (None, []) => (main.clone(), None),
+                (Some(position), [(_, service, 0, 0)]) if indexed_date => {
+                    let active = &extension_schema.tables()[position];
+                    anyhow::ensure!(
+                        TableView::new(main)?
+                            .fields()?
+                            .iter()
+                            .map(|field| &field.name)
+                            .eq(TableView::new(active)?
+                                .fields()?
+                                .iter()
+                                .map(|field| &field.name)),
+                        "{} shared catalogue already has additional fields",
+                        change.label
+                    );
+                    (active.clone(), Some(service.clone()))
+                }
+                _ => bail!(
+                    "{} already has an unmeasured object service or active catalogue schema",
+                    change.label
+                ),
+            };
         let field_number = proposed_names
             .number_of(&change.field.to_string(), "Fld")
             .context("catalogue field has no allocated DBNames entry")?;
@@ -519,6 +616,16 @@ pub(super) fn route(
                 TypeEntry::new("L", 0, 0, "", 0),
                 true,
                 context.catalogue_boolean_field(
+                    change.field,
+                    field_number,
+                    &change.name,
+                    &synonyms,
+                )?,
+            ),
+            FieldType::IndexedDate => (
+                TypeEntry::new("T", 0, 0, "", 0),
+                false,
+                context.catalogue_indexed_date_field(
                     change.field,
                     field_number,
                     &change.name,
@@ -566,17 +673,27 @@ pub(super) fn route(
                 (TypeEntry::new("R", 0, 0, &enum_table, 3), false, service)
             }
         };
-        let before = main_schema.tables()[main_schema
-            .position(&table)
-            .context("catalogue has no active main schema entry")?]
-        .clone();
+        let service = if let Some(existing) = &original_service {
+            merge_catalogue_contributor(existing, &service, |owner| {
+                proof
+                    .registry
+                    .get(&owner)
+                    .map(|entry| (entry.order, entry.purpose))
+            })?
+        } else {
+            service
+        };
         let mut after = before.clone();
         let at = TableView::new(&before)?.fields()?.len();
+        let field_name = format!("Fld{field_number}");
         insert_field(
             &mut after,
             at,
-            &FieldEntry::new(&format!("Fld{field_number}"), nullable, vec![entry_type]),
+            &FieldEntry::new(&field_name, nullable, vec![entry_type]),
         )?;
+        if indexed_date {
+            add_field_indexes(&mut after, &field_name, false)?;
+        }
         routes.push(Route {
             label: change.label.clone(),
             table,
@@ -586,6 +703,8 @@ pub(super) fn route(
             },
             service_key,
             service,
+            relocate: original_service.is_none(),
+            original_service,
         });
     }
     Ok(routes)
