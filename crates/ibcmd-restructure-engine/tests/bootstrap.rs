@@ -14,6 +14,8 @@ use uuid::Uuid;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "../../../tests/common/initial_constants.rs"]
+mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "../../../tests/common/initial_resources.rs"]
@@ -184,6 +186,7 @@ struct SourceAdditions {
     static_registry: bool,
     enums: bool,
     resources: bool,
+    constants: bool,
     defined: Option<defined_type_source::Case>,
 }
 
@@ -369,6 +372,17 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.constants {
+        initial_constants::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -427,6 +441,7 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
         let additions = SourceAdditions {
             static_registry: true,
             enums: true,
+            constants: true,
             defined: Some(defined_type_source::Case::Standalone),
             ..Default::default()
         };

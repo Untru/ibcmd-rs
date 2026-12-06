@@ -942,14 +942,19 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
             fs::write(picture.join("Picture/Picture.png"), &png).unwrap();
             fs::write(picture.join("Picture.xml"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><ExtPicture xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}"><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>{transparent}</xr:LoadTransparent>{pixel}</Picture></ExtPicture>"#)).unwrap();
         }
+        let mut text_payload = b"\xef\xbb\xbf".to_vec();
+        text_payload.extend(std::iter::repeat_n(b'Z', 2_400_000));
+        text_payload.extend_from_slice(b"\r\n");
+        let mut binary_payload = vec![0; 1_800_000];
+        binary_payload.extend_from_slice(b"\xff\x01");
         for (path, payload) in [
             (
                 "CommonTemplates/InitialText/Ext/Template.txt",
-                b"\xef\xbb\xbfresource\r\n".as_slice(),
+                text_payload.as_slice(),
             ),
             (
                 "CommonTemplates/InitialBinary/Ext/Template.bin",
-                b"\x00\xff\x01".as_slice(),
+                binary_payload.as_slice(),
             ),
         ] {
             let path = source.join(path);
