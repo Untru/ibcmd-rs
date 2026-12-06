@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:AccumulationRegister xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-00000000006e" extendedConfigurationObject="b1000000-0000-4000-8000-00000000006e">
+  <producedTypes>
+    <selectionType typeId="a1000000-0000-4000-8000-000000000dc0" valueTypeId="a1000000-0000-4000-8000-000000000dc1"/>
+    <listType typeId="a1000000-0000-4000-8000-000000000dc2" valueTypeId="a1000000-0000-4000-8000-000000000dc3"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000000dc4" valueTypeId="a1000000-0000-4000-8000-000000000dc5"/>
+    <recordSetType typeId="a1000000-0000-4000-8000-000000000dc6" valueTypeId="a1000000-0000-4000-8000-000000000dc7"/>
+    <recordKeyType typeId="a1000000-0000-4000-8000-000000000dc8" valueTypeId="a1000000-0000-4000-8000-000000000dc9"/>
+    <recordType typeId="a1000000-0000-4000-8000-000000000dca" valueTypeId="a1000000-0000-4000-8000-000000000dcb"/>
+  </producedTypes>
+  <name>ProbeTurns</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:AccumulationRegisterExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <registerType>Checked</registerType>
+    </extension>
+  <registerType>Turnovers</registerType>
+  <resources uuid="d1000000-0000-4000-8000-00000000006f" extendedConfigurationObject="b1000000-0000-4000-8000-00000000006f">
+    <name>Amount</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension><types><state>Checked</state><type>Number</type></types><numberQualifiers><precision>9</precision></numberQualifiers></typeExtension>
+    </extension>
+  </resources>
+</mdclass:AccumulationRegister>

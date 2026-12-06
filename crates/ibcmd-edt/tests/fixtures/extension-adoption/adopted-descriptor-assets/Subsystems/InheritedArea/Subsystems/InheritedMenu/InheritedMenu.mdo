@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Subsystem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-00000000012d"
+  extendedConfigurationObject="bb000000-0000-4000-8000-00000000012d">
+  <name>InheritedMenu</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:SubsystemExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <content>Extended</content>
+    <commandInterface>Extended</commandInterface>
+  </extension>
+  <includeInCommandInterface>true</includeInCommandInterface>
+  <content>CommonCommand.InheritedAction</content>
+  <parentSubsystem>Subsystem.InheritedArea</parentSubsystem>
+</mdclass:Subsystem>

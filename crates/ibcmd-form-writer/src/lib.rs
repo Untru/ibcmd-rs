@@ -45,7 +45,7 @@ use ibcmd_1c_vocab::is_svg_content;
 use ibcmd_core::dcs::{DcsConditionalAppearance, DcsFilter, DcsOrder};
 use ibcmd_form_native::{
     ConfigurationObject, ConfigurationObjects, DataPathAttribute, DataPathColumn, DataPathForm,
-    DataPathItem,
+    DataPathItem, FormCommandActionCallType,
 };
 use ibcmd_form_schema::{
     FormCheckBoxFieldSchema, FormColumnGroupSchema, FormConditionalTableSchema,
@@ -271,6 +271,7 @@ struct FormXmlCommand {
     tooltip: Vec<LocalizedString>,
     action: Option<String>,
     extra_actions: Vec<String>,
+    action_call_type: FormCommandActionCallType,
     functional_options: Vec<String>,
     modifies_saved_data: Option<bool>,
     /// `<Representation>`, member 10. Absent stores 3 and the three words 0,
@@ -671,7 +672,7 @@ pub struct FormXmlChildItem {
     choice_list_present: bool,
     /// `<ChoiceList>`, `None` when the item does not carry the element.
     choice_list: Option<Vec<FormXmlChoiceListItem>>,
-    row_filter_present: bool,
+    top_level_parent_nil: Option<bool>,
     /// The `DisplayImportance` XML attribute a table addition may carry.
     display_importance: Option<String>,
     /// Every other scalar property, by element name, as the XML spells it.
@@ -984,15 +985,50 @@ pub fn style_body_key_for_name(name: &str, source: Option<&dyn MetadataSource>) 
 }
 
 #[doc(hidden)]
-pub fn style_body_ref_key(reference: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
+pub enum StyleBodyReference {
+    Standard(i32),
+    Custom(String),
+}
+
+#[doc(hidden)]
+pub fn resolve_style_body_reference(
+    reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<StyleBodyReference> {
     let reference = reference.trim();
     let name = reference
         .strip_prefix("style:")
         .ok_or_else(|| anyhow!("unsupported Style reference: {reference}"))?;
-    if style_body_standard_code_for_name(name).is_some() || name.starts_with("StyleItem.") {
-        return style_body_key_for_name(name, source);
+    if let Some(item) = ibcmd_1c_vocab::style_item::by_name(name) {
+        if expected.is_some_and(|kind| kind != item.kind) {
+            return Err(anyhow!(
+                "incompatible standard Style reference: {reference}"
+            ));
+        }
+        return Ok(StyleBodyReference::Standard(item.code));
     }
-    style_body_key_for_name(&format!("StyleItem.{name}"), source)
+    let name = name.strip_prefix("StyleItem.").unwrap_or(name);
+    let name = format!("StyleItem.{name}");
+    let source = source
+        .ok_or_else(|| anyhow!("source root is required to resolve Style body reference {name}"))?;
+    Ok(StyleBodyReference::Custom(
+        source.resolve_style_item_uuid(&name)?,
+    ))
+}
+
+#[doc(hidden)]
+pub fn style_body_ref_key(
+    reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<String> {
+    Ok(
+        match resolve_style_body_reference(reference, expected, source)? {
+            StyleBodyReference::Standard(code) => format!("{{{code}}}"),
+            StyleBodyReference::Custom(uuid) => format!("{{0,{uuid}}}"),
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -1012,12 +1048,12 @@ pub fn format_style_body_color_value(
         return Ok(format!("{{4,0,{{{packed}}},0}}"));
     }
     if let Some(name) = value.strip_prefix("web:") {
-        let code = style_body_web_color_code(name)
+        let code = ibcmd_1c_vocab::web_color::by_name(name)
             .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
         return Ok(format!("{{4,2,{{{code}}},2}}"));
     }
     if value.starts_with("style:") {
-        let key = style_body_ref_key(value, source)?;
+        let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
         return Ok(format!("{{4,3,{key},3}}"));
     }
     Err(anyhow!("unsupported Style color value: {value}"))
@@ -1029,7 +1065,9 @@ fn format_style_body_font_value(
 ) -> Result<String> {
     let reference = attrs
         .get("ref")
-        .map(|value| style_body_ref_key(value, source))
+        .map(|value| {
+            style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Font), source)
+        })
         .transpose()?
         .unwrap_or_else(|| "{-20}".to_string());
     let height = attrs
@@ -1072,44 +1110,7 @@ fn bool_code(value: bool) -> u8 {
 
 #[doc(hidden)]
 pub fn style_body_standard_code_for_name(name: &str) -> Option<i32> {
-    ibcmd_1c_vocab::standard_style_item_code_for_name(name)
-}
-
-fn style_body_web_color_code(name: &str) -> Option<i32> {
-    match name {
-        "Black" => Some(8),
-        "Blue" => Some(10),
-        "Cream" => Some(20),
-        "DarkBlue" => Some(23),
-        "DarkRed" => Some(33),
-        "DarkSlateGray" => Some(37),
-        "FireBrick" => Some(44),
-        "FloralWhite" => Some(45),
-        "ForestGreen" => Some(46),
-        "Gainsboro" => Some(48),
-        "Gray" => Some(52),
-        "Green" => Some(53),
-        "HoneyDew" => Some(55),
-        "LightCyan" => Some(67),
-        "LightGoldenRod" => Some(68),
-        "LightGoldenRodYellow" => Some(69),
-        "LightGray" => Some(71),
-        "LightPink" => Some(72),
-        "LightYellow" => Some(79),
-        "Maroon" => Some(84),
-        "MintCream" => Some(97),
-        "MistyRose" => Some(98),
-        "Red" => Some(119),
-        "RosyBrown" => Some(120),
-        "Silver" => Some(128),
-        "SlateBlue" => Some(130),
-        "SteelBlue" => Some(134),
-        "Violet" => Some(140),
-        "VioletRed" => Some(141),
-        "WhiteSmoke" => Some(144),
-        "Yellow" => Some(145),
-        _ => None,
-    }
+    ibcmd_1c_vocab::style_item::by_name(name).map(|item| item.code)
 }
 
 fn xml_attribute_value(event: &BytesStart<'_>, local_name: &str) -> Result<Option<String>> {
@@ -1317,6 +1318,7 @@ const fn native_flag(value: Option<bool>) -> Option<bool> {
 struct NativeDataPaths<'a> {
     form: DataPathForm,
     source: Option<&'a dyn MetadataSource>,
+    implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
 }
 
 impl NativeDataPaths<'_> {
@@ -2268,6 +2270,12 @@ fn format_native_child_item(
             })?,
             None => "{0}".to_string(),
         };
+        let implicit_services = (context_menu.is_none()
+            && extended_tooltip.is_none()
+            && data_paths
+                .implicit_label_columns
+                .contains(&(item.id.as_str(), item.name.as_str())))
+        .then(|| native::format_implicit_label_column_services(&item.name));
         let menu = match context_menu {
             Some(menu) => native_context_menu(
                 menu,
@@ -2278,9 +2286,13 @@ fn format_native_child_item(
                 source,
                 items_root,
             )?,
-            None => return Err(anyhow!("a field with no context menu is not measured")),
+            None => implicit_services
+                .as_ref()
+                .map(|(menu, _)| menu.clone())
+                .context("a field with no context menu is not measured")?,
         };
         let tooltip = extended_tooltip
+            .or_else(|| implicit_services.map(|(_, tooltip)| tooltip))
             .ok_or_else(|| anyhow!("a field with no extended tooltip is not measured"))?;
         let events =
             native_item_events_where(item, main_attribute_class, |name| name == "OnChange")?;
@@ -2794,9 +2806,23 @@ fn format_native_table_record(
 
     let title = format_form_title_value(&item.title);
     let tooltip_title = format_form_title_value(&item.tooltip);
-    let extended_tooltip =
-        native_item_extended_tooltip(item, main_attribute_class, source, items_root)?
-            .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
+    let own_tooltip = native_item_extended_tooltip(item, main_attribute_class, source, items_root)?;
+    let implicit_services = if own_tooltip.is_none()
+        && !nested_in_gantt_chart
+        && item.id.parse::<u64>().is_ok_and(|id| id > 0)
+        && item.data_path.is_some()
+        && additions.iter().all(Option::is_none)
+        && items
+            .get(&item.name)
+            .is_some_and(|target| target.dynamic_list)
+    {
+        native_implicit_dynamic_table_services(&item.name, &item.id)
+    } else {
+        None
+    };
+    let extended_tooltip = own_tooltip
+        .or_else(|| implicit_services.as_ref().map(|(tip, _)| tip.clone()))
+        .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
     let table_rows_picture = native_extra_picture(item, "RowsPicture", source, items_root)?;
     let table_appearance = [
         native_scalar_color(item, "BackColor", source)?,
@@ -2918,25 +2944,28 @@ fn format_native_table_record(
     })
     .ok_or_else(|| anyhow!("<Table> names a spelling the head writer cannot place"))?;
 
-    let mut addition_records = Vec::new();
-    for (kind, child) in additions.iter().enumerate() {
-        let Some(child) = child else {
-            return Err(anyhow!(
-                "a table without all three additions is not measured"
-            ));
-        };
-        addition_records.push(native_table_addition(
-            child,
-            kind as u8,
-            data_paths,
-            command_ids,
-            items,
-            main_attribute_class,
-            source,
-            items_root,
-            Some(item.id.as_str()),
-        )?);
-    }
+    let addition_records = if let Some((_, implicit_additions)) = implicit_services {
+        implicit_additions
+    } else {
+        additions
+            .iter()
+            .enumerate()
+            .map(|(kind, child)| {
+                let child = child.context("a table without all three additions is not measured")?;
+                native_table_addition(
+                    child,
+                    kind as u8,
+                    data_paths,
+                    command_ids,
+                    items,
+                    main_attribute_class,
+                    source,
+                    items_root,
+                    Some(item.id.as_str()),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
 
     let tail = native::format_table_tail(&native::NativeTableTail {
         additions: [
@@ -3076,6 +3105,7 @@ fn format_native_table_record(
 /// of the corpus does and what the export reads back either way.
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
+    report_attributes: &[FormXmlAttribute],
     items: &BTreeMap<String, NativeItemTarget>,
     main_attribute_class: &str,
 ) -> Result<Vec<(&'static str, String)>> {
@@ -3106,16 +3136,7 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
-    // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
-    // chart's) form property: an adopted form spells it though its main
-    // attribute is the base configuration's form's, not its own.
-    let main_attribute_class =
-        if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
-            "cfg:CatalogObject"
-        } else {
-            main_attribute_class
-        };
-    match main_attribute_class {
+    match effective_form_attribute_class(properties, main_attribute_class) {
         "cfg:DynamicList" => {
             bag.push((
                 "1",
@@ -3190,8 +3211,7 @@ fn native_root_property_bag(
             let attribute_ref = |name: &str| -> Result<String> {
                 // A bare number is the id of an attribute the form no longer
                 // has, as the exporter writes it.
-                let attribute_id = match properties
-                    .attributes
+                let attribute_id = match report_attributes
                     .iter()
                     .find(|attribute| attribute.name == name)
                 {
@@ -3316,6 +3336,47 @@ fn native_root_property_bag(
         }
     }
     Ok(bag)
+}
+
+fn native_implicit_dynamic_table_services(
+    table: &str,
+    table_id: &str,
+) -> Option<(String, Vec<String>)> {
+    use ibcmd_form_native as native;
+
+    let tooltip = native::format_implicit_extended_tooltip(table);
+    let payloads = [
+        native::format_search_string_addition_payload("0", None, true, "0"),
+        native::format_view_status_addition_payload(None, true, None)?,
+        native::format_search_control_addition_payload(true),
+    ];
+    let additions = ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS
+        .iter()
+        .zip(&payloads)
+        .enumerate()
+        .map(|(kind, ((_, suffix, _), payload))| {
+            let name = format!("{table}{suffix}");
+            let (menu, tip) = native::format_implicit_label_column_services(&name);
+            native::format_implicit_table_addition(&native::NativeTableAddition {
+                id: "0",
+                kind: kind as u8,
+                name: &name,
+                title: "{1,0}",
+                tooltip_title: "{1,0}",
+                visible: true,
+                enabled: true,
+                tooltip_representation: None,
+                payload,
+                context_menu: &menu,
+                extended_tooltip: &tip,
+                source_item: table_id,
+                children: "0",
+                group_horizontal_align: None,
+                display_importance: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((tooltip, additions))
 }
 
 /// One of the three `{5,…}` additions a table carries in its tail.
@@ -3500,6 +3561,14 @@ fn native_table_property_bag(
         || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
             .any(|name| item.scalars.contains_key(*name));
+    if item.row_filter_nil == Some(false) {
+        anyhow::bail!("unsupported RowFilter on table {}", item.name);
+    }
+    if item.top_level_parent_nil == Some(false)
+        || (item.top_level_parent_nil.is_some() && !dynamic_list)
+    {
+        anyhow::bail!("unsupported TopLevelParent on table {}", item.name);
+    }
     let choice_folders_entry = |value: &str| -> Result<String> {
         ibcmd_form_schema::table_choice_folders_and_items_bag_value(value)
             .ok_or_else(|| anyhow!("a table ChoiceFoldersAndItems value {value} is not measured"))
@@ -3537,9 +3606,14 @@ fn native_table_property_bag(
             choice_folders_entry(scalar("ChoiceFoldersAndItems").unwrap_or("Items"))?,
         ));
         bag.push(("9", flag("RestoreCurrentRow", false)));
-        bag.push(("10", "{\"U\"}".to_string()));
+        if item.top_level_parent_nil == Some(true) {
+            bag.push(("10", "{\"U\"}".to_string()));
+        }
         bag.push(("11", flag("ShowRoot", true)));
         bag.push(("12", flag("AllowRootChoice", false)));
+        if item.row_filter_nil == Some(true) {
+            bag.push(("13", "{\"U\"}".to_owned()));
+        }
         let update = match scalar("UpdateOnDataChange") {
             None | Some("Auto") => "0",
             Some("DontUpdate") => "1",
@@ -3599,7 +3673,7 @@ fn native_table_property_bag(
         if scalar("AllowRootChoice").is_some() {
             bag.push(("12", flag("AllowRootChoice", false)));
         }
-        if item.row_filter_present {
+        if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_string()));
         }
         bag.push(("19", "{\"S\",\"\"}".to_string()));
@@ -5213,473 +5287,6 @@ fn native_item_control_border(item: &FormXmlChildItem) -> Result<String> {
         })
 }
 
-/// The `{4,…}` picture reference an item's `<Picture>` stores.
-///
-/// Only a `CommonPicture` is written: its uuid is the configuration's own and
-/// `resolve_common_picture_uuid` reads it out of the source. A `StdPicture`
-/// names a uuid the platform owns and the source does not carry -- the two
-/// corpora hold 860 of them, agreeing on every name they share, which is a
-/// table worth measuring on its own rather than guessing here -- and a
-/// `<xr:Abs>` holds a base64 image. Both refuse.
-/// What a `StdPicture.<name>` stores in a picture reference.
-///
-/// The name is the platform's, not the configuration's, so no file of the
-/// source declares it and the value has to come from a table. Measured over
-/// both corpora; every name each corpus knows takes one value, and the two
-/// agree on every name they share.
-#[doc(hidden)]
-pub const STD_PICTURE_VALUES: &[(&str, &str)] = &[
-    (
-        "AccumulationRegister",
-        "{0,70f51581-87b6-41cb-a21b-c9dcdcc7fa93}",
-    ),
-    ("ActivateTask", "{0,093dd4ed-e03c-4fc6-a95a-01f51379cccf}"),
-    ("ActiveUsers", "{0,47f01799-7968-4f44-9acc-fe1bdde8beb2}"),
-    ("AddListItem", "{0,2a0c2238-cb59-4473-ada6-352b60f3c0a9}"),
-    (
-        "CollaborationSystemUser",
-        "{0,a722bc14-4edb-4eed-84b9-5d9b2b443e04}",
-    ),
-    (
-        "ExternalDataSourceFunction",
-        "{0,2954e819-f3fc-40de-9769-292efce9a355}",
-    ),
-    ("ShowPassword", "{0,97f87955-b88a-4225-a0d8-03af981ecd86}"),
-    ("AddToFavorites", "{0,1001ae3e-9289-4303-9699-3c0c17e20e61}"),
-    (
-        "AppearanceBoxesFilled",
-        "{0,ba592483-bc90-4e26-ba4d-2126359c6529}",
-    ),
-    (
-        "AppearanceCheckBox",
-        "{0,7a9cd2fd-6372-4342-9a9e-3ebbd754fd83}",
-    ),
-    (
-        "AppearanceCheckIcon",
-        "{0,85998f14-805b-4e2b-ba19-9d79b0464042}",
-    ),
-    (
-        "AppearanceCircleEmpty",
-        "{0,2721abfb-fbff-4a3a-98ac-b7c9eb29cd85}",
-    ),
-    (
-        "AppearanceFlagRed",
-        "{0,b0dd988f-2d9f-4364-b1f4-a4d5f45ffb78}",
-    ),
-    (
-        "AppearanceStarFilled",
-        "{0,3689585c-a3e2-45d0-a302-caeb31b78835}",
-    ),
-    (
-        "AppearanceCircleFilled",
-        "{0,788667db-61c9-45f3-9c4f-5f660ecdf3e1}",
-    ),
-    (
-        "AppearanceCircleGreen",
-        "{0,71cbcb5c-f3f0-4ffd-a4d0-19b802b5ed6b}",
-    ),
-    (
-        "AppearanceCircleOneFourthFilled",
-        "{0,fc058833-e57f-4f93-ba7a-803992a65c3e}",
-    ),
-    (
-        "AppearanceCircleRed",
-        "{0,c1a61df2-f280-49d0-a8b3-7e5fc6f56ff7}",
-    ),
-    (
-        "AppearanceCircleYellow",
-        "{0,8d7e5026-9c1c-4542-bec0-2b729c84e139}",
-    ),
-    (
-        "AppearanceCross",
-        "{0,b2202798-23e0-4165-9982-24878f432488}",
-    ),
-    (
-        "AppearanceCrossIcon",
-        "{0,9ef73565-2250-4a35-9fb3-470bd19ca9ca}",
-    ),
-    (
-        "AppearanceDownArrowGray",
-        "{0,e3b29b1d-4694-4f56-8d55-922f83afed7a}",
-    ),
-    (
-        "AppearanceDownInclineArrowGray",
-        "{0,a30ab2ef-6076-457d-9293-44edc7c6767e}",
-    ),
-    (
-        "AppearanceExclamationMark",
-        "{0,501b8c1d-8062-408e-bde8-b6549324713e}",
-    ),
-    (
-        "AppearanceExclamationMarkIcon",
-        "{0,b39aa431-a32f-4447-984a-45606474c82d}",
-    ),
-    (
-        "AppearanceRightArrowGray",
-        "{0,20b82e97-5fcc-4c68-8e0d-d01060847520}",
-    ),
-    (
-        "AppearanceUpArrowGreen",
-        "{0,87d032df-0956-47e9-bead-4e15330f1983}",
-    ),
-    (
-        "AppearanceUpInclineArrowGray",
-        "{0,92e24ce1-3917-4ee4-bbde-adce48b6c96b}",
-    ),
-    ("Attach", "{0,f6e88116-03d8-4400-9d88-791895d7031a}"),
-    ("Attribute", "{0,0c1f7756-6143-4903-a94c-8f22c85e44de}"),
-    ("Back", "{0,3c904ff7-1195-4a7c-9a38-7b1f6ca49cce}"),
-    (
-        "BusinessProcess",
-        "{0,509c4a7f-6406-4388-bb8c-bc81fb5131aa}",
-    ),
-    (
-        "BusinessProcessStart",
-        "{0,9fecbaff-2a05-4da6-9ef1-807e754b928d}",
-    ),
-    (
-        "CalculationRegister",
-        "{0,f3b8f300-5a54-4eea-8136-5798413a479c}",
-    ),
-    ("Calculator", "{0,fada8a16-8b14-4151-87a9-775099f37832}"),
-    ("Calendar", "{0,97c5a6d5-47ed-43f9-8c8c-10e9903c23d2}"),
-    ("CancelSearch", "{0,9e808d29-787b-4825-863a-13c6844ce91d}"),
-    ("Catalog", "{0,069b8324-7c51-4c73-a6a8-c06d4fc383b5}"),
-    ("Change", "{0,97b2cc97-d5c6-45fb-9824-9d6d73db21fe}"),
-    ("Chart", "{0,f3c1376a-d2ee-46c4-9e44-aa2f7dae31c4}"),
-    (
-        "ChartOfAccounts",
-        "{0,ccb3d8f7-6da2-4c65-aba6-17b2ffbba78c}",
-    ),
-    ("CheckAll", "{-10}"),
-    ("CheckSyntax", "{0,dcd23a32-5c7c-43f2-9021-80d98128556f}"),
-    ("ChooseFromList", "{0,7168f070-087c-448e-ae3a-6740f424076a}"),
-    ("ChooseValue", "{0,2f130057-bb2a-4e22-bba5-e108fac26940}"),
-    ("Clear", "{-200}"),
-    ("ClearFilter", "{0,479470e0-ea0f-4266-8549-e2b1e8c06534}"),
-    ("CloneListItem", "{0,448d6f55-d885-496c-870d-d1bd78374745}"),
-    ("CloneObject", "{0,f6532868-30b9-44ab-803c-78f0f0b06b02}"),
-    ("Close", "{0,1377931c-5744-4948-bade-cb35117b5f63}"),
-    ("CollapseAll", "{0,27ee3053-952c-49e5-8261-9215098e0e9c}"),
-    ("Constant", "{0,e93f538e-dfaf-4a91-a9b6-c053555bcf60}"),
-    ("CreateFolder", "{0,4ab0e87f-7d9b-4aa8-ac4b-680a78522da8}"),
-    (
-        "CreateInitialImage",
-        "{0,4d2570b5-205f-413c-b4cc-b2097f61684f}",
-    ),
-    ("CreateListItem", "{0,977e831a-0e73-4d60-af51-091a6fa8612e}"),
-    ("Credit", "{0,55bc1099-a7df-4d0a-b332-a45f0473b368}"),
-    ("CustomizeForm", "{0,6511326b-20c3-4bf8-8503-c2c2c9072c6c}"),
-    ("CustomizeList", "{0,f04794cb-c198-4172-86c3-649386013c85}"),
-    (
-        "DataCompositionConditionalAppearance",
-        "{0,984b0a3e-daa2-4a9e-b75c-1f230a6e592a}",
-    ),
-    (
-        "DataCompositionDataParameters",
-        "{0,a075c3ef-bc4e-4c96-bdad-2245ec09c28e}",
-    ),
-    (
-        "DataCompositionFilter",
-        "{0,d90a7482-9a1d-4d3d-ae96-6db440214d96}",
-    ),
-    (
-        "DataCompositionFilterDisabled",
-        "{0,d35bd799-1cc3-44d1-8ae3-09755a09d44b}",
-    ),
-    (
-        "DataCompositionGroupFields",
-        "{0,ad8cb448-a6bb-43b4-886a-7d6a8367eef2}",
-    ),
-    (
-        "DataCompositionNewChart",
-        "{0,732f9dd3-5baf-47ff-af7b-edfe16dac2a1}",
-    ),
-    (
-        "DataCompositionNewGroup",
-        "{0,77180b5e-8faa-4712-a788-e9f8903e3419}",
-    ),
-    (
-        "DataCompositionNewNestedScheme",
-        "{0,8ac19694-383a-457a-b050-0a3ee937f5f3}",
-    ),
-    (
-        "DataCompositionNewTable",
-        "{0,6c2759b1-2b63-4fa5-8d13-75786c7e1e89}",
-    ),
-    (
-        "DataCompositionOrder",
-        "{0,efda7350-6cd7-4416-b188-f5ca9baf66c2}",
-    ),
-    (
-        "DataCompositionOutputParameters",
-        "{0,ee7c4a5b-2d9b-4087-ae3e-947792085f09}",
-    ),
-    (
-        "DataCompositionSelection",
-        "{0,2c732bfa-f734-48bc-a18b-7554db8a3888}",
-    ),
-    (
-        "DataCompositionSettingsWizard",
-        "{0,affb1617-24bc-4170-9c84-0902cc3ef206}",
-    ),
-    (
-        "DataCompositionStandardSettings",
-        "{0,251aaa98-0127-44c3-a163-6f5ab4367ee2}",
-    ),
-    (
-        "DataCompositionUserFields",
-        "{0,b68eb29c-2372-46e1-b84e-13843899ccf6}",
-    ),
-    ("DataProcessor", "{0,a6cbfd77-fcf0-40f4-a8de-ee0d3e580fe6}"),
-    ("DataSearch", "{0,35bc8caa-f7ce-4158-87da-d9bf785afa39}"),
-    ("Debit", "{0,196622f7-0941-435b-992b-722f3082adf4}"),
-    ("DebitCredit", "{0,ed067d76-b144-4d00-bb36-d1833dd1350c}"),
-    ("Delete", "{0,08a45a70-c221-4339-b3b1-9f11cb22147d}"),
-    ("DeleteDirectly", "{0,60643198-e4b2-4c39-9de1-53cca3fff382}"),
-    ("DeleteListItem", "{0,167a160b-fa48-4337-87ab-7e0fe95c4b5a}"),
-    ("Dendrogram", "{0,4bf9fbb5-53c5-4b09-bab2-d69bbfab945b}"),
-    (
-        "DialogExclamation",
-        "{0,5289d9a4-b012-4d54-9bce-50473fe29b57}",
-    ),
-    (
-        "DialogInformation",
-        "{0,8bdf1079-8fad-4d21-ad7f-4b2e4ecdce3d}",
-    ),
-    ("DialogQuestion", "{0,ef27ae9e-7040-4374-b93c-0d276de2ea23}"),
-    ("DialogStop", "{0,83db1f8a-41bd-4016-bdb2-a28e3a8d6dcc}"),
-    ("Dimension", "{0,c78c9f3d-e92c-4f38-bb72-d8bd7fa5dbe3}"),
-    ("Document", "{0,894afc03-9904-465d-b671-f555ffb9b21c}"),
-    (
-        "DocumentJournal",
-        "{0,e51185a4-d915-45b8-b201-1c46cc2d8104}",
-    ),
-    ("EditInDialog", "{0,021c20a0-071b-4a60-8e44-12487adde0c8}"),
-    ("EndEdit", "{0,ed0bec43-4633-416c-8c08-0384ca444e32}"),
-    ("EventLog", "{0,723765ab-0b92-4745-a621-1ba0f77c92c9}"),
-    ("EventLogByUser", "{0,4fddea39-5129-4b4c-83fe-4e443cd61940}"),
-    ("ExchangePlan", "{0,544fdbe8-5956-4512-bc62-93b4c022d291}"),
-    ("ExecuteTask", "{0,003024ed-fa25-42ac-9f53-f5014e383801}"),
-    ("ExpandAll", "{0,fb7e9fb5-110b-41cb-adc6-753969ae1c81}"),
-    (
-        "ExternalDataSourceCube",
-        "{0,fad46a2b-2e56-47cc-b90c-3c2d4b061937}",
-    ),
-    (
-        "ExternalDataSourceTable",
-        "{0,5b612c21-e223-4997-9e61-86f7a67ec945}",
-    ),
-    ("Favorites", "{0,c38cc4cf-111d-4bc8-8dcb-4464e2ddfb25}"),
-    ("FilterAndSort", "{0,73af51dd-6cda-48be-a093-5a7161c60c77}"),
-    (
-        "FilterByCurrentValue",
-        "{0,b1406535-6cc2-4410-95ea-753556e8460f}",
-    ),
-    ("FilterByType", "{0,0bac63da-5b4e-48af-b593-7c5d29663e83}"),
-    (
-        "FilterCriterion",
-        "{0,2ef82795-06fe-4365-bd0c-44b486264620}",
-    ),
-    ("Find", "{0,ffab30f1-da11-44b5-b34c-24da22badcf4}"),
-    ("FindInList", "{0,c7cdd3c0-3879-436a-b145-5e2615e9b3e1}"),
-    ("FindInTree", "{0,38bbcebe-e456-461b-8457-07c9a72344a3}"),
-    ("FindNext", "{0,05612131-3e11-49c0-9592-07e6d9318ef7}"),
-    ("FindPrevious", "{0,e3b38083-0191-4a10-8f5b-51571f2419b4}"),
-    ("FixTable", "{0,5182f57f-e834-4d11-9c9f-4aedc002b6e9}"),
-    ("Form", "{0,fc34a694-e99b-4d1c-a526-63f5571bdb09}"),
-    ("FormHelp", "{0,b7c81c62-d6ad-4eae-9cea-0e203182db67}"),
-    ("Forward", "{0,f874b0cc-db1d-4577-8c77-d4ba206eb05d}"),
-    (
-        "FunctionMenuCommand",
-        "{0,dfcd2d21-24ea-4b27-ab9a-6bf754577536}",
-    ),
-    ("GanttChart", "{0,fa67cb81-8d56-4534-90bd-b62fb0dbf5f0}"),
-    ("GenerateReport", "{0,0ce78048-0196-4f80-a781-9829cdb7f43e}"),
-    (
-        "GeographicalSchema",
-        "{0,a9152be7-62cf-4523-be34-a23f018f497e}",
-    ),
-    ("GetURL", "{0,1a4342a5-fa06-4556-8a85-e8738fc25821}"),
-    ("GoBack", "{0,892196a9-c94f-4e50-8224-3c0cea4ea6b8}"),
-    ("GoForward", "{0,7562cef7-0e57-4f63-a754-b61128a4f3ae}"),
-    ("GoToBegin", "{0,85cc7dd0-44fc-41aa-967f-f52f202ee2e6}"),
-    ("GoToEnd", "{0,14b24498-e49c-4713-be64-75101d0abfb9}"),
-    (
-        "GotoExternalURL",
-        "{0,31bf709f-3b50-4137-9b51-ebc7fb802a7c}",
-    ),
-    (
-        "GraphicalSchema",
-        "{0,e96de06b-fa83-48cf-b033-190a249855c9}",
-    ),
-    (
-        "GroupConversation",
-        "{0,2a7e58e2-a6c5-4387-a459-5249c441947a}",
-    ),
-    ("Help", "{0,6ecee038-9722-4d80-bb91-7ee7046ec4c7}"),
-    ("History", "{0,c283cd1c-3187-451d-8ef2-7df55daeef06}"),
-    ("Information", "{0,4b54770b-d069-4c0e-9b17-5cc2a01134d9}"),
-    (
-        "InformationRegister",
-        "{0,5b87ad1b-d8cc-43c1-b5c4-dc43613c518c}",
-    ),
-    ("InputFieldCalculator", "{-6}"),
-    ("InputFieldCalendar", "{-5}"),
-    ("InputFieldChooseType", "{-14}"),
-    (
-        "SetListItemDeletionMark",
-        "{0,4bf588d5-b8d8-47fd-8f41-eb9b668981ce}",
-    ),
-    ("InputFieldClear", "{-2}"),
-    ("InputFieldOpen", "{-7}"),
-    ("InputFieldSelect", "{-1}"),
-    ("InputOnBasis", "{0,01ec9d9a-7497-4d88-b93f-066c633a4866}"),
-    ("LevelDown", "{0,01743054-d102-4e7c-bf15-5ed7fd84441b}"),
-    ("LevelUp", "{0,cb34c423-3d6a-4202-a809-3b3f45fb14ab}"),
-    ("ListSettings", "{0,31b93f03-0ba2-4631-a171-0d3a3d2ecc48}"),
-    ("ListViewMode", "{0,549a2c45-4fce-493f-94ee-9a3a4f426551}"),
-    (
-        "ListViewModeHierarchicalList",
-        "{0,3d4ad3b1-17de-4cf1-a2e4-0c2c83a5b5c2}",
-    ),
-    (
-        "ListViewModeList",
-        "{0,c757209d-a87f-4410-b1a3-76000178f1f0}",
-    ),
-    (
-        "ListViewModeTree",
-        "{0,da9ac044-0ff7-4bcf-a441-3187bd1d951f}",
-    ),
-    (
-        "LoadReportSettings",
-        "{0,283ecabd-aaed-41d1-ad46-6cca91c29120}",
-    ),
-    ("MarkToDelete", "{0,18492a87-2fe4-44af-b218-304897fed020}"),
-    ("Message", "{0,78da2c47-172f-4d57-ab52-a06e40548136}"),
-    ("MoveDown", "{-4}"),
-    ("MoveItem", "{0,37e91e77-93ce-4c3b-8d30-a9d8cfd3d3b0}"),
-    ("MoveLeft", "{-8}"),
-    ("MoveRight", "{-9}"),
-    ("MoveUp", "{-3}"),
-    ("NestedTable", "{0,52b637e5-f95f-4c70-9a72-2a4b5a9df449}"),
-    ("NewWindow", "{0,eb47324b-85f9-4172-9315-bba8015d9970}"),
-    ("Next", "{0,9cf611dc-2370-4357-910d-a2b49c7a1ec6}"),
-    ("Notifications", "{0,928075d1-b90b-416c-b0b2-c3104cf084aa}"),
-    ("Notify", "{0,d66b6f73-53b8-49b9-8efc-33c54aa06e3f}"),
-    ("OpenFile", "{0,785362cb-3756-48ed-87d2-292ded17054a}"),
-    ("OutputList", "{0,c2e2d966-5b7f-4699-903b-28a6f50d5471}"),
-    ("Parameters", "{0,835db646-1531-494b-b7c1-3239b0080bcb}"),
-    ("Picture", "{0,64837726-d2a2-4682-a788-737423e80013}"),
-    ("Post", "{0,20ebc47b-f4d9-439c-acd3-fdc624fbac2a}"),
-    ("Previous", "{0,584b470d-ba34-4b25-9620-8de4066ffeaa}"),
-    ("Print", "{-13}"),
-    (
-        "PrintImmediately",
-        "{0,0abdab67-5c90-4296-8168-239d22024d11}",
-    ),
-    ("Properties", "{0,b4c7ab2c-bcda-4468-a28f-5fee93838c4e}"),
-    ("QueryWizard", "{0,1f046bc2-d6c5-46a3-a459-b2c0508f86fb}"),
-    (
-        "QueryWizardCreateTempTableDropQuery",
-        "{0,7df3febb-2640-41b7-ad8b-7a23b7ad4aec}",
-    ),
-    (
-        "QueryWizardReplaceTable",
-        "{0,a9481ba4-dc85-4112-9c50-f9f340a61298}",
-    ),
-    (
-        "QueryWizardTableParameters",
-        "{0,fe740df0-d828-4241-a12f-7414e12302e8}",
-    ),
-    (
-        "QueryWizardTempTable",
-        "{0,64ca52ee-f1a3-468f-8055-311935077515}",
-    ),
-    ("ReadChanges", "{0,83c8f18d-8701-41f3-bef4-53f88adbb868}"),
-    ("Refresh", "{0,fc4f29e0-d168-4fe0-8e64-e982fabf2595}"),
-    ("Replace", "{0,6cb69e7f-fe19-4f64-bfb5-1a4fad6c2ef9}"),
-    ("Report", "{0,db817ee1-fd28-4e7f-bb4a-53686b2b153c}"),
-    ("ReportSettings", "{0,942e0303-a3ec-4fe8-887c-5aea8516d424}"),
-    ("Reread", "{0,8f29e0e2-d5e6-41e8-a34d-9a0288156322}"),
-    ("Resource", "{0,d6eefec0-792a-4720-8933-e2a57f9e312c}"),
-    ("RestoreValues", "{0,a7707ed1-39b0-418f-974d-4d500d27a9c6}"),
-    (
-        "RotateClockwise",
-        "{0,c7f70aa3-b944-4efe-97e3-0fa3bda3cd88}",
-    ),
-    (
-        "RotateCounterclockwise",
-        "{0,a43fcd1b-ad8d-4318-9d55-fd1ba086e65b}",
-    ),
-    ("SaveFile", "{0,818ab7d0-4654-4542-bd5e-fd9d1352b5a1}"),
-    (
-        "SaveReportSettings",
-        "{0,b5a0aaba-3a83-4a71-b6f9-24aae1574681}",
-    ),
-    ("SaveValues", "{0,23f940bf-7381-4c2b-85a1-e541ed428042}"),
-    ("ScheduledJob", "{0,1970a480-9b38-405e-9d9e-8209f3fad5f1}"),
-    ("ScheduledJobs", "{0,6206a729-16e5-4e32-b53c-122de4e30c8d}"),
-    ("SearchControl", "{0,fc6a06a8-1308-4385-b1b2-9d302d2054ed}"),
-    ("Select", "{-100}"),
-    ("SendMessage", "{0,be23a908-fe1b-44df-be94-d0f6e8353abe}"),
-    (
-        "SetDateInterval",
-        "{0,58174855-39be-462e-8723-cb2d95182146}",
-    ),
-    ("SetTime", "{0,55ef0776-5ee4-4daf-9a9b-70d63643ab8d}"),
-    ("Setting", "{0,caf2e58b-ca3d-4b63-82c9-f21f1c9bc9eb}"),
-    (
-        "SettingsStorage",
-        "{0,6b909f65-95a4-4697-8ca0-c8f331227b9a}",
-    ),
-    ("ShowData", "{0,a064544f-6037-48ca-b19f-8ad63e43af23}"),
-    ("ShowInList", "{0,9c96aa25-d656-4b3d-ab3e-81d9718da238}"),
-    ("Sort", "{0,a594c8a1-7218-420a-860f-7b493c5e65c4}"),
-    ("SortListAsc", "{0,91022b99-b610-48ad-954e-a297848081ce}"),
-    ("SortListDesc", "{0,1fa32fdb-a180-418f-a6eb-db7516b7a30b}"),
-    (
-        "SpreadsheetDeleteComment",
-        "{0,7c75b1df-1fdc-471f-aae6-6b7870318cd4}",
-    ),
-    (
-        "SpreadsheetInsertComment",
-        "{0,03665ff1-3a05-41d1-96d3-04bda2d8ede3}",
-    ),
-    (
-        "SpreadsheetInsertPageBreak",
-        "{0,26518e18-e364-475a-8026-e41134658b2a}",
-    ),
-    (
-        "SpreadsheetReadOnly",
-        "{0,2846af8d-af84-47e3-82b9-01b01f960426}",
-    ),
-    (
-        "SpreadsheetShowGroups",
-        "{0,702a9e16-0bb6-4efb-af11-10faf1e6ee87}",
-    ),
-    (
-        "SpreadsheetShowHeaders",
-        "{0,46598f81-5f95-4485-9b33-bfe4fd1276d0}",
-    ),
-    ("Stop", "{0,1cd7b762-ec6a-4e92-ac9a-1832be228ec3}"),
-    ("SwitchActivity", "{0,6e3687cf-a8d1-446a-833a-bfaf38516353}"),
-    ("SyncContents", "{0,3bdc16c8-6a96-4467-9442-a8e4804b3fa2}"),
-    ("Task", "{0,37cf7cc0-abad-4385-b597-6fd2d8dc085a}"),
-    ("UncheckAll", "{-11}"),
-    ("UndoPosting", "{0,8ca4ea33-603d-4992-8a41-c7924b5bd40b}"),
-    ("User", "{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f}"),
-    (
-        "UserWithAuthentication",
-        "{0,75a40cc4-c719-4c3f-91ea-fc5787bc34ca}",
-    ),
-    ("Write", "{0,894cf65b-4109-4533-a1d7-c87b1fcc80a3}"),
-    ("WriteAndClose", "{0,e6fc55a0-3d58-4b15-bdd3-717453929598}"),
-    ("WriteChanges", "{0,f62488ee-f90c-47f7-929d-f42ec11a1e63}"),
-    ("ZoomIn", "{-16}"),
-    ("ZoomOut", "{-15}"),
-];
-
 /// A `formatted="true"` title as the record's member 7 holds it: the markup
 /// resolved away, the two escapes unescaped and nothing else touched.
 ///
@@ -5756,6 +5363,13 @@ fn native_decoration_titles(item: &FormXmlChildItem) -> Result<(String, String)>
     ))
 }
 
+/// The `{4,…}` picture reference an item's `<Picture>` stores.
+///
+/// A `CommonPicture` carries the configuration's own uuid, which
+/// `resolve_common_picture_uuid` reads out of the source; a `StdPicture` names
+/// a platform picture the source does not carry, so its uuid comes from the
+/// shared table (`ibcmd_1c_vocab::standard_picture_uuid`); a `<xr:Abs>` names
+/// a file beside the form and is read into the inline picture.
 fn native_item_picture(
     item: &FormXmlChildItem,
     source: Option<&dyn MetadataSource>,
@@ -5854,13 +5468,15 @@ fn native_picture_of(
     if let Some(name) = reference.strip_prefix("StdPicture.") {
         // The platform's own pictures the exporter names by uuid (including
         // 8.5's), stored `{0,<uuid>}` like every uuid entry of the table.
-        let value = STD_PICTURE_VALUES
-            .iter()
-            .find_map(|(candidate, value)| (*candidate == name).then(|| (*value).to_owned()))
-            .or_else(|| {
-                ibcmd_1c_vocab::standard_picture_uuid(reference).map(|uuid| format!("{{0,{uuid}}}"))
-            })
-            .ok_or_else(|| anyhow!("no measured value for StdPicture.{name}"))?;
+        // A coded picture is `{-N}`, a uuid-stored one `{0,<uuid>}`; no name
+        // belongs to both spaces.
+        let value = if let Some(code) = ibcmd_1c_vocab::picture_code(name) {
+            format!("{{{code}}}")
+        } else {
+            ibcmd_1c_vocab::standard_picture_uuid(reference)
+                .map(|uuid| format!("{{0,{uuid}}}"))
+                .ok_or_else(|| anyhow!("no measured value for StdPicture.{name}"))?
+        };
         return Ok(native::format_native_std_picture(
             &value,
             picture.load_transparent.as_deref().map(str::trim) != Some("false"),
@@ -6124,6 +5740,9 @@ pub fn native_rights(
 /// uuid where the skeleton has member 40's 0. The language record's third
 /// member is what a load from XML writes, 1. Anything else refuses.
 fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<String> {
+    use ibcmd_form_schema::EmbeddedSpreadsheetLanguage;
+    use ibcmd_form_schema::embedded_spreadsheet::{LANGUAGE_SETTINGS, NIL_UUID, VALUE_TYPE_UUID};
+
     if let Some(record) = embedded_spreadsheet::with_text_cells(form_text, attribute)? {
         return Ok(record);
     }
@@ -6172,8 +5791,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         let to = body[from..].find(&close)? + from;
         Some(body[from..to].to_string())
     };
-    let mut ru = false;
-    let mut empty_languages = false;
+    let mut language = None;
     let mut columns = 0u32;
     let mut rows_seen = false;
     let mut template = "0";
@@ -6181,21 +5799,19 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     let mut height = 0u32;
     let mut vg_rows = 0u32;
     let mut width = None::<u32>;
+    let mut protection = None;
     let mut merges = Vec::new();
     let mut names = Vec::new();
     for (name, attributes, body) in elements {
         match name {
-            "languageSettings"
-                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
-                    == Some(true) =>
-            {
-                ru = true
-            }
-            "languageSettings"
-                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
-                    == Some(false) =>
-            {
-                empty_languages = true;
+            LANGUAGE_SETTINGS => {
+                if language.is_some() {
+                    return Err(refuse());
+                }
+                language = Some(
+                    ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
+                        .ok_or_else(refuse)?,
+                );
             }
             "columns" => {
                 columns = number(&child(body, "size").ok_or_else(refuse)?)?;
@@ -6221,11 +5837,9 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
                     .map(|value| number(&value))
                     .transpose()?
                     .unwrap_or(0);
-                merges.push(format!(
-                    "{{{column},{row},{},{},0}}",
-                    column + across,
-                    row + down
-                ));
+                let end_column = column.checked_add(across).ok_or_else(refuse)?;
+                let end_row = row.checked_add(down).ok_or_else(refuse)?;
+                merges.push(format!("{{{column},{row},{end_column},{end_row},0}}"));
             }
             "namedItem" if attributes.contains("NamedItemCells") => {
                 let item_name = child(body, "name").ok_or_else(refuse)?;
@@ -6236,7 +5850,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
                 let value =
                     |name: &str| -> Result<u32> { number(&child(&area, name).ok_or_else(refuse)?) };
                 names.push(format!(
-                    "{},{{1,{{3,{},{},{},{},00000000-0000-0000-0000-000000000000}},0}}",
+                    "{},{{1,{{3,{},{},{},{},{NIL_UUID}}},0}}",
                     format_1c_string(&item_name),
                     value("beginColumn")?,
                     value("beginRow")?,
@@ -6246,10 +5860,16 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
             }
             "format" => {
                 let text = child(body, "width").ok_or_else(refuse)?;
-                if body != format!("<width>{text}</width>") {
+                let width_xml = format!("<width>{text}</width>");
+                protection = match body.strip_prefix(&width_xml).ok_or_else(refuse)? {
+                    "" => None,
+                    "<protection>false</protection>" => Some(false),
+                    "<protection>true</protection>" => Some(true),
+                    _ => return Err(refuse()),
+                };
+                if width.replace(number(&text)?).is_some() {
                     return Err(refuse());
                 }
-                width = Some(number(&text)?);
             }
             _ => return Err(refuse()),
         }
@@ -6258,20 +5878,12 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         return Err(refuse());
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
-    let language_tail = if filled { 1 } else { 0 };
-    let language = if empty_languages {
-        "{\"\",\"\",0,0,0}".to_string()
-    } else if ru {
-        format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{language_tail}}}")
-    } else {
-        format!(
-            "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{language_tail}}}"
-        )
-    };
-    let format = match width {
-        Some(width) => format!("{{128,{width}}}"),
-        None => "{0}".to_string(),
-    };
+    let english = matches!(language, Some(EmbeddedSpreadsheetLanguage::English { .. }));
+    let language = language
+        .unwrap_or(EmbeddedSpreadsheetLanguage::PlatformDefault)
+        .stored_record(filled);
+    let format =
+        ibcmd_form_schema::embedded_spreadsheet::text_format(None, width, false, protection);
     let merges = if merges.is_empty() {
         "{0}".to_string()
     } else {
@@ -6282,20 +5894,24 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     } else {
         format!("{{{},{}}}", names.len(), names.join(","))
     };
-    let member_40 = if filled {
-        "1,00000000-0000-0000-0000-000000000000"
+    let member_40 = if filled && !english {
+        format!("1,{NIL_UUID}")
     } else {
-        "0"
+        "0".into()
     };
-    Ok(format!(
-        "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,{language},{format},{{0}},0,\
+    let record = format!(
+        "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{language},{format},{{0}},0,\
          {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{template},2,1,0,0,0,\
-         {{{columns},0,00000000-0000-0000-0000-000000000000,0}},{height},0,0,0,0,0,0,0,0,{merges},{{0}},{{0}},{names},\"\",\
+         {{{columns},0,{NIL_UUID},0}},{height},0,0,0,0,0,0,0,0,{merges},{{0}},{{0}},{names},\"\",\
          {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
-         11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000}},0,0,0,0,{member_40},0,0,1,0,\
+         11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,{NIL_UUID}}},0,0,0,0,{member_40},0,0,1,0,\
          1,0,0,0,0,0,2,{{3,3,{{-1}}}},{{3,3,{{-3}}}},0,0,0,\"\",0,\
          {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
-    ))
+    );
+    if english || protection.is_some() {
+        embedded_spreadsheet::validate_cell_free_record(form_text, attribute, &record)?;
+    }
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -6792,7 +6408,7 @@ fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
 ///
 /// The rule of `findings/conditional-appearance.md`: the subtree renamed to
 /// `conditionalAppearance`, `dcsset:` dropped from element names and
-/// `xsi:type` values, one tab removed from every line, CRLF, and a
+/// `xsi:type` values, indentation relative to the subtree, CRLF, and a
 /// `style:<Name>` the configuration declares rewritten to `0:<its uuid>`;
 /// wrapped in the fixed ten-namespace `<Settings>` header.
 fn native_conditional_appearance_settings(
@@ -6812,6 +6428,9 @@ fn native_conditional_appearance_settings(
         "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ",
         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
     );
+    let indent = subtree.rsplit('\n').next().unwrap_or_default();
+    let nesting = indent.bytes().take_while(|byte| *byte == b'\t').count();
+    let remove_indent = "\t".repeat(nesting.saturating_sub(1));
     let mut lines = Vec::new();
     for (index, line) in subtree.replace("\r\n", "\n").split('\n').enumerate() {
         // The first line starts at its tag; every other one sits one level
@@ -6819,7 +6438,7 @@ fn native_conditional_appearance_settings(
         let line = if index == 0 {
             format!("\t{line}")
         } else {
-            line.strip_prefix('\t')
+            line.strip_prefix(&remove_indent)
                 .ok_or_else(|| anyhow!("a conditional appearance line is not indented"))?
                 .to_string()
         };
@@ -6867,9 +6486,65 @@ fn native_conditional_appearance_settings(
     ))
 }
 
+/// A layout without attribute descriptors cannot resolve filter field types.
+fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
+    let mut reader = quick_xml::Reader::from_str(subtree);
+    let mut filter_depth = 0usize;
+    let mut fields = Vec::new();
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(element) if element.name().as_ref() == b"dcsset:filter" => {
+                filter_depth += 1;
+            }
+            Event::End(element) if element.name().as_ref() == b"dcsset:filter" => {
+                filter_depth -= 1;
+            }
+            Event::Start(element)
+                if filter_depth != 0
+                    && matches!(element.name().as_ref(), b"dcsset:left" | b"dcsset:right")
+                    && element
+                        .try_get_attribute("xsi:type")?
+                        .is_some_and(|attribute| attribute.value.as_ref() == b"dcscor:Field") =>
+            {
+                let value = reader.read_text(element.name())?;
+                let field = quick_xml::escape::unescape(&value)?.trim().to_owned();
+                if !field.is_empty() && !fields.contains(&field) {
+                    fields.push(field);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut bindings = fields.len().to_string();
+    for field in fields {
+        bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(&field)));
+    }
+    Ok(bindings)
+}
+
 fn format_native_form_body(
     form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
+    module_text: &str,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<String> {
+    format_native_form_body_with_bindings(
+        form_text,
+        properties,
+        properties,
+        module_text,
+        source,
+        items_root,
+    )
+}
+
+fn format_native_form_body_with_bindings(
+    form_text: Option<&str>,
+    properties: &FormXmlBodyProperties,
+    bindings: &FormXmlBodyProperties,
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
@@ -6951,24 +6626,45 @@ fn format_native_form_body(
     // the item and table sites already pass. With a literal empty class here the
     // lookup fell through to the class-open rows, which hold neither name, and
     // every form naming one was refused.
-    let events = ibcmd_form_native::format_native_events(
-        "Form",
-        &form_main_attribute_class(properties),
-        &events,
-    )
-    .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
+    let declared_class = form_main_attribute_class(bindings);
+    let events = ibcmd_form_native::format_native_events("Form", &declared_class, &events)
+        .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
 
+    let command_class = effective_form_attribute_class(properties, &declared_class);
     let command_set = format_form_command_set(
         &properties.command_set_excluded_commands,
-        &form_main_attribute_class(properties),
-        form_main_table_kind(properties).as_deref(),
+        command_class,
+        form_main_table_kind(bindings).as_deref(),
     )?;
     let dynamic_lists = native_dynamic_list_field_maps(properties)?;
-    let data_paths = NativeDataPaths {
-        form: native_data_path_form(properties, &dynamic_lists),
-        source,
+    let inherited_dynamic_lists;
+    let binding_lists = if std::ptr::eq(properties, bindings) {
+        &dynamic_lists
+    } else {
+        inherited_dynamic_lists = native_dynamic_list_field_maps(bindings)?;
+        &inherited_dynamic_lists
     };
-    let command_ids = properties
+    let data_paths = NativeDataPaths {
+        form: native_data_path_form(bindings, binding_lists),
+        source,
+        implicit_label_columns: properties
+            .child_items
+            .iter()
+            .flat_map(|container| {
+                container
+                    .child_items
+                    .iter()
+                    .filter(|item| {
+                        ibcmd_schema::form_source_defaults::is_implicit_label_column(
+                            &container.tag,
+                            &item.tag,
+                        )
+                    })
+                    .map(|item| (item.id.as_str(), item.name.as_str()))
+            })
+            .collect(),
+    };
+    let command_ids = bindings
         .commands
         .iter()
         .map(|command| (command.name.clone(), command.id.clone()))
@@ -6977,11 +6673,11 @@ fn format_native_form_body(
     // target, and the class of the form's main attribute, which tells two
     // uuids of the same command name apart.
     let mut items = BTreeMap::new();
-    let mut stack = properties
+    let mut stack = bindings
         .child_items
         .iter()
         .chain(
-            properties
+            bindings
                 .auto_command_bar
                 .iter()
                 .flat_map(|bar| bar.child_items.iter()),
@@ -6992,10 +6688,11 @@ fn format_native_form_body(
         // `<list>.SettingsComposer.Settings.Filter` is a plain table (its
         // `Delete` stores the plain `8d772f97-…`), and so is a column.
         let list = item.data_path.as_deref().map(str::trim).and_then(|path| {
-            properties.attributes.iter().find(|attribute| {
+            bindings.attributes.iter().find(|attribute| {
                 attribute.name == path
                     && attribute.types.len() == 1
-                    && attribute.types[0].trim() == "cfg:DynamicList"
+                    && attribute.types[0].trim()
+                        == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE
             })
         });
         let main_table_kind = list
@@ -7014,15 +6711,16 @@ fn format_native_form_body(
         );
         stack.extend(item.child_items.iter());
     }
-    let main_attribute_class = form_main_attribute_class(properties);
+    let main_attribute_class = declared_class;
     // The form's own standard commands ask for its list's main table too.
     items.insert(
         String::new(),
         NativeItemTarget {
             tag: "Form".to_string(),
             id: "0".to_string(),
-            dynamic_list: main_attribute_class == "cfg:DynamicList",
-            main_table_kind: form_main_table_kind(properties),
+            dynamic_list: main_attribute_class
+                == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
+            main_table_kind: form_main_table_kind(bindings),
             data_path: None,
         },
     );
@@ -7139,7 +6837,12 @@ fn format_native_form_body(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let root_bag = native_root_property_bag(properties, &items, &main_attribute_class)?;
+    let root_bag = native_root_property_bag(
+        properties,
+        &bindings.attributes,
+        &items,
+        &main_attribute_class,
+    )?;
     let root = ibcmd_form_native::format_root_layout(&ibcmd_form_native::NativeRootLayout {
         head: &root_head,
         properties: &root_bag
@@ -7415,6 +7118,7 @@ fn format_native_form_body(
                 tooltip: &tooltip,
                 action: command.action.as_deref().unwrap_or(""),
                 extra_actions: &command.extra_actions,
+                action_call_type: command.action_call_type,
                 representation: command.representation.as_deref(),
                 picture: &command_picture,
                 functional_options: &command_options,
@@ -7451,13 +7155,22 @@ fn format_native_form_body(
     )?;
 
     Ok(format!(
-        "{{4,{root},{module},{{4,{count}{attributes},{sub_table_count}{sub_tables},0,{settings}}},\
+        "{{4,{root},{module},{{4,{count}{attributes},{sub_table_count}{sub_tables},{bindings},{settings}}},\
          {{0,{parameter_count}{parameters}}},{{0,{command_count}{commands}}},\
          {navigation_panel},{command_bar},0,0}}",
         parameter_count = properties.parameters.len(),
         command_count = properties.commands.len(),
         module = format_1c_string(module_text),
         count = properties.attributes.len(),
+        bindings = match properties
+            .attributes_conditional_appearance_source
+            .as_deref()
+        {
+            Some(subtree) if properties.attributes.is_empty() && sub_table_count == 0 => {
+                unresolved_conditional_appearance_bindings(subtree)?
+            }
+            _ => "0".to_owned(),
+        },
         settings = match properties
             .attributes_conditional_appearance_source
             .as_deref()
@@ -7484,6 +7197,16 @@ pub fn compile_native_form_body_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_8_3_with_bindings(form_xml, module_text, source, items_root, None)
+}
+
+fn compile_native_form_body_8_3_with_bindings(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_form: Option<&FormXmlBodyProperties>,
+) -> Result<String> {
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
     let module = match module_text {
@@ -7493,13 +7216,347 @@ pub fn compile_native_form_body_8_3(
             .to_string(),
         None => String::new(),
     };
-    format_native_form_body(
+    let Some(inherited) = inherited_form else {
+        return format_native_form_body(
+            std::str::from_utf8(form_xml).ok(),
+            &properties,
+            &module,
+            source,
+            items_root,
+        );
+    };
+    let bindings = inherited_form_bindings(&properties, inherited);
+    format_native_form_body_with_bindings(
         std::str::from_utf8(form_xml).ok(),
         &properties,
+        &bindings,
         &module,
         source,
         items_root,
     )
+}
+
+/// Add inherited declarations only to the lookup model. The writer emits the
+/// original local declarations, even when an item's reference resolves here.
+fn inherited_form_bindings(
+    own: &FormXmlBodyProperties,
+    inherited: &FormXmlBodyProperties,
+) -> FormXmlBodyProperties {
+    let mut bindings = own.clone();
+    bindings.attributes.extend(
+        inherited
+            .attributes
+            .iter()
+            .filter(|base| {
+                !own.attributes.iter().any(|local| {
+                    local.id == base.id
+                        || local.name == base.name
+                        || (local.main_attribute == Some(true) && base.main_attribute == Some(true))
+                })
+            })
+            .cloned(),
+    );
+    bindings.commands.extend(
+        inherited
+            .commands
+            .iter()
+            .filter(|base| {
+                !own.commands
+                    .iter()
+                    .any(|local| local.id == base.id || local.name == base.name)
+            })
+            .cloned(),
+    );
+    let mut base_items = inherited
+        .child_items
+        .iter()
+        .chain(
+            inherited
+                .auto_command_bar
+                .iter()
+                .flat_map(|bar| bar.child_items.iter()),
+        )
+        .collect::<Vec<_>>();
+    let mut base_paths = BTreeMap::new();
+    while let Some(item) = base_items.pop() {
+        if let Some(path) = &item.data_path {
+            base_paths.insert((&item.id, &item.name, &item.tag), path);
+        }
+        base_items.extend(item.child_items.iter());
+    }
+    let mut local_items = bindings
+        .child_items
+        .iter_mut()
+        .chain(
+            bindings
+                .auto_command_bar
+                .iter_mut()
+                .flat_map(|bar| bar.child_items.iter_mut()),
+        )
+        .collect::<Vec<_>>();
+    while let Some(item) = local_items.pop() {
+        if item.data_path.is_none()
+            && let Some(path) = base_paths.get(&(&item.id, &item.name, &item.tag))
+        {
+            item.data_path = Some((*path).clone());
+        }
+        local_items.extend(item.child_items.iter_mut());
+    }
+    bindings
+}
+
+/// The symbol tables needed to name stored references to inherited form
+/// declarations. Only identity, type and list-layout facts are carried here.
+pub fn inherited_form_binding_records(
+    form_xml: &[u8],
+    source: &dyn MetadataSource,
+) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
+    validate_form_xml_document(form_xml)?;
+    let properties = parse_form_xml_body_properties(form_xml)?;
+    let form_text = std::str::from_utf8(form_xml)?;
+    let lists = native_dynamic_list_field_maps(&properties).unwrap_or_default();
+    let declarations = properties
+        .attributes
+        .iter()
+        .filter_map(|attribute| {
+            inherited_attribute_record(attribute, &lists, form_text, source).ok()
+        })
+        .collect::<Vec<_>>();
+    let mut attributes = format!("{{4,{}", declarations.len());
+    for declaration in declarations {
+        attributes.push(',');
+        attributes.push_str(&declaration);
+    }
+    attributes.push_str(",0,0,");
+    attributes.push_str(NATIVE_EMPTY_SETTINGS);
+    attributes.push('}');
+    let tables = inherited_form_tables(&properties);
+    let choice_parameter_bindings = inherited_form_choice_parameter_bindings(&properties, &tables);
+    Ok(ibcmd_form_body::form_body::InheritedFormBindingRecords {
+        attributes,
+        tables,
+        choice_parameter_bindings,
+        excluded_commands: properties
+            .command_set_excluded_commands
+            .into_iter()
+            .map(|command| command.0)
+            .collect(),
+        commands: properties
+            .commands
+            .into_iter()
+            .map(|command| (command.id, command.name))
+            .collect(),
+    })
+}
+
+/// Read the identities and bindings of the main form's unambiguous tables.
+pub fn inherited_form_table_bindings(
+    form_xml: &[u8],
+) -> Result<BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable>> {
+    validate_form_xml_document(form_xml)?;
+    Ok(inherited_form_tables(&parse_form_xml_body_properties(
+        form_xml,
+    )?))
+}
+
+fn inherited_form_tables(
+    properties: &FormXmlBodyProperties,
+) -> BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable> {
+    // The flat collection also contains the descendants reached through each root.
+    let mut pending = properties
+        .child_items
+        .iter()
+        .filter(|item| item.depth == 0)
+        .collect::<Vec<_>>();
+    if let Some(bar) = &properties.auto_command_bar {
+        pending.extend(&bar.child_items);
+    }
+    let mut controls = Vec::new();
+    while let Some(item) = pending.pop() {
+        pending.extend(&item.child_items);
+        controls.push(item);
+    }
+
+    let mut id_counts = BTreeMap::<u64, usize>::new();
+    let mut name_counts = BTreeMap::<&str, usize>::new();
+    let identities = controls
+        .iter()
+        .flat_map(|item| {
+            std::iter::once((item.id.as_str(), item.name.as_str())).chain(
+                item.extended_tooltip
+                    .iter()
+                    .map(|tip| (tip.id.as_str(), tip.name.as_str())),
+            )
+        })
+        .chain(
+            properties
+                .auto_command_bar
+                .iter()
+                .map(|bar| (bar.id.as_str(), bar.name.as_str())),
+        );
+    for (id, name) in identities {
+        if let Ok(id) = id.trim().parse::<u64>() {
+            *id_counts.entry(id).or_default() += 1;
+        }
+        *name_counts.entry(name).or_default() += 1;
+    }
+
+    let mut tables = BTreeMap::new();
+    for item in controls {
+        if item.tag != FormTableSchema::XML_TAG || item.name.is_empty() {
+            continue;
+        }
+        let Ok(id) = item.id.parse::<u64>() else {
+            continue;
+        };
+        if id == 0
+            || id.to_string() != item.id
+            || id_counts.get(&id) != Some(&1)
+            || name_counts.get(item.name.as_str()) != Some(&1)
+        {
+            continue;
+        }
+        let dynamic_list = item.data_path.as_deref().is_some_and(|path| {
+            let mut candidates = properties.attributes.iter().filter(|attribute| attribute.name == path);
+            candidates.next().is_some_and(|attribute| {
+                candidates.next().is_none()
+                    && matches!(attribute.types.as_slice(), [kind] if kind == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE)
+                    && attribute.type_sets.is_empty()
+            })
+        });
+        tables.insert(
+            item.id.clone(),
+            ibcmd_form_body::form_body::InheritedFormTable {
+                name: item.name.clone(),
+                data_path: item.data_path.clone(),
+                dynamic_list,
+                excluded_commands: item.excluded_commands.iter().cloned().collect(),
+            },
+        );
+    }
+    tables
+}
+
+/// The two terminal encodings live in different namespaces. Bare ids of
+/// value-table/value-tree columns and marker-qualified additional-column ids
+/// are read from the declaring attribute, not from the controls drawn above it.
+fn inherited_form_choice_parameter_bindings(
+    properties: &FormXmlBodyProperties,
+    tables: &BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable>,
+) -> BTreeMap<String, ibcmd_form_body::form_body::InheritedFormChoiceParameterBindings> {
+    fn identifiers(columns: &[FormXmlAttributeColumn]) -> Option<BTreeMap<String, String>> {
+        let mut ids = BTreeMap::new();
+        let mut names = BTreeSet::new();
+        for column in columns {
+            let id = column.id.parse::<u64>().ok()?;
+            if id.to_string() != column.id
+                || column.name.is_empty()
+                || column.name.contains('.')
+                || !names.insert(&column.name)
+                || ids.insert(column.id.clone(), column.name.clone()).is_some()
+            {
+                return None;
+            }
+        }
+        Some(ids)
+    }
+
+    tables.iter().filter_map(|(table_id, table)| {
+        let path = table.data_path.as_deref()?;
+        let attribute_name = path.split('.').next()?;
+        let mut attributes = properties.attributes.iter().filter(|attribute| attribute.name == attribute_name);
+        let attribute = attributes.next()?;
+        if attributes.next().is_some() {
+            return None;
+        }
+        let declared_columns = if path == attribute_name
+            && attribute.type_sets.is_empty()
+            && matches!(attribute.types.as_slice(), [kind] if ibcmd_form_schema::is_declared_form_column_collection_type(kind))
+        {
+            identifiers(&attribute.columns)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut groups = attribute.additional_columns.iter().filter(|group| group.table == path);
+        let additional_columns = if let Some(group) = groups.next() {
+            if groups.next().is_some() {
+                return None;
+            }
+            identifiers(&group.columns)?
+        } else {
+            BTreeMap::new()
+        };
+        (!declared_columns.is_empty() || !additional_columns.is_empty()).then(|| {
+            (table_id.clone(), ibcmd_form_body::form_body::InheritedFormChoiceParameterBindings {
+                attribute_id: attribute.id.clone(),
+                attribute_name: attribute.name.clone(),
+                declared_columns,
+                additional_columns,
+            })
+        })
+    }).collect()
+}
+
+fn inherited_attribute_record(
+    attribute: &FormXmlAttribute,
+    lists: &BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>,
+    form_text: &str,
+    source: &dyn MetadataSource,
+) -> Result<String> {
+    let pattern = format_form_attribute_type_pattern(attribute, Some(source))?;
+    let columns = attribute
+        .columns
+        .iter()
+        .map(|column| {
+            let pattern =
+                format_form_type_spec_pattern("inherited form column", &column.spec, Some(source))?;
+            Ok(ibcmd_form_native::format_form_attribute_column(
+                &ibcmd_form_native::NativeFormAttributeColumn {
+                    id: &column.id,
+                    name: &column.name,
+                    title: "{0}",
+                    type_pattern: &pattern,
+                    functional_options: "{0,0}",
+                    fill_check: false,
+                    restrictions: ["{0,{0,{\"B\",1},0}}"; 2],
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let settings = lists
+        .get(&attribute.name)
+        .and_then(|(map, required)| {
+            native_dynamic_list_bag(form_text, &attribute.name, map, required, Some(source)).ok()
+        })
+        .or_else(|| {
+            if !matches!(attribute.types.as_slice(), [kind] if kind == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE)
+                || !attribute.type_sets.is_empty()
+            {
+                return None;
+            }
+            let settings = attribute.settings.as_ref()?;
+            crate::dynamic_list::inherited_dynamic_list_bag(settings, &|reference| {
+                source.resolve_metadata_reference_uuid(reference)
+            })
+            .ok()
+        });
+    Ok(ibcmd_form_native::format_form_attribute(
+        &ibcmd_form_native::NativeFormAttribute {
+            id: &attribute.id,
+            name: &attribute.name,
+            title: "{0}",
+            type_pattern: &pattern,
+            use_always: "{0,0}",
+            save: "{0,0}",
+            view: "{0,{0,{\"B\",1},0}}",
+            edit: "{0,{0,{\"B\",1},0}}",
+            main_attribute: attribute.main_attribute.unwrap_or(false),
+            saved_data: false,
+            fill_check: false,
+            columns: &columns,
+            trailing: [settings.as_deref().unwrap_or("{0,0}"), "{0,0}"],
+        },
+    ))
 }
 
 /// [`pack_form_body_blob_from_form_xml_base_free`], the source read through
@@ -8391,6 +8448,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                         | "Font"
                         | "ChoiceList"
                         | "RowFilter"
+                        | "TopLevelParent"
                 ) && current_child_items
                     .last()
                     .is_some_and(|item| path.last().map(String::as_str) == Some(item.tag.as_str()))
@@ -8425,7 +8483,8 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
-                        "RowFilter" => item.row_filter_present = true,
+                        "RowFilter" => item.row_filter_nil = Some(false),
+                        "TopLevelParent" => item.top_level_parent_nil = Some(false),
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -8652,6 +8711,19 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                 }
                 if local == "Command" && path_ends_with(&path, &["Form", "Commands"]) {
                     current_command = parse_form_command_xml(&event)?;
+                } else if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
+                    && path_ends_with(&path, &["Form", "Commands", "Command"])
+                    && let Some(command) = current_command.as_mut()
+                    && let Some(call_type) = command_action_call_type(&event)?
+                    && call_type != FormCommandActionCallType::Before
+                {
+                    if command.action.is_some() {
+                        anyhow::bail!(
+                            "only the first action of {} can have a non-default callType",
+                            command.name
+                        );
+                    }
+                    command.action_call_type = call_type;
                 } else if local == "Attribute" && path_ends_with(&path, &["Form", "Attributes"]) {
                     current_attribute = parse_form_attribute_xml(&event)?;
                 // At `Event::Start` the path does not yet carry the element
@@ -8857,6 +8929,11 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
                 {
+                    if command_action_call_type(&event)?
+                        .is_some_and(|ty| ty != FormCommandActionCallType::Before)
+                    {
+                        anyhow::bail!("command interceptor of {} has no handler", command.name);
+                    }
                     if command.action.is_some() {
                         command.extra_actions.push(String::new());
                     } else {
@@ -8956,6 +9033,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                         | "Font"
                         | "ChoiceList"
                         | "RowFilter"
+                        | "TopLevelParent"
                 ) && current_child_items
                     .last()
                     .is_some_and(|item| path.last().map(String::as_str) == Some(item.tag.as_str()))
@@ -8990,7 +9068,20 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
-                        "RowFilter" => item.row_filter_present = true,
+                        "RowFilter" => {
+                            item.row_filter_nil = Some(
+                                item.row_filter_nil.is_none()
+                                    && event.attributes().count() == 1
+                                    && xml_event_is_nil(&event)?,
+                            );
+                        }
+                        "TopLevelParent" => {
+                            item.top_level_parent_nil = Some(
+                                item.top_level_parent_nil.is_none()
+                                    && event.attributes().count() == 1
+                                    && xml_event_is_nil(&event)?,
+                            );
+                        }
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -9220,12 +9311,6 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                     } else if !matches!(local.as_str(), "Ref" | "LoadTransparent") {
                         picture.unwritable.push(local.clone());
                     }
-                } else if local == "RowFilter"
-                    && path_ends_with_for_child_row_filter(&path, &current_child_items)
-                    && xml_event_is_nil(&event)?
-                    && let Some(item) = current_child_items.last_mut()
-                {
-                    item.row_filter_nil = Some(true);
                 } else if ((is_form_child_item_xml_tag(&local)
                     && (path.last().map(String::as_str) == Some("ChildItems")
                         || current_child_items.last().is_some_and(|item| {
@@ -13424,6 +13509,16 @@ fn parse_form_auto_command_bar_xml(
     }))
 }
 
+fn command_action_call_type(event: &BytesStart<'_>) -> Result<Option<FormCommandActionCallType>> {
+    xml_attribute_value(event, "callType")?
+        .as_deref()
+        .map(|value| {
+            FormCommandActionCallType::from_xml(value)
+                .ok_or_else(|| anyhow!("unsupported command action callType {value:?}"))
+        })
+        .transpose()
+}
+
 fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlCommand>> {
     let Some(name) = xml_attribute_value(event, "name")? else {
         return Ok(None);
@@ -13438,6 +13533,7 @@ fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlComman
         tooltip: Vec::new(),
         action: None,
         extra_actions: Vec::new(),
+        action_call_type: FormCommandActionCallType::Before,
         representation: None,
         functional_options: Vec::new(),
         picture: None,
@@ -13643,7 +13739,7 @@ fn parse_form_child_item_xml(
         font: None,
         choice_list_present: false,
         choice_list: None,
-        row_filter_present: false,
+        top_level_parent_nil: None,
         display_importance: xml_attribute_value(event, "DisplayImportance")?,
         scalars: BTreeMap::new(),
         localized: BTreeMap::new(),
@@ -15241,13 +15337,6 @@ fn path_ends_with_for_child_table_search_on_input(
     item.tag == "Table" && path_ends_with(path, &[item.tag.as_str(), "SearchOnInput"])
 }
 
-fn path_ends_with_for_child_row_filter(path: &[String], items: &[FormXmlChildItem]) -> bool {
-    let Some(item) = items.last() else {
-        return false;
-    };
-    item.tag == "Table" && path.last().map(String::as_str) == Some(item.tag.as_str())
-}
-
 fn path_ends_with_for_child_row_picture_data_path(
     path: &[String],
     items: &[FormXmlChildItem],
@@ -16731,6 +16820,33 @@ fn form_main_table_kind(properties: &FormXmlBodyProperties) -> Option<String> {
         .and_then(|attribute| attribute.settings.as_ref())
         .and_then(|settings| settings.main_table.as_deref())
         .map(|table| table.split('.').next().unwrap_or(table).to_string())
+}
+
+/// The inherited main attribute can be absent from adopted form XML.
+fn effective_form_attribute_class<'a>(
+    properties: &FormXmlBodyProperties,
+    declared: &'a str,
+) -> &'a str {
+    if declared.is_empty()
+        && properties.auto_time.is_some()
+        && properties.use_posting_mode.is_some()
+        && properties.repost_on_write.is_some()
+    {
+        "cfg:DocumentObject"
+    } else if declared.is_empty() && properties.use_for_folders_and_items.is_some() {
+        "cfg:CatalogObject"
+    } else if declared.is_empty()
+        && properties.report_form_type.is_some()
+        && properties.root_scalars.contains_key("AutoShowState")
+        && properties.root_scalars.contains_key("ReportResultViewMode")
+        && properties
+            .root_scalars
+            .contains_key("ViewModeApplicationOnSetReportResult")
+    {
+        "cfg:ReportObject"
+    } else {
+        declared
+    }
 }
 
 /// The class of the form's main attribute, which several uuids are keyed by.
@@ -18529,7 +18645,7 @@ fn format_form_usual_group_title_text_color_value(
                 "unsupported Form UsualGroup system color reference: {value}"
             ));
         }
-        let key = style_body_ref_key(value, source)?;
+        let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
         return Ok(format!("{{4,3,{key},3}}"));
     }
     format_style_body_color_value(value, source)
@@ -23343,6 +23459,61 @@ fn patch_form_body_command_entry(
     {
         replacements.push((action_range.clone(), format_1c_string(action)));
     }
+    use ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE;
+    use ibcmd_form_schema::FormCommandSchema;
+
+    let call_type = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT);
+    let stored_call_type = call_type.map(|range| text[range.clone()].trim());
+    if matches!(
+        command.action_call_type,
+        FormCommandActionCallType::After | FormCommandActionCallType::Override
+    ) || command.action.is_some()
+        && text[fields[0].clone()].trim().parse::<u8>() == Ok(9)
+        && (stored_call_type == Some(FormCommandActionCallType::Override.primary_code())
+            || fields
+                .get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
+                .is_some_and(|count| text[count.clone()].trim().parse::<u8>() == Ok(2))
+                && fields.get(8).is_some_and(|action| {
+                    parse_1c_quoted_string(text[action.clone()].trim())
+                        .is_ok_and(|handler| handler.is_empty())
+                }))
+    {
+        anyhow::bail!(
+            "the form template patcher cannot replace the adopted action of {}",
+            command.name
+        );
+    }
+    if command.action_call_type == FormCommandActionCallType::ChangeAndValidate
+        || (command.action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
+    {
+        let supported = Some(fields.len()) == FormCommandSchema::member_count_8_3_27(1)
+            && fields
+                .get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
+                .is_some_and(|count| text[count.clone()].trim() == "1")
+            && fields
+                .get(8)
+                .is_some_and(|range| parse_1c_quoted_string(&text[range.clone()]).is_ok())
+            && command
+                .action
+                .as_deref()
+                .is_some_and(|action| !action.is_empty());
+        let Some(call_type) = call_type.filter(|_| {
+            supported
+                && matches!(
+                    stored_call_type,
+                    Some("0" | CHANGE_AND_VALIDATE_ACTION_CODE)
+                )
+        }) else {
+            anyhow::bail!(
+                "unsupported primary action binding for command {}",
+                command.name
+            );
+        };
+        replacements.push((
+            call_type.clone(),
+            command.action_call_type.primary_code().to_owned(),
+        ));
+    }
     if let Some(current_row_use) = command.current_row_use
         && let Some(current_row_use_range) = fields.get(9)
     {
@@ -23599,6 +23770,23 @@ fn format_form_body_new_command(
         );
     }
     let action = command.action.as_deref().unwrap_or("");
+    if matches!(
+        command.action_call_type,
+        FormCommandActionCallType::After | FormCommandActionCallType::Override
+    ) {
+        anyhow::bail!(
+            "the form template patcher cannot add the adopted action of {}",
+            command.name
+        );
+    }
+    if action.is_empty() && command.action_call_type == FormCommandActionCallType::ChangeAndValidate
+    {
+        anyhow::bail!(
+            "ChangeAndValidate action of {} has no handler",
+            command.name
+        );
+    }
+    let primary_action_call_type = command.action_call_type.primary_code();
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
     } else {
@@ -23618,7 +23806,7 @@ fn format_form_body_new_command(
     };
 
     Ok(format!(
-        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,0,0,{}}}",
+        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,{primary_action_call_type},0,{}}}",
         command.id,
         uuid,
         format_1c_string(&command.name),
@@ -23820,9 +24008,9 @@ pub fn parse_metadata_type_pattern_elements(
         .collect()
 }
 
-/// A form attribute's `<v8:TypeId>` (a type the export could not name),
-/// kept among its type names under this prefix.
-const RAW_TYPE_ID_PREFIX: &str = "#type-id:";
+/// Marks a raw `<v8:TypeId>` among the type names passed to the shared pattern parser.
+#[doc(hidden)]
+pub const RAW_TYPE_ID_PREFIX: &str = "#type-id:";
 
 #[allow(clippy::too_many_arguments)]
 fn parse_metadata_type_pattern_element(
@@ -23838,6 +24026,9 @@ fn parse_metadata_type_pattern_element(
     source: Option<&dyn MetadataSource>,
 ) -> Result<MetadataTypePatternElement> {
     if let Some(type_id) = type_name.trim().strip_prefix(RAW_TYPE_ID_PREFIX) {
+        if !is_uuid_like_ascii(type_id.as_bytes()) {
+            return Err(anyhow!("invalid {kind} TypeId: {type_id}"));
+        }
         return Ok(MetadataTypePatternElement::Reference {
             type_id: type_id.to_ascii_lowercase(),
         });
@@ -24272,9 +24463,10 @@ const FORM_ELEMENT_TYPE_PATH: [&str; 4] = ["Form", "Attributes", "Attribute", "S
 ///
 /// A value list's `<Settings>` carries the same parts with no `<Type>` around
 /// them, so it matches on the tail of each of these.
-const FORM_TYPE_SPEC_TAILS: [&[&str]; 8] = [
+const FORM_TYPE_SPEC_TAILS: [&[&str]; 9] = [
     &["Type", "Type"],
     &["Type", "TypeSet"],
+    &["Type", "TypeId"],
     &["Type", "StringQualifiers", "Length"],
     &["Type", "StringQualifiers", "AllowedLength"],
     &["Type", "NumberQualifiers", "Digits"],
@@ -24432,6 +24624,7 @@ fn apply_form_type_spec_part(spec: &mut FormXmlTypeSpec, part: &str, value: &str
         "Type" | "TypeSet" if !value.is_empty() => {
             spec.types.push(value.to_string());
         }
+        "TypeId" if !value.is_empty() => spec.types.push(format!("{RAW_TYPE_ID_PREFIX}{value}")),
         "Length" => spec.string_length = Some(value.to_string()),
         "AllowedLength" => spec.string_allowed_length = Some(value.to_string()),
         "Digits" => spec.number_digits = Some(value.to_string()),
@@ -24510,12 +24703,11 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    // BaseForm is a separate inherited document, never ordinary root items.
-    // Keep the usual no-BaseForm path unchanged and decide with the XML parser
-    // after this cheap token prefilter (comments cannot activate the adapter).
-    if form_xml
-        .windows(b"BaseForm".len())
-        .any(|w| w == b"BaseForm")
+    // An adopted form can carry a separate base document, interceptor codes,
+    // or both. The adapter checks the XML after this cheap token prefilter.
+    if [b"BaseForm".as_slice(), b"callType".as_slice()]
+        .into_iter()
+        .any(|token| form_xml.windows(token.len()).any(|window| window == token))
         && let Some(body) = crate::adopted_form::compile_adopted_form_body_base_free(
             form_xml,
             module_text,
@@ -24525,7 +24717,15 @@ pub fn compile_native_form_body_through(
     {
         return Ok(body);
     }
+    compile_native_form_body_ordinary(form_xml, module_text, source, items_root)
+}
 
+fn compile_native_form_body_ordinary(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<String> {
     // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
     // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
     // for a configuration kept in an 8.3 compatibility mode.
@@ -24559,8 +24759,48 @@ pub fn pack_native_form_body_blob_through(
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
     let body = compile_native_form_body_through(form_xml, module_text, source, items_root)?;
+    pack_native_compiled_form_body(&body)
+}
+
+/// Compile an adopted form using the declarations of its matching main form.
+/// Source 2.21 continues to use its native writer until that layout supports
+/// separate declaration tables.
+pub fn pack_native_adopted_form_with_bindings(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_xml: &[u8],
+) -> Result<PackedRawDeflatedBlob> {
+    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
+        return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
+    }
+    validate_form_xml_document(inherited_xml)?;
+    let inherited = parse_form_xml_body_properties(inherited_xml)?;
+    let projected =
+        ibcmd_xml::source_defaults::project_stale_base_form_commands(form_xml, inherited_xml);
+    let form_xml = projected.as_deref().unwrap_or(form_xml);
+    let inherited_paths = ibcmd_xml::source_defaults::project_inherited_form_dynamic_list_paths(
+        form_xml,
+        inherited_xml,
+    );
+    let form_xml = inherited_paths.as_deref().unwrap_or(form_xml);
+    let row_pictures =
+        ibcmd_xml::source_defaults::project_inherited_form_row_pictures(form_xml, inherited_xml);
+    let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
+        row_pictures.as_deref().unwrap_or(form_xml),
+        module_text,
+        source,
+        items_root,
+        Some(&inherited),
+    )?
+    .context("an adopted form with inherited declarations was not compiled")?;
+    pack_native_compiled_form_body(&body)
+}
+
+fn pack_native_compiled_form_body(body: &str) -> Result<PackedRawDeflatedBlob> {
     // What the exporter cannot read back would load as a form nobody can open.
-    parse_form_body_plain(&body).context("the native Form body does not parse back")?;
+    parse_form_body_plain(body).context("the native Form body does not parse back")?;
     let plain = format!("\u{feff}{body}");
     let blob = deflate_raw(plain.as_bytes())?;
     let output_sha256 = hex_sha256(&blob);
@@ -24621,6 +24861,200 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_tables_visit_nested_controls_once() -> anyhow::Result<()> {
+        let xml = concat!(
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' ",
+            "xmlns:cfg='http://v8.1c.ru/8.1/data/enterprise/current-config' version='2.20'><ChildItems>",
+            "<UsualGroup id='1' name='Group'><ChildItems>",
+            "<Table id='4' name='Rows'><DataPath>List</DataPath>",
+            "<CommandSet><ExcludedCommand>Copy</ExcludedCommand></CommandSet></Table>",
+            "</ChildItems></UsualGroup>",
+            "<Table id='5' name='OtherRows'><DataPath>OtherList</DataPath></Table>",
+            "</ChildItems><Attributes><Attribute id='1' name='List'>",
+            "<Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>",
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        assert!(
+            properties
+                .child_items
+                .iter()
+                .any(|item| item.id == "4" && item.depth > 0)
+        );
+        let tables = super::inherited_form_tables(&properties);
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables["4"].data_path.as_deref(), Some("List"));
+        assert!(tables["4"].dynamic_list);
+        assert!(tables["4"].excluded_commands.contains("Copy"));
+        assert!(!tables["5"].dynamic_list);
+
+        let duplicate = xml.replace("id='5' name='OtherRows'", "id='4' name='OtherRows'");
+        let properties = super::parse_form_xml_body_properties(duplicate.as_bytes())?;
+        assert!(super::inherited_form_tables(&properties).is_empty());
+
+        for competing_control in [
+            "<Button id='04' name='SimilarId'/>",
+            "<Button id='9' name='Rows'/>",
+        ] {
+            let duplicate = xml.replace(
+                "</ChildItems></UsualGroup>",
+                &format!("{competing_control}</ChildItems></UsualGroup>"),
+            );
+            let properties = super::parse_form_xml_body_properties(duplicate.as_bytes())?;
+            let tables = super::inherited_form_tables(&properties);
+            assert!(!tables.contains_key("4"));
+            assert!(tables.contains_key("5"));
+        }
+        let auto_bar = xml.replacen(
+            "><ChildItems>",
+            "><AutoCommandBar id='-1' name='FormCommandBar'><ChildItems><Button id='9' name='Rows'/></ChildItems></AutoCommandBar><ChildItems>",
+            1,
+        );
+        let properties = super::parse_form_xml_body_properties(auto_bar.as_bytes())?;
+        let tables = super::inherited_form_tables(&properties);
+        assert!(!tables.contains_key("4"));
+        assert!(tables.contains_key("5"));
+
+        let unrelated = xml.replace(
+            "</ChildItems></UsualGroup>",
+            "<Button id='9' name='Unrelated'/><Button id='9' name='Unrelated'/></ChildItems></UsualGroup>",
+        );
+        let properties = super::parse_form_xml_body_properties(unrelated.as_bytes())?;
+        assert_eq!(super::inherited_form_tables(&properties).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn base_choice_parameter_bindings_keep_table_scopes_and_column_namespaces() -> anyhow::Result<()>
+    {
+        let xml = concat!(
+            "<Form><Attributes>",
+            "<Attribute id='1' name='Object'><Columns>",
+            "<AdditionalColumns table='Object.ARAPDetails'><Column id='91' name='VATTaxation'/></AdditionalColumns>",
+            "<AdditionalColumns table='Object.Foreign'><Column id='91' name='ForeignColumn'/></AdditionalColumns>",
+            "</Columns></Attribute>",
+            "<Attribute id='12' name='PriceTree'><Type><v8:Type>v8:ValueTree</v8:Type></Type><Columns>",
+            "<Column id='1' name='Products'/></Columns></Attribute>",
+            "</Attributes><ChildItems>",
+            "<UsualGroup id='24' name='DetailsPage'><ChildItems>",
+            "<Table id='25' name='ARAPDetails'><DataPath>Object.ARAPDetails</DataPath></Table>",
+            "</ChildItems></UsualGroup>",
+            "<Table id='38' name='PriceTree'><DataPath>PriceTree</DataPath></Table>",
+            "</ChildItems></Form>",
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let tables = super::inherited_form_tables(&properties);
+        let paths = super::inherited_form_choice_parameter_bindings(&properties, &tables);
+        assert_eq!(paths["25"].additional_columns["91"], "VATTaxation");
+        assert!(paths["25"].declared_columns.is_empty());
+        assert_eq!(paths["38"].declared_columns["1"], "Products");
+        assert!(paths["38"].additional_columns.is_empty());
+        let duplicate = xml.replace(
+            "<Column id='91' name='VATTaxation'/>",
+            "<Column id='91' name='VATTaxation'/><Column id='91' name='Other'/>",
+        );
+        let properties = super::parse_form_xml_body_properties(duplicate.as_bytes())?;
+        let paths = super::inherited_form_choice_parameter_bindings(&properties, &tables);
+        assert!(!paths.contains_key("25"));
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_table_implicit_services_use_anonymous_ids_and_the_existing_table() {
+        let (tooltip, additions) =
+            super::native_implicit_dynamic_table_services("Rows", "42").unwrap();
+        assert!(tooltip.starts_with("{12,{0},"));
+        assert!(tooltip.contains("\"RowsExtendedTooltip\""));
+        assert_eq!(additions.len(), 3);
+        for (kind, (record, (_, suffix, _))) in additions
+            .iter()
+            .zip(ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS)
+            .enumerate()
+        {
+            assert!(record.starts_with(&format!("{{5,{{0}},0,0,0,{kind},\"Rows{suffix}\",")));
+            assert!(record.contains("{22,{0},"));
+            assert!(record.contains("{12,{0},"));
+            assert!(record.contains(&format!("{{42,{kind}}}")));
+        }
+    }
+
+    #[test]
+    fn patches_retained_primary_action_when_leaving_change_and_validate() -> anyhow::Result<()> {
+        let command = |action: &str| -> anyhow::Result<super::FormXmlCommand> {
+            let xml = format!(
+                r#"<Form><Commands><Command name="Run" id="1">{action}</Command></Commands></Form>"#
+            );
+            Ok(super::parse_form_xml_body_properties(xml.as_bytes())?
+                .commands
+                .remove(0))
+        };
+        let initial = command(r#"<Action callType="ChangeAndValidate">Old</Action>"#)?;
+        let updated = command(r#"<Action>New</Action>"#)?;
+        let uuid = "41234209-f1b3-476c-a690-06a805ec3e25";
+        let mut entry = super::format_form_body_new_command(&initial, uuid, None)?;
+
+        assert!(super::patch_form_body_command_entry(
+            &mut entry, &updated, None
+        )?);
+        assert_eq!(
+            entry,
+            super::format_form_body_new_command(&updated, uuid, None)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_primary_change_and_validate_action_on_adopted_form() -> anyhow::Result<()> {
+        let xml = r#"<Form><Commands><Command name="Run" id="1"><Action callType="ChangeAndValidate">RunHandler</Action></Command></Commands><BaseForm/></Form>"#;
+        let (own_xml, _) = super::adopted_form::without_adoption(xml)?;
+        let properties = super::parse_form_xml_body_properties(own_xml.as_bytes())?;
+        assert_eq!(
+            properties.commands[0].action_call_type,
+            super::FormCommandActionCallType::ChangeAndValidate,
+        );
+        assert_eq!(properties.commands[0].action.as_deref(), Some("RunHandler"));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_native_adopted_after_and_override_action_bindings() -> anyhow::Result<()> {
+        let source = |action: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/><Commands><Command name="Run" id="1000001">{action}</Command></Commands><BaseForm version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/></BaseForm></Form>"#
+            )
+        };
+        for (xml, slot, bindings) in [
+            (
+                r#"<Action callType="After">RunHandler</Action>"#,
+                r#","",3,0,0,"#,
+                r#",2,0,"RunHandler",1,0,2}"#,
+            ),
+            (
+                r#"<Action callType="Override">RunHandler</Action>"#,
+                r#","RunHandler",3,0,0,"#,
+                ",1,2,0,2}",
+            ),
+        ] {
+            let body =
+                super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)?;
+            let parsed = ibcmd_form_body::parse_form_body_plain(&body)?;
+            let commands = &parsed.trailing[2];
+            assert!(commands.contains(slot), "{commands}");
+            assert!(commands.contains(bindings), "{commands}");
+        }
+        for xml in [
+            r#"<Action callType="After"/>"#,
+            r#"<Action callType="Override">RunHandler</Action><Action>Second</Action>"#,
+            r#"<Action>RunHandler</Action><Action callType="After">Second</Action>"#,
+        ] {
+            assert!(
+                super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn review_empty_command_actions_are_counted_in_both_xml_spellings() -> anyhow::Result<()> {
         for actions in [
@@ -24734,6 +25168,111 @@ mod tests {
         r#"xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
         r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#,
     );
+
+    #[test]
+    fn adopted_report_form_preserves_explicit_report_properties() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+             <ReportResultViewMode>Auto</ReportResultViewMode>\
+             <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let bag = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "",
+        )?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        for expected in ["7", "21", "27", "29"] {
+            assert!(keys.contains(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_report_header_resolves_inherited_attribute_ids() -> anyhow::Result<()> {
+        let sparse = format!(
+            "{FORM_XML_HEAD}<ReportResult>ResultSheet</ReportResult><DetailsData>Details</DetailsData>\
+             <VariantAppearance>Appearance</VariantAppearance><Attributes/></Form>"
+        );
+        let base = format!(
+            r#"{FORM_XML_HEAD}<Attributes>
+    <Attribute name="ResultSheet" id="13"/>
+    <Attribute name="Details" id="19"/>
+    <Attribute name="Appearance" id="27"/>
+</Attributes></Form>"#
+        );
+        let properties = super::parse_form_xml_body_properties(sparse.as_bytes())?;
+        let inherited = super::parse_form_xml_body_properties(base.as_bytes())?;
+        let bindings = super::inherited_form_bindings(&properties, &inherited);
+        let bag = super::native_root_property_bag(
+            &properties,
+            &bindings.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+        )?;
+        for (key, id) in [("5", "13"), ("6", "19"), ("20", "27")] {
+            let uuid = super::FORM_REPORT_ATTRIBUTE_REF_UUID;
+            let expected = format!(r##"{{"#",{uuid},{{1,{{{id}}},""}}}}"##);
+            assert!(bag.contains(&(key, expected)));
+        }
+        assert!(properties.attributes.is_empty());
+        let refusal = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+        )
+        .unwrap_err();
+        assert!(refusal.to_string().contains("ResultSheet"));
+        Ok(())
+    }
+
+    #[test]
+    fn form_column_preserves_unresolved_type_id() -> anyhow::Result<()> {
+        let type_id = "11111111-2222-4333-8444-555555555555";
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name=\"Rows\" id=\"1\">\
+             <Type><v8:Type>v8:ValueTable</v8:Type></Type><Columns>\
+             <Column name=\"Value\" id=\"2\"><Type><v8:TypeId>{type_id}</v8:TypeId></Type></Column>\
+             </Columns></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        assert_eq!(
+            properties.attributes[0].columns[0].spec.types,
+            vec![format!("{}{type_id}", super::RAW_TYPE_ID_PREFIX)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_only_adopted_document_form_resolves_excluded_deletion_mark() -> anyhow::Result<()> {
+        let form = format!(
+            "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>SetDeletionMark</ExcludedCommand></CommandSet>\
+             <AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+             <RepostOnWrite>true</RepostOnWrite><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let xml = form.replace(
+            "</Form>",
+            r#"<BaseForm><AutoCommandBar name="FormCommandBar" id="-1"/></BaseForm></Form>"#,
+        );
+        let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let parsed = super::parse_form_body_plain(&body)?;
+        let expected =
+            ibcmd_form_native::form_standard_command_uuid("cfg:DocumentObject", "SetDeletionMark")
+                .unwrap();
+        assert!(parsed.layout.contains(expected));
+        let no_context = format!(
+            "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>SetDeletionMark</ExcludedCommand></CommandSet>\
+             <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        assert!(
+            super::compile_native_form_body_through(no_context.as_bytes(), None, None, None)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn binary_form_attribute_qualifiers_preserve_values_and_mixed_types() -> anyhow::Result<()> {
@@ -25314,6 +25853,58 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn table_undefined_properties_accept_only_a_single_nil_child() -> anyhow::Result<()> {
+        for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
+            for (body, valid) in [
+                (format!(r#"<{name} xsi:nil="true"/>"#), true),
+                (format!("<{name}/>"), false),
+                (format!("<{name}>value</{name}>"), false),
+                (
+                    format!(r#"<{name} xsi:nil="true"/><{name} xsi:nil="true"/>"#),
+                    false,
+                ),
+            ] {
+                let xml = format!(
+                    r#"{FORM_XML_HEAD}<ChildItems><Table name="List" id="1"><AutoRefresh>false</AutoRefresh>{body}</Table></ChildItems></Form>"#
+                );
+                let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+                let bag = super::native_table_property_bag(
+                    &properties.child_items[0],
+                    &Default::default(),
+                    None,
+                );
+                if valid {
+                    assert!(bag?.contains(&(key, r#"{"U"}"#.to_owned())));
+                } else {
+                    assert!(bag.is_err(), "{body}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_appearance_bindings_follow_filter_field_order() -> anyhow::Result<()> {
+        let fragment = r#"<ConditionalAppearance>
+            <dcsset:filter>
+                <dcsset:item>
+                    <dcsset:left xsi:type="dcscor:Field">List.First</dcsset:left>
+                    <dcsset:right xsi:type="dcscor:Field">List.Second</dcsset:right>
+                </dcsset:item>
+                <dcsset:item>
+                    <dcsset:left xsi:type="dcscor:Field">List.First</dcsset:left>
+                    <dcsset:right xsi:type="xs:string">literal</dcsset:right>
+                </dcsset:item>
+            </dcsset:filter>
+        </ConditionalAppearance>"#;
+        assert_eq!(
+            super::unresolved_conditional_appearance_bindings(fragment)?,
+            r#"2,"List.First","",{0},{0},"List.Second","",{0},{0}"#,
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+	<InformationRegister uuid="d1000000-0000-4000-8000-0000000000e1">
+		<InternalInfo/>
+		<Properties>
+			<ObjectBelonging>Adopted</ObjectBelonging>
+			<Name>ProbeSparseHistory</Name>
+			<Comment>source edit</Comment>
+			<ExtendedConfigurationObject>b1000000-0000-4000-8000-0000000000e1</ExtendedConfigurationObject>
+		</Properties>
+	</InformationRegister>
+</MetaDataObject>

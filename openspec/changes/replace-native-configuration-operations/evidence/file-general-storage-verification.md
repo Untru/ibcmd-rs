@@ -81,3 +81,22 @@ modules as unregistered. Both were independently scanned with zero policy
 occurrences. Only their empty file entries were added; every existing
 baseline file and occurrence record was preserved exactly. The mandatory
 guard then passed. The complete apply and final integrated CI remain open.
+
+## Scoped extraction (#860)
+
+Both original storage commits are retained. Against the parent artifact,
+the general-table suite failed first because the typed `Cell`, `Mutation`,
+`TableDefinition` and row APIs were absent (E0432/E0599). An independent
+readback regression created a tiny synthetic nonunique index with duplicate
+keys; with a unique declaration supplied only in memory, the old verifier
+returned `Ok(2)`. Verification now rejects duplicate live unique keys even
+when their key/record pairs match exactly. The writer already rejected
+duplicate unique keys in its tree builder. This adds no new storage encoding
+or write admission; no native platform or live database is involved.
+
+On the integrated Windows worktree, `cargo test --locked --offline -p
+ibcmd-filedb` passed 67 tests (35 unit, nine general-table, 16 native-fixture,
+seven Windows). All-target crate Clippy with `-D warnings`, workspace format
+check, physical-adapter policy guard, and strict validation of the existing
+OpenSpec change passed. The parent policy baseline is unchanged. Full
+integrated CI and real platform reopen remain separate acceptance gates.

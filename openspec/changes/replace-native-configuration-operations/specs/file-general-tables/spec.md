@@ -34,3 +34,10 @@ Unknown field or key encodings SHALL fail before publication.
 - **WHEN** a later mutation has an invalid field or duplicate unique key
 - **THEN** the database and previous backup remain byte-identical
 - **AND** only this attempt's work files are removed
+
+#### Scenario: A stored unique index has duplicate live keys
+
+- **GIVEN** a unique index declaration and duplicate keys for live records
+- **WHEN** the physical index is verified before or after publication
+- **THEN** verification rejects the inconsistent index even if its stored
+  key/record pairs agree with the records

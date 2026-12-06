@@ -25,6 +25,8 @@ pub struct Cli {
 pub enum Commands {
     /// Convert complete configurations offline through explicit format and profile adapters.
     Convert(ConvertArgs),
+    /// Preview, apply or build offline configuration translations.
+    Translate(crate::commands::translate::TranslateArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
@@ -40,6 +42,8 @@ pub enum Commands {
     /// stdout in Content-Length frames, as a language server; one process per
     /// editor window. Not the platform's `ibcmd server`.
     Serve(ServeArgs),
+    /// Persistent operator-bound configuration session over local stdio.
+    Agent(crate::server::AgentArgs),
     /// Compile one confirmed SQL editor import received on stdin.
     #[command(hide = true)]
     EditorSqlStageWorker,
@@ -536,6 +540,10 @@ pub struct CfExportArgs {
     /// Target source XML dialect.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Resolves references not present in the CFE itself.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["index", "update"])]
+    pub base_source: Option<PathBuf>,
     /// Replace files under the output directory.
     #[arg(long, alias = "force")]
     pub overwrite: bool,
@@ -623,6 +631,10 @@ pub struct CfLoadArgs {
     /// The .cf/.cfe/.epf/.erf the tree was exported from.
     #[arg(long)]
     pub base: PathBuf,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Used on both exports and while compiling edited descriptors.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
     /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
     /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(
@@ -657,6 +669,14 @@ pub struct CfBootstrapArgs {
     /// platform); independent from the container revision.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Gives names and TypeIds without adding base objects to CFE.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
+    /// Read-only XML export of the same extension. Supplies generated register
+    /// type UUIDs omitted by EDT; no reference objects or properties are copied.
+    #[arg(long, value_name = "DIR")]
+    pub extension_source: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.

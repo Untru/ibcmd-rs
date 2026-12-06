@@ -50,7 +50,7 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_resolvers,
+    compile_evidenced_template_with_picture_policy,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
@@ -78,7 +78,7 @@ use crate::module_blob::{
     raw_deflated_first_base64_payload_sha256, raw_deflated_help_content_sha256,
     raw_deflated_plain_sha256, role_rights_base_free_blockers, versions_base_free_blockers,
 };
-use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes};
+use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes_with_attachments};
 use crate::mssql_main_activation::{
     MainActivationDryRunReport, MainActivationExecutor, MainActivationMode, MainActivationPlan,
     MainActivationSnapshot as MainPublicationSnapshot, prepare_main_activation_for,
@@ -100,6 +100,8 @@ use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions, SqlParam, Sql
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
+mod import_guard;
+pub(crate) use import_guard::PreparedImport;
 pub(crate) mod empty_stage;
 pub mod files_stage;
 pub(crate) mod offline_compile;
@@ -2379,12 +2381,19 @@ pub(crate) fn compile_dcs_template_body(
                         "failed to read configuration picture context: {error:#}"
                     ))
                 })?;
-            compile_evidenced_template_with_resolvers(
+            let empty_spelling =
+                if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
+                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable
+                } else {
+                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Stored
+                };
+            compile_evidenced_template_with_picture_policy(
                 TemplateKind::DataCompositionSchema,
                 TemplateSource::Bytes(bytes),
                 source.dcs_style_items(),
                 &resolver,
                 picture_refs.as_ref(),
+                empty_spelling,
             )
         }
         None => compile_evidenced_template(
@@ -3738,29 +3747,41 @@ pub fn import_target_state(
     args: &MssqlStageSourceObjectsArgs,
     configuration_uuid: &str,
 ) -> Result<ImportTargetState> {
-    #[derive(Deserialize)]
-    struct Counts {
-        config_rows: i64,
-        configuration_rows: i64,
+    Ok(prepare_source_import(args, false, Some(configuration_uuid))?.target())
+}
+
+fn import_target_query(database: &str, configuration_uuid: &str) -> String {
+    ibcmd_sql::mssql_import::snapshot_query(database, Some(configuration_uuid))
+}
+
+pub(crate) fn prepare_source_import(
+    args: &MssqlStageSourceObjectsArgs,
+    trust_server_certificate: bool,
+    configuration_uuid: Option<&str>,
+) -> Result<PreparedImport> {
+    stage_timing::reset_from_env();
+    import_guard::prepare(args, trust_server_certificate, configuration_uuid)
+}
+
+pub(crate) fn stage_prepared_source_import(
+    args: &MssqlStageSourceObjectsArgs,
+    prepared: PreparedImport,
+) -> Result<StageSourceObjectsReport> {
+    let PreparedImport { sql, snapshot } = prepared;
+    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot))
+}
+
+#[cfg(test)]
+mod import_2019_regressions {
+    #[test]
+    fn initial_target_read_does_not_require_server_json() {
+        let query = super::import_target_query("db]name", "00000000-0000-4000-8000-000000000001");
+        assert!(
+            !query.contains("FOR JSON"),
+            "the initial import result must be serialized on the client: {query}"
+        );
+        assert!(query.contains("[db]]name]"));
     }
-    let sql = source_stage_sql(args)?;
-    let query = format!(
-        "SET NOCOUNT ON; USE {db}; SELECT COUNT_BIG(*) AS config_rows, COUNT_BIG(CASE WHEN FileName = N'{uuid}' THEN 1 END) AS configuration_rows FROM dbo.Config FOR JSON PATH;",
-        db = quote_ident(&args.database),
-        uuid = quote_string(configuration_uuid),
-    );
-    let json = query_json_required(&sql, &query, "import_target_state")
-        .with_context(|| format!("failed to read the Config table of {}", args.database))?;
-    let counts: Vec<Counts> =
-        serde_json::from_str(&json).context("failed to parse the Config row counts")?;
-    let counts = counts
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("the Config row count query returned no row"))?;
-    Ok(ImportTargetState {
-        config_rows: counts.config_rows,
-        holds_configuration: counts.configuration_rows > 0,
-    })
 }
 
 pub fn stage_source_objects(
@@ -3782,13 +3803,22 @@ pub(crate) fn stage_source_objects_with_source(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
 ) -> Result<StageSourceObjectsReport> {
+    stage_source_objects_prepared(args, sql_override, original, None)
+}
+
+fn stage_source_objects_prepared(
+    args: &MssqlStageSourceObjectsArgs,
+    sql_override: Option<SqlExec>,
+    original: Option<&MetadataSourceContext>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
+) -> Result<StageSourceObjectsReport> {
     if !args.files.is_empty() {
-        return stage_source_files(args, sql_override, original);
+        return stage_source_files(args, sql_override, original, snapshot);
     }
     if args.base_free {
-        return empty_stage::stage_source_objects_base_free(args);
+        return empty_stage::stage_source_objects_base_free(args, sql_override, snapshot);
     }
-    stage_source_objects_patch(args, None, sql_override, original)
+    stage_source_objects_patch(args, None, sql_override, original, snapshot)
 }
 
 /// `--file` (`infobase config import files`, #363): the objects the listed
@@ -3798,6 +3828,7 @@ fn stage_source_files(
     args: &MssqlStageSourceObjectsArgs,
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     if args.base_free {
         bail!(
@@ -3827,7 +3858,7 @@ fn stage_source_files(
         scoped.source_version =
             <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&version, true).ok();
     }
-    stage_source_objects_patch(&scoped, Some(&selection), sql_override, original)
+    stage_source_objects_patch(&scoped, Some(&selection), sql_override, original, snapshot)
 }
 
 /// `import files` adds to a stage `ConfigSave` already holds (8.5.1.1529:
@@ -3874,6 +3905,7 @@ fn stage_source_objects_patch(
     selection: Option<&files_stage::FilesSelection>,
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -4336,6 +4368,7 @@ fn stage_source_objects_patch(
             &common_modules,
             &patched_versions.blob,
             &additions,
+            snapshot,
         )?;
         if !args.script_only {
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
@@ -6718,7 +6751,9 @@ fn prepare_form_body_row(
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    if !source_listing::exists(&form_path) && !source_listing::exists(&module_path) {
+    let has_form_layout = source_listing::exists(&form_path)
+        || source.is_some_and(|source| source.has_preloaded_input(&form_path));
+    if !has_form_layout && !source_listing::exists(&module_path) {
         // An ordinary form's body is `Ext/Form.bin`, the stored row
         // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
         let ordinary = form_path.with_extension("bin");
@@ -6739,7 +6774,7 @@ fn prepare_form_body_row(
         return Err(anyhow!("unsupported Form body: {reason}"));
     }
     let body_id = format!("{}.0", properties.uuid);
-    let form_xml = if source_listing::exists(&form_path) {
+    let form_xml = if has_form_layout {
         read_stage_source(source, &form_path)
             .with_context(|| format!("failed to read Form XML {}", form_path.display()))?
     } else {
@@ -6788,24 +6823,49 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
+    let inherited_form = if let Some(source) =
+        source.filter(|source| source.has_external_form_sources())
+        && !form_xml.is_empty()
+    {
+        let xml = read_stage_source(Some(source), xml_path)?;
+        crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
+            .map(|uuid| source.external_form_source(&uuid))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let pack_from_source = || {
+        if let Some(inherited) = inherited_form.as_deref() {
+            ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+                inherited,
+            )
+        } else {
+            pack_native_form_body_blob(
+                &form_xml,
+                module_text.as_deref(),
+                source,
+                Some(native_items_root.as_path()),
+            )
+        }
+    };
     let native = || {
         (!form_xml.is_empty())
             .then(|| {
-                pack_native_form_body_blob(
-                    &form_xml,
-                    module_text.as_deref(),
-                    source,
-                    Some(native_items_root.as_path()),
-                )
-                .inspect_err(|error| {
-                    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                        eprintln!(
-                            "native form writer refused {}: {error:#}",
-                            form_path.display()
-                        );
-                    }
-                })
-                .ok()
+                pack_from_source()
+                    .inspect_err(|error| {
+                        if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                            eprintln!(
+                                "native form writer refused {}: {error:#}",
+                                form_path.display()
+                            );
+                        }
+                    })
+                    .ok()
             })
             .flatten()
     };
@@ -6870,12 +6930,7 @@ fn prepare_form_body_row(
         let refusal = if form_xml.is_empty() {
             "the form has a module but no Form.xml".to_string()
         } else {
-            match pack_native_form_body_blob(
-                &form_xml,
-                module_text.as_deref(),
-                source,
-                Some(native_items_root.as_path()),
-            ) {
+            match pack_from_source() {
                 Ok(_) => "the native writer accepted it on a second run".to_string(),
                 Err(error) => format!("{error:#}"),
             }
@@ -6936,12 +6991,7 @@ fn prepare_form_body_row(
         // The patch of the target's layout is the last resort after the native
         // writer; its own refusal (a binding to a removed attribute, ...) is
         // the reason worth naming.
-        let refusal = match pack_native_form_body_blob(
-            &form_xml,
-            module_text.as_deref(),
-            source,
-            Some(native_items_root.as_path()),
-        ) {
+        let refusal = match pack_from_source() {
             Err(error) => format!("{error:#}"),
             Ok(_) => "it accepts the form on a second run".to_string(),
         };
@@ -7162,18 +7212,6 @@ fn read_help_source_parts(
     let page_names = parse_help_pages_from_xml(&xml)
         .with_context(|| format!("failed to parse {label} XML {}", body_path.display()))?;
     let help_dir = body_path.with_extension("");
-    let mut pages = Vec::with_capacity(page_names.len());
-    for page in page_names {
-        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
-            return Err(anyhow!("unsupported {label} page name: {page}"));
-        }
-        let page_path = help_dir.join(format!("{page}.html"));
-        let content = read_stage_source(source, &page_path)
-            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
-        let content = html_page_storage_bytes(&content, owner, source)
-            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
-        pages.push((page, content));
-    }
     let mut files = Vec::<(String, Vec<u8>)>::new();
     let files_dir = help_dir.join("_files");
     if source_listing::exists(&files_dir) {
@@ -7204,6 +7242,21 @@ fn read_help_source_parts(
                 .cmp(&right.0.to_lowercase())
                 .then_with(|| left.0.cmp(&right.0))
         });
+    }
+    let mut pages = Vec::with_capacity(page_names.len());
+    for page in page_names {
+        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
+            return Err(anyhow!("unsupported {label} page name: {page}"));
+        }
+        let page_path = help_dir.join(format!("{page}.html"));
+        let content = read_stage_source(source, &page_path)
+            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
+        let content =
+            html_page_storage_bytes_with_attachments(&content, owner, source, |attachment| {
+                files.iter().any(|(name, _)| name == attachment)
+            })
+            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
+        pages.push((page, content));
     }
     Ok((pages, files))
 }
@@ -9783,6 +9836,23 @@ fn build_bulk_stage_apply_sql(
     expected_total_rows: usize,
     require_empty_config_save: bool,
 ) -> String {
+    let sql = build_bulk_stage_apply_body(
+        database,
+        table,
+        staged_rows,
+        expected_total_rows,
+        require_empty_config_save,
+    );
+    crate::mssql_live_continue::guard_pending_live(database, &sql)
+}
+
+fn build_bulk_stage_apply_body(
+    database: &str,
+    table: &str,
+    staged_rows: usize,
+    expected_total_rows: usize,
+    require_empty_config_save: bool,
+) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
     let empty_stage_guard = if require_empty_config_save {
         "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))\n    THROW 55006, 'import files cannot replace an existing ConfigSave stage', 1;\n"
@@ -9817,7 +9887,7 @@ fn build_bulk_stage_apply_sql(
          DROP TABLE {stage};\n",
         db = quote_ident(database),
     );
-    crate::mssql_live_continue::guard_pending_live(database, &sql)
+    sql
 }
 
 fn bulk_stage_paths(base: Option<&PathBuf>, database: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -9986,6 +10056,7 @@ fn stage_source_rows_bulk(
     common_modules: &[PreparedCommonModuleObjectStage],
     versions_blob: &[u8],
     additions: &StageAdditions,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<Vec<PathBuf>> {
     let rows = bulk_stage_rows(
         metadata_objects,
@@ -10009,15 +10080,21 @@ fn stage_source_rows_bulk(
     // `root` and `version` join the staged rows in ConfigSave.
     let staged_parts = bulk_stage_part_count(&rows);
     let expected_total_rows = staged_parts + 2;
+    let build = if snapshot.is_some() {
+        build_bulk_stage_apply_body
+    } else {
+        build_bulk_stage_apply_sql
+    };
+    let statements = build(
+        &args.database,
+        &table,
+        staged_parts,
+        expected_total_rows,
+        args.native_files.is_some(),
+    );
     fs::write(
         &apply_path,
-        build_bulk_stage_apply_sql(
-            &args.database,
-            &table,
-            staged_parts,
-            expected_total_rows,
-            args.native_files.is_some(),
-        ),
+        import_guard::protect(snapshot, &args.database, &table, &rows, statements)?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
     if !args.script_only {

@@ -658,6 +658,12 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
             .map(|(n, row)| Ok((*n, key(table, definition, row, collation)?)))
             .collect::<Result<Vec<_>>>()?;
         expected.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        if definition.unique && expected.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+            return Err(corrupt(format!(
+                "{}: duplicate unique index key in {}",
+                table.name, definition.name
+            )));
+        }
         let entries =
             index::read_index_checked(&object, pager.page_size(), n, &mut |_| pager.check_read())?;
         if entries != expected {
@@ -819,4 +825,69 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
+    use std::{fs, io::Read};
+
+    #[test]
+    fn verification_refuses_duplicate_keys_in_a_declared_unique_index() {
+        let path = std::env::temp_dir().join(format!(
+            "ibcmd-general-unique-verifier-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = TestScratch::adopt(path);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny.1CD.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(scratch.join("1Cv8.1CD"), bytes).unwrap();
+        let definition = TableDefinition {
+            name: "TESTKEYS".into(),
+            fields: vec![Field {
+                name: "KEY".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 4,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "BYKEY".into(),
+                unique: false,
+                fields: vec![IndexField {
+                    name: "KEY".into(),
+                    length: 4,
+                }],
+            }],
+        };
+        let rows = vec![vec![Binary(vec![1, 2, 3, 4])]; 2];
+        open_for_write(&scratch)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &rows,
+            }])
+            .unwrap();
+        let mut db = FileDb::open(&scratch).unwrap();
+        assert_eq!(db.verify_table_indexes(&definition.name).unwrap(), 2);
+        // The bytes and tree agree; a corrupt unique declaration cannot be
+        // considered verified merely because its key/record pairs match.
+        // Alter only the in-memory definition, not the disposable file.
+        let mut declared = db.tables[&definition.name].clone();
+        declared.indexes[0].unique = true;
+        let collation = crate::known_collation(&db.locale).unwrap();
+        let error = verify(&mut db.pager, &declared, collation).unwrap_err();
+        assert!(error.to_string().contains("duplicate unique index key"));
+    }
 }

@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "status": "PASS",
+  "scope": "Clean-room PostgreSQL direct typed-EDT import and two-step control; partial issue773 acceptance only",
+  "source": "b9c12e36786b69b70f4dde40922d719ef33c409b",
+  "product_version": "ibcmd-rs 0.7.0",
+  "binary_sha256": "44ef03a3f2d1672a2e4bd477ca5167bcbeb25678ea32fe794083b80fbb306e37",
+  "binary_embeds_git_commit": false,
+  "compile_inputs_canonical_sha256": "a7723adfb9d8ae4e17c0aa0436cac741bc31e5ffe157b18cc24c340a85b1f37d",
+  "compile_input_count": 1609,
+  "native_platform": "8.3.27.2214",
+  "native_sha256": "11c77778927faef858fa4ab544ed627b9b6824a623ee7e5d6e6d5a0cf732d02b",
+  "server": {
+    "version": "18.1",
+    "collation": "Russian_Russia.1251",
+    "encoding": "UTF8"
+  },
+  "environment": {
+    "LANG": "ru_RU.UTF-8",
+    "IBCMD_RS_WORKERS": 2,
+    "IBCMD_RS_IO_WORKERS": 2
+  },
+  "controller_sha256": "40675ce5a1dedc56ae973d5860f9bf4a3724f48cea4f3374cf74fc62181fc9da",
+  "input": {
+    "cf_path": "tests/fixtures/external/home_page/two_variable/input.cf",
+    "cf_sha256": "f2a236f7babbc194655e903e24f7686d25dc368ec6c4d0dd61af047b8db8b86a",
+    "typed_preparation_source": "39eb9cc4bb5cc6a1427279e3ed8b6b4dd88f4c54",
+    "typed_preparation_binary_sha256": "d65dcaff192c8433f59de36ab7cf445fa71e823c849267fd07092a1ec2c57955",
+    "provenance_removed": true,
+    "authentic_edt_export_claimed": false,
+    "native_source": {
+      "CommonForms/ФормаСлева/Ext/Form/Module.bsl": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf",
+      "CommonForms/ФормаСлева/Ext/Form.xml": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5",
+      "CommonForms/ФормаСлева.xml": "db2f165adf0fb4eb40f8c856690fc146befa4ea82c074b452f61ac80ac4e19bc",
+      "CommonForms/ФормаСправа/Ext/Form/Module.bsl": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf",
+      "CommonForms/ФормаСправа/Ext/Form.xml": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5",
+      "CommonForms/ФормаСправа.xml": "1988ebf27c1eaa253c12e471d2c232096551c2a4413b88c70467337f860b4e7f",
+      "ConfigDumpInfo.xml": "957c1f9c4c8b76280f423d40e0671101552a7eb1ce444a45dd158e2af511bb58",
+      "Configuration.xml": "65ecb4dbf64e2a0ccd929d4f1e80230c9c92336f59bb7c501c0ef56abb8dcec3",
+      "Ext/ClientApplicationInterface.xml": "0a84b26395fff630f14b8f18797442a56711213444fcd8ba69d28f5e42c100e8",
+      "Ext/HomePageWorkArea.xml": "507f1091c632e27f28a43c130c4f87e2dcf251a238a3c29f2a282414a0f9d81c",
+      "Languages/Русский.xml": "ddfd511fb5397985bb76298eea53c970dd647e10c40c24e2a0e7a4ca66aae250"
+    },
+    "typed_project": {
+      ".project": "f449f76c933e0836986cb6a3ff6946a3ba1898682f5fc0dfcab8bdbcd0f07a5f",
+      ".settings/org.eclipse.core.resources.prefs": "1a5b17d8a429f89e30d0d5fc6e12e81d37ea8f6f3f4a206383f4af8564292ac0",
+      "DT-INF/PROJECT.PMF": "8bdb75f5592bfb452f6bc1a1f76eba96856bb410fbea43bfd5e8a2ab22b6e628",
+      "src/CommonForms/ФормаСлева/Form.form": "3bd2cf051ff0bc065547f830955a627df0576aeaa40b5718b49f8f9edc18bc9f",
+      "src/CommonForms/ФормаСлева/Module.bsl": "8fbb9507a82b1600dc7566a6504fbf217c90ffb3f617899ba55ff0e5c2235a8e",
+      "src/CommonForms/ФормаСлева/ФормаСлева.mdo": "9e14ec16adf0a1a4ac6a2ecab9b38167fb133b0e578ea2d0e60379af9636e37a",
+      "src/CommonForms/ФормаСправа/Form.form": "3bd2cf051ff0bc065547f830955a627df0576aeaa40b5718b49f8f9edc18bc9f",
+      "src/CommonForms/ФормаСправа/Module.bsl": "8fbb9507a82b1600dc7566a6504fbf217c90ffb3f617899ba55ff0e5c2235a8e",
+      "src/CommonForms/ФормаСправа/ФормаСправа.mdo": "62e5684ee690bc8d4f34100143764ad19584f5fe1322a5154ae2f7d9c730270a",
+      "src/Configuration/ClientApplicationInterface.cai": "f09df8b8c34020faa162b2344be18114ca3106d962713bd285ef62a84b30a52d",
+      "src/Configuration/Configuration.mdo": "cf4288ae7ca80ce69ca0287e25ca851ddd639f983fb4932eed1adb82d36b5a4a",
+      "src/Configuration/HomePageWorkArea.hpwa": "25270b70d74f6d7b98bfda4d509bc6016917664ff93dd35efd5e1dd9b658e908"
+    },
+    "two_step_xml": {
+      "CommonForms/ФормаСлева/Ext/Form/Module.bsl": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf",
+      "CommonForms/ФормаСлева/Ext/Form.xml": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5",
+      "CommonForms/ФормаСлева.xml": "db2f165adf0fb4eb40f8c856690fc146befa4ea82c074b452f61ac80ac4e19bc",
+      "CommonForms/ФормаСправа/Ext/Form/Module.bsl": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf",
+      "CommonForms/ФормаСправа/Ext/Form.xml": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5",
+      "CommonForms/ФормаСправа.xml": "1988ebf27c1eaa253c12e471d2c232096551c2a4413b88c70467337f860b4e7f",
+      "Configuration.xml": "65ecb4dbf64e2a0ccd929d4f1e80230c9c92336f59bb7c501c0ef56abb8dcec3",
+      "Ext/ClientApplicationInterface.xml": "0a84b26395fff630f14b8f18797442a56711213444fcd8ba69d28f5e42c100e8",
+      "Ext/HomePageWorkArea.xml": "507f1091c632e27f28a43c130c4f87e2dcf251a238a3c29f2a282414a0f9d81c",
+      "Languages/Русский.xml": "ddfd511fb5397985bb76298eea53c970dd647e10c40c24e2a0e7a4ca66aae250"
+    }
+  },
+  "cases": {
+    "direct": {
+      "before_sha256": "528455c49721002beaad139fea824080e665e6341fe8c55844000052389fa829",
+      "staged_sha256": "457398317135aa82f1be21174969047f720b6a9aaeb2551da36c4c1a757c0faf",
+      "invalid_state_sha256": "457398317135aa82f1be21174969047f720b6a9aaeb2551da36c4c1a757c0faf",
+      "invalid_state_unchanged": true,
+      "tables_compared": 72,
+      "staged_parts": 12,
+      "verification": {
+        "checked_files": 10,
+        "identical_files": 10,
+        "state_rows": 11,
+        "read_seconds": 0.0,
+        "export_seconds": 0.014,
+        "total_seconds": 0.0153107
+      },
+      "native_parity": {
+        "files": 11,
+        "byte_equal": 10,
+        "config_version_attributes": 8
+      }
+    },
+    "two-step": {
+      "before_sha256": "d3973b1e902f92cb1d619540689ef12ce227f6ccde4a9c33fec20248dadba716",
+      "staged_sha256": "3b2991ece3c6a12ce8c7648f2a12dc5c921233d33fd2c287486f9a9b3efb06c2",
+      "invalid_state_sha256": "3b2991ece3c6a12ce8c7648f2a12dc5c921233d33fd2c287486f9a9b3efb06c2",
+      "invalid_state_unchanged": true,
+      "tables_compared": 72,
+      "staged_parts": 12,
+      "verification": {
+        "checked_files": 10,
+        "identical_files": 10,
+        "state_rows": 11,
+        "read_seconds": 0.0,
+        "export_seconds": 0.008,
+        "total_seconds": 0.0091208
+      },
+      "native_parity": {
+        "files": 11,
+        "byte_equal": 10,
+        "config_version_attributes": 8
+      }
+    }
+  },
+  "steps": [
+    {
+      "step": "candidate-convert",
+      "exit": 0,
+      "seconds": 0.6509610000066459
+    },
+    {
+      "step": "direct-native-create",
+      "exit": 0,
+      "seconds": 4.889689899981022
+    },
+    {
+      "step": "direct-import",
+      "exit": 0,
+      "seconds": 0.28655700001399964
+    },
+    {
+      "step": "direct-invalid-refusal",
+      "exit": 4294967295,
+      "seconds": 0.07211330003337935
+    },
+    {
+      "step": "direct-native-apply",
+      "exit": 0,
+      "seconds": 3.054925500007812
+    },
+    {
+      "step": "direct-native-export",
+      "exit": 0,
+      "seconds": 2.277363199973479
+    },
+    {
+      "step": "two-step-native-create",
+      "exit": 0,
+      "seconds": 2.494164499978069
+    },
+    {
+      "step": "two-step-import",
+      "exit": 0,
+      "seconds": 0.1148543999879621
+    },
+    {
+      "step": "two-step-invalid-refusal",
+      "exit": 4294967295,
+      "seconds": 0.16951900004642084
+    },
+    {
+      "step": "two-step-native-apply",
+      "exit": 0,
+      "seconds": 2.8094576000003144
+    },
+    {
+      "step": "two-step-native-export",
+      "exit": 0,
+      "seconds": 2.297067800012883
+    }
+  ],
+  "converted_source_matches_preparation": true,
+  "direct_vs_two_step": {
+    "files": 11,
+    "byte_equal": 10,
+    "config_version_attributes": 8
+  },
+  "acceptance_out_of_scope": [
+    "EDT extensions",
+    "ERP wall/peak-memory benchmark",
+    "BSP/ERP PostgreSQL matrix",
+    "New native platform versions",
+    "Full CI or merge approval"
+  ]
+}

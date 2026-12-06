@@ -1,0 +1,101 @@
+{
+  "protocol": "issue336-tiny-native-control-v1",
+  "status": "controller_preparation_NOT_whole_issue336",
+  "date": "2026-12-01",
+  "source_base": "39eb9cc4bb5cc6a1427279e3ed8b6b4dd88f4c54",
+  "capture_working_file_sha256": {
+    "scripts/apply-trace/trace.ps1": "0766bf18f1adaab4bd807230845454877156a2c98a9c4a4718752a0e41c8518a",
+    "scripts/apply-trace/lib/common.ps1": "f93449df37dc862fcaed0e2cb4b57c19541579ca33dbab3c4a9d0fcbb4854481"
+  },
+  "post_capture_source_delta": "trace.ps1: two documentation comments corrected; all executable bytes unchanged. Exact measured files archived privately.",
+  "current_capture_file_sha256": {
+    "scripts/apply-trace/trace.ps1": "80343a2e19a56636cd4a3026450fb271072b9e4a771ba5cc9f13a858154518f3",
+    "scripts/apply-trace/lib/common.ps1": "f93449df37dc862fcaed0e2cb4b57c19541579ca33dbab3c4a9d0fcbb4854481"
+  },
+  "SQL": "15.0.2210.4",
+  "native": "8.3.27.2214",
+  "native_sha256": "11c77778927faef858fa4ab544ed627b9b6824a623ee7e5d6e6d5a0cf732d02b",
+  "ERP_input_used": false,
+  "inspection_transport": {
+    "provider": "System.Data.SqlClient",
+    "Encrypt": true,
+    "TrustServerCertificate": "false by default; explicit true only for local self-signed control",
+    "password_source": "child environment via SqlCredential, native stdin",
+    "existing_login_verified_by_server": true,
+    "native_platform_policy_changed": false
+  },
+  "facts": {
+    "native_created_tables": 72,
+    "events": 848,
+    "first_sequence": 1,
+    "last_sequence": 848,
+    "sequence_gaps": 0,
+    "duplicate_sequences": 0,
+    "every_event_owned_pid": true,
+    "every_event_owned_database": true,
+    "raw_and_parsed_event_counts_equal": true,
+    "actual_schema_equals_raw_create_table_set": true,
+    "maximum_statement_characters": 44352,
+    "no_parsed_statement_truncation": true,
+    "measured_loss_counters_zero": true,
+    "stop_confirmed": true,
+    "exact_owned_XE_session_absent": true,
+    "all_SQL_files_under_owned_F_lab": true
+  },
+  "native_SQL_sessions": 2,
+  "event_counts": {
+    "sql_statement_completed": 405,
+    "sql_batch_completed": 332,
+    "rpc_completed": 93,
+    "sql_transaction": 18
+  },
+  "xel_sha256": {
+    "ibcmd_rs_04_uh336probe_1_20261201181155_0_134406115152530000.xel": "0dcbd4612ad81d5afbaf2896dd27047957896c6142878b84d4945d9c2f55f396"
+  },
+  "trace_artifact_sha256": {
+    "command.log": "5672c24aef1dc6f0ac461c136e03218762e3f4c77d55e672168c4f45b96902b2",
+    "data-writes.tsv": "ddebe712c765ea0bc5219e165ff90d304733cf07e0c348f49f4f13bebad8b760",
+    "ddl.sql": "3e1070419c3babdebb1b494dad82004c1b4bbab7ea7bb5213e38d096b6934e06",
+    "events.tsv": "f800ab496749186993185234f4c034a08c17319fc4b35ce7029707477b6978a1",
+    "events.tsv.gz": "2a54b3a917dfd0f5f28ec1a7add92e4583155f9925e10281369db37445f8db0f",
+    "events.xml.gz": "31124f215685b8950e171431418b1188c9ace9e138ddd89398412b38c7b8570f",
+    "groups.md": "b59eba9522cace5f456beb616605c622b475b4fb779f96cb73fcf757a9877711",
+    "groups.tsv": "4153030347939360a14fb9f9407b5c2c72f61404a3de05120e24bed778fd9ef8",
+    "payloads.jsonl": "8b23d76eb790bcf99309b0121dcc0520b2959ca28c527b420bc6a08aa69126c5",
+    "service-writes.tsv": "b3be1738af73c9618fce54b0838bca00ee84e6cb87b42cd9f9c3c6f5c78d508b",
+    "session.sql": "507ee2b76be20f284c45ef9f17f7132793af8b740bf1c4d824fd5222cafe5163",
+    "sessions.tsv": "b14f392bf057770a1fd5dd2ef6796b84cd4cfa544165539bdcfc27ba111987ee",
+    "slowest.tsv": "44be2d782cc493b99f87c749c6acbef57e5b3d6bac2ee90f06c1d321c87600e2",
+    "summary.md": "960751593c89823252112f57372332c2a73c87fc3ed87231c3ad1a92e7cb8497",
+    "timeline.md": "72c8dba681c25489e79e58214c3c071848ef07287e38bcf6b819e92328e960d3",
+    "trace-meta.json": "df09bcc4a62a2517fbb976a8a93ec07fb2a5c7d82b15b995118ff870a5ab502d",
+    "transactions.tsv": "3036b72c0245a9933623eb513e1c36c307be36498bed8b4210bfeb06003d2fe2",
+    "write-phases.md": "9ac500b8382f2fc0f286e4dbc5e57a897db907f3c4b39aeed4a741ef16d35b20"
+  },
+  "private_readback_sha256": "eeb8eebcc30a17933c92a8edd3d362ab5565b2e7c099d35a15012d4d86018123",
+  "offline_controls": {
+    "passed": 48,
+    "new_SQL_auth_tests": 4,
+    "new_scope_test": 1,
+    "new_stop_marker_test": 1,
+    "legacy_path_escape_preserved_with_Windows_junction": true
+  },
+  "receipt_sha256": {
+    "portable-baseline.log": "07458b00a392e3731b6474ea36c678bca04cc4cb3eb0b660e9e694e17d472ab9",
+    "portable-junction-green.log": "a7aa8a4b00c5065288b94488683a900885c644597683f9bbf604e53372bea532",
+    "connection-final-red.log": "e5a471331d7dec97f8bf1f557b76355cddeebd55acb2c95b190c537cfc44477c",
+    "connection-green2.log": "25c8d80befb9661b2604a4c4257b512eec7977dd7a7e1ff68aced30fe2df3372",
+    "scope-red.log": "96577f3b00ebc83c7ed35bfb86513d85d0ff7d2155ab43afd7f0091b56d6f0c9",
+    "scope-green.log": "8323fc030a638caeeb4edcb45ead9b19386fcf3b633254b0ed55df8113decc11",
+    "stop-gate-red.log": "5dfa1040409bdfc7cd60dec85765cc2764d2f5523a358cb44ca7d7d03e688eb7",
+    "portable-phase1-final.log": "33c2866c3b12030165e7e46aa1f926d0aadf4031e040d24da417d3b6415263e5"
+  },
+  "limits": [
+    "not an ERP trace",
+    "no remaining attribute/new-database ERP case measured",
+    "strict full physical per-part service-row evidence not yet implemented",
+    "heavy ERP operations on coordinated I/O hold",
+    "aggregate CI and independent final review pending",
+    "native command elapsed includes controller handshake; no performance inference"
+  ]
+}

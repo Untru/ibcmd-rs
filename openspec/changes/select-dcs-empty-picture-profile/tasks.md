@@ -1,0 +1,5 @@
+- [x] 1. Reproduce #773 with a complete native1150 template before changing production code; preserve the exact baseline binary and red receipt.
+- [x] 2. Add a named, explicit build policy and carry it through export and import inverse validation without changing native expectations.
+- [x] 3. Compare complete explicit1150/1529 DCS outputs and preserve the existing unprofiled coverage regression (2 passed).
+- [x] 4. Verify policy admission and unknown-shape/named-picture rejection controls and real verified EDT import for1150, through both flag and settings; incompatible1529 import leaves database bytes unchanged.
+- [ ] 5. Run targeted checks, the exact integrated localCI gate, independent review and current-head GitHub checks; publish reproducible evidence.

@@ -5,13 +5,11 @@
 # printing the user prompt).
 
 $script:Lab = if ($env:IMPORT_LAB) { $env:IMPORT_LAB } else { 'F:\ibcmd\lab\04\import' }
-$script:Ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe'
-$script:NativeUser = 'Администратор'
 $script:Lock = 'F:\ibcmd\lab\04\tools\heavy-lock.ps1'
 
 # The platform the native ibcmd of the next calls belongs to: '8.3.27' (the default) or '8.5'. The 8.5 БСП clones keep
 # the administrator as "Администратор (обычное приложение)" with an empty password.
-function Set-NativePlatform([string]$Platform, [switch]$NoUser) {
+function Set-NativePlatform([ValidateSet('8.3.27', '8.5')][string]$Platform, [switch]$NoUser) {
     if ($Platform -eq '8.5') {
         $script:Ibcmd = 'C:\Program Files\1cv8\8.5.1.1150\bin\ibcmd.exe'
         $script:NativeUser = '"Администратор (обычное приложение)"'   # quoted: it holds spaces and Start-Process does not quote
@@ -22,6 +20,8 @@ function Set-NativePlatform([string]$Platform, [switch]$NoUser) {
     # The ERP УХ clones have no users: no --user at all.
     if ($NoUser) { $script:NativeUser = '' }
 }
+
+Set-NativePlatform '8.3.27'
 
 # The command line without an empty --user=.
 function Drop-EmptyUser([string[]]$Arguments) { @($Arguments | Where-Object { $_ -ne '--user=' }) }

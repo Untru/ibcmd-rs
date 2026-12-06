@@ -158,7 +158,12 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
                 .unwrap();
             }
         }
-        writeln!(sql, "IF EXISTS (SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} EXCEPT SELECT * FROM {expected}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
+        let actual = format!(
+            "SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}"
+        );
+        // Count plus both set differences binds the complete multiset, even
+        // if a damaged source table has lost uniqueness of its physical key.
+        writeln!(sql, "IF EXISTS ({actual} EXCEPT SELECT * FROM {expected}) OR EXISTS (SELECT * FROM {expected} EXCEPT {actual}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
     }
     sql.push_str("SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.DBSchema WITH (TABLOCKX,HOLDLOCK);\nSELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.SchemaStorage WITH (TABLOCKX,HOLDLOCK);\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.DBSchema) <> 1 OR NOT EXISTS (SELECT 1 FROM dbo.DBSchema WHERE HASHBYTES('SHA2_256',SerializedData) = {}) THROW 57304, 'DBSchema snapshot changed', 1;", digest(&snapshot.published_schema)).unwrap();
