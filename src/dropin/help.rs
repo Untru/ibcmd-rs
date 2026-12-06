@@ -361,6 +361,13 @@ pub fn infobase_help(program: &str) -> String {
                 Только обычное активное состояние, без подготовленной стадии.
                 Не читает значения разделителей или данные пользователей.
 
+            extension list
+                Список активного реестра расширений File, PostgreSQL и MSSQLServer.
+                Не изменяет базу; подготовленный ConfigCAS не заменяет активный хеш.
+
+            extension info --name=<name>
+                Информация об одном расширении по точному имени из того же реестра.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -456,7 +463,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id, config data-separation list
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config generation-id, config data-separation list, config extension list/info
 
 Привязка RAS для import/apply --extension:
 
@@ -494,12 +501,17 @@ mod tests {
             "ibcmd infobase config check",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
-            "ibcmd infobase config extension",
+            "ibcmd infobase config extension create",
+            "ibcmd infobase config extension update",
+            "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
         }
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
+        assert!(help.contains("extension info --name=<name>"));
+        assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config extension info"));
         for word in [
             "--locale=<name>",
             "--date-offset=<years>",
