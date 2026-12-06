@@ -6,6 +6,7 @@
 
 /// The configuration's own common-template family (`CommonTemplates/`).
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
+pub const COMMON_PICTURE_KIND: &str = "CommonPicture";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
 pub const ENUM_KIND: &str = "Enum";

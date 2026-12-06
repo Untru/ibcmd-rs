@@ -20,3 +20,24 @@ impl Base64Payload {
     pub const TOKEN_SLOT: usize = 0;
     pub const PREFIX: &'static str = "#base64:";
 }
+
+/// Only the scalar common-template body kinds measured for first publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarTemplateKind {
+    Text,
+    Binary,
+}
+
+impl ScalarTemplateKind {
+    pub fn from_native_code(code: i64) -> Option<Self> {
+        let name = super::external_named::TEMPLATE_TYPES
+            .iter()
+            .find(|(_, value)| *value == code)?
+            .0;
+        match name {
+            "TextDocument" => Some(Self::Text),
+            "BinaryData" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}

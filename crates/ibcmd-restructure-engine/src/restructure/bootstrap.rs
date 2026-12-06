@@ -7,6 +7,7 @@
 mod enumerations;
 mod physical;
 mod registry_only;
+mod resources;
 mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +23,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
-    LANGUAGE_KIND, configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
+    DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -232,7 +233,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     for (kind, objects) in &root_facts.children {
         let supported_kind = matches!(
             kind.as_str(),
-            LANGUAGE_KIND | COMMON_MODULE_KIND | CATALOG_KIND | DOCUMENT_KIND | ENUM_KIND
+            LANGUAGE_KIND
+                | COMMON_MODULE_KIND
+                | CATALOG_KIND
+                | DOCUMENT_KIND
+                | ENUM_KIND
+                | COMMON_PICTURE_KIND
+                | COMMON_TEMPLATE_KIND
         ) || registry_only::admitted(kind);
         ensure!(
             supported_kind,
@@ -380,6 +387,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut physical_objects = Vec::new();
+    let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -406,6 +414,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+                COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
+                    let (header, body) = resources::decode(&kind, blob, &context)?;
+                    ensure!(
+                        common_resources.insert(object.clone(), body).is_none(),
+                        "duplicate common resource owner"
+                    );
+                    header
+                }
                 kind if registry_only::admitted(kind) => registry_only_headers
                     .remove(&object)
                     .context("registry-only owner lacks its verified descriptor")?,
@@ -501,6 +517,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if let Some(body) = common_resources.get(owner) {
+                resources::validate(kind, *body, suffix, staged[name])
+                    .with_context(|| format!("invalid common resource body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             ensure!(
                 kind != ENUM_KIND,
                 "initial enumeration assets are not implemented"

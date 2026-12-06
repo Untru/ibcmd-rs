@@ -9,9 +9,10 @@
 //! `docs/apply/derived-caches.md`. These are native protocol facts, not EDT
 //! metadata-object slots or per-application identities.
 
+pub use ibcmd_schema::common_resource::ScalarTemplateKind;
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
-    StaticRegistryKind,
+    CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, DOCUMENT_KIND,
+    ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND, StaticRegistryKind,
 };
 
 pub mod configuration_rows {
