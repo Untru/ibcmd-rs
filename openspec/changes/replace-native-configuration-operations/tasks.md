@@ -130,6 +130,11 @@ and `verify-change` / `review-change` to each integrated increment.
   usage for Catalog/Document consumers. Check complete service and
   physical state on both profiles, with real SQL acceptance separate.
   [Design](design-initial-defined-type-892.md).
+- [ ] 7q (#896). Publish measured CommonPicture and scalar CommonTemplate
+  descriptors and packed bodies with exact Source grammar, independent of
+  standalone compatibility byte/ratio quotas. Verify File XML/CF and shared
+  plans; live SQL and other resource families/lifecycles remain open.
+  [Design](design-first-common-resources-896.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
