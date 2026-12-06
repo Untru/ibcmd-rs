@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{EXIT_FAILED, parse::Common, read_requested_password, sql_server_name};
 use crate::infobase::{ConnectionRequest, PlatformNeed, resolve_connection};
+use crate::mssql_dump::config_save::MssqlGenerationCounts;
 use crate::sql::{
     Dbms, ScriptVariables, SqlClient, SqlExec, SqlOptions, SqlParam, SqlRow, SqlTarget,
     mssql::{TdsConnection, TdsPool, sql_row},
@@ -82,8 +83,8 @@ fn read(common: &Common) -> Result<String> {
     // Bind the dedicated session's catalog to the selected database.
     target.database = Some(config.db_name.clone());
     let connection = TdsPool::new(target.clone(), 1)?.dedicated()?;
-    held_read(target, connection, &config.db_name, |sql| {
-        crate::mssql_dump::config_save::read_generation_id(sql, &config.db_name, None, None)
+    held_read(target, connection, &config.db_name, |sql, counts| {
+        crate::mssql_dump::config_save::read_mssql_generation_id(sql, &config.db_name, counts)
     })
 }
 
@@ -161,8 +162,8 @@ const ROLLBACK: &str = "ROLLBACK TRANSACTION;";
 const ADMISSION: &str = "SELECT
  CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),
  CONVERT(bigint,ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)),
- (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'Config' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0),
- (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'ConfigSave' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'Config' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'ConfigSave' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
  (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave'))";
 
 fn state(connection: &mut impl Session) -> Result<(i64, i64)> {
@@ -186,13 +187,14 @@ fn require_state(connection: &mut impl Session, expected: (i64, i64)) -> Result<
     Ok(())
 }
 
-fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Result<()> {
+fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Result<u64> {
     // A shared table lock under HOLDLOCK/serializable survives until the
     // owner's rollback. COUNT_BIG supplies one complete receipt even for an
     // empty table. No database or server configuration is changed.
     let database = database.replace(']', "]]");
-    let statement =
-        format!("SELECT COUNT_BIG(*) FROM [{database}].dbo.[{table}] WITH (TABLOCK,HOLDLOCK)");
+    let statement = format!(
+        "SELECT COUNT_BIG(*) FROM [{database}].dbo.[{table}] WITH (TABLOCK,HOLDLOCK) OPTION (EXPAND VIEWS)"
+    );
     let mut count = None;
     connection.rows(&statement, &[], &mut |row| {
         ensure!(
@@ -202,11 +204,10 @@ fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Res
         count = Some(row.i64(0)?);
         Ok(())
     })?;
-    ensure!(
-        count.is_some_and(|value| value >= 0),
-        "missing MSSQL configuration lock receipt"
-    );
-    require_state(connection, (1, 1))
+    let count = u64::try_from(count.context("missing MSSQL configuration lock receipt")?)
+        .context("negative MSSQL configuration lock count")?;
+    require_state(connection, (1, 1))?;
+    Ok(count)
 }
 
 fn admitted_tables(connection: &mut impl Session, database: &str) -> Result<(i64, i64)> {
@@ -229,7 +230,7 @@ fn held_read<S: Session, T>(
     target: SqlTarget,
     session: S,
     database: &str,
-    read: impl FnOnce(&SqlExec) -> Result<T>,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
 ) -> Result<T> {
     ensure!(
         !database.is_empty() && !database.contains('\0'),
@@ -238,7 +239,7 @@ fn held_read<S: Session, T>(
     let shared = Arc::new(Mutex::new(session));
     let mut started = false;
     let result = (|| {
-        {
+        let counts = {
             let mut session = shared
                 .lock()
                 .map_err(|_| anyhow::anyhow!("generation read session lost"))?;
@@ -247,15 +248,18 @@ fn held_read<S: Session, T>(
             session.batch(BEGIN)?;
             require_state(&mut *session, (1, 1))?;
             let admitted = admitted_tables(&mut *session, database)?;
-            lock_table(&mut *session, database, "Config")?;
-            lock_table(&mut *session, database, "ConfigSave")?;
+            let counts = MssqlGenerationCounts {
+                config: lock_table(&mut *session, database, "Config")?,
+                configsave: lock_table(&mut *session, database, "ConfigSave")?,
+            };
             ensure!(
                 admitted_tables(&mut *session, database)? == admitted,
                 "MSSQL configuration relations changed before held generation read"
             );
-        }
+            counts
+        };
         let sql = SqlExec::with_client(target, Box::new(HeldReader(Arc::clone(&shared))));
-        let result = read(&sql)?;
+        let result = read(&sql, counts)?;
         drop(sql);
         crate::cancel::check()?;
         let mut session = shared
@@ -314,6 +318,8 @@ mod tests {
         Filtered,
         UnknownVisibility,
         AbsentTable,
+        ExternalTable,
+        RemoteArchiveTable,
         MissingCatalog,
         ChangedCatalog,
         MissingLock,
@@ -372,6 +378,19 @@ mod tests {
                     Receipt::Filtered => values[4] = SqlValue::Int(1),
                     Receipt::UnknownVisibility => values[1] = SqlValue::Int(0),
                     Receipt::AbsentTable => values[3] = SqlValue::Null,
+                    Receipt::ExternalTable => {
+                        assert_eq!(statement.matches("t.is_external=0").count(), 2);
+                        values[2] = SqlValue::Null;
+                    }
+                    Receipt::RemoteArchiveTable => {
+                        assert_eq!(
+                            statement
+                                .matches("t.is_remote_data_archive_enabled=0")
+                                .count(),
+                            2
+                        );
+                        values[3] = SqlValue::Null;
+                    }
                     Receipt::ChangedCatalog if self.admission_calls > 1 => {
                         values[3] = SqlValue::Int(12)
                     }
@@ -382,7 +401,12 @@ mod tests {
                 if self.receipt == Receipt::MissingLock {
                     return Ok(());
                 }
-                vec![SqlValue::Int(0)]
+                assert!(statement.contains("OPTION (EXPAND VIEWS)"));
+                vec![SqlValue::Int(if statement.contains("[ConfigSave]") {
+                    3
+                } else {
+                    17
+                })]
             } else if statement == "SELECT synthetic" {
                 if self.receipt == Receipt::LostRead {
                     self.tx = (0, 0);
@@ -406,6 +430,8 @@ mod tests {
             Receipt::Filtered,
             Receipt::UnknownVisibility,
             Receipt::AbsentTable,
+            Receipt::ExternalTable,
+            Receipt::RemoteArchiveTable,
             Receipt::MissingCatalog,
             Receipt::ChangedCatalog,
             Receipt::MissingLock,
@@ -425,7 +451,14 @@ mod tests {
                 login: SqlLogin::Integrated,
                 trust_server_certificate: false,
             };
-            let result = held_read(target, session, "fixture]db", |sql| {
+            let result = held_read(target, session, "fixture]db", |sql, counts| {
+                assert_eq!(
+                    counts,
+                    MssqlGenerationCounts {
+                        config: 17,
+                        configsave: 3
+                    }
+                );
                 let SqlBackend::Client(client) = sql.backend() else {
                     unreachable!()
                 };
@@ -479,6 +512,8 @@ mod tests {
                     Receipt::Filtered
                         | Receipt::UnknownVisibility
                         | Receipt::AbsentTable
+                        | Receipt::ExternalTable
+                        | Receipt::RemoteArchiveTable
                         | Receipt::MissingCatalog
                 ) {
                     assert!(!log.iter().any(|line| line.contains("TABLOCK,HOLDLOCK")));
@@ -486,5 +521,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generation_id_mssql_admits_only_local_ordinary_relations() {
+        assert_eq!(
+            ADMISSION.matches("t.is_external=0").count(),
+            2,
+            "external relation not excluded in both table proofs"
+        );
+        assert_eq!(
+            ADMISSION
+                .matches("t.is_remote_data_archive_enabled=0")
+                .count(),
+            2,
+            "remote archive relation not excluded in both table proofs"
+        );
+    }
+
+    #[test]
+    fn generation_id_mssql_count_locks_the_base_table() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Synthetic {
+            receipt: Receipt::Complete,
+            tx: (1, 1),
+            admission_calls: 0,
+            log: Arc::clone(&log),
+        };
+        lock_table(&mut session, "fixture]db", "Config").unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|statement| statement.contains("TABLOCK,HOLDLOCK")
+                    && statement.contains("OPTION (EXPAND VIEWS)")),
+            "base table lock can be replaced by a view"
+        );
     }
 }

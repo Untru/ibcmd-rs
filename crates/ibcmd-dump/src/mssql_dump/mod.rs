@@ -45917,6 +45917,31 @@ fn install_storage_overlay(
     Ok(headers)
 }
 
+/// Generation-id already proved both raw inventories against its held locks.
+/// Select the same effective view using those exact headers, rather than
+/// silently replacing the physical census with a second unbound read.
+fn install_storage_overlay_with_stage_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    headers: Vec<ConfigRowHeader>,
+    stage_headers: Vec<ConfigRowHeader>,
+) -> Result<Vec<ConfigRowHeader>> {
+    let (overlay, headers) = resolve_storage_overlay_with_stage_headers(
+        sql,
+        database,
+        table,
+        &BTreeSet::new(),
+        headers,
+        true,
+        Some(stage_headers),
+    )?;
+    if let Some(overlay) = overlay {
+        dynamic_generation::install_storage_generation_overlay(database, table, overlay);
+    }
+    Ok(headers)
+}
+
 /// The overlay [`install_storage_overlay`] installs, if there is one, and the
 /// row headers under their published names. Reads the table, installs nothing.
 fn resolve_storage_overlay(
@@ -45930,11 +45955,41 @@ fn resolve_storage_overlay(
     Option<std::sync::Arc<dynamic_generation::StorageGenerationOverlay>>,
     Vec<ConfigRowHeader>,
 )> {
-    let history = generation_history(sql, database, table, selected_file_names, &headers)?;
+    resolve_storage_overlay_with_stage_headers(
+        sql,
+        database,
+        table,
+        selected_file_names,
+        headers,
+        main_configuration,
+        None,
+    )
+}
+
+fn resolve_storage_overlay_with_stage_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    selected_file_names: &BTreeSet<String>,
+    headers: Vec<ConfigRowHeader>,
+    main_configuration: bool,
+    stage_headers: Option<Vec<ConfigRowHeader>>,
+) -> Result<(
+    Option<std::sync::Arc<dynamic_generation::StorageGenerationOverlay>>,
+    Vec<ConfigRowHeader>,
+)> {
+    let history = if stage_headers.is_some() {
+        // The generation-specific path has a complete, held physical
+        // census; a known history row cannot disappear from its payload
+        // query and be mistaken for a configuration without a history.
+        generation_history_from_census(sql, database, table, &headers)?
+    } else {
+        generation_history(sql, database, table, selected_file_names, &headers)?
+    };
     // Only a full run publishes the staged rows: a run that selected a few
     // rows by name reads them from the table, as it always did.
     let staged = if main_configuration && selected_file_names.is_empty() {
-        staged_configuration(sql, database, table)?
+        staged_configuration(sql, database, table, stage_headers)?
     } else {
         None
     };
@@ -46054,6 +46109,37 @@ fn generation_history(
         .ok_or_else(|| anyhow!("{table}.{DYNAMIC_UPDATE_MARKER_ROW} is not a generation history"))
 }
 
+/// The generation-only read binds a known history payload to the already
+/// verified raw header and refuses an omitted or inconsistent result.
+fn generation_history_from_census(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    headers: &[ConfigRowHeader],
+) -> Result<Option<Vec<String>>> {
+    let Some(header) = headers
+        .iter()
+        .find(|row| row.file_name == DYNAMIC_UPDATE_MARKER_ROW)
+    else {
+        return Ok(None);
+    };
+    let names = BTreeSet::from([DYNAMIC_UPDATE_MARKER_ROW.to_owned()]);
+    let rows = fetch_binary_rows(sql, database, table, &names, false)?;
+    let [row] = rows.as_slice() else {
+        bail!("known dynamic generation history payload was not confirmed");
+    };
+    if row.file_name != DYNAMIC_UPDATE_MARKER_ROW
+        || row.part_no != 0
+        || row.data_size != header.data_size
+        || i64::try_from(row.binary.len())? != header.data_size
+    {
+        bail!("dynamic generation history payload differs from its held physical header");
+    }
+    dynamic_generation::dynamic_generation_history(&row.binary)
+        .map(Some)
+        .ok_or_else(|| anyhow!("{table}.{DYNAMIC_UPDATE_MARKER_ROW} is not a generation history"))
+}
+
 /// The generation history of `database`'s `Config` table, oldest first; empty
 /// when no online generation is active. A marker this reader cannot read is an
 /// error, as it is for the export.
@@ -46109,13 +46195,17 @@ fn staged_configuration(
     sql: &crate::sql::SqlExec,
     database: &str,
     table: &str,
+    stage_headers: Option<Vec<ConfigRowHeader>>,
 ) -> Result<Option<StagedConfiguration>> {
     if table != MssqlConfigurationTableRole::Current.sql_name() || offline_rows::active().is_some()
     {
         return Ok(None);
     }
     let saved = MssqlConfigurationTableRole::Saved.sql_name();
-    let headers = fetch_row_headers(sql, database, saved, &BTreeSet::new())?;
+    let headers = match stage_headers {
+        Some(headers) => headers,
+        None => fetch_row_headers(sql, database, saved, &BTreeSet::new())?,
+    };
     if headers.is_empty() {
         return Ok(None);
     }

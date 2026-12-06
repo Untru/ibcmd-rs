@@ -30,7 +30,7 @@ Unsupported extension/remote/managed connection selectors SHALL be refused.
 
 The reader SHALL verify the effective header/part inventory, complete
 native versions framing and every counted and uncounted native pair,
-required service rows and the root descriptor identity/compatibility.
+required service rows and the non-nil root descriptor identity/compatibility.
 The historically measured uncounted tail SHALL NOT be treated as an
 arbitrary pair-count limit. Unknown non-nil versions entries, missing
 mandatory rows, inconsistent physical parts, malformed selected versions
@@ -48,8 +48,15 @@ and unfinished active operations SHALL refuse without a generation value.
 The MSSQL CLI SHALL retain one dedicated own read transaction with both
 Config and ConfigSave locked before resolving effective rows. It SHALL
 confirm both are ordinary local tables of the selected database, with visible
-storage definitions, no security predicates on either table, and unchanged
-table identity after lock acquisition. It SHALL refuse a filtered or
+storage definitions, no security predicates on either table, no external or
+remote archive relation, and unchanged table identity after lock acquisition.
+Each base table lock SHALL have a COUNT_BIG receipt and its raw physical row
+census SHALL agree with that count. Every part SHALL have non-null actual
+binary length; the complete sum and contiguous part inventory SHALL agree
+with its declared DataSize before the shared effective selection consumes
+those same header vectors. A known dynamic-generation history row in that
+census SHALL be read and confirmed before choosing the effective overlay.
+It SHALL refuse a filtered or
 unconfirmed inventory rather than infer an empty generation. It SHALL
 return the identity only after completing the read and confirming rollback
 and idle state. File and PostgreSQL SHALL use their own shared effective
@@ -69,3 +76,11 @@ reader; no platform process or permission change SHALL be used.
 - **WHEN** generation-id would resolve the effective inventory
 - **THEN** it refuses, does not change permissions or security settings, and
   does not report a nil or current generation.
+
+#### Scenario: Physical length or count is not certified
+
+- **GIVEN** a listed non-service row with an absent final part or a raw header
+  census that disagrees with the protected table's count
+- **WHEN** generation-id reads either Config or ConfigSave
+- **THEN** it refuses before selecting or emitting an effective identity
+- **AND** a physically valid incomplete stage may retain the existing fallback.

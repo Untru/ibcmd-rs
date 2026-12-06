@@ -301,14 +301,46 @@ fn activate_config_source(
     })
 }
 
-/// Read just the effective main generation identity; the MSSQL caller
-/// supplies its coherent own read transaction, File/PG supply the shared
-/// effective in-memory view. No XML or CF output is created.
+/// Read just the effective main generation identity from the shared File/PG
+/// snapshot. No XML or CF output is created. MSSQL callers must use the
+/// dedicated held reader and supply its independent lock receipts.
 pub fn read_generation_id(
     sql: &crate::sql::SqlExec,
     database: &str,
     file_infobase: Option<&Path>,
     postgres: Option<&crate::sql::postgres::PgTarget>,
+) -> Result<String> {
+    anyhow::ensure!(
+        file_infobase.is_some() || postgres.is_some(),
+        "MSSQL generation identity requires held physical table counts"
+    );
+    read_generation_id_inner(sql, database, file_infobase, postgres, None)
+}
+
+/// Independent COUNT_BIG receipts from the dedicated session's two base
+/// table locks; carried into the same session's physical row census.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MssqlGenerationCounts {
+    pub config: u64,
+    pub configsave: u64,
+}
+
+/// The caller holds both base table locks on one dedicated MSSQL session
+/// until the complete read has been confirmed and the transaction rolled back.
+pub fn read_mssql_generation_id(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    counts: MssqlGenerationCounts,
+) -> Result<String> {
+    read_generation_id_inner(sql, database, None, None, Some(counts))
+}
+
+fn read_generation_id_inner(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    file_infobase: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+    counts: Option<MssqlGenerationCounts>,
 ) -> Result<String> {
     use ibcmd_restructure::configuration_service::{
         inflate_complete_row, parse_root_plain, parse_version_plain,
@@ -334,8 +366,11 @@ pub fn read_generation_id(
         true,
     )?;
     let table = MssqlConfigurationTableRole::Current.sql_name();
+    let census = counts
+        .map(|counts| checked_mssql_generation_census(sql, database, counts))
+        .transpose()?;
     let (headers, stored_empty) =
-        effective_headers(sql, database, table, true, stored_names.as_ref())?;
+        effective_headers(sql, database, table, true, stored_names.as_ref(), census)?;
     if headers.is_empty() {
         anyhow::ensure!(
             stored_empty,
@@ -359,6 +394,10 @@ pub fn read_generation_id(
             .remove(service::ROOT)
             .context("missing effective root row")?,
     )?)?;
+    anyhow::ensure!(
+        root.configuration_uuid != ibcmd_restructure::brace::NIL_UUID,
+        "effective configuration root identity is nil"
+    );
     let version = parse_version_plain(&inflate_complete_row(
         &rows
             .remove(service::VERSION)
@@ -387,6 +426,34 @@ pub fn read_generation_id(
     );
     crate::cancel::check()?;
     Ok(super::config_dump_info::config_version(generation))
+}
+
+struct PhysicalGenerationCensus {
+    config: Vec<super::ConfigRowHeader>,
+    configsave: Vec<super::ConfigRowHeader>,
+}
+
+fn checked_mssql_generation_census(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    counts: MssqlGenerationCounts,
+) -> Result<PhysicalGenerationCensus> {
+    let checked = |role: MssqlConfigurationTableRole, count| -> Result<_> {
+        let table = role.sql_name();
+        let (headers, actual) = super::fetch::generation_raw_headers(sql, database, table, count)?;
+        let declared = checked_generation_headers(&headers)?;
+        for (name, size) in &declared {
+            anyhow::ensure!(
+                actual.get(name) == Some(size),
+                "{table}: DataSize differs from physical byte length for {name}"
+            );
+        }
+        Ok(headers)
+    };
+    Ok(PhysicalGenerationCensus {
+        config: checked(MssqlConfigurationTableRole::Current, counts.config)?,
+        configsave: checked(MssqlConfigurationTableRole::Saved, counts.configsave)?,
+    })
 }
 
 /// Check every effective physical header rather than treating a set of
@@ -527,6 +594,30 @@ mod generation_tests {
         active: BTreeMap<String, Vec<u8>>,
         staged: BTreeMap<String, Vec<u8>>,
         calls: Arc<Mutex<Vec<String>>>,
+        fault: PhysicalFault,
+    }
+
+    #[derive(Default)]
+    enum PhysicalFault {
+        #[default]
+        None,
+        Truncated {
+            staged: bool,
+            name: String,
+        },
+        Omitted {
+            staged: bool,
+            name: String,
+        },
+        NullOctets {
+            staged: bool,
+            name: String,
+        },
+        Split {
+            staged: bool,
+            name: String,
+        },
+        OmitMarkerPayload,
     }
 
     impl SqlClient for SqlFixture {
@@ -560,18 +651,28 @@ mod generation_tests {
                 calls.push(sql.to_owned());
                 index
             };
-            let complete = self.staged.contains_key("versions");
+            let complete = self.staged.contains_key("versions")
+                && !self.staged.contains_key("commit")
+                && !self.staged.keys().any(|name| name.ends_with(".new"));
             let mut effective = self.active.clone();
             if complete {
                 effective.extend(self.staged.clone());
             }
             let (selected, payload) = match index {
                 0 => {
-                    assert!(sql.contains("Config]") && !sql.contains("BinaryData"));
+                    assert!(
+                        sql.contains("Config]")
+                            && sql.contains("DATALENGTH(BinaryData)")
+                            && sql.contains("OPTION (EXPAND VIEWS)")
+                    );
                     (&self.active, false)
                 }
                 1 => {
-                    assert!(sql.contains("ConfigSave") && !sql.contains("BinaryData"));
+                    assert!(
+                        sql.contains("ConfigSave")
+                            && sql.contains("DATALENGTH(BinaryData)")
+                            && sql.contains("OPTION (EXPAND VIEWS)")
+                    );
                     (&self.staged, false)
                 }
                 2 if complete => {
@@ -587,13 +688,57 @@ mod generation_tests {
                 if payload && !sql.contains(&format!("N'{name}'")) {
                     continue;
                 }
+                if payload
+                    && matches!(&self.fault, PhysicalFault::OmitMarkerPayload)
+                    && name == "DynamicallyUpdated"
+                {
+                    continue;
+                }
+                let raw_staged = index == 1;
+                if !payload
+                    && matches!(&self.fault, PhysicalFault::Omitted { staged, name: missing } if *staged == raw_staged && missing == name)
+                {
+                    continue;
+                }
+                let declared = if !payload
+                    && matches!(&self.fault, PhysicalFault::Truncated { staged, name: damaged } if *staged == raw_staged && damaged == name)
+                {
+                    bytes.len() + 1
+                } else {
+                    bytes.len()
+                };
+                if !payload
+                    && matches!(&self.fault, PhysicalFault::Split { staged, name: split } if *staged == raw_staged && split == name)
+                {
+                    assert!(bytes.len() > 1);
+                    for (part, bytes_in_part) in [bytes.len() / 2, bytes.len() - bytes.len() / 2]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        each(SqlRow {
+                            result_set: 0,
+                            values: vec![
+                                SqlValue::Text(name.clone()),
+                                SqlValue::Int(part as i64),
+                                SqlValue::Int(declared as i64),
+                                SqlValue::Int(bytes_in_part as i64),
+                            ],
+                        })?;
+                    }
+                    continue;
+                }
                 let mut values = vec![
                     SqlValue::Text(name.clone()),
                     SqlValue::Int(0),
-                    SqlValue::Int(bytes.len() as i64),
+                    SqlValue::Int(declared as i64),
                 ];
                 if payload {
                     values.push(SqlValue::Binary(bytes.clone()));
+                } else if matches!(&self.fault, PhysicalFault::NullOctets { staged, name: damaged } if *staged == raw_staged && damaged == name)
+                {
+                    values.push(SqlValue::Null);
+                } else {
+                    values.push(SqlValue::Int(bytes.len() as i64));
                 }
                 each(SqlRow {
                     result_set: 0,
@@ -608,7 +753,21 @@ mod generation_tests {
         active: BTreeMap<String, Vec<u8>>,
         staged: BTreeMap<String, Vec<u8>>,
     ) -> (Result<String>, Vec<String>) {
+        sql_fixture_with_fault(active, staged, PhysicalFault::None)
+    }
+
+    fn sql_fixture_with_fault(
+        active: BTreeMap<String, Vec<u8>>,
+        staged: BTreeMap<String, Vec<u8>>,
+        fault: PhysicalFault,
+    ) -> (Result<String>, Vec<String>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let counts = MssqlGenerationCounts {
+            config: active.len() as u64
+                + u64::from(matches!(&fault, PhysicalFault::Split { staged: false, .. })),
+            configsave: staged.len() as u64
+                + u64::from(matches!(&fault, PhysicalFault::Split { staged: true, .. })),
+        };
         let sql = SqlExec::with_client(
             SqlTarget {
                 server: "synthetic".into(),
@@ -620,9 +779,10 @@ mod generation_tests {
                 active,
                 staged,
                 calls: Arc::clone(&calls),
+                fault,
             }),
         );
-        let result = read_generation_id(&sql, "synthetic", None, None);
+        let result = read_mssql_generation_id(&sql, "synthetic", counts);
         let calls = calls.lock().unwrap().clone();
         (result, calls)
     }
@@ -660,6 +820,12 @@ mod generation_tests {
                 sql_fixture(active.clone(), incomplete).0.unwrap(),
                 super::super::config_dump_info::config_version(initial)
             );
+            let mut marked = staged.clone();
+            marked.insert("commit".into(), vec![1]);
+            assert_eq!(
+                sql_fixture(active.clone(), marked).0.unwrap(),
+                super::super::config_dump_info::config_version(initial)
+            );
             let mut malformed = active.clone();
             malformed.insert("version".into(), vec![42]);
             assert!(sql_fixture(malformed, BTreeMap::new()).0.is_err());
@@ -667,6 +833,204 @@ mod generation_tests {
             missing.remove("root");
             assert!(sql_fixture(missing, BTreeMap::new()).0.is_err());
         }
+    }
+
+    #[test]
+    fn generation_id_mssql_refuses_nonrequired_truncated_parts() {
+        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+        let _engine = ibcmd_cancel::engine();
+        let active = rows("2.20", uuid::Uuid::from_u128(1));
+        let stage = rows("2.20", uuid::Uuid::from_u128(2));
+        let root = parse_root_plain(&inflate_complete_row(&active["root"]).unwrap()).unwrap();
+        let object = active
+            .keys()
+            .find(|name| {
+                ![
+                    "root",
+                    "version",
+                    "versions",
+                    root.configuration_uuid.as_str(),
+                ]
+                .contains(&name.as_str())
+            })
+            .unwrap()
+            .clone();
+        let (result, calls) = sql_fixture_with_fault(
+            active.clone(),
+            BTreeMap::new(),
+            PhysicalFault::Truncated {
+                staged: false,
+                name: object.clone(),
+            },
+        );
+        assert!(
+            result.is_err(),
+            "truncated final physical part of a listed non-service row certified a generation: {result:?}"
+        );
+        assert_eq!(calls.len(), 1);
+        let (result, calls) = sql_fixture_with_fault(
+            active.clone(),
+            stage.clone(),
+            PhysicalFault::Truncated {
+                staged: true,
+                name: object.clone(),
+            },
+        );
+        assert!(
+            result.is_err(),
+            "truncated selected stage certified a generation: {result:?}"
+        );
+        assert_eq!(calls.len(), 2);
+        let incomplete = BTreeMap::from([(object.clone(), stage[&object].clone())]);
+        let (result, calls) = sql_fixture_with_fault(
+            active.clone(),
+            incomplete,
+            PhysicalFault::Truncated {
+                staged: true,
+                name: object,
+            },
+        );
+        assert!(
+            result.is_err(),
+            "physically truncated incomplete stage was accepted: {result:?}"
+        );
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn generation_id_mssql_refuses_missing_census_rows() {
+        let _engine = ibcmd_cancel::engine();
+        let active = rows("2.20", uuid::Uuid::from_u128(1));
+        let stage = rows("2.20", uuid::Uuid::from_u128(2));
+        let mut extra = active.clone();
+        extra.insert("extra".into(), vec![1, 2]);
+        let (result, calls) = sql_fixture_with_fault(
+            extra,
+            BTreeMap::new(),
+            PhysicalFault::Omitted {
+                staged: false,
+                name: "extra".into(),
+            },
+        );
+        assert!(
+            result.is_err(),
+            "omitted header from protected Config census was accepted: {result:?}"
+        );
+        assert_eq!(calls.len(), 1);
+        let mut extra = stage;
+        extra.insert("extra".into(), vec![1, 2]);
+        let (result, calls) = sql_fixture_with_fault(
+            active,
+            extra,
+            PhysicalFault::Omitted {
+                staged: true,
+                name: "extra".into(),
+            },
+        );
+        assert!(
+            result.is_err(),
+            "omitted header from protected ConfigSave census was accepted: {result:?}"
+        );
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn generation_id_mssql_certifies_real_multipart_lengths_and_refuses_null_octets() {
+        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+        let _engine = ibcmd_cancel::engine();
+        let identity = uuid::Uuid::from_u128(1);
+        let active = rows("2.20", identity);
+        let root = parse_root_plain(&inflate_complete_row(&active["root"]).unwrap()).unwrap();
+        let name = active
+            .keys()
+            .find(|name| {
+                ![
+                    "root",
+                    "version",
+                    "versions",
+                    root.configuration_uuid.as_str(),
+                ]
+                .contains(&name.as_str())
+            })
+            .unwrap()
+            .clone();
+        let (good, calls) = sql_fixture_with_fault(
+            active.clone(),
+            BTreeMap::new(),
+            PhysicalFault::Split {
+                staged: false,
+                name: name.clone(),
+            },
+        );
+        assert_eq!(
+            good.unwrap(),
+            super::super::config_dump_info::config_version(identity)
+        );
+        assert_eq!(calls.len(), 4);
+        let (bad, calls) = sql_fixture_with_fault(
+            active,
+            BTreeMap::new(),
+            PhysicalFault::NullOctets {
+                staged: false,
+                name,
+            },
+        );
+        assert!(format!("{:#}", bad.unwrap_err()).contains("non-null"));
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn generation_id_mssql_refuses_nil_configuration_owner_even_if_inventory_binds() {
+        use ibcmd_restructure::{
+            brace::{Brace, NIL_UUID, parse_row_strict, serialize_row},
+            configuration_service::{inflate_complete_row, parse_root_plain},
+        };
+        let _engine = ibcmd_cancel::engine();
+        let mut active = rows("2.20", uuid::Uuid::from_u128(1));
+        let root = parse_root_plain(&inflate_complete_row(&active["root"]).unwrap()).unwrap();
+        let original = active.remove(&root.configuration_uuid).unwrap();
+        let mut descriptor = parse_row_strict(&inflate_complete_row(&original).unwrap()).unwrap();
+        descriptor.as_list_mut().unwrap()[1].as_list_mut().unwrap()[0] = Brace::atom(NIL_UUID);
+        active.insert(
+            NIL_UUID.into(),
+            deflate(&serialize_row(&descriptor)).unwrap(),
+        );
+        active.insert(
+            "root".into(),
+            deflate(format!("{{2,{NIL_UUID},}}").as_bytes()).unwrap(),
+        );
+        let versions =
+            String::from_utf8(inflate_complete_row(&active["versions"]).unwrap()).unwrap();
+        let versions = versions.replace(&root.configuration_uuid, NIL_UUID);
+        active.insert("versions".into(), deflate(versions.as_bytes()).unwrap());
+        let (result, _) = sql_fixture(active, BTreeMap::new());
+        assert!(
+            result.is_err(),
+            "nil root identity certified nonempty configuration: {result:?}"
+        );
+    }
+
+    #[test]
+    fn generation_id_mssql_refuses_omitted_known_dynamic_history_payload() {
+        let _engine = ibcmd_cancel::engine();
+        let identity = uuid::Uuid::from_u128(1);
+        let mut active = rows("2.20", identity);
+        let history = format!("\u{feff}{{1,1,{}}}", uuid::Uuid::from_u128(42));
+        active.insert("DynamicallyUpdated".into(), history.into_bytes());
+        let (valid, _) = sql_fixture(active.clone(), BTreeMap::new());
+        assert_eq!(
+            valid.unwrap(),
+            super::super::config_dump_info::config_version(identity)
+        );
+        let (result, calls) =
+            sql_fixture_with_fault(active, BTreeMap::new(), PhysicalFault::OmitMarkerPayload);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("known dynamic generation history payload was not confirmed")
+        );
+        assert_eq!(calls.len(), 3);
     }
 
     fn message(stream: &mut std::net::TcpStream, tag: u8, body: &[u8]) {
@@ -891,7 +1255,8 @@ fn published_rows(
 ) -> Result<PublishedRows> {
     check()?;
     let table = MssqlConfigurationTableRole::Current.sql_name();
-    let (headers, _) = effective_headers(sql, database, table, main_configuration, stored_names)?;
+    let (headers, _) =
+        effective_headers(sql, database, table, main_configuration, stored_names, None)?;
     let overlay = dynamic_generation::storage_generation_overlay_for(database, table);
     let staged = overlay
         .as_ref()
@@ -931,8 +1296,15 @@ fn effective_headers(
     table: &str,
     main_configuration: bool,
     stored_names: Option<&BTreeSet<String>>,
+    census: Option<PhysicalGenerationCensus>,
 ) -> Result<(Vec<super::ConfigRowHeader>, bool)> {
-    let stored = fetch_row_headers(sql, database, table, &BTreeSet::new())?;
+    let (stored, checked_stage) = match census {
+        Some(census) => (census.config, Some(census.configsave)),
+        None => (
+            fetch_row_headers(sql, database, table, &BTreeSet::new())?,
+            None,
+        ),
+    };
     let stored_empty = match stored_names {
         Some(names) => {
             refuse_unfinished_operation(names.iter().map(String::as_str))?;
@@ -943,14 +1315,23 @@ fn effective_headers(
             stored.is_empty()
         }
     };
-    let headers = install_storage_overlay(
-        sql,
-        database,
-        table,
-        &BTreeSet::new(),
-        stored,
-        main_configuration,
-    )?;
+    let headers = match checked_stage {
+        Some(stage_headers) => super::install_storage_overlay_with_stage_headers(
+            sql,
+            database,
+            table,
+            stored,
+            stage_headers,
+        )?,
+        None => install_storage_overlay(
+            sql,
+            database,
+            table,
+            &BTreeSet::new(),
+            stored,
+            main_configuration,
+        )?,
+    };
     Ok((headers, stored_empty))
 }
 
