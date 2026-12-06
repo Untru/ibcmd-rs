@@ -68,6 +68,15 @@ fn check_dynamic_spelling(rows: &Rows) -> Result<()> {
 }
 
 fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
+    let had_physical_rows = !active.is_empty() || !staged.is_empty();
+    let mut folded = BTreeMap::new();
+    for name in active.keys().chain(staged.keys()) {
+        let prior = folded.insert(name.to_lowercase(), name);
+        ensure!(
+            prior.is_none_or(|previous| previous == name),
+            "ambiguous physical row spelling across the main tables"
+        );
+    }
     for name in prepublication_clone_names(&active, &staged)? {
         active.remove(&name);
     }
@@ -81,6 +90,9 @@ fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
     check_dynamic_spelling(&active)?;
     check_dynamic_spelling(&staged)?;
     if active.contains_key(super::DYNAMIC_UPDATE_MARKER_ROW) {
+        let plain = inflate_complete_row(&active[super::DYNAMIC_UPDATE_MARKER_ROW])?;
+        // Verify complete packed framing before the existing history resolver.
+        ibcmd_restructure::brace::parse_row_strict(&plain)?;
         active = memory(active)
             .with_staged(Vec::<(String, Arc<Vec<u8>>)>::new(), &[])?
             .into_rows()?;
@@ -146,11 +158,22 @@ fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
             );
         }
     }
+    ensure!(
+        !had_physical_rows || !active.is_empty(),
+        "nonempty physical state has no effective configuration"
+    );
     if !active.is_empty() {
         let versions = active
             .get(service::VERSIONS)
             .context("no effective versions row")?;
-        config_dump_info::read_effective_generation(versions, &active.keys().cloned().collect())?;
+        let generation = config_dump_info::read_effective_generation(
+            versions,
+            &active.keys().cloned().collect(),
+        )?;
+        ensure!(
+            !generation.is_nil(),
+            "nil effective generation in nonempty configuration"
+        );
         parse_native_database_versions_plain(&inflate_complete_row(versions)?)?;
         ensure!(
             active.contains_key(service::ROOT) && active.contains_key(service::VERSION),

@@ -489,6 +489,17 @@ pub fn owned_objects_with_classes_strict(
     Ok(out)
 }
 
+fn group_members(members: &[Brace]) -> Option<&[Brace]> {
+    let count = members
+        .get(1)
+        .and_then(Brace::as_atom)?
+        .parse::<usize>()
+        .ok()?;
+    let listed = members.get(2..)?;
+    (listed.len() == count && listed.iter().all(|member| member.as_atom().is_some()))
+        .then_some(listed)
+}
+
 fn collect_owned(
     node: &Brace,
     classes: &HashMap<&str, &'static str>,

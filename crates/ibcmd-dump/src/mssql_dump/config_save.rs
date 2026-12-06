@@ -802,6 +802,8 @@ mod generation_tests {
             if complete {
                 effective.extend(self.staged.clone());
             }
+            let raw_payload = sql.starts_with("SELECT FileName, PartNo, DataSize, BinaryData FROM")
+                && sql.contains("OPTION (EXPAND VIEWS)");
             let (selected, payload) = match index {
                 0 => {
                     assert!(
@@ -819,6 +821,21 @@ mod generation_tests {
                     );
                     (&self.staged, false)
                 }
+                2 | 3 if raw_payload => {
+                    assert!(sql.contains(if index == 2 {
+                        ".dbo.[Config]"
+                    } else {
+                        ".dbo.[ConfigSave]"
+                    }));
+                    (
+                        if index == 2 {
+                            &self.active
+                        } else {
+                            &self.staged
+                        },
+                        true,
+                    )
+                }
                 2 if complete => {
                     assert!(sql.contains("ConfigSave") && sql.contains("N'versions'"));
                     (&self.staged, true)
@@ -829,7 +846,7 @@ mod generation_tests {
                 }
             };
             for (name, bytes) in selected {
-                if payload && !sql.contains(&format!("N'{name}'")) {
+                if payload && !raw_payload && !sql.contains(&format!("N'{name}'")) {
                     continue;
                 }
                 if payload
@@ -1026,6 +1043,51 @@ mod generation_tests {
             let mut missing = active;
             missing.remove("root");
             assert!(sql_fixture(missing, BTreeMap::new()).0.is_err());
+        }
+    }
+
+    #[test]
+    fn config_check_mssql_reads_both_complete_raw_tables() {
+        let _engine = ibcmd_cancel::engine();
+        use super::super::config_check::capture_mssql;
+        for profile in ["2.20", "2.21"] {
+            let active = rows(profile, uuid::Uuid::from_u128(1));
+            let stage = rows(profile, uuid::Uuid::from_u128(2));
+            for (stored, prepared) in [
+                (BTreeMap::new(), BTreeMap::new()),
+                (active.clone(), BTreeMap::new()),
+                (active.clone(), stage.clone()),
+                (BTreeMap::new(), stage.clone()),
+            ] {
+                let nonempty = !stored.is_empty() || !prepared.is_empty();
+                let (result, calls) =
+                    sql_fixture_read(stored, prepared, PhysicalFault::None, capture_mssql);
+                let result = result.unwrap();
+                if nonempty {
+                    assert_eq!(result.source_version.as_str(), profile);
+                }
+                assert_eq!(calls.len(), 4);
+                assert!(
+                    calls
+                        .iter()
+                        .all(|sql| sql.contains("OPTION (EXPAND VIEWS)"))
+                );
+            }
+            let mut partial = stage.clone();
+            partial.remove("root");
+            let (malformed, _) =
+                sql_fixture_read(BTreeMap::new(), partial, PhysicalFault::None, capture_mssql);
+            assert!(malformed.is_err());
+            let (missing, _) = sql_fixture_read(
+                active,
+                stage,
+                PhysicalFault::Truncated {
+                    staged: true,
+                    name: "root".into(),
+                },
+                capture_mssql,
+            );
+            assert!(missing.is_err());
         }
     }
 
@@ -1365,6 +1427,53 @@ mod generation_tests {
             Some(&target),
         );
         (result, worker.join().unwrap())
+    }
+
+    #[test]
+    fn config_check_postgres_reads_complete_preparation_under_one_snapshot() {
+        let _engine = ibcmd_cancel::engine();
+        use super::super::config_check::capture_local;
+        for profile in ["2.20", "2.21"] {
+            let active = rows(profile, uuid::Uuid::from_u128(1));
+            let stage = rows(profile, uuid::Uuid::from_u128(2));
+            for (stored, prepared) in [
+                (BTreeMap::new(), BTreeMap::new()),
+                (active.clone(), BTreeMap::new()),
+                (active.clone(), stage.clone()),
+                (BTreeMap::new(), stage.clone()),
+            ] {
+                let nonempty = !stored.is_empty() || !prepared.is_empty();
+                let (result, calls) = pg_fixture_read(stored, prepared, |_, _, file, target| {
+                    capture_local(file, target)
+                });
+                let result = result.unwrap();
+                if nonempty {
+                    assert_eq!(result.source_version.as_str(), profile);
+                }
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|sql| sql.starts_with("SELECT filename::text"))
+                        .count(),
+                    2
+                );
+                assert_eq!(calls.last().unwrap(), "COMMIT");
+                assert!(
+                    calls
+                        .iter()
+                        .any(|sql| sql == "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                );
+            }
+            let mut partial = stage.clone();
+            partial.remove("root");
+            let (malformed, calls) =
+                pg_fixture_read(BTreeMap::new(), partial, |_, _, file, target| {
+                    capture_local(file, target)
+                });
+            assert!(malformed.is_err());
+            // The stopped read still finished the immutable snapshot normally.
+            assert_eq!(calls.last().unwrap(), "COMMIT");
+        }
     }
 
     #[test]
