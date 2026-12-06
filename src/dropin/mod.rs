@@ -35,6 +35,7 @@ mod export_queries;
 mod extension;
 pub mod help;
 pub mod parse;
+mod postgres_apply;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -113,13 +114,13 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
             println!("ibcmd-rs {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        // PostgreSQL is exported and imported (#369, #370); the rest stays
-        // the platform's.
+        // Route the own supported PostgreSQL commands explicitly. A refusal
+        // never launches an external implementation.
         Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config import files")
         }
-        Ok(Invocation::Apply(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config apply")
+        Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
+            postgres_apply::run(request)
         }
         Ok(Invocation::Save(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config save")
@@ -682,7 +683,30 @@ fn run_create(mut request: CreateRequest) -> i32 {
     );
     let args = create_args(&request);
     CREATE.start();
+    if request.apply && (!is_postgres(&request.common) || request.common.db_path.is_some()) {
+        return CREATE.refuse_with(
+            "PostgreSQL create --apply requires the PostgreSQL backend",
+            report.as_deref(),
+        );
+    }
+    if request.apply
+        && let Err(error) = postgres_apply::require_unmanaged_main(&request.common)
+    {
+        return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
+    }
     match crate::infobase_create::create_infobase(&args) {
+        Ok(value) if request.apply => {
+            let result =
+                postgres_apply::execute_create(&request.common, &value).and_then(|applied| {
+                    let mut json = serde_json::to_value(&value)?;
+                    json["apply"] = serde_json::to_value(&applied)?;
+                    Ok(json)
+                });
+            match result {
+                Ok(json) => CREATE.succeed(report.as_deref(), &json),
+                Err(error) => CREATE.fail_with(&format!("База создана и конфигурация загружена, но применение не подтверждено: {error:#}"), report.as_deref()),
+            }
+        }
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }

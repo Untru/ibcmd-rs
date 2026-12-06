@@ -202,6 +202,7 @@ pub struct LockedSnapshot<'c> {
     rollback: Rollback<'c>,
     snapshot: ConfigurationSnapshot,
     locked_relations: BTreeSet<String>,
+    locked_catalogs: BTreeSet<String>,
     preimage_failed: bool,
 }
 
@@ -251,7 +252,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, additional_relations, false)
+        Self::begin_checked(connection, additional_relations, false, &[])
     }
 
     /// Compare the complete discovered public relation inventory under the
@@ -260,13 +261,24 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         discovered_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true)
+        Self::begin_checked(connection, discovered_relations, true, &[])
+    }
+
+    /// DDL publishers need a protected catalog snapshot before observing the
+    /// source. Catalog locks are subject to the existing server permissions.
+    pub(crate) fn begin_with_catalog_lockset(
+        connection: &'c mut PgConnection,
+        discovered_relations: &[&str],
+        catalogs: &[&str],
+    ) -> Result<Self> {
+        Self::begin_checked(connection, discovered_relations, true, catalogs)
     }
 
     fn begin_checked(
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
         full_inventory: bool,
+        catalogs: &[&str],
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -294,6 +306,16 @@ impl<'c> LockedSnapshot<'c> {
         capability?;
         ensure!(limits.len() == 1, "missing PostgreSQL identifier bound");
         let locked_relations = lockset(additional_relations, limits[0])?;
+        let mut locked_catalogs = BTreeSet::new();
+        for name in catalogs {
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= limits[0]
+                    && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "invalid PostgreSQL system catalog identifier"
+            );
+            locked_catalogs.insert((*name).to_owned());
+        }
         crate::cancel::check()?;
         // Own cleanup before sending BEGIN: a partial receipt may already
         // have started a transaction on the server.
@@ -331,6 +353,22 @@ impl<'c> LockedSnapshot<'c> {
             "LOCK TABLE",
             TransactionStatus::InTransaction,
         )?;
+        if !locked_catalogs.is_empty() {
+            let sql = format!(
+                "LOCK TABLE {} IN SHARE MODE NOWAIT",
+                locked_catalogs
+                    .iter()
+                    .map(|name| format!("ONLY pg_catalog.\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            command(
+                rollback.connection,
+                &sql,
+                "LOCK TABLE",
+                TransactionStatus::InTransaction,
+            )?;
+        }
         ensure!(
             rollback.owns_current(),
             "PostgreSQL apply lock ownership changed"
@@ -392,6 +430,7 @@ impl<'c> LockedSnapshot<'c> {
             rollback,
             snapshot,
             locked_relations,
+            locked_catalogs,
             preimage_failed: false,
         })
     }
@@ -404,8 +443,42 @@ impl<'c> LockedSnapshot<'c> {
         self.rollback.connection
     }
 
+    /// Share the immutable preimage with an executor on the same held
+    /// connection without duplicating potentially large staged rows.
+    pub(crate) fn source_and_connection(
+        &mut self,
+    ) -> Result<(&ConfigurationSnapshot, &mut PgConnection)> {
+        self.require_active()?;
+        Ok((&self.snapshot, self.rollback.connection))
+    }
+
     pub fn locked_relations(&self) -> &BTreeSet<String> {
         &self.locked_relations
+    }
+
+    pub(crate) fn require_catalog_lockset(&self, catalogs: &[&str]) -> Result<()> {
+        self.require_active()?;
+        ensure!(
+            catalogs
+                .iter()
+                .all(|name| self.locked_catalogs.contains(*name)),
+            "incomplete PostgreSQL catalog lockset"
+        );
+        Ok(())
+    }
+
+    /// Confirm a deliberate read-only preview/rehearsal rollback. Drop
+    /// still owns cleanup if the server does not confirm the receipt.
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        self.require_active()?;
+        command(
+            self.rollback.connection,
+            "ROLLBACK",
+            "ROLLBACK",
+            TransactionStatus::Idle,
+        )?;
+        self.rollback.active = false;
+        Ok(())
     }
 
     /// Application data/DDL execution must name only relations admitted in

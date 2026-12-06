@@ -8,6 +8,7 @@
 
 pub mod mssql_config_apply;
 pub mod portable;
+pub mod postgres_apply;
 pub mod restructure;
 pub mod snapshot;
 
