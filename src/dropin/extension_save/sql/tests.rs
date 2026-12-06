@@ -13,11 +13,16 @@ enum Fault {
     Truncated,
     ChangedOid,
     Commit,
+    BaseHeader,
+    BasePayload,
+    BaseGraph,
+    BaseTag,
 }
 
 struct Fixture {
     packed: BTreeMap<CasHash, Vec<u8>>,
     blob: Vec<u8>,
+    base: BTreeMap<String, Vec<u8>>,
     fault: Fault,
 }
 impl Fixture {
@@ -29,6 +34,7 @@ impl Fixture {
             Self {
                 packed,
                 blob,
+                base: BTreeMap::new(),
                 fault,
             },
             expected,
@@ -52,6 +58,38 @@ impl Fixture {
                 bytes: bytes_part.to_vec(),
             })
             .collect())
+    }
+
+    fn base_parts(&self, descriptors_only: bool) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        for (name, bytes) in &self.base {
+            if descriptors_only && name.contains('.') {
+                continue;
+            }
+            let split = bytes.len() / 2;
+            for (part, payload) in [&bytes[..split], &bytes[split..]].into_iter().enumerate() {
+                let mut row = vec![
+                    name.clone(),
+                    part.to_string(),
+                    bytes.len().to_string(),
+                    "0".into(),
+                    payload.len().to_string(),
+                ];
+                if descriptors_only {
+                    let payload = if self.fault == Fault::BasePayload && rows.is_empty() {
+                        &payload[..payload.len() - 1]
+                    } else {
+                        payload
+                    };
+                    row.push(hex(payload));
+                }
+                rows.push(row);
+            }
+        }
+        if !descriptors_only && self.fault == Fault::BaseHeader {
+            rows.pop();
+        }
+        rows
     }
 }
 
@@ -277,6 +315,8 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
                 ]);
             }
         }
+    } else if query == "SELECT count(*) FROM ONLY public.config" {
+        result.push(vec![(fixture.base.len() * 2).to_string()]);
     } else if query.starts_with("SELECT count(*) FROM ONLY public.") && !query.contains("WHERE") {
         result.push(vec![
             usize::from(fixture.fault == Fault::Prepared && query.ends_with(".configcassave"))
@@ -300,8 +340,12 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             hex(&fixture.blob),
             Registry::EMPTY_FILE_MASTER_NODE.into(),
         ]);
+    } else if query == "SELECT filename::text FROM ONLY public.config" {
+        for name in fixture.base.keys() {
+            result.extend([vec![name.clone()], vec![name.clone()]]);
+        }
     } else if query.starts_with("SELECT filename::text FROM ONLY") {
-        // Empty main name census.
+        // Empty Params name census.
     } else if query.starts_with("SELECT encode(serializeddata") {
         result.push(vec![hex(EMPTY_GENERATION)]);
     } else if query.starts_with("SELECT schemaid::bigint") {
@@ -312,6 +356,12 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             hex(EMPTY_GENERATION),
             hex(EMPTY_GENERATION),
         ]);
+    } else if query.contains("FROM ONLY public.config WHERE position(") {
+        result = fixture.base_parts(true);
+    } else if query.starts_with("SELECT filename::text,partno::bigint")
+        && query.ends_with("FROM ONLY public.config")
+    {
+        result = fixture.base_parts(false);
     } else if query.contains("FROM ONLY public.configcas WHERE") {
         let name = fixture
             .packed
@@ -357,14 +407,115 @@ fn row(stream: &mut std::net::TcpStream, fields: &[String]) {
     message(stream, b'D', &bytes);
 }
 
-#[test]
-fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
+fn with_pg_wire<T>(fixture: Fixture, read: impl FnOnce(&PgTarget) -> T) -> (T, Vec<String>) {
     use std::{
         io::{ErrorKind, Read},
         net::TcpListener,
         sync::mpsc,
         time::{Duration, Instant},
     };
+    let fault = fixture.fault;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = PgTarget::new(
+        &listener.local_addr().unwrap().to_string(),
+        "synthetic_cfe",
+        None,
+        None,
+    )
+    .unwrap();
+    let (finished, done) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if done.recv_timeout(Duration::from_millis(10)).is_ok() {
+                        return Vec::new();
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "fixture did not receive connection"
+                    );
+                }
+                Err(error) => panic!("fixture accept {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut pending = vec![0; u32::from_be_bytes(length) as usize - 4];
+        stream.read_exact(&mut pending).unwrap();
+        message(&mut stream, b'R', &[0; 4]);
+        message(&mut stream, b'Z', b"I");
+        let mut log = Vec::new();
+        let mut tx = false;
+        let mut locked = false;
+        while stream.read_exact(&mut length[..1]).is_ok() {
+            let kind = length[0];
+            stream.read_exact(&mut length).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(length) as usize - 4];
+            stream.read_exact(&mut body).unwrap();
+            if kind == b'X' {
+                break;
+            }
+            assert_eq!(kind, b'Q');
+            let query = std::str::from_utf8(body.strip_suffix(&[0]).unwrap()).unwrap();
+            log.push(query.to_owned());
+            let tag = if query.starts_with("BEGIN") {
+                tx = true;
+                "BEGIN".into()
+            } else if query.starts_with("SET LOCAL") {
+                "SET".into()
+            } else if query.starts_with("LOCK TABLE") {
+                for name in RELATIONS {
+                    assert!(query.contains(&format!("ONLY public.{name}")));
+                }
+                locked = true;
+                "LOCK TABLE".into()
+            } else if matches!(query, "COMMIT" | "ROLLBACK") {
+                tx = false;
+                if query == "COMMIT" && fault == Fault::Commit {
+                    "ROLLBACK".into()
+                } else {
+                    query.to_owned()
+                }
+            } else {
+                if !query.starts_with("SELECT c.relname::pg_catalog.text") {
+                    assert!(locked);
+                }
+                let rows = pg_rows(&fixture, query, locked).unwrap();
+                for values in &rows {
+                    row(&mut stream, values);
+                }
+                if fault == Fault::BaseTag
+                    && query.contains("FROM ONLY public.config WHERE position(")
+                {
+                    format!("SELECT {}", rows.len().saturating_sub(1))
+                } else {
+                    format!("SELECT {}", rows.len())
+                }
+            };
+            message(&mut stream, b'C', format!("{tag}\0").as_bytes());
+            message(&mut stream, b'Z', if tx { b"T" } else { b"I" });
+        }
+        log
+    });
+    let result = read(&target);
+    let _ = finished.send(());
+    let log = server.join().unwrap();
+    (result, log)
+}
+
+#[test]
+fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
     let _engine = ibcmd_cancel::engine();
     for format in [80327, 80501] {
         for fault in [
@@ -375,96 +526,7 @@ fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
             Fault::Commit,
         ] {
             let (fixture, expected) = Fixture::new(format, fault);
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let target = PgTarget::new(
-                &listener.local_addr().unwrap().to_string(),
-                "synthetic_cfe",
-                None,
-                None,
-            )
-            .unwrap();
-            let (finished, done) = mpsc::channel();
-            let server = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(8);
-                let (mut stream, _) = loop {
-                    match listener.accept() {
-                        Ok(connection) => break connection,
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            if done.recv_timeout(Duration::from_millis(10)).is_ok() {
-                                return Vec::new();
-                            }
-                            assert!(
-                                Instant::now() < deadline,
-                                "fixture did not receive connection"
-                            );
-                        }
-                        Err(error) => panic!("fixture accept {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(8)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(8)))
-                    .unwrap();
-                let mut length = [0; 4];
-                stream.read_exact(&mut length).unwrap();
-                let mut pending = vec![0; u32::from_be_bytes(length) as usize - 4];
-                stream.read_exact(&mut pending).unwrap();
-                message(&mut stream, b'R', &[0; 4]);
-                message(&mut stream, b'Z', b"I");
-                let mut log = Vec::new();
-                let mut tx = false;
-                let mut locked = false;
-                while stream.read_exact(&mut length[..1]).is_ok() {
-                    let kind = length[0];
-                    stream.read_exact(&mut length).unwrap();
-                    let mut body = vec![0; u32::from_be_bytes(length) as usize - 4];
-                    stream.read_exact(&mut body).unwrap();
-                    if kind == b'X' {
-                        break;
-                    }
-                    assert_eq!(kind, b'Q');
-                    let query = std::str::from_utf8(body.strip_suffix(&[0]).unwrap()).unwrap();
-                    log.push(query.to_owned());
-                    let tag = if query.starts_with("BEGIN") {
-                        tx = true;
-                        "BEGIN".into()
-                    } else if query.starts_with("SET LOCAL") {
-                        "SET".into()
-                    } else if query.starts_with("LOCK TABLE") {
-                        for name in RELATIONS {
-                            assert!(query.contains(&format!("ONLY public.{name}")));
-                        }
-                        locked = true;
-                        "LOCK TABLE".into()
-                    } else if matches!(query, "COMMIT" | "ROLLBACK") {
-                        tx = false;
-                        if query == "COMMIT" && fault == Fault::Commit {
-                            "ROLLBACK".into()
-                        } else {
-                            query.to_owned()
-                        }
-                    } else {
-                        if !query.starts_with("SELECT c.relname::pg_catalog.text") {
-                            assert!(locked);
-                        }
-                        let rows = pg_rows(&fixture, query, locked).unwrap();
-                        for values in &rows {
-                            row(&mut stream, values);
-                        }
-                        format!("SELECT {}", rows.len())
-                    };
-                    message(&mut stream, b'C', format!("{tag}\0").as_bytes());
-                    message(&mut stream, b'Z', if tx { b"T" } else { b"I" });
-                }
-                log
-            });
-            let read = capture_pg(&target, "E", None);
-            let _ = finished.send(());
-            let log = server.join().unwrap();
+            let (read, log) = with_pg_wire(fixture, |target| capture_pg(target, "E", None));
             if fault == Fault::None {
                 assert_eq!(read.unwrap().rows, expected);
                 assert_eq!(log.last().unwrap(), "COMMIT");
@@ -488,4 +550,328 @@ fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
             );
         }
     }
+}
+
+fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_mssql_extensions::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_extension/input.cfe");
+    let file = std::fs::File::open(path).unwrap();
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        file,
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:fixture-cfe").unwrap(),
+    )
+    .unwrap();
+    let (_, _, entries) = archive.into_parts();
+    let mut logical = entries
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect::<BTreeMap<_, _>>();
+    let manifest =
+        super::super::CasManifest::decode_source(&logical.remove("configinfo").unwrap()).unwrap();
+    let identity = ConfigInfoIdentity {
+        storage_format: format,
+        configuration_id: manifest.identity().configuration_id,
+        descriptor: manifest.identity().descriptor.clone(),
+    };
+    let rows = logical
+        .iter()
+        .map(|(name, bytes)| ExtensionStageRow::new(name, bytes.clone()))
+        .collect::<Vec<_>>();
+    let packed_root = crate::module_blob::deflate_raw(
+        &generate_container_configinfo_manifest(&identity, &rows).unwrap(),
+    )
+    .unwrap();
+    let root = CasHash::for_packed_bytes(&packed_root);
+    let mut packed = BTreeMap::from([(root, packed_root)]);
+    for bytes in logical.into_values() {
+        packed.insert(CasHash::for_packed_bytes(&bytes), bytes);
+    }
+    let mut blob = display_fixture(false, "");
+    blob[Registry::MAGIC.len()..Registry::PREFIX_BYTES].copy_from_slice(root.as_bytes());
+    let mut base = named_export_base(format);
+    if fault == Fault::BaseGraph {
+        base.insert(
+            "root".into(),
+            crate::module_blob::deflate_raw(b"incomplete base root").unwrap(),
+        );
+    }
+    Fixture {
+        packed,
+        blob,
+        base,
+        fault,
+    }
+}
+
+// Independent small main configuration, with the public saved extension's
+// adopted language bound to an actual main descriptor rather than inferred
+// from the extension's own XML. No installed platform is used.
+fn named_export_base(format: u32) -> BTreeMap<String, Vec<u8>> {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+    let (fixture, dialect, old_id) = if format == 80327 {
+        (
+            "empty-xml-8.3.27",
+            "2.20",
+            "a6538854-b6da-4e1b-b3f1-15d24cfa84f2",
+        )
+    } else {
+        (
+            "empty-xml-8.5.1",
+            "2.21",
+            "b462cb69-0b01-489d-b065-16344f4ee704",
+        )
+    };
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-infobase")
+        .join(fixture);
+    let configuration = std::fs::read(dir.join("Configuration.xml")).unwrap();
+    let lang_path = dir.join("Languages/Русский.xml");
+    let language = std::fs::read_to_string(&lang_path)
+        .unwrap()
+        .replace(old_id, "00000000-0000-0000-0000-000000000001");
+    let files = vec![
+        (
+            dir.join("Configuration.xml"),
+            std::sync::Arc::new(configuration.clone()),
+        ),
+        (lang_path, std::sync::Arc::new(language.into_bytes())),
+    ];
+    let context = DescriptorContext::with_files(&dir, dialect, &files).unwrap();
+    let facts = root::configuration_facts(&configuration).unwrap();
+    let pack = |plain: &[u8]| crate::module_blob::deflate_raw(plain).unwrap();
+    let mut rows = BTreeMap::from([
+        (service::ROOT.into(), pack(&root::root_row(&facts))),
+        (
+            service::VERSION.into(),
+            pack(&root::version_row(&facts).unwrap()),
+        ),
+    ]);
+    for entry in context.index.objects.values() {
+        let xml = &files
+            .iter()
+            .find(|(path, _)| path == &entry.path)
+            .unwrap()
+            .1;
+        rows.insert(
+            entry.uuid.clone(),
+            pack(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap()),
+        );
+    }
+    let names = rows.keys().cloned().collect::<Vec<_>>();
+    let mut generation = 0x1000u128;
+    rows.insert(
+        service::VERSIONS.into(),
+        pack(&root::versions_row(&names, || {
+            generation += 1;
+            uuid::Uuid::from_u128(generation).to_string()
+        })),
+    );
+    rows
+}
+
+fn named_export_args(
+    target: &PgTarget,
+    output: &std::path::Path,
+    version: Option<Version>,
+) -> crate::cli::InfobaseConfigExportArgs {
+    crate::cli::InfobaseConfigExportArgs {
+        chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
+        db_path: None,
+        settings: None,
+        native_config: None,
+        format: None,
+        platform: None,
+        source_version: version,
+        dbms: Some("PostgreSQL".into()),
+        db_server: Some(format!("{}:{}", target.host, target.port)),
+        db_name: Some("synthetic_cfe".into()),
+        db_user: None,
+        db_pwd: None,
+        db_pwd_env: "IBCMD_RS_TEST_NO_SUCH_PSW".into(),
+        user: None,
+        password: None,
+        password_env: "IBCMD_USER_PSW".into(),
+        sqlcmd: None,
+        trust_server_certificate: false,
+        extension: Some("E".into()),
+        overwrite: false,
+        count_files: true,
+        output_dir: output.to_owned(),
+        base: None,
+        sync: false,
+    }
+}
+
+#[test]
+fn postgres_named_extension_exports_complete_saved_cfe_tree() {
+    let _engine = ibcmd_cancel::engine();
+    for (format, version, expected) in [
+        (80327, Version::V2_20, "external/test_extension/expected"),
+        (
+            80501,
+            Version::V2_21,
+            "external/v85_extension/test_extension",
+        ),
+    ] {
+        let tree = |root: &std::path::Path| {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| {
+                    (
+                        entry.path().strip_prefix(root).unwrap().to_owned(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(expected);
+        for infer in [false, true] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-xml-export");
+            let output = scratch.join("nested/out");
+            if infer {
+                std::fs::create_dir_all(&output).unwrap();
+            }
+            let settings = scratch.join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let fixture = named_export_fixture(format, Fault::None);
+            let (result, calls) = with_pg_wire(fixture, |target| {
+                let mut args = named_export_args(target, &output, (!infer).then_some(version));
+                args.settings = Some(settings);
+                crate::infobase::export_config(&args)
+            });
+            let report = result.unwrap();
+            assert_eq!(report.backend, "postgres-extension-direct");
+            assert_eq!(report.source_version, version.as_str());
+            assert_eq!(calls.last().unwrap(), "COMMIT");
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|query| query.starts_with("BEGIN"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|query| query.starts_with("LOCK TABLE"))
+                    .count(),
+                1
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|query| query.contains("FROM ONLY public.config WHERE position("))
+            );
+            assert_eq!(tree(&output), tree(&expected));
+        }
+    }
+}
+
+#[test]
+fn postgres_named_extension_refuses_incomplete_capture_before_publication() {
+    let _engine = ibcmd_cancel::engine();
+    for format in [80327, 80501] {
+        for fault in [
+            Fault::Prepared,
+            Fault::Truncated,
+            Fault::ChangedOid,
+            Fault::Commit,
+            Fault::BaseHeader,
+            Fault::BasePayload,
+            Fault::BaseGraph,
+            Fault::BaseTag,
+        ] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-xml-refusal");
+            let output = scratch.join("not-created/out");
+            let fixture = named_export_fixture(format, fault);
+            let (result, calls) = with_pg_wire(fixture, |target| {
+                crate::infobase::export_config(&named_export_args(
+                    target,
+                    &output,
+                    Some(if format == 80327 {
+                        Version::V2_20
+                    } else {
+                        Version::V2_21
+                    }),
+                ))
+            });
+            assert!(result.is_err(), "{fault:?}");
+            assert!(!output.parent().unwrap().exists());
+            assert_eq!(
+                calls.last().unwrap(),
+                if fault == Fault::Commit {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                }
+            );
+        }
+    }
+    let scratch = crate::test_scratch::TestScratch::new("pg-named-xml-no-clobber");
+    let output = scratch.join("out");
+    std::fs::create_dir(&output).unwrap();
+    std::fs::write(output.join("sentinel"), b"remain").unwrap();
+    let (result, calls) = with_pg_wire(named_export_fixture(80327, Fault::None), |target| {
+        crate::infobase::export_config(&named_export_args(target, &output, Some(Version::V2_20)))
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .downcast_ref::<crate::infobase::OutputDirectoryNotEmpty>()
+            .is_some()
+    );
+    assert!(calls.is_empty());
+    assert_eq!(std::fs::read(output.join("sentinel")).unwrap(), b"remain");
+    let output = scratch.join("wrong-dialect");
+    let (result, calls) = with_pg_wire(named_export_fixture(80327, Fault::None), |target| {
+        crate::infobase::export_config(&named_export_args(target, &output, Some(Version::V2_21)))
+    });
+    assert!(result.is_err());
+    assert_eq!(calls.last().unwrap(), "ROLLBACK");
+    assert!(!output.exists());
+
+    let output = scratch.join("missing-extension");
+    let (result, calls) = with_pg_wire(named_export_fixture(80327, Fault::None), |target| {
+        let mut args = named_export_args(target, &output, Some(Version::V2_20));
+        args.extension = Some("missing".into());
+        crate::infobase::export_config(&args)
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .downcast_ref::<crate::file_extension_export::MissingExtension>()
+            .is_some()
+    );
+    assert_eq!(calls.last().unwrap(), "ROLLBACK");
+    assert!(!output.exists());
+
+    let output = scratch.join("empty-before-failure");
+    std::fs::create_dir(&output).unwrap();
+    let identity = crate::source_oracle::file_identity(
+        &crate::source_oracle::open_parent_guard(&output).unwrap(),
+    )
+    .unwrap();
+    let (result, calls) = with_pg_wire(named_export_fixture(80327, Fault::Commit), |target| {
+        crate::infobase::export_config(&named_export_args(target, &output, Some(Version::V2_20)))
+    });
+    assert!(result.is_err());
+    assert_eq!(calls.last().unwrap(), "COMMIT");
+    assert_eq!(
+        crate::source_oracle::file_identity(
+            &crate::source_oracle::open_parent_guard(&output).unwrap()
+        )
+        .unwrap(),
+        identity
+    );
+    assert!(std::fs::read_dir(&output).unwrap().next().is_none());
 }

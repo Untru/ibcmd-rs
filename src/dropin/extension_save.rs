@@ -25,9 +25,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct ActiveArchive {
-    rows: BTreeMap<String, Vec<u8>>,
-    version: Version,
+pub(super) struct ActiveArchive {
+    pub(super) rows: BTreeMap<String, Vec<u8>>,
+    pub(super) version: Version,
+}
+
+pub(super) fn capture_pg_export(
+    target: &crate::sql::postgres::PgTarget,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<(
+    ActiveArchive,
+    crate::mssql_dump::extension::BaseIndexProvider,
+)> {
+    sql::capture_pg_export(target, name, requested)
 }
 
 #[derive(Debug)]
