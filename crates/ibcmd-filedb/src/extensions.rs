@@ -56,10 +56,40 @@ impl ExtensionRegistryWriteSnapshot {
     /// Retain all registry columns and every other row, replacing just the
     /// measured mutable values of the selected ID.
     pub fn replace_selected(
-        mut self,
+        self,
         selected_id: [u8; 16],
         zipped_info: Vec<u8>,
         distributed: bool,
+        row_version: [u8; 16],
+    ) -> Result<Vec<Row>> {
+        self.replace_selected_values(
+            selected_id,
+            zipped_info,
+            Some(distributed),
+            Timestamp([0; 7]),
+            row_version,
+        )
+    }
+
+    /// An ordinary existing-content publication changes the selected blob,
+    /// its physical epoch and measured update clock. It never edits the
+    /// registry's unrelated property columns.
+    pub fn replace_selected_content(
+        self,
+        selected_id: [u8; 16],
+        zipped_info: Vec<u8>,
+        clock: Timestamp,
+        row_version: [u8; 16],
+    ) -> Result<Vec<Row>> {
+        self.replace_selected_values(selected_id, zipped_info, None, clock, row_version)
+    }
+
+    fn replace_selected_values(
+        mut self,
+        selected_id: [u8; 16],
+        zipped_info: Vec<u8>,
+        distributed: Option<bool>,
+        update_clock: Timestamp,
         row_version: [u8; 16],
     ) -> Result<Vec<Row>> {
         let mut changed = 0;
@@ -80,9 +110,11 @@ impl ExtensionRegistryWriteSnapshot {
                 return Err(corrupt("extension registry typed row shape changed"));
             };
             if id.as_slice() == selected_id {
-                *clock = Timestamp([0; 7]);
+                *clock = update_clock;
                 *blob = zipped_info.clone();
-                *flag = distributed;
+                if let Some(distributed) = distributed {
+                    *flag = distributed;
+                }
                 *version = row_version;
                 changed += 1;
             }

@@ -847,6 +847,42 @@ impl WriteSession {
         )
     }
 
+    /// Atomic, bounded existing-extension publication. The caller owns the
+    /// verified graph; the File writer checks all three physical postimages,
+    /// indexes, page boundaries and exact registry records-object epoch
+    /// before replacing the original file. No table definition changes.
+    pub fn mutate_existing_extension_at_snapshot_guarded(
+        self,
+        source_identity: &str,
+        cas: Option<&[ConfigRow]>,
+        prepared: &[ConfigRow],
+        registry: &[Row],
+        expected_counter: u32,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        let mut mutations = Vec::with_capacity(3);
+        if let Some(rows) = cas {
+            mutations.push(Mutation::Config {
+                table: "CONFIGCAS",
+                rows,
+            });
+        }
+        mutations.push(Mutation::Config {
+            table: "CONFIGCASSAVE",
+            rows: prepared,
+        });
+        mutations.push(Mutation::Rows {
+            table: "_EXTENSIONSINFO",
+            rows: registry,
+        });
+        self.mutate_with_snapshot(
+            Some(source_identity),
+            &mutations,
+            Some(expected_counter),
+            check,
+        )
+    }
+
     fn require_snapshot(&self, expected: Option<&str>) -> Result<()> {
         if let Some(expected) = expected
             && self.snapshot()? != expected
