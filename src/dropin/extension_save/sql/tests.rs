@@ -710,6 +710,7 @@ fn named_export_args(
 
 #[test]
 fn postgres_named_extension_exports_complete_saved_cfe_tree() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     for (format, version, expected) in [
         (80327, Version::V2_20, "external/test_extension/expected"),
@@ -779,6 +780,7 @@ fn postgres_named_extension_exports_complete_saved_cfe_tree() {
 
 #[test]
 fn postgres_named_extension_refuses_incomplete_capture_before_publication() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     for format in [80327, 80501] {
         for fault in [
