@@ -58,7 +58,7 @@
 |---|---|---|---|---|
 | `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--restore`, `--apply` не поддержаны |
 | `infobase config export` | Да | Да | Да | Основная конфигурация; полная выгрузка расширения только в измеренной области File/SQL; `--file`, `--archive`, `all-extensions` отклоняются |
-| `infobase config export info/status/objects` | Да | Да | Нет | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений |
+| `infobase config export info/status/objects` | Да | Да | Да* | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL: синтетическая проверка, реальная приёмка открыта (#874) |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
 | `infobase config import files` | Нет | Да | Нет | Частичная загрузка основной SQL-конфигурации, допущенные файлы/владельцы; не редакторный API File |
 | `infobase config save` | Да | Да | Нет | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано |
@@ -389,7 +389,7 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
   Применяет загрузку штатный `ibcmd infobase config apply`. Перед записью
   подготовка проверяется выгрузкой (`--no-verify` отключает проверку).
 - `--base`/`--sync` работают по совместимому контракту. Расширения, `import files`,
-  `export info/status/objects`, `config save` и собственное `config apply`
+  `config save` и собственное `config apply`
   на PostgreSQL не поддерживаются. Формат и замеры:
   [docs/evidence/postgres-storage-20261022.md](evidence/postgres-storage-20261022.md).
 
@@ -1447,7 +1447,10 @@ Configuration's top-level children are included with `--recursive`.
 ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
 Extensions and archives remain explicitly unsupported on these new commands.
-The native-query routes are supported for File and SQL Server only, not PostgreSQL.
+PostgreSQL uses the same main-configuration query code and a single held
+read-only snapshot; explicit and implicit profile replay against clean-room
+fixtures is verified. Live PostgreSQL acceptance on both target platform
+profiles remains open (#874). Extensions remain unsupported on this backend.
 Windows redirected stdout follows the active console code page (CP866/CP65001
 measured in #782); native `info` stdout may use CRCRLF while file output is
 UTF-8 with BOM. `info --out` accepts an existing directory despite the native

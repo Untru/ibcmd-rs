@@ -70,6 +70,9 @@ type Parts = Vec<StoredPart>;
 #[derive(Debug)]
 pub(super) struct OfflineRows {
     rows: BTreeMap<String, Parts>,
+    // An affirmative PostgreSQL snapshot proved both physical main tables
+    // empty, not merely an empty effective overlay.
+    empty_postgres_main: bool,
     /// The published view under the last overlay a query saw.
     overlay_view: Mutex<Option<Arc<OverlayView>>>,
 }
@@ -204,6 +207,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         })
     }
@@ -215,8 +219,18 @@ impl OfflineRows {
                 .into_iter()
                 .map(|(file_name, bytes)| (file_name, vec![StoredPart::memory(bytes)]))
                 .collect(),
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_empty_postgres_main(mut self) -> Self {
+        self.empty_postgres_main = self.rows.is_empty();
+        self
+    }
+
+    pub(super) fn empty_postgres_main(&self) -> bool {
+        self.empty_postgres_main
     }
 
     /// Every row, its parts assembled: name -> stored bytes.
@@ -285,6 +299,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         })
     }
