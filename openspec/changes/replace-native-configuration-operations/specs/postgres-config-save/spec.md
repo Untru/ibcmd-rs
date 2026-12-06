@@ -35,3 +35,20 @@ SHALL execute the candidate operation.
 - **WHEN** source reads, validation or CF publication fails
 - **THEN** the prior output and database SHALL remain unchanged
 - **AND** stored unfinished-operation markers SHALL not be hidden by a stage.
+
+### Requirement: Normal configuration save accounts for owned source data
+
+Normal File, PostgreSQL and MSSQL `infobase config save` SHALL use the
+explicit Source operation policy for the complete owned row set. Valid source
+data SHALL NOT be rejected merely for compression ratio or a synthetic heap
+budget. Checked allocation, cancellation, native format bounds, complete
+payload validation, exact reopen and atomic no-clobber publication SHALL
+remain in force. The bounded research API SHALL retain its bounded policy.
+
+#### Scenario: Repetitive valid source text
+
+- **GIVEN** a valid configuration row whose decoded text exceeds the bounded
+  compatibility compression ratio
+- **WHEN** normal configuration save writes CF
+- **THEN** the complete checked artifact SHALL preserve its original packed bytes
+- **AND** bounded callers SHALL still enforce their explicit resource policy.
