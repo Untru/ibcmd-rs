@@ -710,4 +710,8 @@ fn exact_1529_identical_preparation_with_legacy_marker_refuses_without_writes() 
     assert_eq!(session.cas, captured.cas);
     assert_eq!(session.registry, captured.registry);
     assert_eq!(session.stage, captured.stage);
+    // The held read-only admission uses the same guard even with no stage.
+    captured.selected = None;
+    assert!(require_measured_selected_marker(Version::V2_21, [1; 16], &captured.cas).is_err());
+    assert!(require_measured_selected_marker(Version::V2_20, [1; 16], &captured.cas).is_ok());
 }

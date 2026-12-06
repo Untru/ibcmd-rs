@@ -214,6 +214,7 @@ fn capture_existing(
         .iter()
         .find(|m| m.name == name)
         .context("named existing extension missing")?;
+    require_measured_selected_marker(version, member.physical_id, &cas)?;
     let row = registry
         .get(&member.physical_id)
         .context("selected MSSQL registry preimage missing")?;
@@ -268,12 +269,21 @@ fn insert_cas(read: &mut impl ReadRows, row: &PhysicalRow) -> Result<()> {
 /// Only SQL Server has the independent 27 service marker witness. Modern
 /// 1529 evidence has no new marker; a selected legacy marker in that exact
 /// build is not substituted with a conjectured refresh.
+fn require_measured_selected_marker(version: Version, id: [u8; 16], cas: &Storage) -> Result<()> {
+    ensure!(
+        version != Version::V2_21 || !cas.contains_key(&(activation::mssql_final_marker(id), 0)),
+        "selected legacy marker on exact 1529 is not independently measured"
+    );
+    Ok(())
+}
+
 fn expected_postimage(
     capture: &ExistingCapture,
     selected: &activation::Selected,
     version: Version,
     clock: &str,
 ) -> Result<(Storage, Storage)> {
+    require_measured_selected_marker(version, selected.id, &capture.cas)?;
     let mut cas = capture.cas.clone();
     let mut stage = capture.stage.clone();
     for name in &selected.physical_names {
@@ -313,10 +323,7 @@ fn expected_postimage(
                     );
                 }
             }
-            Version::V2_21 => ensure!(
-                !cas.contains_key(&(marker, 0)),
-                "selected legacy marker refresh on exact 1529 is not independently measured"
-            ),
+            Version::V2_21 => {}
         }
     }
     Ok((cas, stage))
