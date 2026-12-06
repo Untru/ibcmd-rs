@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
+#[path = "../../../tests/common/initial_resources.rs"]
+mod initial_resources;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -135,6 +137,35 @@ fn source_with_combined_features(
     members: Option<MemberSource>,
     static_registry: bool,
     enums: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_additions(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        SourceAdditions {
+            static_registry,
+            enums,
+            resources: false,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct SourceAdditions {
+    static_registry: bool,
+    enums: bool,
+    resources: bool,
+}
+
+fn source_with_additions(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    additions: SourceAdditions,
 ) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -267,7 +298,7 @@ fn source_with_combined_features(
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
     }
-    let owners = if static_registry {
+    let owners = if additions.static_registry {
         let result = static_registry_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
@@ -280,7 +311,7 @@ fn source_with_combined_features(
     } else {
         Vec::new()
     };
-    if enums {
+    if additions.enums {
         initial_enums::append(
             &fixtures,
             &source,
@@ -289,6 +320,15 @@ fn source_with_combined_features(
             &mut files,
         );
         files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.resources {
+        initial_resources::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+        );
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
@@ -331,6 +371,93 @@ fn source_with_combined_features(
         },
         owners,
     )
+}
+
+#[test]
+fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let members = Some(MemberSource {
+            line_length: 5,
+            full_types: false,
+        });
+        let (control, _) =
+            source_with_combined_features(profile, false, Some(1), true, members, true, true);
+        let (mut input, _) = source_with_additions(
+            profile,
+            false,
+            Some(1),
+            true,
+            members,
+            SourceAdditions {
+                static_registry: true,
+                enums: true,
+                resources: true,
+            },
+        );
+        let control = plan(&control, &options).unwrap();
+        let empty =
+            plan(&input, &options).expect("ordinary resource descriptor publication must work");
+        let packed = [
+            deflate(b"{1,{0,0,-1,-1},{{#base64:AQID}}}").unwrap(),
+            deflate(b"\xef\xbb\xbfresource\r\n").unwrap(),
+            deflate(b"\xef\xbb\xbf{1,\r\n{#base64:AP8B}\r\n}").unwrap(),
+        ];
+        for ((_, _, _, id), body) in initial_resources::RESOURCES.iter().zip(packed) {
+            input
+                .staged_rows
+                .insert(format!("{}.0", Uuid::from_u128(*id)), body);
+        }
+        let names = input.staged_rows.keys().cloned().collect::<Vec<_>>();
+        input.staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        let published =
+            plan(&input, &options).expect("ordinary scalar resource bodies must be admitted");
+        assert_eq!(published.initial_rows, control.initial_rows);
+        assert_eq!(published.created_tables, control.created_tables);
+        assert_eq!(published.schema.to_text(), control.schema.to_text());
+        assert_eq!(published.names.to_text(), control.names.to_text());
+        let caches = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params
+                .iter()
+                .filter(|row| row.name.ends_with(".si") && row.name != REGISTRY)
+                .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(caches(&published), caches(&control));
+        assert_eq!(caches(&empty), caches(&control));
+        let registry = published
+            .params
+            .iter()
+            .find(|row| row.name == REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+        for (_, _, name, id) in initial_resources::RESOURCES {
+            let id = Uuid::from_u128(id).to_string();
+            assert!(
+                registry
+                    .records
+                    .iter()
+                    .any(|row| row.uuid == id && row.name == name)
+            );
+            assert!(published.asset_rows.contains(&format!("{id}.0")));
+        }
+        let bad_name = format!("{}.0", Uuid::from_u128(initial_resources::RESOURCES[2].3));
+        input
+            .staged_rows
+            .insert(bad_name, deflate(b"{1,{#base64:AP8B},0}").unwrap());
+        assert!(
+            plan(&input, &options).is_err(),
+            "malformed binary body admitted"
+        );
+    }
 }
 
 #[test]

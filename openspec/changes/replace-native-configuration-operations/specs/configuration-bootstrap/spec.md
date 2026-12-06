@@ -194,3 +194,24 @@ preserved without re-encoding, including protected modules.
 
 - **WHEN** a row is neither an admitted descriptor, a required service row nor a declared asset of an admitted owner
 - **THEN** bootstrap fails before publication instead of silently promoting that row
+
+### Requirement: Publish measured ordinary common resources
+
+An ordinary first-publication plan SHALL admit completely described common
+pictures and TextDocument/BinaryData common templates using the same payload
+codecs as source conversion. It SHALL preserve each verified packed body and
+generate only the corresponding registry records, with no unrelated physical
+or service changes.
+
+#### Scenario: Empty and populated resources on both profiles
+
+- **GIVEN** an otherwise admitted first configuration containing common pictures and scalar templates
+- **WHEN** its own first-publication plan is generated
+- **THEN** each owner has its measured ordinary registry entry in native root order
+- **AND** every declared body is validated and promoted without re-encoding
+- **AND** empty resources without a body remain valid, and all unrelated application rows and services remain unchanged
+
+#### Scenario: Ambiguous or unmeasured resource
+
+- **WHEN** a resource has malformed descriptor or payload framing, an unknown template kind, conflicting identity or an undeclared suffix
+- **THEN** the plan refuses before any backend publication
