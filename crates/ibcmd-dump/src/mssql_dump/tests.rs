@@ -7456,6 +7456,61 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
+    let mut root = StorageExportEntryReport::supported_packed(
+        "root",
+        "root",
+        1,
+        1,
+        vec!["Configuration.xml".to_owned()],
+    );
+    root.message = Some("validated identity".to_owned());
+    let mut omitted = StorageExportEntryReport::supported_packed(
+        "native-omitted",
+        "native-omitted",
+        1,
+        1,
+        Vec::new(),
+    );
+    omitted.message = Some("native omits this source asset".to_owned());
+    let mut assets = SourceAssetCompletenessReport {
+        native_omitted: 1,
+        ..Default::default()
+    };
+    assets.finish_inventory(SourceAssetCompletenessScope::Full, true, 1);
+    let mut report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 1,
+        storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
+        source_receipt: Some(StorageImageSourceReceipt {
+            paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
+            metadata: RootMetadataInventoryReport {
+                scope: RootMetadataInventoryScope::Full,
+                candidate_set_complete: true,
+                ..Default::default()
+            },
+            assets,
+        }),
+    };
+    assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    // Keep the legacy JSON contract unchanged, including informative notes.
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("source_receipt")
+            .is_none()
+    );
+    report
+        .source_receipt
+        .as_mut()
+        .unwrap()
+        .assets
+        .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
+    assert!(report.complete_source_paths().is_err());
+}
+
+#[test]
 fn opaque_choice_list_does_not_recover_malformed_list_settings_source_asset() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",

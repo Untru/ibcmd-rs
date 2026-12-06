@@ -31,27 +31,12 @@ struct TreeWitness {
     files: BTreeMap<PathBuf, FileWitness>,
 }
 
-fn report_paths(report: &StorageImageSourceExportReport) -> Result<BTreeSet<PathBuf>> {
-    let mut files = BTreeSet::from([PathBuf::from("ConfigDumpInfo.xml")]);
-    for output in report
-        .storage
-        .entries
-        .iter()
-        .flat_map(|entry| &entry.outputs)
-    {
-        let path = PathBuf::from(output);
-        ensure!(
-            !path.as_os_str().is_empty()
-                && path
-                    .components()
-                    .all(|component| matches!(component, std::path::Component::Normal(_))),
-            "unclassified extension output path {output:?}"
-        );
-        files.insert(path);
-    }
+fn report_paths(report: &StorageImageSourceExportReport) -> Result<&BTreeSet<PathBuf>> {
+    let files = report.complete_source_paths()?;
     ensure!(
-        files.contains(Path::new("Configuration.xml")),
-        "missing root output report"
+        files.contains(Path::new("Configuration.xml"))
+            && files.contains(Path::new("ConfigDumpInfo.xml")),
+        "missing root or dump inventory output report"
     );
     Ok(files)
 }
@@ -183,21 +168,8 @@ pub(crate) fn export(
                 version,
                 base,
             )?;
-            ensure!(
-                report.storage.failed == 0
-                    && report.storage.opaque == 0
-                    && report.storage.supported == report.storage.logical_entries
-                    && report.storage.entries.len() == report.storage.logical_entries,
-                "extension writer is incomplete: {} failed and {} opaque storage rows",
-                report.storage.failed,
-                report.storage.opaque
-            );
             let expected = report_paths(&report)?;
-            ensure!(
-                report.files_written == expected.len(),
-                "extension writer omitted or added reported files"
-            );
-            let witness = seal_tree(payload, Some(&expected), true)
+            let witness = seal_tree(payload, Some(expected), true)
                 .map_err(|error| error.context(UnboundOutputTree))?;
             Ok((report, version, witness))
         },

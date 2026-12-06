@@ -317,6 +317,8 @@ fn rewrite_report(
     main: &ExternalMain,
     entries: &[(String, usize)],
 ) {
+    // This is a projected external-object tree, not a held extension image.
+    report.source_receipt = None;
     let prefix = format!("{}/", main.kind.internal_folder());
     let backslashed = format!("{}\\", main.kind.internal_folder());
     let stored = |name: &str| {
@@ -419,6 +421,7 @@ mod tests {
             output_dir: "out".into(),
             source_version: "2.20".into(),
             files_written: 1,
+            source_receipt: None,
             storage: ibcmd_cf::export::StorageExportReport::from_parts(
                 None,
                 2,
