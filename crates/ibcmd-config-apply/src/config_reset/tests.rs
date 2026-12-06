@@ -112,6 +112,22 @@ fn native_counted_prefix_binds_all_active_and_prepared_pairs() {
         assert_eq!(admit(&after).unwrap(), 0);
         require_retained(&before, &after).unwrap();
     }
+    // The native count-prefix semantics are independent of embedded service
+    // entries. Retain/check such entries too against the complete inventory.
+    let with_services = |generation| {
+        row(
+            service::VERSIONS,
+            &format!(
+                "{{1,2,\"\",{generation},\"{OWNER}\",{G0},\"root\",{G0},\"version\",{G0},\"versions\",{G0},\"{BODY}\",{G1}}}"
+            ),
+        )
+    };
+    let mut expanded = source.clone();
+    expanded.active[3] = with_services(G0);
+    expanded.staged[0] = with_services(G1);
+    assert_eq!(admit(&expanded).unwrap(), expanded.staged.len());
+    expanded.active.retain(|row| row.name != service::ROOT);
+    assert!(admit(&expanded).is_err());
 
     // The tail is real inventory, never optional garbage past the count.
     let mut unbound = source.clone();
@@ -132,8 +148,6 @@ fn native_counted_prefix_binds_all_active_and_prepared_pairs() {
             "{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1},\"{}\",{G0}}}",
             BODY.to_uppercase()
         ),
-        // Lagged maps with writer-expanded service pairs are not measured.
-        format!("{{1,1,\"\",{G1},\"root\",{G0},\"{OWNER}\",{G0},\"{BODY}\",{G1}}}"),
         // Physically present object data is required for a non-nil entry.
         format!("{{1,1,\"\",{G1},\"{OWNER}\",{G0},\"{BODY}\",{G1},\"missing\",{G0}}}"),
     ] {

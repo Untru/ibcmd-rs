@@ -6,8 +6,8 @@ mod postgres;
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::{
-        ConfigurationVersions, inflate_complete_row, parse_root_plain, parse_version_plain,
-        parse_versions_plain,
+        ConfigurationVersions, inflate_complete_row, parse_native_database_versions_plain,
+        parse_root_plain, parse_version_plain,
     },
     service_cache::configuration_rows as service,
 };
@@ -97,7 +97,9 @@ impl<'a> RowSet<'a> {
         let packed = self
             .logical(service::VERSIONS)?
             .context("incomplete configuration inventory without versions")?;
-        parse_versions_plain(&inflate_complete_row(&packed)?)
+        // Reset checks the complete effective physical map below, including
+        // any measured native uncounted tail. Never discard those pairs.
+        parse_native_database_versions_plain(&inflate_complete_row(&packed)?)
     }
 }
 
