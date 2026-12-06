@@ -1267,6 +1267,52 @@ mod generation_tests {
     }
 
     #[test]
+    fn config_check_refuses_nil_configuration_owner_even_if_descriptor_graph_binds() {
+        use super::super::config_check::descriptor_graph;
+        use ibcmd_restructure::{
+            brace::{Brace, NIL_UUID, parse_row_strict, serialize_row},
+            configuration_service::{inflate_complete_row, parse_root_plain},
+        };
+        let _engine = ibcmd_cancel::engine();
+        for profile in ["2.20", "2.21"] {
+            let mut active = rows(profile, uuid::Uuid::from_u128(1));
+            let owner = parse_root_plain(&inflate_complete_row(&active["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let (version, graph) = descriptor_graph(&active).unwrap();
+            assert_eq!(version.as_str(), profile);
+            assert!(graph.contains(&owner));
+
+            // Keep the descriptor structure and its unrelated identities
+            // unchanged; a matching nil key is not a valid root owner.
+            let original = active.remove(&owner).unwrap();
+            let mut descriptor =
+                parse_row_strict(&inflate_complete_row(&original).unwrap()).unwrap();
+            descriptor.as_list_mut().unwrap()[1].as_list_mut().unwrap()[0] = Brace::atom(NIL_UUID);
+            active.insert(
+                NIL_UUID.into(),
+                deflate(&serialize_row(&descriptor)).unwrap(),
+            );
+            active.insert(
+                "root".into(),
+                deflate(format!("{{2,{NIL_UUID},}}").as_bytes()).unwrap(),
+            );
+            let versions =
+                String::from_utf8(inflate_complete_row(&active["versions"]).unwrap()).unwrap();
+            active.insert(
+                "versions".into(),
+                deflate(versions.replace(&owner, NIL_UUID).as_bytes()).unwrap(),
+            );
+            let error = descriptor_graph(&active)
+                .expect_err("nil root accepted as a complete metadata graph");
+            assert_eq!(
+                error.to_string(),
+                "effective configuration owner identity is nil"
+            );
+        }
+    }
+
+    #[test]
     fn generation_id_mssql_refuses_omitted_known_dynamic_history_payload() {
         let _engine = ibcmd_cancel::engine();
         let identity = uuid::Uuid::from_u128(1);
