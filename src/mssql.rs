@@ -11971,7 +11971,7 @@ mod tests {
     fn staging_rejects_observed_legacy_xml_dialects() {
         for version in ["2.17", "2.18", "2.19"] {
             let xml = format!(r#"<MetaDataObject version="{version}"/>"#);
-            let error = mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap_err();
+            let error = super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("SQL staging does not support XML dialect {version}")
