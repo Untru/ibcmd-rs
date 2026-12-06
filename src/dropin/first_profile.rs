@@ -4,6 +4,7 @@
 
 use anyhow::{Result, bail, ensure};
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
+use std::borrow::Cow;
 
 use super::{Common, postgres_apply};
 use crate::infobase::{ConnectionConfig, absolute_path, read_settings, settings_platform_build};
@@ -40,19 +41,88 @@ fn as_profile(platform: PlatformSpec) -> Result<BootstrapProfile> {
     }
 }
 
-fn conventional_file_name(name: &str) -> std::borrow::Cow<'_, str> {
-    // Windows canonicalize uses verbatim volume/UNC prefixes. They are the
-    // same physical path as the conventional spelling used in TOML. Only
-    // settings matching is normalized; never change the path used for IO.
-    if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
-        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+fn windows_volume(name: &str) -> bool {
+    matches!(name.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn ordinary_windows_component(component: &str) -> bool {
+    // Verbatim paths can name entries that the conventional Win32 spelling
+    // normalizes or interprets as devices. Do not infer an alias for them.
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !component.is_empty()
+        && !component.ends_with(['.', ' '])
+        && !component.contains(['/', ':', '<', '>', '"', '|', '?', '*'])
+        && !component.chars().any(char::is_control)
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+            })
+}
+
+fn ordinary_windows_absolute(name: &str) -> bool {
+    let (tail, unc) = if windows_volume(name) {
+        (&name[3..], false)
+    } else if let Some(tail) = name.strip_prefix(r"\\") {
+        (tail, true)
+    } else {
+        return false;
+    };
+    if tail.is_empty() {
+        return !unc;
     }
-    if let Some(volume) = name.strip_prefix(r"\\?\")
-        && volume.as_bytes().get(1) == Some(&b':')
-    {
-        return std::borrow::Cow::Borrowed(volume);
+    let mut parts = tail.strip_suffix('\\').unwrap_or(tail).split('\\');
+    (!unc || parts.clone().count() >= 2) && parts.all(ordinary_windows_component)
+}
+
+fn file_binding_names(name: &str) -> Vec<Cow<'_, str>> {
+    // Windows canonicalize uses verbatim volume/UNC prefixes on existing
+    // paths; before create a missing path still has its conventional name.
+    // Look up both spellings in either direction, never changing the IO path.
+    let mut names = vec![Cow::Borrowed(name)];
+    let verbatim = name.strip_prefix(r"\\?\");
+    let conventional = match verbatim {
+        Some(path)
+            if path
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) =>
+        {
+            Cow::Owned(format!(r"\\{}", &path[4..]))
+        }
+        Some(path) if windows_volume(path) => Cow::Borrowed(path),
+        Some(_) => return names,
+        // A POSIX-rooted spelling (including //) is never a Windows alias
+        // on a non-Windows host. Ordinary Windows drive paths may use '/'.
+        None if name.contains('/') && (cfg!(windows) || !name.starts_with('/')) => {
+            Cow::Owned(name.replace('/', "\\"))
+        }
+        None => Cow::Borrowed(name),
+    };
+    if !ordinary_windows_absolute(&conventional) {
+        return names;
     }
-    std::borrow::Cow::Borrowed(name)
+    if conventional.as_ref() != name {
+        names.push(conventional.clone());
+    }
+    if verbatim.is_none() {
+        let alias = if let Some(unc) = conventional.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{unc}")
+        } else {
+            format!(r"\\?\{conventional}")
+        };
+        names.push(Cow::Owned(alias));
+    }
+    names
 }
 
 fn named_file_platform(
@@ -65,18 +135,20 @@ fn named_file_platform(
         return Ok(Some(platform));
     }
     let settings = load()?;
-    let plain = conventional_file_name(name);
-    let direct = DatabaseTarget::new(None, name).and_then(|t| settings.database_binding(t));
-    let normalized =
-        DatabaseTarget::new(None, plain.as_ref()).and_then(|t| settings.database_binding(t));
-    if let (Some(direct), Some(normalized)) = (&direct, &normalized) {
-        ensure!(
-            direct.value == normalized.value,
-            "conflicting target platform bindings for equivalent File paths"
-        );
+    let mut bound = None;
+    for name in file_binding_names(name) {
+        if let Some(candidate) =
+            DatabaseTarget::new(None, &name).and_then(|target| settings.database_binding(target))
+        {
+            ensure!(
+                bound.is_none_or(|platform| platform == candidate.value),
+                "conflicting target platform bindings for equivalent File paths"
+            );
+            bound = Some(candidate.value);
+        }
     }
-    if let Some(bound) = normalized.or(direct) {
-        return Ok(Some(bound.value));
+    if bound.is_some() {
+        return Ok(bound);
     }
     named_platform(None, None, None, || Ok(settings))
 }
@@ -261,6 +333,46 @@ mod tests {
     }
 
     #[test]
+    fn file_binding_names_are_symmetric_for_windows_volume_and_unc_paths() {
+        for (normal, verbatim) in [
+            (r"F:\first-profile-fixture", r"\\?\F:\first-profile-fixture"),
+            (
+                r"\\server\share\first-profile-fixture",
+                r"\\?\UNC\server\share\first-profile-fixture",
+            ),
+        ] {
+            assert_eq!(file_binding_names(normal), vec![normal, verbatim]);
+            assert_eq!(file_binding_names(verbatim), vec![verbatim, normal]);
+        }
+        assert_eq!(
+            file_binding_names("F:/first-profile-fixture"),
+            vec![
+                "F:/first-profile-fixture",
+                r"F:\first-profile-fixture",
+                r"\\?\F:\first-profile-fixture"
+            ]
+        );
+        // These are not conventional/extended aliases of the same ordinary
+        // absolute path. Match the original name only.
+        for name in [
+            "/var/ib/first-profile-fixture",
+            r"F:first-profile-fixture",
+            r"\\.\F:\first-profile-fixture",
+            r"\\?\Volume{custom}\first-profile-fixture",
+            r"\\?\UNC\server",
+            r"\\?\F:\first-profile-fixture.",
+            r"\\?\F:\first-profile-fixture ",
+            r"\\?\F:\first-profile-fixture\..\other",
+            r"\\?\F:\NUL",
+            r"\\?\F:\COM1.foo",
+        ] {
+            assert_eq!(file_binding_names(name), vec![name]);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(file_binding_names("//server/share"), vec!["//server/share"]);
+    }
+
+    #[test]
     fn matching_database_bindings_precede_environment_and_global_file() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
@@ -307,20 +419,45 @@ mod tests {
             Some(BootstrapProfile::Platform83)
         );
 
-        let normal = r"F:\first-profile-fixture";
-        let canonical = r"\\?\F:\first-profile-fixture";
-        std::fs::write(dir.0.join("ibcmd-rs.toml"), format!(
-            "[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n[[database]]\nname = {}\nplatform = \"8.3.27.2214\"\n",
-            serde_json::to_string(normal).unwrap(), serde_json::to_string(canonical).unwrap()
-        )).unwrap();
-        let settings = Settings::from_sources(&SettingsSources {
-            env: &env,
-            executable: None,
-            current_dir: Some(dir.0.clone()),
-            app_data: None,
-            native_config: None,
-        })
-        .unwrap();
-        assert!(named_file_platform(None, None, canonical, || Ok(settings)).is_err());
+        let load = || {
+            Settings::from_sources(&SettingsSources {
+                env: &env,
+                executable: None,
+                current_dir: Some(dir.0.clone()),
+                app_data: None,
+                native_config: None,
+            })
+        };
+        let modern = crate::platform::parse("8.5.1.1529").unwrap();
+        for (normal, verbatim) in [
+            (r"F:\first-profile-fixture", r"\\?\F:\first-profile-fixture"),
+            (
+                r"\\server\share\first-profile-fixture",
+                r"\\?\UNC\server\share\first-profile-fixture",
+            ),
+        ] {
+            for (target, binding) in [(normal, verbatim), (verbatim, normal)] {
+                std::fs::write(dir.0.join("ibcmd-rs.toml"), format!(
+                    "platform = \"8.3.27.2214\"\n[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n",
+                    serde_json::to_string(binding).unwrap()
+                )).unwrap();
+                assert_eq!(
+                    named_file_platform(None, None, target, load).unwrap(),
+                    Some(modern)
+                );
+            }
+            std::fs::write(dir.0.join("ibcmd-rs.toml"), format!(
+                "[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n[[database]]\nname = {}\nplatform = \"8.3.27.2214\"\n",
+                serde_json::to_string(normal).unwrap(), serde_json::to_string(verbatim).unwrap()
+            )).unwrap();
+            for target in [normal, verbatim] {
+                assert!(named_file_platform(None, None, target, load).is_err());
+                assert_eq!(
+                    named_file_platform(Some(modern), None, target, || panic!("explicit flag"))
+                        .unwrap(),
+                    Some(modern)
+                );
+            }
+        }
     }
 }

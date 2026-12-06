@@ -3094,6 +3094,8 @@ pub struct StateExportReport {
 /// of the stored rows; `output_root` only names the files (the sink receives
 /// `output_root` joined with each relative path). `ConfigDumpInfo.xml` is not
 /// produced: it holds generation ids no stage keeps.
+/// The caller must own the engine lock throughout this operation, as it uses
+/// the same process-wide offline rows and storage views as editor exports.
 #[doc(hidden)]
 pub fn export_staged_state(
     base: StateBase<'_>,

@@ -514,6 +514,92 @@ fn first_file_apply_honors_explicit_path_bound_platform() {
     assert_eq!(created["apply"]["nothing_to_apply"], false);
 }
 
+#[cfg(windows)]
+#[test]
+fn create_apply_honors_verbatim_binding_for_missing_file_path() {
+    let dir = scratch("verbatim-create-binding");
+    let source = ordinary_first_source(&dir, true);
+    let db = dir.join("combined");
+    let verbatim = fs::canonicalize(&*dir).unwrap().join("combined");
+    assert_ne!(db, verbatim);
+    assert!(!db.exists());
+    let config = dir.join("ibcmd-rs.toml");
+    fs::write(
+        &config,
+        format!(
+            "platform = \"8.3.27.2214\"\n[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n",
+            serde_json::to_string(verbatim.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut import_arg = std::ffi::OsString::from("--import=");
+    import_arg.push(source);
+    let report = dir.join("created.json");
+    let mut report_arg = std::ffi::OsString::from("--report=");
+    report_arg.push(&report);
+    ok(&run_without_platform_with_config(
+        &[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            import_arg,
+            "--apply".into(),
+            report_arg,
+        ],
+        Some(&config),
+    ));
+    let created: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(created["create"]["ibparams_profile"], "8.5");
+    assert_eq!(created["apply"]["nothing_to_apply"], false);
+}
+
+#[cfg(windows)]
+#[test]
+fn create_apply_refuses_conflicting_alias_bindings_before_creating_file_path() {
+    let dir = scratch("conflicting-create-bindings");
+    let source = ordinary_first_source(&dir, true);
+    let db = dir.join("combined");
+    let verbatim = fs::canonicalize(&*dir).unwrap().join("combined");
+    assert_ne!(db, verbatim);
+    assert!(!db.exists());
+    let config = dir.join("ibcmd-rs.toml");
+    fs::write(
+        &config,
+        format!(
+            "[[database]]\nname = {}\nplatform = \"8.5.1.1529\"\n[[database]]\nname = {}\nplatform = \"8.3.27.2214\"\n",
+            serde_json::to_string(db.to_str().unwrap()).unwrap(),
+            serde_json::to_string(verbatim.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut import_arg = std::ffi::OsString::from("--import=");
+    import_arg.push(source);
+    let result = run_without_platform_with_config(
+        &[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            import_arg,
+            "--apply".into(),
+        ],
+        Some(&config),
+    );
+    assert!(
+        !db.exists(),
+        "conflicting bindings created the database path"
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("conflicting target platform bindings"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn create_import_or_load_and_apply_use_own_file_executor_on_exact_paths() {
     for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
