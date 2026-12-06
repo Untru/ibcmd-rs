@@ -322,7 +322,12 @@ fn guard_rows(
             .unwrap();
         }
     }
-    writeln!(sql, "IF EXISTS (SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}{filter} EXCEPT SELECT * FROM {expected}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
+    let actual = format!(
+        "SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}{filter}"
+    );
+    // The expected keys are unique. Count and both set differences detect
+    // duplicate physical rows in place of a missing expected row.
+    writeln!(sql, "IF EXISTS ({actual} EXCEPT SELECT * FROM {expected}) OR EXISTS (SELECT * FROM {expected} EXCEPT {actual}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
     Ok(())
 }
 
@@ -394,6 +399,11 @@ mod tests {
         assert!(guard.contains("#ibcmd817_help_names_Files") && guard.contains("<> 2 THROW"));
         assert!(
             guard.contains("HASHBYTES('SHA2_256',BinaryData)") && guard.contains("EXCEPT SELECT")
+        );
+        assert!(
+            guard.contains("SELECT * FROM #ibcmd817_snapshot_Files_help EXCEPT SELECT FileName")
+                && guard.contains("FROM dbo.Files WHERE FileName COLLATE DATABASE_DEFAULT IN (SELECT FileName FROM #ibcmd817_help_names_Files_help))"),
+            "selected guard must compare expected-minus-actual with the same filter"
         );
         second.part = 2;
         assert!(
