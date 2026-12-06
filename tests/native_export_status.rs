@@ -5,6 +5,76 @@ use ibcmd_rs::native_export_status::{ChangeKind, ConfigDumpInfoSnapshot};
 fn tiny() -> Vec<u8> {
     include_bytes!("fixtures/file-infobase/tiny-xml/ConfigDumpInfo.xml").to_vec()
 }
+
+#[test]
+fn config_reset_discards_complete_file_stage_without_changing_retained_rows() {
+    use std::{io::Read, process::Command};
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+    for seed in ["tiny.1CD.gz", "empty.1CD.gz"] {
+        let scratch = common::temp_dir(&format!("reset-{seed}"));
+        std::fs::create_dir(&*scratch).unwrap();
+        let db = scratch.join("1Cv8.1CD");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(fixtures.join(seed)).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        std::fs::write(&db, bytes).unwrap();
+        let connection = format!("--db-path={}", scratch.display());
+        let staged = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "config",
+                "import",
+                "--platform=8.5.1.1529",
+                &connection,
+            ])
+            .arg(fixtures.join("tiny-source"))
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            staged.status.success(),
+            "{}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        let snapshot = || {
+            let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+            ["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].map(|table| {
+                let mut rows = reader.config_rows(table).unwrap();
+                rows.sort_by_key(|row| (row.file_name.clone(), row.part_no));
+                rows
+            })
+        };
+        let before = snapshot();
+        assert!(!before[1].is_empty());
+        let before_file = std::fs::read(&db).unwrap();
+        let reset = || {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["infobase", "config", "reset", &connection])
+                .env("PATH", "")
+                .output()
+                .unwrap()
+        };
+        let result = reset();
+        assert!(
+            result.status.success(),
+            "{seed}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let after = snapshot();
+        assert!(after[1].is_empty());
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[2], before[2]);
+        assert_eq!(after[3], before[3]);
+        let backup = scratch.join("1Cv8.1CD.ibcmd-rs.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), before_file);
+        let after_file = std::fs::read(&db).unwrap();
+        assert!(reset().status.success());
+        assert_eq!(std::fs::read(&db).unwrap(), after_file);
+        assert_eq!(std::fs::read(&backup).unwrap(), before_file);
+    }
+}
 #[test]
 fn versions_are_observed_even_when_source_xml_was_not_changed() {
     let baseline = tiny();
