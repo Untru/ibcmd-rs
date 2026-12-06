@@ -339,17 +339,38 @@ pub(super) struct ModelExport {
 /// The metadata root and owner graph already establish every path boundary.
 /// A logical name can itself contain dots, so splitting its display form on
 /// dots loses valid names and can even mistake a name for an owner kind.
-fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> HashMap<String, PathBuf> {
+fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> Result<HashMap<String, PathBuf>> {
     let mut paths = HashMap::with_capacity(plan.kinds.len() + plan.owned.len());
+    let mut claimed = HashMap::with_capacity(paths.capacity());
+    fn record(
+        paths: &mut HashMap<String, PathBuf>,
+        claimed: &mut HashMap<String, String>,
+        id: &str,
+        parent: &Path,
+        folder: &str,
+        name: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            ibcmd_1c_text::is_source_path_segment(name),
+            "metadata descriptor has a nonportable source name: {id}"
+        );
+        let path = parent.join(folder).join(name);
+        // Preserve exact spelling for output, but refuse ambiguous portable
+        // paths before any descriptor is written.
+        let key = path.to_string_lossy().to_lowercase();
+        anyhow::ensure!(
+            claimed.insert(key, id.to_owned()).is_none(),
+            "metadata descriptors have an ambiguous source path: {}",
+            path.display()
+        );
+        paths.insert(id.to_owned(), path);
+        Ok(())
+    }
     for (id, kind) in &plan.kinds {
         if let (Some(folder), Some(full)) = (kind_folder(kind), names.name(id))
             && let Some(name) = full.strip_prefix(&format!("{kind}."))
-            && !name.is_empty()
         {
-            paths.insert(
-                id.clone(),
-                PathBuf::from(folder).join(sanitize_source_path_segment(name)),
-            );
+            record(&mut paths, &mut claimed, id, Path::new(""), &folder, name)?;
         }
     }
     // The plan explicitly orders owners before the descriptors they own.
@@ -363,13 +384,12 @@ fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> HashMap<String
             names.name(owner),
             names.name(id),
         ) && let Some(name) = full.strip_prefix(&format!("{parent_name}.{kind}."))
-            && !name.is_empty()
         {
-            let path = parent.join(folder).join(sanitize_source_path_segment(name));
-            paths.insert(id.clone(), path);
+            let parent = parent.clone();
+            record(&mut paths, &mut claimed, id, &parent, &folder, name)?;
         }
     }
-    paths
+    Ok(paths)
 }
 
 impl ModelExport {
@@ -568,7 +588,7 @@ impl ModelExport {
         report.names = names;
         report.types = types;
         report.predefined = predefined;
-        let source_directories = descriptor_directories(&plan, &index);
+        let source_directories = descriptor_directories(&plan, &index)?;
         Ok(Self {
             context: ExportContext {
                 names: index,
@@ -1137,7 +1157,7 @@ mod tests {
             owned: vec![(catalog.into(), "Form", form.into())],
             owned_kinds: HashMap::from([(form.into(), "Form")]),
         };
-        let source_directories = descriptor_directories(&plan, &names);
+        let source_directories = descriptor_directories(&plan, &names).unwrap();
         let export = ModelExport {
             context: ExportContext {
                 names,
@@ -1172,6 +1192,34 @@ mod tests {
             owned: vec![],
             owned_kinds: HashMap::new(),
         };
-        assert!(descriptor_directories(&plan, &names).is_empty());
+        assert!(descriptor_directories(&plan, &names).is_err());
+    }
+
+    #[test]
+    fn descriptor_paths_reject_ambiguous_and_nonportable_children() {
+        let catalog = "22222222-2222-2222-2222-222222222222";
+        let first = "33333333-3333-3333-3333-333333333333";
+        let second = "44444444-4444-4444-4444-444444444444";
+        let mut names = NameIndex::default();
+        names.insert_name(catalog, "Catalog.Owner.2026");
+        names.insert_name(first, "Catalog.Owner.2026.Form.Form.1");
+        names.insert_name(second, "Catalog.Owner.2026.Form.form.1");
+        let plan = ModelPlan {
+            version: "2.20".into(),
+            compatibility_mode: None,
+            compat: Compat(8, 3, 27),
+            root: None,
+            kinds: HashMap::from([(catalog.into(), "Catalog")]),
+            owned: vec![
+                (catalog.into(), "Form", first.into()),
+                (catalog.into(), "Form", second.into()),
+            ],
+            owned_kinds: HashMap::from([(first.into(), "Form"), (second.into(), "Form")]),
+        };
+        assert!(descriptor_directories(&plan, &names).is_err());
+        names.set_name(second, "Catalog.Owner.2026.Form.Other.");
+        assert!(descriptor_directories(&plan, &names).is_err());
+        names.set_name(second, "Catalog.Owner.2026.Form.Other.2");
+        assert!(descriptor_directories(&plan, &names).is_ok());
     }
 }
