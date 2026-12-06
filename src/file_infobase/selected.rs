@@ -164,7 +164,9 @@ fn plan_stage(
     ibcmd_restructure::configuration_service::parse_version_plain(
         &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
     )?;
-    ibcmd_restructure::configuration_service::inflate_complete_row(&published["versions"])?;
+    ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["versions"])?,
+    )?;
     crate::mssql_dump::validate_ordinary_inventory(&published["versions"], &names)?;
     let platform = match args.platform {
         Some(platform) => platform,
@@ -295,6 +297,9 @@ fn plan_stage(
         "selected import needs a valid ordinary active generation UUID"
     );
     let versions = patched.blob;
+    ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&versions)?,
+    )?;
     crate::mssql_dump::validate_effective_inventory(&versions, &names)?;
     delta.insert("versions".into(), versions);
     delta.insert("root".into(), published["root"].as_ref().clone());
