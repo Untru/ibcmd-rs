@@ -137,6 +137,9 @@ pub(crate) enum PlatformNeed<'a> {
         overwrite: bool,
         /// `--base`/`--sync`: the directory may hold an earlier export.
         incremental: bool,
+        /// Named PostgreSQL extensions infer their dialect inside the held
+        /// active CAS snapshot, not through a separate main-tree probe.
+        named_extension: bool,
     },
     /// An import of `source_dir`: the settings, then the tree's own
     /// `Configuration.xml`; a platform named for the database must be the
@@ -246,6 +249,7 @@ impl InfobaseConfigExportArgs {
                 output_dir: &self.output_dir,
                 overwrite: self.overwrite,
                 incremental: self.base.is_some() || self.sync,
+                named_extension: self.extension.is_some(),
             },
         }
     }
@@ -402,11 +406,7 @@ fn export_config_policy(
         );
     }
     let config = resolve_connection(args.connection())?;
-    if config.postgres()?.is_some() {
-        if args.extension.is_some() {
-            bail!("the export of extensions from PostgreSQL is not supported yet");
-        }
-    } else if config.file_infobase.is_none() {
+    if config.postgres()?.is_none() && config.file_infobase.is_none() {
         ensure_mssql(&config.dbms)?;
     }
     if let Some(extension) = args.extension.as_deref() {
@@ -557,10 +557,10 @@ fn export_config_report_policy(
 }
 
 /// `infobase config export --extension=<name>`: the tree of one extension, as
-/// the platform's export writes it (the staged image when the extension has
-/// one, else the active one). Like the export of the configuration it refuses
-/// a directory that holds files, and it fails, having written the tree, when
-/// a row of the extension cannot be written exactly.
+/// the platform's export writes it. Existing File/MSSQL routes select the
+/// staged image when available; PostgreSQL admits the settled local active
+/// image only, and publishes an entire verified tree atomically. All routes
+/// refuse a directory that already holds files.
 pub(crate) fn export_extension_report(
     config: &ConnectionConfig,
     sqlcmd: Option<&Path>,
@@ -569,19 +569,35 @@ pub(crate) fn export_extension_report(
     extension: &str,
     output_dir_arg: &Path,
 ) -> Result<InfobaseConfigExportReport> {
-    let source_version = config.legacy_source_version()?;
+    let mut source_version = config.legacy_source_version()?;
     if config.file_infobase.is_some()
         && fs::symlink_metadata(output_dir_arg)
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
     {
         bail!("refusing to export an extension through an output symlink");
     }
-    let output_dir = absolute_path(output_dir_arg)?;
-    if output_dir.exists() {
+    let postgres = config.postgres()?;
+    let output_dir = if postgres.is_some() {
+        // Keep the caller's spelling until every linked ancestor has been
+        // refused. Canonicalizing before admission would erase that evidence.
+        env::current_dir()?.join(output_dir_arg)
+    } else {
+        absolute_path(output_dir_arg)?
+    };
+    if postgres.is_none() && output_dir.exists() {
         prepare_output_dir(&output_dir, false)?;
     }
     // An existing directory is empty by now; the tree replaces it.
-    let (export, backend) = if let Some(path) = config.file_infobase.as_deref() {
+    let (export, backend) = if let Some(target) = postgres {
+        let (report, observed) = crate::dropin::export_postgres_extension(
+            &target,
+            extension,
+            &output_dir,
+            config.xml_version_given.then_some(source_version),
+        )?;
+        source_version = observed;
+        (report, "postgres-extension-direct")
+    } else if let Some(path) = config.file_infobase.as_deref() {
         (
             crate::file_extension_export::export(path, extension, &output_dir, source_version)?,
             "file-infobase-extension",
@@ -1266,6 +1282,7 @@ fn settle_platform(
             output_dir,
             overwrite,
             incremental,
+            named_extension,
         } => {
             if config.xml_version_given {
                 // An exact build on the command line spells its own
@@ -1284,6 +1301,24 @@ fn settle_platform(
                     crate::platform::note_export_platform(platform);
                 } else {
                     crate::platform::clear_export_platform();
+                }
+                return Ok(());
+            }
+            // Named PostgreSQL extension dialect and main-reference inventory
+            // must be selected in the same held snapshot as its CAS graph.
+            // A separate compatibility probe would observe another generation.
+            if named_extension && is_postgres(&config.dbms) {
+                crate::platform::clear_export_platform();
+                let resolved = crate::settings::resolve_platform_with_source(
+                    None,
+                    defaults.get()?,
+                    DatabaseTarget::new(Some(&config.db_server), &config.db_name),
+                    PlatformHint::None,
+                )?;
+                if resolved.source != SettingSource::Default {
+                    crate::platform::note_export_platform(resolved.value);
+                    config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
+                    config.xml_version_given = true;
                 }
                 return Ok(());
             }

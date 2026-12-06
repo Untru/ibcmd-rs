@@ -17,6 +17,8 @@ use anyhow::{Context, Result, bail, ensure};
 use super::offline_rows::OfflineRows;
 use crate::sql::postgres::{PgClient, PgConnection, PgTarget, TransactionStatus, decode_bytea};
 
+mod extension_base;
+
 /// A single export operation's retained PostgreSQL rows. Clones share the same
 /// single-use slot; neither a target key nor credentials enter shared state.
 #[derive(Clone)]
@@ -166,6 +168,7 @@ impl MetadataReadScope {
 #[doc(hidden)]
 pub struct PostgresMetadataReader<'a> {
     connection: &'a mut PgConnection,
+    scope: MetadataReadScope,
 }
 
 impl PostgresMetadataReader<'_> {
@@ -181,6 +184,14 @@ impl PostgresMetadataReader<'_> {
         );
         held_query(self.connection, HeldCommand::Select, sql, each)
     }
+
+    /// The selected base reference graph is only admitted with the ordinary
+    /// main relations and active extension graph held in this same snapshot.
+    pub fn extension_base_provider(&mut self) -> Result<super::extension::BaseIndexProvider> {
+        let held = matches!(self.scope, MetadataReadScope::ActiveExtension);
+        ensure!(held, "extension base is not held by this metadata reader");
+        extension_base::capture(self)
+    }
 }
 
 #[doc(hidden)]
@@ -189,7 +200,10 @@ pub fn read_postgres_extension_registry<T>(
     read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
 ) -> Result<T> {
     protected_metadata_snapshot(target, MetadataReadScope::ExtensionRegistry, |connection| {
-        read(&mut PostgresMetadataReader { connection })
+        read(&mut PostgresMetadataReader {
+            connection,
+            scope: MetadataReadScope::ExtensionRegistry,
+        })
     })
 }
 
@@ -201,7 +215,10 @@ pub fn read_postgres_active_extension<T>(
     read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
 ) -> Result<T> {
     protected_metadata_snapshot(target, MetadataReadScope::ActiveExtension, |connection| {
-        read(&mut PostgresMetadataReader { connection })
+        read(&mut PostgresMetadataReader {
+            connection,
+            scope: MetadataReadScope::ActiveExtension,
+        })
     })
 }
 

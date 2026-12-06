@@ -145,6 +145,11 @@ and `verify-change` / `review-change` to each integrated increment.
   service data through the shared first-publication plan on both profiles.
   Keep narrower measured recorder/period/filter scope and live SQL separate.
   [Design](design-initial-information-register-895.md).
+- [ ] 7t (#897). Export the settled local active named PostgreSQL extension
+  as a complete XML tree and ConfigDumpInfo, using the CAS and base reference
+  graph from the same held snapshot and protected destination publication.
+  Both dialects are checked locally; live SQL and wider extension states remain.
+  [Design](design-postgres-extension-export-897.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

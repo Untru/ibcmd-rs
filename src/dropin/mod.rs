@@ -36,6 +36,7 @@ mod create_apply;
 mod data_separation;
 mod export_queries;
 mod extension;
+mod extension_output;
 mod extension_query;
 mod extension_save;
 mod file_apply;
@@ -44,6 +45,7 @@ mod generation_id;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
+mod postgres_extension_export;
 mod repair;
 mod reset;
 
@@ -62,6 +64,7 @@ pub use parse::{
     ApplyRequest, Common, CreateRequest, ExportRequest, ImportFilesRequest, ImportRequest,
     ImportSourceFormat, Invocation, LoadRequest, Refusal, SaveRequest,
 };
+pub(crate) use postgres_extension_export::export as export_postgres_extension;
 
 const PLANNED: &str = "не поддерживается в этой версии ibcmd-rs (планируется в следующих)";
 
