@@ -16,6 +16,23 @@
 - `cargo test --locked --offline -p ibcmd-dump --lib postgres_infobase`:
   22 passed, including both save selections, lock ordering, read failures,
   rollback, invalid table admission, and unconfirmed statement completions.
+- Normal owned Source write regression failed first at a valid decoded text
+  ratio of 1,785,856 / 8,851 bytes with the bounded writer; the exact same
+  original packed bytes subsequently passed Source publication and reopen.
+  The bounded research API still rejects that input, and cancellation,
+  malformed payloads, collisions and existing output remain protected.
+- `cargo test --locked --offline -p ibcmd-core -p ibcmd-v8 -p ibcmd-cf --lib`:
+  317 passed (37 CF, 240 core, 40 V8).
+- `cargo test --locked --offline -p ibcmd-dump --lib config_save`: 4 passed.
+- Actual CLI (`PATH` empty) `dropin_cli::postgres_save`: 2 passed. A synthetic
+  loopback PostgreSQL read-only endpoint supplied complete packed inventories
+  from retained CF fixtures for 8.3.27.2214 and 8.5.1.1150. All four combinations
+  (main and `--db` per profile) produced exactly the expected name/packed-byte
+  maps; active-only never selected ConfigSave; COMMIT was confirmed.
+- Existing `cf_config_save::` integration: 5 passed. Both existing public File
+  save regressions (active and completed stage) passed unchanged. Scoped
+  `cargo clippy --locked --offline -p ibcmd-core -p ibcmd-v8 -p ibcmd-cf -p ibcmd-dump --lib --no-deps -- -D warnings`, strict OpenSpec, format and
+  physical-adapter policy all passed, with the existing policy inventory intact.
 - Live PostgreSQL access is not configured for this integration run; no new
   live database or native-tool measurement is claimed here.
 
