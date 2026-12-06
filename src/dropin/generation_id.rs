@@ -468,6 +468,8 @@ mod tests {
         Complete,
         BeginIdle,
         Filtered,
+        Masked,
+        MaskedAfterLock,
         UnknownVisibility,
         AbsentTable,
         ExternalTable,
@@ -563,6 +565,13 @@ mod tests {
                     }
                     _ => {}
                 }
+                if statement.contains("sys.masked_columns") {
+                    values.push(SqlValue::Int(i64::from(
+                        self.receipt == Receipt::Masked
+                            || (self.receipt == Receipt::MaskedAfterLock
+                                && self.admission_calls > 1),
+                    )));
+                }
                 values
             } else if statement == MetadataPair::ActiveExtension.admission() {
                 assert!(matches!(params, [SqlParam::Text("fixture]db")]));
@@ -584,6 +593,13 @@ mod tests {
                 ];
                 values.extend((0..names.len()).map(|index| SqlValue::Int(10 + index as i64)));
                 values.push(SqlValue::Int(i64::from(self.receipt == Receipt::Filtered)));
+                if statement.contains("sys.masked_columns") {
+                    values.push(SqlValue::Int(i64::from(
+                        self.receipt == Receipt::Masked
+                            || (self.receipt == Receipt::MaskedAfterLock
+                                && self.admission_calls > 1),
+                    )));
+                }
                 if matches!(
                     self.receipt,
                     Receipt::AbsentTable | Receipt::ExternalTable | Receipt::RemoteArchiveTable
@@ -620,6 +636,46 @@ mod tests {
                 result_set: 0,
                 values,
             })
+        }
+    }
+
+    #[test]
+    fn held_mssql_metadata_rejects_masked_columns_before_payload() {
+        for pair in [
+            MetadataPair::Main,
+            MetadataPair::ExtensionRegistry,
+            MetadataPair::ActiveExtension,
+        ] {
+            for receipt in [Receipt::Masked, Receipt::MaskedAfterLock] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let session = Synthetic {
+                    receipt,
+                    tx: (0, 0),
+                    admission_calls: 0,
+                    log: Arc::clone(&log),
+                };
+                let target = SqlTarget {
+                    server: "synthetic".into(),
+                    database: None,
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                };
+                let result = held_read_scope(target, session, "fixture]db", pair, |sql, _| {
+                    Ok(sql.client().unwrap().query_rows("SELECT synthetic", &[])?[0].i64(0)?)
+                });
+                let log = log.lock().unwrap();
+                assert!(
+                    result.is_err(),
+                    "masked storage admitted: {:?}",
+                    pair.tables()
+                );
+                assert!(!log.iter().any(|query| query == "SELECT synthetic"));
+                assert!(log.iter().any(|query| query == ROLLBACK));
+                assert_eq!(
+                    log.iter().any(|query| query.contains("TABLOCK,HOLDLOCK")),
+                    receipt == Receipt::MaskedAfterLock
+                );
+            }
         }
     }
 
