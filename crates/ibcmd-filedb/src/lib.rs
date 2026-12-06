@@ -839,6 +839,7 @@ impl WriteSession {
             return Err(Error::Refused("Набор заменяемых таблиц пуст".into()));
         }
         let mut names = BTreeSet::new();
+        let mut general_mutations = BTreeSet::new();
         for mutation in mutations {
             let table = mutation.name();
             let config_family = CONFIG_TABLES
@@ -878,13 +879,25 @@ impl WriteSession {
                     }
                     general::validate(definition)?;
                 }
-                Mutation::Rows { .. } | Mutation::Drop { .. }
-                    if !self.tables.contains_key(table) =>
-                {
-                    return Err(Error::Refused(format!("В базе нет таблицы {table}")));
+                Mutation::Rows { .. } => {
+                    let existing = self
+                        .tables
+                        .get(table)
+                        .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
+                    general::validate_table(existing)?;
                 }
-                _ => {}
+                Mutation::Drop { .. } => {
+                    if !self.tables.contains_key(table) {
+                        return Err(Error::Refused(format!("В базе нет таблицы {table}")));
+                    }
+                }
             }
+            if !config_family && self.tables.contains_key(table) {
+                general_mutations.insert(table);
+            }
+        }
+        if !general_mutations.is_empty() {
+            descr::check_mutation_definitions(&mut self.pager(&self.file)?, &general_mutations)?;
         }
         let work = sibling(&self.path, WORK_SUFFIX);
         let backup = sibling(&self.path, BACKUP_SUFFIX);
