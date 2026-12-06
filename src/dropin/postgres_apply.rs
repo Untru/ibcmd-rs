@@ -85,6 +85,9 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
     }
     match execute(&request) {
         Ok(applied) => {
+            for warning in &applied.warnings {
+                eprintln!("[WARN] {warning}");
+            }
             let file = serde_json::json!({"operation": APPLY.command, "ok":true,
                 "nothing_to_apply":applied.nothing_to_apply, "apply":applied});
             if applied.nothing_to_apply {

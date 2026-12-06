@@ -4,6 +4,11 @@
 //! storage snapshot as well, execute every planned schema/data change, and
 //! check this output under its publication lock/transaction.
 
+mod change;
+mod check;
+pub(crate) use change::registration_work;
+pub use change::{ChangeContext, plan_change};
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
@@ -32,6 +37,8 @@ pub struct PublicationPlan {
     created_tables: Vec<PhysicalTable>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
+    context: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl PublicationPlan {
@@ -49,6 +56,20 @@ impl PublicationPlan {
     }
     pub fn generation(&self) -> Uuid {
         self.generation
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+    pub(crate) fn context_binding(&self) -> Option<&str> {
+        self.context.as_deref()
+    }
+    pub fn require_context_binding(&self, source: &str) -> Result<()> {
+        ensure!(
+            self.context_binding()
+                .is_none_or(|expected| expected == source),
+            "publication backend context changed"
+        );
+        Ok(())
     }
 
     pub fn require_source(&self, source: &ConfigurationSnapshot) -> Result<()> {
@@ -152,6 +173,8 @@ pub fn plan_first(
         created_tables: bootstrap.created_tables,
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
+        context: None,
+        warnings: Vec::new(),
     })
 }
 

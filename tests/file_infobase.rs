@@ -337,6 +337,198 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
 }
 
 #[test]
+fn own_file_existing_module_apply_on_both_exact_profiles() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        let dir = scratch("existing-module-apply");
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platformarg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platformarg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let source = dir.join("source");
+        let mut input = files(&fixtures().join("tiny-source"));
+        if platform.starts_with("8.3.") {
+            input.retain(|path, _| path.starts_with("CommonModules/"));
+            input.extend(files(&fixtures().join("empty-xml-8.3.27")));
+            input.remove("ConfigDumpInfo.xml");
+            let configuration = input.get_mut("Configuration.xml").unwrap();
+            *configuration = String::from_utf8(configuration.clone())
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                )
+                .into_bytes();
+        }
+        for (path, mut content) in input {
+            if platform.starts_with("8.3.") && path.ends_with(".xml") {
+                content = String::from_utf8(content)
+                    .unwrap()
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+                    .into_bytes();
+            }
+            let target = source.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, content).unwrap();
+        }
+        let import = |path: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                path.to_owned().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                "--dynamic=disable".into(),
+            ])
+        };
+        let export = |path: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                path.to_owned().into_os_string(),
+            ])
+        };
+        ok(&import(&source));
+        ok(&apply());
+
+        // Ordinary unrelated user data and an index must be preserved exactly.
+        let definition = TableDefinition {
+            name: "APPLYCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        let control = vec![vec![Cell::Binary(vec![17; 16])]];
+        ibcmd_filedb::open_for_write(&db)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &control,
+            }])
+            .unwrap();
+        let baseline = dir.join("before-export");
+        ok(&export(&baseline));
+        let expected_before = files(&baseline);
+        let (path, content) = expected_before
+            .iter()
+            .find(|(path, _)| path.ends_with("/Module.bsl"))
+            .unwrap();
+        let text = String::from_utf8(content.clone()).unwrap();
+        let changed = text.replace("Возврат 42;", "Возврат 43;");
+        assert_ne!(text, changed);
+        fs::write(baseline.join(path), changed.as_bytes()).unwrap();
+        // Import the fresh own export using normal verification (not a native fallback).
+        ok(&import(&baseline));
+        let staged_export = dir.join("staged-export");
+        ok(&export(&staged_export));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let params = stored.config_rows("PARAMS").unwrap();
+        let schema = stored.rows("DBSCHEMA").unwrap();
+        let schema_storage = stored.rows("SCHEMASTORAGE").unwrap();
+        let mut staged = stored.config_rows("CONFIGSAVE").unwrap();
+        let mut expected_active = stored.config_rows("CONFIG").unwrap();
+        let renamed = staged
+            .iter()
+            .map(|row| row.file_name.to_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        expected_active.retain(|row| !renamed.contains(&row.file_name.to_lowercase()));
+        staged.retain(|row| !row.file_name.eq_ignore_ascii_case("deleted"));
+        expected_active.extend(staged);
+        let original_files = stored.config_rows("FILES").unwrap();
+        let mobile = original_files
+            .iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .cloned()
+            .collect::<Vec<_>>();
+        let retained_files = original_files
+            .into_iter()
+            .filter(|r| !r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .collect::<Vec<_>>();
+        assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(stored);
+
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let mut actual_active = stored.config_rows("CONFIG").unwrap();
+        let sort = |rows: &mut Vec<ibcmd_filedb::ConfigRow>| {
+            rows.sort_by_key(|r| (r.file_name.to_lowercase(), r.part_no))
+        };
+        sort(&mut expected_active);
+        sort(&mut actual_active);
+        assert_eq!(
+            actual_active, expected_active,
+            "{platform} exact stage headers and retained rows"
+        );
+        assert_eq!(stored.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(stored.rows("DBSCHEMA").unwrap(), schema);
+        assert_eq!(stored.rows("SCHEMASTORAGE").unwrap(), schema_storage);
+        let mut next_files = stored.config_rows("FILES").unwrap();
+        let next_mobile = next_files
+            .iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .cloned()
+            .collect::<Vec<_>>();
+        next_files.retain(|r| !r.file_name.eq_ignore_ascii_case("MobileVersions.dat"));
+        assert_eq!(next_files, retained_files);
+        assert!(!mobile.is_empty());
+        assert_ne!(next_mobile, mobile);
+        assert_eq!(stored.rows("APPLYCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(stored);
+        let output = dir.join("active-export");
+        ok(&export(&output));
+        assert_same_tree(&staged_export, &output, &[]);
+        assert_eq!(fs::read(output.join(path)).unwrap(), changed.as_bytes());
+        let applied = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+    }
+}
+
+#[test]
 fn own_file_first_apply_requires_platform_for_nonempty_stage_even_at_low_compatibility() {
     // 8.5.1 can store configurations at 8.3.27 compatibility. Compatibility
     // and XML dialect alone must not identify the target publication profile.
