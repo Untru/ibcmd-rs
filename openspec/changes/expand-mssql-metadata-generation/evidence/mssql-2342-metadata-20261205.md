@@ -453,14 +453,38 @@ keys, declared sizes and payload hashes in Config, ConfigSave, ConfigCAS,
 ConfigCASSave and Params.
 
 The [native form oracle](../../direct-mssql-online-activation/evidence/extension/form-publication-83272342.md)
-records a successful publication of this form. Candidate extension write
-parity remains open. The refusal receipt SHA-256 is
+records a successful publication of this form. The refusal receipt SHA-256 is
 `ca6e34d0b16e88bef01c520b9b8be5ec52adbbc301c156c785f350656e616059`.
 
 The public `mssql-dump-extension --platform=8.3.27.2342 --image=active`
 command read the published CAS root from the same control and exported
 all 46 files byte for byte with the native tree. The compare receipt
 SHA-256 is `d776422d09f79c236ee2dd16ea549388c20035ed306eeb821a7dcf80a2e83549`.
+
+The native CAS root declared extension storage format 80,327. The candidate
+profile admitted that format on exact 8.3.27.2342 for the next comparisons.
+The native and candidate targets were restored from one checksummed backup.
+Their initial five-table SQL inventories matched. The candidate dry run
+left every part unchanged. Both publications and native exports exited 0.
+The candidate consumed a 44-row stage and changed only the selected form
+in the staging report. The output trees matched all 46 paths and 45 file
+hashes. The 46th file, ConfigDumpInfo.xml, matched byte for byte after
+removing its 43 `configVersion` attributes from each copy.
+
+The extended control compiled a polling managed application module into a
+third disposable clone and read the actual title of the form's visible
+group. The original HASP thin client on RAC session
+`5fd7f8f4-422d-4f4e-ac34-5b322a53f766` read title A on all 48 samples, with
+35 samples after publication. The first fresh HASP client read B on all three
+samples while the original client was still reading A. Both clients exited
+normally, and the scoped cluster teardown left zero private listening sockets.
+
+The release binary SHA-256 is
+`5fbbcfa5377b6a30864bcd2148f02a7fa46a280eee72eec5aa1176d63c766470`.
+The twin comparison receipt SHA-256 is
+`a91c3d30b92e16b566ba1e67bcca09c8a84ee616fcef17fbd9cea02e6fa89254`.
+The HASP client receipt SHA-256 is
+`d83e00ebc7f5c8de53dfc75a7157eec54317a28c8dcb5912747829599ed285c2`.
 
 ## Offline CF boundary on 8.3.27.2342
 

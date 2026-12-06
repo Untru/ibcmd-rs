@@ -5,6 +5,7 @@
   "platform_build": "8.3.27.2342",
   "storage_profile": "storage:mssql-config-configsave",
   "capabilities": {
+    "mssql.extension.write": "supported",
     "mssql.live.checkpoint": "supported",
     "mssql.main.online.configuration-module-source": "supported",
     "mssql.main.worker.staged-activation": "supported"
@@ -22,6 +23,7 @@
     "openspec/changes/evidence-bound-platform-profiles/evidence/postgres-dropin-20261124.md",
     "docs/apply/evidence/issue409-live-current.md",
     "docs/apply/evidence/issue409-live-sql16.md",
+    "openspec/changes/direct-mssql-online-activation/evidence/extension/form-publication-83272342.md",
     "openspec/changes/expand-mssql-metadata-generation/evidence/mssql-2342-metadata-20261205.md"
   ]
 }

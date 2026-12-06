@@ -188,7 +188,7 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
-            Self::Platform8_3_27_2342 => false,
+            Self::Platform8_3_27_2342 => format == 80_327,
             Self::Platform8_3_27_1989 | Self::Platform8_3_27_2214 => {
                 [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format)
             }
@@ -625,14 +625,16 @@ mod managed_auth_tests {
     use super::*;
 
     #[test]
-    fn identifying_2342_does_not_authorize_general_writes() -> Result<()> {
+    fn exact_2342_admits_only_the_measured_extension_storage() -> Result<()> {
         let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
         let declaration = profile.effective_profile()?;
         require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
         assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
         assert!(profile.require_main_write_supported().is_err());
-        assert!(profile.require_extension_write_supported().is_err());
-        assert!(profile.require_extension_storage_format(80_327).is_err());
+        profile.require_extension_write_supported()?;
+        profile.require_extension_storage_format(80_327)?;
+        assert!(profile.require_extension_storage_format(80_324).is_err());
+        assert!(profile.require_extension_storage_format(80_501).is_err());
         Ok(())
     }
 
