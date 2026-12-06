@@ -13,6 +13,14 @@ real sparse ConfigSave stage, not a reconstructed full tree.
 - Missing selections under `--partial` remain a no-op. Unsupported shapes or
   an existing stage are refused without changing the infobase.
 
+## Impact
+
+- File and PostgreSQL drop-in import files now share the sparse planner.
+- File uses a held descriptor and atomic replacement; PostgreSQL uses the
+  existing physical snapshot, ordinary relation and transaction guards.
+- MSSQL selection and import behavior are unchanged. This does not publish
+  configuration apply, dynamic generations, or unsupported object families.
+
 ## Capabilities
 
 - new: `portable-selected-import-files`

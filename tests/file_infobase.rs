@@ -9,6 +9,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/selected_postgres.rs"]
+mod selected_postgres;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase")
 }
@@ -176,7 +179,7 @@ fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<
 }
 
 #[test]
-fn own_file_import_files_stages_only_existing_module_on_both_profiles() {
+fn own_portable_import_files_stages_only_existing_module_on_both_profiles() {
     const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
     const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
     const UUID: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
@@ -249,6 +252,12 @@ fn own_file_import_files_stages_only_existing_module_on_both_profiles() {
         let before_rows = stored.config_rows("CONFIG").unwrap();
         assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
         drop(stored);
+        let postgres_preimage = {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)
+                .unwrap()
+                .configuration
+        };
         let before = fs::read(db.join("1Cv8.1CD")).unwrap();
         let sparse = dir.join("sparse");
         fs::create_dir_all(sparse.join(BODY).parent().unwrap()).unwrap();
@@ -309,8 +318,32 @@ fn own_file_import_files_stages_only_existing_module_on_both_profiles() {
                 .unwrap()
                 .binary
         );
+        let active_entries = before_rows
+            .iter()
+            .map(|row| (row.file_name.clone(), row.binary.clone()))
+            .collect::<Vec<_>>();
+        let mut effective = active_entries.iter().cloned().collect::<BTreeMap<_, _>>();
+        effective.extend(
+            staged
+                .iter()
+                .map(|row| (row.file_name.clone(), row.binary.clone())),
+        );
+        let old_versions = ibcmd_dump::mssql_dump::stored_config_versions(&active_entries).unwrap();
+        let new_versions = ibcmd_dump::mssql_dump::stored_config_versions(
+            &effective.into_iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(old_versions.len(), new_versions.len());
+        for (name, generation) in old_versions {
+            if name == UUID || name == module_body {
+                assert_ne!(generation, new_versions[&name]);
+            } else {
+                assert_eq!(generation, new_versions[&name]);
+            }
+        }
         drop(stored);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        exercise_postgres_selected(platform, &sparse, BODY, postgres_preimage, &staged);
         let exported = dir.join("export");
         ok(&run_without_platform(&[
             "infobase".into(),
@@ -380,6 +413,128 @@ fn own_file_import_files_stages_only_existing_module_on_both_profiles() {
                 .contains("// selected import")
         );
     }
+}
+
+fn exercise_postgres_selected(
+    platform: &str,
+    sparse: &Path,
+    body: &str,
+    preimage: ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    file_stage: &[ibcmd_filedb::ConfigRow],
+) {
+    use selected_postgres::Case;
+    for case in [
+        Case::Complete,
+        Case::UncountedNativeTail,
+        Case::InvalidInventory,
+        Case::NilGeneration,
+        Case::SignedRoot,
+        Case::InvalidRelation,
+        Case::Occupied,
+        Case::WrongCopiedCount,
+        Case::WrongPostimage,
+        Case::RolledBackCommit,
+    ] {
+        let (address, worker) = selected_postgres::start(preimage.clone(), case);
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(sparse);
+        let output = run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            "--dbms=PostgreSQL".into(),
+            format!("--db-server={address}").into(),
+            "--db-name=synthetic_selected".into(),
+            "--db-user=synthetic".into(),
+            "--db-pwd=synthetic".into(),
+            format!("--platform={platform}").into(),
+            base,
+            "--partial".into(),
+            body.into(),
+        ]);
+        if matches!(case, Case::Complete | Case::UncountedNativeTail) {
+            ok(&output);
+        } else {
+            assert!(!output.status.success(), "{case:?} unexpectedly succeeded");
+        }
+        let receipt = worker.join().unwrap();
+        assert!(receipt.queries.iter().all(|query| {
+            [
+                "SELECT",
+                "BEGIN",
+                "LOCK TABLE",
+                "SET LOCAL",
+                "COPY public.\"configsave\"",
+                "COMMIT",
+                "ROLLBACK",
+            ]
+            .iter()
+            .any(|prefix| query.starts_with(prefix))
+        }));
+        match case {
+            Case::InvalidRelation => {
+                assert_eq!(receipt.queries.len(), 1);
+                assert!(receipt.copied.is_empty());
+            }
+            Case::Occupied | Case::InvalidInventory | Case::NilGeneration | Case::SignedRoot => {
+                assert!(receipt.copied.is_empty());
+                assert_eq!(receipt.queries.last().map(String::as_str), Some("ROLLBACK"));
+            }
+            _ => {
+                assert_eq!(receipt.copied.len(), file_stage.len());
+                for pg in receipt.copied {
+                    let file = file_stage
+                        .iter()
+                        .find(|row| row.file_name == pg.name && row.part_no == pg.part)
+                        .expect("unexpected selected PostgreSQL row");
+                    if pg.name != "versions" {
+                        assert_eq!(pg.bytes, file.binary);
+                        assert_eq!(pg.data_size, file.data_size);
+                    } else if case == Case::UncountedNativeTail {
+                        assert_eq!(
+                            selected_postgres::versions_count(&pg.bytes) + 1,
+                            selected_postgres::versions_count(&file.binary)
+                        );
+                    }
+                    assert_eq!(pg.attributes, file.attributes);
+                }
+                assert_eq!(
+                    receipt.queries.last().map(String::as_str),
+                    Some(
+                        if matches!(
+                            case,
+                            Case::Complete | Case::UncountedNativeTail | Case::RolledBackCommit
+                        ) {
+                            "COMMIT"
+                        } else {
+                            "ROLLBACK"
+                        }
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn postgres_import_files_all_missing_partial_never_connects() {
+    let root = scratch("postgres-selected-noop");
+    let mut base = std::ffi::OsString::from("--base-dir=");
+    base.push(&root.0);
+    // No PostgreSQL service is needed to report a missing selection.
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        "files".into(),
+        "--dbms=PostgreSQL".into(),
+        "--db-server=127.0.0.1:1".into(),
+        "--db-name=synthetic_noop".into(),
+        base,
+        "--partial".into(),
+        "CommonModules/Absent/Ext/Module.bsl".into(),
+    ]));
 }
 
 fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {

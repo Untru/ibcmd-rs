@@ -149,6 +149,16 @@ fn schema_states(columns: &Columns, rows: &[Row]) -> Result<Vec<SchemaState>> {
 /// Read and validate all configuration inputs while retaining the same writer
 /// lock. No second descriptor or path-based reader is opened.
 pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
+    read_with(session, false)
+}
+
+/// Same descriptor-owned physical preimages for ordinary selected staging.
+/// Its source planner, rather than the apply parser, checks native map dialect.
+pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    read_with(session, true)
+}
+
+fn read_with(session: &mut WriteSession, selected_stage: bool) -> Result<FileSnapshot> {
     let source_identity = session.snapshot()?;
     session.validate_table_layouts(&["DBSCHEMA", "SCHEMASTORAGE"])?;
     let active = session
@@ -196,7 +206,11 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
         published_schema,
         schema_storage,
     };
-    configuration.validate()?;
+    if selected_stage {
+        configuration.validate_selected_storage()?;
+    } else {
+        configuration.validate()?;
+    }
     let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
         configuration,

@@ -1510,6 +1510,28 @@ mod tests {
     }
 
     #[test]
+    fn held_selection_compares_original_bytes_not_a_reopened_source_path() {
+        let relative = "CommonModules/Owner/Ext/Module.bsl";
+        let (old, _scratch) = comparer(&[(relative, b"old\n")], &[relative]);
+        let held = BTreeMap::from([(relative.to_owned(), Arc::new(b"old\n".to_vec()))]);
+        let checked = TreeComparer::held(
+            &old.output_root,
+            &old.tree_root,
+            &held,
+            &[relative.to_owned()],
+        );
+        fs::write(old.tree_root.join(relative), b"new\n").unwrap();
+        produce(&checked, relative, b"new\n");
+        let outcome = checked.finish().unwrap();
+        assert_eq!(outcome.compared, 1);
+        assert_eq!(outcome.differences.len(), 1);
+        assert!(matches!(
+            outcome.differences[0].difference,
+            Difference::Changed { .. }
+        ));
+    }
+
+    #[test]
     fn the_comparer_sorts_out_identical_changed_missing_and_extra_files() {
         let (comparer, _root) = comparer(
             &[

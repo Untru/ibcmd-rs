@@ -118,9 +118,6 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         }
         // Route the own supported PostgreSQL commands explicitly. A refusal
         // never launches an external implementation.
-        Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config import files")
-        }
         Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
             postgres_apply::run(request)
         }
@@ -149,20 +146,6 @@ fn is_postgres(common: &parse::Common) -> bool {
         .dbms
         .as_deref()
         .is_some_and(crate::infobase::is_postgres)
-}
-
-fn refuse_postgres(command: &str) -> i32 {
-    let refusal = Refusal::Unsupported(postgres_refusal(command));
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
-}
-
-/// A command ibcmd-rs does not run on PostgreSQL yet, from the `--dbms`
-/// flag here or from the settings in the library (`infobase::import_config`).
-pub(crate) fn postgres_refusal(command: &str) -> String {
-    format!(
-        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступна также config save"
-    )
 }
 
 /// `ibcmd server ...` and the platform's other modes: refused.

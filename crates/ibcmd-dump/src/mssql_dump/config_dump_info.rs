@@ -706,6 +706,19 @@ pub fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Re
     validate_versions_inventory(&versions, names, origin)
 }
 
+/// Ordinary selected staging must not flatten dynamic or unfinished storage,
+/// even when such service entries are omitted by the export inventory model.
+#[doc(hidden)]
+pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    super::config_save::refuse_unfinished_operation(names.iter().map(String::as_str))?;
+    anyhow::ensure!(
+        names.iter().all(|name| !is_dynamic_update_entry(name)
+            && !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_SERVICE_NAME)),
+        "selected import needs the complete ordinary Config inventory"
+    );
+    validate_effective_inventory(blob, names)
+}
+
 fn validate_versions_inventory(
     versions: &[ConfigVersionEntry],
     file_names: &BTreeSet<String>,

@@ -8,6 +8,8 @@
 //! This import builds the same stage with the file infobase's builder
 //! (`crate::file_infobase::plan_stage`) over the database's `config` rows,
 //! checks it, and replaces `configsave` with it in one transaction.
+//! Selected-file import uses a separate direct delta planner and the checked
+//! physical transaction owner; it never deletes/replaces an occupied stage.
 
 use anyhow::{Context, Result, anyhow};
 use ibcmd_filedb::{ConfigRow, Timestamp};
@@ -21,6 +23,9 @@ pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
 ) -> Result<InfobaseConfigImportReport> {
+    if args.native_files.is_some() {
+        return crate::file_infobase::import_selected_postgres(config, args);
+    }
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow!("no PostgreSQL database"))?;

@@ -4,6 +4,8 @@
 mod catalog;
 mod physical;
 mod recovery;
+mod selected_stage;
+pub use selected_stage::stage_selected;
 
 use std::path::PathBuf;
 

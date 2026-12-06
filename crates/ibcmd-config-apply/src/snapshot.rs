@@ -131,6 +131,10 @@ fn group_rows<'a>(table: &str, rows: &'a [StoredRow]) -> Result<RowGroups<'a>> {
     Ok(groups)
 }
 
+pub(crate) fn validate_parts(table: &str, rows: &[StoredRow]) -> Result<()> {
+    group_rows(table, rows).map(|_| ())
+}
+
 fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     groups.get(name).map(|parts| {
         parts
@@ -156,6 +160,22 @@ fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
 }
 
 impl ConfigurationSnapshot {
+    /// Selected ordinary import needs physical service preimages and an idle
+    /// schema, not the apply planner's stricter counted `versions` dialect.
+    /// The source compiler validates the native inventory it actually stages.
+    pub fn validate_selected_storage(&self) -> Result<()> {
+        self.fingerprint()?;
+        self.validate_schema()?;
+        ensure!(
+            self.active
+                .iter()
+                .chain(&self.params)
+                .all(|row| !row.name.eq_ignore_ascii_case("DynamicallyUpdated")),
+            "selected ordinary import found dynamic generation state"
+        );
+        Ok(())
+    }
+
     /// Validate initial/applied state, without admitting any schema mutation.
     pub fn validate(&self) -> Result<ConfigurationState> {
         let config = group_rows("Config", &self.active)?;

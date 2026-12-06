@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use ibcmd_filedb::{ConfigRow, Mutation};
+use ibcmd_config_apply::snapshot::StoredRow;
+use ibcmd_filedb::Mutation;
 
 use crate::cli::InfobaseConfigImportArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -82,37 +83,38 @@ fn refuse(message: impl Into<String>) -> anyhow::Error {
 /// Require each logical Config row's complete, consistently sized physical
 /// parts, including entries unrelated to the selected module. The generation
 /// map must never be patched over a truncated or ambiguous preimage.
-fn require_complete_parts(rows: &[ConfigRow]) -> Result<()> {
-    let mut groups = BTreeMap::<String, BTreeMap<u32, &ConfigRow>>::new();
+fn assemble_complete_parts(rows: &[StoredRow]) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
+    let mut groups = BTreeMap::<String, BTreeMap<u32, &StoredRow>>::new();
     for row in rows {
         crate::cancel::check()?;
         ensure!(
-            !row.file_name.is_empty() && !row.file_name.contains('\0'),
+            !row.name.is_empty() && !row.name.contains('\0'),
             "invalid Config row name"
         );
         ensure!(
             groups
-                .entry(row.file_name.to_lowercase())
+                .entry(row.name.to_lowercase())
                 .or_default()
-                .insert(row.part_no, row)
+                .insert(row.part, row)
                 .is_none(),
             "duplicate Config row part"
         );
     }
+    let mut output = BTreeMap::new();
     for (name, parts) in groups {
         let first = *parts
             .get(&0)
             .with_context(|| format!("Config {name}: missing first part"))?;
         let mut size = 0u64;
-        for (expected, (part, row)) in parts.into_iter().enumerate() {
+        for (expected, (&part, row)) in parts.iter().enumerate() {
             ensure!(
                 u32::try_from(expected)? == part
                     && row.data_size == first.data_size
-                    && row.file_name == first.file_name,
+                    && row.name == first.name,
                 "Config {name}: inconsistent physical parts"
             );
             size = size
-                .checked_add(u64::try_from(row.binary.len())?)
+                .checked_add(u64::try_from(row.bytes.len())?)
                 .context("Config size overflow")?;
         }
         ensure!(
@@ -120,38 +122,50 @@ fn require_complete_parts(rows: &[ConfigRow]) -> Result<()> {
             "Config {name}: incomplete data ({size} / {})",
             first.data_size
         );
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(usize::try_from(size)?)?;
+        for row in parts.into_values() {
+            crate::cancel::check()?;
+            payload.extend_from_slice(&row.bytes);
+        }
+        output.insert(first.name.clone(), Arc::new(payload));
     }
-    Ok(())
+    Ok(output)
 }
 
 fn plan_stage(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
     source: &SelectedSource,
-    active: Vec<ConfigRow>,
+    active: &[StoredRow],
 ) -> Result<Stage> {
-    require_complete_parts(&active)?;
-    let target = crate::mssql_dump::file_infobase_config(active)?;
-    let names = target.published.keys().cloned().collect::<BTreeSet<_>>();
-    // This operation writes an ordinary generation delta. Dynamic aliases,
-    // unlisted remnants and unfinished publication markers are not silently
-    // flattened into a new ordinary stage.
-    ensure!(
-        names == target.stored_names,
-        "selected import needs the complete ordinary Config inventory; no stage was written"
-    );
+    let published = assemble_complete_parts(active)?;
+    let names = published.keys().cloned().collect::<BTreeSet<_>>();
     for service in ["root", "version", "versions"] {
         ensure!(
             names.contains(service),
             "Config has no {service}; selected import cannot introduce a configuration"
         );
     }
-    crate::mssql_dump::validate_effective_inventory(&target.published["versions"], &names)?;
-    let published = target
-        .published
-        .into_iter()
-        .map(|(name, bytes)| (name, Arc::new(bytes)))
-        .collect::<BTreeMap<_, _>>();
+    let root = ibcmd_restructure::configuration_service::parse_root_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["root"])?,
+    )?;
+    ensure!(
+        !uuid::Uuid::parse_str(&root.configuration_uuid)?.is_nil()
+            && names.contains(&root.configuration_uuid),
+        "selected import could not bind Config.root to its stored descriptor"
+    );
+    // Native signed/provider-support changes are not part of the measured
+    // ordinary route; never regenerate or reinterpret a supplier signature.
+    ensure!(
+        root.is_unsigned(),
+        "selected import of a signed configuration generation is not modeled"
+    );
+    ibcmd_restructure::configuration_service::parse_version_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
+    )?;
+    ibcmd_restructure::configuration_service::inflate_complete_row(&published["versions"])?;
+    crate::mssql_dump::validate_ordinary_inventory(&published["versions"], &names)?;
     let platform = match args.platform {
         Some(platform) => platform,
         None => match config.legacy_adapter.version_axes().platform_build() {
@@ -203,6 +217,7 @@ fn plan_stage(
         let original = published
             .get(&id)
             .with_context(|| format!("Config has no stored descriptor {id}"))?;
+        ibcmd_restructure::configuration_service::inflate_complete_row(original)?;
         let descriptor_selected = selected.contains(path);
         let mut owner_delta = BTreeMap::<String, Vec<u8>>::new();
         if descriptor_selected {
@@ -269,8 +284,17 @@ fn plan_stage(
         )));
     }
     let changed = delta.keys().cloned().collect::<Vec<_>>();
-    let versions =
-        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?.blob;
+    let patched =
+        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?;
+    let header = patched
+        .replacements
+        .first()
+        .context("patched versions has no generation header")?;
+    ensure!(
+        header.name == "<generation>" && !uuid::Uuid::parse_str(&header.old_uuid)?.is_nil(),
+        "selected import needs a valid ordinary active generation UUID"
+    );
+    let versions = patched.blob;
     crate::mssql_dump::validate_effective_inventory(&versions, &names)?;
     delta.insert("versions".into(), versions);
     delta.insert("root".into(), published["root"].as_ref().clone());
@@ -323,16 +347,19 @@ pub(super) fn import(
         .as_deref()
         .context("no file infobase")?;
     let mut session = ibcmd_filedb::open_for_write(db)?;
-    let identity = session.snapshot()?;
-    session.validate_table_layouts(&["CONFIG", "CONFIGSAVE"])?;
-    let staged = session.config_rows("CONFIGSAVE")?;
-    if !staged.is_empty() {
-        return Err(FilesRefused::existing_stage(i64::try_from(staged.len())?).into());
+    session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
+    let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    if !snapshot.configuration.staged.is_empty() {
+        return Err(FilesRefused::existing_stage(i64::try_from(
+            snapshot.configuration.staged.len(),
+        )?)
+        .into());
     }
-    let stage = plan_stage(config, args, &source, session.config_rows("CONFIG")?)?;
+    let stage = plan_stage(config, args, &source, &snapshot.configuration.active)?;
+    snapshot.require_current(&session)?;
     let written = session
         .mutate_at_snapshot_guarded(
-            &identity,
+            snapshot.source_identity(),
             &[Mutation::Config {
                 table: "CONFIGSAVE",
                 rows: &stage.rows,
@@ -354,6 +381,59 @@ pub(super) fn import(
         "file-infobase-configsave-files-stage",
         (written.rows_before, written.rows_after),
         Some(written.backup),
+    );
+    report.operation = "infobase config import files";
+    report.files = source.selection.files().to_vec();
+    Ok(report)
+}
+
+/// Stage the same direct selected delta through PostgreSQL's ordinary
+/// transaction owner. Only the storage timestamp is backend-specific.
+pub(crate) fn import_postgres(
+    config: &ConnectionConfig,
+    args: &InfobaseConfigImportArgs,
+) -> Result<InfobaseConfigImportReport> {
+    let source = SelectedSource::open(config, args)?;
+    let client =
+        crate::sql::postgres::PgClient::new(config.postgres()?.context("no PostgreSQL database")?);
+    let stage = ibcmd_config_apply::postgres_apply::stage_selected(
+        &client,
+        |snapshot, timestamp| {
+            if !snapshot.staged.is_empty() {
+                return Err(
+                    FilesRefused::existing_stage(i64::try_from(snapshot.staged.len())?).into(),
+                );
+            }
+            let stage = plan_stage(config, args, &source, &snapshot.active)?;
+            let rows = stage
+                .rows
+                .iter()
+                .map(|row| StoredRow {
+                    name: row.file_name.clone(),
+                    part: row.part_no,
+                    creation: timestamp.clone(),
+                    modified: timestamp.clone(),
+                    attributes: row.attributes,
+                    data_size: row.data_size,
+                    bytes: row.binary.clone(),
+                })
+                .collect();
+            Ok((rows, stage))
+        },
+        || {
+            source.held.require_unchanged()?;
+            crate::cancel::check()?;
+            Ok(())
+        },
+    )?;
+    let after = stage.rows.len();
+    let mut report = stage.report(
+        config,
+        source.held.canonical_root().to_path_buf(),
+        Some(source.version),
+        "postgres-configsave-files-stage",
+        (0, after),
+        None,
     );
     report.operation = "infobase config import files";
     report.files = source.selection.files().to_vec();

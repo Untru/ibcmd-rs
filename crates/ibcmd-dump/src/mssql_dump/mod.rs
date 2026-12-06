@@ -1047,7 +1047,7 @@ pub use config_dump_info::read_config_dump_info;
 #[doc(hidden)]
 pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
-    read_config_dump_info_with_sql, validate_effective_inventory,
+    read_config_dump_info_with_sql, validate_effective_inventory, validate_ordinary_inventory,
 };
 mod config_dump_info;
 mod config_rows;
