@@ -17,6 +17,7 @@ use crate::mssql_config_apply::versions::{
 
 pub mod file;
 pub mod mssql;
+pub mod postgres;
 
 /// Preserve the physical representation, including the backend that owns it.
 /// Converting a File BCD value into SQL text is an executor decision, not a
