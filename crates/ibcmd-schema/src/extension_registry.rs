@@ -81,6 +81,9 @@ impl ExtensionRegistryLayout {
 pub struct SqlExtensionStorageLayout;
 
 impl SqlExtensionStorageLayout {
+    /// Exact persisted manifest profiles measured for ordinary local staging.
+    pub const SOURCE_8327_FORMAT: u32 = 80_327;
+    pub const SOURCE_851529_FORMAT: u32 = 80_501;
     pub const POSTGRES_STORED_MAIN_RELATIONS: &'static [&'static str] = &["config"];
     pub const POSTGRES_EFFECTIVE_MAIN_RELATIONS: &'static [&'static str] =
         &["config", "configsave"];

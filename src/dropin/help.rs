@@ -225,6 +225,13 @@ pub fn infobase_help(program: &str) -> String {
                     путь к каталогу с файлами конфигурации
 
                 Дополнительные команды:
+                    all-extensions <directory>
+                        Подготовить все уже зарегистрированные локальные
+                        расширения файловой базы одним изменением ConfigCASSave.
+                        Только полный набор исходников, правки обычных BSL
+                        и скалярной версии; незавершённые, новые и структурные
+                        расширения отклоняются. SQL-публикация ещё не допущена.
+
                     files
                         Импорт выбранных файлов конфигурации из XML: в
                         ConfigSave записываются только строки, которые
@@ -354,6 +361,11 @@ pub fn infobase_help(program: &str) -> String {
                 config apply (для первого применения PostgreSQL — ibcmd-rs).
                 Файловая база (--db-path), PostgreSQL и SQL Server
 
+                --extension=<name>
+                    Подготовить совместимый полный CFE существующего
+                    локального расширения файловой базы без активации и
+                    изменения схемы. SQL-публикация ещё не допущена.
+
                 <path>
                     путь к файлу конфигурации
 
@@ -461,7 +473,7 @@ pub fn infobase_help(program: &str) -> String {
 
 {unsupported}
         параметры export --file, --archive; --base и --sync с --extension
-        параметр import --out; --extension у import files и config load
+        параметр import --out; --extension у import files
         параметр apply --sqlcmd для основной конфигурации
         сохранение подготовленного или незавершённого расширения
         общие параметры --pid, --remote
@@ -526,7 +538,6 @@ mod tests {
         let help = infobase_help("ibcmd");
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
             "ibcmd infobase config extension update",
@@ -538,6 +549,7 @@ mod tests {
         assert!(!help.contains("ibcmd infobase create"));
         assert!(help.contains("extension info --name=<name>"));
         assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config import all-extensions"));
         assert!(!help.contains("ibcmd infobase config extension info"));
         for word in [
             "--locale=<name>",

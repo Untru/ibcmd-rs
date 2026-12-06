@@ -312,6 +312,7 @@ pub enum NodeKind {
     ExportStatus,
     ExportObjects,
     ExportAllExtensions,
+    ImportAllExtensions,
     /// `infobase config import`.
     Import,
     /// `infobase config import files`.
@@ -473,10 +474,13 @@ pub static INFOBASE: Node = Node {
                             options: IMPORT_FILES_OPTIONS,
                             children: &[],
                         },
-                        unsupported(
-                            "all-extensions",
-                            "Импорт всех расширений конфигурации из XML",
-                        ),
+                        Node {
+                            name: "all-extensions",
+                            summary: "Импорт всех расширений конфигурации из XML",
+                            kind: NodeKind::ImportAllExtensions,
+                            options: &[],
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -659,6 +663,12 @@ pub struct ExportAllExtensionsRequest {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAllExtensionsRequest {
+    pub common: Common,
+    pub path: PathBuf,
+}
+
 /// Native export queries share connection resolution and the export pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportQueryRequest {
@@ -828,6 +838,7 @@ pub enum Invocation {
     Create(CreateRequest),
     Export(ExportRequest),
     ExportAllExtensions(ExportAllExtensionsRequest),
+    ImportAllExtensions(ImportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
     ImportFiles(ImportFilesRequest),
@@ -1118,6 +1129,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ExportStatus
         | NodeKind::ExportObjects
         | NodeKind::ExportAllExtensions
+        | NodeKind::ImportAllExtensions
         | NodeKind::Import
         | NodeKind::ImportFiles
         | NodeKind::Apply
@@ -1142,6 +1154,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::ExportAllExtensions {
         return parse_all_extension_export(&scan);
+    }
+    if node.kind == NodeKind::ImportAllExtensions {
+        return parse_all_extension_import(&scan);
     }
     if node.kind == NodeKind::Apply {
         return parse_apply(&scan);
@@ -1672,6 +1687,54 @@ fn parse_all_extension_export(scan: &Scan) -> Result<Invocation, Refusal> {
     ))
 }
 
+fn parse_all_extension_import(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_extension_stage(scan, false)?;
+    let path = scan
+        .arguments
+        .first()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| Refusal::MissingValue("каталог расширений".into()))?;
+    if let Some(extra) = scan.arguments.get(1) {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::ImportAllExtensions(
+        ImportAllExtensionsRequest { common, path },
+    ))
+}
+
+fn local_extension_stage(scan: &Scan, named: bool) -> Result<Common, Refusal> {
+    let common = local_read(scan, named, true)?;
+    let mut seen = std::collections::HashSet::new();
+    for (opt, spelled, _) in &scan.options {
+        let allowed = matches!(
+            opt,
+            Opt::DbPath
+                | Opt::Dbms
+                | Opt::DbServer
+                | Opt::DbName
+                | Opt::DbUser
+                | Opt::DbPwd
+                | Opt::DbPwdEnv
+                | Opt::RequestDbPwd
+                | Opt::TrustServerCertificate
+                | Opt::Config
+                | Opt::Settings
+                | Opt::Platform
+                | Opt::SourceVersion
+                | Opt::Data
+                | Opt::Temp
+        ) || named && *opt == Opt::Extension;
+        if !allowed || !seen.insert(*opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    Ok(common)
+}
+
 /// `infobase config save`: one file argument, `--db`, and the connection.
 /// The words of a missing path are this program's (the platform's own for
 /// `config save` are not measured).
@@ -1891,13 +1954,17 @@ fn parse_load(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if let Some(name) = scan.value(Opt::Extension) {
+        if name.trim().is_empty() {
+            return Err(Refusal::InvalidValue {
+                option: "--extension".into(),
+                value: name.into(),
+            });
+        }
+        local_extension_stage(scan, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -2727,6 +2794,7 @@ mod tests {
                 }
                 NodeKind::Export
                 | NodeKind::ExportAllExtensions
+                | NodeKind::ImportAllExtensions
                 | NodeKind::Import
                 | NodeKind::ImportFiles
                 | NodeKind::Save
@@ -2888,6 +2956,54 @@ mod tests {
             ])
             .is_ok(),
             "named local CFE route is absent"
+        );
+    }
+
+    #[test]
+    fn extension_stage_never_ignores_unmeasured_scope_or_selectors() {
+        for flag in [
+            "--remote=local",
+            "--sqlcmd=unused",
+            "--user=unused",
+            "--no-verify",
+            "--source-format=edt",
+            "--extension=One",
+            "--report=unused",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "import",
+                    flag,
+                    "all-extensions",
+                    "--db-path=local",
+                    "bundle"
+                ])
+                .is_err(),
+                "{flag}"
+            );
+        }
+        assert!(
+            parse(&[
+                "config",
+                "load",
+                "--db-path=local",
+                "--extension=One",
+                "--extension=Two",
+                "one.cfe"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "config",
+                "load",
+                "--db-path=local",
+                "--extension=One",
+                "--remote=local",
+                "one.cfe"
+            ])
+            .is_err()
         );
     }
 

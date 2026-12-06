@@ -1,0 +1,270 @@
+//! Complete source custody. A selected candidate is always built from checked
+//! bytes, not an unchecked second open of a path used for admission.
+use super::{Archive, Version};
+use crate::{
+    dropin::{
+        extension_bundle::validate_name,
+        extension_output::{TreeWitness, seal_tree, verify_tree},
+    },
+    infobase::export_commands::validate_unlinked_path,
+    source_oracle::{FileIdentity, file_identity, open_parent_guard},
+};
+use anyhow::{Context, Result, ensure};
+use ibcmd_cf::archive::decode_packed_archive_with_policy;
+use ibcmd_core::{
+    artifact::StorageProfileId, limits::ResourceLimits, source_policy::SourceOperationPolicy,
+    storage::StorageBuildError,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+pub(super) struct SourceBundle {
+    pub(super) root: PathBuf,
+    pub(super) names: BTreeSet<String>,
+    pub(super) version: Option<Version>,
+    witness: TreeWitness,
+    _guard: File,
+}
+
+fn names(root: &Path) -> Result<BTreeSet<String>> {
+    let mut result = BTreeSet::new();
+    let mut folded = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        crate::cancel::check()?;
+        let entry = entry?;
+        validate_unlinked_path(&entry.path())?;
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "bundle root may contain only extension directories"
+        );
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 extension directory name"))?;
+        validate_name(&name)?;
+        ensure!(
+            folded.insert(name.to_lowercase()) && result.insert(name),
+            "ambiguous extension bundle child name"
+        );
+    }
+    Ok(result)
+}
+
+fn tree_version(path: &Path) -> Result<Version> {
+    let xml = ibcmd_xml::XmlReader::from_slice(&fs::read(path)?)?;
+    let root = xml.root();
+    ensure!(
+        root.name().raw() == "MetaDataObject",
+        "invalid extension source root"
+    );
+    let mut versions = root.attributes().iter().filter_map(|attribute| {
+        if let ibcmd_xml::AttributeKind::Ordinary(key) = attribute.kind()
+            && key.prefix().is_none()
+            && key.local() == "version"
+        {
+            Some(attribute.value())
+        } else {
+            None
+        }
+    });
+    let version = versions.next().context("missing extension XML dialect")?;
+    ensure!(
+        versions.next().is_none(),
+        "ambiguous extension source dialect"
+    );
+    match version {
+        "2.20" => Ok(Version::V2_20),
+        "2.21" => Ok(Version::V2_21),
+        _ => anyhow::bail!("unclassified extension XML dialect"),
+    }
+}
+
+impl SourceBundle {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let root = std::path::absolute(path)?;
+        validate_unlinked_path(&root)?;
+        let guard = open_parent_guard(&root)?;
+        ensure!(
+            guard.metadata()?.is_dir(),
+            "extension bundle is not a directory"
+        );
+        let names = names(&root)?;
+        let witness = seal_tree(&root, None, true)?;
+        // Preflight every path, including otherwise ignored editor/dot entries.
+        // No symlink, hidden path, alias or unclassified empty subtree is admitted.
+        witness.require_complete_source_paths()?;
+        let mut version = None;
+        for name in &names {
+            let child = tree_version(&root.join(name).join("Configuration.xml"))?;
+            ensure!(
+                version.is_none_or(|prior| prior == child),
+                "mixed extension XML dialects"
+            );
+            version = Some(child);
+        }
+        let source = Self {
+            root,
+            names,
+            version,
+            witness,
+            _guard: guard,
+        };
+        source.verify()?;
+        Ok(source)
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        ensure!(
+            names(&self.root)? == self.names,
+            "extension bundle child census changed"
+        );
+        verify_tree(&self.root, &self.witness, true)
+    }
+
+    pub(super) fn copy_child(&self, name: &str, destination: &Path) -> Result<()> {
+        ensure!(
+            self.names.contains(name),
+            "extension source child is not admitted"
+        );
+        self.witness
+            .copy_source_child(&self.root, Path::new(name), destination)?;
+        ensure!(
+            Some(tree_version(&destination.join("Configuration.xml"))?) == self.version,
+            "copied extension source dialect differs from preflight"
+        );
+        Ok(())
+    }
+}
+
+pub(super) struct SourceCfe {
+    pub(super) path: PathBuf,
+    _parent: File,
+    identity: FileIdentity,
+    file: File,
+    digest: [u8; 32],
+    len: u64,
+}
+
+fn open_cfe(path: &Path) -> Result<File> {
+    validate_unlinked_path(path)?;
+    ensure!(
+        fs::symlink_metadata(path)?.is_file(),
+        "CFE source is not an ordinary file"
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let file = options.open(path)?;
+    ensure!(file.metadata()?.is_file(), "CFE source changed kind");
+    Ok(file)
+}
+
+fn digest(file: &mut File) -> Result<([u8; 32], u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    let mut bytes = [0u8; 65536];
+    loop {
+        crate::cancel::check()?;
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        len = len
+            .checked_add(u64::try_from(n)?)
+            .context("CFE length overflow")?;
+        hasher.update(&bytes[..n]);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((hasher.finalize().into(), len))
+}
+
+impl SourceCfe {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let parent = open_parent_guard(path.parent().context("CFE source parent absent")?)?;
+        let mut file = open_cfe(&path)?;
+        let identity = file_identity(&file)?;
+        let (digest, len) = digest(&mut file)?;
+        let mut source = Self {
+            path,
+            _parent: parent,
+            identity,
+            file,
+            digest,
+            len,
+        };
+        source.verify()?;
+        Ok(source)
+    }
+
+    pub(super) fn verify(&mut self) -> Result<()> {
+        ensure!(
+            file_identity(&open_parent_guard(
+                self.path.parent().context("CFE source parent absent")?
+            )?)? == file_identity(&self._parent)?,
+            "CFE source parent changed"
+        );
+        ensure!(
+            file_identity(&open_cfe(&self.path)?)? == self.identity
+                && file_identity(&self.file)? == self.identity,
+            "CFE source identity changed"
+        );
+        ensure!(
+            digest(&mut self.file)? == (self.digest, self.len),
+            "CFE source bytes changed"
+        );
+        Ok(())
+    }
+
+    pub(super) fn decode(&mut self) -> Result<Archive> {
+        // Decode a bound byte snapshot; an input writer cannot supply a
+        // transient different archive and restore the original preimage later.
+        self.verify()?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(self.len)?)?;
+        let mut hasher = Sha256::new();
+        let mut block = [0u8; 65536];
+        loop {
+            crate::cancel::check()?;
+            let count = self.file.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            bytes.try_reserve(count)?;
+            bytes.extend_from_slice(&block[..count]);
+            hasher.update(&block[..count]);
+        }
+        ensure!(
+            u64::try_from(bytes.len())? == self.len
+                && <[u8; 32]>::from(hasher.finalize()) == self.digest,
+            "CFE read differs from preflight"
+        );
+        let archive = decode_packed_archive_with_policy(
+            std::io::Cursor::new(bytes),
+            ResourceLimits::for_input_bytes(self.len),
+            StorageProfileId::parse("storage:cfe-bundle-stage")?,
+            SourceOperationPolicy::Source,
+            &mut || {
+                crate::cancel::check()
+                    .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+            },
+        )?;
+        ensure!(
+            crate::extension::is_extension(&archive),
+            "source is not an extension CFE"
+        );
+        let (_, _, entries) = archive.into_parts();
+        self.verify()?;
+        Archive::admit(entries.into_iter().map(|entry| entry.into_parts()))
+    }
+}

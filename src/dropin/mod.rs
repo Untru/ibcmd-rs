@@ -37,6 +37,7 @@ mod data_separation;
 mod export_queries;
 mod extension;
 pub(crate) mod extension_bundle;
+mod extension_bundle_import;
 pub(crate) mod extension_output;
 mod extension_query;
 pub(crate) mod extension_save;
@@ -135,6 +136,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
+        Ok(Invocation::ImportAllExtensions(request)) => extension_bundle_import::run_all(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
@@ -900,6 +902,12 @@ fn run_load(mut request: LoadRequest) -> i32 {
     }
     let args = load_args(&request);
     LOAD.start();
+    if request.common.extension.is_some() {
+        return match extension_bundle_import::load(&request) {
+            Ok(value) => LOAD.succeed(report.as_deref(), &value),
+            Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
     match crate::infobase::load_config(&args) {
         Ok(value) => LOAD.succeed(report.as_deref(), &value),
         Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),

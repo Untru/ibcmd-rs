@@ -476,6 +476,20 @@ pub fn open_for_write(db_path: &Path) -> Result<WriteSession> {
     open_for_write_budget(db_path, None, &mut |_| Ok(()))
 }
 
+/// Source operation with the same guarded writer and checked representable
+/// read accounting. No legacy compatibility byte quota is added.
+pub fn open_for_write_source(
+    db_path: &Path,
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Result<WriteSession> {
+    check()?;
+    open_for_write_budget(
+        db_path,
+        Some(read_limits::ReadBudget::source(check)),
+        &mut |_| Ok(()),
+    )
+}
+
 /// Bounded write-session preflight. The identity guard receives the actual
 /// locked descriptor BEFORE parsing any database descriptors. The budget is
 /// cumulative across metadata, indexes, repeated row reads and copy verification.
@@ -610,6 +624,33 @@ impl WriteSession {
     pub fn config_rows(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         let mut pager = self.pager(&self.file)?;
         read_rows(&mut pager, &self.tables, table, true)
+    }
+
+    /// Exact selected CONFIG-family parts from the same locked descriptor.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        let mut pager = self.pager(&self.file)?;
+        Ok(config::read_records_named(&mut pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
+    }
+
+    /// Existing local stage inventory; no registry write or epoch allocation.
+    pub fn extension_registry_stage_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        let mut pager = self.pager(&self.file)?;
+        for name in ["_EXTENSIONSINFO", "_EXTENSIONSINFONGS"] {
+            let table = self
+                .tables
+                .get(name)
+                .ok_or_else(|| Error::Refused(format!("missing existing registry table {name}")))?;
+            general::verify(&mut pager, table, self.collation)?;
+        }
+        extensions::read_registry(&mut pager, &self.tables, false, false)
     }
 
     /// General records read through the same descriptor that owns the write lock.

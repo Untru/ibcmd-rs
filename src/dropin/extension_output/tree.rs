@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -24,6 +24,124 @@ struct FileWitness {
 pub(crate) struct TreeWitness {
     directories: BTreeMap<PathBuf, FileIdentity>,
     files: BTreeMap<PathBuf, FileWitness>,
+}
+
+impl TreeWitness {
+    /// Import is the complete ordinary source directory, not a selective
+    /// editor/VCS walk which can silently ignore dot paths and empty subtrees.
+    pub(in crate::dropin) fn require_complete_source_paths(&self) -> Result<()> {
+        let mut folded = BTreeSet::new();
+        let mut expected_dirs = BTreeSet::from([PathBuf::new()]);
+        for (path, is_file) in self
+            .directories
+            .keys()
+            .map(|p| (p, false))
+            .chain(self.files.keys().map(|p| (p, true)))
+        {
+            crate::cancel::check()?;
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let mut parts = Vec::new();
+            for component in path.components() {
+                let std::path::Component::Normal(part) = component else {
+                    anyhow::bail!("unclassified source path")
+                };
+                let part = part.to_str().context("non-UTF8 source path")?;
+                ensure!(
+                    !part.starts_with('.'),
+                    "hidden source path is not ordinary metadata"
+                );
+                super::super::extension_bundle::validate_name(part)?;
+                parts.push(part.to_lowercase());
+            }
+            ensure!(folded.insert(parts.join("/")), "case-colliding source path");
+            if is_file {
+                expected_dirs.extend(path.ancestors().skip(1).map(Path::to_owned));
+            }
+        }
+        ensure!(
+            self.directories.keys().eq(expected_dirs.iter()),
+            "unclassified empty source subtree"
+        );
+        Ok(())
+    }
+
+    /// Copy one child only from the exact bytes/identities sealed at input
+    /// census. A transient writer cannot substitute content during compilation
+    /// even if it restores the original tree before the final recheck.
+    pub(in crate::dropin) fn copy_source_child(
+        &self,
+        root: &Path,
+        child: &Path,
+        destination: &Path,
+    ) -> Result<()> {
+        ensure!(
+            self.directories.contains_key(child),
+            "source child was not sealed"
+        );
+        fs::create_dir(destination)?;
+        for (relative, identity) in self
+            .directories
+            .iter()
+            .filter(|(p, _)| p.starts_with(child))
+        {
+            let source = root.join(relative);
+            ensure!(
+                directory_identity_for_copy(&source)? == *identity,
+                "source directory identity changed"
+            );
+            let path = relative.strip_prefix(child)?;
+            if !path.as_os_str().is_empty() {
+                fs::create_dir(destination.join(path))?;
+            }
+        }
+        for (relative, expected) in self.files.iter().filter(|(p, _)| p.starts_with(child)) {
+            crate::cancel::check()?;
+            let path = root.join(relative);
+            crate::infobase::export_commands::validate_unlinked_path(&path)?;
+            let mut held = open_parent_guard(&path)?;
+            ensure!(
+                held.metadata()?.is_file() && file_identity(&held)? == expected.identity,
+                "source file identity changed"
+            );
+            let output = destination.join(relative.strip_prefix(child)?);
+            let mut output = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(output)?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0u8; 65536];
+            let mut len = 0u64;
+            loop {
+                crate::cancel::check()?;
+                let count = held.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                len = len
+                    .checked_add(u64::try_from(count)?)
+                    .context("source size overflow")?;
+                ensure!(len <= expected.len, "source copy exceeds admitted size");
+                digest.update(&buffer[..count]);
+                output.write_all(&buffer[..count])?;
+            }
+            ensure!(
+                len == expected.len
+                    && <[u8; 32]>::from(digest.finalize()) == expected.digest
+                    && file_identity(&open_parent_guard(&path)?)? == expected.identity,
+                "source copy differs from its admitted bytes"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn directory_identity_for_copy(path: &Path) -> Result<FileIdentity> {
+    crate::infobase::export_commands::validate_unlinked_path(path)?;
+    let held = open_parent_guard(path)?;
+    ensure!(held.metadata()?.is_dir(), "source path changed kind");
+    file_identity(&held)
 }
 
 fn report_paths(report: &StorageImageSourceExportReport) -> Result<BTreeSet<PathBuf>> {
