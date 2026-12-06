@@ -819,6 +819,62 @@ mod tests {
     }
 
     #[test]
+    fn merged_language_objects_round_trip_through_xml_registry() {
+        use ibcmd_core::diagnostic::PathSegment;
+        use ibcmd_core::model::CanonicalConfiguration;
+        use ibcmd_core::semantic::{ObjectChange, compare_objects, merge_additive};
+        use ibcmd_core::validate::validate_configuration;
+
+        let mut registry = MetadataRegistry::default();
+        register_language_codec(&mut registry).unwrap();
+        let family = FamilyId::parse(LANGUAGE_FAMILY).unwrap();
+        let decode_at = |bytes: &[u8], version, name| {
+            let document = XmlReader::from_slice(bytes).unwrap();
+            let path = ObjectPath::new(vec![PathSegment::name(name).unwrap()]).unwrap();
+            registry
+                .decode(&family, &document, profile(version), path)
+                .unwrap()
+        };
+        let english = decode_at(&fixture("2.20", ""), "2.20", "English");
+        let german_xml = String::from_utf8(fixture("2.20", ""))
+            .unwrap()
+            .replace(UUID, "00000000-0000-0000-0000-000000000002")
+            .replace("English", "German")
+            .replace(
+                "<LanguageCode>en</LanguageCode>",
+                "<LanguageCode>de</LanguageCode>",
+            );
+        let german = decode_at(german_xml.as_bytes(), "2.20", "German");
+        let left = CanonicalConfiguration::new(vec![english.root().clone()]).unwrap();
+        let right = CanonicalConfiguration::new(vec![german.root().clone()]).unwrap();
+        let left = validate_configuration(&left).unwrap();
+        let right = validate_configuration(&right).unwrap();
+        let merged = merge_additive(&left, &right).unwrap();
+        let validated = validate_configuration(&merged).unwrap();
+        assert_eq!(
+            compare_objects(&left, &validated),
+            [ObjectChange::Added(german.root().identity().uuid())]
+        );
+
+        let restored = [("English", english), ("German", german)]
+            .into_iter()
+            .map(|(name, envelope)| {
+                let object = merged
+                    .objects()
+                    .iter()
+                    .find(|object| object.identity().uuid() == envelope.root().identity().uuid())
+                    .unwrap();
+                let envelope = envelope.with_model(object.clone(), Vec::new()).unwrap();
+                let xml = registry.encode(&envelope, &profile("2.21")).unwrap();
+                decode_at(&xml, "2.21", name).root().clone()
+            })
+            .collect();
+        let restored = CanonicalConfiguration::new(restored).unwrap();
+        let restored = validate_configuration(&restored).unwrap();
+        assert!(compare_objects(&validated, &restored).is_empty());
+    }
+
+    #[test]
     fn encode_patches_typed_fields_and_target_version() {
         let envelope = decode(&fixture("2.20", ""), "2.20");
         let mut parts = copy_object_parts(envelope.root());
@@ -846,6 +902,28 @@ mod tests {
         assert!(text.contains("version=\"2.21\""));
         assert!(text.contains("<LanguageCode>en-US</LanguageCode>"));
         decode(&output, "2.21");
+    }
+
+    #[test]
+    fn registry_rejects_an_unwritable_canonical_property() {
+        let envelope = decode(&fixture("2.20", ""), "2.20");
+        let mut parts = copy_object_parts(envelope.root());
+        parts
+            .properties
+            .push(CanonicalField::named("Future", CanonicalValue::boolean(true)).unwrap());
+        let desired = CanonicalObject::new(parts).unwrap();
+        let envelope = envelope.with_model(desired, Vec::new()).unwrap();
+
+        let mut registry = MetadataRegistry::default();
+        register_language_codec(&mut registry).unwrap();
+        let error = registry.encode(&envelope, &profile("2.21")).unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataEncodeError::InvalidModel {
+                object_path,
+                field: "property schema",
+            } if &object_path == envelope.root().identity().path()
+        ));
     }
 
     #[test]
