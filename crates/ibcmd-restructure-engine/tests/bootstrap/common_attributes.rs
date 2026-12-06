@@ -98,6 +98,51 @@ fn initial_separation_refuses_ambiguous_parameter_names_and_unclassified_indexin
     }
 }
 
+#[test]
+fn initial_separation_refuses_child_alias_of_configuration_identity() {
+    use ibcmd_restructure::brace::parse_row_strict;
+    use ibcmd_restructure_engine::restructure::{
+        bootstrap::MissingSeparationPhysicalLifecycle, plan::configuration_uuid,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = common_input(profile, Mode::SeparationIndependent, false);
+        let id = configuration_uuid(&input.staged_rows["root"]).unwrap();
+        let plain = inflate(&input.staged_rows[&id]).unwrap();
+        let facts =
+            root::export::configuration_service_facts(&parse_row_strict(&plain).unwrap()).unwrap();
+        let child = descriptor_names(&input, "Catalog").pop().unwrap();
+        for reserved in [&facts.uuid, &facts.module_group_uuid] {
+            let mut malformed = input.clone();
+            let catalog = malformed.staged_rows.remove(&child).unwrap();
+            malformed
+                .staged_rows
+                .entry(reserved.clone())
+                .or_insert(catalog);
+            let changed = String::from_utf8(plain.clone())
+                .unwrap()
+                .replace(&child, reserved);
+            malformed
+                .staged_rows
+                .insert(id.clone(), deflate(changed.as_bytes()).unwrap());
+            regenerate_versions(&mut malformed);
+            let error = plan(
+                &malformed,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<MissingSeparationPhysicalLifecycle>()
+                    .is_none(),
+                "{profile:?}: reserved root identity aliased by a child was marked verified: {error:#}"
+            );
+        }
+    }
+}
+
 fn common_input(profile: BootstrapProfile, mode: Mode, members: bool) -> BootstrapInput {
     source_with_additions(
         profile,
