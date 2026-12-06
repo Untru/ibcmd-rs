@@ -175,6 +175,213 @@ fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<
     command.output().expect("run platform-free ibcmd-rs")
 }
 
+#[test]
+fn own_file_import_files_stages_only_existing_module_on_both_profiles() {
+    const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const UUID: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("selected-module");
+        let source = dir.join("source");
+        let template = fixtures().join(if modern {
+            "tiny-source"
+        } else {
+            "empty-xml-8.3.27"
+        });
+        for (relative, bytes) in files(&template) {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        if !modern {
+            let path = source.join("Configuration.xml");
+            let root = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                root.replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                ),
+            )
+            .unwrap();
+            let owner = fs::read_to_string(fixtures().join("tiny-source").join(OWNER)).unwrap();
+            fs::create_dir_all(source.join(BODY).parent().unwrap()).unwrap();
+            fs::write(
+                source.join(OWNER),
+                owner
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    ),
+            )
+            .unwrap();
+            fs::copy(fixtures().join("tiny-source").join(BODY), source.join(BODY)).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.clone().into_os_string(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ]));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let before_rows = stored.config_rows("CONFIG").unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(stored);
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let sparse = dir.join("sparse");
+        fs::create_dir_all(sparse.join(BODY).parent().unwrap()).unwrap();
+        let original_owner = fs::read_to_string(source.join(OWNER)).unwrap();
+        let changed_owner = original_owner.replace(
+            "<Comment/>",
+            "<Comment>unselected descriptor edit</Comment>",
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        let mut body = fs::read(source.join(BODY)).unwrap();
+        body.extend_from_slice(b"\r\n// selected import\r\n");
+        fs::write(sparse.join(BODY), &body).unwrap();
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(&sparse);
+        let args = vec![
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            base,
+            "--partial".into(),
+            BODY.into(),
+        ];
+        // A source owner with the wrong identity cannot stage a body into an
+        // unrelated existing Config row, even with verification disabled.
+        let wrong_owner = changed_owner.replace(UUID, "6d1c2a0e-1cd0-4f00-9a00-000000000002");
+        fs::write(sparse.join(OWNER), wrong_owner).unwrap();
+        let old_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        let mut unchecked = args.clone();
+        unchecked.insert(unchecked.len() - 1, "--no-check".into());
+        assert!(!run_without_platform(&unchecked).status.success());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            old_backup
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        ok(&run_without_platform(&args));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        let staged = stored.config_rows("CONFIGSAVE").unwrap();
+        let actual: std::collections::BTreeSet<_> =
+            staged.iter().map(|row| row.file_name.as_str()).collect();
+        let module_body = format!("{UUID}.0");
+        assert_eq!(
+            actual,
+            [UUID, module_body.as_str(), "root", "version", "versions"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            staged.iter().find(|r| r.file_name == UUID).unwrap().binary,
+            before_rows
+                .iter()
+                .find(|r| r.file_name == UUID)
+                .unwrap()
+                .binary
+        );
+        drop(stored);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let exported = dir.join("export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            exported.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(exported.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+        assert!(
+            !fs::read_to_string(exported.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+        assert!(!run_without_platform(&args).status.success());
+        let mut missing = args.clone();
+        *missing.last_mut().unwrap() = "CommonModules/Absent/Ext/Module.bsl".into();
+        ok(&run_without_platform(&missing));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+
+        // A listed measured descriptor expands to the bodies in its source
+        // directory. Start from the same active configuration, not the
+        // occupied stage, and verify the two selected files are reproduced.
+        let second = dir.join("descriptor-base");
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("1Cv8.1CD"), &before).unwrap();
+        let mut descriptor = args.clone();
+        descriptor[4] = db_path(&second);
+        *descriptor.last_mut().unwrap() = OWNER.into();
+        ok(&run_without_platform(&descriptor));
+        let mut stored = ibcmd_filedb::FileDb::open(&second).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        assert_eq!(
+            stored
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .iter()
+                .map(|r| r.file_name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            actual.into_iter().map(str::to_owned).collect()
+        );
+        drop(stored);
+        let descriptor_export = dir.join("descriptor-export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&second),
+            platform_arg,
+            descriptor_export.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(descriptor_export.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        assert!(
+            fs::read_to_string(descriptor_export.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+    }
+}
+
 fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
     let fixture = fixtures();
     let src = dir.join("source");

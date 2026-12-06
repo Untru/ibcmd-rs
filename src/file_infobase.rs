@@ -28,6 +28,8 @@ use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImpo
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
+mod selected;
+
 /// A stored row longer than this is written as several parts, each carrying
 /// the whole row's size, as the platform splits it (10 000 000 bytes,
 /// measured on 8.5.1.1150 file infobases).
@@ -37,6 +39,9 @@ pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
 ) -> Result<InfobaseConfigImportReport> {
+    if args.native_files.is_some() {
+        return selected::import(config, args);
+    }
     let data_file = config
         .file_infobase
         .as_deref()

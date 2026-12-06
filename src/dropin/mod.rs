@@ -82,7 +82,6 @@ pub fn refusal_exit_code(refusal: &Refusal) -> i32 {
         | Refusal::UnsupportedOption { .. }
         | Refusal::UnsupportedServer(_)
         | Refusal::UnsupportedDbms(_)
-        | Refusal::FileInfobase
         | Refusal::ImportArchive(_)
         | Refusal::Unsupported(_) => EXIT_UNSUPPORTED,
     }
@@ -130,9 +129,6 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
-        Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
-        }
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
             file_apply::run(request)
         }
@@ -167,12 +163,6 @@ pub(crate) fn postgres_refusal(command: &str) -> String {
     format!(
         "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступна также config save"
     )
-}
-
-fn refuse_file_infobase() -> i32 {
-    let refusal = Refusal::FileInfobase;
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
 }
 
 /// `ibcmd server ...` and the platform's other modes: refused.
@@ -240,11 +230,6 @@ pub fn refusal_message(refusal: &Refusal, program: &str) -> (String, bool) {
             "СУБД `{dbms}` не поддерживается в этой версии ibcmd-rs: поддерживаются MSSQLServer и PostgreSQL"
         ),
         Refusal::UnknownDbms(dbms) => format!("Указанный тип СУБД не поддерживается: '{dbms}'"),
-        Refusal::FileInfobase => {
-            "Эта операция для файловой информационной базы (--db-path) пока не реализована собственным инструментом; \
-поддерживаются полный config export/import/save/load и первичное config apply"
-                .to_string()
-        }
         Refusal::ImportArchive(path) => format!(
             "Импорт конфигурации из архива ({}) {PLANNED}",
             path.display()
@@ -1223,7 +1208,6 @@ mod tests {
         for refusal in [
             Refusal::UnsupportedCommand("infobase config check".to_string()),
             Refusal::UnsupportedDbms("PostgreSQL".to_string()),
-            Refusal::FileInfobase,
             Refusal::Unsupported("Параметр `--sqlcmd` не поддерживается".to_string()),
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");

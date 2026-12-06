@@ -144,6 +144,9 @@ pub(crate) enum TreeFiles<'a> {
     /// need): the files are hashed beside the export, which needs the model
     /// and not the disk for most of its time.
     Listed(&'a [PathBuf]),
+    /// Immutable source bytes held by a sparse operation. A differing output
+    /// is compared to those bytes, never to a reopened mutable path.
+    Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -395,6 +398,12 @@ fn compare_state(
             paths.to_vec(),
             request.path_prefix,
         ),
+        TreeFiles::Held(files) => TreeComparer::held(
+            &output_root,
+            request.source_root,
+            files,
+            request.path_prefix,
+        ),
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
@@ -428,6 +437,7 @@ fn compare_state(
 struct TreeFile {
     /// Its sha256, when the stage scanned it; else the comparer reads the file.
     sha256: Option<String>,
+    held_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// The configuration files of a walk, in scope, keyed as the comparer keys
@@ -468,7 +478,15 @@ fn hash_tree(
     .map_err(|error| format!("{error:#}"))?;
     Ok(hashed
         .into_iter()
-        .map(|(relative, sha256)| (relative, TreeFile { sha256 }))
+        .map(|(relative, sha256)| {
+            (
+                relative,
+                TreeFile {
+                    sha256,
+                    held_bytes: None,
+                },
+            )
+        })
         .collect())
 }
 
@@ -517,7 +535,15 @@ impl TreeComparer {
         let tree = files
             .into_iter()
             .filter(|(path, _)| in_scope(&scope, path))
-            .map(|(path, sha256)| (path, TreeFile { sha256 }))
+            .map(|(path, sha256)| {
+                (
+                    path,
+                    TreeFile {
+                        sha256,
+                        held_bytes: None,
+                    },
+                )
+            })
             .collect();
         Self {
             output_root: output_root.to_path_buf(),
@@ -526,6 +552,32 @@ impl TreeComparer {
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             outcome: Mutex::new(Outcome::default()),
+        }
+    }
+
+    fn held(
+        output_root: &Path,
+        tree_root: &Path,
+        files: &BTreeMap<String, Arc<Vec<u8>>>,
+        path_prefix: &[String],
+    ) -> Self {
+        let comparer = Self::new(output_root, tree_root, Vec::new(), path_prefix);
+        let tree = files
+            .iter()
+            .filter(|(path, _)| in_scope(&comparer.scope, path))
+            .map(|(path, bytes)| {
+                (
+                    path.clone(),
+                    TreeFile {
+                        sha256: Some(sha256_hex(bytes)),
+                        held_bytes: Some(Arc::clone(bytes)),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            tree: OnceLock::from(Ok(tree)),
+            ..comparer
         }
     }
 
@@ -632,7 +684,13 @@ impl FileSink for TreeComparer {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
                 sha256: Some(known),
+                ..
             }) if *known == sha256_hex(bytes) => None,
+            Some(TreeFile {
+                held_bytes: Some(original),
+                ..
+            }) => compare_content(&relative, bytes, original)
+                .map(|leaves| Difference::Changed { leaves }),
             Some(_) => {
                 let tree_path = relative
                     .split('/')

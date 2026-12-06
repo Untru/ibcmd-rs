@@ -7366,16 +7366,37 @@ fn pack_module_body_source_with_source(
 ) -> Result<PreparedModuleBody> {
     let bytes = read_stage_source(source, path)
         .with_context(|| format!("failed to read module body source {}", path.display()))?;
+    pack_module_body_bytes(path, body_id, axes, &bytes)
+}
+
+/// A selected module uses precisely the same compiler as the MSSQL stage,
+/// but consumes the bytes already held by the selected import operation.
+pub(crate) fn pack_selected_module_body(
+    path: &Path,
+    body_id: &str,
+    metadata_xml: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let axes = mssql_compile_axes_from_metadata_xml(metadata_xml)?;
+    Ok(pack_module_body_bytes(path, body_id, &axes, bytes)?.blob)
+}
+
+fn pack_module_body_bytes(
+    path: &Path,
+    body_id: &str,
+    axes: &CompileAxes,
+    bytes: &[u8],
+) -> Result<PreparedModuleBody> {
     let is_container = path.extension().and_then(|extension| extension.to_str()) == Some("bin");
     let classification = compile_mssql_source(
         axes,
         body_id,
         &path.to_string_lossy(),
         if is_container {
-            SourcePayload::ModuleContainer { container: &bytes }
+            SourcePayload::ModuleContainer { container: bytes }
         } else {
             SourcePayload::ModuleText {
-                text: &bytes,
+                text: bytes,
                 info: None,
             }
         },
@@ -7392,7 +7413,7 @@ fn pack_module_body_source_with_source(
         }
     };
     let text_bytes = if is_container {
-        pack_module_blob_container_bytes(&bytes)?.text_bytes
+        pack_module_blob_container_bytes(bytes)?.text_bytes
     } else {
         bytes.len()
     };
@@ -7640,7 +7661,7 @@ fn source_xml_version(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("failed to read source XML version from {}", path.display()))
 }
 
-fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
+pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
 

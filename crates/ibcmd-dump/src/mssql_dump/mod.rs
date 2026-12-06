@@ -1047,7 +1047,7 @@ pub use config_dump_info::read_config_dump_info;
 #[doc(hidden)]
 pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
-    read_config_dump_info_with_sql,
+    read_config_dump_info_with_sql, validate_effective_inventory,
 };
 mod config_dump_info;
 mod config_rows;
@@ -3048,6 +3048,8 @@ pub enum StateBase<'a> {
     /// Nothing is stored: the staged rows are the whole configuration (a
     /// stage for an empty infobase, offline).
     Nothing,
+    /// The caller already holds a checked, complete immutable Config snapshot.
+    Memory(&'a BTreeMap<String, Arc<Vec<u8>>>),
     /// A folder of `<FileName>__part<N>.bin` files: the Config table as the
     /// lab keeps it (`IBCMD_RS_BASE_ROWS_DIR`).
     Folder(&'a Path),
@@ -3111,6 +3113,10 @@ pub fn export_staged_state(
     let _detached = dynamic_generation::StorageViewScope::begin("");
     let stored = match base {
         StateBase::Nothing => offline_rows::OfflineRows::from_memory(std::iter::empty()),
+        StateBase::Memory(rows) => offline_rows::OfflineRows::from_memory(
+            rows.iter()
+                .map(|(name, bytes)| (name.clone(), Arc::clone(bytes))),
+        ),
         StateBase::Folder(dir) => offline_rows::OfflineRows::load(dir)?,
         StateBase::Database { sql, database } => {
             // Every stored row: `with_staged` folds the generation history itself.

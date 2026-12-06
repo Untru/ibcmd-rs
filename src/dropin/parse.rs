@@ -514,9 +514,6 @@ pub enum Refusal {
     UnsupportedDbms(String),
     /// A DBMS the platform does not know either.
     UnknownDbms(String),
-    /// `--db-path` with a command ibcmd-rs does not run on a file infobase
-    /// yet (only `config export` and `config import` do).
-    FileInfobase,
     /// An import from a `.zip`.
     ImportArchive(PathBuf),
     /// A value of the wrong shape.
