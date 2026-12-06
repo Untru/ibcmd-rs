@@ -12,6 +12,10 @@ identities. Indexed shared document fields retain their own `ByField` identity
 without adding an unrelated key to the standard date index. XDTO includes the
 same typed fields and validates XML names; source and physical plans share one
 graph. Existing incremental admission stays unchanged.
+Unindexed information-register shared fields participate in the measured
+record and key XDTO layout. Accumulation-register shared fields receive
+their own physical property index identity for the measured plain-index,
+non-splitting layout; these identities do not replace document indexes.
 
 ## Boundaries
 
@@ -22,6 +26,10 @@ authentication, authorization, licensing or host state is created or changed.
 An owner whose shared-field applicability is not represented by the measured
 physical family is refused rather than silently losing its field. No new
 dependencies or arbitrary field-size cap are introduced.
+Separation settings and references remain outside this ordinary contract;
+additional-order shared indexes on accumulation registers, indexed shared
+information-register attributes, and the plain-shared-index/totals-splitting
+combination have no independent accepted layout evidence here and refuse.
 
 ## Verification
 
