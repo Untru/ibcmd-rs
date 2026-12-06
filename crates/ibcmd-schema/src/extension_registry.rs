@@ -81,6 +81,20 @@ impl ExtensionRegistryLayout {
 pub struct SqlExtensionStorageLayout;
 
 impl SqlExtensionStorageLayout {
+    /// Main-configuration service names are not extension logical content.
+    /// Extension manifests are stored separately from their mapped content.
+    pub const CONFIGINFO_LOGICAL_NAME: &'static str = "configinfo";
+    const MAIN_SERVICE_LOGICAL_NAMES: &'static [&'static str] = &["root", "version", "versions"];
+
+    /// Accepts a lower-case logical key in an existing extension archive.
+    pub fn source_logical_name(key: &str) -> bool {
+        !Self::MAIN_SERVICE_LOGICAL_NAMES.contains(&key)
+    }
+
+    /// Accepts a mapped content key, excluding the manifest itself.
+    pub fn source_content_name(key: &str) -> bool {
+        Self::source_logical_name(key) && key != Self::CONFIGINFO_LOGICAL_NAME
+    }
     /// Exact persisted manifest profiles measured for ordinary local staging.
     pub const SOURCE_8327_FORMAT: u32 = 80_327;
     pub const SOURCE_851529_FORMAT: u32 = 80_501;
@@ -116,6 +130,21 @@ impl SqlExtensionStorageLayout {
         "_ExtensionsInfoNGS",
         "_ExtensionsRestruct",
         "_ExtensionsRestructNGS",
+    ];
+    /// Existing stage additionally holds the native date-offset relation.
+    pub const MSSQL_STAGE_RELATIONS: &'static [&'static str] = &[
+        "Config",
+        "ConfigSave",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "Params",
+        "DBSchema",
+        "SchemaStorage",
+        "_ExtensionsInfo",
+        "_ExtensionsInfoNGS",
+        "_ExtensionsRestruct",
+        "_ExtensionsRestructNGS",
+        "_YearOffset",
     ];
     /// Measured Config-family multipart column layout, including CAS.
     pub const MSSQL_STORAGE_COLUMNS: &'static [(&'static str, &'static str, i64, i64, i64)] = &[

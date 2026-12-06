@@ -26,9 +26,21 @@ fn settled(db: &mut WriteSession) -> Result<()> {
         );
     }
     for table in ["CONFIG", "PARAMS"] {
+        let mut census = super::physical_census::Census::default();
         for row in db.config_headers(table)? {
             require_no_dynamic(&row.file_name)?;
+            if table == "CONFIG" {
+                census.add(
+                    false,
+                    &row.file_name,
+                    row.part_no,
+                    row.data_size,
+                    row.attributes,
+                    None,
+                )?;
+            }
         }
+        census.finish()?;
     }
     let schema = db
         .table("SCHEMASTORAGE")
@@ -148,8 +160,20 @@ pub(super) fn stage(
     let inventory = local_stage_members(&registry)?;
     input.require_inventory(&inventory)?;
     let mut plan = StagePlan::default();
+    let headers = db.config_headers("CONFIGCAS")?;
+    let mut census = super::physical_census::Census::default();
+    for header in &headers {
+        census.add(
+            true,
+            &header.file_name,
+            header.part_no,
+            header.data_size,
+            header.attributes,
+            None,
+        )?;
+    }
+    census.finish()?;
     if !inventory.is_empty() {
-        let headers = db.config_headers("CONFIGCAS")?;
         let mut members = Vec::new();
         members.try_reserve_exact(inventory.len())?;
         for (name, physical_id, root) in inventory {

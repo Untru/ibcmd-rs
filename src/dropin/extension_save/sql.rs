@@ -35,7 +35,7 @@ const PG_STORAGE: &[&str] = &[
     "params",
 ];
 
-fn mssql_layout(client: &dyn SqlClient) -> Result<()> {
+pub(in crate::dropin) fn mssql_layout(client: &dyn SqlClient) -> Result<()> {
     let relations = MSSQL_STORAGE
         .iter()
         .map(|name| format!("OBJECT_ID(N'dbo.{name}',N'U')"))
@@ -77,7 +77,7 @@ fn mssql_layout(client: &dyn SqlClient) -> Result<()> {
     Ok(())
 }
 
-fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+pub(in crate::dropin) fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     let relations = PG_STORAGE
         .iter()
         .map(|name| format!("'public.{name}'::regclass"))
@@ -118,7 +118,10 @@ fn pg_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn mssql_settled(client: &dyn SqlClient, counts: &BTreeMap<&'static str, u64>) -> Result<()> {
+pub(in crate::dropin) fn mssql_settled(
+    client: &dyn SqlClient,
+    counts: &BTreeMap<&'static str, u64>,
+) -> Result<()> {
     for table in [
         "ConfigSave",
         "ConfigCASSave",
@@ -195,7 +198,7 @@ fn pg_count(reader: &mut PostgresMetadataReader<'_>, query: &str) -> Result<u64>
     count.context("missing PostgreSQL count receipt")
 }
 
-fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+pub(in crate::dropin) fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     for table in [
         "configsave",
         "configcassave",
@@ -242,7 +245,11 @@ fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn mssql_parts(client: &dyn SqlClient, hash: CasHash, total_rows: u64) -> Result<Vec<CasPart>> {
+pub(in crate::dropin) fn mssql_parts(
+    client: &dyn SqlClient,
+    hash: CasHash,
+    total_rows: u64,
+) -> Result<Vec<CasPart>> {
     let name = hash.to_hex();
     let census = client.query_rows(
         "SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WHERE LOWER(FileName)=@P1 OPTION (EXPAND VIEWS)",
@@ -278,7 +285,10 @@ fn mssql_parts(client: &dyn SqlClient, hash: CasHash, total_rows: u64) -> Result
     Ok(parts)
 }
 
-fn pg_parts(reader: &mut PostgresMetadataReader<'_>, hash: CasHash) -> Result<Vec<CasPart>> {
+pub(in crate::dropin) fn pg_parts(
+    reader: &mut PostgresMetadataReader<'_>,
+    hash: CasHash,
+) -> Result<Vec<CasPart>> {
     // Hash is a checked 40-character lowercase hexadecimal address, not
     // caller-supplied SQL or an arbitrary object identifier.
     let name = hash.to_hex();

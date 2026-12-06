@@ -101,6 +101,7 @@ enum MetadataPair {
     Main,
     ExtensionRegistry,
     ActiveExtension,
+    ExtensionStage,
 }
 
 impl MetadataPair {
@@ -111,6 +112,9 @@ impl MetadataPair {
             Self::ActiveExtension => {
                 ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_ACTIVE_RELATIONS
             }
+            Self::ExtensionStage => {
+                ibcmd_schema::extension_registry::SqlExtensionStorageLayout::MSSQL_STAGE_RELATIONS
+            }
         }
     }
 
@@ -118,7 +122,7 @@ impl MetadataPair {
         match self {
             Self::Main => ADMISSION.to_owned(),
             Self::ExtensionRegistry => REGISTRY_ADMISSION.to_owned(),
-            Self::ActiveExtension => {
+            Self::ActiveExtension | Self::ExtensionStage => {
                 // Only the fixed ordinary relation roles above enter the
                 // catalog predicate. No input identifier or setting is changed.
                 let tables = self.tables();
@@ -160,6 +164,19 @@ pub(super) fn with_mssql_active_extension_reader<T>(
     read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
 ) -> Result<T> {
     with_mssql_scope_reader(common, config, MetadataPair::ActiveExtension, read)
+}
+
+pub(super) fn with_mssql_extension_stage_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, &BTreeMap<&'static str, u64>) -> Result<T>,
+) -> Result<T> {
+    with_mssql_scope_reader(common, config, MetadataPair::ExtensionStage, read)
+}
+
+/// Fixed ordinary storage admission reused for the independent stage writer.
+pub(super) fn mssql_extension_stage_admission() -> String {
+    MetadataPair::ExtensionStage.admission()
 }
 
 fn with_mssql_scope_reader<T>(

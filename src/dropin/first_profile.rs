@@ -175,7 +175,10 @@ fn existing_platform_with(
     )
 }
 
-fn existing_platform(common: &Common, config: &ConnectionConfig) -> Result<Option<PlatformSpec>> {
+pub(super) fn existing_platform(
+    common: &Common,
+    config: &ConnectionConfig,
+) -> Result<Option<PlatformSpec>> {
     existing_platform_with(common, config, || {
         Settings::load(common.native_config.as_deref())
     })

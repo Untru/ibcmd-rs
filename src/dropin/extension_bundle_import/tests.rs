@@ -6,6 +6,64 @@ use std::io::{Read, Write};
 
 const FROZEN_85_SHA256: &str = "be6b7623e6e806546347f9b1bd401de3ce5c92ccadda9ba7538e0326e4bb9234";
 
+/// Synthetic packed plan for the held SQL transport tests; not a prepared or
+/// installed real registry, and not a substitute for the real File source proof.
+pub(super) fn synthetic_plan(version: Version) -> StagePlan {
+    use ibcmd_mssql_extensions::mssql_extension_stage::ConfigInfoIdentity;
+    let mut plan = StagePlan::default();
+    for n in 1..=2u128 {
+        let name = format!("peer{n}");
+        let identity = ConfigInfoIdentity {
+            storage_format: if version == Version::V2_20 {
+                Layout::SOURCE_8327_FORMAT
+            } else {
+                Layout::SOURCE_851529_FORMAT
+            },
+            configuration_id: uuid::Uuid::from_u128(n),
+            descriptor: vec![0x12],
+        };
+        let rows = [
+            ExtensionStageRow::new(
+                identity.configuration_id.to_string(),
+                crate::module_blob::deflate_raw(
+                    format!("synthetic ordinary root {version:?} {n}").as_bytes(),
+                )
+                .unwrap(),
+            ),
+            ExtensionStageRow::new(
+                format!("{}.0", identity.configuration_id),
+                crate::module_blob::deflate_raw(b"synthetic ordinary body").unwrap(),
+            ),
+        ];
+        let manifest = generate_source_configinfo_manifest(
+            &identity,
+            &rows,
+            Layout::source_content_name,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let archive = Archive::admit(
+            rows.into_iter()
+                .map(|row| (row.logical_name, row.binary_data))
+                .chain(std::iter::once((
+                    "configinfo".to_owned(),
+                    crate::module_blob::deflate_raw(&manifest).unwrap(),
+                ))),
+        )
+        .unwrap();
+        let prefix = extension_namespace_prefix([n as u8; 16]);
+        for (key, bytes) in archive.rows {
+            assert!(
+                plan.rows
+                    .insert(format!("{prefix}__{key}"), bytes)
+                    .is_none()
+            );
+        }
+        plan.changed.push(name);
+    }
+    plan
+}
+
 fn fixture(version: Version) -> Option<Vec<u8>> {
     if version == Version::V2_20 {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

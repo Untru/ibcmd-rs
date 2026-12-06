@@ -222,6 +222,78 @@ pub fn read_postgres_active_extension<T>(
     })
 }
 
+/// Ordinary metadata custody for the existing-local extension stage executor.
+/// This reader only acquires/recertifies held relation identities; the caller
+/// owns the fixed ConfigCASSave DML, explicit completion and rollback.
+#[doc(hidden)]
+pub struct PostgresExtensionStageScope<'a> {
+    connection: &'a mut PgConnection,
+    admitted: BTreeMap<String, u32>,
+    marker: crate::sql::postgres::TransactionMarker,
+}
+
+impl<'a> PostgresExtensionStageScope<'a> {
+    pub fn begin(connection: &'a mut PgConnection) -> Result<Self> {
+        crate::cancel::check()?;
+        ensure!(
+            connection.transaction_status() == Some(TransactionStatus::Idle),
+            "PostgreSQL extension stage connection is not idle"
+        );
+        let scope = MetadataReadScope::ActiveExtension;
+        let admitted = configuration_relations(connection, scope, TransactionStatus::Idle)?;
+        let tags = connection.query_with_tags(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE",
+            &mut |_| bail!("unexpected extension stage BEGIN row"),
+        )?;
+        ensure!(
+            tags == ["BEGIN"]
+                && connection.transaction_status() == Some(TransactionStatus::InTransaction),
+            "PostgreSQL extension stage transaction not established"
+        );
+        let marker = connection
+            .transaction_marker()
+            .context("missing extension stage transaction identity")?;
+        protect_configuration_reads(connection, scope, &admitted, true)?;
+        ensure!(
+            connection.transaction_marker() == Some(marker),
+            "extension stage transaction changed while locking"
+        );
+        Ok(Self {
+            connection,
+            admitted,
+            marker,
+        })
+    }
+
+    pub fn connection(&mut self) -> Result<&mut PgConnection> {
+        require_held_snapshot(self.connection)?;
+        ensure!(
+            self.connection.transaction_marker() == Some(self.marker),
+            "PostgreSQL extension stage transaction changed"
+        );
+        Ok(&mut *self.connection)
+    }
+
+    pub fn read<T>(
+        &mut self,
+        read: impl FnOnce(&mut PostgresMetadataReader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let scope = MetadataReadScope::ActiveExtension;
+        self.connection()?;
+        ensure!(
+            configuration_relations(self.connection, scope, TransactionStatus::InTransaction)?
+                == self.admitted,
+            "PostgreSQL extension stage relation identity changed"
+        );
+        let result = read(&mut PostgresMetadataReader {
+            connection: self.connection,
+            scope,
+        })?;
+        self.connection()?;
+        Ok(result)
+    }
+}
+
 fn protected_metadata_snapshot<T>(
     target: &PgTarget,
     scope: MetadataReadScope,
@@ -251,7 +323,7 @@ fn protected_metadata_snapshot<T>(
             let marker = connection.transaction_marker().context("missing PostgreSQL snapshot identity")?;
             // CONFIG, the CONFIGSAVE census and its lazy payload must belong to
             // the same generation, even when an import/apply commits meanwhile.
-            protect_configuration_reads(connection, scope, &admitted)?;
+            protect_configuration_reads(connection, scope, &admitted,false)?;
             let rows = read(connection)?;
             require_held_snapshot(connection)?;
             crate::cancel::check()?;
@@ -429,6 +501,7 @@ fn protect_configuration_reads(
     connection: &mut PgConnection,
     scope: MetadataReadScope,
     admitted: &BTreeMap<String, u32>,
+    writing: bool,
 ) -> Result<()> {
     held_query(
         connection,
@@ -439,7 +512,11 @@ fn protect_configuration_reads(
     held_query(
         connection,
         HeldCommand::Set,
-        "SET LOCAL row_security=off",
+        if writing {
+            "SET LOCAL DateStyle='ISO,YMD'"
+        } else {
+            "SET LOCAL row_security=off"
+        },
         &mut |_| Ok(()),
     )?;
     let tables = scope
@@ -453,7 +530,14 @@ fn protect_configuration_reads(
     held_query(
         connection,
         HeldCommand::LockTable,
-        &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
+        &format!(
+            "LOCK TABLE {tables} IN {}",
+            if writing {
+                "ACCESS EXCLUSIVE MODE NOWAIT"
+            } else {
+                "ACCESS SHARE MODE"
+            }
+        ),
         &mut |_| Ok(()),
     )?;
     let current = configuration_relations(connection, scope, TransactionStatus::InTransaction)?;

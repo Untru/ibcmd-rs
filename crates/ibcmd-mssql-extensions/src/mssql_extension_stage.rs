@@ -279,11 +279,13 @@ pub fn generate_container_configinfo_manifest(
 
 /// Complete Source manifest writer for a new stage of an existing measured
 /// extension. The caller owns the captured manifest identity and must prove
-/// the full graph and safety of the proposed transition. This is not the old
+/// the full graph and safety of the proposed transition, and supplies the
+/// storage schema's content-name admission for normalized keys. This is not the old
 /// standalone compatibility or SQL script path.
 pub fn generate_source_configinfo_manifest(
     identity: &ConfigInfoIdentity,
     rows: &[ExtensionStageRow],
+    source_content_name: impl Fn(&str) -> bool,
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<Vec<u8>, ExtensionStageError> {
     if !READABLE_CONFIGINFO_STORAGE_FORMATS_85.contains(&identity.storage_format)
@@ -305,7 +307,7 @@ pub fn generate_source_configinfo_manifest(
         if row.attributes != 0
             || row.part_no != 0
             || row.logical_name.trim_end_matches(' ') != row.logical_name
-            || matches!(key.as_str(), "configinfo" | "root" | "version" | "versions")
+            || !source_content_name(&key)
             || !seen.insert(key)
         {
             return Err(ExtensionStageError::InvalidRow(
@@ -1444,13 +1446,16 @@ mod tests {
 
     #[test]
     fn existing_source_manifest_keeps_complete_identity_without_compatibility_quota() {
+        let content_name =
+            |key: &str| !["configinfo", "root", "version", "versions"].contains(&key);
         for format in READABLE_CONFIGINFO_STORAGE_FORMATS_85 {
             let mut identity = identity();
             identity.storage_format = format;
             identity.descriptor = vec![17; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
             let rows = content_rows();
             let manifest =
-                generate_source_configinfo_manifest(&identity, &rows, &mut || Ok(())).unwrap();
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Ok(()))
+                    .unwrap();
             let decoded = validate_source_configinfo_manifest(&manifest, &mut || Ok(())).unwrap();
             assert_eq!(decoded.identity, identity);
             assert_eq!(decoded.entries.len(), rows.len());
@@ -1465,12 +1470,17 @@ mod tests {
                 let mut invalid = rows.clone();
                 invalid.push(ExtensionStageRow::new(name, vec![7]));
                 assert!(
-                    generate_source_configinfo_manifest(&identity, &invalid, &mut || Ok(()))
-                        .is_err()
+                    generate_source_configinfo_manifest(
+                        &identity,
+                        &invalid,
+                        content_name,
+                        &mut || Ok(())
+                    )
+                    .is_err()
                 );
             }
             assert!(
-                generate_source_configinfo_manifest(&identity, &rows, &mut || Err(
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Err(
                     "cancelled".into()
                 ))
                 .is_err()

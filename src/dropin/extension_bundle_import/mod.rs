@@ -1,5 +1,8 @@
 //! Existing local extension staging, never registration or activation.
 mod file;
+mod mssql;
+mod physical_census;
+mod postgres;
 mod source;
 mod sql;
 #[cfg(test)]
@@ -71,7 +74,7 @@ impl Archive {
                 !name.is_empty()
                     && name.trim_end_matches(' ') == name
                     && !name.chars().any(char::is_control)
-                    && !matches!(key.as_str(), "root" | "version" | "versions")
+                    && Layout::source_logical_name(&key)
                     && folded.insert(key)
                     && rows.insert(name, packed).is_none(),
                 "unclassified or ambiguous CFE logical row name"
@@ -104,7 +107,7 @@ impl Archive {
         for entry in manifest.entries() {
             crate::cancel::check()?;
             ensure!(
-                entry.logical_name != "configinfo"
+                Layout::source_content_name(&entry.logical_name.to_lowercase())
                     && entry.content_hash.as_bytes().as_slice() != root_hash.as_slice(),
                 "self-referencing CFE manifest"
             );
@@ -288,10 +291,12 @@ fn overlay(
     for (name, bytes) in rows {
         content.push(ExtensionStageRow::new(name, bytes));
     }
-    let manifest =
-        generate_source_configinfo_manifest(active.manifest.identity(), &content, &mut || {
-            crate::cancel::check().map_err(|error| error.to_string())
-        })?;
+    let manifest = generate_source_configinfo_manifest(
+        active.manifest.identity(),
+        &content,
+        Layout::source_content_name,
+        &mut || crate::cancel::check().map_err(|error| error.to_string()),
+    )?;
     let packed = crate::module_blob::deflate_raw(&manifest)?;
     let candidate = Archive::admit(
         content
@@ -491,7 +496,7 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
         requested.is_none_or(|v| v == version),
         "requested target/source profile differs from the complete extension input"
     );
-    if let Some(platform) = common.platform
+    if let Some(platform) = super::first_profile::existing_platform(common, &config)?
         && platform.is_exact_build()
     {
         ensure!(
@@ -509,12 +514,14 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
                 .map(Path::to_owned)
                 .unwrap_or_else(std::env::temp_dir),
         )?;
+        crate::infobase::export_commands::validate_unlinked_path(&temp)?;
+        let temp = temp.canonicalize()?;
         let path = match &input {
             Input::Bundle(source) => &source.root,
             Input::Named { source, .. } => &source.path,
         };
         ensure!(
-            !temp.starts_with(path),
+            !temp.starts_with(path.canonicalize()?),
             "extension scratch may not be within its source"
         );
     }
