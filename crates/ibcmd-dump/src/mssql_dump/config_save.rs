@@ -59,9 +59,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::{
-    MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
-    StoragePatchTarget, StorageProvenance,
+    MultipartIdentity, StorageBuildError, StorageKey, StoragePatch, StoragePatchEntry,
+    StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_v8::format::Revision;
 use serde::Serialize;
@@ -466,6 +467,17 @@ pub fn write_rows_cf(
     })
 }
 
+#[doc(hidden)]
+pub fn write_rows_cf_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    overwrite: bool,
+    _policy: SourceOperationPolicy,
+    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<RowsCf> {
+    write_rows_cf(rows, output, overwrite)
+}
+
 fn publish(
     patch: StoragePatch,
     profile: BootstrapCfProfile,
@@ -507,6 +519,169 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ibcmd_cf::archive::{decode_packed_archive, decode_packed_archive_with_policy};
+    use std::{fs, io::Write};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ibcmd-config-save-source-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn long_text_rows() -> BTreeMap<String, Vec<u8>> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/external/config_compat/c10_e27/input.cf");
+        let archive = decode_packed_archive(
+            fs::File::open(fixture).unwrap(),
+            ResourceLimits::default(),
+            StorageProfileId::parse(STORAGE_PROFILE).unwrap(),
+        )
+        .unwrap();
+        let (_, _, entries) = archive.into_parts();
+        let mut rows: BTreeMap<_, _> = entries
+            .into_iter()
+            .map(|entry| entry.into_parts())
+            .collect();
+        // Native required records remain unchanged. A deliberately repetitive
+        // authored comment is ordinary text, not a malformed DEFLATE stream.
+        let line = b"// Documentation of this generated module is deliberately long.\r\n";
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        for _ in 0..39_800 {
+            encoder.write_all(line).unwrap();
+        }
+        let packed = encoder.finish().unwrap();
+        assert!(line.len() * 39_800 > 200 * packed.len());
+        assert!(
+            rows.insert("11111111-1111-4111-8111-111111111111.0".into(), packed)
+                .is_none()
+        );
+        rows
+    }
+
+    #[test]
+    fn source_rows_preserve_packed_bytes_and_native_storage_word_above_bounded_ratio() {
+        let scratch = Scratch::new();
+        let rows = long_text_rows();
+        let bounded = scratch.0.join("bounded.cf");
+        let error = write_rows_cf(rows.clone(), &bounded, false).unwrap_err();
+        assert!(format!("{error:#}").contains("ratio"), "{error:#}");
+        assert!(!bounded.exists());
+
+        let output = scratch.0.join("source.cf");
+        let written = write_rows_cf_with_policy(
+            rows.clone(),
+            &output,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(written.elements, rows.len());
+        assert_eq!(written.storage_word as usize, rows.len());
+        assert_eq!(written.bytes_written, fs::metadata(&output).unwrap().len());
+        assert_eq!(
+            written.packed_bytes,
+            rows.values().map(|bytes| bytes.len() as u64).sum::<u64>()
+        );
+        let reopened = decode_packed_archive_with_policy(
+            fs::File::open(&output).unwrap(),
+            ResourceLimits::default(),
+            StorageProfileId::parse(STORAGE_PROFILE).unwrap(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(reopened.metadata().revision(), Revision::Format15);
+        assert_eq!(reopened.metadata().storage_version() as usize, rows.len());
+        assert_eq!(
+            reopened
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.payload()))
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn source_rows_refuse_invalid_parts_no_clobber_and_cancel_before_replace() {
+        let scratch = Scratch::new();
+        let output = scratch.0.join("configuration.cf");
+        let rows = long_text_rows();
+        let save = |rows, overwrite| {
+            write_rows_cf_with_policy(
+                rows,
+                &output,
+                overwrite,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+        };
+
+        fs::write(&output, b"previous complete output").unwrap();
+        assert!(save(rows.clone(), false).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        let mut missing = rows.clone();
+        missing.remove("versions");
+        assert!(save(missing, true).is_err());
+        let mut invalid = rows.clone();
+        invalid
+            .get_mut("version")
+            .unwrap()
+            .extend(b"trailing bytes");
+        assert!(save(invalid, true).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        let error = write_rows_cf_with_policy(
+            rows.clone(),
+            &output,
+            true,
+            SourceOperationPolicy::Source,
+            &mut || {
+                // The new sibling has been successfully published and validated;
+                // the requested output must still be the old file at this point.
+                if fs::read_dir(&scratch.0).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".configuration.cf.ibcmd-rs-save-")
+                }) {
+                    Err(StorageBuildError::Interrupted(
+                        "cancel before replace".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cancel before replace"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        save(rows, true).unwrap();
+        assert_ne!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
 
     #[test]
     fn an_unfinished_operation_is_refused_by_name() {
