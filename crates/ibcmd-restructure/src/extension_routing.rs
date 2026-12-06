@@ -226,7 +226,13 @@ impl ObjectDeltaContext {
         registry_id: Uuid,
         rows: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Self> {
-        Self::from_object_services(registry_id, rows, Layout::REGISTER_COLLECTIONS, "register")
+        Self::from_object_services(
+            registry_id,
+            rows,
+            Layout::REGISTER_COLLECTIONS,
+            "register",
+            false,
+        )
     }
 
     /// Recover a catalogue's correlation UUID from other catalogue members of
@@ -235,7 +241,29 @@ impl ObjectDeltaContext {
         registry_id: Uuid,
         rows: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Self> {
-        Self::from_object_services(registry_id, rows, CatalogueLayout::COLLECTIONS, "catalogue")
+        Self::from_object_services(
+            registry_id,
+            rows,
+            CatalogueLayout::COLLECTIONS,
+            "catalogue",
+            false,
+        )
+    }
+
+    /// On the measured 8.3.27 profile, catalogue contributors of different
+    /// owners share their correlation identity. A first owner can derive it
+    /// from the active catalogue records only when they all agree.
+    pub fn from_shared_catalogue_services<'a>(
+        registry_id: Uuid,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        Self::from_object_services(
+            registry_id,
+            rows,
+            CatalogueLayout::COLLECTIONS,
+            "catalogue",
+            true,
+        )
     }
 
     fn from_object_services<'a>(
@@ -243,6 +271,7 @@ impl ObjectDeltaContext {
         rows: impl IntoIterator<Item = &'a [u8]>,
         collection_ids: &[&str],
         family: &str,
+        shared: bool,
     ) -> Result<Self> {
         let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
         let mut ids = BTreeSet::new();
@@ -269,7 +298,7 @@ impl ObjectDeltaContext {
                 if !owners.insert(owner) {
                     bail!("duplicate object service contributor {owner}");
                 }
-                if owner != registry_id {
+                if owner != registry_id && !shared {
                     continue;
                 }
                 let Some((_, collections)) =
@@ -312,25 +341,55 @@ impl ObjectDeltaContext {
     /// The service payload for a first enum-reference field on an adopted catalogue.
     /// The caller supplies the field and target identities resolved by DBNames.
     pub fn catalogue_enum_field(&self, field: &AdoptedCatalogEnumField<'_>) -> Result<Vec<u8>> {
-        checked_id(field.id)?;
-        if field.field_number == 0 || field.enum_number == 0 || field.name.is_empty() {
-            bail!("adopted catalogue field lacks an allocated field, enumeration or name");
+        if field.enum_number == 0 {
+            bail!("adopted catalogue field lacks an allocated enumeration");
         }
-        let localized = field
-            .synonyms
+        self.catalogue_field(
+            field.id,
+            field.field_number,
+            &format!("REF(Enum{})", field.enum_number),
+            field.name,
+            field.synonyms,
+        )
+    }
+
+    /// The service payload for a first non-indexed boolean item field.
+    pub fn catalogue_boolean_field(
+        &self,
+        id: Uuid,
+        field_number: u64,
+        name: &str,
+        synonyms: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        self.catalogue_field(id, field_number, "BOOLEAN", name, synonyms)
+    }
+
+    fn catalogue_field(
+        &self,
+        id: Uuid,
+        number: u64,
+        descriptor: &str,
+        name: &str,
+        synonyms: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        checked_id(id)?;
+        if number == 0 || name.is_empty() {
+            bail!("adopted catalogue field lacks an allocated field or name");
+        }
+        let localized = synonyms
             .iter()
             .flat_map(|(language, caption)| [Brace::str(*language), Brace::str(*caption)])
             .collect();
         let attribute = brace_list![
             Brace::uuid(CatalogueLayout::ATTRIBUTE),
             brace_list![
-                Brace::atom(field.id),
-                Brace::str(format!("Fld{}", field.field_number)),
-                Brace::str(format!("REF(Enum{})", field.enum_number)),
-                Brace::str(field.name),
+                Brace::atom(id),
+                Brace::str(format!("Fld{number}")),
+                Brace::str(descriptor),
+                Brace::str(name),
                 Brace::num(0),
                 Brace::num(0),
-                counted(localized, field.synonyms.len()),
+                counted(localized, synonyms.len()),
                 Brace::num(1),
                 Brace::num(0)
             ]
@@ -700,6 +759,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered.correlation_id, context.correlation_id);
+        let new_owner = Uuid::from_u128(7);
+        let shared = ObjectDeltaContext::from_shared_catalogue_services(
+            new_owner,
+            [register.as_slice(), payload.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(shared.registry_id, new_owner);
+        assert_eq!(shared.correlation_id, context.correlation_id);
+        let conflicting = ObjectDeltaContext {
+            registry_id: Uuid::from_u128(8),
+            correlation_id: Uuid::from_u128(9),
+        }
+        .catalogue_enum_field(&AdoptedCatalogEnumField {
+            id: Uuid::from_u128(10),
+            field_number: 100,
+            enum_number: 88,
+            name: "OtherState",
+            synonyms: &[],
+        })
+        .unwrap();
+        assert!(
+            ObjectDeltaContext::from_shared_catalogue_services(
+                new_owner,
+                [payload.as_slice(), conflicting.as_slice()],
+            )
+            .is_err()
+        );
         assert!(
             ObjectDeltaContext::from_catalogue_services(context.registry_id, [register.as_slice()])
                 .is_err()

@@ -693,18 +693,25 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     validate_object_update(o, n)?;
                 } else {
                     if n.adopted()? {
-                        changed
-                            .childless_adoptions
-                            .push(ChildlessAdoption::classify(n, path)?);
+                        match ChildlessAdoption::classify(n, path) {
+                            Ok(adoption) => changed.childless_adoptions.push(adoption),
+                            Err(_) if n.kind == "Catalog" && !n.children().is_empty() => changed
+                                .catalogue_fields
+                                .push(catalogue_fields::Change::classify_new(next, n)?),
+                            Err(error) => return Err(error),
+                        }
                         continue;
                     }
                     if !matches!(
                         n.kind.as_str(),
-                        "Catalog" | "InformationRegister" | "ScheduledJob"
+                        "Catalog" | "Enum" | "InformationRegister" | "ScheduledJob"
                     ) {
                         bail!("new {} is not a measured own data object", n.label());
                     }
                     validate_new(n)?;
+                    if n.kind == "Enum" {
+                        validate_new_enumeration(n)?;
+                    }
                 }
                 changed.objects.push(n.uuid.clone());
                 continue;
@@ -786,7 +793,16 @@ impl ChildlessAdoption {
                 )),
             "{path}: adoption with fields, forms or overridden properties has no measured route"
         );
+        Self::identity(object, path)
+    }
+
+    fn identity(object: &Object, path: &str) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(object.kind.as_str(), "Catalog" | "Enum") && object.adopted()?,
+            "{path}: unsupported borrowed identity family"
+        );
         let adopted = Uuid::parse_str(&object.uuid)?;
+        let props = object.properties()?;
         let base = props
             .child_text("ExtendedConfigurationObject")
             .context("adopted object has no base metadata identity")
@@ -850,6 +866,37 @@ fn validate_new(n: &Object) -> Result<()> {
         ) {
             bail!("{} has an unmeasured child {}", n.label(), c.name);
         }
+    }
+    Ok(())
+}
+
+fn validate_new_enumeration(object: &Object) -> Result<()> {
+    anyhow::ensure!(
+        object
+            .properties()?
+            .child("Characteristics")
+            .is_none_or(|node| node.children.is_empty() && node.text.trim().is_empty()),
+        "{} declares unmeasured characteristics",
+        object.label()
+    );
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for value in object.children() {
+        let identity = Uuid::parse_str(&id(value)?)?;
+        let name = value
+            .path(&["Properties", "Name"])
+            .map(|name| name.text.trim())
+            .filter(|name| !name.is_empty())
+            .context("enumeration value has no name")?;
+        anyhow::ensure!(
+            value.name == "EnumValue"
+                && !identity.is_nil()
+                && identity.to_string() != object.uuid
+                && ids.insert(identity)
+                && names.insert(name.to_lowercase()),
+            "{} has an unsupported or duplicate enumeration value",
+            object.label()
+        );
     }
     Ok(())
 }
@@ -1689,7 +1736,7 @@ fn reference_tables(
                 &format!("{}{n}", o.table_kind()),
             );
         } else if o.adopted()?
-            && let Ok(adoption) = ChildlessAdoption::classify(o, &o.label())
+            && let Ok(adoption) = ChildlessAdoption::identity(o, &o.label())
         {
             aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
         }
@@ -1737,13 +1784,17 @@ fn reference_tables(
 }
 
 fn allocated_adoption_table(names: &DbNames, adoption: &ChildlessAdoption) -> Result<u64> {
-    let base_id = adoption.base.to_string();
+    allocated_base_table(names, adoption.base, &adoption.table_kind, &adoption.path)
+}
+
+fn allocated_base_table(names: &DbNames, base: Uuid, kind: &str, path: &str) -> Result<u64> {
+    let base_id = base.to_string();
     let mut matching = names
         .entries_of(&base_id)
-        .filter(|entry| entry.kind == adoption.table_kind);
+        .filter(|entry| entry.kind == kind);
     let entry = matching
         .next()
-        .with_context(|| format!("{}: base metadata has no allocated table", adoption.path))?;
+        .with_context(|| format!("{path}: base metadata has no allocated table"))?;
     anyhow::ensure!(
         entry.number > 0
             && entry.number <= names.max
@@ -1756,8 +1807,7 @@ fn allocated_adoption_table(names: &DbNames, adoption: &ChildlessAdoption) -> Re
                 })
                 .count()
                 == 1,
-        "{}: base table allocation is ambiguous",
-        adoption.path
+        "{path}: base table allocation is ambiguous"
     );
     Ok(entry.number)
 }
@@ -1963,6 +2013,9 @@ fn allocation_steps(
                 kind: "Fld".into(),
             }));
         }
+    }
+    for o in created.iter().filter(|o| o.kind == "Enum") {
+        steps.push(alloc(o, "Enum"));
     }
     for kind in ["Catalog", "ScheduledJob", "Document"] {
         for o in new
@@ -2223,7 +2276,7 @@ pub(crate) fn prepare(
                     registration: registration.as_ref(),
                     childless_adoptions: childless_adoptions.as_ref(),
                     catalogue_fields: catalogue_fields.as_deref(),
-                    allow_first_namespace: profile
+                    measured_8_3_27_storage: profile
                         == MssqlNativePlatformProfile::Platform8_3_27_2214,
                 },
             )?;
@@ -2272,7 +2325,7 @@ struct PlanningContext<'a> {
     registration: Option<&'a RegistrationContext>,
     childless_adoptions: Option<&'a ChildlessAdoptionProof>,
     catalogue_fields: Option<&'a [u8]>,
-    allow_first_namespace: bool,
+    measured_8_3_27_storage: bool,
 }
 
 fn plan_with_main_context(
@@ -2291,17 +2344,19 @@ fn plan_with_main_context(
     if transition.is_empty() {
         return Ok(None);
     }
+    let adds_catalogue = transition
+        .catalogue_fields
+        .iter()
+        .any(catalogue_fields::Change::adds_adoption);
     if !transition.catalogue_fields.is_empty() {
         anyhow::ensure!(
-            transition.objects.is_empty()
-                && transition.defined_type.is_none()
+            transition.defined_type.is_none()
                 && transition.owned_types.is_empty()
-                && transition.catalogue_registration.is_none()
-                && transition.childless_adoptions.is_empty(),
+                && transition.catalogue_registration.is_none(),
             "catalogue field relocation combined with another structural transition has no measured route"
         );
     }
-    let adoptions = if transition.childless_adoptions.is_empty() {
+    let adoptions = if transition.childless_adoptions.is_empty() && !adds_catalogue {
         None
     } else {
         anyhow::ensure!(
@@ -2310,21 +2365,28 @@ fn plan_with_main_context(
                 && transition.catalogue_registration.is_none(),
             "publishing childless adoptions with type changes or queue relocation has no measured route"
         );
-        let proof = context
-            .childless_adoptions
-            .context("initial childless adoption requires matching active base metadata")?;
-        if transition.objects.is_empty() {
+        if !transition.childless_adoptions.is_empty() {
+            context
+                .childless_adoptions
+                .context("initial childless adoption requires matching active base metadata")?;
+        }
+        if transition.objects.is_empty() && transition.catalogue_fields.is_empty() {
             return plan_childless_adoptions(
                 &transition.childless_adoptions,
                 extension_id,
                 s,
-                proof,
+                context
+                    .childless_adoptions
+                    .expect("verified childless adoption"),
             )
             .map(Some);
         }
-        let publication =
+        let mut publication =
             prepare_adoption_publication(&transition.childless_adoptions, extension_id, s)?;
-        Some((publication, proof))
+        for field in &transition.catalogue_fields {
+            field.add_adoptions(&mut publication.identities)?;
+        }
+        Some(publication)
     };
     let changed: BTreeSet<_> = transition.objects.into_iter().collect();
     if s.schemas
@@ -2354,7 +2416,7 @@ fn plan_with_main_context(
         DbNames::parse_row(&row.data)?
     } else {
         anyhow::ensure!(
-            context.allow_first_namespace && !steps.is_empty(),
+            context.measured_8_3_27_storage && !steps.is_empty(),
             "initial physical extension storage requires a measured profile and a new allocation"
         );
         require_code_only_active_extension(base, &old, s, extension_id)?;
@@ -2374,18 +2436,19 @@ fn plan_with_main_context(
     let catalogue_routes = if transition.catalogue_fields.is_empty() {
         Vec::new()
     } else {
-        anyhow::ensure!(
-            target.is_some(),
-            "catalogue field relocation requires an existing extension storage namespace"
-        );
         context
             .catalogue_fields
             .context("catalogue field relocation requires verified active base metadata")?;
         catalogue_fields::route(
             &transition.catalogue_fields,
             &old,
+            &new,
+            &changed,
             s,
             extension_id,
+            adoptions
+                .as_ref()
+                .map(|publication| &publication.identities),
             &names,
             &new_names,
             &before_schema,
@@ -2398,7 +2461,7 @@ fn plan_with_main_context(
         extension_id,
         adoptions
             .as_ref()
-            .map(|(publication, _)| &publication.identities),
+            .map(|publication| &publication.identities),
     )?;
     let old_context = DescriptorContext::new(
         base,
@@ -2431,7 +2494,19 @@ fn plan_with_main_context(
             continue;
         }
         if n.kind == "Enum" {
-            let o = o.context("new enums are not measured")?;
+            if o.is_none() {
+                anyhow::ensure!(
+                    context.measured_8_3_27_storage,
+                    "new enumeration storage is measured only on platform 8.3.27.2214"
+                );
+                let number = new_names
+                    .number_of(&n.uuid, "Enum")
+                    .context("new enumeration has no allocated table")?;
+                changes.push(TableChange {
+                    before: None,
+                    after: ibcmd_restructure::schema::enumeration_entry(number),
+                });
+            }
             enums.push((o, n));
             continue;
         }
@@ -2484,7 +2559,7 @@ fn plan_with_main_context(
     }
     changes.extend(deferred);
     changes.extend(job_changes);
-    for (_, n) in &enums {
+    for (_, n) in enums.iter().filter(|(before, _)| before.is_some()) {
         let name = format!(
             "Enum{}",
             names
@@ -2502,8 +2577,10 @@ fn plan_with_main_context(
     }
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
     let mut phase = guard_state(&s, &scope);
-    if let Some((publication, proof)) = &adoptions {
-        guard_adoption_fingerprint(&mut phase, proof)?;
+    if let Some(publication) = &adoptions {
+        if let Some(proof) = context.childless_adoptions {
+            guard_adoption_fingerprint(&mut phase, proof)?;
+        }
         labels.extend(
             transition
                 .childless_adoptions
@@ -2615,7 +2692,7 @@ fn plan_with_main_context(
     if owned_only {
         plan.after.clone_from(&schema.current);
     }
-    for (_, n) in &enums {
+    for (_, n) in enums.iter().filter(|(before, _)| before.is_some()) {
         let logical = format!(
             "Enum{}",
             names
@@ -2664,25 +2741,30 @@ fn plan_with_main_context(
     for (o, n) in enums {
         let table = format!(
             "_Enum{}X1",
-            names
+            new_names
                 .number_of(&n.uuid, "Enum")
                 .context("enum table missing")?
         );
-        let old_values: Vec<_> = o
-            .children()
-            .iter()
-            .filter(|c| c.name == "EnumValue")
-            .collect();
+        let old_value_count = o.map_or(0, |object| {
+            object
+                .children()
+                .iter()
+                .filter(|c| c.name == "EnumValue")
+                .count()
+        });
         let new_values: Vec<_> = n
             .children()
             .iter()
             .filter(|c| c.name == "EnumValue")
             .collect();
-        for (order, c) in new_values.iter().enumerate().skip(old_values.len()) {
+        for (order, c) in new_values.iter().enumerate().skip(old_value_count) {
             let uuid = uuid::Uuid::parse_str(&id(c)?)?;
             let b = uuid.as_bytes();
             let physical = [&b[8..16], &b[6..8], &b[4..6], &b[0..4]].concat();
             writeln!(phase,"IF EXISTS(SELECT 1 FROM dbo.{table} WITH(UPDLOCK,HOLDLOCK) WHERE _IDRRef=0x{} OR _EnumOrder={order}) THROW 57506,N'Enum value identity already exists',1; INSERT dbo.{table}(_IDRRef,_EnumOrder) VALUES(0x{},{order});",hex_upper(&physical),hex_upper(&physical)).unwrap();
+        }
+        if o.is_none() {
+            writeln!(phase, "IF (SELECT COUNT_BIG(*) FROM dbo.{table})<>{} THROW 57506,N'New enumeration values did not match the descriptor',1;", new_values.len()).unwrap();
         }
         if !tables.contains(&table) {
             tables.push(table);
@@ -3149,6 +3231,77 @@ mod tests {
         );
         std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &unsupported).unwrap();
         assert!(classify(&active.0, &proposed.0, &old, &[object(&unsupported)]).is_err());
+
+        let boolean = after
+            .replace("cfg:EnumRef.StockState", "xs:boolean")
+            .replace(
+                "<FillValue xsi:nil=\"true\"/>",
+                "<FillValue xsi:type=\"xs:boolean\">false</FillValue>",
+            );
+        std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &boolean).unwrap();
+        assert!(classify(&active.0, &proposed.0, &old, &[object(&boolean)]).is_ok());
+        let changed_default = boolean.replace(">false</FillValue>", ">true</FillValue>");
+        std::fs::write(proposed.0.join("Catalogs/Stock.xml"), &changed_default).unwrap();
+        assert!(classify(&active.0, &proposed.0, &old, &[object(&changed_default)]).is_err());
+    }
+
+    #[test]
+    fn classifies_a_new_adopted_catalogue_with_borrowed_members_and_an_owned_field() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        let xml = r#"<MetaDataObject version="2.20" xmlns:cfg="urn:cfg" xmlns:v8="urn:v8" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <Catalog uuid="00000000-0000-4000-8000-000000000001">
+              <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Stock</Name>
+                <ExtendedConfigurationObject>00000000-0000-4000-8000-000000000002</ExtendedConfigurationObject>
+              </Properties>
+              <ChildObjects>
+                <Attribute uuid="00000000-0000-4000-8000-000000000003"><Properties>
+                  <Name>State</Name><Type><v8:Type>cfg:EnumRef.StockState</v8:Type></Type>
+                  <FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:nil="true"/><FillChecking>DontCheck</FillChecking>
+                  <Use>ForItem</Use><Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch><DataHistory>Use</DataHistory>
+                </Properties></Attribute>
+                <TabularSection uuid="00000000-0000-4000-8000-000000000004"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Lines</Name>
+                  <ExtendedConfigurationObject>00000000-0000-4000-8000-000000000005</ExtendedConfigurationObject>
+                </Properties><ChildObjects>
+                  <Attribute uuid="00000000-0000-4000-8000-000000000006"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Quantity</Name>
+                    <ExtendedConfigurationObject>00000000-0000-4000-8000-000000000007</ExtendedConfigurationObject>
+                  </Properties></Attribute>
+                </ChildObjects></TabularSection>
+                <Form>Item</Form>
+              </ChildObjects>
+            </Catalog></MetaDataObject>"#;
+        let form = r#"<MetaDataObject version="2.20"><Form uuid="00000000-0000-4000-8000-000000000008"><Properties>
+            <Name>Item</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-4000-8000-000000000009</ExtendedConfigurationObject>
+            <FormType>Managed</FormType></Properties></Form></MetaDataObject>"#;
+        let catalogue = proposed.0.join("Catalogs");
+        std::fs::create_dir_all(catalogue.join("Stock/Forms")).unwrap();
+        std::fs::write(catalogue.join("Stock.xml"), xml).unwrap();
+        std::fs::write(catalogue.join("Stock/Forms/Item.xml"), form).unwrap();
+        let document = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let element = document.object().unwrap().clone();
+        let object = Object {
+            family: "Catalogs".into(),
+            kind: "Catalog".into(),
+            uuid: id(&element).unwrap(),
+            name: "Stock".into(),
+            element,
+            row: Brace::num(0),
+        };
+        let change = classify(&active.0, &proposed.0, &[], &[object]).unwrap();
+        let [field] = change.catalogue_fields.as_slice() else {
+            panic!("the borrowed catalogue must have one physical field change");
+        };
+        let mut mapping = IdentityMap::empty();
+        field.add_adoptions(&mut mapping).unwrap();
+        let fixture_id =
+            |part: u128| Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | part);
+        assert!(
+            mapping.matches_childless_adoptions(
+                &[(1, 2), (4, 5), (6, 7), (8, 9)]
+                    .map(|(left, right)| (fixture_id(left), fixture_id(right))),
+            )
+        );
+        assert!(field.add_adoptions(&mut mapping).is_err());
     }
 
     #[test]
@@ -3686,7 +3839,36 @@ mod tests {
         }
     }
 
-    fn enumeration(values: &[&str]) -> Object {
+    #[test]
+    fn allocates_a_table_for_a_new_owned_enumeration() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        std::fs::create_dir(proposed.0.join("Enums")).unwrap();
+        std::fs::write(
+            proposed.0.join("Enums/E.xml"),
+            enumeration_source(&["A", "B"]),
+        )
+        .unwrap();
+        let new = [enumeration(&["A", "B"])];
+        let transition = classify(&active.0, &proposed.0, &[], &new).unwrap();
+        let changed = transition.objects.into_iter().collect();
+        let steps = allocation_steps(&[], &new, &changed).unwrap();
+        let [NameStep::Allocate(request)] = steps.as_slice() else {
+            panic!("new enumeration requires one physical table allocation")
+        };
+        assert_eq!(request.uuid, new[0].uuid);
+        assert_eq!(request.kind, "Enum");
+        let expected = parse_row(
+            br#"{"Enum71","N",71,"",{2,{"ID",0,{1,{"R",0,0,"Enum71",2}},"",0},{"EnumOrder",0,{1,{"N",10,0,"",0}},"",0}},{0},{1,{"ByOrder",1,{2,"EnumOrder","ID"},0,0,0,{0},0,0}},1,"R",{0},{0},"",0,0}"#,
+        )
+        .unwrap();
+        assert_eq!(ibcmd_restructure::schema::enumeration_entry(71), expected);
+
+        let duplicate = [enumeration(&["A", "A"])];
+        assert!(classify(&active.0, &proposed.0, &[], &duplicate).is_err());
+    }
+
+    fn enumeration_source(values: &[&str]) -> String {
         let mut xml = String::from(
             r#"<MetaDataObject><Enum uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>E</Name><DataHistory>DontUse</DataHistory></Properties><ChildObjects>"#,
         );
@@ -3699,6 +3881,11 @@ mod tests {
             write!(xml,r#"<EnumValue uuid="{guid}"><Properties><Name>{name}</Name></Properties></EnumValue>"#).unwrap();
         }
         xml.push_str("</ChildObjects></Enum></MetaDataObject>");
+        xml
+    }
+
+    fn enumeration(values: &[&str]) -> Object {
+        let xml = enumeration_source(values);
         let parsed = MetadataXml::parse(xml.as_bytes()).unwrap();
         Object {
             family: "Enums".into(),

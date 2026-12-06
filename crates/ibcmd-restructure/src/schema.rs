@@ -755,6 +755,32 @@ pub fn subtable_entry(
     ])
 }
 
+/// Physical entry for a new owned enumeration on the measured 8.3.27 profile.
+pub fn enumeration_entry(number: u64) -> Brace {
+    let name = format!("Enum{number}");
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &name, 2)]);
+    let order = FieldEntry::new("EnumOrder", false, vec![TypeEntry::new("N", 10, 0, "", 0)]);
+    brace_list![
+        Brace::str(&name),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), id.to_brace(), order.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            index_brace("ByOrder", true, &["EnumOrder", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ]
+}
+
 /// The entry of the sub-table `name` in the sub-table list of an object's table entry, to edit in place
 /// (`insert_field` and `add_subtable_field_index` work on it as on a table entry).
 pub fn subtable_mut<'a>(table: &'a mut Brace, name: &str) -> Result<&'a mut Brace> {

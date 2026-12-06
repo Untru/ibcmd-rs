@@ -1,4 +1,4 @@
-//! First persistent field on an already adopted catalogue on the measured SQL profile.
+//! First persistent field on a borrowed catalogue on the measured SQL profile.
 
 use super::*;
 use ibcmd_restructure::extension_routing::AdoptedCatalogEnumField;
@@ -9,9 +9,87 @@ pub(super) struct Change {
     base: Uuid,
     label: String,
     field: Uuid,
-    enumeration: String,
+    field_type: FieldType,
     name: String,
     synonyms: Vec<(String, String)>,
+    borrowed: Vec<Borrowed>,
+}
+
+enum FieldType {
+    Enumeration(String),
+    Boolean,
+}
+
+struct Borrowed {
+    adopted: Uuid,
+    base: Uuid,
+    name: String,
+    controls: Vec<Element>,
+    form_path: Option<PathBuf>,
+}
+
+impl Borrowed {
+    fn new(object: &Element, name: String, form_path: Option<PathBuf>) -> Result<Self> {
+        let props = object
+            .child("Properties")
+            .context("borrowed descriptor has no properties")?;
+        let adopted = Uuid::parse_str(&id(object)?)?;
+        let base = Uuid::parse_str(
+            props
+                .child_text("ExtendedConfigurationObject")
+                .context("borrowed descriptor has no base identity")?,
+        )?;
+        anyhow::ensure!(
+            props.child_text("ObjectBelonging") == Some("Adopted")
+                && !adopted.is_nil()
+                && !base.is_nil()
+                && adopted != base,
+            "{name} is outside the measured borrowed descriptor layout"
+        );
+        let controls = props
+            .children
+            .iter()
+            .filter(|property| {
+                !matches!(
+                    property.name.as_str(),
+                    "ObjectBelonging" | "ExtendedConfigurationObject" | "Name" | "Comment"
+                )
+            })
+            .cloned()
+            .collect();
+        Ok(Self {
+            adopted,
+            base,
+            name,
+            controls,
+            form_path,
+        })
+    }
+
+    fn verify_properties(&self, base: &Element) -> Result<()> {
+        let props = base
+            .child("Properties")
+            .context("active borrowed counterpart has no properties")?;
+        for control in &self.controls {
+            anyhow::ensure!(
+                props
+                    .child(&control.name)
+                    .is_some_and(|original| equal(control, original)),
+                "{} changes controlled base property {}",
+                self.name,
+                control.name
+            );
+        }
+        Ok(())
+    }
+}
+
+fn metadata_name(text: &str) -> Result<&str> {
+    anyhow::ensure!(
+        !text.is_empty() && text.chars().all(|c| c == '_' || c.is_alphanumeric()),
+        "invalid borrowed metadata name {text:?}"
+    );
+    Ok(text)
 }
 
 impl Change {
@@ -46,12 +124,106 @@ impl Change {
                     .all(|(item, prior)| equal(prior, item)),
             "{label} changes retained catalogue metadata"
         );
+        Self::owned_field(after, added, Vec::new())
+    }
+
+    pub(super) fn classify_new(source: &Path, object: &Object) -> Result<Self> {
+        let label = object.label();
+        anyhow::ensure!(
+            object.kind == "Catalog" && object.adopted()?,
+            "expected an adopted catalogue"
+        );
+        let candidates = object
+            .children()
+            .iter()
+            .filter(|child| {
+                child.name == "Attribute"
+                    && matches!(
+                        child
+                            .path(&["Properties", "ObjectBelonging"])
+                            .map(|e| e.text.trim()),
+                        None | Some("Own")
+                    )
+            })
+            .collect::<Vec<_>>();
+        let [owned] = candidates.as_slice() else {
+            bail!("{label} must contain exactly one owned field");
+        };
+        let mut borrowed = vec![Borrowed::new(&object.element, label.clone(), None)?];
+        for child in object
+            .children()
+            .iter()
+            .filter(|child| !std::ptr::eq(*child, *owned))
+        {
+            if child.name == "Form" {
+                let name = metadata_name(child.text.trim())?;
+                let path = PathBuf::from("Catalogs")
+                    .join(metadata_name(&object.name)?)
+                    .join("Forms")
+                    .join(format!("{name}.xml"));
+                let xml = MetadataXml::parse(&std::fs::read(source.join(&path))?)?;
+                let form = xml.object()?;
+                anyhow::ensure!(
+                    form.name == "Form"
+                        && form
+                            .path(&["Properties", "Name"])
+                            .is_some_and(|node| node.text.trim() == name),
+                    "form descriptor does not match {label}.Form.{name}"
+                );
+                borrowed.push(Borrowed::new(
+                    form,
+                    format!("{label}.Form.{name}"),
+                    Some(path),
+                )?);
+                continue;
+            }
+            anyhow::ensure!(
+                matches!(child.name.as_str(), "Attribute" | "TabularSection"),
+                "{label} adds an unmeasured borrowed child {}",
+                child.name
+            );
+            let name = child
+                .path(&["Properties", "Name"])
+                .context("borrowed child lacks a name")?;
+            let name = format!(
+                "{label}.{}.{}",
+                child.name,
+                metadata_name(name.text.trim())?
+            );
+            borrowed.push(Borrowed::new(child, name.clone(), None)?);
+            for member in child
+                .child("ChildObjects")
+                .into_iter()
+                .flat_map(|node| &node.children)
+            {
+                anyhow::ensure!(
+                    child.name == "TabularSection"
+                        && member.name == "Attribute"
+                        && member.child("ChildObjects").is_none(),
+                    "{name} has unmeasured nested metadata"
+                );
+                let field = member
+                    .path(&["Properties", "Name"])
+                    .context("borrowed section field lacks a name")?;
+                borrowed.push(Borrowed::new(
+                    member,
+                    format!("{name}.Attribute.{}", metadata_name(field.text.trim())?),
+                    None,
+                )?);
+            }
+        }
+        Self::owned_field(object, owned, borrowed)
+    }
+
+    fn owned_field(after: &Object, added: &Element, borrowed: Vec<Borrowed>) -> Result<Self> {
+        let label = after.label();
         let properties = added
             .child("Properties")
             .context("catalogue field lacks properties")?;
         anyhow::ensure!(
             added.name == "Attribute"
-                && matches!(properties.child_text("ObjectBelonging"), None | Some("Own")),
+                && matches!(properties.child_text("ObjectBelonging"), None | Some("Own"))
+                && properties.child("ExtendedConfigurationObject").is_none(),
             "{label} does not add an owned catalogue attribute"
         );
 
@@ -63,25 +235,37 @@ impl Change {
             ("FullTextSearch", "Use"),
             ("DataHistory", "Use"),
         ];
+        let declared = properties
+            .child("Type")
+            .and_then(|node| match node.children.as_slice() {
+                [ty] if ty.name == "Type" => Some(ty.text.trim()),
+                _ => None,
+            })
+            .with_context(|| format!("{label} attribute must declare one measured type"))?;
+        let fill = properties
+            .child("FillValue")
+            .context("catalogue attribute lacks its default")?;
+        let field_type = if declared == "xs:boolean"
+            && fill.attr("type") == Some("xs:boolean")
+            && fill.text.trim() == "false"
+        {
+            FieldType::Boolean
+        } else if let Some(name) = declared.strip_prefix("cfg:EnumRef.")
+            && !name.is_empty()
+            && fill.attr("nil") == Some("true")
+            && fill.text.trim().is_empty()
+        {
+            FieldType::Enumeration(name.to_owned())
+        } else {
+            bail!("{label} declares an unmeasured type or default for the owned catalogue field");
+        };
         anyhow::ensure!(
             requires
                 .iter()
                 .all(|(key, expected)| properties.child_text(key) == Some(expected))
-                && properties
-                    .child("FillValue")
-                    .is_some_and(
-                        |node| node.attr("nil") == Some("true") && node.children.is_empty()
-                    ),
+                && fill.children.is_empty(),
             "{label} attribute defaults or indexing differ from the measured catalogue field"
         );
-        let enumeration = properties
-            .child("Type")
-            .and_then(|node| match node.children.as_slice() {
-                [ty] if ty.name == "Type" => ty.text.trim().strip_prefix("cfg:EnumRef."),
-                _ => None,
-            })
-            .filter(|name| !name.is_empty())
-            .context("adopted catalogue attribute must reference one existing enumeration")?;
         let synonyms = properties.child("Synonym").map_or(Ok(Vec::new()), |node| {
             node.children
                 .iter()
@@ -106,13 +290,102 @@ impl Change {
             )?,
             label,
             field: Uuid::parse_str(&id(added)?)?,
-            enumeration: enumeration.to_owned(),
+            field_type,
             name: properties
                 .child_text("Name")
                 .context("catalogue field lacks a name")?
                 .to_owned(),
             synonyms,
+            borrowed,
         })
+    }
+
+    pub(super) fn adds_adoption(&self) -> bool {
+        !self.borrowed.is_empty()
+    }
+
+    pub(super) fn add_adoptions(&self, identities: &mut IdentityMap) -> Result<()> {
+        for member in &self.borrowed {
+            identities
+                .add_adoption(member.adopted, member.base)
+                .with_context(|| format!("{} has ambiguous borrowed identities", member.name))?;
+        }
+        Ok(())
+    }
+
+    fn prove_borrowed(
+        &self,
+        sources: &crate::mssql_dump::extension::BaseDescriptorSources,
+    ) -> Result<()> {
+        fn base_source(
+            sources: &crate::mssql_dump::extension::BaseDescriptorSources,
+            id: Uuid,
+            path: &Path,
+        ) -> Result<MetadataXml> {
+            let (decoded_path, xml) = sources
+                .descriptors
+                .get(&id.to_string())
+                .with_context(|| format!("active base descriptor {id} is absent"))?;
+            anyhow::ensure!(
+                decoded_path == path,
+                "base descriptor {id} exports under a different path"
+            );
+            let descriptor = MetadataXml::parse(xml)?;
+            anyhow::ensure!(
+                Uuid::parse_str(&super::id(descriptor.object()?)?)? == id,
+                "base descriptor {id} exports with a different UUID"
+            );
+            Ok(descriptor)
+        }
+
+        fn member_by_id(element: &Element, id: Uuid) -> Option<&Element> {
+            if element
+                .attr("uuid")
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == Some(id)
+            {
+                return Some(element);
+            }
+            element
+                .child("ChildObjects")?
+                .children
+                .iter()
+                .find_map(|child| member_by_id(child, id))
+        }
+
+        let catalogue = format!(
+            "Catalogs/{}.xml",
+            self.label
+                .strip_prefix("Catalog.")
+                .context("catalogue type mismatch")?
+        );
+        let base = base_source(sources, self.base, Path::new(&catalogue))?;
+        for member in &self.borrowed {
+            if let Some(path) = &member.form_path {
+                // The form index resolves the owning UUID to a complete path.
+                // The general object index can name the same form without its owner.
+                let form = base_source(sources, member.base, path)?;
+                let descriptor = form.object()?;
+                anyhow::ensure!(
+                    descriptor.name == "Form",
+                    "{} is not an active base form",
+                    member.name
+                );
+                member.verify_properties(descriptor)?;
+            } else {
+                anyhow::ensure!(
+                    sources.references.get(&member.base.to_string()) == Some(&member.name),
+                    "{} lacks a matching active base identity {}",
+                    member.name,
+                    member.base,
+                );
+                let object = member_by_id(base.object()?, member.base).with_context(|| {
+                    format!("{} is missing from the active catalogue", member.name)
+                })?;
+                member.verify_properties(object)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn allocate(&self) -> NameStep {
@@ -130,15 +403,33 @@ pub(super) fn prove(
     version: crate::cli::InfobaseConfigSourceVersion,
 ) -> Result<Vec<u8>> {
     let fingerprint = main_metadata_fingerprint(sql, database)?;
-    let index = crate::mssql_dump::extension::base_index_provider(sql, database, version)()
-        .context("cannot read the active base catalogue descriptors")?;
+    let ids = changes
+        .iter()
+        .filter(|change| change.adds_adoption())
+        .flat_map(|change| {
+            std::iter::once(change.base).chain(
+                change
+                    .borrowed
+                    .iter()
+                    .filter(|member| member.form_path.is_some())
+                    .map(|member| member.base),
+            )
+        })
+        .map(|id| id.to_string())
+        .collect();
+    let sources =
+        crate::mssql_dump::extension::read_base_descriptor_sources(sql, database, &ids, version)
+            .context("cannot read the active base catalogue descriptors")?;
     for change in changes {
         anyhow::ensure!(
-            index.object_refs.get(&change.base.to_string()) == Some(&change.label),
+            sources.references.get(&change.base.to_string()) == Some(&change.label),
             "{} does not match the active base catalogue identity {}",
             change.label,
             change.base
         );
+        if change.adds_adoption() {
+            change.prove_borrowed(&sources)?;
+        }
     }
     anyhow::ensure!(
         main_metadata_fingerprint(sql, database)? == fingerprint,
@@ -158,31 +449,29 @@ pub(super) struct Route {
 pub(super) fn route(
     changes: &[Change],
     old: &[Object],
+    new: &[Object],
+    changed: &BTreeSet<String>,
     state: &ExtensionRestructureState,
     extension_id: [u8; 16],
+    publication: Option<&IdentityMap>,
     active_names: &DbNames,
     proposed_names: &DbNames,
     extension_schema: &DbSchema,
 ) -> Result<Vec<Route>> {
     let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
-    let identity_key = registry.to_bytes_le();
-    let [(_, identity, 0, 0)] = state
+    let active_identity = identity_service_row(state, extension_id)?
+        .map(IdentityMap::parse)
+        .transpose()?;
+    let records = state
         .services
         .iter()
-        .filter(|(key, ..)| key.as_slice() == identity_key)
-        .collect::<Vec<_>>()[..]
-    else {
-        bail!("catalogue field update requires one active extension identity map");
+        .filter(|(_, _, value, kind)| *value == 0 && *kind == 0)
+        .map(|(_, data, _, _)| data.as_slice());
+    let context = if changes.iter().any(Change::adds_adoption) {
+        ObjectDeltaContext::from_shared_catalogue_services(registry, records)?
+    } else {
+        ObjectDeltaContext::from_catalogue_services(registry, records)?
     };
-    let identity = IdentityMap::parse(identity)?;
-    let context = ObjectDeltaContext::from_catalogue_services(
-        registry,
-        state
-            .services
-            .iter()
-            .filter(|(_, _, value, kind)| *value == 0 && *kind == 0)
-            .map(|(_, data, _, _)| data.as_slice()),
-    )?;
     let main_names = DbNames::parse_row(&param(state, "DBNames")?.data)?;
     let main_schema = DbSchema::parse(
         &state
@@ -194,9 +483,14 @@ pub(super) fn route(
     )?;
     let mut routes = Vec::new();
     for change in changes {
+        let mapping = if change.adds_adoption() {
+            publication
+        } else {
+            active_identity.as_ref()
+        };
         anyhow::ensure!(
-            identity.contains_adoption(change.adopted, change.base),
-            "{} is not routed by the active extension identity map",
+            mapping.is_some_and(|identity| identity.contains_adoption(change.adopted, change.base)),
+            "{} has no authoritative extension identity map",
             change.label
         );
         let service_key = change.base.to_bytes_le();
@@ -210,32 +504,68 @@ pub(super) fn route(
         );
         let table = format!(
             "Reference{}",
-            main_names
-                .number_of(&change.base.to_string(), "Reference")
-                .context("adopted catalogue has no base DBNames entry")?
+            allocated_base_table(&main_names, change.base, "Reference", &change.label)?
         );
-        let [enumeration] = old
-            .iter()
-            .filter(|object| object.kind == "Enum" && object.name == change.enumeration)
-            .collect::<Vec<_>>()[..]
-        else {
-            bail!(
-                "{} does not reference an existing enumeration of the extension",
-                change.label
-            );
-        };
-        anyhow::ensure!(
-            !enumeration.adopted()?,
-            "adopted enumeration storage has no measured catalogue field route"
-        );
-        let enum_number = active_names
-            .number_of(&enumeration.uuid, "Enum")
-            .context("enumeration has no active DBNames entry")?;
-        let enum_table = format!("Enum{enum_number}");
-        extension_schema.named(&enum_table)?;
         let field_number = proposed_names
             .number_of(&change.field.to_string(), "Fld")
             .context("catalogue field has no allocated DBNames entry")?;
+        let synonyms = change
+            .synonyms
+            .iter()
+            .map(|(language, caption)| (language.as_str(), caption.as_str()))
+            .collect::<Vec<_>>();
+        let (entry_type, nullable, service) = match &change.field_type {
+            FieldType::Boolean => (
+                TypeEntry::new("L", 0, 0, "", 0),
+                true,
+                context.catalogue_boolean_field(
+                    change.field,
+                    field_number,
+                    &change.name,
+                    &synonyms,
+                )?,
+            ),
+            FieldType::Enumeration(name) => {
+                let [enumeration] = new
+                    .iter()
+                    .filter(|object| object.kind == "Enum" && &object.name == name)
+                    .collect::<Vec<_>>()[..]
+                else {
+                    bail!(
+                        "{} does not reference an owned enumeration of the extension",
+                        change.label
+                    );
+                };
+                anyhow::ensure!(
+                    !enumeration.adopted()?,
+                    "borrowed enumeration storage has no measured catalogue field route"
+                );
+                let enum_number = proposed_names
+                    .number_of(&enumeration.uuid, "Enum")
+                    .context("enumeration has no allocated DBNames entry")?;
+                let enum_table = format!("Enum{enum_number}");
+                if old.iter().any(|before| before.uuid == enumeration.uuid) {
+                    anyhow::ensure!(
+                        active_names.number_of(&enumeration.uuid, "Enum") == Some(enum_number),
+                        "existing enumeration has a different allocation"
+                    );
+                    extension_schema.named(&enum_table)?;
+                } else {
+                    anyhow::ensure!(
+                        changed.contains(&enumeration.uuid),
+                        "new enumeration has no storage creation plan"
+                    );
+                }
+                let service = context.catalogue_enum_field(&AdoptedCatalogEnumField {
+                    id: change.field,
+                    field_number,
+                    enum_number,
+                    name: &change.name,
+                    synonyms: &synonyms,
+                })?;
+                (TypeEntry::new("R", 0, 0, &enum_table, 3), false, service)
+            }
+        };
         let before = main_schema.tables()[main_schema
             .position(&table)
             .context("catalogue has no active main schema entry")?]
@@ -245,24 +575,8 @@ pub(super) fn route(
         insert_field(
             &mut after,
             at,
-            &FieldEntry::new(
-                &format!("Fld{field_number}"),
-                false,
-                vec![TypeEntry::new("R", 0, 0, &enum_table, 3)],
-            ),
+            &FieldEntry::new(&format!("Fld{field_number}"), nullable, vec![entry_type]),
         )?;
-        let synonyms = change
-            .synonyms
-            .iter()
-            .map(|(language, caption)| (language.as_str(), caption.as_str()))
-            .collect::<Vec<_>>();
-        let service = context.catalogue_enum_field(&AdoptedCatalogEnumField {
-            id: change.field,
-            field_number,
-            enum_number,
-            name: &change.name,
-            synonyms: &synonyms,
-        })?;
         routes.push(Route {
             label: change.label.clone(),
             table,
