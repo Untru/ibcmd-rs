@@ -151,6 +151,10 @@ and `verify-change` / `review-change` to each integrated increment.
   graph from the same held snapshot and protected destination publication.
   Both dialects are checked locally; live SQL and wider extension states remain.
   [Design](design-postgres-extension-export-897.md).
+- [ ] 7v (#906). Admit exact 8.5.1.1529 MSSQL own ordinary existing-module
+  publication through the complete portable plan and guarded transaction;
+  retain the generic/native-parity profile boundary and nonordinary refusals.
+  [Design](design-mssql-portable-existing-module-906.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

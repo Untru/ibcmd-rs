@@ -278,6 +278,12 @@ impl SqlClient for Mock {
         if query.starts_with("SELECT COUNT_BIG(*) FROM ") && query.ends_with(".dbo.Config") {
             return emit(vec![integer(self.source.active.len() as i64)]);
         }
+        if query.contains("OBJECT_ID")
+            && query.contains("_ConfigChngR_ExtProps")
+            && query.contains("_ConfigChngR")
+        {
+            return emit(vec![integer(1)]);
+        }
         if query.contains(".dbo.Params WHERE FileName LIKE")
             || query.contains(".dbo.SchemaStorage WHERE Status <> 100")
         {
@@ -711,6 +717,119 @@ fn exact_851529_allows_first_and_repeat_but_not_a_later_stage() {
     let repeat = plan_with_gate(&mock(source), &options, &NeverGate).unwrap();
     assert!(repeat.report.nothing_to_apply);
     assert!(repeat.script.is_none());
+}
+
+fn ordinary_existing_module_stage_85() -> ConfigurationSnapshot {
+    use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+    let mut source = crate::portable::plan_first(
+        &stage_profile(true),
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform85,
+            ..Default::default()
+        },
+        &StoredTimestamp::SqlServer(CLOCK.into()),
+    )
+    .unwrap()
+    .output()
+    .clone();
+    let body_name = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
+    let active = |name: &str| {
+        source
+            .active
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .clone()
+    };
+    let mut body = active(body_name);
+    let old = String::from_utf8(ibcmd_module_blob::unpack_module_blob_text(&body.bytes).unwrap())
+        .unwrap();
+    let edited = old.replace("Возврат 42;", "Возврат 43;");
+    assert_ne!(old, edited);
+    body.bytes =
+        ibcmd_module_blob::pack_module_blob_bytes(edited.as_bytes(), Some(&body.bytes), None)
+            .unwrap()
+            .blob;
+    body.data_size = body.bytes.len() as u64;
+    let mut versions = active("versions");
+    versions.bytes =
+        ibcmd_module_blob::patch_versions_blob_bytes(&versions.bytes, &[body_name.into()], false)
+            .unwrap()
+            .blob;
+    versions.data_size = versions.bytes.len() as u64;
+    source.staged = vec![active("root"), active("version"), body, versions];
+    source
+}
+
+#[test]
+fn exact_851529_existing_module_uses_complete_portable_transaction_not_generic_admission() {
+    let source = ordinary_existing_module_stage_85();
+    let mut options = ConfigApplyOptions::new(
+        "synthetic",
+        MssqlNativePlatformProfile::Platform8_5_1_1529,
+        |_, _| bail!("unused adoption reader"),
+        &UnusedActivation,
+    );
+    options.dry_run = true;
+    assert!(
+        options
+            .platform_profile
+            .require_config_apply_supported()
+            .is_err()
+    );
+    assert!(
+        options
+            .platform_profile
+            .require_config_apply_dynamic_supported()
+            .is_err()
+    );
+    let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate)
+        .expect("exact ordinary 1529 module stage should use the portable executor");
+    let script = plan.script.expect("verified ordinary-module transaction");
+    assert_eq!(
+        script
+            .matches("snapshot guard requires a transaction")
+            .count(),
+        2
+    );
+    assert!(script.contains("INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave"));
+    assert!(script.contains("DELETE FROM dbo.ConfigSave;"));
+    assert!(script.contains("COMMIT TRANSACTION;\nEND TRY"));
+    assert!(!script.contains("INSERT INTO dbo.Params ("));
+    assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
+    assert!(!script.contains("create table dbo._"));
+    for case in ["opaque", "metadata", "unclassified"] {
+        let mut bad = source.clone();
+        match case {
+            "opaque" => {
+                let row = bad
+                    .staged
+                    .iter_mut()
+                    .find(|row| row.name.ends_with(".0"))
+                    .unwrap();
+                row.bytes = vec![42];
+                row.data_size = 1;
+            }
+            "metadata" => {
+                let mut row = bad
+                    .active
+                    .iter()
+                    .find(|row| row.name == "6d1c2a0e-1cd0-4f00-9a00-000000000001")
+                    .unwrap()
+                    .clone();
+                row.bytes = deflate(b"{0}").unwrap();
+                row.data_size = row.bytes.len() as u64;
+                bad.staged.push(row);
+            }
+            _ => {
+                bad.staged.push(stored("unclassified-stage", vec![1]));
+            }
+        }
+        assert!(
+            plan_with_gate(&mock(bad), &options, &NeverGate).is_err(),
+            "unclassified {case} was admitted"
+        );
+    }
 }
 
 #[test]
