@@ -9,16 +9,18 @@ use std::{collections::BTreeSet, fmt::Write as _};
 /// from the old publication decoder: understanding a property is not write
 /// admission and does not authorize changing security settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DisplayEnvelope {
-    digest: [u8; L::DIGEST_BYTES],
-    version: String,
-    active: bool,
-    safe_mode: bool,
-    security_profile_name: String,
-    unsafe_action_protection: bool,
+pub(super) struct DisplayEnvelope {
+    pub(super) digest: [u8; L::DIGEST_BYTES],
+    pub(super) version: String,
+    pub(super) active: bool,
+    pub(super) safe_mode: bool,
+    pub(super) security_profile_name: String,
+    pub(super) unsafe_action_protection: bool,
 }
 
-fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionRegistryDecodeError> {
+pub(super) fn decode_display_envelope(
+    bytes: &[u8],
+) -> Result<DisplayEnvelope, ExtensionRegistryDecodeError> {
     let minimum = L::PREFIX_BYTES + L::MIN_BODY_HEADER_BYTES + L::TRAILER_BYTES + 1;
     if bytes.len() < minimum {
         return Err(ExtensionRegistryDecodeError::Truncated {
@@ -39,16 +41,11 @@ fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionReg
     let safe_mode = decode_bool("safe-mode", body[L::SAFE_MODE])?;
     let trailer_start = body.len() - L::TRAILER_BYTES;
     let prefix = &body[..trailer_start];
-    let (security_profile_name, profile_width) =
-        if prefix.get(L::SECURITY_PROFILE) == Some(&L::EMPTY_STRING_MARKER) {
-            (String::new(), 1)
-        } else {
-            decode_counted_string(
-                prefix
-                    .get(L::SECURITY_PROFILE..)
-                    .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
-            )?
-        };
+    let (security_profile_name, profile_width) = decode_security_profile(
+        prefix
+            .get(L::SECURITY_PROFILE..)
+            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+    )?;
     let metadata_start = L::SECURITY_PROFILE + profile_width;
     let (_, metadata_width) = decode_counted_string(
         prefix
@@ -73,6 +70,16 @@ fn decode_display_envelope(bytes: &[u8]) -> Result<DisplayEnvelope, ExtensionReg
         security_profile_name,
         unsafe_action_protection,
     })
+}
+
+pub(super) fn decode_security_profile(
+    field: &[u8],
+) -> Result<(String, usize), ExtensionRegistryDecodeError> {
+    if field.first() == Some(&L::EMPTY_STRING_MARKER) {
+        Ok((String::new(), 1))
+    } else {
+        decode_counted_string(field)
+    }
 }
 
 fn decode_counted_string(field: &[u8]) -> Result<(String, usize), ExtensionRegistryDecodeError> {
@@ -249,7 +256,25 @@ pub fn named_local_active_digest(
     let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
         return Ok(None);
     };
-    Ok(Some(local_active_digest(entry)?))
+    Ok(Some(local_active_digest(entry, false)?))
+}
+
+/// Local property updates may explicitly change the distributed-use flag,
+/// without making distributed images admissible to other operations.
+pub(crate) fn named_local_active_digest_for_update(
+    entries: &[NativeRegistryEntry],
+    name: &str,
+) -> Result<Option<[u8; L::DIGEST_BYTES]>, RegistryInventoryError> {
+    if entries.iter().any(|entry| entry.scope != 1) {
+        return Err(RegistryInventoryError::Invalid(
+            "unclassified local registry scope",
+        ));
+    }
+    validate_unambiguous_inventory(entries)?;
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    Ok(Some(local_active_digest(entry, true)?))
 }
 
 fn validate_unambiguous_inventory(
@@ -269,8 +294,12 @@ fn validate_unambiguous_inventory(
 
 fn local_active_digest(
     entry: &NativeRegistryEntry,
+    admit_distributed: bool,
 ) -> Result<[u8; L::DIGEST_BYTES], RegistryInventoryError> {
-    if entry.scope != 1 || entry.distributed || entry.info.digest == [0; L::DIGEST_BYTES] {
+    if entry.scope != 1
+        || (!admit_distributed && entry.distributed)
+        || entry.info.digest == [0; L::DIGEST_BYTES]
+    {
         return Err(RegistryInventoryError::Invalid(
             "selected extension has no classified local active CAS image",
         ));
@@ -286,7 +315,7 @@ pub fn all_local_active_digests(
     validate_unambiguous_inventory(entries)?;
     let mut roots = entries
         .iter()
-        .map(|entry| Ok((entry.name.clone(), local_active_digest(entry)?)))
+        .map(|entry| Ok((entry.name.clone(), local_active_digest(entry, false)?)))
         .collect::<Result<Vec<_>, RegistryInventoryError>>()?;
     roots.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(roots)

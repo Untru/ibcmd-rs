@@ -1,7 +1,7 @@
 //! Own read-only save of a settled named extension's exact active CAS graph.
 
-mod file;
-mod sql;
+pub(super) mod file;
+pub(super) mod sql;
 
 #[cfg(test)]
 mod tests;
@@ -86,7 +86,7 @@ pub(super) fn capture_pg_export(
 }
 
 #[derive(Debug)]
-struct CasPart {
+pub(super) struct CasPart {
     name: String,
     part: u32,
     total: u64,
@@ -147,7 +147,7 @@ fn assemble(hash: CasHash, mut physical: Vec<CasPart>) -> Result<Vec<u8>> {
     Ok(packed)
 }
 
-fn read_archive(
+pub(super) fn read_archive(
     root: CasHash,
     requested: Option<Version>,
     mut fetch: impl FnMut(&BTreeSet<CasHash>) -> Result<BTreeMap<CasHash, Vec<CasPart>>>,

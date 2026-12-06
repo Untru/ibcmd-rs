@@ -182,7 +182,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExtensionInfo => {
+            NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
                 assert_malformed(&args, "Не указано значение параметра: name");
             }
             NodeKind::ExportInfo

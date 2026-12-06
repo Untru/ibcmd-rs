@@ -397,6 +397,14 @@ pub fn infobase_help(program: &str) -> String {
             extension info --name=<name>
                 Информация об одном расширении по точному имени из того же реестра.
 
+            extension update --name=<name>
+                Установить только явно заданные свойства существующего локального
+                расширения: --active=yes|no, --safe-mode=yes|no,
+                --unsafe-action-protection=yes|no, --security-profile-name=<name>,
+                --used-in-distributed-infobase=yes|no. --scope=infobase сохраняет
+                текущую область; смена области не поддержана. Не меняет CAS или
+                схему, отклоняет неподтверждённую или подготовленную стадию.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -492,7 +500,7 @@ pub fn overview(program: &str) -> String {
 
 Поддерживаемые режимы:
 
-{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config repair, config generation-id, config data-separation list, config extension list/info
+{infobase:<23}{summary}: config export, config import, config import files, config apply, config save, config load, config reset, config check, config repair, config generation-id, config data-separation list, config extension list/info/update
 
 Привязка RAS для import/apply --extension:
 
@@ -530,7 +538,6 @@ mod tests {
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
-            "ibcmd infobase config extension update",
             "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
@@ -540,6 +547,8 @@ mod tests {
         assert!(help.contains("extension info --name=<name>"));
         assert!(!help.contains("ibcmd infobase config extension list"));
         assert!(!help.contains("ibcmd infobase config extension info"));
+        assert!(!help.contains("ibcmd infobase config extension update"));
+        assert!(help.contains("extension update --name=<name>"));
         for word in [
             "--locale=<name>",
             "--date-offset=<years>",

@@ -74,6 +74,21 @@ mod tests {
             .unwrap_err();
         assert!(!called);
         assert!(format!("{error:#}").contains("no script was executed"));
+        let error = sql
+            .client()
+            .unwrap()
+            .run_script_with_precommit_guarded(
+                "must not run",
+                crate::sql::ScriptVariables::Refuse,
+                &mut || panic!("unsupported client must not check cancellation"),
+                &mut |_| {
+                    called = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(!called);
+        assert!(format!("{error:#}").contains("no script was executed"));
         let stage = LocalStage {
             create: "must not run",
             table: "#stage",

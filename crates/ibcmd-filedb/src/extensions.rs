@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::{
-    blob,
+    Cell, Collation, Row, Timestamp, blob,
     descr::{FieldKind, Table},
     error::{Error, Result, corrupt},
+    general,
     object::Object,
     pager::Pager,
     record::decode_var_string,
@@ -36,6 +37,154 @@ pub struct ExtensionRegistryRow {
     pub purpose: u32,
     pub scope: u32,
     pub used_in_distributed_infobase: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionRegistryWriteEntry {
+    pub entry: ExtensionRegistryRow,
+    pub row_version: [u8; 16],
+}
+
+/// Complete physical registry preimage taken from the locked writer.
+pub struct ExtensionRegistryWriteSnapshot {
+    pub entries: Vec<ExtensionRegistryWriteEntry>,
+    pub record_counter: u32,
+    rows: Vec<Row>,
+}
+
+impl ExtensionRegistryWriteSnapshot {
+    /// Retain all registry columns and every other row, replacing just the
+    /// measured mutable values of the selected ID.
+    pub fn replace_selected(
+        mut self,
+        selected_id: [u8; 16],
+        zipped_info: Vec<u8>,
+        distributed: bool,
+        row_version: [u8; 16],
+    ) -> Result<Vec<Row>> {
+        let mut changed = 0;
+        for row in &mut self.rows {
+            let [
+                Cell::Binary(id),
+                _,
+                _,
+                Cell::DateTime(clock),
+                _,
+                _,
+                Cell::Binary(blob),
+                _,
+                Cell::Bool(flag),
+                Cell::RowVersion(version),
+            ] = row.as_mut_slice()
+            else {
+                return Err(corrupt("extension registry typed row shape changed"));
+            };
+            if id.as_slice() == selected_id {
+                *clock = Timestamp([0; 7]);
+                *blob = zipped_info.clone();
+                *flag = distributed;
+                *version = row_version;
+                changed += 1;
+            }
+        }
+        if changed != 1 {
+            return Err(Error::Refused(
+                "ambiguous selected extension registry identity".into(),
+            ));
+        }
+        Ok(self.rows)
+    }
+}
+
+pub(crate) fn read_write_snapshot(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    collation: Collation,
+) -> Result<ExtensionRegistryWriteSnapshot> {
+    let entries = read_registry(pager, tables, true, false)?;
+    // Both registries must have the native one unique physical identity
+    // index. The current generic writer rewrites record order; refuse holes
+    // rather than silently move unrelated native records.
+    for name in ["_EXTENSIONSINFO", "_EXTENSIONSINFONGS"] {
+        let table = tables
+            .get(name)
+            .ok_or_else(|| corrupt("missing extension registry"))?;
+        let [index] = table.indexes.as_slice() else {
+            return Err(Error::Refused(
+                "unclassified extension registry index layout".into(),
+            ));
+        };
+        let [component] = index.fields.as_slice() else {
+            return Err(Error::Refused(
+                "unclassified extension registry index component".into(),
+            ));
+        };
+        let (id_field, _, id_width, _) = PROFILE.first().expect("measured registry has identity");
+        if index.name != "_IDRREFIDX"
+            || !index.unique
+            || component.name != *id_field
+            || component.length != *id_width
+        {
+            return Err(Error::Refused(
+                "unclassified extension registry index layout".into(),
+            ));
+        }
+        general::verify(pager, table, collation)?;
+    }
+    let table = &tables["_EXTENSIONSINFO"];
+    let object = Object::open(pager, table.records_page)?;
+    let record_counter = object.change_counter();
+    let rows = general::read(pager, table)?;
+    if rows.len() != entries.len()
+        || (!rows.is_empty()
+            && object.len
+                != (rows.len() + 1)
+                    .checked_mul(table.record_size())
+                    .ok_or_else(|| corrupt("extension registry length overflow"))?
+                    as u64)
+    {
+        return Err(Error::Refused(
+            "unclassified registry physical row inventory".into(),
+        ));
+    }
+    let mut typed = Vec::new();
+    for (entry, row) in entries.into_iter().zip(&rows) {
+        let [
+            Cell::Binary(id),
+            Cell::Number(order),
+            Cell::String(name),
+            Cell::DateTime(_),
+            Cell::Number(purpose),
+            Cell::Number(scope),
+            Cell::Binary(zipped),
+            Cell::String(master),
+            Cell::Bool(distributed),
+            Cell::RowVersion(version),
+        ] = row.as_slice()
+        else {
+            return Err(corrupt("invalid typed extension registry row"));
+        };
+        if id.as_slice() != entry.physical_id
+            || *name != entry.name
+            || *zipped != entry.zipped_info
+            || order.parse::<u32>().ok() != Some(entry.order)
+            || purpose.parse::<u32>().ok() != Some(entry.purpose)
+            || scope.parse::<u32>().ok() != Some(entry.scope)
+            || *distributed != entry.used_in_distributed_infobase
+            || master != &format!("0:{}", "0".repeat(32))
+        {
+            return Err(corrupt("extension registry typed preimage differs"));
+        }
+        typed.push(ExtensionRegistryWriteEntry {
+            entry,
+            row_version: *version,
+        });
+    }
+    Ok(ExtensionRegistryWriteSnapshot {
+        entries: typed,
+        record_counter,
+        rows,
+    })
 }
 
 struct Layout {
