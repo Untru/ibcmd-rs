@@ -1370,9 +1370,12 @@ mod generation_tests {
             Option<&crate::sql::postgres::PgTarget>,
         ) -> Result<T>,
     ) -> (Result<T>, Vec<String>) {
-        use std::io::Read;
+        use std::io::{ErrorKind, Read};
         use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let target = crate::sql::postgres::PgTarget::new(
             &listener.local_addr().unwrap().to_string(),
             "synthetic",
@@ -1380,10 +1383,34 @@ mod generation_tests {
             None,
         )
         .unwrap();
+        let (finished, client_finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            // A reader may legitimately refuse before opening a connection.
+            // Never wait indefinitely on accept, even if that refusal is an
+            // unexpected regression and the calling test will fail.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        match client_finished.recv_timeout(Duration::from_millis(10)) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Vec::new();
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "PostgreSQL fixture never received a connection"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => panic!("PostgreSQL fixture accept: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+                .set_read_timeout(Some(Duration::from_secs(8)))
                 .unwrap();
             let mut length = [0; 4];
             stream.read_exact(&mut length).unwrap();
@@ -1472,7 +1499,19 @@ mod generation_tests {
             None,
             Some(&target),
         );
+        let _ = finished.send(());
         (result, worker.join().unwrap())
+    }
+
+    #[test]
+    fn postgres_fixture_can_finish_on_refusal_before_connecting() {
+        let (result, calls) = pg_fixture_read(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            |_, _, _, _| -> Result<()> { anyhow::bail!("refused before connection") },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "refused before connection");
+        assert!(calls.is_empty());
     }
 
     #[test]

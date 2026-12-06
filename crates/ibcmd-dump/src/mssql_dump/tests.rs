@@ -28434,6 +28434,7 @@ fn external_enum_design_time_values_read_base_context_without_raw_conflict_fallb
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     let owner_uuid = "11111111-1111-4111-8111-111111111111";
     let value_uuid = "22222222-2222-4222-8222-222222222222";
@@ -32361,6 +32362,28 @@ fn extracts_session_parameter_xml_with_type_from_metadata_blob() {
 
 #[test]
 fn an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type() {
+    // Ordinary converters also inspect the shared extension context.
+    const CHILD: &str = "IBCMD_RS_EMPTY_ADOPTED_PATTERN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mssql_dump::tests::an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated adopted-pattern test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{AdoptedHeader, ExtensionContext, activate};
     let uuid = "11111111-1111-4111-8111-111111111111";
     let text = format!(
@@ -53861,6 +53884,7 @@ fn a_form_parse_context_takes_the_extension_export_running_when_it_is_built() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     use super::form_body_entry::active_form_extension_export;
 
@@ -55615,6 +55639,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     let root = std::env::temp_dir().join(format!(
         "ibcmd-adopted-row-cleanup-{}",
         uuid::Uuid::new_v4()
