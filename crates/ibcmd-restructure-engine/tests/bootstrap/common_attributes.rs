@@ -1,6 +1,58 @@
 use super::*;
 use common_attribute_source::Mode;
 
+#[test]
+fn initial_separation_reports_only_verified_declared_metadata() {
+    use ibcmd_restructure_engine::restructure::bootstrap::MissingSeparationPhysicalLifecycle;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (mode, expected) in [
+            (Mode::SeparationIndependent, "Independently"),
+            (
+                Mode::SeparationSimultaneous,
+                "IndependentlyAndSimultaneously",
+            ),
+            (Mode::SeparationMissingUse, "no use SessionParameter"),
+            (Mode::SeparationWrongValue, "value parameter type differs"),
+            (Mode::SeparationWrongUse, "use parameter must have"),
+        ] {
+            let input = common_input(profile, mode, false);
+            let before = input.clone();
+            let error = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{profile:?}/{mode:?}: {error:#}"
+            );
+            let verified = error.downcast_ref::<MissingSeparationPhysicalLifecycle>();
+            if matches!(
+                mode,
+                Mode::SeparationIndependent | Mode::SeparationSimultaneous
+            ) {
+                let declarations = &verified.expect("typed declared-only blocker").declarations;
+                assert_eq!(declarations.len(), 1);
+                assert_eq!(declarations[0].name, "CovTemplate");
+                assert_eq!(declarations[0].mode.xml_name(), expected);
+            } else {
+                assert!(
+                    verified.is_none(),
+                    "invalid declaration cannot be reported as verified"
+                );
+            }
+            assert_eq!(input.active_rows, before.active_rows);
+            assert_eq!(input.staged_rows, before.staged_rows);
+            assert_eq!(input.params, before.params);
+            assert_eq!(input.files, before.files);
+            assert_eq!(input.schema, before.schema);
+        }
+    }
+}
+
 fn common_input(profile: BootstrapProfile, mode: Mode, members: bool) -> BootstrapInput {
     source_with_additions(
         profile,

@@ -1,0 +1,41 @@
+# #910 — declared separation preflight (2026-12-06)
+
+This increment is a metadata-only validation and refusal boundary, not a
+separator writer or runtime isolation implementation. No tenant data,
+session values, authentication, access policy, licensing or opaque runtime
+state was generated, read or rewritten for this change.
+
+## Historical basis
+
+The previously retained four independent and simultaneous File controls
+cover exact profiles 8.3.27.2214 and 8.5.1.1529. Their manifest SHA-256 is
+`284d0bfd2fb71b7944bbf00e4abc7c2282157e374693c647acd2e96631387a53`.
+Only relation-definition metadata was compared with the prior ordinary
+automatic CommonAttribute control. Both profiles have the same census:
+
+| Declaration | Changed definitions | Application relations within changed definitions | Newly introduced history relation |
+|---|---:|---:|---:|
+| Independent | 30 | 5 | 1 |
+| Independent and simultaneous | 20 | 5 | 1 |
+
+These differences cannot be represented by the existing ordinary shared
+field allocation alone. The historical SQL separator result was an empty
+inventory, not evidence of an installed separator schema. Neither native
+executables nor real SQL connections were used for this increment.
+
+## Clean-room tests
+
+- RED: on the old CommonAttribute parser, `cargo test --locked -p ibcmd-restructure-engine --lib common::declared_separation_tests` failed all four regression tests (0/4): unclassified data-separation enum, mode, automatic use, and duplicate owner identity inside counted content. Positive controls passed before each failing assertion.
+- GREEN: 4/4 on the corrected parser, with exact enum semantics and counted identity census.
+- GREEN: `cargo test --locked -p ibcmd-restructure-engine --test bootstrap common_attributes::`, 5/5. Both profiles exercise independent and simultaneous valid declarations (typed missing-lifecycle refusal) and absent or mismatched ordinary value/use declarations. Active, staged, schema, files and Params inputs are unchanged. Ordinary shared-field controls remain green.
+- GREEN: `cargo test --locked -p ibcmd-config-apply --test first_publication first_publication_common_attributes_share_exact_backend_plans`, 1/1. Thirteen compact modes across two profiles and the File, PostgreSQL and MSSQL clock domains. All ordinary supported plans remain equivalent; every separator candidate is refused before a publishable plan.
+- OpenSpec strict validation and physical-adapter policy guard pass. Existing policy permissions are preserved byte-for-byte; the new module has one empty path inventory record and no allowance entries.
+
+## Remaining obligation
+
+The checked planner cannot publish even a verified declaration until a
+complete legitimate typed physical system and service lifecycle is known.
+Unsupported declared types, conditional metadata and additional data
+separation settings are explicitly outside this preflight's measured
+classification. Initial publication and independent backend/operational
+proof remain open in #910. Do not count these refusals as successful apply.

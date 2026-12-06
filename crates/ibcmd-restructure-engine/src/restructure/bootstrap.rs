@@ -8,6 +8,7 @@ mod accumulation_registers;
 mod command_groups;
 mod common_commands;
 mod constants;
+mod declared_separation;
 mod enumerations;
 mod functional_options;
 mod generated_types;
@@ -17,6 +18,8 @@ mod registry_only;
 mod resources;
 mod seeds;
 mod type_dependencies;
+
+pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecycle};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -236,6 +239,24 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     );
     let mut context = options.profile.context(root_facts.compatibility)?;
     context.names.add(&object_names("Configuration", &root)?);
+    let version =
+        inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
+    ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
+        &version,
+        root_facts.compatibility,
+        &context.version,
+    )?;
+    let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
+        .context("ConfigSave.versions")?;
+    parse_versions_plain(&versions)?
+        .validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let declared = declared_separation::inspect(&root_facts.children, &staged)?;
+    if !declared.is_empty() {
+        return Err(MissingSeparationPhysicalLifecycle {
+            declarations: declared,
+        }
+        .into());
+    }
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
     let mut qualified_names = BTreeSet::new();
@@ -386,17 +407,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     context.names.validate_unique_logical_names()?;
     decode_object("Configuration", &root, &context)
         .context("invalid initial configuration descriptor")?;
-    let version =
-        inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
-    ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
-        &version,
-        root_facts.compatibility,
-        &context.version,
-    )?;
-    let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
-        .context("ConfigSave.versions")?;
-    parse_versions_plain(&versions)?
-        .validate_initial_inventory(&staged.keys().cloned().collect())?;
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
         parent: NIL_UUID.to_owned(),

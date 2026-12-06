@@ -6,7 +6,10 @@
 //! uses (the same in 2.20 and 2.21).
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_schema::common_attribute::{self as common_layout, DataSeparation};
+use ibcmd_schema::common_attribute::{
+    self as common_layout, AutoUse, ContentUse, DataSeparation, SeparatedDataUse,
+    SessionParameterLayout,
+};
 use ibcmd_schema::defined_type::DefinedTypeLayout;
 
 use crate::metadata_model::brace::Brace;
@@ -261,7 +264,6 @@ fn session_parameter(payload: &Brace, context: &ExportContext) -> Result<Element
 }
 
 const SEPARATION: &[(&str, i64)] = &[("DontUse", 0), ("Separate", 1)];
-const CONTENT_USE: &[(&str, i64)] = &[("Auto", 0), ("Use", 1), ("DontUse", 2)];
 
 /// `{1,<uuid>}` -> the full name it names (empty for the nil uuid).
 fn wrapped_reference(node: &Brace, context: &ExportContext) -> Result<String> {
@@ -301,7 +303,10 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         content.children.push(
             el("xr:Item")
                 .child(leaf("xr:Metadata", metadata))
-                .child(leaf("xr:Use", code_text(item(usage, 1)?, CONTENT_USE)?))
+                .child(leaf(
+                    "xr:Use",
+                    code_text(item(usage, 1)?, ContentUse::XML_CODES)?,
+                ))
                 .child(leaf(
                     "xr:ConditionalSeparation",
                     reference_name(atom(item(usage, 2)?)?, &context.names)?,
@@ -312,7 +317,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         content,
         leaf(
             "AutoUse",
-            code_text(&fields[6], &[("Use", 0), ("DontUse", 1)])?,
+            code_text(&fields[AutoUse::SLOT], AutoUse::XML_CODES)?,
         ),
         leaf(
             "DataSeparation",
@@ -320,10 +325,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         ),
         leaf(
             "SeparatedDataUse",
-            code_text(
-                &fields[12],
-                &[("Independently", 0), ("IndependentlyAndSimultaneously", 1)],
-            )?,
+            common_attribute_use_mode(fields)?.xml_name(),
         ),
         leaf(
             "DataSeparationValue",
@@ -407,6 +409,8 @@ pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, Strin
         bail!("invalid ordinary CommonAttribute header identity");
     }
     let head = crate::metadata_model::export::values::attribute_header(body)?;
+    // A read-only inventory must not silently accept an unclassified mode.
+    common_attribute_use_mode(fields)?;
     Ok((
         head.uuid,
         head.name,
@@ -421,6 +425,65 @@ fn common_attribute_separation(fields: &[Brace]) -> Result<DataSeparation> {
         number(node).map_err(|_| UnsupportedDescriptorValue::NonNumericEnumeration(short(node)))?;
     DataSeparation::from_code(code)
         .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
+}
+
+fn common_attribute_use_mode(fields: &[Brace]) -> Result<SeparatedDataUse> {
+    use crate::metadata_model::export::values::UnsupportedDescriptorValue;
+    let node = item(fields, SeparatedDataUse::SLOT)?;
+    let code =
+        number(node).map_err(|_| UnsupportedDescriptorValue::NonNumericEnumeration(short(node)))?;
+    SeparatedDataUse::from_code(code)
+        .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
+}
+
+/// The identity and declared type of an ordinary SessionParameter metadata
+/// descriptor. This reads no session values or runtime/security state.
+pub struct DeclaredSessionParameter {
+    pub uuid: String,
+    pub name: String,
+    pub pattern: Brace,
+}
+
+pub fn declared_session_parameter(row: &Brace) -> Result<DeclaredSessionParameter> {
+    let root = list(row)?;
+    if root.len() != common_layout::ROW_FIELDS
+        || item(root, common_layout::ROW_VERSION_SLOT)? != &Brace::num(common_layout::ROW_VERSION)
+        || item(root, common_layout::ROW_FOOTER_SLOT)? != &Brace::num(common_layout::ROW_FOOTER)
+    {
+        bail!("invalid ordinary SessionParameter descriptor envelope");
+    }
+    let fields = record(
+        item(root, common_layout::ROW_PAYLOAD_SLOT)?,
+        SessionParameterLayout::RECORD_VERSION,
+        SessionParameterLayout::KIND,
+    )?;
+    if fields.len() != SessionParameterLayout::RECORD_FIELDS {
+        bail!("invalid SessionParameter record width");
+    }
+    let typed = list(item(fields, SessionParameterLayout::TYPED_HEADER_SLOT)?)?;
+    if typed.len() != common_layout::TYPED_HEADER_FIELDS
+        || item(typed, 0)? != &Brace::num(common_layout::TYPED_HEADER_VERSION)
+    {
+        bail!("invalid ordinary SessionParameter typed header");
+    }
+    let identity = list(item(
+        list(item(typed, common_layout::TYPED_HEADER_IDENTITY)?)?,
+        common_layout::HEADER_IDENTITY_SLOT,
+    )?)?;
+    if identity.len() != common_layout::HEADER_IDENTITY_FIELDS
+        || item(identity, common_layout::HEADER_IDENTITY_VERSION)? != &Brace::num(1)
+        || item(identity, common_layout::HEADER_IDENTITY_RESERVED)? != &Brace::num(0)
+    {
+        bail!("invalid ordinary SessionParameter metadata identity");
+    }
+    let head = header(item(typed, common_layout::TYPED_HEADER_IDENTITY)?)?;
+    let pattern = item(typed, common_layout::TYPED_HEADER_PATTERN)?;
+    list(pattern)?;
+    Ok(DeclaredSessionParameter {
+        uuid: head.uuid,
+        name: head.name,
+        pattern: pattern.clone(),
+    })
 }
 
 /// `{2,<md base>,<Location>,{0,<n>,{"#",3ea29ea5-...,{0,<metadata ref>}}...},

@@ -2610,6 +2610,110 @@ fn own_first_register_roundtrip(
 }
 
 #[test]
+fn own_file_initial_declared_separation_refuses_publication_on_both_profiles() {
+    use common_attribute_source::Mode;
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        for mode in [Mode::SeparationIndependent, Mode::SeparationSimultaneous] {
+            let dir = scratch("own-first-declared-separation-refusal");
+            let source = ordinary_first_source(&dir, modern);
+            let root_path = source.join("Configuration.xml");
+            let mut root = fs::read(&root_path).unwrap();
+            let mut files = Vec::new();
+            common_attribute_source::append(
+                &source,
+                &fixtures().join("../1c-fixtures/coverage"),
+                modern,
+                &mut root,
+                &mut files,
+                mode,
+            );
+            fs::write(root_path, root).unwrap();
+            for (path, bytes) in files {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes.as_slice()).unwrap();
+            }
+            let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+            let create = |path: &Path| {
+                ok(&run_without_platform(&[
+                    "infobase".into(),
+                    "create".into(),
+                    db_path(path),
+                    platform_arg.clone(),
+                    "--locale=en_US".into(),
+                    "--create-database".into(),
+                ]))
+            };
+            let verify = |path: &Path| {
+                let db_file = path.join("1Cv8.1CD");
+                let backup = ibcmd_filedb::backup_file(path);
+                let snapshot = || {
+                    let mut session = ibcmd_filedb::open_for_write(path).unwrap();
+                    ibcmd_config_apply::snapshot::file::read(&mut session)
+                        .unwrap()
+                        .configuration
+                };
+                let original = snapshot();
+                let data = fs::read(&db_file).unwrap();
+                let saved_backup = fs::read(&backup).unwrap();
+                assert!(!original.staged.is_empty());
+                let args = [
+                    "infobase".into(),
+                    "config".into(),
+                    "apply".into(),
+                    db_path(path),
+                    platform_arg.clone(),
+                    "--dynamic=disable".into(),
+                ];
+                for _ in 0..2 {
+                    let result = run_without_platform(&args);
+                    assert!(!result.status.success());
+                    assert!(
+                        String::from_utf8_lossy(&result.stderr)
+                            .contains("complete verified system schema"),
+                        "{platform}/{mode:?}: {}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert_eq!(snapshot(), original);
+                    assert_eq!(fs::read(&db_file).unwrap(), data);
+                    assert_eq!(fs::read(&backup).unwrap(), saved_backup);
+                }
+            };
+            let xml_db = dir.join("xml");
+            create(&xml_db);
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&xml_db),
+                platform_arg.clone(),
+                source.into_os_string(),
+            ]));
+            verify(&xml_db);
+            let cf = dir.join("declared-separation.cf");
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "save".into(),
+                db_path(&xml_db),
+                platform_arg.clone(),
+                cf.clone().into_os_string(),
+            ]));
+            let cf_db = dir.join("cf");
+            create(&cf_db);
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "load".into(),
+                db_path(&cf_db),
+                platform_arg.clone(),
+                cf.into_os_string(),
+            ]));
+            verify(&cf_db);
+        }
+    }
+}
+
+#[test]
 fn own_file_first_common_attribute_publication_xml_and_cf_both_profiles() {
     use common_attribute_source::Mode;
     use ibcmd_restructure::{configuration_service::inflate_complete_row, names::DbNames};
