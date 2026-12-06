@@ -20,3 +20,10 @@ including the exact measured zero-byte binary envelope.
 - **GIVEN** a changed owner identity/type, missing prior body, descriptor edit, unmeasured template kind, invalid payload or dynamic/structural state
 - **WHEN** a selected stage or ordinary publication is requested
 - **THEN** the operation SHALL refuse before publishing any change and preserve the prior backup.
+
+#### Scenario: SQL Server stage clock with the retained year offset
+
+- **GIVEN** the ordinary SQL Server storage relations and an exact, visible, typed `_YearOffset` singleton
+- **WHEN** the own selected stage uses the shared ordinary ConfigSave writer (including a nondefault representable offset)
+- **THEN** the writer SHALL derive the actual backend publication clock from the held offset and bind every staged timestamp to that exact receipt before committing
+- **AND** missing, ambiguous, malformed or changed offset state, an unrepresentable clock or a mismatched receipt SHALL not publish a durable change.

@@ -195,7 +195,8 @@ and `verify-change` / `review-change` to each integrated increment.
   PostgreSQL and live MSSQL exact 27/1529 lifecycle confirmed for this
   bounded cohort; pending combined CI/review.
   [Design](design-selected-scalar-templates-913.md),
-  [MSSQL evidence](evidence/live-mssql-selected-templates-913-20261206.md).
+  [MSSQL evidence](evidence/live-mssql-selected-templates-913-20261206.md),
+  [held clock evidence](evidence/mssql-stage-clock-913-20261207.md).
 - [ ] 7ag (#911). Replace configuration support removal with an independently
   measured isolated support-only lifecycle, without guessing opaque vendor
   records. Historical mixed measurements are not acceptance.
