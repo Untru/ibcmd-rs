@@ -1,4 +1,4 @@
-//! A genuine first publication, without inventing an active generation.
+//! Portable SQL publication: genuine first and ordinary existing modules.
 //!
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
@@ -37,7 +37,14 @@ use super::{
     sqlgen::code,
 };
 
-pub(super) struct FirstPublication {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    First,
+    ExistingModule,
+}
+
+pub(super) struct PortablePublication {
+    mode: Mode,
     source: ConfigurationSnapshot,
     publication: PublicationPlan,
     layout: layout::Layout,
@@ -46,9 +53,60 @@ pub(super) struct FirstPublication {
 pub(super) fn plan(
     client: &dyn SqlClient,
     options: &ConfigApplyOptions,
+    report: ConfigApplyReport,
+    staged: Vec<RowMeta>,
+    storage: &crate::mssql_platform_profile::MssqlStorageVerification,
+) -> Result<ConfigApplyPlan> {
+    plan_portable(client, options, report, staged, storage, Mode::First)
+}
+
+pub(super) fn plan_existing_module(
+    client: &dyn SqlClient,
+    options: &ConfigApplyOptions,
+    report: ConfigApplyReport,
+    staged: Vec<RowMeta>,
+    storage: &crate::mssql_platform_profile::MssqlStorageVerification,
+) -> Result<ConfigApplyPlan> {
+    options
+        .platform_profile
+        .require_portable_existing_module_supported()?;
+    ensure!(
+        options.exclusivity == Exclusivity::SqlSessions,
+        "portable existing module requires direct exclusive SQL access"
+    );
+    plan_portable(
+        client,
+        options,
+        report,
+        staged,
+        storage,
+        Mode::ExistingModule,
+    )
+}
+
+fn existing_binding(
+    options: &ConfigApplyOptions,
+    layout: &layout::Layout,
+    offset: Option<i64>,
+) -> String {
+    format!(
+        "{}|{}|{}|{offset:?}",
+        options.platform_profile.id(),
+        options.database,
+        layout.digest()
+    )
+}
+
+const NO_REGISTRATION_OBJECTS: &str =
+    "OBJECT_ID(N'dbo._ConfigChngR') IS NULL AND OBJECT_ID(N'dbo._ConfigChngR_ExtProps') IS NULL";
+
+fn plan_portable(
+    client: &dyn SqlClient,
+    options: &ConfigApplyOptions,
     mut report: ConfigApplyReport,
     staged: Vec<RowMeta>,
     storage: &crate::mssql_platform_profile::MssqlStorageVerification,
+    mode: Mode,
 ) -> Result<ConfigApplyPlan> {
     layout::require_empty_extensions(client, &options.database)?;
     let source = snapshot::mssql::read(client, &options.database)?;
@@ -72,21 +130,47 @@ pub(super) fn plan(
         }
         _ => BootstrapProfile::Platform83,
     };
-    let publication = portable::plan_first(
-        &source,
-        &BootstrapOptions {
-            profile,
-            ..Default::default()
-        },
-        &now,
-    )?;
-    let layout = layout::Layout::read(
-        client,
-        &options.database,
-        storage,
-        !publication.created_tables().is_empty(),
-    )?;
-    let script = render(&source, &publication, options, offset, &layout)?;
+    let (publication, layout) = match mode {
+        Mode::First => {
+            let publication = portable::plan_first(
+                &source,
+                &BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                },
+                &now,
+            )?;
+            let layout = layout::Layout::read(
+                client,
+                &options.database,
+                storage,
+                !publication.created_tables().is_empty(),
+            )?;
+            (publication, layout)
+        }
+        Mode::ExistingModule => {
+            let registration = client.query_rows(&format!("USE {db}; SELECT CAST(CASE WHEN {NO_REGISTRATION_OBJECTS} THEN 1 ELSE 0 END AS bigint);"), &[])?;
+            ensure!(
+                registration.len() == 1 && registration[0].i64(0)? == 1,
+                "portable existing module has unclassified registration relations"
+            );
+            let layout = layout::Layout::read(client, &options.database, storage, false)?;
+            let context = portable::ChangeContext::verified(
+                &source,
+                existing_binding(options, &layout, offset),
+                profile,
+                portable::registration_work(&source)?,
+            )?;
+            let publication = portable::plan_change(&source, &context, &now)?;
+            (publication, layout)
+        }
+    };
+    let script = match mode {
+        Mode::First => render(&source, &publication, options, offset, &layout)?,
+        Mode::ExistingModule => {
+            render_existing_module(&source, &publication, options, offset, &layout)?
+        }
+    };
     let sha = hex_lower(&Sha256::digest(script.as_bytes()));
     report.script_sha256 = Some(sha.clone());
     report.recovery_token = Some(sha[..16].to_owned());
@@ -111,7 +195,22 @@ pub(super) fn plan(
         if row.name.eq_ignore_ascii_case(configuration_rows::DELETED) {
             summary.consumed_rows += 1;
         } else {
-            summary.new_rows += 1;
+            if source
+                .active
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(&row.name))
+            {
+                summary.replaced_rows += 1;
+                if source
+                    .active
+                    .iter()
+                    .any(|r| r.name == row.name && r.part == row.part && r.bytes == row.bytes)
+                {
+                    summary.identical_rows += 1;
+                }
+            } else {
+                summary.new_rows += 1;
+            }
             match model::classify_name(&row.name) {
                 model::RowName::Descriptor(_) => summary.descriptors += 1,
                 model::RowName::Body { .. } => summary.bodies += 1,
@@ -121,9 +220,13 @@ pub(super) fn plan(
         }
     }
     report.stage = Some(summary);
-    report.tables_touched = ["Config", "ConfigSave", "Params", "Files"]
-        .map(str::to_owned)
-        .to_vec();
+    report.tables_touched = ["Config", "ConfigSave"].map(str::to_owned).to_vec();
+    if mode == Mode::First || source.params != publication.output().params {
+        report.tables_touched.push("Params".into());
+    }
+    if mode == Mode::First || source.files != publication.output().files {
+        report.tables_touched.push("Files".into());
+    }
     if source.published_schema != publication.output().published_schema {
         report.tables_touched.push("DBSchema".into());
     }
@@ -139,7 +242,10 @@ pub(super) fn plan(
             .iter()
             .map(|s| (*s).to_owned()),
     );
-    report.warnings.push("First-publication recovery retains only changed preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required.".into());
+    report
+        .warnings
+        .extend(publication.warnings().iter().cloned());
+    report.warnings.push(if mode == Mode::First {"First-publication recovery retains only changed preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required."} else {"Portable existing-module recovery retains changed active and staged preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required."}.into());
     Ok(ConfigApplyPlan {
         report,
         script: Some(script),
@@ -150,7 +256,8 @@ pub(super) fn plan(
         new: objects::NewObjects::default(),
         registration: registrations::RegistrationPlan::default(),
         removals: removals::Removals::default(),
-        first: Some(FirstPublication {
+        portable: Some(PortablePublication {
+            mode,
             source,
             publication,
             layout,
@@ -528,18 +635,12 @@ fn assert_exclusive(sql: &mut String, options: &ConfigApplyOptions) {
     }
 }
 
-fn render(
+fn guarded_begin(
     source: &ConfigurationSnapshot,
-    plan: &PublicationPlan,
     options: &ConfigApplyOptions,
     offset: Option<i64>,
     layout: &layout::Layout,
 ) -> Result<String> {
-    plan.require_source(source)?;
-    ensure!(
-        source.active.is_empty(),
-        "first publication has an active configuration"
-    );
     let mut sql = transaction(&options.database)?;
     assert_snapshot(&mut sql, source)?;
     if let Some(original) = &options.source_preimages {
@@ -554,6 +655,43 @@ fn render(
         writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57304,'first publication lacks an extension storage table',1; IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK))<>0 THROW 57304,'first publication found existing extension state',1;").unwrap();
     }
     sql.push_str(&layout.guard_sql());
+    Ok(sql)
+}
+
+fn staged_filter(source: &ConfigurationSnapshot) -> String {
+    let marker = source
+        .staged
+        .iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(configuration_rows::DELETED))
+        .map(|row| exact_name(&row.name))
+        .collect::<BTreeSet<_>>();
+    if marker.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " WHERE NOT ({})",
+            marker
+                .into_iter()
+                .map(|key| format!("({key})"))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        )
+    }
+}
+
+fn render(
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    options: &ConfigApplyOptions,
+    offset: Option<i64>,
+    layout: &layout::Layout,
+) -> Result<String> {
+    plan.require_source(source)?;
+    ensure!(
+        source.active.is_empty(),
+        "first publication has an active configuration"
+    );
+    let mut sql = guarded_begin(source, options, offset, layout)?;
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -587,24 +725,7 @@ fn render(
         .active
         .first()
         .context("first publication has no configuration rows")?;
-    let marker = source
-        .staged
-        .iter()
-        .filter(|row| row.name.eq_ignore_ascii_case(configuration_rows::DELETED))
-        .map(|row| exact_name(&row.name))
-        .collect::<BTreeSet<_>>();
-    let filter = if marker.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " WHERE NOT ({})",
-            marker
-                .into_iter()
-                .map(|key| format!("({key})"))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        )
-    };
+    let filter = staged_filter(source);
     writeln!(sql, "INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,{},{},Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave{filter};\nDELETE FROM dbo.ConfigSave;",timestamp(&now.creation)?, timestamp(&now.modified)?).unwrap();
     services(&mut sql, "Params", &source.params, &output.params)?;
     services(&mut sql, "Files", &source.files, &output.files)?;
@@ -623,7 +744,61 @@ fn render(
     Ok(sql)
 }
 
-impl FirstPublication {
+/// Use the SAME held SQL snapshot/physical/transaction proof as the first
+/// executor, but copy the exact ordinary stage over its actual active byte
+/// identities. No schema or application mutation is rendered in this mode.
+fn render_existing_module(
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    options: &ConfigApplyOptions,
+    offset: Option<i64>,
+    layout: &layout::Layout,
+) -> Result<String> {
+    plan.require_source(source)?;
+    plan.require_context_binding(&existing_binding(options, layout, offset))?;
+    let output = plan.output();
+    ensure!(
+        !source.active.is_empty()
+            && !source.staged.is_empty()
+            && output.staged.is_empty()
+            && source.params == output.params
+            && source.published_schema == output.published_schema
+            && source.schema_storage == output.schema_storage
+            && plan.created_tables().is_empty()
+            && plan.initial_rows().is_empty(),
+        "ordinary existing module plan contains an unclassified structural/service change"
+    );
+    let mut sql = guarded_begin(source, options, offset, layout)?;
+    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
+    let staged_names = source
+        .staged
+        .iter()
+        .map(|row| row.name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    for row in &source.active {
+        if staged_names.contains(&row.name.to_lowercase())
+            || row.name.eq_ignore_ascii_case(configuration_rows::DELETED)
+        {
+            writeln!(
+                sql,
+                "DELETE FROM dbo.Config WHERE {} AND PartNo={};",
+                exact_name(&row.name),
+                row.part
+            )
+            .unwrap();
+        }
+    }
+    let filter = staged_filter(source);
+    writeln!(sql, "INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave{filter};\nDELETE FROM dbo.ConfigSave;").unwrap();
+    services(&mut sql, "Files", &source.files, &output.files)?;
+    assert_snapshot(&mut sql, output)?;
+    sql.push_str(&layout.guard_sql());
+    writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
+    finish(&mut sql, options.rehearse);
+    Ok(sql)
+}
+
+impl PortablePublication {
     pub(super) fn write_recovery(
         &self,
         options: &ConfigApplyOptions,
@@ -645,6 +820,7 @@ impl FirstPublication {
         };
         let keeps_blobs = !options.rehearse && options.recovery_blobs == RecoveryBlobs::Changed;
         let output = self.publication.output();
+        let active = changed_names(&self.source.active, &output.active);
         let params = changed_names(&self.source.params, &output.params);
         let files = changed_names(&self.source.files, &output.files);
         let preimages = if keeps_blobs {
@@ -663,13 +839,17 @@ impl FirstPublication {
                         .map(encode)
                         .collect()
                 };
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "config_save": self.source.staged.iter().map(encode).collect::<Result<Vec<_>>>()?,
                 "params": encode_changed(&self.source.params, &params)?,
                 "files": encode_changed(&self.source.files, &files)?,
                 "published_schema": (self.source.published_schema != output.published_schema).then(|| hex_lower(&self.source.published_schema)),
                 "schema_storage": self.source.schema_storage.iter().filter(|row| !output.schema_storage.contains(row)).map(|row| serde_json::json!({"id":row.id,"status":row.status,"current_schema":hex_lower(&row.current_schema),"new_generation_created":hex_lower(&row.new_generation_created),"new_generation_dropped":hex_lower(&row.new_generation_dropped)})).collect::<Vec<_>>()
             });
+            if self.mode == Mode::ExistingModule {
+                payload["active_config"] =
+                    serde_json::to_value(encode_changed(&self.source.active, &active)?)?;
+            }
             let bytes = serde_json::to_vec(&payload)?;
             write("changed-preimages.json", &bytes)?;
             Some(hex_lower(&Sha256::digest(&bytes)))
@@ -677,11 +857,22 @@ impl FirstPublication {
             None
         };
         let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
+        if self.mode == Mode::ExistingModule {
+            manifest["kind"] = serde_json::json!("sqlserver_portable_existing_module_preimage");
+            manifest["changed_active_config"] = serde_json::to_value(&active)?;
+        }
         if !self.publication.initial_rows().is_empty() {
             manifest["schema_version"] = serde_json::json!(2);
             manifest["initial_rows"] = serde_json::to_value(self.publication.initial_rows())?;
         }
-        write("README.txt",b"First-publication preimage evidence only. Transaction rollback leaves the database unchanged. An executable post-commit inverse is not emitted because generated table ownership must be proved independently. Retain an explicit SQL backup for post-commit recovery. This artifact intentionally excludes unchanged platform state.\n")?;
+        write(
+            "README.txt",
+            if self.mode == Mode::First {
+                b"First-publication preimage evidence only. Transaction rollback leaves the database unchanged. An executable post-commit inverse is not emitted because generated table ownership must be proved independently. Retain an explicit SQL backup for post-commit recovery. This artifact intentionally excludes unchanged platform state.\n".as_slice()
+            } else {
+                b"Portable existing-module preimage evidence. The held transaction verifies the full postimage; only an independently confirmed rollback establishes unchanged state. An executable post-commit inverse is not currently emitted. Retain an explicit SQL backup for post-commit recovery.\n".as_slice()
+            },
+        )?;
         write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
         Ok(())
     }
@@ -711,7 +902,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> (FirstPublication, ConfigApplyOptions, TestScratch) {
+    fn fixture() -> (PortablePublication, ConfigApplyOptions, TestScratch) {
         let dir = TestScratch::adopt(
             std::env::temp_dir().join(format!("ibcmd-first-sql-{}", uuid::Uuid::new_v4())),
         );
@@ -743,7 +934,8 @@ mod tests {
             &UnusedActivation,
         );
         (
-            FirstPublication {
+            PortablePublication {
+                mode: Mode::First,
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),
@@ -845,7 +1037,8 @@ mod tests {
                 &StoredTimestamp::SqlServer("4026-12-01T23:00:00".into()),
             )
             .unwrap();
-            let first = FirstPublication {
+            let first = PortablePublication {
+                mode: Mode::First,
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),

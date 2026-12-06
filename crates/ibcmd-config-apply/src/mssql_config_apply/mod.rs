@@ -965,7 +965,7 @@ pub struct ConfigApplyPlan {
     new: objects::NewObjects,
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
-    first: Option<first::FirstPublication>,
+    portable: Option<first::PortablePublication>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -1024,7 +1024,7 @@ pub fn plan_with_gate(
             new: objects::NewObjects::default(),
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
-            first: None,
+            portable: None,
         });
     }
     if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
@@ -1038,9 +1038,23 @@ pub fn plan_with_gate(
         options.expected_stage.is_none(),
         "created base no longer has an empty active configuration"
     );
-    // Registration of a build for initial publication only does not admit
-    // a nonempty active configuration into the existing-generation route.
-    options.platform_profile.require_config_apply_supported()?;
+    // Keep general existing-generation admission distinct from the exact,
+    // complete own ordinary-module planner. An initial-only build without
+    // that separately declared capability still fails the generic gate.
+    if let Err(generic) = options.platform_profile.require_config_apply_supported() {
+        if options
+            .platform_profile
+            .require_portable_existing_module_supported()
+            .is_err()
+        {
+            return Err(generic);
+        }
+        let mut plan = first::plan_existing_module(client, options, report, staged, &storage)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
     let replaced = read_row_metas(
         client,
         &format!(
@@ -1778,7 +1792,7 @@ pub fn plan_with_gate(
         new,
         registration,
         removals,
-        first: None,
+        portable: None,
     })
 }
 
@@ -1893,8 +1907,8 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    if let Some(first) = &plan.first {
-        first.write_recovery(options, &dir, &token)?;
+    if let Some(portable) = &plan.portable {
+        portable.write_recovery(options, &dir, &token)?;
     } else {
         recovery::write_recovery(
             client,
@@ -1941,8 +1955,8 @@ pub fn apply_with_gate(
         {
             return Err(typed);
         }
-        if plan.first.is_some() {
-            return Err(error.context("the first-publication transaction failed; verify rollback or commit before retrying"));
+        if plan.portable.is_some() {
+            return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
         }
         return Err(error.context("the config apply transaction failed; the database is unchanged"));
     }

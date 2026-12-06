@@ -785,7 +785,10 @@ fn exact_851529_existing_module_uses_complete_portable_transaction_not_generic_a
     );
     let plan = plan_with_gate(&mock(source.clone()), &options, &NeverGate)
         .expect("exact ordinary 1529 module stage should use the portable executor");
-    let script = plan.script.expect("verified ordinary-module transaction");
+    let script = plan
+        .script
+        .as_deref()
+        .expect("verified ordinary-module transaction");
     assert_eq!(
         script
             .matches("snapshot guard requires a transaction")
@@ -798,6 +801,48 @@ fn exact_851529_existing_module_uses_complete_portable_transaction_not_generic_a
     assert!(!script.contains("INSERT INTO dbo.Params ("));
     assert!(!script.contains("UPDATE dbo.SchemaStorage SET"));
     assert!(!script.contains("create table dbo._"));
+    let first_write = script.find("DELETE FROM dbo.Config WHERE").unwrap();
+    let registration_guard = script
+        .find("portable existing module has registration relations")
+        .unwrap();
+    assert!(registration_guard < first_write);
+    let post_registration = script
+        .find("portable existing module registration preimage changed")
+        .unwrap();
+    assert!(
+        first_write < post_registration
+            && post_registration < script.find("COMMIT TRANSACTION;").unwrap()
+    );
+    let scratch = crate::test_scratch::TestScratch::new("portable-existing-module-recovery");
+    let recovery = scratch.join("receipt");
+    plan.portable
+        .as_ref()
+        .unwrap()
+        .write_recovery(&options, &recovery, "ordinary-module")
+        .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(recovery.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["kind"],
+        "sqlserver_portable_existing_module_preimage"
+    );
+    assert!(
+        manifest["changed_active_config"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+    );
+    let preimages: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(recovery.join("changed-preimages.json")).unwrap())
+            .unwrap();
+    assert!(
+        preimages["active_config"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+    );
     for case in ["opaque", "metadata", "unclassified"] {
         let mut bad = source.clone();
         match case {

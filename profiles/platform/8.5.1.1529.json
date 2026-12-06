@@ -16,10 +16,12 @@
     "mssql.config-schema.sha256": "49ab07a8ddb8c87ae1bdc47b1b5342dc2341dbf99cc777ede57ad8ec539bc0a3"
   },
   "capabilities": {
-    "mssql.config.apply.initial": "supported"
+    "mssql.config.apply.initial": "supported",
+    "mssql.config.apply.existing-module.portable": "supported"
   },
   "evidence": [
     "openspec/changes/replace-native-configuration-operations/evidence/initial-mssql-851529-20261203.md",
+    "openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md",
     "tests/fixtures/external/v85_extension/v85_form/input.cfe",
     "tests/fixtures/external/extension_roots/values_v85/input.cfe",
     "_onecdec/make_v85_extension_fixtures.py",
