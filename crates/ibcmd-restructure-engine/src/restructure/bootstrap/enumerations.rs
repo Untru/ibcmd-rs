@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict,
     common::Header,
@@ -12,12 +12,15 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     brace::{Brace, NIL_UUID},
     configuration_service::inflate_complete_row,
-    descriptor::{InitialEnumValues, layout},
+    descriptor::{InitialEnumValues, layout, validate_initial_enumeration_header},
     service_cache::{ENUM_KIND, ENUM_VALUE_KIND},
 };
 
 use crate::restructure::caches::{
-    facts::ObjectFacts, plan::enum_type_slots, registry::initial_class,
+    facts::ObjectFacts,
+    plan::enum_type_slots,
+    registry::initial_class,
+    slots::{OwnerSlotRole, RecordMap, owner_record},
 };
 use crate::si::NewRecord;
 
@@ -31,6 +34,47 @@ pub(super) fn declared<'a>(
     row: &'a Brace,
     context: &ExportContext,
 ) -> Result<InitialEnumValues<'a>> {
+    // The XML reader projects counted prefixes and does not consume every
+    // reserved field. Initial publication must instead prove the measured
+    // raw owner state before projecting it to service facts.
+    let (record, _) = owner_record(row)?;
+    let inspection = RecordMap::inspect(ENUM_KIND, record)?;
+    let slot = |role| -> Result<&Brace> {
+        let fact = inspection
+            .shared_present_slots()
+            .find(|fact| fact.role() == role)
+            .with_context(|| format!("unbound enumeration owner slot {role:?}"))?;
+        let [value] = fact.actual() else {
+            bail!("unexpected enumeration owner slot width {role:?}");
+        };
+        Ok(value)
+    };
+    let Some([wrapper, header]) = slot(OwnerSlotRole::WrappedHeader)?.as_list() else {
+        bail!("unadmitted enumeration owner header wrapper");
+    };
+    ensure!(
+        wrapper.as_atom() == Some("0"),
+        "unadmitted enumeration owner header revision"
+    );
+    validate_initial_enumeration_header(header)?;
+
+    let Some([zero]) = slot(OwnerSlotRole::StandardAttributes)?.as_list() else {
+        bail!("initial enumeration standard attributes are not implemented");
+    };
+    ensure!(
+        zero.as_atom() == Some("0"),
+        "unadmitted enumeration standard attributes"
+    );
+    let Some([version, body]) = slot(OwnerSlotRole::Characteristics)?.as_list() else {
+        bail!("unadmitted enumeration characteristics envelope");
+    };
+    let Some([count]) = body.as_list() else {
+        bail!("initial enumeration characteristics are not implemented");
+    };
+    ensure!(
+        version.as_atom() == Some("0") && count.as_atom() == Some("0"),
+        "unadmitted enumeration characteristics state"
+    );
     layout(ENUM_KIND)
         .context("enumeration schema is absent")?
         .initial_enumeration_values(row, context.compat.since_8_5_1())
