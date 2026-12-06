@@ -7,6 +7,12 @@ use std::collections::BTreeMap;
 
 pub(crate) const PREFIX: &str = ".ibcmd-provenance/";
 pub(crate) const MANIFEST: &str = ".ibcmd-provenance/manifest.json";
+
+pub(crate) fn affects_snapshot(path: &str) -> bool {
+    // Dictionary lookup order is an EDT project setting, outside Designer source.
+    path != crate::TRANSLATION_STORAGES_PATH && !path.starts_with(PREFIX)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -118,7 +124,7 @@ pub(crate) fn restore(
     let generated = project
         .entries()
         .iter()
-        .filter(|e| !e.path().as_str().starts_with(PREFIX))
+        .filter(|e| affects_snapshot(e.path().as_str()))
         .map(|e| (e.path().as_str().to_string(), digest(e.bytes())))
         .collect::<BTreeMap<_, _>>();
     if generated != manifest.generated || semantic_digest(config)? != manifest.semantics {

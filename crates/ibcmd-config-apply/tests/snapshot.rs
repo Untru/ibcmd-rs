@@ -187,3 +187,41 @@ fn identical_corrupt_schema_copies_and_duplicate_schema_ids_are_rejected() {
     assert!(s.validate().is_err());
     assert!(s.fingerprint().is_err());
 }
+
+#[test]
+fn mssql_guard_compares_each_complete_physical_row_set_in_both_directions() {
+    // A count and only actual-minus-expected cannot establish equality if
+    // a damaged physical table contains a duplicate in place of a missing
+    // expected row. Prove that every bound projection is compared both ways.
+    let mut s = snapshot();
+    s.active.push(row("active", b"a"));
+    s.params.push(row("param", b"p"));
+    s.files.push(row("file", b"f"));
+    for rows in [&mut s.active, &mut s.staged, &mut s.params, &mut s.files] {
+        for row in rows {
+            row.creation = StoredTimestamp::SqlServer("4026-12-01T01:02:03".into());
+            row.modified = StoredTimestamp::SqlServer("4026-12-01T04:05:06".into());
+        }
+    }
+    let sql = ibcmd_config_apply::snapshot::mssql::guard_sql(&s).unwrap();
+    for (table, count) in [
+        ("Config", 1),
+        ("ConfigSave", 4),
+        ("Params", 1),
+        ("Files", 1),
+    ] {
+        let expected = format!("#ibcmd817_snapshot_{table}");
+        let actual = format!(
+            "SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}"
+        );
+        assert!(sql.contains(&format!("FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK)")));
+        assert!(sql.contains(&format!(
+            "(SELECT COUNT_BIG(*) FROM dbo.{table}) <> {count}"
+        )));
+        assert!(sql.contains(&format!("{actual} EXCEPT SELECT * FROM {expected}")));
+        assert!(
+            sql.contains(&format!("SELECT * FROM {expected} EXCEPT {actual}")),
+            "{table} is missing expected-minus-actual comparison"
+        );
+    }
+}

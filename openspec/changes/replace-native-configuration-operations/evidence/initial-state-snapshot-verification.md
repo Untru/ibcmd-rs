@@ -79,3 +79,16 @@ add preconditions for every additional table or extension/CAS input it uses.
 - Strict OpenSpec validation passed with the pinned 1.6.0 tool.
 - Required merge checks remain intact; full final CI and independent review
   are still required after integrating the planners/executors.
+
+## Snapshot-only extraction guard
+
+The later extraction from `c29c4252b` retains the physical snapshot API,
+the independent historical oracle above, and the decision not to admit
+configuration publication. The SQL guard also compares the same complete
+physical projection in both directions. Its count, exact key/header and
+payload digest, and transaction lock checks are unchanged; bidirectional
+comparison closes the missing-row case even on a damaged table lacking
+its expected key uniqueness. A synthetic regression first failed with
+`Config is missing expected-minus-actual comparison` before the guard was
+corrected, then checks all four configuration/service tables.
+No live SQL or native execution is part of this extraction's regression.

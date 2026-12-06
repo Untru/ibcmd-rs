@@ -9,6 +9,8 @@
 //! --object` (the selective one), byte for byte.
 
 mod common;
+#[path = "common/translation_preview_fixture.rs"]
+mod translation_preview_fixture;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +21,107 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ibcmd-rs");
+
+#[test]
+fn translation_preview_uses_the_same_fixture_decisions_as_the_cli() {
+    let corpus = Corpus::new("translation-preview");
+    translation_preview_fixture::prepare(&corpus.root, &corpus.settings);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::INTERFACE);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let profiles = server.ok("translation/list", json!({}));
+    assert_eq!(profiles["profiles"][0]["id"], "test");
+    assert_eq!(profiles["profiles"][0]["targetLanguages"], json!(["ro"]));
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    let forbidden = server.error(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro","path":"outside"}),
+    );
+    assert_eq!(forbidden, ibcmd_rs::server::rpc::codes::INVALID_PARAMS);
+    translation_preview_fixture::set_designer_language_code(&corpus.root, "de");
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED,
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn translation_model_preview_matches_the_edt_cli() {
+    let corpus = Corpus::new("translation-preview-model");
+    translation_preview_fixture::prepare_model(&corpus.root, &corpus.settings);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::MODEL);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let profiles = server.ok("translation/list", json!({}));
+    assert_eq!(profiles["profiles"][0]["mode"], "model");
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"en"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn translation_preview_uses_the_configured_edt_base() {
+    let corpus = Corpus::new("translation-preview-bound");
+    translation_preview_fixture::prepare_bound(&corpus.root, &corpus.settings);
+    let expected = translation_preview_fixture::expected_bound(&corpus.root);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    assert_eq!(
+        report["sourceRoots"]["LocalOwner"],
+        json!(corpus.root.join("source"))
+    );
+    assert_eq!(
+        report["sourceRoots"]["BaseOwner"],
+        json!(corpus.root.join("base"))
+    );
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>WrongBase</name></projectDescription>",
+    )
+    .unwrap();
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>PortableBase</name></projectDescription>",
+    )
+    .unwrap();
+    translation_preview_fixture::set_bound_source_extension(&corpus.root, false);
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
 
 /// (infobase id, fixture): a configuration with `Ext` bodies of its own,
 /// a language and two common forms; constants, defined types, an exchange
@@ -142,8 +245,29 @@ struct Server {
 
 impl Server {
     fn start(corpus: &Corpus) -> Self {
-        let mut child = Command::new(BIN)
-            .args(["serve", "--stdio"])
+        let mut command = Command::new(BIN);
+        command.args(["serve", "--stdio"]);
+        Self::spawn(corpus, command)
+    }
+
+    fn agent(corpus: &Corpus, source: &Path, target: &Path) -> Self {
+        Self::agent_with_id(corpus, source, target, "demo")
+    }
+
+    fn agent_with_id(corpus: &Corpus, source: &Path, target: &Path, database: &str) -> Self {
+        let mut command = Command::new(BIN);
+        command
+            .args(["agent", "--stdio", "--settings"])
+            .arg(&corpus.settings)
+            .args(["--database", database, "--source-root"])
+            .arg(source)
+            .arg("--export-root")
+            .arg(target);
+        Self::spawn(corpus, command)
+    }
+
+    fn spawn(corpus: &Corpus, mut command: Command) -> Self {
+        let mut child = command
             .current_dir(&corpus.root)
             .env("IBCMD_RS_CONFIG", &corpus.settings)
             .env_remove("IBCMD_RS_PLATFORM")
@@ -156,7 +280,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("start ibcmd-rs serve");
+            .expect("start ibcmd-rs session");
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -264,6 +388,289 @@ impl Server {
         drop(self.stdin.take());
         self.child.wait().unwrap().code().unwrap()
     }
+}
+
+#[test]
+fn agent_persistent_operations_are_bound_and_match_the_cli() {
+    use ibcmd_rs::server::rpc::codes;
+    use std::time::Instant;
+    let corpus = Corpus::new("agent-bound");
+    let (source, expected) = corpus.reference("demo");
+    let target = corpus.root.join("agent-export");
+    fs::create_dir(&target).unwrap();
+    let mut server = Server::agent(&corpus, &source, &target);
+    assert_eq!(
+        server.error("initialize", json!({"protocolVersion":"1.5"})),
+        codes::INCOMPATIBLE_PROTOCOL
+    );
+    assert_eq!(
+        server.error(
+            "initialize",
+            json!({"protocolVersion":"1.0","settingsFile":"other.toml"})
+        ),
+        codes::INVALID_PARAMS
+    );
+    let initialized = server.ok("initialize", json!({"protocolVersion":"1.0"}));
+    assert_eq!(initialized["infobase"], "demo");
+    assert_eq!(initialized["databaseWriteEnabled"], false);
+    let list = server.ok("infobases/list", json!({}));
+    assert_eq!(list["infobases"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        server.error("infobases/connect", json!({"database":"other"})),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        server.error("tree/children", json!({"infobase":"other"})),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        server.error("objects/status", json!({"sourceDir":"outside"})),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        server.error(
+            "objects/export",
+            json!({"objects":["Configuration"],"targetDir":"outside"})
+        ),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        server.error(
+            "objects/import",
+            json!({"objects":["Configuration"],"confirm":true})
+        ),
+        codes::CONFIRMATION_REQUIRED
+    );
+    assert_eq!(
+        server.error("config/apply/prepare", json!({})),
+        codes::NOT_SUPPORTED_OFFLINE
+    );
+    assert_eq!(
+        server.error("command/execute", json!({})),
+        codes::METHOD_NOT_FOUND
+    );
+    let start = Instant::now();
+    let cold = server.ok("tree/children", json!({}));
+    let cold_elapsed = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..5 {
+        assert_eq!(server.ok("tree/children", json!({})), cold);
+    }
+    let warm_elapsed = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..5 {
+        let mut fresh = Server::agent(&corpus, &source, &target);
+        fresh.ok("initialize", json!({"protocolVersion":"1.0"}));
+        assert_eq!(fresh.ok("tree/children", json!({})), cold);
+        fresh.ok("shutdown", json!({}));
+        assert_eq!(fresh.finish(true), 0);
+    }
+    let fresh_elapsed = start.elapsed();
+    eprintln!(
+        "agent first tree: {cold_elapsed:?}; five repeated trees: {warm_elapsed:?}; five fresh sessions: {fresh_elapsed:?}"
+    );
+    let status = server.ok("objects/status", json!({"objects":["Configuration"]}));
+    assert!(status["objects"].is_array());
+    let result = server.ok("objects/export", json!({"objects":["Configuration"]}));
+    assert_eq!(result["objects"].as_array().unwrap().len(), 1);
+    let actual = fs::read(target.join("Configuration.xml")).unwrap();
+    assert_eq!(actual, expected["Configuration.xml"]);
+    let read = server.ok("source/read", json!({"path":"Configuration.xml"}));
+    assert_eq!(content(&read), expected["Configuration.xml"]);
+    assert_eq!(
+        server.error("source/read", json!({"path":"../ibcmd-rs.toml"})),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        server.error(
+            "objects/status",
+            json!({"objects":["Catalog.Invalid/Name"]})
+        ),
+        codes::INVALID_PARAMS
+    );
+    // Two independent plans can follow direct exports without clearing the
+    // bound root or overwriting earlier results.
+    let first = server.ok("objects/exportPlan", json!({"objects":["Configuration"]}));
+    let second = server.ok("objects/exportPlan", json!({"objects":["Configuration"]}));
+    let a = PathBuf::from(first["stagingDir"].as_str().unwrap());
+    let b = PathBuf::from(second["stagingDir"].as_str().unwrap());
+    let canonical_target = fs::canonicalize(&target).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a.parent().unwrap(), canonical_target);
+    assert_eq!(b.parent().unwrap(), canonical_target);
+    assert_eq!(common::files(&a), common::files(&b));
+    assert_eq!(
+        fs::read(a.join("Configuration.xml")).unwrap(),
+        expected["Configuration.xml"]
+    );
+    fs::remove_dir_all(a).unwrap();
+    fs::remove_dir_all(b).unwrap();
+    let groups = server.ok("tree/children", json!({"node":"Configuration"}));
+    let group = groups["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["nodeType"] == "group" && node["hasChildren"] == true)
+        .unwrap();
+    let group_plan = server.ok("objects/exportPlan", json!({"objects":[group["id"]]}));
+    assert!(!group_plan["objects"].as_array().unwrap().is_empty());
+    let group_stage = PathBuf::from(group_plan["stagingDir"].as_str().unwrap());
+    assert_eq!(group_stage.parent().unwrap(), canonical_target);
+    fs::remove_dir_all(group_stage).unwrap();
+    let before = fs::read_dir(&target).unwrap().count();
+    assert!(
+        server
+            .call(
+                "objects/exportPlan",
+                json!({"objects":["Catalog.MissingAgentFixtureObject"]})
+            )
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), before);
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn agent_sql_policy_rejects_unapproved_requests_before_database_access() {
+    use ibcmd_rs::server::rpc::codes;
+    let corpus = Corpus::new("agent-sql-admission");
+    let source = corpus.root.join("src");
+    let target = corpus.root.join("export");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    for write in [false, true] {
+        fs::write(&corpus.settings,format!("[[database]]\nserver='sql01'\nname='demo'\nplatform='8.3.27'\nagent-write={write}\n[[database]]\nserver='sql02'\nname='other'\nplatform='8.3.27'\n")).unwrap();
+        let mut server = Server::agent_with_id(&corpus, &source, &target, "sql01/demo");
+        assert_eq!(
+            server.ok("initialize", json!({"protocolVersion":"1.0"}))["databaseWriteEnabled"],
+            write
+        );
+        assert_eq!(
+            server.error("infobases/connect", json!({"infobase":"sql02/other"})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            server.error("infobases/connect", json!({"password":"not accepted"})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            server.error(
+                "objects/import",
+                json!({"objects":["Configuration"],"verify":false,"confirm":true})
+            ),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            server.error("config/apply", json!({"mode":"exclusive"})),
+            codes::CONFIRMATION_REQUIRED
+        );
+        assert_eq!(
+            server.error("config/apply", json!({"mode":"exclusive","confirm":true})),
+            if write {
+                codes::INVALID_PARAMS
+            } else {
+                codes::CONFIRMATION_REQUIRED
+            }
+        );
+        assert_eq!(
+            server.ok("infobases/list", json!({}))["infobases"][0]["connected"],
+            false
+        );
+        server.ok("shutdown", json!({}));
+        assert_eq!(server.finish(true), 0);
+    }
+}
+
+#[test]
+fn agent_rejects_overlapping_roots_at_launch() {
+    let corpus = Corpus::new("agent-overlap");
+    let (source, _) = corpus.reference("demo");
+    let target = source.join("nested-output");
+    fs::create_dir(&target).unwrap();
+    let result = Command::new(BIN)
+        .args(["agent", "--stdio", "--settings"])
+        .arg(&corpus.settings)
+        .args(["--database", "demo", "--source-root"])
+        .arg(&source)
+        .arg("--export-root")
+        .arg(&target)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("agent roots must be disjoint"));
+    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+}
+
+#[test]
+fn agent_refuses_hard_link_in_export_tree() {
+    let corpus = Corpus::new("agent-hard-link");
+    let (source, _) = corpus.reference("demo");
+    let target = corpus.root.join("export");
+    fs::create_dir(&target).unwrap();
+    let marker = corpus.root.join("marker");
+    fs::write(&marker, b"marker").unwrap();
+    fs::hard_link(&marker, target.join("marker")).unwrap();
+    let mut server = Server::agent(&corpus, &source, &target);
+    server.ok("initialize", json!({"protocolVersion":"1.0"}));
+    assert_eq!(
+        server.error("objects/export", json!({"objects":["Configuration"]})),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"marker");
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn agent_cancels_queued_request_without_interrupting_session() {
+    let corpus = Corpus::new("agent-cancel");
+    let (source, _) = corpus.reference("demo");
+    let target = corpus.root.join("export");
+    fs::create_dir(&target).unwrap();
+    let mut server = Server::agent(&corpus, &source, &target);
+    server.ok("initialize", json!({"protocolVersion":"1.0"}));
+    let mut frames = Server::frame(
+        &json!({"jsonrpc":"2.0","id":100,"method":"objects/export","params":{"objects":["Configuration"]}}),
+    );
+    frames.extend(Server::frame(
+        &json!({"jsonrpc":"2.0","id":101,"method":"tree/children","params":{}}),
+    ));
+    frames.extend(Server::frame(
+        &json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":101}}),
+    ));
+    server.write_raw(&frames);
+    assert!(server.response(&json!(100)).get("result").is_some());
+    assert_eq!(
+        server.response(&json!(101))["error"]["code"],
+        ibcmd_rs::server::rpc::codes::REQUEST_CANCELLED
+    );
+    assert!(server.ok("tree/children", json!({}))["nodes"].is_array());
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_refuses_links_in_bound_export_tree() {
+    let corpus = Corpus::new("agent-link");
+    let (source, _) = corpus.reference("demo");
+    let target = corpus.root.join("agent-export");
+    fs::create_dir(&target).unwrap();
+    let outside = corpus.root.join("outside.xml");
+    fs::write(&outside, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, target.join("Configuration.xml")).unwrap();
+    let mut server = Server::agent(&corpus, &source, &target);
+    server.ok("initialize", json!({"protocolVersion":"1.0"}));
+    assert_eq!(
+        server.error("objects/export", json!({"objects":["Configuration"]})),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
 }
 
 /// Every object node of the tree, depth first: (full name, descriptor path).
@@ -1026,6 +1433,79 @@ fn file_import_corpus(tag: &str) -> (Corpus, PathBuf, PathBuf) {
     bytes.extend(b"\r\n// RPC selected edit\r\n");
     fs::write(module, bytes).unwrap();
     (corpus, db, tree)
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_file_import_respects_opt_in_and_confirmation() {
+    let (corpus, db, tree) = file_import_corpus("agent-file-import");
+    let target = corpus.root.join("agent-export");
+    fs::create_dir(&target).unwrap();
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let mut readonly = Server::agent(&corpus, &tree, &target);
+    assert_eq!(
+        readonly.ok("initialize", json!({"protocolVersion":"1.0"}))["databaseWriteEnabled"],
+        false
+    );
+    assert_eq!(
+        readonly.error(
+            "objects/import/prepare",
+            json!({"objects":["CommonModule.ФайловаяБазаПроверка"]})
+        ),
+        -32015
+    );
+    readonly.ok("shutdown", json!({}));
+    assert_eq!(readonly.finish(true), 0);
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    fs::write(
+        &corpus.settings,
+        "[[database]]\nname='demo'\nplatform='8.5.1'\ndb-path='file-db'\nagent-write=true\n",
+    )
+    .unwrap();
+    let mut server = Server::agent(&corpus, &tree, &target);
+    assert_eq!(
+        server.ok("initialize", json!({"protocolVersion":"1.0"}))["databaseWriteEnabled"],
+        true
+    );
+    let prepared = server.ok(
+        "objects/import/prepare",
+        json!({"objects":["CommonModule.ФайловаяБазаПроверка"]}),
+    );
+    assert_eq!(prepared["preflight"]["ready"], true);
+    assert_eq!(
+        server.error("objects/import", json!({"plan":prepared["plan"]})),
+        -32015
+    );
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    let published = server.ok(
+        "objects/import",
+        json!({"plan":prepared["plan"],"confirm":true}),
+    );
+    assert_eq!(published["report"]["backend"], "file-db-partial-configsave");
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+    assert_eq!(
+        server.error(
+            "objects/import",
+            json!({"plan":prepared["plan"],"confirm":true})
+        ),
+        -32602
+    );
+    assert_eq!(server.error("config/apply/prepare", json!({})), -32013);
+    assert_eq!(
+        server.error("config/apply", json!({"mode":"exclusive","confirm":true})),
+        -32013
+    );
+    assert_eq!(
+        server.ok("infobases/list", json!({}))["infobases"][0]["connected"],
+        false
+    );
+    assert!(server.ok("tree/children", json!({}))["nodes"].is_array());
+    assert_eq!(
+        server.ok("infobases/list", json!({}))["infobases"][0]["connected"],
+        true
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
 }
 #[cfg(unix)]
 #[test]

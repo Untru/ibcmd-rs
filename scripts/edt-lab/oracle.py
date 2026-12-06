@@ -21,6 +21,10 @@ import time
 import xml.etree.ElementTree as ET
 
 
+# Runtime targets exercised by the installed-EDT lab.
+RUNTIME_BY_XML = {"2.20": "8.3.27", "2.21": "8.5.1"}
+
+
 class OracleError(RuntimeError):
     pass
 
@@ -1670,8 +1674,8 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("mode", choices=("prepare", "validate", "control", "accept"))
     result.add_argument("--native", type=Path, required=True)
-    result.add_argument("--source-version", choices=("2.20", "2.21"), required=True)
-    result.add_argument("--runtime", choices=("8.3.27", "8.5.1"), required=True)
+    result.add_argument("--source-version", choices=tuple(RUNTIME_BY_XML), required=True)
+    result.add_argument("--runtime", choices=tuple(RUNTIME_BY_XML.values()), required=True)
     result.add_argument("--native-tool-version", required=True)
     result.add_argument("--edt-exe", type=Path, required=True)
     result.add_argument("--edt-version", required=True)
@@ -1713,7 +1717,7 @@ def main() -> int:
             raise OracleError("Warm passes require validate/accept and either 0 or >=2")
         if args.native_reference_mode != "standard" and args.mode != "accept":
             raise OracleError("Experimental native-reference mode requires accept")
-        expected = {"2.20": "8.3.27", "2.21": "8.5.1"}[args.source_version]
+        expected = RUNTIME_BY_XML[args.source_version]
         if expected != args.runtime:
             raise OracleError("Explicit XML profile and runtime disagree")
         args.run.mkdir(parents=True, exist_ok=False)

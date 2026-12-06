@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:DataProcessor xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-0000000000f0" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000f0">
+  <producedTypes>
+    <objectType typeId="a1000000-0000-4000-8000-000000001e00" valueTypeId="a1000000-0000-4000-8000-000000001e01"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000001e02" valueTypeId="a1000000-0000-4000-8000-000000001e03"/>
+  </producedTypes>
+  <name>ProbeProcessor</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:DataProcessorExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+  </extension>
+  <attributes uuid="d1000000-0000-4000-8000-0000000000f1" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000f1">
+    <name>Ready</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>Boolean</type></types></typeExtension>
+  </extension>
+  </attributes>
+  <commands uuid="d1000000-0000-4000-8000-0000000000f2" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000f2">
+    <name>ProbeWarehouseAction</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicCommandExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <group>Checked</group>
+      <commandParameterTypeExtension/>
+      <commandModule>Extended</commandModule>
+    </extension>
+    <group>NavigationPanelOrdinary</group>
+  </commands>
+</mdclass:DataProcessor>

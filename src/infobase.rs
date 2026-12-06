@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::ValueEnum;
 use ibcmd_core::version::{PlatformBuild, XmlDialect};
 use serde::Serialize;
 use serde_json::Value;
@@ -769,7 +770,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
-        let prepared = crate::conversion::prepare_edt_import_stage(&args.source_dir, profile)?;
+        let prepared = crate::conversion::prepare_edt_main_import_stage(&args.source_dir, profile)?;
         let mut effective = args.clone();
         effective.source_dir = prepared.stage_root().to_path_buf();
         effective.source_version = effective.source_version.or(Some(prepared.source_version));
@@ -806,6 +807,21 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
             args.source_dir.display()
         );
     }
+    if !args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::BaseFree) {
+        bail!("частичная загрузка файлов не собирает конфигурацию с нуля: --base-free не применим");
+    }
+    let configuration_uuid =
+        if args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::Auto) {
+            Some(tree_configuration_uuid(&stage_args.source_root)?)
+        } else {
+            None
+        };
+    let prepared = crate::mssql::prepare_source_import(
+        &stage_args,
+        args.trust_server_certificate,
+        configuration_uuid.as_deref(),
+    )?;
+    let target = prepared.target();
     let (base_free, reason, target_config_rows) = match args.stage_mode {
         // A partial import patches the rows of the objects it names; a
         // sparse directory has no Configuration.xml to compare the target by.
@@ -824,8 +840,9 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string(), -1),
         InfobaseImportStageMode::Patch => (false, "asked for".to_string(), -1),
         InfobaseImportStageMode::Auto => {
-            let configuration = tree_configuration_uuid(&stage_args.source_root)?;
-            let target = crate::mssql::import_target_state(&stage_args, &configuration)?;
+            let configuration = configuration_uuid
+                .as_deref()
+                .expect("auto mode has a configuration UUID");
             let base_free = !target.holds_configuration;
             let reason = if target.config_rows == 0 {
                 "the target's Config is empty".to_string()
@@ -848,7 +865,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     // takes the target's own rows; a compiled one can carry a slip of the
     // compiler): the guard checks every stage unless asked not to.
     stage_args.verify = !matches!(args.verify, InfobaseImportVerify::Off);
-    let report = crate::mssql::stage_source_objects(&stage_args)?;
+    let report = crate::mssql::stage_prepared_source_import(&stage_args, prepared)?;
 
     Ok(finish_report(InfobaseConfigImportReport {
         operation: "infobase config import",
@@ -1273,15 +1290,21 @@ fn settle_platform(
             Ok(())
         }
         PlatformNeed::Import { source_dir } => {
+            // A prior operation's exact build must not leak into an import
+            // selected only by its XML dialect or by default settings.
+            crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                return crate::settings::commands::check_tree(
-                    platform,
-                    &source_root,
-                    &config.db_name,
-                );
+                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                crate::platform::note_export_platform(platform);
+                return Ok(());
             }
             if config.xml_version_given {
+                if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
+                    crate::platform::note_export_platform(crate::platform::parse(
+                        &build.to_string(),
+                    )?);
+                }
                 return Ok(());
             }
             let source_root = absolute_path(source_dir)?;
@@ -1302,6 +1325,9 @@ fn settle_platform(
                     &source_root,
                     &config.db_name,
                 )?;
+                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::platform::note_export_platform(resolved.value);
+                }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
             }
@@ -1386,10 +1412,19 @@ fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> 
     let Some(value) = value else {
         return Ok(None);
     };
-    if let Some(selector) = parse_legacy_source_selector(&value) {
+    let value = value.trim();
+    if let Ok(selector) = InfobaseConfigSourceVersion::from_str(value, true) {
         return Ok(Some(selector.version_axes().xml_dialect().clone()));
     }
-    XmlDialect::parse(value.trim())
+    // Older settings also used exact build names as XML selectors.
+    if value.starts_with("8.") && value.split('.').count() == 4 {
+        let platform = crate::platform::parse(value)
+            .with_context(|| format!("platform-shaped XML selector `{value}` in settings"))?;
+        return Ok(Some(
+            platform.xml_version().version_axes().xml_dialect().clone(),
+        ));
+    }
+    XmlDialect::parse(value)
         .map(Some)
         .map_err(|error| anyhow!("invalid XML dialect `{value}` in settings: {error}"))
 }
@@ -1420,17 +1455,6 @@ pub(crate) fn settings_string_at(settings: &Option<Value>, path: &[&str]) -> Opt
 fn parse_format(value: &str) -> Option<InfobaseConfigFormat> {
     match value.trim().to_ascii_lowercase().as_str() {
         "xml" | "ibcmd-xml" | "source-tree" => Some(InfobaseConfigFormat::Xml),
-        _ => None,
-    }
-}
-
-fn parse_legacy_source_selector(value: &str) -> Option<InfobaseConfigSourceVersion> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "2.20" | "20" | "8.3" | "8.3.27" => Some(InfobaseConfigSourceVersion::V2_20),
-        "2.21" | "21" | "8.5" | "8.5.1" => Some(InfobaseConfigSourceVersion::V2_21),
-        _ if normalized.starts_with("8.3.27.") => Some(InfobaseConfigSourceVersion::V2_20),
-        _ if normalized.starts_with("8.5.1.") => Some(InfobaseConfigSourceVersion::V2_21),
         _ => None,
     }
 }
@@ -1620,6 +1644,20 @@ mod tests {
             settings_value(&settings, "dbms-base"),
             Some("servicedesk".to_string())
         );
+    }
+
+    #[test]
+    fn exact_build_xml_selectors_require_a_known_dialect() {
+        for (build, xml) in [("8.3.27.2342", "2.20"), ("8.5.1.1150", "2.21")] {
+            let settings = Some(serde_json::json!({ "source-version": build }));
+            let adapter = resolve_legacy_adapter(&settings, None).unwrap();
+            assert_eq!(adapter.xml_dialect().to_string(), xml);
+            assert_eq!(adapter.version_axes().platform_build(), None);
+        }
+        for build in ["8.3.27.9999", "8.5.1.unknown", "8.3.24.1819"] {
+            let settings = Some(serde_json::json!({ "source-version": build }));
+            assert!(resolve_legacy_adapter(&settings, None).is_err(), "{build}");
+        }
     }
 
     #[test]

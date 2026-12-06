@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-0000000000dc" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000dc">
+  <producedTypes>
+    <objectType typeId="a1000000-0000-4000-8000-000000001b80" valueTypeId="a1000000-0000-4000-8000-000000001b81"/>
+    <refType typeId="a1000000-0000-4000-8000-000000001b82" valueTypeId="a1000000-0000-4000-8000-000000001b83"/>
+    <selectionType typeId="a1000000-0000-4000-8000-000000001b84" valueTypeId="a1000000-0000-4000-8000-000000001b85"/>
+    <listType typeId="a1000000-0000-4000-8000-000000001b86" valueTypeId="a1000000-0000-4000-8000-000000001b87"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000001b88" valueTypeId="a1000000-0000-4000-8000-000000001b89"/>
+  </producedTypes>
+  <name>ProbeCatalog</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:CatalogExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <managerModule>Extended</managerModule>
+    <defaultListForm>Extended</defaultListForm>
+    <hierarchical>Checked</hierarchical>
+    <hierarchyType>Checked</hierarchyType>
+    <codeLength>Checked</codeLength>
+    <codeType>Checked</codeType>
+    <codeAllowedLength>Checked</codeAllowedLength>
+    <predefined>Extended</predefined>
+  </extension>
+  <hierarchical>true</hierarchical>
+  <codeLength>8</codeLength>
+  <codeType>String</codeType>
+  <predefined>
+    <items id="a1000000-0000-4000-8000-000000001b8a">
+      <name>ProbeGroup</name>
+      <description>Probe folder</description>
+      <extension xsi:type="mdclassExtension:PredefinedItemExtension"><state>AdoptedCheck</state></extension>
+      <code xsi:type="core:StringValue"><value>00000011</value></code>
+      <isFolder>true</isFolder>
+      <content id="a1000000-0000-4000-8000-000000001b8b">
+        <name>ProbeMember</name>
+        <code xsi:type="core:StringValue"><value>00000012</value></code>
+      </content>
+    </items>
+  </predefined>
+  <attributes uuid="d1000000-0000-4000-8000-0000000000dd" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000dd">
+    <name>Ready</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>Boolean</type></types></typeExtension>
+  </extension>
+  </attributes>
+</mdclass:Catalog>

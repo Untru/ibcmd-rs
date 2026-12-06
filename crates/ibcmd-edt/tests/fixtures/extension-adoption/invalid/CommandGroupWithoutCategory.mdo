@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:CommandGroup xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="55555555-5555-4555-8555-555555555554" extendedConfigurationObject="66666666-6666-4666-8666-666666666664">
+  <name>AdoptedGroup</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:CommandGroupExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <category>Checked</category>
+  </extension>
+</mdclass:CommandGroup>

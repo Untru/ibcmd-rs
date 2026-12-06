@@ -227,20 +227,32 @@ fn part_order(tag: &str) -> u8 {
 
 /// The type entries of an attribute: a primitive type, a value storage, a uuid, a reference type of the
 /// configuration (`R` with the table) or a composite type (`E`, the primitive parts in the fixed order
-/// `L N T S B`, and one untyped `R` when a reference is among them).
+/// `L N T S B`, and an `R` for its reference types).
 pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntry>> {
-    let items = member
-        .pattern
-        .as_list()
-        .with_context(|| format!("attribute {} has no pattern", member.name))?;
+    pattern_types(&member.pattern, refs).with_context(|| {
+        format!(
+            "attribute {} is not covered by the entry builder",
+            member.name
+        )
+    })
+}
+
+pub(super) fn pattern_types(pattern: &Brace, refs: &RefTables) -> Result<Vec<TypeEntry>> {
+    let items = pattern.as_list().context("attribute has no type pattern")?;
+    if items.first().and_then(Brace::as_str) != Some("Pattern") || items.len() < 2 {
+        bail!("attribute has no type pattern items");
+    }
     let items = refs.expand(&items[1..], 0)?;
     let items = items.as_slice();
-    let reference = |item: &Brace| -> Option<String> {
+    if items.is_empty() {
+        bail!("attribute has no resolved type pattern items");
+    }
+    let reference = |item: &Brace| -> Option<&str> {
         let fields = item.as_list()?;
         if fields.first().and_then(Brace::as_str) != Some("#") {
             return None;
         }
-        refs.get(fields.get(1)?.as_atom()?).map(str::to_owned)
+        refs.get(fields.get(1)?.as_atom()?)
     };
     let single = |item: &Brace| -> Result<Vec<TypeEntry>> {
         let pattern = Brace::List(vec![Brace::str("Pattern"), item.clone()]);
@@ -248,35 +260,26 @@ pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntr
     };
     if let [item] = items {
         if let Some(table) = reference(item) {
-            return Ok(one("R", 0, 0, &table, 3));
+            return Ok(one("R", 0, 0, table, 3));
         }
-        return single(item).with_context(|| {
-            format!(
-                "attribute {} is not covered by the entry builder",
-                member.name
-            )
-        });
+        return single(item);
     }
     let mut parts: Vec<TypeEntry> = Vec::new();
-    let mut references = false;
+    let mut references = std::collections::BTreeSet::new();
     for item in items {
-        if reference(item).is_some() {
-            references = true;
+        if let Some(table) = reference(item) {
+            references.insert(table);
             continue;
         }
-        let mut entries = single(item).with_context(|| {
-            format!(
-                "attribute {} is not covered by the entry builder",
-                member.name
-            )
-        })?;
-        parts.append(&mut entries);
+        parts.extend(single(item)?);
     }
     parts.sort_by_key(|part| part_order(&part.tag));
     let mut out = vec![TypeEntry::new("E", 0, 0, "", 0)];
     out.append(&mut parts);
-    if references {
-        out.push(TypeEntry::new("R", 0, 0, "", 4));
+    match (references.len(), references.first()) {
+        (1, Some(table)) => out.push(TypeEntry::new("R", 0, 0, table, 3)),
+        (2.., _) => out.push(TypeEntry::new("R", 0, 0, "", 4)),
+        _ => {}
     }
     Ok(out)
 }
@@ -672,4 +675,31 @@ pub fn subtable(
         Brace::num(0),
         Brace::num(0),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_composite_with_one_reference_keeps_its_typed_column() {
+        let refs = RefTables::default()
+            .with_table("a", "a_type", "Reference33")
+            .with_table("b", "b_type", "Enum51");
+        let pattern = |text: &[u8]| crate::metadata_model::brace::parse_row(text).unwrap();
+        let one = pattern(br##"{"Pattern",{"#",a_type},{"S",15,1},{"N",10,2}}"##);
+        let types = pattern_types(&one, &refs).unwrap();
+        assert_eq!(
+            types,
+            vec![
+                TypeEntry::new("E", 0, 0, "", 0),
+                TypeEntry::new("N", 10, 2, "", 0),
+                TypeEntry::new("S", 0x8000_000f, 0, "", 0),
+                TypeEntry::new("R", 0, 0, "Reference33", 3),
+            ]
+        );
+        let two = pattern(br##"{"Pattern",{"#",a_type},{"#",b_type},{"N",10,2}}"##);
+        let types = pattern_types(&two, &refs).unwrap();
+        assert_eq!(types.last(), Some(&TypeEntry::new("R", 0, 0, "", 4)));
+    }
 }

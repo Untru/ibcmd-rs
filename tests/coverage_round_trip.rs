@@ -29,7 +29,7 @@
 //! reported, not failed, so that it can leave the list.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -42,7 +42,13 @@ use std::{
 
 use serde_json::Value;
 
-use crate::coverage_corpus::{TempDirectory, Verdict, compare, coverage_sets, read_tree};
+#[path = "common/coverage_compare.rs"]
+mod coverage_compare;
+
+use coverage_compare::{
+    TempDirectory, Verdict, cf_export, cf_export_with_base, compare, coverage_sets, decode_base64,
+    extension_base_source, read_tree, sha256_hex,
+};
 
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
@@ -102,6 +108,131 @@ fn is_combined(set: &Path, manifest: &Value) -> bool {
         Some("extension" | "external") => name.starts_with("combined"),
         _ => false,
     }
+}
+
+/// Some whole container families have no entries in the known-gap baseline.
+/// A valid corpus without one of them would otherwise silently skip that route.
+fn missing_combined_families<'a>(
+    measured: impl IntoIterator<Item = (Route, &'a Value, &'a Outcome)>,
+) -> Vec<&'static str> {
+    const REQUIRED: [&str; 5] = ["CF", "file infobase", "CFE", "EPF", "ERF"];
+    let mut covered = BTreeSet::new();
+    for (route, manifest, outcome) in measured {
+        let Outcome::Compared(verdicts) = outcome else {
+            continue;
+        };
+        for variant in manifest["variants"].as_array().into_iter().flatten() {
+            let verdict = variant["name"].as_str().and_then(|name| verdicts.get(name));
+            if variant["status"] != "platform_proven"
+                || !matches!(verdict, Some((Verdict::Equal | Verdict::Different(_), _)))
+                || !variant["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            {
+                continue;
+            }
+            let extension = variant["file"]["path"]
+                .as_str()
+                .and_then(|name| Path::new(name.trim_end_matches(".b64")).extension())
+                .and_then(|extension| extension.to_str());
+            let family = match (route, manifest["kind"].as_str(), extension) {
+                (Route::CfBootstrap, Some("combined"), _) => "CF",
+                (Route::FileInfobase, Some("combined"), _) => "file infobase",
+                (Route::CfBootstrap, Some("extension"), Some("cfe")) => "CFE",
+                (Route::CfBootstrap, Some("external"), Some("epf")) => "EPF",
+                (Route::CfBootstrap, Some("external"), Some("erf")) => "ERF",
+                _ => continue,
+            };
+            covered.insert(family);
+        }
+    }
+    REQUIRED
+        .into_iter()
+        .filter(|family| !covered.contains(family))
+        .collect()
+}
+
+#[test]
+fn round_trip_requires_a_proven_case_in_each_requested_family() {
+    let compared = || {
+        Outcome::Compared(BTreeMap::from([(
+            "Test".to_owned(),
+            (Verdict::Equal, None),
+        )]))
+    };
+    let job = |route, kind, file, status| {
+        (
+            route,
+            serde_json::json!({
+                "kind": kind,
+                "variants": [{
+                    "name": "Test",
+                    "status": status,
+                    "file": {"path": file},
+                    "files": [{"path": "Test.xml"}]
+                }]
+            }),
+            compared(),
+        )
+    };
+    let mut jobs = vec![
+        job(
+            Route::CfBootstrap,
+            "combined",
+            "combined.cf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::FileInfobase,
+            "combined",
+            "combined.cf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "extension",
+            "combined.cfe.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "external",
+            "combined.epf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "external",
+            "combined.erf.b64",
+            "platform_proven",
+        ),
+    ];
+    let missing = |jobs: &[(Route, Value, Outcome)]| {
+        missing_combined_families(
+            jobs.iter()
+                .map(|(route, manifest, outcome)| (*route, manifest, outcome)),
+        )
+    };
+    jobs[4].2 = Outcome::Compared(BTreeMap::from([(
+        "Test".to_owned(),
+        (
+            Verdict::Different("a known XML difference".to_owned()),
+            None,
+        ),
+    )]));
+    assert!(missing(&jobs).is_empty());
+    jobs[1].2 = Outcome::Refused(BTreeMap::from([(
+        "Test.xml".to_owned(),
+        "known refusal".to_owned(),
+    )]));
+    jobs[2].2 = Outcome::Compared(BTreeMap::from([(
+        "Test".to_owned(),
+        (Verdict::Refused, None),
+    )]));
+    jobs[3].1["variants"][0]["status"] = serde_json::json!("platform_refused");
+    assert_eq!(missing(&jobs), ["file infobase", "CFE", "EPF"]);
+    jobs.remove(1);
+    assert_eq!(missing(&jobs), ["file infobase", "CFE", "EPF"]);
 }
 
 fn ibcmd_rs(args: &[&std::ffi::OsStr]) -> Output {
@@ -206,6 +337,7 @@ fn through_cf(
     base_free: bool,
     platform: &str,
     source_version: &str,
+    base_source: Option<&Path>,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
     let mut args: Vec<&std::ffi::OsStr> = vec!["cf".as_ref(), "bootstrap".as_ref()];
     if base_free {
@@ -217,12 +349,20 @@ fn through_cf(
         source.as_os_str(),
         output.as_os_str(),
     ]);
+    if let Some(base) = base_source {
+        args.extend(["--base-source".as_ref(), base.as_os_str()]);
+    }
     let built = ibcmd_rs(&args);
     if !built.status.success() {
         return Err(refused_files(&built));
     }
     let tree = output.with_extension("export");
-    match crate::coverage_corpus::cf_export(output, &tree, source_version) {
+    let exported = if base_source.is_some() {
+        cf_export_with_base(output, &tree, source_version, base_source)
+    } else {
+        cf_export(output, &tree, source_version)
+    };
+    match exported {
         Ok(exported) if exported.refusal.is_none() => Ok(exported.files),
         Ok(exported) => Err(BTreeMap::from([(
             "*".to_owned(),
@@ -349,7 +489,15 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
                 (source, true)
             };
             let output = variant_work.join(&name).with_extension(extension);
-            let verdict = match through_cf(&source, &output, base_free, &platform, source_version) {
+            let base = extension_base_source(set);
+            let verdict = match through_cf(
+                &source,
+                &output,
+                base_free,
+                &platform,
+                source_version,
+                base.as_deref(),
+            ) {
                 Ok(files) => {
                     let files = if kind == "extension" {
                         files
@@ -385,6 +533,7 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             true,
             &platform,
             source_version,
+            None,
         ),
         Route::FileInfobase => through_file_infobase(&native_root, work),
     };
@@ -539,13 +688,28 @@ fn listed_detail(reason: &str) -> &str {
     reason.split_once(": ").map_or(reason, |(_, detail)| detail)
 }
 
-/// The failures of `measured` against `expected`, and the report lines.
-fn check(
-    measured: &BTreeMap<(Route, String), Outcome>,
-    expected: &Value,
-) -> (Vec<String>, Vec<String>) {
-    let mut failures = Vec::new();
-    let mut report = Vec::new();
+#[derive(Default)]
+struct RoundTripReport {
+    regressions: Vec<String>,
+    known: Vec<String>,
+    resolved: Vec<String>,
+    summary: Vec<String>,
+}
+
+impl RoundTripReport {
+    fn json(&self) -> Value {
+        serde_json::json!({
+            "regressions": self.regressions,
+            "known": self.known,
+            "resolved": self.resolved,
+            "summary": self.summary,
+        })
+    }
+}
+
+/// Compare all measured outcomes before returning any regression verdict.
+fn check(measured: &BTreeMap<(Route, String), Outcome>, expected: &Value) -> RoundTripReport {
+    let mut report = RoundTripReport::default();
     for route in Route::ALL {
         let route_key = route.key();
         let expected_sets = expected[route_key].as_object().cloned().unwrap_or_default();
@@ -561,27 +725,29 @@ fn check(
             match outcome {
                 Outcome::Refused(files) => {
                     refused_sets += 1;
-                    report.push(format!(
+                    report.summary.push(format!(
                         "{route_key} {key}: refused, {} files named",
                         files.len()
                     ));
                     for (file, reason) in files {
                         match listed_refused.get(file) {
-                            None => failures.push(format!(
+                            None => report.regressions.push(format!(
                                 "{route_key} {key}: {file} is refused and not listed: {reason}"
                             )),
                             Some(listed) if listed_detail(listed) != reason => {
-                                failures.push(format!(
+                                report.regressions.push(format!(
                                     "{route_key} {key}: {file} is refused for another reason: {reason} (listed: {})",
                                     listed_detail(listed)
                                 ))
                             }
-                            Some(_) => {}
+                            Some(listed) => report.known.push(format!(
+                                "{route_key} {key}: still known refusal: {file} ({listed})"
+                            )),
                         }
                     }
                     for (file, reason) in &listed_refused {
                         if !files.contains_key(file) {
-                            report.push(format!(
+                            report.resolved.push(format!(
                                 "{route_key} {key}: no longer refused (remove from refused): {file} ({reason})"
                             ));
                         }
@@ -591,7 +757,7 @@ fn check(
                     if !listed_refused.is_empty() {
                         // Its variants are compared all the same: one that
                         // does not come back fails until it is listed.
-                        report.push(format!(
+                        report.resolved.push(format!(
                             "{route_key} {key}: no longer refused (replace refused with its gaps)"
                         ));
                     }
@@ -604,30 +770,35 @@ fn check(
                             (Verdict::Equal, None) => equal += 1,
                             (Verdict::Equal, Some(reason)) => {
                                 equal += 1;
-                                report.push(format!(
+                                report.resolved.push(format!(
                                     "{route_key} {key}: newly equal (remove from gaps): {variant} ({reason})"
                                 ));
                             }
                             (verdict, listed) => {
                                 let detail = gap_detail(verdict, message.as_deref());
                                 match listed {
-                                    None => failures.push(format!(
+                                    None => report.regressions.push(format!(
                                         "{route_key} {key}: {variant} does not round-trip: {detail}"
                                     )),
                                     Some(reason) if listed_detail(reason) != detail => {
-                                        failures.push(format!(
+                                        report.regressions.push(format!(
                                             "{route_key} {key}: {variant} does not round-trip another way: {detail} (listed: {})",
                                             listed_detail(reason)
                                         ))
                                     }
-                                    Some(_) => gaps += 1,
+                                    Some(reason) => {
+                                        gaps += 1;
+                                        report.known.push(format!(
+                                            "{route_key} {key}: still known gap: {variant} ({reason})"
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                     for variant in listed_gaps.keys() {
                         if !verdicts.contains_key(variant) {
-                            failures.push(format!(
+                            report.regressions.push(format!(
                                 "{route_key} {key}: gaps name {variant}, which the set does not have"
                             ));
                         }
@@ -637,16 +808,16 @@ fn check(
         }
         for key in expected_sets.keys() {
             if !measured.contains_key(&(route, key.clone())) {
-                failures.push(format!(
+                report.regressions.push(format!(
                     "{route_key}: {key} is listed but was not measured on this route"
                 ));
             }
         }
-        report.push(format!(
+        report.summary.push(format!(
             "{route_key}: sets {sets}, refused {refused_sets}; variants compared {variants}, equal {equal}, listed gaps {gaps}"
         ));
     }
-    (failures, report)
+    report
 }
 
 fn expectations() -> Value {
@@ -706,21 +877,312 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
         .flat_map(|set| Route::ALL.map(|route| job(route, set.clone())))
         .filter(|(_, set, manifest)| is_combined(set, manifest))
         .collect();
-    assert!(
-        !jobs.is_empty(),
-        "no combined coverage set in the pinned corpus"
-    );
     let mut measured = measure_all(&jobs);
     measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let (failures, report) = check(&measured, &expectations());
-    for line in &report {
+    let mut report = check(&measured, &expectations());
+    let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
+        measured
+            .get(&(*route, set_key(set)))
+            .map(|outcome| (*route, manifest, outcome))
+    });
+    for family in missing_combined_families(measured_combined) {
+        report.regressions.push(format!(
+            "no combined {family} case compared against platform-proven native files"
+        ));
+    }
+    if let Some(path) = std::env::var_os("IBCMD_ROUND_TRIP_REPORT") {
+        let bytes = serde_json::to_vec_pretty(&report.json()).expect("encode round-trip report");
+        fs::write(PathBuf::from(path), bytes).expect("write round-trip report");
+    }
+    for line in report
+        .summary
+        .iter()
+        .chain(&report.known)
+        .chain(&report.resolved)
+    {
         println!("{line}");
     }
     assert!(
-        failures.is_empty(),
+        report.regressions.is_empty(),
         "coverage round trips regressed:\n{}",
+        report.regressions.join("\n")
+    );
+}
+
+// This specific CFE needs the main configuration's read-only name context.
+// Every route is a strict equality check: no known-gap exceptions survive.
+#[test]
+fn real_world_extension_reports_all_regressions() {
+    fn strict_export(
+        cfe: &Path,
+        out: &Path,
+        base: &Path,
+        build: &str,
+        reference: &BTreeMap<String, Vec<u8>>,
+        failures: &mut Vec<String>,
+        label: &str,
+    ) {
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            cfe.as_os_str(),
+            out.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+            "--fail-on-opaque".as_ref(),
+        ]);
+        if !result.status.success() {
+            failures.push(format!(
+                "{build}/{label}: strict export refused: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+        let actual = read_tree(out);
+        let differences: Vec<_> = reference
+            .keys()
+            .chain(actual.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| reference.get(*name) != actual.get(*name))
+            .cloned()
+            .collect();
+        let exact = reference
+            .iter()
+            .filter(|(name, bytes)| actual.get(*name) == Some(*bytes))
+            .count();
+        println!(
+            "{build}/{label}: {exact}/{} files exact, {} differing/missing/extra",
+            reference.len(),
+            differences.len()
+        );
+        if !differences.is_empty() {
+            failures.push(format!("{build}/{label}: {differences:?}"));
+        }
+    }
+
+    fn mutation(path: &Path, before: &str, after: &str) {
+        let source = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            source.matches(before).count(),
+            1,
+            "{}: exact mutation",
+            path.display()
+        );
+        fs::write(path, source.replace(before, after)).unwrap();
+    }
+
+    let mut failures = Vec::new();
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let set = coverage_root()
+            .join(build)
+            .join("extensions/combined-real-world");
+        let native = set.join("native/CovCombined");
+        let base = set.join("input/base");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let variant = &manifest["variants"][0];
+        let reference = read_tree(&native);
+        assert_eq!(reference.len(), variant["files"].as_array().unwrap().len());
+        assert_eq!(reference.len(), 55, "complete extension witness");
+        let temp = TempDirectory::new();
+        let bytes =
+            decode_base64(&fs::read(set.join(variant["file"]["path"].as_str().unwrap())).unwrap());
+        assert_eq!(
+            sha256_hex(&bytes),
+            variant["file"]["decoded_sha256"].as_str().unwrap()
+        );
+        let cfe = temp.0.join("native.cfe");
+        fs::write(&cfe, bytes).unwrap();
+        strict_export(
+            &cfe,
+            &temp.0.join("native-export"),
+            &base,
+            build,
+            &reference,
+            &mut failures,
+            "native-cfe",
+        );
+
+        // The raw regression witness differs only in the two natively
+        // normalized forms of the source and the external types' names.
+        let raw = temp.0.join("raw");
+        copy_tree(&native, &raw);
+        mutation(
+            &raw.join("Documents/Cov_AliasDocument.xml"),
+            "<v8:Type>cfg:CatalogRef.CovAdoptedType</v8:Type>",
+            "<v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:CatalogRef.CovAdoptedType</v8:Type>",
+        );
+        mutation(
+            &raw.join("InformationRegisters/Cov_ReductionMissing.xml"),
+            "\t\t\t\t\t<TypeReductionMode>TransformValues</TypeReductionMode>\r\n",
+            "",
+        );
+        // The fixture holds two external types; use their stored UUIDs rather
+        // than inventing identifiers for the input XML.
+        let path = raw.join("Catalogs/Cov_ExternalRefs.xml");
+        let source = fs::read_to_string(&path).unwrap();
+        let ids: Vec<_> = source
+            .split("<v8:TypeId>")
+            .skip(1)
+            .filter_map(|part| part.split_once("</v8:TypeId>").map(|(id, _)| id.to_owned()))
+            .collect();
+        assert_eq!(ids.len(), 2, "external-type reference witnesses");
+        for (id, name) in ids
+            .iter()
+            .zip(["CatalogRef.CovExternalCatalog", "EnumRef.CovExternalEnum"])
+        {
+            mutation(
+                &path,
+                &format!("<v8:TypeId>{id}</v8:TypeId>"),
+                &format!("<v8:Type>cfg:{name}</v8:Type>"),
+            );
+        }
+        // Absence of base context still must not publish an invented extension.
+        let without_base = temp.0.join("no-base.cfe");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            raw.as_os_str(),
+            without_base.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+        ]);
+        assert!(
+            !result.status.success() && !without_base.exists(),
+            "{build}: base-dependent source must refuse without base context"
+        );
+
+        for (label, source) in [("canonical", native.clone()), ("raw", raw)] {
+            let artifact = temp.0.join(format!("{label}.cfe"));
+            let result = ibcmd_rs(&[
+                "cf".as_ref(),
+                "bootstrap".as_ref(),
+                source.as_os_str(),
+                artifact.as_os_str(),
+                "--platform".as_ref(),
+                build.as_ref(),
+                "--base-source".as_ref(),
+                base.as_os_str(),
+            ]);
+            if !result.status.success() {
+                assert!(
+                    !artifact.exists(),
+                    "{build}/{label}: refusal published a CFE"
+                );
+                failures.push(format!(
+                    "{build}/{label}: {}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+                continue;
+            }
+            assert!(artifact.is_file());
+            strict_export(
+                &artifact,
+                &temp.0.join(format!("{label}-export")),
+                &base,
+                build,
+                &reference,
+                &mut failures,
+                label,
+            );
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "extension coverage regressed:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn nonempty_enum_value_from_main_configuration_round_trips() {
+    // This is a generated variant of the public fixture, not a newly claimed
+    // native measurement. The type and owner UUID remain the proven external
+    // enum; add a separate value to that enum in the read-only base context.
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let set = coverage_root()
+            .join(build)
+            .join("extensions/combined-real-world");
+        let temp = TempDirectory::new();
+        let base = temp.0.join("base");
+        let input = temp.0.join("input");
+        copy_tree(&set.join("input/base"), &base);
+        copy_tree(&set.join("native/CovCombined"), &input);
+        let value = base.join("Enums/CovExternalEnum.xml");
+        let source = fs::read_to_string(&value).unwrap();
+        assert_eq!(source.matches("<ChildObjects/>").count(), 1);
+        fs::write(
+            &value,
+            source.replace("<ChildObjects/>", concat!(
+                "<ChildObjects>\r\n\t\t\t<EnumValue uuid=\"4ec2a254-dd56-4cd7-9c46-54de26f93001\">\r\n",
+                "\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>ExternalValue</Name>\r\n",
+                "\t\t\t\t\t<Synonym/>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t\t<Color>auto</Color>\r\n",
+                "\t\t\t\t</Properties>\r\n\t\t\t</EnumValue>\r\n\t\t</ChildObjects>"
+            )),
+        ).unwrap();
+        let catalog = input.join("Catalogs/Cov_ExternalRefs.xml");
+        let source = fs::read_to_string(&catalog).unwrap();
+        assert_eq!(source.matches("Enum.CovExternalEnum.EmptyRef").count(), 1);
+        fs::write(
+            &catalog,
+            source.replace(
+                "Enum.CovExternalEnum.EmptyRef",
+                "Enum.CovExternalEnum.EnumValue.ExternalValue",
+            ),
+        )
+        .unwrap();
+        let cfe = temp.0.join("out.cfe");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            input.as_os_str(),
+            cfe.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{build}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = temp.0.join("export");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            cfe.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+            "--fail-on-opaque".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{build}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let expected = read_tree(&input);
+        let actual = read_tree(&output);
+        assert_eq!(
+            expected.keys().collect::<Vec<_>>(),
+            actual.keys().collect::<Vec<_>>(),
+            "{build}: whole tree inventory"
+        );
+        let differences: Vec<_> = expected
+            .keys()
+            .filter(|name| expected.get(*name) != actual.get(*name))
+            .collect();
+        assert!(differences.is_empty(), "{build}: {differences:?}");
+    }
 }
 
 // Combined configurations may refuse an unrelated object before a file
@@ -816,9 +1278,9 @@ fn round_trip_expectations_fail_on_regressions_and_report_fixes() {
         },
         "xml-file-infobase-xml": {}
     });
-    let (failures, report) = check(&measured, &expected);
+    let report = check(&measured, &expected);
     assert_eq!(
-        failures,
+        report.regressions,
         [
             "xml-cf-xml p/a: Broken does not round-trip: Broken.xml differs",
             "xml-cf-xml p/a: Crashed does not round-trip another way: refused: * (listed: refused: Crashed.xml)",
@@ -832,14 +1294,22 @@ fn round_trip_expectations_fail_on_regressions_and_report_fixes() {
         ]
     );
     for line in [
+        "xml-cf-xml p/a: still known gap: Known (#3: Known/Form.xml differs)",
+        "xml-cf-xml p/b: still known refusal: Known.xml (#6: listed)",
         "xml-cf-xml p/a: newly equal (remove from gaps): Fixed (#1: Fixed.xml differs)",
         "xml-cf-xml p/b: no longer refused (remove from refused): Healed.xml (#8: gone)",
         "xml-cf-xml p/d: no longer refused (replace refused with its gaps)",
         "xml-cf-xml: sets 3, refused 1; variants compared 8, equal 3, listed gaps 1",
     ] {
         assert!(
-            report.iter().any(|reported| reported == line),
-            "{line}\n{report:#?}"
+            report
+                .known
+                .iter()
+                .chain(&report.resolved)
+                .chain(&report.summary)
+                .any(|reported| reported == line),
+            "{line}\n{:#?}",
+            report.json()
         );
     }
 }
@@ -922,4 +1392,116 @@ fn refusals_are_split_into_the_files_they_name() {
             "failed to compile CommonForms/F/Ext/Form.xml: no"
         );
     }
+}
+
+#[test]
+fn legacy_enum_standard_attribute_without_reduction_mode_uses_native_defaults() {
+    let build = "8.3.27.2214";
+    let set = coverage_root()
+        .join(build)
+        .join("extensions/combined-real-world");
+    let native = set.join("native/CovCombined");
+    let base = set.join("input/base");
+    let temp = TempDirectory::new();
+    let source = temp.0.join("source");
+    copy_tree(&native, &source);
+
+    let path = source.join("Enums/Cov_Provider.xml");
+    let contents = fs::read_to_string(&path).unwrap();
+    let default = "\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>\r\n";
+    assert_eq!(contents.matches(default).count(), 2);
+    fs::write(&path, contents.replace(default, "")).unwrap();
+
+    let artifact = temp.0.join("result.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        artifact.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result =
+        cf_export_with_base(&artifact, &temp.0.join("export"), "2.20", Some(&base)).unwrap();
+    assert!(result.refusal.is_none(), "{:?}", result.refusal);
+    assert_eq!(
+        result.files.get("Enums/Cov_Provider.xml"),
+        read_tree(&native).get("Enums/Cov_Provider.xml")
+    );
+
+    let invalid = fs::read_to_string(native.join("Enums/Cov_Provider.xml"))
+        .unwrap()
+        .replacen(
+            "<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>",
+            "<xr:TypeReductionMode>Unrecognized</xr:TypeReductionMode>",
+            1,
+        );
+    fs::write(&path, invalid).unwrap();
+    let rejected = temp.0.join("invalid.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        rejected.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        !result.status.success() && !rejected.exists(),
+        "invalid modes must be rejected before publication"
+    );
+}
+
+#[test]
+fn legacy_catalog_standard_attributes_without_reduction_mode_match_native_defaults() {
+    let build = "8.3.27.2214";
+    let set = coverage_root()
+        .join(build)
+        .join("extensions/combined-real-world");
+    let native = set.join("native/CovCombined");
+    let base = set.join("input/base");
+    let temp = TempDirectory::new();
+    let source = temp.0.join("source");
+    copy_tree(&native, &source);
+    let path = source.join("Catalogs/Cov_Connections.xml");
+    let contents = fs::read_to_string(&path).unwrap();
+    let default = "\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>\r\n";
+    let owner = "\t\t\t\t\t<xr:TypeReductionMode>Deny</xr:TypeReductionMode>\r\n";
+    assert_eq!(contents.matches(default).count(), 8);
+    assert_eq!(contents.matches(owner).count(), 1);
+    fs::write(&path, contents.replace(default, "").replace(owner, "")).unwrap();
+    let artifact = temp.0.join("result.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        artifact.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result =
+        cf_export_with_base(&artifact, &temp.0.join("export"), "2.20", Some(&base)).unwrap();
+    assert!(result.refusal.is_none(), "{:?}", result.refusal);
+    assert_eq!(
+        result.files.get("Catalogs/Cov_Connections.xml"),
+        read_tree(&native).get("Catalogs/Cov_Connections.xml")
+    );
 }
