@@ -15,6 +15,13 @@ apply only planned service-row deltas; compare the complete resulting snapshot
 and physical table structures before commit. Rehearsal executes these same
 checks and rolls back. Empty-stage repeat performs no persistent mutation.
 
+Physical admission includes the exact 34-column census and nine normalized
+key rows for DBSchema, SchemaStorage and the four empty extension registries,
+derived from the traced own-create DDL. This rejects unknown, missing,
+computed, generated and other incompatible fields even if an observation
+of an arbitrary layout remains stable. The actual catalog identity, including
+physical IDs, is separately bound and checked under the publication locks.
+
 The recovery artifact records the planned source/output and, when requested,
 only the changed configuration and service preimages. Unchanged unrelated
 platform rows, instance/licensing/rights and host state are not rewritten or
