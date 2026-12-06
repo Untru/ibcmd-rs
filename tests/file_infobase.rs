@@ -1079,6 +1079,14 @@ fn own_file_first_common_resources_xml_and_cf_on_both_profiles() {
         ]));
         let staged = dir.join("staged");
         export(&db, &staged);
+        assert_eq!(
+            fs::read(staged.join("CommonTemplates/InitialText/Ext/Template.txt")).unwrap(),
+            text_payload
+        );
+        assert_eq!(
+            fs::read(staged.join("CommonTemplates/InitialBinary/Ext/Template.bin")).unwrap(),
+            binary_payload
+        );
         let expected_service = apply(&db);
         let active = dir.join("active");
         export(&db, &active);

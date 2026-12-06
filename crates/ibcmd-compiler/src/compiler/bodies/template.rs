@@ -195,6 +195,22 @@ pub fn compile_evidenced_template(
     compile_evidenced_template_with_references(kind, source, &BTreeMap::new())
 }
 
+/// Compile scalar bodies read by a normal authored configuration-source import.
+/// The standalone compatibility codec retains its bounded contract.
+#[doc(hidden)]
+pub fn compile_scalar_source_template(
+    kind: TemplateKind,
+    bytes: &[u8],
+) -> Result<Vec<u8>, TemplateCodecError> {
+    match kind {
+        TemplateKind::TextDocument => Ok(template_payload::encode_text_source(bytes)?),
+        TemplateKind::BinaryData | TemplateKind::AddIn => {
+            Ok(template_payload::encode_binary_source(bytes)?)
+        }
+        _ => Err(TemplateCodecError::WrongSource(kind)),
+    }
+}
+
 pub(crate) fn compile_evidenced_template_with_references(
     kind: TemplateKind,
     source: TemplateSource<'_>,

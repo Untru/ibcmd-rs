@@ -45,6 +45,26 @@ pub fn encode_text(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     deflate_bytes(bytes).map_err(Into::into)
 }
 
+fn encode_source(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
+    use ibcmd_cf::payload::{PayloadEncoding, encode_payload_with_policy};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    encode_payload_with_policy(
+        PayloadEncoding::RawDeflate,
+        bytes,
+        ResourceLimits::default(),
+        SourceOperationPolicy::Source,
+        &mut || Ok(()),
+    )
+    .map_err(|error| NativeError::Payload(error.to_string()).into())
+}
+
+/// Write authored text using the same wire encoding without compatibility quotas.
+pub fn encode_text_source(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
+    let blob = encode_source(bytes)?;
+    verify_text_source(&blob)?;
+    Ok(blob)
+}
+
 pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     inflate(blob).map_err(Into::into)
 }
@@ -58,13 +78,23 @@ pub fn verify_text_source(blob: &[u8]) -> Result<(), TemplatePayloadError> {
         .map_err(|error| NativeError::Payload(error.to_string()).into())
 }
 
-pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
-    let plain = format!(
+fn binary_plain(bytes: &[u8]) -> String {
+    format!(
         "\u{feff}{{{},\r\n{}\r\n}}",
         BinaryTemplateBody::MARKER,
         platform_base64_token(bytes)
-    );
-    deflate_bytes(plain.as_bytes()).map_err(Into::into)
+    )
+}
+
+pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
+    deflate_bytes(binary_plain(bytes).as_bytes()).map_err(Into::into)
+}
+
+/// Write authored binary content with the exact same native wrapper.
+pub fn encode_binary_source(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
+    let blob = encode_source(binary_plain(bytes).as_bytes())?;
+    verify_binary_source(&blob)?;
+    Ok(blob)
 }
 
 pub fn decode_binary(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
@@ -141,7 +171,9 @@ mod source_tests {
 
     #[test]
     fn source_text_publication_has_no_compatibility_ratio_ceiling() {
-        let packed = packed(&vec![b'Z'; 2_400_000]);
+        let bytes = vec![b'Z'; 2_400_000];
+        let packed = encode_text_source(&bytes).unwrap();
+        assert_eq!(inflate_source(&packed).unwrap(), bytes);
         assert!(decode_text(&packed).is_err());
         verify_text_source(&packed).unwrap();
         let mut tail = packed.clone();
@@ -168,6 +200,35 @@ mod source_tests {
         ] {
             assert!(
                 verify_binary_source(&super::deflate_bytes(malformed.as_bytes()).unwrap()).is_err()
+            );
+        }
+        let bytes = vec![0; 1_800_000];
+        let blob = encode_binary_source(&bytes).unwrap();
+        let plain = inflate_source(&blob).unwrap();
+        let native = parse_source_body(
+            &plain,
+            BinaryTemplateBody::MAX_DEPTH,
+            BinaryTemplateBody::MAX_NODES,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_base64_wrapper(binary_wrapper(&native).unwrap(), "binary Template payload")
+                .unwrap(),
+            bytes
+        );
+        assert!(decode_binary(&blob).is_err());
+    }
+
+    #[test]
+    fn authored_scalar_encoding_matches_compatibility_for_small_bodies() {
+        for bytes in [b"".as_slice(), b"\xef\xbb\xbftext\0\xff", &[0; 48]] {
+            assert_eq!(
+                encode_text_source(bytes).unwrap(),
+                encode_text(bytes).unwrap()
+            );
+            assert_eq!(
+                encode_binary_source(bytes).unwrap(),
+                encode_binary(bytes).unwrap()
             );
         }
     }
