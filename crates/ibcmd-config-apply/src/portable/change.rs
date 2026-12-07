@@ -23,6 +23,31 @@ use super::{
 use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
+/// Exact measured File builds for an existing structural transition. A
+/// source dialect, compatibility mode or platform release is not a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingStructuralBuild {
+    Platform83_2214,
+    Platform85_1529,
+}
+
+impl ExistingStructuralBuild {
+    fn name_allocation(self, profile: BootstrapProfile) -> Result<NameAllocation> {
+        let (expected, allocation) = match self {
+            Self::Platform83_2214 => (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
+            Self::Platform85_1529 => (
+                BootstrapProfile::Platform85,
+                NameAllocation::Platform85_1529,
+            ),
+        };
+        ensure!(
+            expected == profile,
+            "exact structural build does not match target profile"
+        );
+        Ok(allocation)
+    }
+}
+
 /// Only a held backend reader in this crate can construct these facts.
 /// The semantic source fingerprint alone does not prove that registration
 /// records, service layouts or unrelated application tables were read.
@@ -34,7 +59,7 @@ pub struct ChangeContext {
     registration_work: bool,
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
-    name_allocation: NameAllocation,
+    structural_build: Option<ExistingStructuralBuild>,
 }
 
 impl ChangeContext {
@@ -51,7 +76,7 @@ impl ChangeContext {
             registration_work,
             mobile_generation: Uuid::new_v4(),
             structural: None,
-            name_allocation: NameAllocation::default(),
+            structural_build: None,
         })
     }
 
@@ -59,13 +84,9 @@ impl ChangeContext {
         self.structural = Some(facts);
         self
     }
-    pub(crate) fn with_name_allocation(mut self, policy: NameAllocation) -> Result<Self> {
-        ensure!(
-            policy == NameAllocation::AppendOnly || self.profile == BootstrapProfile::Platform85,
-            "1529 name policy requires the 8.5 target profile"
-        );
-        self.name_allocation = policy;
-        Ok(self)
+    pub(crate) fn with_structural_build(mut self, build: Option<ExistingStructuralBuild>) -> Self {
+        self.structural_build = build;
+        self
     }
 }
 
@@ -136,7 +157,7 @@ pub fn plan_change(
             &context.publication_binding,
             context.profile,
             facts,
-            context.name_allocation,
+            context.structural_build.context("existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
         check_change(source, context.profile)?;
