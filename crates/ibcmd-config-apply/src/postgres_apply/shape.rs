@@ -621,14 +621,22 @@ mod tests {
             });
         value.validate_restore()?;
         let mut legacy = serde_json::to_value(&value)?;
-        legacy.as_object_mut().unwrap().remove("index_types");
-        let legacy: Facts = serde_json::from_value(legacy)?;
+        value.index_types.clear();
         assert!(
-            legacy
+            value
                 .validate_restore()
                 .unwrap_err()
                 .to_string()
                 .contains("incomplete PostgreSQL index type facts")
+        );
+        legacy.as_object_mut().unwrap().remove("index_types");
+        // Missing identity facts refuse at the artifact decoding boundary;
+        // a legacy artifact must not reach the typed recreation executor.
+        assert!(
+            serde_json::from_value::<Facts>(legacy)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field `index_types`")
         );
         Ok(())
     }
