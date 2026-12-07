@@ -11,6 +11,7 @@ use super::{
 use crate::{
     compiler::artifact::{PackageIntent, discover_source_package, validate_output_intent},
     external::{ExternalKind, export::detect_in_archive},
+    infobase::export_commands::validate_unlinked_path,
     legacy_version::InfobaseConfigSourceVersion as Version,
     metadata_model::xml::MetadataXml,
     mssql::strict_source_content_equal,
@@ -29,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -203,15 +204,70 @@ struct TemporaryPackage {
     bound: bool,
     published: bool,
 }
+
+impl TemporaryPackage {
+    /// Bind the re-opened regular file to the exclusive temporary name and
+    /// verify every byte. On Windows the held read handle also denies write
+    /// and delete sharing through the final link.
+    fn open_verified(&self, bytes: &[u8]) -> Result<File> {
+        validate_unlinked_path(&self.path)?;
+        self.custody.check_temporary(&self.path, None)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        let mut file = options.open(&self.path)?;
+        self.custody.check_temporary(&self.path, Some(&file))?;
+        verify_bytes(&mut file, bytes, true)?;
+        self.custody.check_temporary(&self.path, Some(&file))?;
+        Ok(file)
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        validate_unlinked_path(&self.path)?;
+        self.custody.check_temporary(&self.path, None)?;
+        fs::remove_file(&self.path)?;
+        ensure!(
+            matches!(fs::symlink_metadata(&self.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "package temporary remains at {}",
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+fn verify_bytes(file: &mut File, bytes: &[u8], cancellable: bool) -> Result<()> {
+    let expected_len = u64::try_from(bytes.len())?;
+    ensure!(
+        file.metadata()?.len() == expected_len,
+        "temporary package length differs from the verified bytes"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    let mut block = [0u8; 65536];
+    for part in bytes.chunks(block.len()) {
+        if cancellable {
+            crate::cancel::check()?;
+        }
+        file.read_exact(&mut block[..part.len()])?;
+        ensure!(
+            &block[..part.len()] == part,
+            "temporary package differs from the verified bytes"
+        );
+    }
+    ensure!(
+        file.read(&mut block[..1])? == 0 && file.metadata()?.len() == expected_len,
+        "temporary package length changed during verification"
+    );
+    Ok(())
+}
+
 impl Drop for TemporaryPackage {
     fn drop(&mut self) {
         if self.bound && !self.published {
-            if let Err(error) = self
-                .custody
-                .check_temporary(&self.path, None)
-                .map_err(anyhow::Error::from)
-                .and_then(|()| fs::remove_file(&self.path).map_err(anyhow::Error::from))
-            {
+            if let Err(error) = self.cleanup() {
                 eprintln!(
                     "[WARN] package temporary cleanup requires verification: {}: {error:#}",
                     self.path.display()
@@ -229,69 +285,78 @@ fn publish_verified_bytes(
 ) -> Result<Option<String>> {
     crate::cancel::check()?;
     custody.check_parent()?;
+    validate_unlinked_path(&custody.canonical_parent)?;
     absent(destination)?;
     let path = custody.canonical_parent.join(format!(
         ".ibcmd-external-package-{}.tmp",
         uuid::Uuid::new_v4()
     ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let file = options.open(&path)?;
     let mut guard = TemporaryPackage {
         path,
         custody,
         bound: false,
         published: false,
     };
-    guard.custody.bind_temporary(&guard.path, &file)?;
-    guard.bound = true;
-    for part in bytes.chunks(65536) {
-        crate::cancel::check()?;
-        file.write_all(part)?;
-    }
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    guard.custody.check_temporary(&guard.path, None)?;
-    let mut reopened = File::open(&guard.path)?;
-    guard
-        .custody
-        .check_temporary(&guard.path, Some(&reopened))?;
-    let mut block = [0u8; 65536];
-    for part in bytes.chunks(block.len()) {
-        crate::cancel::check()?;
-        reopened.read_exact(&mut block[..part.len()])?;
-        ensure!(
-            &block[..part.len()] == part,
-            "temporary package differs from the verified bytes"
-        );
-    }
-    ensure!(
-        reopened.read(&mut block[..1])? == 0,
-        "temporary package grew after verification"
-    );
-    drop(reopened);
+    // The writer is consumed by this scope, so its non-delete-share handle
+    // closes before the cleanup guard runs on either error or unwinding.
+    (|mut writer: File| -> Result<()> {
+        guard
+            .custody
+            .bind_temporary(&guard.path, &writer)
+            .with_context(|| {
+                format!(
+                    "unbound package temporary retained at {}",
+                    guard.path.display()
+                )
+            })?;
+        guard.bound = true;
+        for part in bytes.chunks(65536) {
+            crate::cancel::check()?;
+            writer.write_all(part)?;
+        }
+        writer.flush()?;
+        writer.sync_all()?;
+        Ok(())
+    })(file)?;
+    drop(guard.open_verified(bytes)?);
     crate::cancel::check()?;
     before_publish()?;
-    guard.custody.check_temporary(&guard.path, None)?;
+    // A source/report callback may take a long time. Identity alone does
+    // not prove that the candidate's content is still the verified package.
+    crate::cancel::check()?;
+    let mut held = guard.open_verified(bytes)?;
+    guard.custody.check_temporary(&guard.path, Some(&held))?;
+    crate::cancel::check()?;
     fs::hard_link(&guard.path, destination)
         .with_context(|| format!("failed to exclusively publish {}", destination.display()))?;
     guard.published = true;
-    guard
-        .custody
-        .check_published(destination)
-        .with_context(|| {
-            format!(
-                "published package requires verification: {}",
-                destination.display()
-            )
-        })?;
-    let cleanup = guard
-        .custody
-        .check_temporary(&guard.path, None)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| fs::remove_file(&guard.path).map_err(anyhow::Error::from));
+    (|| -> Result<()> {
+        guard.custody.check_published(destination)?;
+        verify_bytes(&mut held, bytes, false)?;
+        guard.custody.check_published(destination)?;
+        Ok(())
+    })()
+    .with_context(|| {
+        format!(
+            "published package requires verification: {}",
+            destination.display()
+        )
+    })?;
+    drop(held);
+    let cleanup = guard.cleanup();
     Ok(cleanup
         .err()
         .map(|error| format!("{}: {error:#}", guard.path.display())))
@@ -301,7 +366,9 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
     require_environment()?;
     let protected = protected_paths(source, request)?;
     let output = std::path::absolute(&request.output)?;
-    let custody = SaveCustody::new(output.parent().context("missing package output parent")?)?;
+    let parent = output.parent().context("missing package output parent")?;
+    validate_unlinked_path(parent)?;
+    let custody = SaveCustody::new(parent)?;
     let destination = custody.canonical_parent.join(
         output
             .file_name()
@@ -358,7 +425,7 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
             } else {
                 "candidate.erf"
             });
-            crate::load::build_external(&xml_path, &built, version)
+            crate::load::build_external_in(&xml_path, &built, version, scratch)
                 .map_err(|error| anyhow::anyhow!("{error}"))?
                 .context("no external package was compiled")?;
             let mut package_source = SourceArchive::open(&built)?;
@@ -380,6 +447,7 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
         })?;
     let cleanup_warning = publish_verified_bytes(&bytes, &destination, custody, || {
         source.verify()?;
+        validate_unlinked_path(parent)?;
         for path in &protected {
             require_disjoint(path, &request.output)?;
             require_disjoint(path, &destination)?;
@@ -456,6 +524,7 @@ mod tests {
 
     #[test]
     fn selected_companion_case_alias_is_not_an_unrelated_sibling() {
+        let _engine = ibcmd_cancel::engine();
         let scratch = TestScratch::new("external-package-alias");
         let xml = scratch.join("Thing.xml");
         fs::write(&xml, b"root").unwrap();
@@ -470,6 +539,7 @@ mod tests {
 
     #[test]
     fn byte_publication_rechecks_preimage_and_never_clobbers() {
+        let _engine = ibcmd_cancel::engine();
         let scratch = TestScratch::new("external-package-publication");
         let output = scratch.join("out.epf");
         let custody = || SaveCustody::new(output.parent().unwrap()).unwrap();
@@ -493,5 +563,46 @@ mod tests {
         );
         assert_eq!(fs::read(&output).unwrap(), b"verified candidate");
         assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn byte_publication_refuses_changed_temporary_contents_before_commit() {
+        let _engine = ibcmd_cancel::engine();
+        let scratch = TestScratch::new("external-package-content-check");
+        let output = scratch.join("out.epf");
+        let custody = SaveCustody::new(output.parent().unwrap()).unwrap();
+        let destination = custody.canonical_parent.join("out.epf");
+        let result = publish_verified_bytes(b"verified candidate", &destination, custody, || {
+            // Simulate a failed precommit integrity check on an owned test
+            // file; filesystem identity and byte length are unchanged.
+            let staged = fs::read_dir(&*scratch)?.next().unwrap()?.path();
+            fs::write(staged, b"replaced candidate")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn byte_publication_refuses_cancellation_at_commit_boundary() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let _engine = ibcmd_cancel::engine();
+        let flag = Arc::new(AtomicBool::new(false));
+        let _scope = ibcmd_cancel::scope(flag.clone());
+        let scratch = TestScratch::new("external-package-cancel-commit");
+        let output = scratch.join("out.epf");
+        let custody = SaveCustody::new(output.parent().unwrap()).unwrap();
+        let destination = custody.canonical_parent.join("out.epf");
+        let result = publish_verified_bytes(b"verified candidate", &destination, custody, || {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(ibcmd_cancel::is_cancelled(&result.unwrap_err()));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&*scratch).unwrap().count(), 0);
     }
 }

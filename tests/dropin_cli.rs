@@ -185,6 +185,70 @@ fn config_import_out_builds_selected_external_packages_on_both_profiles() {
 }
 
 #[test]
+fn config_import_out_external_uses_only_requested_private_scratch() {
+    let scratch = TempDir::new("external-import-requested-temp");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let original = repo.join("tests/fixtures/external/test_processor/input.epf");
+    let source = scratch.path().join("source");
+    let result = run(&[
+        "cf",
+        "export",
+        original.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let root = source.join("ТестОбработка.xml");
+    let before = file_export_tree(&source);
+    let requested = scratch.path().join("requested");
+    fs::create_dir(&requested).unwrap();
+    let sentinel = requested.join("unrelated.txt");
+    fs::write(&sentinel, b"retained directory content").unwrap();
+    let unrelated = file_export_tree(&requested);
+    // The OS default is deliberately unusable. This proves that an explicit
+    // --temp is propagated rather than merely cleaned up elsewhere later.
+    let default = scratch.path().join("absent-default");
+    let output = scratch.path().join("rebuilt.epf");
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "import", "--out"])
+            .arg(&output)
+            .arg("--temp")
+            .arg(&requested)
+            .arg(&root)
+            .env("PATH", "")
+            .env("TEMP", &default)
+            .env("TMP", &default)
+            .env("TMPDIR", &default)
+            .output()
+            .unwrap()
+    };
+    let result = build();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+    assert!(output.is_file());
+    assert_eq!(file_export_tree(&source), before);
+    assert!(!default.exists());
+    assert_eq!(file_export_tree(&requested), unrelated);
+    assert_eq!(fs::read_dir(&requested).unwrap().count(), 1);
+    fs::remove_file(&output).unwrap();
+
+    let extra = source.join("ТестОбработка/unconsumed.bin");
+    fs::write(&extra, b"not represented in the external package").unwrap();
+    let augmented = file_export_tree(&source);
+    let result = build();
+    assert!(!result.status.success());
+    assert!(!output.exists());
+    assert!(!default.exists());
+    assert_eq!(file_export_tree(&source), augmented);
+    assert_eq!(file_export_tree(&requested), unrelated);
+    assert_eq!(fs::read_dir(&requested).unwrap().count(), 1);
+}
+
+#[test]
 fn config_import_out_refuses_unsafe_external_source_and_context() {
     let scratch = TempDir::new("external-import-out-refusal");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))

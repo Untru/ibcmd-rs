@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::compiled;
+use super::{ScratchScope, compiled};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::module_blob::{deflate_raw, inflate_raw};
 
@@ -429,6 +429,31 @@ pub fn build_external(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<Option<super::LoadReport>, super::LoadError> {
+    build_external_with_scratch(tree, output, source_version, ScratchScope::Default)
+}
+
+/// The caller owns a private payload and must handle its checked cleanup
+/// before publishing the candidate. No intermediate path resolves OS TEMP.
+pub(crate) fn build_external_in(
+    tree: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    private_payload: &Path,
+) -> std::result::Result<Option<super::LoadReport>, super::LoadError> {
+    build_external_with_scratch(
+        tree,
+        output,
+        source_version,
+        ScratchScope::Private(private_payload),
+    )
+}
+
+fn build_external_with_scratch(
+    tree: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    scope: ScratchScope<'_>,
+) -> std::result::Result<Option<super::LoadReport>, super::LoadError> {
     let Some((root_xml, text, seed)) = external_root(tree, source_version)? else {
         return Ok(None);
     };
@@ -466,15 +491,8 @@ pub fn build_external(
     let _build = BUILD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let scratch = std::env::temp_dir().join(format!(
-        "ibcmd-rs-seed-{}-{}-{}",
-        std::process::id(),
-        target.uuid,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos())
-    ));
-    fs::create_dir(&scratch).context("failed to create the seed scratch folder")?;
+    let scratch = scope.allocate("ibcmd-rs-seed", true)?;
+    let nested_scope = scope.nested(&scratch);
     let (seed_path, built) = if seed.tag == "ExternalReport" {
         (scratch.join("seed.erf"), scratch.join("built.erf"))
     } else {
@@ -484,7 +502,14 @@ pub fn build_external(
     let result = write_seed(seed, &target, &seed_path)
         .map_err(super::LoadError::from)
         .and_then(|()| {
-            match super::load_onto_base(&tree_dir, &seed_path, &built, source_version) {
+            match super::load_onto_base_with_context(
+                &tree_dir,
+                &seed_path,
+                &built,
+                source_version,
+                None,
+                nested_scope,
+            ) {
                 // The tree is the seed itself: the rekeyed seed is the package.
                 Err(super::LoadError::NoChanges) => fs::copy(&seed_path, &built)
                     .map(|_| super::LoadReport::default())
@@ -502,7 +527,6 @@ pub fn build_external(
         publish(&built, output)?;
         Ok(report)
     });
-    let _ = fs::remove_dir_all(&scratch);
     result.map(Some)
 }
 

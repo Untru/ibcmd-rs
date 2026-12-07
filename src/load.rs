@@ -29,6 +29,7 @@ mod external;
 pub(crate) mod index;
 mod seed;
 pub use seed::build_external;
+pub(crate) use seed::build_external_in;
 
 pub use index::{archive_versions, write_tree_index};
 
@@ -426,15 +427,9 @@ fn verify_loaded(
     report: &LoadReport,
     external: bool,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-verify-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
+    let scratch = scratch_scope.allocate("ibcmd-load-verify", false)?;
     let exported = export_base_with_reference_index(output, &scratch.0, source_version, main)
         .context("failed to export the loaded file")?;
     if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
@@ -501,9 +496,56 @@ fn verify_loaded(
     .into())
 }
 
-/// The base's scratch export, removed when dropped -- on a panic too (it
-/// used to stay in %TEMP% whenever the load did not return).
-struct Scratch(std::path::PathBuf);
+/// Keep the historical standalone load API's default temporary directory,
+/// but admit an explicit private payload for a guarded external import. All
+/// descendants of a private payload remain with its owner until the outer
+/// custody check and fallible cleanup, instead of silently deleting each
+/// intermediate tree here.
+#[derive(Clone, Copy)]
+enum ScratchScope<'a> {
+    Default,
+    Private(&'a Path),
+}
+
+impl ScratchScope<'_> {
+    fn create(self, path: std::path::PathBuf) -> Result<Scratch> {
+        if let Self::Private(parent) = self {
+            anyhow::ensure!(
+                path.parent() == Some(parent),
+                "load scratch left its private parent"
+            );
+            crate::infobase::export_commands::validate_unlinked_path(parent)?;
+        }
+        fs::create_dir(&path)
+            .with_context(|| format!("failed to create load scratch {}", path.display()))?;
+        Ok(Scratch(path, matches!(self, Self::Default)))
+    }
+
+    fn allocate(self, prefix: &str, create_legacy: bool) -> Result<Scratch> {
+        let parent = match self {
+            Self::Default => std::env::temp_dir(),
+            Self::Private(parent) => parent.to_path_buf(),
+        };
+        let path = parent.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        if create_legacy || matches!(self, Self::Private(_)) {
+            self.create(path)
+        } else {
+            // Legacy exports create their destination themselves.
+            Ok(Scratch(path, true))
+        }
+    }
+
+    fn nested<'next>(self, parent: &'next Path) -> ScratchScope<'next> {
+        match self {
+            Self::Default => ScratchScope::Default,
+            Self::Private(_) => ScratchScope::Private(parent),
+        }
+    }
+}
+
+/// A legacy default scratch is removed on drop; a guarded private scratch
+/// is cleaned as a unit by the owning caller, including on failure.
+struct Scratch(std::path::PathBuf, bool);
 
 impl std::ops::Deref for Scratch {
     type Target = Path;
@@ -515,7 +557,9 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.1 {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -589,6 +633,24 @@ pub(crate) fn load_onto_base_with_main_source(
     source_version: InfobaseConfigSourceVersion,
     main_source: Option<&Path>,
 ) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_with_context(
+        edited,
+        base,
+        output,
+        source_version,
+        main_source,
+        ScratchScope::Default,
+    )
+}
+
+fn load_onto_base_with_context(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    main_source: Option<&Path>,
+    scratch_scope: ScratchScope<'_>,
+) -> std::result::Result<LoadReport, LoadError> {
     let main = if let Some(source) = main_source {
         crate::extension::base_context::require_separate_destination(source, output)?;
         Some(crate::extension::base_context::read(
@@ -638,7 +700,8 @@ pub(crate) fn load_onto_base_with_main_source(
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version, main)?;
+        let (diff, keys, base_versions) =
+            export_and_diff(base, edited, source_version, main, scratch_scope)?;
         (diff, keys, base_versions, "full")
     };
     let plan = classify(&diff, &keys);
@@ -662,8 +725,16 @@ pub(crate) fn load_onto_base_with_main_source(
             &mut report,
         )?;
         if main.is_some()
-            && let Err(error) =
-                verify_loaded(edited, output, source_version, &diff, &report, false, main)
+            && let Err(error) = verify_loaded(
+                edited,
+                output,
+                source_version,
+                &diff,
+                &report,
+                false,
+                main,
+                scratch_scope,
+            )
         {
             let _ = fs::remove_file(output);
             return Err(error);
@@ -675,13 +746,13 @@ pub(crate) fn load_onto_base_with_main_source(
         let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         let staging = if verify {
             let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&directory).with_context(|| {
+            let staging = scratch_scope.create(directory).with_context(|| {
                 format!(
                     "failed to create staging directory for `{}`",
                     output.display()
                 )
             })?;
-            Some(Scratch(directory))
+            Some(staging)
         } else {
             None
         };
@@ -692,9 +763,16 @@ pub(crate) fn load_onto_base_with_main_source(
             None => output.to_path_buf(),
         };
 
-        let external =
-            external::load_external(edited, base, &candidate, source_version, &diff, &mut report)?
-                .is_some();
+        let external = external::load_external(
+            edited,
+            base,
+            &candidate,
+            source_version,
+            &diff,
+            &mut report,
+            scratch_scope,
+        )?
+        .is_some();
         if !external {
             compiled::load_compiled(edited, base, &candidate, &diff, &keys, &mut report, main)?;
         }
@@ -707,6 +785,7 @@ pub(crate) fn load_onto_base_with_main_source(
                 &report,
                 external,
                 main,
+                scratch_scope,
             )?);
             fs::hard_link(&candidate, output).with_context(|| {
                 format!("failed to publish verified file `{}`", output.display())
@@ -741,16 +820,10 @@ fn export_and_diff(
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
 {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
+    let scratch = scratch_scope.allocate("ibcmd-load", false)?;
     let result = (|| {
         let report = export_base_with_reference_index(base, &scratch, source_version, main)?;
         if main.is_some() && (report.storage.failed != 0 || report.storage.opaque != 0) {
@@ -1334,7 +1407,7 @@ mod tests {
         fs::create_dir_all(dir.join("a")).unwrap();
         let guarded = dir.clone();
         let outcome = std::panic::catch_unwind(move || {
-            let _scratch = Scratch(guarded);
+            let _scratch = Scratch(guarded, true);
             panic!("mid-load");
         });
         assert!(outcome.is_err());
