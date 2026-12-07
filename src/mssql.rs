@@ -371,6 +371,8 @@ pub struct MssqlActivateStagedMainReport {
     pub dry_run: bool,
     pub executed: bool,
     pub activation: MainActivationDryRunReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_sql_session_id: Option<i64>,
     pub script: PathBuf,
     pub recovery: PathBuf,
     pub tail_log_output: Option<PathBuf>,
@@ -544,7 +546,13 @@ pub struct StageSourceObjectsReport {
     /// not carry it, when it looked.
     pub overrides: Option<StageOverrides>,
     #[serde(skip)]
-    pub(crate) exact_stage: Option<Vec<crate::mssql_main_activation::MainStorageRow>>,
+    pub(crate) exact_stage: Option<ExactSourceStageReceipt>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ExactSourceStageReceipt {
+    rows: Vec<crate::mssql_main_activation::MainStorageRow>,
+    session_id: i64,
 }
 
 /// What a bulk stage writes besides the rows of the objects it prepared:
@@ -1142,21 +1150,39 @@ pub(crate) fn activate_staged_main_source_verified(
     profile: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     original: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-    exact_stage: Option<&[crate::mssql_main_activation::MainStorageRow]>,
+    exact_stage: Option<&ExactSourceStageReceipt>,
+    original_sql: Option<&SqlExec>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    activate_staged_main_verified_inner(args, profile, managed, Some((original, exact_stage)))
+    let exact = match (exact_stage, original_sql) {
+        (Some(receipt), Some(sql)) => Some(ExactSourceStage { receipt, sql }),
+        (None, None) => None,
+        _ => bail!("an exact stage receipt requires the original SQL session"),
+    };
+    activate_staged_main_verified_inner(
+        args,
+        profile,
+        managed,
+        Some(SourceActivation { original, exact }),
+    )
+}
+
+struct ExactSourceStage<'a> {
+    receipt: &'a ExactSourceStageReceipt,
+    sql: &'a SqlExec,
+}
+
+struct SourceActivation<'a> {
+    original: &'a crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
+    exact: Option<ExactSourceStage<'a>>,
 }
 
 fn activate_staged_main_verified_inner(
     args: &MssqlActivateStagedMainArgs,
     profile_verification: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
-    source: Option<(
-        &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-        Option<&[crate::mssql_main_activation::MainStorageRow]>,
-    )>,
+    source: Option<SourceActivation<'_>>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    let exact_stage = source.and_then(|(_, exact)| exact);
+    let exact_stage = source.as_ref().and_then(|source| source.exact.as_ref());
     let exact_configuration_module_online = exact_stage.is_some();
     require_staged_main_capability(args, managed.as_deref(), exact_configuration_module_online)?;
     if exact_configuration_module_online
@@ -1167,7 +1193,7 @@ fn activate_staged_main_verified_inner(
     {
         bail!("configuration module source publication requires a verified physical MSSQL binding");
     }
-    let source_preimages = source.map(|(preimages, _)| preimages);
+    let source_preimages = source.as_ref().map(|source| source.original);
     let managed_2342 = managed.is_some()
         && args.platform_profile
             == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342;
@@ -1196,7 +1222,9 @@ fn activate_staged_main_verified_inner(
         &args.sql_pwd_env,
     );
     let user = args.sql_user.as_deref();
-    let sql = if args.retain_for_undo {
+    let sql = if let Some(exact) = exact_stage {
+        exact.sql.clone()
+    } else if args.retain_for_undo {
         guarded_online_undo_sql(
             &args.server,
             user,
@@ -1229,7 +1257,7 @@ fn activate_staged_main_verified_inner(
         &sql,
         &args.database,
     )?;
-    if exact_stage.is_some_and(|expected| expected != inputs.staged.as_slice()) {
+    if exact_stage.is_some_and(|expected| expected.receipt.rows != inputs.staged) {
         bail!("configuration module ConfigSave changed after verified staging");
     }
     if inputs.staged.is_empty() {
@@ -1487,11 +1515,29 @@ fn activate_staged_main_verified_inner(
     let mut worker_switch = None;
     let mut managed_worker = None;
     let mut guarded_online_undo = None;
+    let mut publication_sql_session_id = None;
     if !args.dry_run {
         let worker_plan = worker_options
             .as_ref()
             .map(crate::mssql_worker_switch::prepare_dedicated_worker)
             .transpose()?;
+        let mut publish = || {
+            if let Some(exact) = exact_stage {
+                let client = sql.client().context("missing original SQL client")?;
+                let receipt = crate::mssql_main_activation::publish_retained_online(
+                    client,
+                    &args.database,
+                    &plan,
+                    &exact.receipt.rows,
+                    exact.receipt.session_id,
+                    &mut || Ok(ibcmd_cancel::check()?),
+                )?;
+                publication_sql_session_id = Some(receipt.session_id);
+                Ok(())
+            } else {
+                run_sql_file(&sql, &script)
+            }
+        };
         if let Some(undo) = online_undo {
             let session = managed
                 .as_deref_mut()
@@ -1499,20 +1545,20 @@ fn activate_staged_main_verified_inner(
             guarded_online_undo = Some(session.publish_and_resolve_online(
                 &sql,
                 undo,
-                || run_sql_file(&sql, &script),
+                publish,
                 crate::mssql_managed_worker::cli::choose_online_undo,
             )?);
         } else if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
             // SQL stage was already physically captured by the activation plan.
             // This dispatch journals publication uncertainty and preserves a
             // confirmed COMMIT even when worker handoff cannot be proved.
-            let outcome = session.publish_and_handoff(|| Ok(()), || run_sql_file(&sql, &script))?;
+            let outcome = session.publish_and_handoff(|| Ok(()), publish)?;
             // Inspect the actual typed state before serialization. A confirmed
             // COMMIT without replacement proof must never set executed=true.
             crate::mssql_managed_worker::cli::require_completed(&outcome)?;
             managed_worker = Some(serde_json::to_value(outcome)?);
         } else {
-            run_sql_file(&sql, &script).with_context(|| if live_artifact.is_some() { format!("promotion/cycle 1 may have committed; retained recovery {} and live continuation {} must be inspected before retry",recovery.display(),live_artifact_path.display()) } else {format!("activation outcome must be inspected using retained recovery {} before retry",recovery.display())})?;
+            publish().with_context(|| if live_artifact.is_some() { format!("promotion/cycle 1 may have committed; retained recovery {} and live continuation {} must be inspected before retry",recovery.display(),live_artifact_path.display()) } else {format!("activation outcome must be inspected using retained recovery {} before retry",recovery.display())})?;
         }
         if let Some(artifact) = &live_artifact {
             let SqlBackend::Client(client) = sql.backend() else {
@@ -1555,6 +1601,7 @@ fn activate_staged_main_verified_inner(
         dry_run: args.dry_run,
         executed: !args.dry_run,
         activation: rendered.report,
+        publication_sql_session_id,
         script,
         recovery,
         tail_log_output: if matches!(args.mode, MssqlMainActivationModeArg::Live)
@@ -1655,6 +1702,7 @@ fn activate_by_config_apply(
         dry_run: args.dry_run,
         executed: applied.executed,
         activation: report,
+        publication_sql_session_id: None,
         script,
         recovery,
         tail_log_output: None,
@@ -4686,7 +4734,7 @@ fn stage_source_objects_patch(
 fn read_committed_configuration_module_stage(
     sql: &SqlExec,
     statements: &str,
-) -> Result<Vec<crate::mssql_main_activation::MainStorageRow>> {
+) -> Result<ExactSourceStageReceipt> {
     let SqlBackend::Client(client) = sql.backend() else {
         bail!("the selected configuration module requires the built-in SQL client");
     };
@@ -4694,8 +4742,14 @@ fn read_committed_configuration_module_stage(
     if rows.len() != 4 {
         bail!("the selected configuration module stage receipt must contain four rows");
     }
-    rows.into_iter()
+    let session_id = rows[0].i64(7)?;
+    let rows = rows
+        .into_iter()
         .map(|row| {
+            anyhow::ensure!(
+                row.i64(7)? == session_id,
+                "the exact stage receipt mixed SQL sessions"
+            );
             Ok(crate::mssql_main_activation::MainStorageRow {
                 file_name: row.text(0)?.to_owned(),
                 part_no: row.i64(1)?.try_into()?,
@@ -4706,7 +4760,8 @@ fn read_committed_configuration_module_stage(
                 binary_data: row.binary(6)?.to_owned(),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ExactSourceStageReceipt { rows, session_id })
 }
 
 pub fn stage_exchange_plan_object(
@@ -9999,7 +10054,7 @@ fn build_stage_source_objects_sql(
             "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE CONVERT(bigint,DataSize) <> DATALENGTH(BinaryData) OR DATALENGTH(BinaryData) > {max_row}) OR (SELECT SUM(CONVERT(bigint,DATALENGTH(BinaryData))) FROM dbo.ConfigSave) > {max_stage} THROW 56995, 'Configuration module stage body exceeds the exact receipt bound', 1;\n\
              SELECT FileName, PartNo, CONVERT(int,Attributes) AS Attributes, CONVERT(varchar(27),Creation,121) AS Creation, CONVERT(varchar(27),Modified,121) AS Modified, CONVERT(bigint,DataSize) AS DataSize, CONVERT(varbinary(max),BinaryData) AS BinaryData INTO #ibcmd_exact_source_stage FROM dbo.ConfigSave;\n\
              COMMIT;\n\
-             SELECT FileName, PartNo, Attributes, Creation, Modified, DataSize, BinaryData FROM #ibcmd_exact_source_stage ORDER BY FileName,PartNo;\n\
+             SELECT FileName, PartNo, Attributes, Creation, Modified, DataSize, BinaryData, @@SPID AS SessionId FROM #ibcmd_exact_source_stage ORDER BY FileName,PartNo;\n\
              DROP TABLE #ibcmd_exact_source_stage;\n",
             max_row = crate::mssql_main_activation::MAX_ROW_BYTES,
             max_stage = crate::mssql_main_activation::MAX_PLAN_BYTES,

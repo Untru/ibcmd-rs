@@ -187,12 +187,19 @@ fn apply_source_change_inner(
     } else {
         Vec::new()
     };
+    let original_sql = (exact_configuration_module_online && !args.dry_run)
+        .then(|| source_sql(args, true))
+        .transpose()?;
+    let read_sql = || match &original_sql {
+        Some(sql) => Ok(sql.clone()),
+        None => main_read_sql(args),
+    };
     // Keep the originals from before export: the activation's ordinary
     // post-stage snapshot cannot protect unchanged reference descriptors.
     let source_preimages = if full_owner_export {
         Some(
             crate::mssql_config_apply::dynamic::SourceOwnerPreimages::capture(
-                &main_read_sql(args)?,
+                &read_sql()?,
                 &args.database,
                 &selected_storage_file_names,
             )?,
@@ -276,7 +283,7 @@ fn apply_source_change_inner(
                 base: None,
                 sync: false,
             },
-            Some(main_read_sql(args)?),
+            Some(read_sql()?),
         )?;
         if full_owner_export {
             ensure_full_owner_export_complete(
@@ -293,11 +300,11 @@ fn apply_source_change_inner(
                 &report,
             )?;
         }
-        active_dynamic_generation(args)?
+        active_dynamic_generation(&read_sql()?, &args.database)?
     };
     let active_export_ms = export_started.elapsed().as_millis();
     if let Some(original) = &source_preimages {
-        original.require_current(&main_read_sql(args)?, &args.database)?;
+        original.require_current(&read_sql()?, &args.database)?;
     }
 
     copy_source_tree(&active_root, &proposed_root)?;
@@ -388,7 +395,7 @@ fn apply_source_change_inner(
         preflight_classified_worker_source(args.mode, args.dry_run, &classified)?;
     }
     if args.extension.is_none() {
-        preflight_main_publication(args)?;
+        preflight_main_publication(args, &read_sql()?)?;
     }
     // An exclusive activation is refused on the cluster's word when the infobase has
     // clients (#409 F-3), and on the database's when a session other than the tool's
@@ -400,20 +407,13 @@ fn apply_source_change_inner(
             &args.ras_endpoint,
             &profile_verification,
         )?;
-        crate::mssql_platform_profile::refuse_foreign_sessions(
-            &main_read_sql(args)?,
-            &args.database,
-            &own,
-        )?;
+        crate::mssql_platform_profile::refuse_foreign_sessions(&read_sql()?, &args.database, &own)?;
     }
     if args.extension.is_none()
         && matches!(args.mode, MssqlMainActivationModeArg::Live)
         && !profile_verification.physical_database_binding_verified
     {
-        crate::mssql_platform_profile::refuse_unbound_live_sessions(
-            &main_read_sql(args)?,
-            &args.database,
-        )?;
+        crate::mssql_platform_profile::refuse_unbound_live_sessions(&read_sql()?, &args.database)?;
     }
     // The live switch is refused, before the stage, when the database has no log backup chain, the tail directory is not there or
     // not writable, or sessions have open work that the switch would roll back (#409 F-9, F-10). The gate at the head of the
@@ -423,7 +423,7 @@ fn apply_source_change_inner(
         args.tail_log_output.as_deref().and_then(Path::to_str),
     ) {
         (true, Some(tail)) => crate::mssql_live_gate::preflight_live(
-            &main_read_sql(args)?,
+            &read_sql()?,
             &args.database,
             tail,
             args.interrupt_sessions,
@@ -449,7 +449,7 @@ fn apply_source_change_inner(
     let path_prefix = owner_prefix(&selected_path)?;
     let staging_started = Instant::now();
     if let Some(original) = &source_preimages {
-        original.require_current(&main_read_sql(args)?, &args.database)?;
+        original.require_current(&read_sql()?, &args.database)?;
     }
     let build_stage = || {
         let mut exact_stage = None;
@@ -502,7 +502,7 @@ fn apply_source_change_inner(
                     path_prefix: vec![path_prefix.clone()],
                     output: None,
                 },
-                Some(main_read_sql(args)?),
+                Some(read_sql()?),
                 Some(&compiler_source),
             )?)?
         } else {
@@ -544,7 +544,7 @@ fn apply_source_change_inner(
                 base_free: false,
                 verify: false,
             };
-            let sql = main_read_sql(args)?;
+            let sql = read_sql()?;
             let mut stage = if exact_configuration_module_online {
                 crate::mssql::stage_exact_configuration_module_source(
                     &stage_args,
@@ -590,7 +590,8 @@ fn apply_source_change_inner(
                 profile,
                 managed.as_deref_mut(),
                 original,
-                exact_stage.as_deref(),
+                exact_stage.as_ref(),
+                original_sql.as_ref(),
             )
         } else if let Some(session) = managed.as_deref_mut() {
             crate::mssql::activate_staged_main_managed_verified(activation_args, profile, session)
@@ -1569,6 +1570,10 @@ fn ensure_bounded_export_complete(
 
 /// The connection the reads of the apply's own preflights use.
 fn main_read_sql(args: &MssqlApplySourceChangeArgs) -> Result<SqlExec> {
+    source_sql(args, false)
+}
+
+fn source_sql(args: &MssqlApplySourceChangeArgs, retain_session: bool) -> Result<SqlExec> {
     let password = if args.sql_user.is_some() {
         args.sql_pwd
             .clone()
@@ -1578,7 +1583,7 @@ fn main_read_sql(args: &MssqlApplySourceChangeArgs) -> Result<SqlExec> {
         None
     };
     // Export, parity preparation, staging and activation share this policy.
-    SqlExec::from_options(SqlOptions {
+    let options = SqlOptions {
         sqlcmd: args.sqlcmd.as_deref(),
         bcp: args.bcp_executable.as_deref(),
         server: &args.server,
@@ -1586,7 +1591,12 @@ fn main_read_sql(args: &MssqlApplySourceChangeArgs) -> Result<SqlExec> {
         password: password.as_deref(),
         password_env: &args.sql_pwd_env,
         trust_server_certificate: args.sqlcmd_trust_cert,
-    })
+    };
+    if retain_session {
+        SqlExec::from_options_retaining_session(options)
+    } else {
+        SqlExec::from_options(options)
+    }
 }
 
 fn preflight_classified_worker_source(
@@ -1649,10 +1659,9 @@ fn preflight_tail_log(args: &MssqlApplySourceChangeArgs) -> Result<()> {
 /// The rows are read as stored -- the state the activation checks and writes
 /// -- and the plan of the activation makes the same checks
 /// ([`crate::mssql_main_activation::preflight_publication`]).
-fn preflight_main_publication(args: &MssqlApplySourceChangeArgs) -> Result<()> {
-    let sql = main_read_sql(args)?;
+fn preflight_main_publication(args: &MssqlApplySourceChangeArgs, sql: &SqlExec) -> Result<()> {
     let fetch = |table: &str, names: &std::collections::BTreeSet<String>| {
-        crate::mssql_dump::fetch_main_activation_rows(&sql, &args.database, table, names)
+        crate::mssql_dump::fetch_main_activation_rows(sql, &args.database, table, names)
     };
     let versions = fetch(
         "Config",
@@ -1706,11 +1715,10 @@ fn tables_touched_by_config_apply(activation: Option<&Value>) -> Option<Vec<Stri
 /// and write it over the exported file -- a second mechanism for the same job
 /// that the export's view had made unreachable (F-16) and that would run again
 /// now that the export's view no longer outlives the export.
-fn active_dynamic_generation(args: &MssqlApplySourceChangeArgs) -> Result<Option<String>> {
+fn active_dynamic_generation(sql: &SqlExec, database: &str) -> Result<Option<String>> {
     let marker_name = std::collections::BTreeSet::from(["DynamicallyUpdated".to_owned()]);
-    let sql = main_read_sql(args)?;
     let fetch = |table: &str, names: &std::collections::BTreeSet<String>| {
-        crate::mssql_dump::fetch_main_activation_rows(&sql, &args.database, table, names)
+        crate::mssql_dump::fetch_main_activation_rows(sql, database, table, names)
     };
     let config_marker = fetch("Config", &marker_name)?;
     let params_marker = fetch("Params", &marker_name)?;

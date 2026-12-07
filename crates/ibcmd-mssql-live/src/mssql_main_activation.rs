@@ -880,7 +880,13 @@ pub fn render_main_activation_sql_with(
     tail_log_output: Option<&str>,
     interrupt_sessions: bool,
 ) -> Result<MainActivationScript, MainActivationError> {
-    render_main_activation_sql_internal(database, plan, tail_log_output, interrupt_sessions, false)
+    render_main_activation_sql_internal(
+        database,
+        plan,
+        tail_log_output,
+        interrupt_sessions,
+        Completion::Script,
+    )
 }
 
 pub fn render_main_activation_checkpoint(
@@ -899,10 +905,100 @@ pub fn render_main_activation_checkpoint(
         plan,
         tail_log_output,
         interrupt_sessions,
-        true,
+        Completion::Checkpoint,
     )?;
     script.report.live_session_switch_expected = false;
     Ok(script)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Script,
+    Checkpoint,
+    HeldTransaction,
+}
+
+const PUBLICATION_ROWS: &str = "#IbcmdPublicationRows";
+const PUBLICATION_ROWS_DDL: &str = "CREATE TABLE #IbcmdPublicationRows (Relation tinyint NOT NULL, FileName nvarchar(4000) NOT NULL, PartNo int NOT NULL, Creation varchar(27) NOT NULL, Modified varchar(27) NOT NULL, Attributes int NOT NULL, DataSize bigint NOT NULL, BinaryData varbinary(max) NOT NULL);";
+const PROPOSED: u8 = 0;
+const EXPECTED: u8 = 1;
+
+/// Publish the exact staged generation and confirm COMMIT on the connection
+/// that transferred the expected rows. The caller must pass the retained
+/// client that captured and staged the source change.
+pub fn publish_retained_online(
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+    plan: &MainActivationPlan,
+    captured_stage: &[MainStorageRow],
+    original_session_id: i64,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<crate::sql::SqlCommitReceipt> {
+    use crate::sql::{LocalStage, ScriptVariables, SqlParam};
+    anyhow::ensure!(
+        plan.mode == MainActivationMode::Online,
+        "retained publication requires ONLINE mode"
+    );
+    anyhow::ensure!(
+        !captured_stage.is_empty(),
+        "retained publication requires an exact stage"
+    );
+    let rows = captured_stage
+        .iter()
+        .map(|row| (PROPOSED, row))
+        .chain(plan.active_rows.iter().map(|row| (EXPECTED, row)))
+        .map(|(relation, row)| {
+            Ok(vec![
+                SqlParam::U8(relation),
+                SqlParam::Text(&row.file_name),
+                SqlParam::I32(row.part_no),
+                SqlParam::Text(&row.creation),
+                SqlParam::Text(&row.modified),
+                SqlParam::I32(row.attributes),
+                SqlParam::I64(row.data_size.try_into()?),
+                SqlParam::Binary(&row.binary_data),
+            ])
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let stage = LocalStage {
+        create: PUBLICATION_ROWS_DDL,
+        table: PUBLICATION_ROWS,
+        columns: &[
+            "Relation",
+            "FileName",
+            "PartNo",
+            "Creation",
+            "Modified",
+            "Attributes",
+            "DataSize",
+            "BinaryData",
+        ],
+        rows: &rows,
+    };
+    let rendered = render_main_activation_sql_internal(
+        database,
+        plan,
+        None,
+        false,
+        Completion::HeldTransaction,
+    )?;
+    client.run_local_stage_with_precommit(
+        &stage,
+        &rendered.sql,
+        ScriptVariables::Refuse,
+        check,
+        &mut |session| {
+            let rows = session.query_rows(
+                "SELECT CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END, (SELECT COUNT_BIG(*) FROM dbo.ConfigSave), @@SPID",
+                &[SqlParam::Text(database)],
+            )?;
+            anyhow::ensure!(
+                rows.len() == 1 && rows[0].i64(0)? == 1 && rows[0].i64(1)? == 0 && rows[0].i64(2)? == original_session_id,
+                "retained ONLINE postimage differs from the original session, bound database or empty stage"
+            );
+            Ok(())
+        },
+    )
 }
 
 fn render_main_activation_sql_internal(
@@ -910,7 +1006,7 @@ fn render_main_activation_sql_internal(
     plan: &MainActivationPlan,
     tail_log_output: Option<&str>,
     interrupt_sessions: bool,
-    checkpoint: bool,
+    completion: Completion,
 ) -> Result<MainActivationScript, MainActivationError> {
     if plan.is_carried_out_by_config_apply() {
         return Err(MainActivationError::SafetyGate(
@@ -972,8 +1068,26 @@ fn render_main_activation_sql_internal(
         .chain(&plan.consumed_stage_rows)
         .cloned()
         .collect();
-    render_expected_table(&mut sql, "ExpectedStage", &exact_stage);
-    render_expected_table(&mut sql, "ExpectedActive", &plan.active_rows);
+    let held = completion == Completion::HeldTransaction;
+    if held {
+        render_retained_expected_table(
+            &mut sql,
+            "ExpectedStage",
+            PROPOSED,
+            exact_stage.len(),
+            57201,
+        );
+        render_retained_expected_table(
+            &mut sql,
+            "ExpectedActive",
+            EXPECTED,
+            plan.active_rows.len(),
+            57202,
+        );
+    } else {
+        render_expected_table(&mut sql, "ExpectedStage", &exact_stage);
+        render_expected_table(&mut sql, "ExpectedActive", &plan.active_rows);
+    }
     render_exact_set_assertion(&mut sql, "ConfigSave", "ExpectedStage", 57201);
     render_selected_assertion(&mut sql, "Config", "ExpectedActive", 57202);
     render_marker_assertion(&mut sql, "Config", plan.config_marker.as_ref(), 57203);
@@ -1000,8 +1114,7 @@ fn render_main_activation_sql_internal(
         )
         .unwrap();
         writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.ConfigSave) THROW 57206, 'ConfigSave postcondition failed', 1;").unwrap();
-        writeln!(sql, "COMMIT TRANSACTION;").unwrap();
-        render_catch(&mut sql, None);
+        finish_publication_sql(&mut sql, held);
         return Ok(MainActivationScript {
             sql,
             report: plan.dry_run_report(),
@@ -1057,10 +1170,9 @@ fn render_main_activation_sql_internal(
             ),
         );
     }
-    writeln!(sql, "COMMIT TRANSACTION;").unwrap();
-    render_catch(&mut sql, None);
+    finish_publication_sql(&mut sql, held);
     if let Some(tail) = live_tail.as_deref() {
-        if checkpoint {
+        if completion == Completion::Checkpoint {
             render_live_recovery(
                 &mut sql,
                 &database,
@@ -1091,6 +1203,15 @@ fn render_main_activation_sql_internal(
         report: plan.dry_run_report(),
         recovery: plan.recovery.clone(),
     })
+}
+
+fn finish_publication_sql(sql: &mut String, held: bool) {
+    if held {
+        sql.push_str("END TRY\nBEGIN CATCH\nSET XACT_ABORT OFF;\nTHROW;\nEND CATCH;\n");
+    } else {
+        sql.push_str("COMMIT TRANSACTION;\n");
+        render_catch(sql, None);
+    }
 }
 
 fn render_ordinary_transition(
@@ -1163,7 +1284,7 @@ fn render_online_transition(sql: &mut String, plan: &MainActivationPlan) {
 }
 
 fn render_expected_table(sql: &mut String, variable: &str, rows: &[MainStorageRow]) {
-    writeln!(sql, "DECLARE @{variable} TABLE (FileName nvarchar(4000) NOT NULL, PartNo int NOT NULL, Creation varchar(27) NOT NULL, Modified varchar(27) NOT NULL, Attributes int NOT NULL, DataSize bigint NOT NULL, ByteLength bigint NOT NULL, Digest varbinary(32) NOT NULL, PRIMARY KEY(FileName,PartNo));").unwrap();
+    declare_expected_table(sql, variable);
     for row in rows {
         writeln!(
             sql,
@@ -1181,8 +1302,30 @@ fn render_expected_table(sql: &mut String, variable: &str, rows: &[MainStorageRo
     }
 }
 
+fn declare_expected_table(sql: &mut String, variable: &str) {
+    writeln!(sql, "DECLARE @{variable} TABLE (FileName nvarchar(4000) NOT NULL, PartNo int NOT NULL, Creation varchar(27) NOT NULL, Modified varchar(27) NOT NULL, Attributes int NOT NULL, DataSize bigint NOT NULL, ByteLength bigint NOT NULL, Digest varbinary(32) NOT NULL, PRIMARY KEY(FileName,PartNo));").unwrap();
+}
+
+fn render_retained_expected_table(
+    sql: &mut String,
+    variable: &str,
+    relation: u8,
+    count: usize,
+    code: u32,
+) {
+    declare_expected_table(sql, variable);
+    writeln!(sql, "INSERT @{variable} SELECT FileName,PartNo,Creation,Modified,Attributes,DataSize,DATALENGTH(BinaryData),HASHBYTES('SHA2_256',BinaryData) FROM {PUBLICATION_ROWS} WHERE Relation={relation}; IF @@ROWCOUNT <> {count} THROW {code}, 'retained {variable} count differs', 1;").unwrap();
+}
+
 fn render_exact_set_assertion(sql: &mut String, table: &str, expected: &str, code: u32) {
-    writeln!(sql, "IF EXISTS (SELECT FileName,PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} WITH (UPDLOCK,HOLDLOCK) EXCEPT SELECT FileName,PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest FROM @{expected}) OR EXISTS (SELECT FileName,PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest FROM @{expected} EXCEPT SELECT FileName,PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} WITH (UPDLOCK,HOLDLOCK)) THROW {code}, '{table} exact snapshot drifted', 1;").unwrap();
+    const EXACT_NAME: &str = "CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName)),DATALENGTH(CONVERT(nvarchar(max),FileName))";
+    let actual = format!(
+        "SELECT {EXACT_NAME},PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} WITH (UPDLOCK,HOLDLOCK)"
+    );
+    let wanted = format!(
+        "SELECT {EXACT_NAME},PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest FROM @{expected}"
+    );
+    writeln!(sql, "IF EXISTS ({actual} EXCEPT {wanted}) OR EXISTS ({wanted} EXCEPT {actual}) THROW {code}, '{table} exact snapshot drifted', 1;").unwrap();
 }
 
 fn render_selected_assertion(sql: &mut String, table: &str, expected: &str, code: u32) {

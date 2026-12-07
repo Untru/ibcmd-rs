@@ -595,3 +595,20 @@ a space preserved ordinary SQL equality and returned error 57203 from
 the guarded comparison. The control measured the row predicate in
 isolation. The 8.3.27.2342 client observation above covers publication
 with an unchanged stage.
+
+## Retained SQL session for configuration module publication
+
+The exact ONLINE configuration-module route uses one built-in SQL session
+for source preimages, staging and activation. Staging returns its server
+session ID alongside the four physical rows. The publisher transfers the
+proposed and expected rows as parameters to session-local storage. The
+publication transaction compares the staged inventory by physical spelling
+and hashes. Before COMMIT, it checks the original SPID, the bound database
+and the empty stage. The transport requires an explicit COMMIT receipt on
+that session. The usual guard script remains available as an artifact.
+
+Two live SQL Server 16.0.1220.3 tests verified parameter transfer, precommit
+observation and receipt on the original SPID, confirmed rollback for a
+rejected postimage, and refusal to reconnect or replay after a simulated
+failure response following COMMIT. An independent connection read the
+single committed row in the latter control.
