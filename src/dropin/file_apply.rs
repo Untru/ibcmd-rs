@@ -97,6 +97,11 @@ pub(super) fn execute(
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no File infobase"))?;
-    let profile = super::first_profile::for_existing(common, &config)?;
-    ibcmd_config_apply::file_apply::apply_with_expected_stage(path, profile, request.expected_stage)
+    let (profile, build) = super::first_profile::for_existing_file(common, &config)?;
+    ibcmd_config_apply::file_apply::apply_with_structural_build(
+        path,
+        profile,
+        request.expected_stage,
+        build,
+    )
 }

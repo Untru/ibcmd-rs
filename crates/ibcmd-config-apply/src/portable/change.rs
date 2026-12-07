@@ -18,8 +18,35 @@ use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
     check::{Rows, check_change},
     same_backend,
+    structural::{self, StructuralFacts},
 };
+use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
+
+/// Exact measured File builds for an existing structural transition. A
+/// source dialect, compatibility mode or platform release is not a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingStructuralBuild {
+    Platform83_2214,
+    Platform85_1529,
+}
+
+impl ExistingStructuralBuild {
+    fn name_allocation(self, profile: BootstrapProfile) -> Result<NameAllocation> {
+        let (expected, allocation) = match self {
+            Self::Platform83_2214 => (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
+            Self::Platform85_1529 => (
+                BootstrapProfile::Platform85,
+                NameAllocation::Platform85_1529,
+            ),
+        };
+        ensure!(
+            expected == profile,
+            "exact structural build does not match target profile"
+        );
+        Ok(allocation)
+    }
+}
 
 /// Only a held backend reader in this crate can construct these facts.
 /// The semantic source fingerprint alone does not prove that registration
@@ -31,6 +58,8 @@ pub struct ChangeContext {
     profile: BootstrapProfile,
     registration_work: bool,
     mobile_generation: Uuid,
+    structural: Option<StructuralFacts>,
+    structural_build: Option<ExistingStructuralBuild>,
 }
 
 impl ChangeContext {
@@ -46,7 +75,18 @@ impl ChangeContext {
             profile,
             registration_work,
             mobile_generation: Uuid::new_v4(),
+            structural: None,
+            structural_build: None,
         })
+    }
+
+    pub(crate) fn with_structural_facts(mut self, facts: StructuralFacts) -> Self {
+        self.structural = Some(facts);
+        self
+    }
+    pub(crate) fn with_structural_build(mut self, build: Option<ExistingStructuralBuild>) -> Self {
+        self.structural_build = build;
+        self
     }
 }
 
@@ -111,7 +151,18 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
-    check_change(source, context.profile)?;
+    let mut structural = if let Some(facts) = &context.structural {
+        Some(structural::decide(
+            source,
+            &context.publication_binding,
+            context.profile,
+            facts,
+            context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
+        )?)
+    } else {
+        check_change(source, context.profile)?;
+        None
+    };
     for row in source
         .active
         .iter()
@@ -138,6 +189,9 @@ pub fn plan_change(
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
     let mut warnings = Vec::new();
+    if let Some(plan) = &mut structural {
+        structural::publish(source, &mut output, plan, now)?;
+    }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
             &mobile,
@@ -155,6 +209,7 @@ pub fn plan_change(
         output,
         created_tables: Vec::new(),
         initial_rows: Vec::new(),
+        structural,
         preserved_platform_state: vec!["application and extension records"],
         generation: staged,
         context: Some(context.publication_binding.clone()),

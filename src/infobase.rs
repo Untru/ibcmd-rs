@@ -516,13 +516,17 @@ fn export_config_report_policy(
     dump_args.sync = sync;
     dump_args.overwrite = overwrite;
     dump_args.chart_series_names = chart_series_names;
-    let dump = crate::mssql_dump::dump_config_with(
-        &dump_args,
-        crate::mssql_dump::DumpHooks {
-            native_versions,
-            ..Default::default()
-        },
-    )?;
+    // The offline rows and storage views used by the dump are process-wide.
+    // Use the same owner as stored_objects and standalone CF operations.
+    let dump = ibcmd_cancel::exclusive(|| {
+        crate::mssql_dump::dump_config_with(
+            &dump_args,
+            crate::mssql_dump::DumpHooks {
+                native_versions,
+                ..Default::default()
+            },
+        )
+    })?;
 
     let exported_files = if count_exported_files {
         Some(count_files(&output_dir)?)
@@ -1362,7 +1366,7 @@ fn settle_platform(
                     if !incremental {
                         prepare_output_dir(&absolute_path(output_dir)?, overwrite)?;
                     }
-                    let (compatible, snapshot) =
+                    let (compatible, snapshot) = ibcmd_cancel::exclusive(|| {
                         crate::mssql_dump::model_export::configuration_compatibility_with_snapshot(
                             &dump_args(
                                 known,
@@ -1374,7 +1378,8 @@ fn settle_platform(
                                 Vec::new(),
                                 InfobaseConfigSourceVersion::V2_20,
                             ),
-                        )?;
+                        )
+                    })?;
                     *pending_snapshot.borrow_mut() = snapshot;
                     Ok(compatible)
                 };
@@ -1977,6 +1982,80 @@ mod tests {
             base: None,
             sync: false,
         }
+    }
+
+    // The low-level exporter shares process-wide offline rows with editor
+    // operations. An ordinary command must wait for an existing owner,
+    // including inventory-only and selected-object reads.
+    fn assert_ordinary_export_waits_for_engine(action: &str) {
+        use std::{io::Read, sync::mpsc, thread, time::Duration};
+
+        let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
+        let db = scratch.join("db");
+        fs::create_dir(&db).unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.1CD.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
+        let mut args = export_args("unused");
+        args.db_path = Some(db);
+        args.dbms = None;
+        args.db_server = None;
+        args.db_name = None;
+        args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
+        args.output_dir = scratch.join("out");
+
+        let owner = ibcmd_cancel::engine();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let action_owned = action.to_owned();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = match action_owned.as_str() {
+                "export" => super::export_config_native(&args).map(|_| ()),
+                "info" => super::export_commands::info(&args).map(|_| ()),
+                "objects" => {
+                    super::export_commands::objects(&args, &["Configuration".to_owned()], false)
+                }
+                _ => unreachable!(),
+            };
+            result_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(owner);
+        let waited = matches!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        let result = match early {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => result_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("export did not complete after the engine owner released the lock"),
+            Err(error) => panic!("export worker disconnected: {error}"),
+        };
+        worker.join().unwrap();
+        assert!(
+            waited,
+            "{action} did not wait for the existing engine owner"
+        );
+        result.unwrap();
+    }
+
+    #[test]
+    fn ordinary_main_export_waits_for_engine() {
+        assert_ordinary_export_waits_for_engine("export");
+    }
+
+    #[test]
+    fn ordinary_main_export_info_waits_for_engine() {
+        assert_ordinary_export_waits_for_engine("info");
+    }
+
+    #[test]
+    fn ordinary_main_export_objects_waits_for_engine() {
+        assert_ordinary_export_waits_for_engine("objects");
     }
 
     fn native_pipeline_refuses_stale_preflight_reference(case: &str, existing: bool) {

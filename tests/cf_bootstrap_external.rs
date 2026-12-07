@@ -127,6 +127,95 @@ fn a_report_builds_from_its_tree_alone() {
     );
 }
 
+/// Historical public native trees are independent input to the drop-in
+/// route; the 85 trees were also opened/exported by exact native 1529.
+#[test]
+fn dropin_combined_external_packages_preserve_frozen_native_source() {
+    use sha2::{Digest, Sha256};
+
+    let scratch = crate::common::temp_dir("dropin-combined-external");
+    fs::create_dir(&*scratch).unwrap();
+    // CI uses the pinned public fixture submodule. A compact worktree may
+    // point at another copy only if each immutable source digest matches.
+    let coverage = std::env::var_os("IBCMD_RS_TEST_EXTERNAL_COVERAGE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures/coverage")
+        });
+    for (profile, oracle, suffix, sha) in [
+        (
+            "8.3.27.2214",
+            "8.3.27.2342",
+            "epf",
+            "49e65f401735560d93218aa70fc899076784d15c9ab239f1c186a77b1113724f",
+        ),
+        (
+            "8.3.27.2214",
+            "8.3.27.2342",
+            "erf",
+            "c2129b4035be8e1c620b1742f480b3a30927ca71a0d0997eaa5002cfe2b601ed",
+        ),
+        (
+            "8.5.1.1529",
+            "8.5.1.1150",
+            "epf",
+            "c96bfa14caa94c86945594bd2b5faa4e909cb7b46e0b062d3eafe9d453ef8ca9",
+        ),
+        (
+            "8.5.1.1529",
+            "8.5.1.1150",
+            "erf",
+            "435c461478bc43b7f6537578f94878978a9df9d323ac5452f05256df18d4af56",
+        ),
+    ] {
+        let source = coverage
+            .join(oracle)
+            .join("external")
+            .join(format!("combined-{suffix}"))
+            .join("native/CovCombined.xml");
+        let expected = fs::read(&source).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&expected)), sha);
+        let output = scratch.join(format!("{profile}.{suffix}"));
+        let rendered = scratch.join(format!("{profile}-{suffix}"));
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "import", "--out"])
+            .arg(&output)
+            .args(["--platform", profile])
+            .arg(&source)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{profile} {suffix}: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&output)
+            .arg(&rendered)
+            .args(["--platform", profile])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{profile} {suffix}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            files(&rendered),
+            vec![("CovCombined.xml".into(), expected.clone())]
+        );
+        assert_eq!(fs::read(&source).unwrap(), expected);
+        println!(
+            "{profile} {suffix}: exact retained native source, {} bytes",
+            expected.len()
+        );
+    }
+}
+
 /// The tree's own identities, in order of first appearance: object uuids
 /// and the ids of its contained and generated types. Platform class ids
 /// (`<xr:ClassId>`) stay.

@@ -122,6 +122,26 @@ fn same_path(left: &Path, right: &Path) -> bool {
     prefix_of(left, right) && prefix_of(right, left)
 }
 
+pub(super) fn require_disjoint(left: &Path, right: &Path) -> Result<()> {
+    let (left, _) = project(left)?;
+    let (right, _) = project(right)?;
+    ensure!(
+        !prefix_of(&left, &right) && !prefix_of(&right, &left),
+        "source and package/report destinations overlap"
+    );
+    Ok(())
+}
+
+pub(super) fn require_scratch_outside(source: &Path, scratch: &Path) -> Result<()> {
+    let (source, _) = project(source)?;
+    let (scratch, _) = project(scratch)?;
+    ensure!(
+        !prefix_of(&source, &scratch),
+        "scratch is inside the source tree"
+    );
+    Ok(())
+}
+
 fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -132,6 +152,7 @@ fn absent(path: &Path) -> Result<()> {
 
 pub(super) struct ProtectedReport {
     output: PathBuf,
+    protected_sources: Vec<PathBuf>,
     report: PathBuf,
     projected: PathBuf,
     ancestor: PathBuf,
@@ -141,6 +162,17 @@ pub(super) struct ProtectedReport {
 
 impl ProtectedReport {
     pub(super) fn prepare(output: &Path, report: &Path) -> Result<Self> {
+        Self::prepare_with_sources(output, report, Vec::new())
+    }
+
+    pub(super) fn prepare_with_sources(
+        output: &Path,
+        report: &Path,
+        protected_sources: Vec<PathBuf>,
+    ) -> Result<Self> {
+        for source in &protected_sources {
+            require_disjoint(source, report)?;
+        }
         let (output_projected, _) = project(output)?;
         let (projected, ancestor) = project(report)?;
         ensure!(
@@ -158,6 +190,7 @@ impl ProtectedReport {
         let ancestor_identity = file_identity(&guard)?;
         Ok(Self {
             output: output.to_owned(),
+            protected_sources,
             report: report.to_owned(),
             projected,
             ancestor,
@@ -166,7 +199,10 @@ impl ProtectedReport {
         })
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
+        for source in &self.protected_sources {
+            require_disjoint(source, &self.report)?;
+        }
         let (output, _) = project(&self.output)?;
         let (report, _) = project(&self.report)?;
         ensure!(

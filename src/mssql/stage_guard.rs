@@ -814,6 +814,31 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     }
 }
 
+/// Full source-publication proof. The indexed UI comparison below collapses
+/// scalar whitespace and some XML structure for diagnostics; it is not an
+/// equivalence contract for publishing a newly compiled artifact.
+pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
+    if state == tree {
+        return true;
+    }
+    match content_kind(relative) {
+        ContentKind::Xml => {
+            let normalized = normalize_native_import_tree_xml(relative, tree);
+            ibcmd_xml::equal_ignoring_source_formatting(state, normalized.as_ref())
+        }
+        ContentKind::Text => {
+            let normalize = |bytes: &[u8]| {
+                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .map(|text| text.replace("\r\n", "\n"))
+            };
+            matches!((normalize(state), normalize(tree)), (Some(a), Some(b)) if a == b)
+        }
+        ContentKind::Binary => false,
+    }
+}
+
 /// Applies the exact canonicalizations that native `ibcmd config import`
 /// performs when importing legacy XML exported from a `.cf` database:
 /// 1. Dropping nil UUID `<Group>00000000-0000-0000-0000-000000000000</Group>`
@@ -1247,6 +1272,38 @@ fn refusal_text(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strict_source_proof_preserves_significant_xml_and_utf8_data() {
+        use super::{compare_content, strict_source_content_equal};
+        let xml_cases: &[(&[u8], &[u8])] = &[
+            (b"<r><x> keep </x></r>", b"<r><x>keep</x></r>"),
+            (
+                b"<r xmlns:a='urn:a' xmlns:b='urn:b'><a:v/></r>",
+                b"<r xmlns:a='urn:a' xmlns:b='urn:b'><b:v/></r>",
+            ),
+            (b"<r><x/><y/></r>", b"<r><y/><x/></r>"),
+            (b"<r><x></x><y/></r>", b"<r><y/></r>"),
+        ];
+        for (source, state) in xml_cases {
+            assert!(
+                compare_content("sample.xml", state, source).is_none(),
+                "the diagnostic projection does not retain this distinction"
+            );
+            assert!(!strict_source_content_equal("sample.xml", state, source));
+        }
+        assert!(compare_content("sample.bsl", &[0xff], &[0xfe]).is_none());
+        assert!(!strict_source_content_equal("sample.bsl", &[0xff], &[0xfe]));
+        assert!(strict_source_content_equal(
+            "sample.xml",
+            b"<r a='1' b='2'><x/><y> keep </y></r>",
+            b"\xef\xbb\xbf<r b='2' a='1'>\n <x></x><y> keep </y>\n</r>"
+        ));
+        assert!(strict_source_content_equal(
+            "sample.bsl",
+            b"\xef\xbb\xbfProcedure A()\r\nEndProcedure\r\n",
+            b"Procedure A()\nEndProcedure\n"
+        ));
+    }
     use super::*;
 
     fn xml(body: &str) -> Vec<u8> {

@@ -168,8 +168,10 @@ fn graph_refuses_incomplete_aliased_and_corrupt_physical_parts() {
 fn custody_refusal_before_link_and_cleanup_warning_after_link_are_distinct() {
     struct FaultCustody {
         inner: SaveCustody,
-        checks: Cell<usize>,
-        fail: usize,
+        callback_complete: Cell<bool>,
+        published: Cell<bool>,
+        injected: Cell<bool>,
+        fail_after_link: bool,
     }
     impl BootstrapPublicationCustody for FaultCustody {
         fn check_parent(&self) -> Result<(), StorageBuildError> {
@@ -183,10 +185,13 @@ fn custody_refusal_before_link_and_cleanup_warning_after_link_are_distinct() {
             path: &Path,
             opened: Option<&File>,
         ) -> Result<(), StorageBuildError> {
-            let count = self.checks.get();
-            self.checks.set(count + 1);
             self.inner.check_temporary(path, opened)?;
-            if count == self.fail {
+            // Check actual phases rather than the number of identity reads;
+            // additional full-file proof must not retarget this fault.
+            if self.callback_complete.get()
+                && self.published.get() == self.fail_after_link
+                && !self.injected.replace(true)
+            {
                 return Err(StorageBuildError::Interrupted(
                     "simulated custody failure".into(),
                 ));
@@ -194,18 +199,26 @@ fn custody_refusal_before_link_and_cleanup_warning_after_link_are_distinct() {
             Ok(())
         }
         fn check_published(&self, path: &Path) -> Result<(), StorageBuildError> {
-            self.inner.check_published(path)
+            self.inner.check_published(path)?;
+            self.published.set(true);
+            Ok(())
+        }
+        fn before_publish(&self) -> Result<(), StorageBuildError> {
+            self.callback_complete.set(true);
+            Ok(())
         }
     }
-    for fail in [2, 3] {
+    for fail_after_link in [false, true] {
         let scratch = crate::test_scratch::TestScratch::new("active-cfe-custody");
         let output = scratch.join("out.cfe");
         let sentinel = scratch.join("unrelated");
         fs::write(&sentinel, b"keep").unwrap();
         let mut custody = FaultCustody {
             inner: SaveCustody::new(output.parent().unwrap()).unwrap(),
-            checks: Cell::new(0),
-            fail,
+            callback_complete: Cell::new(false),
+            published: Cell::new(false),
+            injected: Cell::new(false),
+            fail_after_link,
         };
         let output = custody.inner.canonical_parent.join("out.cfe");
         let result = write_rows_cfe_with_policy(
@@ -214,7 +227,7 @@ fn custody_refusal_before_link_and_cleanup_warning_after_link_are_distinct() {
             &mut || Ok(()),
             &mut custody,
         );
-        if fail == 2 {
+        if !fail_after_link {
             assert!(result.is_err());
             assert!(!output.exists());
             assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 1);

@@ -1,5 +1,6 @@
 //! Common atomic source tree publication for named and bundled extensions.
 mod tree;
+pub(super) use tree::SourceTree;
 pub(crate) use tree::seal_tree;
 pub(crate) use tree::{TreeWitness, certify_report, verify_tree};
 
