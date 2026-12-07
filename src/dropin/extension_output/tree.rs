@@ -31,6 +31,12 @@ pub(in crate::dropin) struct SourceTree {
     pub(in crate::dropin) root: PathBuf,
     pub(in crate::dropin) witness: TreeWitness,
     ignore_git: bool,
+    external: Option<ExternalSelection>,
+}
+
+struct ExternalSelection {
+    xml: PathBuf,
+    companion: PathBuf,
 }
 
 impl SourceTree {
@@ -53,7 +59,60 @@ impl SourceTree {
             root,
             witness,
             ignore_git,
+            external: None,
         })
+    }
+
+    /// Native external import names a root XML, not its whole containing
+    /// directory. Only that file and its same-name companion tree constitute
+    /// the authored package; unrelated siblings are never read or copied.
+    pub(in crate::dropin) fn open_external(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        crate::infobase::export_commands::validate_unlinked_path(&path)?;
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file()
+                && path.extension().is_some_and(|extension| extension == "xml"),
+            "external package import requires an explicit root XML file"
+        );
+        let root = path
+            .parent()
+            .context("external root parent absent")?
+            .to_owned();
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .context("non-UTF8 external root name")?;
+        ensure!(
+            crate::external::header::is_object_name(name),
+            "invalid external root filename"
+        );
+        let external = ExternalSelection {
+            xml: PathBuf::from(path.file_name().context("external root filename absent")?),
+            companion: PathBuf::from(name),
+        };
+        let witness = seal_tree_scoped(&root, None, true, false, Some(&external))?;
+        witness.require_complete_source_paths()?;
+        ensure!(
+            witness.files.contains_key(&external.xml),
+            "selected external root was not sealed"
+        );
+        Ok(Self {
+            root,
+            witness,
+            ignore_git: false,
+            external: Some(external),
+        })
+    }
+
+    pub(in crate::dropin) fn external_paths(&self) -> Result<[PathBuf; 2]> {
+        let external = self
+            .external
+            .as_ref()
+            .context("source is not a selected external package")?;
+        Ok([
+            self.root.join(&external.xml),
+            self.root.join(&external.companion),
+        ])
     }
 
     pub(in crate::dropin) fn copy(&self, dest: &Path) -> Result<()> {
@@ -62,8 +121,14 @@ impl SourceTree {
     }
 
     pub(in crate::dropin) fn verify(&self) -> Result<()> {
-        let actual = seal_tree_with_git_policy(&self.root, None, true, self.ignore_git)
-            .map_err(|error| error.context(UnboundOutputTree))?;
+        let actual = seal_tree_scoped(
+            &self.root,
+            None,
+            true,
+            self.ignore_git,
+            self.external.as_ref(),
+        )
+        .map_err(|error| error.context(UnboundOutputTree))?;
         ensure!(actual == self.witness, UnboundOutputTree);
         Ok(())
     }
@@ -244,6 +309,16 @@ fn seal_tree_with_git_policy(
     cooperative: bool,
     ignore_git: bool,
 ) -> Result<TreeWitness> {
+    seal_tree_scoped(root, expected, cooperative, ignore_git, None)
+}
+
+fn seal_tree_scoped(
+    root: &Path,
+    expected: Option<&BTreeSet<PathBuf>>,
+    cooperative: bool,
+    ignore_git: bool,
+    external: Option<&ExternalSelection>,
+) -> Result<TreeWitness> {
     let mut witness = TreeWitness {
         directories: BTreeMap::new(),
         files: BTreeMap::new(),
@@ -271,6 +346,34 @@ fn seal_tree_with_git_policy(
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let path = entry.path();
+            if let Some(external) = external
+                && directory == root
+            {
+                let name = entry.file_name();
+                if name == external.xml.as_os_str() {
+                    ensure!(
+                        entry.file_type()?.is_file(),
+                        "selected external root changed kind"
+                    );
+                } else if name == external.companion.as_os_str() {
+                    ensure!(
+                        entry.file_type()?.is_dir(),
+                        "selected external companion is not a directory"
+                    );
+                } else {
+                    // A case-insensitive filesystem can resolve the path
+                    // of the expected companion to this differently spelled
+                    // sibling. It must not silently disappear from the
+                    // complete selected source closure.
+                    let folded = name.to_string_lossy().to_lowercase();
+                    ensure!(
+                        folded != external.xml.to_string_lossy().to_lowercase()
+                            && folded != external.companion.to_string_lossy().to_lowercase(),
+                        "case-aliased external source path"
+                    );
+                    continue;
+                }
+            }
             let kind = entry.file_type()?;
             crate::infobase::export_commands::validate_unlinked_path(&path)?;
             if ignore_git && directory == root {

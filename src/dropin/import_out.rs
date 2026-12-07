@@ -107,7 +107,7 @@ fn source_root(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn require_ordinary_environment() -> Result<()> {
+pub(super) fn require_ordinary_environment() -> Result<()> {
     // These switches are laboratory substitutions or intentionally incomplete
     // output routes. The verified route always compiles its own bound source.
     for variable in [

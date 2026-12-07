@@ -30,6 +30,221 @@ fn file_export_tree(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>>
 }
 
 #[test]
+fn config_import_out_builds_selected_external_packages_on_both_profiles() {
+    let scratch = TempDir::new("external-import-out");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (profile, dialect, suffix, original, option) in [
+        (
+            "8.3.27.2214",
+            "2.20",
+            "epf",
+            "tests/fixtures/external/test_processor/input.epf",
+            "--out",
+        ),
+        (
+            "8.3.27.2214",
+            "2.20",
+            "erf",
+            "tests/fixtures/external/test_report/input.erf",
+            "-o",
+        ),
+        (
+            "8.5.1.1529",
+            "2.21",
+            "epf",
+            "src/load/seeds/processor-8.5.1.1150.epf",
+            "-o",
+        ),
+        (
+            "8.5.1.1529",
+            "2.21",
+            "erf",
+            "src/load/seeds/report-8.5.1.1150.erf",
+            "--out",
+        ),
+    ] {
+        let tag = format!("{profile}-{suffix}");
+        let original = repo.join(original);
+        let original_bytes = fs::read(&original).unwrap();
+        let tree = scratch.path().join(format!("source-{tag}"));
+        let actual = scratch.path().join(format!("actual-{tag}"));
+        let context = scratch.path().join(format!("context-{tag}"));
+        let absent_data = scratch.path().join(format!("absent-data-{tag}"));
+        let report = scratch.path().join(format!("report-{tag}.json"));
+        fs::create_dir(&context).unwrap();
+        fs::write(context.join("1Cv8.1CD"), b"context sentinel").unwrap();
+        let exported = run(&[
+            "cf",
+            "export",
+            original.to_str().unwrap(),
+            tree.to_str().unwrap(),
+            "--source-version",
+            dialect,
+        ]);
+        assert!(exported.status.success(), "{}", text(&exported.stderr));
+        let expected = file_export_tree(&tree);
+        let roots = expected
+            .keys()
+            .filter(|path| path.components().count() == 1)
+            .collect::<Vec<_>>();
+        assert_eq!(roots.len(), 1);
+        let root = tree.join(roots[0]);
+        assert_eq!(root.extension().unwrap(), "xml");
+        let sibling = tree.join("unrelated.txt");
+        fs::write(&sibling, b"not part of the selected package").unwrap();
+        let output = tree.join(format!("built.{suffix}"));
+        let args = [
+            "infobase",
+            "config",
+            "import",
+            option,
+            output.to_str().unwrap(),
+            "--platform",
+            profile,
+            "--db-path",
+            context.to_str().unwrap(),
+            "--data",
+            absent_data.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+            root.to_str().unwrap(),
+        ];
+        let result = run(&args);
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            text(&result.stdout),
+            text(&result.stderr)
+        );
+        let result = run(&[
+            "cf",
+            "export",
+            output.to_str().unwrap(),
+            actual.to_str().unwrap(),
+            "--source-version",
+            dialect,
+        ]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        assert_eq!(file_export_tree(&actual), expected);
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        let mut retained = file_export_tree(&tree);
+        retained
+            .remove(Path::new(&format!("built.{suffix}")))
+            .unwrap();
+        assert_eq!(
+            retained.remove(Path::new("unrelated.txt")).unwrap(),
+            b"not part of the selected package"
+        );
+        assert_eq!(retained, expected);
+        assert_eq!(
+            fs::read(context.join("1Cv8.1CD")).unwrap(),
+            b"context sentinel"
+        );
+        assert!(!absent_data.exists());
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(
+            receipt["source_files"].as_u64(),
+            Some(expected.len() as u64)
+        );
+        assert_eq!(
+            receipt["bytes_written"].as_u64(),
+            Some(fs::metadata(&output).unwrap().len())
+        );
+        let committed = fs::read(&output).unwrap();
+        let repeat = run(&[
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            output.to_str().unwrap(),
+            "--platform",
+            profile,
+            root.to_str().unwrap(),
+        ]);
+        assert!(!repeat.status.success());
+        assert_eq!(fs::read(&output).unwrap(), committed);
+        let wrong = tree.join(if suffix == "epf" {
+            "wrong.erf"
+        } else {
+            "wrong.epf"
+        });
+        let mismatch = run(&[
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            wrong.to_str().unwrap(),
+            "--platform",
+            profile,
+            root.to_str().unwrap(),
+        ]);
+        assert!(!mismatch.status.success());
+        assert!(!wrong.exists());
+    }
+}
+
+#[test]
+fn config_import_out_refuses_unsafe_external_source_and_context() {
+    let scratch = TempDir::new("external-import-out-refusal");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_processor/expected");
+    let source = scratch.path().join("source");
+    for (relative, bytes) in file_export_tree(&fixture) {
+        let path = source.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let root = source.join("ТестОбработка.xml");
+    let companion = source.join("ТестОбработка");
+    let output = scratch.path().join("out.epf");
+    let in_source = companion.join("in-source.epf");
+    let report_in_source = companion.join("report.json");
+    let before = file_export_tree(&source);
+    for (destination, argument, flags) in [
+        (&output, &source, vec![]),
+        (&output, &root, vec!["--platform", "8.5.1.1529"]),
+        (&output, &root, vec!["--dbms=MSSQLServer"]),
+        (&output, &root, vec!["--no-verify"]),
+        (
+            &output,
+            &root,
+            vec!["--report", report_in_source.to_str().unwrap()],
+        ),
+        (&output, &root, vec!["--temp", companion.to_str().unwrap()]),
+        (&in_source, &root, vec![]),
+    ] {
+        let mut args = vec![
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            destination.to_str().unwrap(),
+        ];
+        args.extend(flags);
+        args.push(argument.to_str().unwrap());
+        let result = run(&args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(!output.exists() && !in_source.exists() && !report_in_source.exists());
+        assert_eq!(file_export_tree(&source), before);
+    }
+    let extra = companion.join("unconsumed.bin");
+    fs::write(&extra, b"not an authored external source body").unwrap();
+    let augmented = file_export_tree(&source);
+    let result = run(&[
+        "infobase",
+        "config",
+        "import",
+        "--out",
+        output.to_str().unwrap(),
+        root.to_str().unwrap(),
+    ]);
+    assert!(!result.status.success(), "{}", text(&result.stdout));
+    assert!(!output.exists());
+    assert_eq!(file_export_tree(&source), augmented);
+}
+
+#[test]
 fn config_import_out_builds_ordinary_cf_without_accessing_context() {
     let scratch = TempDir::new("config-import-out");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");

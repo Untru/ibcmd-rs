@@ -63,3 +63,34 @@ and original source unchanged and SHALL operate without a platform process.
 - **WHEN** a late report-write collision or I/O failure occurs
 - **THEN** the command SHALL retain the committed CF, complete successfully
   and explicitly warn that the supplemental report could not be written
+
+### Requirement: Standalone external XML package output
+
+`infobase config import --out=<package.epf|package.erf> <root.xml>`
+(including `-o`) SHALL compile the explicitly selected self-contained
+external processor or report using the existing own external-package builder.
+It SHALL bind the root XML and its named companion source directory only,
+verify all of that package's paths and contents by independent own readback,
+and exclusively publish the verified new archive. Existing outputs,
+incompatible kind/dialect, source references needing a base, unconsumed
+source and unsupported context options SHALL refuse without publication.
+This route SHALL neither connect to the optional File context nor modify it.
+
+#### Scenario: Complete external package source with siblings
+
+- **GIVEN** an explicitly named external package root XML and its complete
+  companion source, possibly next to other unrelated files or packages
+- **WHEN** the requested output suffix matches the declared external kind
+  and the selected XML dialect is supported
+- **THEN** only the selected package SHALL be compiled and independently
+  read back with all its source paths/content preserved; existing sibling
+  files and File context SHALL remain unchanged
+
+#### Scenario: External package preimage or output refusal
+
+- **GIVEN** a wrong package kind or profile, invalid/unrepresented source,
+  changed selected source preimage, unsafe or already occupied destination
+- **WHEN** external package output is requested
+- **THEN** the request SHALL refuse before committing the new archive;
+  a failure of an independent supplemental report occurring only after
+  exclusive commitment SHALL warn and preserve the committed archive
