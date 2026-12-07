@@ -58,7 +58,9 @@ format or storage identity SHALL produce a diagnostic.
 Interface mode SHALL apply measured dictionary translations to supported
 metadata, managed forms, BSL resource strings and localized assets. It SHALL
 preserve other language variants, identifiers, references and formatting
-arguments.
+arguments by default. The CLI MAY apply a Language Tool placeholder mismatch
+explicitly for interface translation and SHALL report the mismatch with its
+dictionary provenance.
 
 #### Scenario: Apply external interface languages
 
@@ -68,9 +70,21 @@ arguments.
 
 #### Scenario: Invalid format placeholders
 
-- **GIVEN** the chosen translation loses a required placeholder or introduces an invalid one
+- **GIVEN** default validation is selected and the chosen translation changes required placeholders, or the selected placeholder syntax is invalid
 - **WHEN** the operation validates the planned edit
 - **THEN** it reports the source location and translation provenance and publishes no translated tree
+
+#### Scenario: Reproduce a Language Tool placeholder mismatch
+
+- **GIVEN** a dictionary supplies well-formed placeholders that differ from the source and the operator requests `--language-tool-placeholders`
+- **WHEN** the CLI previews or applies an interface translation without strict coverage
+- **THEN** it reports the source location and the dictionary provenance and uses the dictionary value in the requested output
+
+#### Scenario: Refuse incompatible placeholder options
+
+- **GIVEN** the operator requests `--language-tool-placeholders` with strict coverage or model conversion
+- **WHEN** the CLI validates its arguments
+- **THEN** it reports that the options are incompatible and publishes nothing
 
 ### Requirement: Model-language conversion
 
@@ -116,6 +130,12 @@ output has passed validation.
 - **GIVEN** a supported EDT or Designer XML tree and its external dictionaries
 - **WHEN** the user builds a localized CF/CFE through the translation workflow
 - **THEN** the artifact contains the translated values when re-exported through the supported platform route
+
+#### Scenario: Build an extension that references inherited metadata
+
+- **GIVEN** a translated extension needs references from the main configuration or generated type identities from a snapshot of the extension
+- **WHEN** the CLI builds the CFE with the corresponding `--build-base-source` or `--build-extension-source` XML context
+- **THEN** the build resolves the references through the existing CFE compiler while publishing the translated extension and leaving both reference inputs unchanged
 
 #### Scenario: Strict coverage failure
 

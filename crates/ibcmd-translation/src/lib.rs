@@ -11,8 +11,8 @@ mod template;
 mod xml_apply;
 
 pub use bsl::{
-    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
-    translate_nstr,
+    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrPlaceholderPolicy, NstrStatus,
+    NstrTranslation, preview_nstr, translate_nstr,
 };
 pub use bsl_model::{
     BslCommonModule, BslModelChange, BslModelDiagnostic, BslModelError, BslModelModule,
@@ -203,9 +203,7 @@ impl DictionaryProject {
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
-                    // Language Tool .lstr files treat \u as a literal u.
-                    let decode_unicode_escapes = extension != "lstr";
-                    for property in properties::parse(&path, &text, decode_unicode_escapes)? {
+                    for property in properties::parse(&path, &text, extension == "lstr")? {
                         let key = IndexKey {
                             domain: format.domain,
                             storage: format.storage,

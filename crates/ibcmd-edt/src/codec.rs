@@ -1735,8 +1735,19 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             }
             Ok(serde_json::json!([name, attrs, children]))
         }
-        let da = ibcmd_xml::XmlReader::from_slice(a).map_err(EdtError::source)?;
-        let db = ibcmd_xml::XmlReader::from_slice(b).map_err(EdtError::source)?;
+        let edt_form = root_a.0 == "Form" && root_a.1 == "http://g5.1c.ru/v8/dt/form";
+        let read_body = |bytes: &[u8]| {
+            if edt_form && bytes.contains(&b'\r') {
+                // XML normalizes physical line endings before resolving character references.
+                let xml = std::str::from_utf8(bytes).map_err(EdtError::source)?;
+                let xml = xml.replace("\r\n", "\n").replace('\r', "\n");
+                ibcmd_xml::XmlReader::from_slice(xml.as_bytes()).map_err(EdtError::source)
+            } else {
+                ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)
+            }
+        };
+        let da = read_body(a)?;
+        let db = read_body(b)?;
         // These are the source-family codec bodies whose structured emitters
         // explicitly define indentation/BOM/EOL conventions. Unknown XML bodies
         // must remain byte-exact; this is not a general XML comparison mode.
@@ -1798,6 +1809,20 @@ mod tests {
         assert!(same_body_bytes(path, raw.as_bytes(), escaped.as_bytes()).unwrap());
         let literal_entity = escaped.replace("&quot;", "&amp;quot;");
         assert!(!same_body_bytes(path, raw.as_bytes(), literal_entity.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn compares_physical_line_endings_in_localized_edt_form_values() {
+        let source =
+            include_str!("../tests/fixtures/extension-adoption/form-localized-multiline.form")
+                .replace("\r\n", "\n");
+        let rendered = source.replace("\n", "\r\n").replace("&gt;", ">");
+        let path = "Catalogs/Probe/Forms/Probe/Form.form";
+        assert!(same_body_bytes(path, source.as_bytes(), rendered.as_bytes()).unwrap());
+        let carriage_returns = rendered.replace("\r\n", "\r");
+        assert!(same_body_bytes(path, source.as_bytes(), carriage_returns.as_bytes()).unwrap());
+        let referenced = source.replace("\n</value>", "&#13;\n</value>");
+        assert!(!same_body_bytes(path, referenced.as_bytes(), rendered.as_bytes()).unwrap());
     }
 
     #[test]
