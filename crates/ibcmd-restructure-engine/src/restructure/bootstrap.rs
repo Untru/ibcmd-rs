@@ -10,6 +10,7 @@ mod common_commands;
 mod constants;
 mod declared_separation;
 mod enumerations;
+mod external_sources;
 mod functional_options;
 mod generated_types;
 mod information_registers;
@@ -50,6 +51,7 @@ use crate::restructure::names::{DbNames, deflate};
 use crate::restructure::schema::{DbSchema, PhysicalTable};
 use crate::si::NewRecord;
 use ibcmd_restructure::brace::parse_row_strict;
+use ibcmd_restructure::schema::external_data_source_layout as external_layout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapProfile {
@@ -236,6 +238,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         !files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
         "bootstrap found an existing mobile generation"
     );
+    ensure!(
+        !files
+            .keys()
+            .any(|name| external_sources::is_registry_file(name)),
+        "bootstrap found an existing external source registry"
+    );
     for service in [
         configuration_rows::ROOT,
         configuration_rows::VERSION,
@@ -287,8 +295,38 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     )?;
     let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
         .context("ConfigSave.versions")?;
-    parse_versions_plain(&versions)?
-        .validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let staged_versions = parse_versions_plain(&versions)?;
+    staged_versions.validate_initial_inventory(&staged.keys().cloned().collect())?;
+    if root_facts
+        .children
+        .iter()
+        .any(|(kind, objects)| kind == external_layout::KIND && !objects.is_empty())
+    {
+        let measured_cohort = root_facts.children.iter().all(|(kind, objects)| {
+            objects.is_empty()
+                || matches!(
+                    kind.as_str(),
+                    LANGUAGE_KIND
+                        | COMMON_MODULE_KIND
+                        | CATALOG_KIND
+                        | DOCUMENT_KIND
+                        | external_layout::KIND
+                )
+        });
+        ensure!(
+            measured_cohort,
+            "external source first publication has an unmeasured metadata cohort"
+        );
+        ensure!(
+            !names.entries.iter().any(|entry| entry
+                .kind
+                .eq_ignore_ascii_case(external_layout::PARAMETERS_TABLE_KIND))
+                && schema
+                    .position(external_layout::PARAMETERS_TABLE_KIND)
+                    .is_none(),
+            "bootstrap found an existing external parameter relation"
+        );
+    }
     let declared = declared_separation::inspect(&root_facts, &staged)?;
     if !declared.is_empty() {
         return Err(MissingSeparationPhysicalLifecycle {
@@ -458,6 +496,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
+    let mut external_owners = Vec::new();
     let mut constants = Vec::new();
     let mut functional_options = Vec::new();
     let mut physical_objects = Vec::new();
@@ -508,6 +547,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
+                    }
+                    if let Some(external) = verified.external {
+                        external_owners.try_reserve(1)?;
+                        external_owners.push(external);
                     }
                     if let Some(constant) = verified.constant {
                         flags.1 = u8::from(constant.use_standard_commands);
@@ -730,6 +773,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
             command_group_help: &command_group_help,
+            external_owners: &external_owners,
         },
         names,
         schema,
@@ -797,10 +841,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         name: protocol::SI_VERSIONS.into(),
         bytes: versions.into_bytes(),
     });
-    let files = vec![ServiceRow {
+    let mut files = vec![ServiceRow {
         name: protocol::MOBILE_VERSIONS.into(),
         bytes: format!("\u{feff}{{1,{}}}", options.mobile_generation).into_bytes(),
     }];
+    files.extend(external_sources::files(
+        &external_owners,
+        &staged_versions.generation,
+    )?);
     Ok(BootstrapPlan {
         schema: physical.schema,
         names: physical.names,

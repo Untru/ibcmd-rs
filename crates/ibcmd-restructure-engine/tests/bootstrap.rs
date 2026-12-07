@@ -26,6 +26,8 @@ mod constants;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "bootstrap/empty_external_sources.rs"]
+mod empty_external_sources;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
@@ -210,6 +212,7 @@ struct SourceAdditions {
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
+    external_sources: usize,
 }
 
 fn source_with_additions(
@@ -447,6 +450,16 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
             mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.external_sources != 0 {
+        empty_external_sources::append_source(
+            &source,
+            version,
+            additions.external_sources,
+            &mut configuration,
+            &mut files,
         );
         files[0].1 = Arc::new(configuration.clone());
     }

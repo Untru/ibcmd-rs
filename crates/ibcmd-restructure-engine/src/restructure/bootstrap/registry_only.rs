@@ -29,6 +29,7 @@ use super::{
     accumulation_registers::{self, AccumulationRegister},
     command_groups, common_commands,
     constants::{self, Constant},
+    external_sources,
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
     information_registers::{self, InformationRegister},
@@ -46,6 +47,7 @@ pub(super) fn admitted(kind: &str) -> bool {
         )
         || kind == information_registers::KIND
         || kind == accumulation_registers::KIND
+        || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
 }
 
@@ -59,12 +61,14 @@ struct Candidate {
     /// Document owner in this same closed graph.
     reference: Option<String>,
     generated: Option<Generated>,
+    external: Option<external_sources::Owner>,
     register_names: Option<ObjectNames>,
 }
 
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<Generated>,
+    pub external: Option<external_sources::Owner>,
     pub constant: Option<Constant>,
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
@@ -226,8 +230,12 @@ pub(super) fn verify(
                 "verified descriptor identity differs from its owner"
             );
             let mut register_names = None;
+            let mut external = None;
             let generated = if kind == DEFINED_TYPE_KIND {
                 Some(Generated::decode(identities)?)
+            } else if kind == ibcmd_restructure::schema::external_data_source_layout::KIND {
+                external = Some(external_sources::Owner::decode(identities)?);
+                None
             } else if kind == CONSTANT_KIND {
                 ensure!(
                     identities.children.is_empty() && identities.type_definition.is_none(),
@@ -283,6 +291,7 @@ pub(super) fn verify(
                 xml,
                 reference,
                 generated,
+                external,
                 register_names,
             });
         }
@@ -373,6 +382,7 @@ pub(super) fn verify(
                     VerifiedDescriptor {
                         header,
                         generated: candidate.generated,
+                        external: candidate.external,
                         constant,
                         functional_option,
                         information_register,
