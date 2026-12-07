@@ -197,7 +197,12 @@ pub(super) fn postimage_sql(names: &[String]) -> String {
     let source = projection("Config", "c");
     let staged = projection("ConfigSave", "s");
     format!(
-        "IF EXISTS ({source} EXCEPT {staged}) OR EXISTS ({staged} EXCEPT {source}) \
+        "IF EXISTS (SELECT 1 FROM @retained n
+            LEFT JOIN dbo.ConfigSave s ON s.FileName = n.name COLLATE DATABASE_DEFAULT AND s.PartNo = 0
+            WHERE s.FileName IS NULL OR s.Attributes IS NULL OR s.Attributes <> 0
+               OR DATALENGTH(s.FileName) <> DATALENGTH(n.name)
+               OR CONVERT(varbinary(max), s.FileName) <> CONVERT(varbinary(max), n.name))
+            OR EXISTS ({source} EXCEPT {staged}) OR EXISTS ({staged} EXCEPT {source}) \
         THROW 55007, 'A retained root or flowchart header or payload changed in ConfigSave', 1;\n"
     )
 }
@@ -320,6 +325,10 @@ mod tests {
         );
         let postimage = postimage_sql(&["root".into()]);
         assert_eq!(postimage.matches(" EXCEPT ").count(), 2);
+        assert!(
+            postimage.contains("s.Attributes IS NULL") && postimage.contains("s.Attributes <> 0")
+        );
+        assert!(postimage.contains("DATALENGTH(n.name)"));
         for field in [
             "FileName",
             "PartNo",
