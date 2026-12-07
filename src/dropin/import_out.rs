@@ -1,6 +1,7 @@
-//! Native spelling of verified, standalone ordinary XML to CF compilation.
+//! Native spelling of verified, standalone ordinary XML to CF/CFE compilation.
 use super::{
     IMPORT, OutputReport,
+    extension_first_install::{compile_tree, verify_authored_identity},
     extension_output::{SourceTree, seal_tree, with_private_payload},
     extension_save::{SaveCustody, absent},
     parse::ImportOutRequest,
@@ -9,10 +10,10 @@ use super::{
 use crate::{
     compiler::artifact::{PackageIntent, discover_source_package, validate_output_intent},
     legacy_version::InfobaseConfigSourceVersion as Version,
-    metadata_model::xml::MetadataXml,
+    metadata_model::xml::{Element, MetadataXml},
     mssql::{base_free_cf::base_free_entries, strict_source_content_equal},
     mssql_dump::{
-        config_save::write_rows_cf_guarded_with_policy,
+        config_save::{write_rows_cf_guarded_with_policy, write_rows_cfe_with_policy},
         export_verified_ordinary_cf_entries_to_source,
     },
 };
@@ -23,6 +24,7 @@ use ibcmd_core::storage::StorageBuildError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -142,9 +144,19 @@ fn compare_complete_tree(
         actual.remove(inventory).is_some(),
         "compiled CF omitted its dump inventory"
     );
+    compare_source_files(copy, rendered, expected, actual, "CF")
+}
+
+fn compare_source_files(
+    copy: &Path,
+    rendered: &Path,
+    expected: BTreeMap<PathBuf, (u64, [u8; 32])>,
+    actual: BTreeMap<PathBuf, (u64, [u8; 32])>,
+    kind: &str,
+) -> Result<(usize, usize)> {
     ensure!(
         actual.keys().eq(expected.keys()),
-        "compiled CF source paths differ from the complete input"
+        "compiled {kind} source paths differ from the complete input"
     );
     let mut identical = 0;
     for (path, expected_digest) in &expected {
@@ -162,12 +174,259 @@ fn compare_complete_tree(
                 && actual.get(path) == Some(&digest(&rendered_bytes)),
             "source comparison bytes changed: {relative}"
         );
-        ensure!(
-            strict_source_content_equal(relative, &rendered_bytes, &source_bytes),
-            "compiled CF differs at {relative}"
-        );
+        let same = if kind == "CFE"
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            // Ordinary CF import's measured form/default normalizations are
+            // not evidence for an extension. Keep the strict structural
+            // XML comparison, but do not infer its ordinary-only rewrites.
+            ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, &source_bytes)
+        } else {
+            strict_source_content_equal(relative, &rendered_bytes, &source_bytes)
+        };
+        ensure!(same, "compiled {kind} differs at {relative}");
     }
     Ok((expected.len(), identical))
+}
+
+fn is_cfe_output(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("cfe"))
+}
+
+fn require_local_extension_source(source: &SourceTree, copy: &Path) -> Result<()> {
+    // The Configuration and language adoption descriptors occur in the
+    // self-contained native empty and own-module fixtures. No other
+    // adopted object or inherited property state is inferred without a
+    // separately supplied main-configuration context.
+    fn check(
+        node: &Element,
+        intrinsic: Option<&Element>,
+        language: bool,
+        root_info: Option<&Element>,
+        empty_root_interfaces: bool,
+    ) -> Result<()> {
+        for child in &node.children {
+            let allowed = intrinsic.is_some_and(|properties| std::ptr::eq(properties, node));
+            match child.name.as_str() {
+                "ObjectBelonging" => ensure!(
+                    allowed && child.text == "Adopted",
+                    "standalone CFE source requires a main-configuration context for adopted metadata"
+                ),
+                "ExtendedConfigurationObject" => ensure!(
+                    allowed
+                        && language
+                        && uuid::Uuid::parse_str(&child.text).is_ok_and(|id| !id.is_nil()),
+                    "standalone CFE source requires a main-configuration context for adopted identity"
+                ),
+                "PropertyState" => ensure!(
+                    // Both retained native empty extensions explicitly
+                    // author these root header flags with no interface body.
+                    // A nonempty or other inherited property remains contextual.
+                    empty_root_interfaces
+                        && root_info.is_some_and(|info| std::ptr::eq(info, node))
+                        && child.children.len() == 2
+                        && child.child_text("State") == Some("Extended")
+                        && matches!(
+                            child.child_text("Property"),
+                            Some("CommandInterface" | "MainSectionCommandInterface")
+                        ),
+                    "standalone CFE source requires a main-configuration context for inherited property state"
+                ),
+                _ => {}
+            }
+            check(child, intrinsic, language, root_info, empty_root_interfaces)?;
+        }
+        Ok(())
+    }
+
+    let files = source.witness.file_digests();
+    let empty_root_interfaces = !files.keys().any(|path| {
+        matches!(
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                .as_str(),
+            "ext/commandinterface.xml" | "ext/mainsectioncommandinterface.xml"
+        )
+    });
+    for relative in files.keys() {
+        crate::cancel::check()?;
+        let path = relative
+            .to_str()
+            .context("non-UTF8 extension source path")?;
+        if !crate::metadata_model::audit::is_descriptor_xml(path) {
+            continue;
+        }
+        let xml = MetadataXml::parse(&fs::read(copy.join(relative))?)?;
+        ensure!(
+            xml.root.name == "MetaDataObject",
+            "invalid extension descriptor root at {path}"
+        );
+        let object = xml.object()?;
+        let root = relative == Path::new("Configuration.xml") && object.name == "Configuration";
+        let language = relative.starts_with("Languages")
+            && relative.components().count() == 2
+            && object.name == "Language";
+        check(
+            object,
+            (root || language)
+                .then(|| object.child("Properties"))
+                .flatten(),
+            language,
+            root.then(|| object.child("InternalInfo")).flatten(),
+            empty_root_interfaces,
+        )
+        .with_context(|| format!("extension source descriptor {}", relative.display()))?;
+    }
+    Ok(())
+}
+
+fn build_cfe(
+    request: &ImportOutRequest,
+    source: &SourceTree,
+    report: &OutputReport,
+) -> Result<ImportOutReport> {
+    require_ordinary_environment()?;
+    for variable in [
+        "IBCMD_RS_CFE_BUILD_KEEP",
+        "IBCMD_RS_LOAD_NO_VERIFY",
+        "IBCMD_RS_LEGACY_EXPORT",
+        "IBCMD_RS_MODEL_EXPORT",
+        "IBCMD_RS_MODEL_EXPORT_SHADOW",
+        "IBCMD_RS_XML_2_21_FORM_PASS",
+        "IBCMD_RS_EXTENSION_MODE",
+        "IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT",
+        "IBCMD_RS_PROFILE_INDEXES_ONLY",
+    ] {
+        ensure!(
+            std::env::var_os(variable).is_none(),
+            "standalone CFE output cannot use research override {variable}"
+        );
+    }
+    let output = std::path::absolute(&request.output)?;
+    let custody = SaveCustody::new(output.parent().context("missing CFE output parent")?)?;
+    let destination = custody
+        .canonical_parent
+        .join(output.file_name().context("missing CFE output filename")?);
+    require_disjoint(&source.root, &destination)?;
+    absent(&destination)?;
+    let _engine = ibcmd_cancel::engine();
+    let (rows, version, files, identical) =
+        with_private_payload(request.common.temp.as_deref(), |scratch| {
+            let copy = scratch.join("source");
+            source.copy(&copy)?;
+            let package = discover_source_package(&copy)?;
+            ensure!(
+                package.intent == PackageIntent::Extension
+                    && package.root_xml == copy.join("Configuration.xml"),
+                "standalone CFE output requires an authored extension Configuration.xml"
+            );
+            validate_output_intent(package.intent, &destination)?;
+            let xml = MetadataXml::parse(&fs::read(&package.root_xml)?)?;
+            let version = match xml.version() {
+                Some("2.20") => Version::V2_20,
+                Some("2.21") => Version::V2_21,
+                _ => anyhow::bail!("unclassified CFE source XML dialect"),
+            };
+            let requested = match request.common.platform {
+                Some(platform) => {
+                    ensure!(
+                        matches!(platform.display(), "8.3.27.2214" | "8.5.1.1529"),
+                        "standalone CFE output requires an evidenced exact platform profile"
+                    );
+                    crate::platform::note_export_platform(platform);
+                    Some(platform.xml_version())
+                }
+                None => request.common.source_version,
+            };
+            ensure!(
+                requested.is_none_or(|v| v == version),
+                "requested platform XML dialect differs from the CFE source"
+            );
+            require_local_extension_source(source, &copy)?;
+            let archive = compile_tree(&copy, None, version, scratch)?;
+            verify_authored_identity(&copy, &archive)?;
+            // The compiler validates and re-renders its graph. Independently
+            // compare the admitted manifest and complete authored path census,
+            // using the original source witness rather than projected defaults.
+            let rendered = scratch.join("rendered");
+            let reader = crate::extension::export_entries_with_base_to_source(
+                "storage:cfe-bootstrap",
+                archive
+                    .rows
+                    .iter()
+                    .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                    .collect(),
+                &rendered,
+                false,
+                version,
+                None,
+            )?;
+            let entries = &reader.storage;
+            let names = entries
+                .entries
+                .iter()
+                .map(|row| row.logical_name.as_str())
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                entries.failed == 0
+                    && entries.opaque == 0
+                    && entries.supported == archive.rows.len()
+                    && entries.logical_entries == archive.rows.len()
+                    && entries.physical_entries == archive.rows.len()
+                    && entries.entries.len() == archive.rows.len()
+                    && names
+                        .iter()
+                        .copied()
+                        .eq(archive.rows.keys().map(String::as_str)),
+                "compiled CFE readback did not account for its exact manifest graph"
+            );
+            let witness = seal_tree(&rendered, None, true)?;
+            witness.require_complete_source_paths()?;
+            let mut expected = source.witness.file_digests();
+            expected.remove(Path::new("ConfigDumpInfo.xml"));
+            let actual = witness.file_digests();
+            ensure!(
+                !actual.contains_key(Path::new("ConfigDumpInfo.xml")),
+                "standalone CFE readback emitted database inventory"
+            );
+            let (files, identical) =
+                compare_source_files(&copy, &rendered, expected, actual, "CFE")?;
+            Ok((archive.rows, version, files, identical))
+        })?;
+    let mut custody = BoundSourceOutput {
+        output: custody,
+        source,
+        destination: &destination,
+        request,
+        report,
+    };
+    let (receipt, cleanup_warning) = write_rows_cfe_with_policy(
+        rows,
+        &destination,
+        &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        },
+        &mut custody,
+    )?;
+    if let Some(warning) = &cleanup_warning {
+        eprintln!("[WARN] CFE опубликован, временный файл требует проверки: {warning}");
+    }
+    Ok(ImportOutReport {
+        output,
+        source_version: version.as_str().into(),
+        source_files: files,
+        identical_files: identical,
+        elements: receipt.elements,
+        bytes_written: receipt.bytes_written,
+        cleanup_warning,
+    })
 }
 
 fn build(
@@ -264,8 +523,13 @@ fn finish_success(report: &OutputReport, receipt: &ImportOutReport) -> i32 {
     // The exclusive CF link is already committed. A late failure of the
     // independent supplemental report cannot roll back that valid artifact.
     if let Err(error) = report.write(receipt) {
+        let kind = if is_cfe_output(&receipt.output) {
+            "CFE"
+        } else {
+            "CF"
+        };
         eprintln!(
-            "[WARN] CF опубликован: {}; не удалось сохранить дополнительный отчёт: {error:#}",
+            "[WARN] {kind} опубликован: {}; не удалось сохранить дополнительный отчёт: {error:#}",
             receipt.output.display()
         );
     }
@@ -320,7 +584,12 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
         Ok(prepared) => prepared,
         Err(error) => return IMPORT.fail_with(&format!("{error:#}"), None),
     };
-    match build(&request, &source, &report) {
+    let result = if is_cfe_output(&request.output) {
+        build_cfe(&request, &source, &report)
+    } else {
+        build(&request, &source, &report)
+    };
+    match result {
         Ok(receipt) => finish_success(&report, &receipt),
         Err(error) => report.fail(IMPORT, &format!("{error:#}")),
     }
@@ -330,6 +599,74 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
 mod tests {
     use super::*;
     use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn cfe_source_and_report_commit_boundaries_preserve_valid_artifact() {
+        let _export = crate::test_scratch::extension_export_lock();
+        let scratch = TestScratch::new("standalone-cfe-custody");
+        let root = scratch.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/native-evidence/extension-empty/native-8.3.27");
+        fs::create_dir_all(root.join("Languages")).unwrap();
+        fs::copy(
+            fixture.join("Configuration.xml"),
+            root.join("Configuration.xml"),
+        )
+        .unwrap();
+        fs::copy(
+            fixture.join("Language.xml"),
+            root.join("Languages/Русский.xml"),
+        )
+        .unwrap();
+        let temp = scratch.join("temp");
+        fs::create_dir(&temp).unwrap();
+        let request = ImportOutRequest {
+            source: root.clone(),
+            output: scratch.join("out.cfe"),
+            common: super::super::Common {
+                temp: Some(temp.clone()),
+                ..Default::default()
+            },
+        };
+        let source = SourceTree::open_ordinary(&root).unwrap();
+        let original = fs::read(root.join("Configuration.xml")).unwrap();
+        fs::write(root.join("Configuration.xml"), b"different source preimage").unwrap();
+        assert!(build_cfe(&request, &source, &OutputReport::None).is_err());
+        assert!(!request.output.exists());
+        fs::write(root.join("Configuration.xml"), &original).unwrap();
+        let source = SourceTree::open_ordinary(&root).unwrap();
+        let make_report = |path: &Path| {
+            OutputReport::Protected(
+                ProtectedReport::prepare_with_sources(&request.output, path, vec![root.clone()])
+                    .unwrap(),
+            )
+        };
+        let pre = scratch.join("pre.json");
+        let protected = make_report(&pre);
+        fs::write(&pre, b"foreign precommit").unwrap();
+        assert!(build_cfe(&request, &source, &protected).is_err());
+        assert!(!request.output.exists());
+        assert_eq!(fs::read(&pre).unwrap(), b"foreign precommit");
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+
+        let late = scratch.join("late.json");
+        let report = make_report(&late);
+        let receipt = build_cfe(&request, &source, &report).unwrap();
+        let checked = fs::read(&request.output).unwrap();
+        fs::write(&late, b"foreign late report").unwrap();
+        assert_eq!(finish_success(&report, &receipt), 0);
+        assert_eq!(fs::read(&request.output).unwrap(), checked);
+        assert_eq!(fs::read(&late).unwrap(), b"foreign late report");
+        source.verify().unwrap();
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert!(!fs::read_dir(&*scratch).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
 
     #[test]
     fn report_collision_before_commit_refuses_and_late_failure_keeps_cf() {

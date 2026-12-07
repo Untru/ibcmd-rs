@@ -392,7 +392,9 @@ fn serve(mut socket: TcpStream, snapshot: ConfigurationSnapshot, case: Case) -> 
             &[25, 16, 16, 16]
         } else if sql.starts_with("SELECT json_build_object(") {
             let name = CORE[definition_index % CORE.len()];
-            let qualified = format!("public.\"{name}\"");
+            // The typed RelationName::public now quotes both segments.
+            // Keep the exact parameter and definition order assertion.
+            let qualified = format!("\"public\".\"{name}\"");
             assert!(
                 bind.windows(qualified.len())
                     .any(|window| window == qualified.as_bytes())

@@ -1,7 +1,7 @@
 //! Persistent catalog admission for typed first-publication DDL.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{postgres::Renderer, schema::PhysicalTable};
 
 use super::physical::query_on;
@@ -27,6 +27,40 @@ pub(super) const PERSISTENT: &[&str] = &[
     "pg_type",
 ];
 
+/// Logical publications may cover all tables or a schema without a direct
+/// pg_publication_rel entry. Hold every governing catalog before observing
+/// the ordinary local DDL/recovery admission.
+pub(super) const PUBLICATION_CATALOGS: &[&str] = &[
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+];
+
+fn require_zero_publications(counts: &[i64]) -> Result<()> {
+    ensure!(
+        counts == [0],
+        "unrepresented PostgreSQL logical publication; resident Catalog DDL requires an ordinary local database"
+    );
+    Ok(())
+}
+
+pub(super) fn require_no_publications(
+    transaction: &mut crate::snapshot::postgres::LockedSnapshot<'_>,
+) -> Result<()> {
+    transaction.require_catalog_lockset(PUBLICATION_CATALOGS)?;
+    let mut counts = Vec::new();
+    query_on(
+        transaction.connection(),
+        "SELECT count(*) FROM pg_catalog.pg_publication",
+        &[],
+        &mut |row| {
+            counts.push(row.i64(0)?);
+            Ok(())
+        },
+    )?;
+    require_zero_publications(&counts)
+}
+
 pub(super) fn namespace(connection: &mut PgConnection) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     query_on(
@@ -42,6 +76,102 @@ pub(super) fn namespace(connection: &mut PgConnection) -> Result<BTreeSet<String
         },
     )?;
     Ok(names)
+}
+
+pub(super) fn require_ddl_admission(
+    transaction: &mut crate::snapshot::postgres::LockedSnapshot<'_>,
+    catalogs: &[&str],
+) -> Result<()> {
+    ensure!(
+        PERSISTENT.iter().all(|catalog| catalogs.contains(catalog)),
+        "incomplete persistent PostgreSQL catalog protection"
+    );
+    transaction.require_catalog_lockset(catalogs)?;
+    let mut counts = Vec::new();
+    query_on(
+        transaction.connection(),
+        "SELECT count(*) FROM pg_catalog.pg_event_trigger",
+        &[],
+        &mut |row| {
+            counts.push(row.i64(0)?);
+            Ok(())
+        },
+    )?;
+    ensure!(counts == [0], "unrepresented PostgreSQL DDL event trigger");
+    Ok(())
+}
+
+/// This bounded structural route replaces exactly one existing model and
+/// preserves the declared index names. Reserve every transient relation
+/// before writing; existing final names belong only to that held model.
+pub(super) fn reserve_rebuild(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+) -> Result<BTreeSet<String>> {
+    let mut existing = namespace(connection)?;
+    let mut final_names = vec![table.name.to_ascii_lowercase()];
+    final_names.extend(
+        table
+            .indexes
+            .iter()
+            .map(|index| index.name.to_ascii_lowercase()),
+    );
+    let (previous_primary, next_primary) = super::physical::rebuild_primary(connection, table)?;
+    renderer.identifier(&previous_primary)?;
+    renderer.identifier(&next_primary)?;
+    ensure!(
+        existing.contains(&previous_primary) && !existing.contains(&next_primary),
+        "owned Catalog primary generation reservation differs"
+    );
+    let mut pending = BTreeSet::new();
+    for name in final_names {
+        ensure!(
+            existing.contains(&name),
+            "typed PostgreSQL final relation is absent: {name}"
+        );
+        let proposed = format!("{name}ng");
+        renderer.identifier(&proposed)?;
+        ensure!(
+            !existing.contains(&proposed) && pending.insert(proposed),
+            "occupied or colliding PostgreSQL generation relation"
+        );
+    }
+    ensure!(
+        pending.insert(next_primary.clone()),
+        "colliding Catalog generated primary and declared relation"
+    );
+    renderer.create_table(table, "NG")?;
+    renderer.publish_generation(table, "NG")?;
+    reserve_types(
+        connection,
+        std::slice::from_ref(table),
+        &[table.name.to_ascii_lowercase()],
+        true,
+    )?;
+    ensure!(
+        existing.remove(&previous_primary) && existing.insert(next_primary),
+        "Catalog final primary namespace differs"
+    );
+    Ok(existing)
+}
+
+pub(super) fn reserve_probe(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+) -> Result<()> {
+    let existing = namespace(connection)?;
+    if table.inline_pk.is_some() {
+        let pk = format!("{}_pkey", table.name.to_ascii_lowercase());
+        renderer.identifier(&pk)?;
+        ensure!(
+            !existing.contains(&pk),
+            "occupied PostgreSQL witness primary name"
+        );
+    }
+    reserve_relations(std::slice::from_ref(table), &existing, renderer)?;
+    reserve_types(connection, std::slice::from_ref(table), &[], false)
 }
 
 /// Reserve all names (including transient generation names) globally,
@@ -176,9 +306,137 @@ pub(super) fn require(
     Ok(relations)
 }
 
+/// Reserve both generations' row/array identities against the real protected
+/// namespace. PostgreSQL would otherwise move an unrelated automatic array.
+/// One JSON parameter projects all names through the native identifier type,
+/// without a server-parameter-count or locally invented clipping limit.
+pub(super) fn reserve_types(
+    connection: &mut PgConnection,
+    tables: &[PhysicalTable],
+    replaced: &[String],
+    generation: bool,
+) -> Result<()> {
+    let mut existing = BTreeMap::new();
+    query_on(
+        connection,
+        "SELECT t.typname::text,t.oid::bigint FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public'",
+        &[],
+        &mut |mut row| {
+            existing.insert(row.take_text(0)?, row.i64(1)?);
+            Ok(())
+        },
+    )?;
+    let mut source = BTreeMap::new();
+    query_on(
+        connection,
+        "SELECT c.relname::text,c.reltype::bigint,r.typarray::bigint,CASE WHEN c.relkind='r' THEN c.relname ELSE p.relname END::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_type r ON r.oid=c.reltype LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_class p ON p.oid=i.indrelid WHERE n.nspname='public' AND c.relkind IN('r','i')",
+        &[],
+        &mut |mut row| {
+            source.insert(
+                row.take_text(0)?,
+                ((row.i64(1)?, row.i64(2)?), row.take_text(3)?),
+            );
+            Ok(())
+        },
+    )?;
+    let replaced = replaced.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let mut candidates = BTreeMap::new();
+    for table in tables {
+        let name = table.name.to_ascii_lowercase();
+        let allowed = if replaced.contains(name.as_str()) {
+            Some(source.get(&name).context("reserved source type missing")?.0)
+        } else {
+            None
+        };
+        ensure!(
+            candidates.insert(name.clone(), allowed).is_none(),
+            "duplicate PostgreSQL type reservation"
+        );
+        if generation {
+            ensure!(
+                candidates.insert(format!("{name}ng"), None).is_none(),
+                "colliding PostgreSQL generation type reservation"
+            );
+        }
+        // The installed 1C PostgreSQL writer creates composite/array types
+        // for explicit UNIQUE indexes, unlike primary-key and plain indexes.
+        // These are typed model roles, not application object names.
+        for index in table.indexes.iter().filter(|index| index.unique) {
+            let index_name = index.name.to_ascii_lowercase();
+            let allowed = source
+                .get(&index_name)
+                .filter(|(_, owner)| replaced.contains(owner.as_str()))
+                .map(|(ids, _)| *ids);
+            ensure!(
+                candidates.insert(index_name.clone(), allowed).is_none(),
+                "colliding PostgreSQL index type reservation"
+            );
+            if generation {
+                ensure!(
+                    candidates.insert(format!("{index_name}ng"), None).is_none(),
+                    "colliding PostgreSQL generation index type reservation"
+                );
+            }
+        }
+    }
+    let names = serde_json::to_string(&candidates.keys().collect::<Vec<_>>())?;
+    let mut reserved = BTreeSet::new();
+    query_on(
+        connection,
+        "SELECT value, ('_'||value)::name::text FROM json_array_elements_text($1::json) projected(value)",
+        &[SqlParam::Text(&names)],
+        &mut |mut row| {
+            let name = row.take_text(0)?;
+            let array = row.take_text(1)?;
+            let allowed = candidates
+                .get(&name)
+                .context("unexpected type reservation result")?;
+            for (name, allowed) in [
+                (&name, allowed.map(|ids| ids.0)),
+                (&array, allowed.map(|ids| ids.1)),
+            ] {
+                ensure!(
+                    reserved.insert(name.clone()),
+                    "planned PostgreSQL type identities collide: {name}"
+                );
+                if let Some(actual) = existing.get(name) {
+                    ensure!(
+                        Some(*actual) == allowed,
+                        "reserved PostgreSQL type identity belongs to an unrelated object: {name}"
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
+    ensure!(
+        reserved.len()
+            == candidates
+                .len()
+                .checked_mul(2)
+                .context("type reservation count overflow")?,
+        "incomplete PostgreSQL type reservation projection"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_ddl_admits_only_complete_empty_logical_publication_census() {
+        assert!(require_zero_publications(&[0]).is_ok());
+        for counts in [&[][..], &[1][..], &[0, 0][..], &[-1][..]] {
+            assert!(require_zero_publications(counts).is_err());
+        }
+        let locks = super::super::populated::catalog_lockset();
+        assert!(
+            PUBLICATION_CATALOGS
+                .iter()
+                .all(|catalog| locks.contains(catalog))
+        );
+    }
 
     #[test]
     fn namespace_reservation_refuses_existing_and_cross_table_generation_names() {
