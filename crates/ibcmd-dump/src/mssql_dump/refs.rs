@@ -38,14 +38,14 @@ use super::{
     parse_help_blob_pages, parse_http_service_url_templates_from_text,
     parse_information_register_child_payload, parse_information_register_child_value_types,
     parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_metadata_child_value_types_with_builtin,
-    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, push_localized_property,
-    push_metadata_header_child_object_xml, push_optional_text_element, register_brace_jumps,
-    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
-    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
-    uuid_like_values_in_text_order,
+    parse_information_register_owner_header, parse_information_register_uuid,
+    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
+    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
+    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
+    push_localized_property, push_metadata_header_child_object_xml, push_optional_text_element,
+    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
+    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
+    uuid_like_values, uuid_like_values_in_text_order,
 };
 use ibcmd_schema::configuration_mobile::FUNCTIONALITIES as CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES;
 use ibcmd_schema::configuration_v85_projection as configuration_v85_defaults;
@@ -2162,7 +2162,7 @@ pub(super) fn chart_of_accounts_declared_flag_uuids(
 pub(super) fn chart_of_accounts_ext_dimension_types_reference(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 10 || root.first()?.trim() != "1" || root.get(2)?.trim() != "7" {
         return None;
@@ -2171,7 +2171,13 @@ pub(super) fn chart_of_accounts_ext_dimension_types_reference(
     if fields.len() != 57 || fields.first()?.trim() != "32" {
         return None;
     }
-    parse_chart_direct_object_reference(fields.get(19)?, "ChartOfCharacteristicTypes", object_refs)
+    let raw = fields.get(19)?;
+    if parse_information_register_uuid(raw)
+        .is_some_and(|uuid| information_register_uuid_is_zero(&uuid))
+    {
+        return Some(None);
+    }
+    parse_chart_direct_object_reference(raw, "ChartOfCharacteristicTypes", object_refs).map(Some)
 }
 
 pub(super) const RECALCULATION_DIMENSION_LIST_MARKER: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
