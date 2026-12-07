@@ -219,6 +219,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   route through the base-free compiler, complete source verification and
   guarded no-clobber CF publication. Prove both supported dialects and
   refusal without source or File-context changes.
+- [ ] 7ak (#817). Consume the measured single existing populated Catalog
+  bounded string plan on exact 2214/1529 PostgreSQL, with full resident
+  generation custody, undo, finalization, repeat and refusal evidence.
+  [Design](design-existing-catalog-postgres.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

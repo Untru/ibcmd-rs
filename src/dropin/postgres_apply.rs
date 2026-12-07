@@ -141,7 +141,8 @@ fn execute_common(
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow::anyhow!("PostgreSQL backend required"))?;
-    let named_profile = super::first_profile::for_existing(common, &config)?;
+    let (named_profile, structural_build) =
+        super::first_profile::for_existing_file(common, &config)?;
     if let Some(created) = created_profile {
         ensure!(
             named_profile.is_none_or(|named| named == created),
@@ -155,7 +156,7 @@ fn execute_common(
         .data
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("ibcmd-rs"));
-    postgres_apply::apply_with_expected_stage(
+    postgres_apply::apply_with_structural_build(
         &PgClient::new(target),
         &Options {
             bootstrap: profile.map(|profile| BootstrapOptions {
@@ -166,5 +167,6 @@ fn execute_common(
             rehearse: false,
         },
         expected_stage,
+        structural_build,
     )
 }

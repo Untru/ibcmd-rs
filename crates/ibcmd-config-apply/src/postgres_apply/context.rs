@@ -4,25 +4,26 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::physical::{self, Definition, TableState};
 use crate::{
-    portable::{self, ChangeContext},
+    portable::{self, ChangeContext, ExistingStructuralBuild},
     snapshot::ConfigurationSnapshot,
     sql::postgres::PgConnection,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Database {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Database {
     name: String,
     oid: i64,
     address: String,
     port: i64,
 }
 
-fn database(connection: &mut PgConnection) -> Result<Database> {
+pub(super) fn database(connection: &mut PgConnection) -> Result<Database> {
     let mut value = None;
     physical::query_on(
         connection,
@@ -45,12 +46,86 @@ fn database(connection: &mut PgConnection) -> Result<Database> {
     value.context("missing PostgreSQL database identity")
 }
 
+/// Complete binding inputs for the new resident structural artifact. Existing
+/// first/body-only artifact formats and their ownership are unchanged.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    database: Database,
+    build: ResidentBuild,
+    pub inventory: BTreeSet<String>,
+    pub core: Vec<Definition>,
+    pub preserved: Vec<TableState>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum ResidentBuild {
+    Platform83_2214,
+    Platform85_1529,
+}
+
+impl From<ExistingStructuralBuild> for ResidentBuild {
+    fn from(value: ExistingStructuralBuild) -> Self {
+        match value {
+            ExistingStructuralBuild::Platform83_2214 => Self::Platform83_2214,
+            ExistingStructuralBuild::Platform85_1529 => Self::Platform85_1529,
+        }
+    }
+}
+
+impl ResidentBuild {
+    fn profile(self) -> BootstrapProfile {
+        match self {
+            Self::Platform83_2214 => BootstrapProfile::Platform83,
+            Self::Platform85_1529 => BootstrapProfile::Platform85,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Platform83_2214 => "8.3.27.2214",
+            Self::Platform85_1529 => "8.5.1.1529",
+        }
+    }
+}
+
+fn profile_name(profile: BootstrapProfile) -> &'static str {
+    match profile {
+        BootstrapProfile::Platform83 => "8.3.27",
+        BootstrapProfile::Platform85 => "8.5.1",
+    }
+}
+
+impl Record {
+    pub(super) fn binding(&self, source: &ConfigurationSnapshot) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(source.fingerprint()?);
+        digest.update(serde_json::to_vec(&(
+            &self.database,
+            profile_name(self.build.profile()),
+            &self.inventory,
+            &self.core,
+            &self.preserved,
+        ))?);
+        digest.update(self.build.name().as_bytes());
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    pub(super) fn require_database(&self, connection: &mut PgConnection) -> Result<()> {
+        ensure!(
+            database(connection)? == self.database,
+            "PostgreSQL recovery belongs to a different database"
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct PhysicalContext<'a> {
     database: Database,
     profile: BootstrapProfile,
     inventory: &'a BTreeSet<String>,
     core: &'a [Definition],
     preserved: &'a [TableState],
+    build: Option<ExistingStructuralBuild>,
 }
 
 impl<'a> PhysicalContext<'a> {
@@ -77,16 +152,28 @@ impl<'a> PhysicalContext<'a> {
             inventory,
             core,
             preserved,
+            build: None,
         })
+    }
+
+    pub(super) fn with_build(mut self, build: ExistingStructuralBuild) -> Result<Self> {
+        let exact: ResidentBuild = build.into();
+        ensure!(
+            self.profile == exact.profile(),
+            "existing PostgreSQL structural profile/build mismatch"
+        );
+        self.build = Some(build);
+        Ok(self)
+    }
+
+    fn build_name(&self) -> Option<&'static str> {
+        self.build.map(|build| ResidentBuild::from(build).name())
     }
 
     pub(super) fn binding(&self, source: &ConfigurationSnapshot) -> Result<String> {
         let mut digest = Sha256::new();
         digest.update(source.fingerprint()?);
-        let profile = match self.profile {
-            BootstrapProfile::Platform83 => "8.3.27",
-            BootstrapProfile::Platform85 => "8.5.1",
-        };
+        let profile = profile_name(self.profile);
         digest.update(serde_json::to_vec(&(
             &self.database,
             profile,
@@ -94,7 +181,23 @@ impl<'a> PhysicalContext<'a> {
             self.core,
             self.preserved,
         ))?);
+        if let Some(build) = self.build_name() {
+            digest.update(build.as_bytes());
+        }
         Ok(format!("{:x}", digest.finalize()))
+    }
+
+    pub(super) fn record(&self) -> Result<Record> {
+        Ok(Record {
+            database: self.database.clone(),
+            build: self
+                .build
+                .context("resident recovery requires exact structural build")?
+                .into(),
+            inventory: self.inventory.clone(),
+            core: self.core.to_vec(),
+            preserved: self.preserved.to_vec(),
+        })
     }
 
     pub(super) fn require_database(&self, connection: &mut PgConnection) -> Result<()> {

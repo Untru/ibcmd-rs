@@ -1,7 +1,11 @@
 //! Opt-in live proof using the exact small clean-room two-Catalog source
 //! witnesses. The originals are never written; each run owns a fresh DB.
 use anyhow::{Context, Result, bail, ensure};
-use ibcmd_config_apply::snapshot::{ConfigurationSnapshot, postgres::read};
+use ibcmd_config_apply::{
+    portable::ExistingStructuralBuild,
+    postgres_apply::{self, Options},
+    snapshot::{ConfigurationSnapshot, postgres::read},
+};
 use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
@@ -10,6 +14,7 @@ use ibcmd_restructure::{
     schema::{DbSchema, PhysicalTable, physical_tables},
     service_cache::{CACHE_ORDER, DB_NAMES, SI_VERSIONS},
 };
+use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use ibcmd_sql::sql::{
     SqlClient, SqlParam, SqlValue,
     postgres::{PgClient, PgTarget, query_on_with_tag},
@@ -219,8 +224,33 @@ impl Runner<'_> {
                 "--settings={}",
                 fixture.scratch.join("settings.json").display()
             ))
-            .arg(format!("--data={}", fixture.scratch.join("data").display()))
-            .current_dir(&fixture.scratch)
+            .arg(format!("--data={}", fixture.scratch.join("data").display()));
+        if let Some(source) = source {
+            cmd.arg(source);
+        }
+        self.invoke(fixture, cmd, &operation.join(" "))
+    }
+
+    fn resident(&self, fixture: &Fixture<'_>, operation: &str, artifact: &Path) -> Result<()> {
+        let mut cmd = Command::new(self.exe);
+        cmd.arg(operation)
+            .arg(artifact)
+            .arg(format!(
+                "--db-server={}:{}",
+                self.target.host, self.target.port
+            ))
+            .arg(format!("--db-name={}", fixture.database))
+            .arg(format!("--db-user={}", self.target.user))
+            .arg("--db-pwd-env=IBCMD_RS_PG_CATALOG_PWD")
+            .arg(format!(
+                "--settings={}",
+                fixture.scratch.join("settings.json").display()
+            ));
+        self.invoke(fixture, cmd, operation)
+    }
+
+    fn invoke(&self, fixture: &Fixture<'_>, mut cmd: Command, operation: &str) -> Result<()> {
+        cmd.current_dir(&fixture.scratch)
             .env("TEMP", &fixture.scratch)
             .env("TMP", &fixture.scratch)
             .env("PATH", "");
@@ -234,13 +264,10 @@ impl Runner<'_> {
             }
         }
         cmd.env("IBCMD_RS_PG_CATALOG_PWD", self.password);
-        if let Some(source) = source {
-            cmd.arg(source);
-        }
         let output = cmd.output()?;
         println!(
             "own {}: {} (stdout {} B, stderr {} B)",
-            operation.join(" "),
+            operation,
             output.status,
             output.stdout.len(),
             output.stderr.len()
@@ -248,26 +275,150 @@ impl Runner<'_> {
         ensure!(
             output.status.success(),
             "own {}: {}",
-            operation.join(" "),
+            operation,
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(())
     }
 }
 
+fn artifact_dirs(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    directory(root)?;
+    fs::read_dir(root)?
+        .map(|entry| {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(regular(&meta) && meta.is_dir());
+            Ok(path)
+        })
+        .collect()
+}
+
+fn single_artifact(root: &Path, prior: &BTreeSet<PathBuf>) -> Result<PathBuf> {
+    let actual = artifact_dirs(root)?;
+    ensure!(prior.is_subset(&actual));
+    let added = actual.difference(prior).cloned().collect::<Vec<_>>();
+    let [path] = added.as_slice() else {
+        bail!("expected one new resident artifact")
+    };
+    ensure!(
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("postgres-catalog-"))
+    );
+    let files = roster(path)?;
+    ensure!(
+        files
+            .keys()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<BTreeSet<_>>()
+            == ["manifest.json", "rows.pack", "populated-postimage.json"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+    );
+    Ok(path.clone())
+}
+
 fn names(snapshot: &ConfigurationSnapshot) -> Result<DbNames> {
+    DbNames::parse_strict(&inflate_complete_row(&service_bytes(snapshot, DB_NAMES)?)?)
+}
+
+fn service_bytes(snapshot: &ConfigurationSnapshot, name: &str) -> Result<Vec<u8>> {
     let mut parts = snapshot
         .params
         .iter()
-        .filter(|row| row.name.eq_ignore_ascii_case(DB_NAMES))
+        .filter(|row| row.name.eq_ignore_ascii_case(name))
         .collect::<Vec<_>>();
+    ensure!(!parts.is_empty(), "missing service {name}");
     parts.sort_by_key(|row| row.part);
     let mut bytes = Vec::new();
     for (part, row) in parts.into_iter().enumerate() {
         ensure!(usize::try_from(row.part)? == part);
         bytes.extend(&row.bytes);
     }
-    DbNames::parse_strict(&inflate_complete_row(&bytes)?)
+    Ok(bytes)
+}
+
+fn unhex(text: &str) -> Result<Vec<u8>> {
+    ensure!(text.len().is_multiple_of(2) && text.is_ascii());
+    (0..text.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?))
+        .collect()
+}
+
+fn verify_services(
+    witness: &Path,
+    before: &ConfigurationSnapshot,
+    after: &ConfigurationSnapshot,
+) -> Result<()> {
+    let parent = witness.parent().context("witness parent")?;
+    let manifest: Value = serde_json::from_slice(&fs::read(parent.join("manifest.json"))?)?;
+    let phase = manifest["phases"]
+        .as_array()
+        .context("witness phases")?
+        .iter()
+        .find(|row| row["label"] == "B-first")
+        .context("witness B-first")?;
+    let bytes = fs::read(parent.join("B-first-rows.json"))?;
+    ensure!(
+        phase["snapshot_sha256"].as_str() == Some(format!("{:x}", Sha256::digest(&bytes)).as_str()),
+        "historical witness snapshot differs"
+    );
+    let expected: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        after.published_schema
+            == unhex(expected["schema_hex"].as_str().context("witness schema")?)?,
+        "published DBSchema differs from measured exact-build witness"
+    );
+    let params = expected["services"]["params"]
+        .as_array()
+        .context("witness Params rows")?;
+    for name in CACHE_ORDER.iter().copied().chain([DB_NAMES]) {
+        let mut parts = params
+            .iter()
+            .filter(|row| {
+                row["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+            .collect::<Vec<_>>();
+        parts.sort_by_key(|row| row["part"].as_u64());
+        ensure!(!parts.is_empty(), "missing witness service {name}");
+        let mut packed = Vec::new();
+        for (part, row) in parts.into_iter().enumerate() {
+            ensure!(row["part"].as_u64() == Some(u64::try_from(part)?));
+            packed.extend(unhex(row["hex"].as_str().context("witness payload")?)?);
+        }
+        ensure!(
+            inflate_complete_row(&service_bytes(after, name)?)? == inflate_complete_row(&packed)?,
+            "published service {name} differs from measured exact-build witness"
+        );
+    }
+    let epochs = |snapshot: &ConfigurationSnapshot| -> Result<BTreeSet<Uuid>> {
+        let bytes = service_bytes(snapshot, SI_VERSIONS)?;
+        ibcmd_restructure_engine::si::validate_cache_versions(&bytes)?;
+        let epoch = ibcmd_restructure::brace::parse_row_strict(&bytes)?;
+        let members = epoch.as_list().context("service versions list")?;
+        members
+            .iter()
+            .skip(3)
+            .step_by(2)
+            .map(|item| {
+                Ok(Uuid::parse_str(
+                    item.as_atom().context("service version UUID")?,
+                )?)
+            })
+            .collect()
+    };
+    let old = epochs(before)?;
+    let new = epochs(after)?;
+    ensure!(
+        old.len() == CACHE_ORDER.len() && new.len() == old.len() && old.is_disjoint(&new),
+        "service version epoch not completely renewed"
+    );
+    Ok(())
 }
 
 fn catalog_uuids(old: &Path, new: &Path) -> Result<(String, String, String)> {
@@ -380,7 +531,7 @@ struct Receipt {
 
 fn receipt(client: &PgClient, model: &PhysicalTable) -> Result<Receipt> {
     let table = format!("public.{}", Renderer::new(63)?.identifier(&model.name)?);
-    let relation = client.query_scalar("SELECT json_build_object('oid',c.oid::bigint,'filenode',pg_relation_filenode(c.oid)::bigint,'rowtype',c.reltype::bigint,'arraytype',t.typarray::bigint,'indexes',(SELECT json_agg(json_build_object('oid',ic.oid::bigint,'type',ic.reltype::bigint,'name',ic.relname,'definition',pg_get_indexdef(ic.oid)) ORDER BY ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),'columns',(SELECT json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'notnull',a.attnotnull) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped))::text FROM pg_class c JOIN pg_type t ON t.oid=c.reltype WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&table)])?;
+    let relation = client.query_scalar("SELECT json_build_object('oid',c.oid::bigint,'filenode',pg_relation_filenode(c.oid)::bigint,'rowtype',c.reltype::bigint,'arraytype',t.typarray::bigint,'indexes',(SELECT json_agg(json_build_object('oid',ic.oid::bigint,'type',ic.reltype::bigint,'name',ic.relname,'primary',i.indisprimary,'definition',pg_get_indexdef(ic.oid)) ORDER BY ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),'columns',(SELECT json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'notnull',a.attnotnull) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped))::text FROM pg_class c JOIN pg_type t ON t.oid=c.reltype WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&table)])?;
     let Some(SqlValue::Text(relation)) = relation else {
         bail!("missing live Catalog relation identity")
     };
@@ -409,9 +560,24 @@ fn verify_rebuilt(before: &Receipt, after: &Receipt, added: &str) -> Result<()> 
         .context("new indexes")?;
     ensure!(!old_indexes.is_empty() && old_indexes.len() == new_indexes.len());
     for (old, new) in old_indexes.iter().zip(new_indexes) {
+        let old_name = old["name"].as_str().context("old index name")?;
+        let new_name = new["name"].as_str().context("new index name")?;
+        let expected = if old["primary"] == true {
+            // Independently captured B-first native control: the original
+            // inline PK is still present during NG CREATE, so suffix1 is used.
+            ensure!(old_name.ends_with("ng_pkey"));
+            format!("{old_name}1")
+        } else {
+            old_name.to_owned()
+        };
         ensure!(
-            old["name"] == new["name"]
-                && old["definition"] == new["definition"]
+            new_name == expected
+                && old["primary"] == new["primary"]
+                && new["definition"]
+                    == old["definition"]
+                        .as_str()
+                        .context("old index definition")?
+                        .replacen(old_name, new_name, 1)
                 && old["oid"] != new["oid"],
             "index definition or generation differs"
         );
@@ -548,6 +714,55 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
         runner.cli(&fixture, &["infobase", "config", "import"], Some(&new))?;
         let before = client.with_session(read)?;
         ensure!(!before.staged.is_empty() && before.active == initial.active);
+        let recovery_root = fixture.scratch.join("data").join("config-apply-recovery");
+        let prior_artifacts = artifact_dirs(&recovery_root)?;
+        let prior_roster = roster(&recovery_root)?;
+        let (profile, build) = if modern {
+            (
+                BootstrapProfile::Platform85,
+                ExistingStructuralBuild::Platform85_1529,
+            )
+        } else {
+            (
+                BootstrapProfile::Platform83,
+                ExistingStructuralBuild::Platform83_2214,
+            )
+        };
+        let rehearsal_root = fixture.scratch.join("rehearsal");
+        let rehearsal = postgres_apply::apply_with_structural_build(
+            &client,
+            &Options {
+                bootstrap: Some(BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                }),
+                recovery_root: rehearsal_root.clone(),
+                rehearse: true,
+            },
+            None,
+            Some(build),
+        )?;
+        ensure!(
+            rehearsal.rehearsal
+                && !rehearsal.executed
+                && rehearsal.rebuilt_tables == 1
+                && rehearsal.recovery_dir.is_none()
+                && rehearsal.retained_generation.is_none(),
+            "unexpected rehearsal receipt"
+        );
+        ensure!(
+            client.with_session(read)? == before
+                && receipt(&client, &affected)? == affected_before
+                && receipt(&client, &unrelated)? == unrelated_before,
+            "rehearsal did not roll back original generation exactly"
+        );
+        ensure!(
+            roster(&rehearsal_root)?.is_empty() && roster(&recovery_root)? == prior_roster,
+            "rehearsal leaked durable preimages"
+        );
+        println!(
+            "{platform}: full structural rehearsal rolled back exact held source and physical row identities"
+        );
         if let Err(error) = runner.cli(&fixture, &apply, None) {
             ensure!(
                 client.with_session(read)? == before
@@ -558,6 +773,7 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
             return Err(error);
         }
         let after = client.with_session(read)?;
+        let artifact = single_artifact(&recovery_root, &prior_artifacts)?;
         ensure!(
             after.staged.is_empty()
                 && after.active != before.active
@@ -593,22 +809,7 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
         let rebuilt = receipt(&client, &new_model)?;
         verify_rebuilt(&affected_before, &rebuilt, &format!("_fld{added_number}"))?;
         ensure!(receipt(&client, &unrelated)? == unrelated_before);
-        for name in CACHE_ORDER.iter().copied().chain([SI_VERSIONS]) {
-            let old = before
-                .params
-                .iter()
-                .filter(|r| r.name.eq_ignore_ascii_case(name))
-                .collect::<Vec<_>>();
-            let new = after
-                .params
-                .iter()
-                .filter(|r| r.name.eq_ignore_ascii_case(name))
-                .collect::<Vec<_>>();
-            ensure!(
-                !old.is_empty() && !new.is_empty(),
-                "missing SI service {name}"
-            );
-        }
+        verify_services(&new, &before, &after)?;
         let recovery = roster(&fixture.scratch.join("data").join("config-apply-recovery"))?;
         runner.cli(&fixture, &apply, None)?;
         ensure!(
@@ -620,6 +821,84 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
         ensure!(
             roster(&fixture.scratch.join("data").join("config-apply-recovery"))? == recovery,
             "repeat changed recovery artifacts"
+        );
+        runner.resident(&fixture, "postgres-config-recover", &artifact)?;
+        ensure!(
+            client.with_session(read)? == before
+                && receipt(&client, &affected)? == affected_before
+                && receipt(&client, &unrelated)? == unrelated_before,
+            "resident recovery did not restore exact original heap/row identities and stage"
+        );
+        ensure!(
+            roster(&recovery_root)? == recovery,
+            "recovery changed immutable preimages"
+        );
+        let previous = artifact_dirs(&recovery_root)?;
+        runner.cli(&fixture, &apply, None)?;
+        let second = single_artifact(&recovery_root, &previous)?;
+        let second_output = client.with_session(read)?;
+        let second_receipt = receipt(&client, &new_model)?;
+        verify_rebuilt(
+            &affected_before,
+            &second_receipt,
+            &format!("_fld{added_number}"),
+        )?;
+        verify_services(&new, &before, &second_output)?;
+        // An ordinary same-value application update creates a real new xmin.
+        // Exact undo must refuse; checked finalization preserves this DML.
+        let table = format!("public.{}", Renderer::new(63)?.identifier(&new_model.name)?);
+        client.with_session(|connection| {
+            let mut key = [0u8; 16];
+            key[15] = 1;
+            let (_, tag) = query_on_with_tag(
+                connection,
+                &format!("UPDATE {table} SET _description=_description WHERE _idrref=$1"),
+                &[SqlParam::Binary(&key)],
+                &mut |_| bail!("unexpected DML result"),
+            )?;
+            ensure!(tag.as_deref() == Some("UPDATE 1"));
+            Ok(())
+        })?;
+        let changed = receipt(&client, &new_model)?;
+        ensure!(
+            changed.relation == second_receipt.relation
+                && changed.rows != second_receipt.rows
+                && changed
+                    .rows
+                    .iter()
+                    .map(|r| &r["values"])
+                    .eq(second_receipt.rows.iter().map(|r| &r["values"])),
+            "ordinary DML did not renew MVCC while preserving cells"
+        );
+        let artifact_roster = roster(&recovery_root)?;
+        let refusal = runner
+            .resident(&fixture, "postgres-config-recover", &second)
+            .expect_err("later application MVCC must refuse exact recovery");
+        ensure!(
+            format!("{refusal:#}").contains("row, version, identity or definition changed"),
+            "unexpected recovery refusal: {refusal:#}"
+        );
+        ensure!(
+            client.with_session(read)? == second_output
+                && receipt(&client, &new_model)? == changed
+                && receipt(&client, &unrelated)? == unrelated_before
+        );
+        runner.resident(&fixture, "postgres-config-finalize", &second)?;
+        ensure!(
+            client.with_session(read)? == second_output
+                && receipt(&client, &new_model)? == changed
+                && receipt(&client, &unrelated)? == unrelated_before,
+            "finalization changed public payload or MVCC"
+        );
+        ensure!(
+            runner
+                .resident(&fixture, "postgres-config-recover", &second)
+                .is_err(),
+            "finalized resident original cannot be reconstructed"
+        );
+        ensure!(
+            roster(&recovery_root)? == artifact_roster,
+            "resident operations changed sealed artifacts"
         );
         println!(
             "{platform}: two affected and two unrelated retained records; added field {added_number}, prior max {}; exact relation/row/index proof",

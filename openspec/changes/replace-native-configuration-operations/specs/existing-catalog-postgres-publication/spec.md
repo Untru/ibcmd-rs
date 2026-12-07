@@ -8,7 +8,7 @@ and 8.5.1.1529 profiles, without a native executable.
 
 #### Scenario: Populated ordinary catalog receives an unindexed string
 
-- **GIVEN** a complete verified stage adding one bounded own string to an existing ordinary Catalog and a held complete physical preimage
+- **GIVEN** a complete verified stage adding one bounded own string to an existing ordinary Catalog with retained application rows and a held complete physical preimage
 - **WHEN** PostgreSQL publishes the typed new physical generation and the shared configuration/schema/service postimage in one transaction
 - **THEN** every prior application value except the measured new physical row-version state SHALL survive, the added string SHALL be empty, the new table and index/type identities and renewed row xmin SHALL obey the measured generation transition, unrelated physical data SHALL remain unchanged, and repeat SHALL be read-only
 
@@ -22,4 +22,8 @@ and 8.5.1.1529 profiles, without a native executable.
 
 - **GIVEN** a committed admitted publication with its bound original physical generation and complete recovery artifact
 - **WHEN** the operator requests recovery or finalization
-- **THEN** exact original restoration SHALL require the unchanged sealed public and retained identities/data; finalization SHALL remove only the verified retained generation without changing public data; missing, unbound or altered retained state and conflicting subsequent structural work SHALL refuse
+- **THEN** exact original restoration SHALL require the unchanged sealed public and retained identities/data; finalization SHALL remove only the verified retained generation without changing public data, including ordinary later DML; missing, unbound or altered retained state, later metadata stages and conflicting subsequent structural work SHALL refuse
+
+The admitted slice does not claim additional attribute types, an empty
+affected table, arbitrary legacy interrupted phases or multi-generation
+successor publication.

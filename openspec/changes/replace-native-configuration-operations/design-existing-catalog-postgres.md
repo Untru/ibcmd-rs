@@ -19,6 +19,13 @@ persistent catalog locks. Reject unexpected storage behavior, type or
 namespace conflicts and global DDL callbacks before writing. Revalidate
 the original held source after any read-only planning preview.
 
+Both exact historical B-first witnesses establish the inline primary index
+name alternation: the previous `...ng_pkey` still exists when NG is created,
+so the platform generates `...ng_pkey1`; the next rebuild switches back.
+Reserve the observed own primary and that single measured prospective name,
+refusing a third occupied or unclassified variant. Verify the exact generated
+and final primary definition, not just the declared secondary keys.
+
 Retain original physical generations in a verified own recovery namespace
 instead of reconstructing their heap rows from serialized values. Reserve
 relation and row/array type names together, including measured index-owned
@@ -29,7 +36,8 @@ same independently verified ownership and lockset. A subsequent structural
 apply must not invalidate an unresolved retained generation. Recovery
 refuses changed public or retained state; finalization may accept ordinary
 public data changes while proving those exact public values and physical
-identities are unchanged. No grants or permission changes are allowed.
+identities are unchanged. Later metadata preparation is outside this
+resident finalization lease. No grants or permission changes are allowed.
 
 Run a compact live exact-profile control with two populated rows in the
 affected Catalog, an independently populated unrelated Catalog, the original
