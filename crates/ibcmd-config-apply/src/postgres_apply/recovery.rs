@@ -2,22 +2,23 @@
 //! never become filenames and database connection credentials are not stored.
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
-use serde::Serialize;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::physical::TableState;
+use super::{context, populated};
 use crate::{
     portable::PublicationPlan,
     snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp},
 };
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Blob {
     offset: u64,
@@ -46,7 +47,7 @@ impl Pack {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
     name: String,
@@ -58,7 +59,7 @@ struct Row {
     payload: Blob,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Schema {
     id: i64,
@@ -121,6 +122,255 @@ pub(super) struct Artifact {
     retained: bool,
 }
 
+const RESIDENT_FORMAT: &str = "ibcmd-postgres-existing-catalog-resident-v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResidentManifest {
+    format: String,
+    source_fingerprint: [u8; 32],
+    output_fingerprint: [u8; 32],
+    context: context::Record,
+    recovery: populated::Recovery,
+    active: Vec<Row>,
+    staged: Vec<Row>,
+    params: Vec<Row>,
+    files: Vec<Row>,
+    published_schema: Blob,
+    output_schema: Blob,
+    schema_storage: Vec<Schema>,
+}
+
+pub(super) fn save_resident(
+    root: &Path,
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    context: context::Record,
+    prepared: &populated::Prepared,
+) -> Result<Artifact> {
+    fs::create_dir_all(root).context("create PostgreSQL resident artifact parent")?;
+    let dir = root.join(format!("postgres-catalog-{}", Uuid::new_v4().simple()));
+    fs::create_dir(&dir)?;
+    let artifact = Artifact {
+        dir,
+        retained: false,
+    };
+    let mut pack = Pack {
+        file: OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(artifact.path().join("rows.pack"))?,
+        offset: 0,
+    };
+    let mut all_rows = |rows_: &[StoredRow]| rows(&mut pack, &rows_.iter().collect::<Vec<_>>());
+    let active = all_rows(&source.active)?;
+    let staged = all_rows(&source.staged)?;
+    let params = all_rows(&source.params)?;
+    let files = all_rows(&source.files)?;
+    let published_schema = pack.add(&source.published_schema)?;
+    let output_schema = pack.add(&plan.output().published_schema)?;
+    let schema_storage = source
+        .schema_storage
+        .iter()
+        .map(|state| {
+            Ok(Schema {
+                id: state.id,
+                status: state.status,
+                current: pack.add(&state.current_schema)?,
+                created: pack.add(&state.new_generation_created)?,
+                dropped: pack.add(&state.new_generation_dropped)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    pack.file.sync_all()?;
+    ensure!(
+        plan.context_binding() == Some(context.binding(source)?.as_str()),
+        "resident artifact context differs from held publication"
+    );
+    prepared.recovery.validate(
+        source,
+        &plan.output().published_schema,
+        plan.output().fingerprint()?,
+        &context.binding(source)?,
+    )?;
+    prepared
+        .recovery
+        .require_unchanged_inventory(&context.inventory)?;
+    let manifest = ResidentManifest {
+        format: RESIDENT_FORMAT.into(),
+        source_fingerprint: source.fingerprint()?,
+        output_fingerprint: plan.output().fingerprint()?,
+        context,
+        recovery: prepared.recovery.clone(),
+        active,
+        staged,
+        params,
+        files,
+        published_schema,
+        output_schema,
+        schema_storage,
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(artifact.path().join("manifest.json"))?;
+    serde_json::to_writer(&mut file, &manifest)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(artifact)
+}
+
+pub(super) struct Resident {
+    pub source: ConfigurationSnapshot,
+    pub output_schema: Vec<u8>,
+    pub output_fingerprint: [u8; 32],
+    pub context: context::Record,
+    pub recovery: populated::Recovery,
+}
+
+struct Reader {
+    file: File,
+    offset: u64,
+    length: u64,
+}
+impl Reader {
+    fn blob(&mut self, reference: &Blob) -> Result<Vec<u8>> {
+        ensure!(
+            reference.offset == self.offset
+                && reference
+                    .offset
+                    .checked_add(reference.length)
+                    .is_some_and(|end| end <= self.length),
+            "invalid resident recovery pack extent"
+        );
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(reference.length)?)?;
+        bytes.resize(usize::try_from(reference.length)?, 0);
+        self.file.seek(SeekFrom::Start(reference.offset))?;
+        self.file.read_exact(&mut bytes)?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&bytes)) == reference.sha256,
+            "resident recovery payload digest differs"
+        );
+        self.offset = reference.offset + reference.length;
+        Ok(bytes)
+    }
+    fn rows(&mut self, rows: Vec<Row>) -> Result<Vec<StoredRow>> {
+        rows.into_iter()
+            .map(|row| {
+                Ok(StoredRow {
+                    name: row.name,
+                    part: row.part,
+                    creation: StoredTimestamp::PostgreSql(row.creation),
+                    modified: StoredTimestamp::PostgreSql(row.modified),
+                    attributes: row.attributes,
+                    data_size: row.data_size,
+                    bytes: self.blob(&row.payload)?,
+                })
+            })
+            .collect()
+    }
+}
+
+pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
+    // No arbitrary paths or SQL text come from the manifest.
+    let mut names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            meta.file_type().is_file(),
+            "unclassified resident artifact entry"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "linked resident artifact entry"
+            );
+        }
+        names.insert(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid artifact file name"))?,
+        );
+    }
+    ensure!(
+        names
+            == ["manifest.json", "rows.pack", "populated-postimage.json"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        "unexpected resident artifact roster"
+    );
+    let manifest: ResidentManifest =
+        serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
+    ensure!(
+        manifest.format == RESIDENT_FORMAT,
+        "unsupported PostgreSQL resident artifact format"
+    );
+    let file = File::open(dir.join("rows.pack"))?;
+    let length = file.metadata()?.len();
+    let mut reader = Reader {
+        file,
+        offset: 0,
+        length,
+    };
+    let active = reader.rows(manifest.active)?;
+    let staged = reader.rows(manifest.staged)?;
+    let params = reader.rows(manifest.params)?;
+    let files = reader.rows(manifest.files)?;
+    let published_schema = reader.blob(&manifest.published_schema)?;
+    let output_schema = reader.blob(&manifest.output_schema)?;
+    let schema_storage = manifest
+        .schema_storage
+        .into_iter()
+        .map(|state| {
+            Ok(crate::snapshot::SchemaState {
+                id: state.id,
+                status: state.status,
+                current_schema: reader.blob(&state.current)?,
+                new_generation_created: reader.blob(&state.created)?,
+                new_generation_dropped: reader.blob(&state.dropped)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    ensure!(reader.offset == length, "trailing resident recovery bytes");
+    let source = ConfigurationSnapshot {
+        active,
+        staged,
+        params,
+        files,
+        published_schema,
+        schema_storage,
+    };
+    let state = source.validate_for_portable_apply()?;
+    ensure!(
+        state.staged.is_some()
+            && !state.is_first_application()
+            && source.fingerprint()? == manifest.source_fingerprint,
+        "resident recovery source differs"
+    );
+    manifest.recovery.validate(
+        &source,
+        &output_schema,
+        manifest.output_fingerprint,
+        &manifest.context.binding(&source)?,
+    )?;
+    manifest
+        .recovery
+        .require_unchanged_inventory(&manifest.context.inventory)?;
+    Ok(Resident {
+        source,
+        output_schema,
+        output_fingerprint: manifest.output_fingerprint,
+        context: manifest.context,
+        recovery: manifest.recovery,
+    })
+}
+
 impl Artifact {
     pub fn path(&self) -> &Path {
         &self.dir
@@ -128,6 +378,25 @@ impl Artifact {
 
     pub fn retain(&mut self) {
         self.retained = true;
+    }
+
+    /// The resident artifact's files were individually flushed. Unix also
+    /// flushes the directory entries before the database commit, including
+    /// newly created recovery parents. No checked portable Windows directory
+    /// flush is available in the current dependency set; the documented
+    /// contract is process/transaction recovery, not host-crash durability.
+    pub(super) fn sync_resident_directories(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let absolute = fs::canonicalize(&self.dir)
+                .context("resolve resident recovery directory for precommit flush")?;
+            for directory in absolute.ancestors() {
+                File::open(directory)?.sync_all().with_context(|| {
+                    format!("flush resident recovery directory {}", directory.display())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn seal(&self, created: &[TableState]) -> Result<()> {
@@ -144,7 +413,12 @@ impl Artifact {
 impl Drop for Artifact {
     fn drop(&mut self) {
         if !self.retained {
-            for name in ["rows.pack", "manifest.json", "postimage.json"] {
+            for name in [
+                "rows.pack",
+                "manifest.json",
+                "postimage.json",
+                "populated-postimage.json",
+            ] {
                 if let Err(error) = fs::remove_file(self.dir.join(name))
                     && error.kind() != std::io::ErrorKind::NotFound
                 {

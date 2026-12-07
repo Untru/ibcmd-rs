@@ -324,7 +324,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, additional_relations, false, &[], None)
+        Self::begin_checked(connection, additional_relations, false, &[], None, &[])
     }
 
     /// Compare the complete discovered public relation inventory under the
@@ -333,7 +333,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         discovered_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, &[], None)
+        Self::begin_checked(connection, discovered_relations, true, &[], None, &[])
     }
 
     /// A read-only settled repair pre-admits the complete ordinary public
@@ -344,7 +344,7 @@ impl<'c> LockedSnapshot<'c> {
         admitted: &BTreeMap<String, u32>,
     ) -> Result<Self> {
         let names = admitted.keys().map(String::as_str).collect::<Vec<_>>();
-        Self::begin_checked(connection, &names, true, &[], Some(admitted))
+        Self::begin_checked(connection, &names, true, &[], Some(admitted), &[])
     }
 
     /// Destructive first-generation repair must bind exact ordinary relation
@@ -355,7 +355,23 @@ impl<'c> LockedSnapshot<'c> {
         catalogs: &[&str],
     ) -> Result<Self> {
         let names = admitted.keys().map(String::as_str).collect::<Vec<_>>();
-        Self::begin_checked(connection, &names, true, catalogs, Some(admitted))
+        Self::begin_checked(connection, &names, true, catalogs, Some(admitted), &[])
+    }
+
+    /// A resident inverse must protect both public and verified retained
+    /// identities in the initial lock statement, before any payload SELECT.
+    pub(crate) fn begin_resident(
+        connection: &'c mut PgConnection,
+        admitted: &BTreeMap<String, u32>,
+        catalogs: &[&str],
+        private: &[(RelationName, u32)],
+    ) -> Result<Self> {
+        ensure!(
+            !private.is_empty(),
+            "resident PostgreSQL operation has no retained lockset"
+        );
+        let names = admitted.keys().map(String::as_str).collect::<Vec<_>>();
+        Self::begin_checked(connection, &names, true, catalogs, Some(admitted), private)
     }
 
     fn begin_checked(
@@ -364,6 +380,7 @@ impl<'c> LockedSnapshot<'c> {
         full_inventory: bool,
         catalogs: &[&str],
         admitted: Option<&BTreeMap<String, u32>>,
+        private: &[(RelationName, u32)],
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -391,6 +408,16 @@ impl<'c> LockedSnapshot<'c> {
         capability?;
         ensure!(limits.len() == 1, "missing PostgreSQL identifier bound");
         let locked_relations = lockset(additional_relations, limits[0])?;
+        let mut private_relations = BTreeMap::new();
+        for (name, oid) in private {
+            name.require_bound(limits[0])?;
+            ensure!(
+                !name.is_public()
+                    && *oid > 0
+                    && private_relations.insert(name.clone(), *oid).is_none(),
+                "invalid retained PostgreSQL lock identity"
+            );
+        }
         let mut locked_catalogs = BTreeSet::new();
         for name in catalogs {
             ensure!(
@@ -424,12 +451,17 @@ impl<'c> LockedSnapshot<'c> {
         // Lock before the first SELECT, so the serializable MVCC snapshot is
         // taken only after all input tables are protected. NOWAIT reports a
         // conflicting session instead of blocking cancellation behind its lock.
+        let public_lock_names = locked_relations
+            .iter()
+            .map(|name| Ok(format!("ONLY {}", quoted_relation(name))));
+        let private_lock_names = private_relations
+            .keys()
+            .map(|name| Ok(format!("ONLY {}", name.quoted()?)));
         let lock_sql = format!(
             "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE NOWAIT",
-            locked_relations
-                .iter()
-                .map(|name| format!("ONLY {}", quoted_relation(name)))
-                .collect::<Vec<_>>()
+            public_lock_names
+                .chain(private_lock_names)
+                .collect::<Result<Vec<_>>>()?
                 .join(", ")
         );
         command(
@@ -510,6 +542,32 @@ impl<'c> LockedSnapshot<'c> {
                     TransactionStatus::InTransaction
                 )? == admitted,
                 "PostgreSQL repair relation identities changed before the held read"
+            );
+        }
+        for (name, expected) in private_relations {
+            let relation = name.quoted()?.replace('\'', "''");
+            let mut actual = Vec::new();
+            select_on(
+                rollback.connection,
+                TransactionStatus::InTransaction,
+                &format!(
+                    "SELECT c.oid::bigint,n.nspname::text,c.relname::text,(c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=pg_catalog.to_regclass('{relation}')"
+                ),
+                &mut |mut row| {
+                    ensure!(
+                        row.values.len() == 4 && row.i64(3)? == 1,
+                        "unclassified retained PostgreSQL relation"
+                    );
+                    actual.push((
+                        u32::try_from(row.i64(0)?)?,
+                        RelationName::new(&row.take_text(1)?, &row.take_text(2)?)?,
+                    ));
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                actual == [(expected, name)],
+                "retained PostgreSQL relation identity changed before the held read"
             );
         }
         crate::cancel::check()?;
@@ -767,3 +825,5 @@ mod tests {
         }
     }
 }
+mod relation;
+pub(crate) use relation::RelationName;

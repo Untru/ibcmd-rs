@@ -39,8 +39,10 @@ no-op исходного 1CD после повторного apply и settled re
 [обычный CF, собственный import --out и export --file](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-config-import-out-20261207.md),
 [standalone EPF/ERF, собственный import --out](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-external-import-out-20261207.md),
 [standalone локальный CFE, собственный export --file](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-cfe-export-831-20261207.md),
+[standalone локальный CFE, собственный import --out](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-cfe-import-out-20261207.md),
 [CF/CFE, проверка целостности при публикации](../../openspec/changes/replace-native-configuration-operations/evidence/guarded-bootstrap-commit-integrity-20261207.md),
 [File, добавление реквизита существующего справочника](../../openspec/changes/replace-native-configuration-operations/evidence/existing-catalog-file-817-20261207.md),
+[PostgreSQL, добавление реквизита заполненного справочника, удержание и восстановление поколения](../../openspec/changes/replace-native-configuration-operations/evidence/existing-catalog-postgres-817-20261207.md),
 [PG, контроль полного исходного реестра расширений](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-stage-903-pg-preimage-20261207.md),
 [MSSQL, отказ собственной транзакции и resume](../../openspec/changes/replace-native-configuration-operations/evidence/mssql-own-first-abort-resume-884-20261207.md),
 [SQL, непустая база без деклараций разделителей](../../openspec/changes/replace-native-configuration-operations/evidence/live-sql-separator-empty-inventory-20261207.md),
@@ -67,10 +69,11 @@ no-op исходного 1CD после повторного apply и settled re
 | `config export` | свой код | свой клиент | свой клиент | сохранить точную классификацию неизвестных форматов и расширений, включая #816 |
 | `config export info/status/objects` | свой маршрут | свой маршрут | свой маршрут | измерены обычные локальные операции; дополнительные варианты и расширения отдельно |
 | `config import`, `config load` | свой CONFIGSAVE | свой configsave | свой ConfigSave | собственное последующее применение и реструктуризация |
-| `config import --out`, `config export --file` | автономно, без базы | автономно, без базы | автономно, без базы | обычный CF в обе стороны; EPF/ERF import, локальный CFE export в измеренной области; CFE import, остальные CFE, EPF/ERF export, архивы и другие параметры остаются в #831 |
+| `config import --out`, `config export --file` | автономно, без базы | автономно, без базы | автономно, без базы | обычный CF в обе стороны; EPF/ERF import, локальный CFE import и export в измеренной области; остальные CFE, EPF/ERF export, архивы и другие параметры остаются в #831 |
 | `config import files` | собственная подготовка существующих модулей и обычных scalar template bodies | собственная подготовка существующих модулей и обычных scalar template bodies | свой код с ограничениями, включая collation #904 и подтвержденный на 27/1529 цикл выбранных обычных scalar CommonTemplate bodies #913 | остальные виды файлов/удаление, смешанные неподтвержденные роли |
 | `config save` | свой код | свой код | свой код | произвольные CFE/необычные стадии отдельно |
-| `config apply` | первое применение допущенных типов, обычные существующие модули и измеренное добавление строкового реквизита существующего справочника с данными на 27.2214/1529 | свой первый и обычный существующий модульный маршрут | собственное первое применение и допущенные существующие изменения, обычный модуль на 8.5.1.1529 | остальные семейства, существующая SQL-структура, сложные структурные переходы и режимы dynamic/online |
+| `config apply` | первое применение допущенных типов, обычные существующие модули и измеренное добавление строкового реквизита существующего справочника с данными на 27.2214/1529 | свой первый, обычный существующий модульный маршрут и измеренное добавление строкового реквизита существующего справочника с данными на 27.2214/1529: новое физическое поколение, проверенное удержание, точное восстановление и финализация | собственное первое применение и допущенные существующие изменения, обычный модуль на 8.5.1.1529 | остальные семейства, другие SQL-структурные переходы и режимы dynamic/online |
+| `postgres-config-recover` / `postgres-config-finalize` | отдельно | только подтверждённое собственное удерживаемое поколение указанного структурного среза, без реконструкции MVCC; финализация сохраняет обычный DML | отдельно | неизвестные/утраченные поколения, поздние стадии и широкое восстановление БД |
 | `config check` | собственная проверка метаданных | собственный защищённый снимок | собственный защищённый снимок | read-only проверка целого эффективного поколения, не компиляция BSL или аудит прикладной схемы |
 | `config reset` | собственный сброс обычной стадии | собственный сброс обычной стадии | собственный сброс обычной стадии | расширения, удалённые и незавершённые состояния отдельно |
 | `config repair` | доказанное прерванное первое применение с пустыми NG | живой healthy prepared/settled no-op, ограниченное восстановление первой пустой генерации и 4/4 реальные прерванные Enum с полным набором сгенерированных значений | settled no-op, 2/2 живых проверок атомарного отказа собственного первого apply и последующего repair/resume | #884: долговечные прерванные legacy-генерации MSSQL, PG EDS/иные заполненные NG, поздние фазы |
@@ -101,7 +104,7 @@ no-op исходного 1CD после повторного apply и settled re
 протокол редактора, не реализация native-режима `server`.
 
 Опции, которые также требуют замены/доработки: `--pid`, `--remote`,
-`--file` для EPF/ERF и CFE вне измеренной области, `--out` для CFE,
+`--file` для EPF/ERF и CFE вне измеренной области, `--out` для CFE вне измеренной области,
 `--archive`, некоторые сочетания `--extension`,
 `--base`/`--sync`, EDT-расширения и режимы завершения сеансов.
 Разбор каждой опции находится в `src/dropin/parse.rs`; отказ нельзя

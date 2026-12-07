@@ -10,7 +10,7 @@ use ibcmd_restructure::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
+use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp, postgres::RelationName};
 use crate::sql::{
     SqlParam, SqlRow,
     postgres::{PgConnection, TransactionStatus, query_on_with_tag},
@@ -141,6 +141,54 @@ pub(super) fn relations(connection: &mut PgConnection) -> Result<BTreeSet<String
     Ok(names)
 }
 
+/// Exact physical public heap/type identities for a resident recovery seal.
+pub(super) fn relation_identities(connection: &mut PgConnection) -> Result<Vec<serde_json::Value>> {
+    let mut values = Vec::new();
+    query_on(
+        connection,
+        "SELECT json_build_object('schema',n.nspname,'namespace',n.oid::bigint,'name',c.relname,'oid',c.oid::bigint,'kind',c.relkind,'rowtype',c.reltype::bigint,'arraytype',coalesce(r.typarray,0)::bigint,'filenode',c.relfilenode::bigint,'toast',c.reltoastrelid::bigint)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_type r ON r.oid=c.reltype WHERE n.nspname='public' AND c.relkind IN('r','p','f','v','m') ORDER BY c.relname",
+        &[],
+        &mut |mut row| {
+            values.push(serde_json::from_str(&row.take_text(0)?)?);
+            Ok(())
+        },
+    )?;
+    Ok(values)
+}
+
+/// Unlike a row fingerprint, the resident lease identity permits later
+/// ordinary DML but binds every persistent definition and owned identity.
+pub(super) fn generation_identity(connection: &mut PgConnection) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&relation_identities(connection)?)?);
+    for name in relations(connection)? {
+        let qualified = qualified(&name)?;
+        let bytes = serde_json::to_vec(&(
+            &name,
+            definition(connection, &name)?,
+            super::shape::raw_catalog(connection, &qualified)?,
+            super::index_types::read(connection, &qualified)?,
+        ))?;
+        hash.update(u64::try_from(bytes.len())?.to_le_bytes());
+        hash.update(bytes);
+    }
+    Ok(hash.finalize().into())
+}
+
+pub(super) fn plain_relations(connection: &mut PgConnection) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    query_on(
+        connection,
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname",
+        &[],
+        &mut |mut row| {
+            names.push(row.take_text(0)?);
+            Ok(())
+        },
+    )?;
+    Ok(names)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Column {
     name: String,
@@ -189,7 +237,14 @@ struct Constraint {
 }
 
 fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
-    let relation = qualified(name)?;
+    definition_at(connection, &RelationName::public(name)?)
+}
+
+pub(super) fn definition_at(
+    connection: &mut PgConnection,
+    name: &RelationName,
+) -> Result<Definition> {
+    let relation = name.quoted()?;
     let mut values = Vec::new();
     query_on(connection, "SELECT json_build_object(
       'columns', (SELECT coalesce(json_agg(json_build_object('name',a.attname,'ty',format_type(a.atttypid,a.atttypmod),'not_null',a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'storage',a.attstorage,'plain_storage',a.attstorage='p','identity',a.attidentity,'generated',a.attgenerated) ORDER BY a.attnum),'[]'::json) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
@@ -204,9 +259,32 @@ fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
         'attributes',(SELECT json_agg(json_build_object('name',a.attname,'type',a.atttypid,'collation',a.attcollation,'compression',a.attcompression,'statistics',a.attstattarget,'options',a.attoptions,'fdwoptions',a.attfdwoptions,'missing',a.attmissingval) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)))::text FROM pg_class c WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&relation)], &mut |mut row| { values.push(serde_json::from_str(&row.take_text(0)?)?); Ok(()) })?;
     ensure!(
         values.len() == 1,
-        "missing PostgreSQL table definition {name}"
+        "missing PostgreSQL table definition {relation}"
     );
     Ok(values.remove(0))
+}
+
+pub(super) fn require_column_inventory(
+    connection: &mut PgConnection,
+    model: &PhysicalTable,
+) -> Result<()> {
+    let actual = definition(connection, &model.name.to_ascii_lowercase())?;
+    ensure!(
+        actual
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .eq(model
+                .columns
+                .iter()
+                .map(|column| column.name.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str)),
+        "unclassified PostgreSQL application column inventory in {}",
+        model.name
+    );
+    Ok(())
 }
 
 pub(super) fn require_core_layout(connection: &mut PgConnection) -> Result<Vec<Definition>> {
@@ -400,35 +478,45 @@ pub(super) struct TableState {
 
 pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {
     let definition = definition(connection, name)?;
-    let mut hashes = BTreeMap::<[u8; 32], u64>::new();
-    let mut rows = 0u64;
-    query_on(
+    let (rows, digest) = row_digest(
         connection,
         &format!("SELECT row_to_json(t)::text FROM {} t", qualified(name)?),
         &[],
-        &mut |mut row| {
-            crate::cancel::check()?;
-            let text = row.take_text(0)?;
-            *hashes
-                .entry(Sha256::digest(text.as_bytes()).into())
-                .or_default() += 1;
-            rows = rows
-                .checked_add(1)
-                .context("PostgreSQL row count overflow")?;
-            Ok(())
-        },
     )?;
+    Ok(TableState {
+        name: name.into(),
+        definition,
+        rows,
+        digest,
+    })
+}
+
+/// Complete, multiplicity-preserving fingerprint of a backend-owned row
+/// projection. Every row uses the original certified SELECT receipt.
+pub(super) fn row_digest(
+    connection: &mut PgConnection,
+    sql: &str,
+    params: &[SqlParam<'_>],
+) -> Result<(u64, [u8; 32])> {
+    let mut hashes = BTreeMap::<[u8; 32], u64>::new();
+    let mut rows = 0u64;
+    query_on(connection, sql, params, &mut |mut row| {
+        crate::cancel::check()?;
+        let text = row.take_text(0)?;
+        *hashes
+            .entry(Sha256::digest(text.as_bytes()).into())
+            .or_default() += 1;
+        rows = rows
+            .checked_add(1)
+            .context("PostgreSQL row count overflow")?;
+        Ok(())
+    })?;
     let mut digest = Sha256::new();
     for (hash, count) in hashes {
         digest.update(hash);
         digest.update(count.to_le_bytes());
     }
-    Ok(TableState {
-        name: name.into(),
-        definition,
-        rows,
-        digest: digest.finalize().into(),
-    })
+    Ok((rows, digest.finalize().into()))
 }
 
 pub(super) fn preserved(
@@ -510,7 +598,107 @@ fn verify_generation(
             table.name
         );
     }
-    let actual = definition(connection, &relation)?;
+    verify_model_at(
+        connection,
+        table,
+        renderer,
+        &RelationName::public(&relation)?,
+        suffix,
+        Some(&format!("{}ng_pkey", table.name.to_ascii_lowercase())),
+    )?;
+    if let Some(group) = group {
+        verify_initial_records_at(connection, group, renderer, &relation)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_structure_at(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    relation: &RelationName,
+) -> Result<()> {
+    verify_model_at(connection, table, renderer, relation, "", None)
+}
+
+/// Both exact measured native builds choose the ordinary inline PK's
+/// automatic NG name while the prior generation still occupies its own
+/// name, alternating between the base and its first numeric suffix.
+pub(super) fn rebuild_primary(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+) -> Result<(String, String)> {
+    ensure!(
+        table.inline_pk.is_some(),
+        "unmeasured Catalog without an inline primary key"
+    );
+    let actual = definition(connection, &table.name.to_ascii_lowercase())?;
+    let primary = actual
+        .indexes
+        .iter()
+        .filter(|index| index.primary)
+        .collect::<Vec<_>>();
+    let [primary] = primary.as_slice() else {
+        anyhow::bail!("missing or ambiguous Catalog primary key")
+    };
+    let base = format!("{}ng_pkey", table.name.to_ascii_lowercase());
+    let alternate = format!("{base}1");
+    let next = if primary.name == base {
+        alternate
+    } else if primary.name == alternate {
+        base
+    } else {
+        anyhow::bail!("unmeasured existing PostgreSQL Catalog primary name")
+    };
+    Ok((primary.name.clone(), next))
+}
+
+pub(super) fn verify_rebuild_pending(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    primary: &str,
+) -> Result<()> {
+    let name = format!("{}ng", table.name.to_ascii_lowercase());
+    ensure!(
+        row_count(connection, &name)? == 0,
+        "new Catalog generation is not empty before copy"
+    );
+    verify_model_at(
+        connection,
+        table,
+        renderer,
+        &RelationName::public(&name)?,
+        "ng",
+        Some(primary),
+    )
+}
+
+pub(super) fn verify_rebuild_final(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    primary: &str,
+) -> Result<()> {
+    verify_model_at(
+        connection,
+        table,
+        renderer,
+        &RelationName::public(&table.name.to_ascii_lowercase())?,
+        "",
+        Some(primary),
+    )
+}
+
+fn verify_model_at(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    relation: &RelationName,
+    suffix: &str,
+    primary_name: Option<&str>,
+) -> Result<()> {
+    let actual = definition_at(connection, relation)?;
     ensure!(
         actual.columns.len() == table.columns.len()
             && actual.triggers == 0
@@ -567,7 +755,7 @@ fn verify_generation(
                 .as_ref()
                 .context("unplanned PostgreSQL primary key")?;
             ensure!(
-                index.name == format!("{}ng_pkey", table.name.to_ascii_lowercase())
+                primary_name.is_none_or(|name| index.name == name)
                     && index.unique
                     && !index.clustered
                     && index.columns == [key.to_ascii_lowercase()],
@@ -593,9 +781,6 @@ fn verify_generation(
                 "new PostgreSQL index differs from typed plan"
             );
         }
-    }
-    if let Some(group) = group {
-        verify_initial_records_at(connection, group, renderer, &relation)?;
     }
     Ok(())
 }

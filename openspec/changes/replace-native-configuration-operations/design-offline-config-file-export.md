@@ -78,3 +78,20 @@ the historical 8.5.1.1529 native read acceptance and unmeasured exact native
 write bytes. External archive export has a separate native sibling
 root/companion-directory destination and needs a complete external writer
 receipt and publication proof before that spelling is claimed.
+
+### Standalone local CFE import output
+
+Use the existing authored extension compiler and full source verification
+available to the first-install prerequisite, without its registry observation
+or any database connection. Bind `Configuration.xml` and the complete
+ordinary source tree (root Git control and optional generated dump inventory
+are not authoring files), and compile only a private checked copy. Require
+the admitted manifest/root identity, maintained Version and independent full
+source readback against that original selected tree. Do not infer main
+configuration references or inherited layouts. The measured root and language
+adoption descriptors and explicit empty root-interface header flags are
+intrinsic to empty extension sources; additional contextual adopted objects
+and inherited property state are not admitted by this standalone route. All
+scratch is checked and released before the exclusive package commitment.
+File context remains a protected unused path; CFE activation, contextual
+compilation and external-object export are separate contracts.

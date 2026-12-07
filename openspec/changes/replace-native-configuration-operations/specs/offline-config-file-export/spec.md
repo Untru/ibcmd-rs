@@ -113,3 +113,35 @@ This route SHALL neither connect to the optional File context nor modify it.
 - **THEN** the request SHALL refuse before committing the new archive;
   a failure of an independent supplemental report occurring only after
   exclusive commitment SHALL warn and preserve the committed archive
+
+### Requirement: Standalone authored local extension output
+
+`infobase config import --out=<file.cfe> <source>` (including `-o`) SHALL
+compile an ordinary local extension source tree, on the supported 2.20 and
+2.21 dialects, without a database or native process. It SHALL prove the
+complete selected source and admitted CFE graph including its configuration
+identity and manifest digests before exclusively publishing a new file.
+The root's maintained Version SHALL be preserved. A source requiring an
+unavailable main-configuration or inherited-object context, an inconsistent
+source, incompatible profile, overlapping or occupied destination, or
+research substitution SHALL refuse without publication or source mutation.
+An optional File context SHALL neither be opened nor modified. All compiler
+scratch SHALL remain within the requested private temporary payload.
+
+#### Scenario: Self-contained extension source
+
+- **GIVEN** a complete local extension directory with an authored root,
+  independently resolvable metadata and own bodies
+- **WHEN** `config import --out=<file.cfe>` is requested on a matching dialect
+- **THEN** the resulting CFE SHALL preserve the complete source content and
+  paths on independent readback, and repeating the command SHALL not replace
+  the existing output
+
+#### Scenario: Unavailable adoption or invalid source and commitment faults
+
+- **GIVEN** a source requiring an unavailable main reference or a corrupt
+  source/manifest, a changed selected preimage, or an unsafe destination
+- **WHEN** standalone CFE output is requested
+- **THEN** the command SHALL reject the unsupported or unsafe request before
+  publication; an independent supplemental report failure after exclusive
+  commitment SHALL preserve the valid committed archive and warn
