@@ -9,7 +9,7 @@
 #[doc(hidden)]
 pub mod export;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use ibcmd_schema::metadata_child_storage_facts::FILTER_CRITERION_FORM_COLLECTION;
 use ibcmd_schema::metadata_kind as kind_name;
 
