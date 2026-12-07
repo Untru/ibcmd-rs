@@ -7456,6 +7456,61 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
+    let mut root = StorageExportEntryReport::supported_packed(
+        "root",
+        "root",
+        1,
+        1,
+        vec!["Configuration.xml".to_owned()],
+    );
+    root.message = Some("validated identity".to_owned());
+    let mut omitted = StorageExportEntryReport::supported_packed(
+        "native-omitted",
+        "native-omitted",
+        1,
+        1,
+        Vec::new(),
+    );
+    omitted.message = Some("native omits this source asset".to_owned());
+    let mut assets = SourceAssetCompletenessReport {
+        native_omitted: 1,
+        ..Default::default()
+    };
+    assets.finish_inventory(SourceAssetCompletenessScope::Full, true, 1);
+    let mut report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 1,
+        storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
+        source_receipt: Some(StorageImageSourceReceipt {
+            paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
+            metadata: RootMetadataInventoryReport {
+                scope: RootMetadataInventoryScope::Full,
+                candidate_set_complete: true,
+                ..Default::default()
+            },
+            assets,
+        }),
+    };
+    assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    // Keep the legacy JSON contract unchanged, including informative notes.
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("source_receipt")
+            .is_none()
+    );
+    report
+        .source_receipt
+        .as_mut()
+        .unwrap()
+        .assets
+        .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
+    assert!(report.complete_source_paths().is_err());
+}
+
+#[test]
 fn opaque_choice_list_does_not_recover_malformed_list_settings_source_asset() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",
@@ -28434,6 +28489,7 @@ fn external_enum_design_time_values_read_base_context_without_raw_conflict_fallb
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     let owner_uuid = "11111111-1111-4111-8111-111111111111";
     let value_uuid = "22222222-2222-4222-8222-222222222222";
@@ -32361,6 +32417,28 @@ fn extracts_session_parameter_xml_with_type_from_metadata_blob() {
 
 #[test]
 fn an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type() {
+    // Ordinary converters also inspect the shared extension context.
+    const CHILD: &str = "IBCMD_RS_EMPTY_ADOPTED_PATTERN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mssql_dump::tests::an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated adopted-pattern test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{AdoptedHeader, ExtensionContext, activate};
     let uuid = "11111111-1111-4111-8111-111111111111";
     let text = format!(
@@ -53861,6 +53939,7 @@ fn a_form_parse_context_takes_the_extension_export_running_when_it_is_built() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     use super::form_body_entry::active_form_extension_export;
 
@@ -55615,6 +55694,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     let root = std::env::temp_dir().join(format!(
         "ibcmd-adopted-row-cleanup-{}",
         uuid::Uuid::new_v4()

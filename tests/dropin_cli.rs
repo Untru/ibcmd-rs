@@ -5,7 +5,7 @@
 //! POSIX) for a failed operation; 1 for what ibcmd-rs does not serve.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -13,6 +13,142 @@ use ibcmd_rs::dropin::parse::{NodeKind, OTHER_MODES, command_paths};
 
 fn run(args: &[&str]) -> Output {
     run_with_stdin(args, None)
+}
+
+#[test]
+fn first_install_diagnostic_is_own_read_only_route_and_not_activation() {
+    let cfe = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_extension/input.cfe");
+    let args = [
+        "extension-first-install-check",
+        "--platform-profile",
+        "platform-8.3.27.2214",
+        "--cfe",
+        cfe.to_str().unwrap(),
+    ];
+    let result = run(&args);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["read_only"], true);
+    assert_eq!(value["publication_supported"], false);
+    assert_eq!(value["strict_source_verified"], false);
+    assert_eq!(value["runtime_build_verified"], false);
+    assert!(value["registry"].is_null());
+    assert!(value["graph_rows"].as_u64().unwrap() > 0);
+    let invalid = run(&[
+        "extension-first-install-check",
+        "--platform-profile",
+        "platform-8.3.27.2214",
+        "--cfe",
+        cfe.to_str().unwrap(),
+        "--db-path",
+        "not-an-infobase",
+    ]);
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn actual_file_existing_extension_bundle_and_cfe_stage_without_platform() {
+    let scratch = TempDir::new("existing-extension-stage-cli");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-infobase/extensions-8327/applied.1CD.gz");
+    let mut original = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+        .read_to_end(&mut original)
+        .unwrap();
+    let db = scratch.path().join("1Cv8.1CD");
+    fs::write(&db, &original).unwrap();
+    let dbarg = format!("--db-path={}", scratch.arg());
+    let profile = "--platform=8.3.27.2214";
+    let temp = scratch.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    let temparg = format!("--temp={}", temp.display());
+    let cfe = scratch.path().join("selected.cfe");
+    let cfe_arg = cfe.to_str().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let bundle_arg = bundle.to_str().unwrap();
+    let ok = |args: &[&str]| {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            text(&result.stderr)
+        );
+    };
+    ok(&[
+        "infobase",
+        "config",
+        "save",
+        &dbarg,
+        profile,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    ok(&[
+        "infobase",
+        "config",
+        "load",
+        &dbarg,
+        profile,
+        &temparg,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    assert_eq!(fs::read(&db).unwrap(), original);
+    ok(&[
+        "infobase",
+        "config",
+        "export",
+        "all-extensions",
+        &dbarg,
+        profile,
+        bundle_arg,
+    ]);
+    let import = [
+        "infobase",
+        "config",
+        "import",
+        "all-extensions",
+        &dbarg,
+        profile,
+        &temparg,
+        bundle_arg,
+    ];
+    ok(&import);
+    assert_eq!(fs::read(&db).unwrap(), original);
+    for (name, module) in [
+        ("ТестРасширение", "ТестРасширение_Модуль"),
+        ("ДругоеРасширение", "ДругоеРасширение_Модуль"),
+    ] {
+        let path = bundle
+            .join(name)
+            .join("CommonModules")
+            .join(module)
+            .join("Ext/Module.bsl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"\r\n// ordinary source stage CLI\r\n")
+            .unwrap();
+    }
+    ok(&import);
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let stage = reader.config_rows("CONFIGCASSAVE").unwrap();
+    assert_eq!(
+        stage
+            .iter()
+            .filter(|row| row.file_name.ends_with("__configinfo"))
+            .count(),
+        2
+    );
+    assert_eq!(reader.verify_index("CONFIGCASSAVE").unwrap(), stage.len());
+    drop(reader);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), original);
+    let post = fs::read(&db).unwrap();
+    assert!(!run(&import).status.success());
+    assert_eq!(fs::read(&db).unwrap(), post);
+    assert_eq!(fs::read_dir(temp).unwrap().count(), 0);
 }
 
 fn run_with_stdin(args: &[&str], stdin: Option<&str>) -> Output {
@@ -182,7 +318,14 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExportInfo => {
+            NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
+                assert_malformed(&args, "Не указано значение параметра: name");
+            }
+            NodeKind::ExportInfo
+            | NodeKind::GenerationId
+            | NodeKind::DataSeparationList
+            | NodeKind::Check
+            | NodeKind::ExtensionList => {
                 args.push("--db-user=sa");
                 assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
             }
@@ -190,7 +333,12 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_malformed(&args, "Указана неполная команда");
             }
             // served: without its path it asks for one
-            NodeKind::Export | NodeKind::Import | NodeKind::Save | NodeKind::Load => {
+            NodeKind::Export
+            | NodeKind::ExportAllExtensions
+            | NodeKind::ImportAllExtensions
+            | NodeKind::Import
+            | NodeKind::Save
+            | NodeKind::Load => {
                 assert_malformed(&args, "Не указано значение параметра");
             }
             // served: without its directory it asks for one
@@ -215,6 +363,24 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_eq!(
                     text(&output.stdout),
                     "[INFO] Обновление конфигурации базы данных...\n"
+                );
+            }
+            NodeKind::Reset => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Возврат к конфигурации базы данных...\n"
+                );
+            }
+            NodeKind::Repair => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Восстановление конфигурации после незавершенной операции...\n"
                 );
             }
         }
@@ -346,11 +512,12 @@ fn unsupported_options_and_malformed_lines_are_refused() {
         FAILED,
         "передайте --db-path",
     );
-    // a file infobase is exported, imported and saved; the other commands
-    // refuse it
-    assert_refused(
-        &["infobase", "config", "apply", "--db-path=C:\\ib"],
-        "выполняет только config export, config import и config save",
+    // File apply reaches the own backend and requires an existing data file.
+    let missing_file_base = format!("--db-path={}", out.path().join("missing-base").display());
+    assert_exit(
+        &["infobase", "config", "apply", &missing_file_base],
+        FAILED,
+        "Файловая информационная база не найдена",
     );
     assert_malformed(
         &[
@@ -440,6 +607,57 @@ fn an_extension_export_is_served_and_refuses_a_non_empty_directory_as_well() {
 }
 
 #[test]
+fn data_separation_list_reads_an_empty_file_infobase_without_mutation() {
+    let scratch = TempDir::new("data-separation-empty");
+    let input =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty.1CD.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(input).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let db = scratch.path().join("1Cv8.1CD");
+    fs::write(&db, &bytes).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let output = run(&[
+            "infobase",
+            "config",
+            "data-separation",
+            "list",
+            &format!("--platform={profile}"),
+            &format!("--db-path={}", scratch.arg()),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(fs::read(&db).unwrap(), bytes);
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn data_separation_list_refuses_application_authentication_before_access() {
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--db-path=missing",
+        "--user=unused",
+    ];
+    let output = assert_refused(&args, "--user");
+    assert!(output.stdout.is_empty());
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--remote=unused",
+    ];
+    let output = assert_refused(&args, "--remote");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn import_reports_a_missing_tree_in_the_platforms_words() {
     let out = TempDir::new("missing-tree");
     let missing = out.path().join("no-such-tree");
@@ -467,6 +685,141 @@ fn import_reports_a_missing_tree_in_the_platforms_words() {
             .ends_with("[ERROR] Импорт конфигурации из XML завершен с ошибкой"),
         "{stderr}"
     );
+}
+
+#[test]
+fn named_extension_report_cannot_alias_or_create_the_source_destination() {
+    let root = TempDir::new("extension-report-custody");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let destination = root.path().join("out");
+    let destination_arg = destination.to_str().unwrap();
+    let invoke = |report: &Path| {
+        let flag = format!("--report={}", report.display());
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "--extension=Missing",
+            &absent_db,
+            &flag,
+            destination_arg,
+        ])
+    };
+    let inside = destination.join("Configuration.xml");
+    let output = invoke(&inside);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(text(&output.stderr).contains("extension report overlaps"));
+    assert!(
+        !destination.exists(),
+        "failure report created a partial source tree"
+    );
+
+    fs::create_dir(&destination).unwrap();
+    let sentinel = b"existing destination sentinel";
+    fs::write(&inside, sentinel).unwrap();
+    assert_eq!(invoke(&inside).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    fs::create_dir(root.path().join("other")).unwrap();
+    let normalized_alias = root.path().join("other/../out/Configuration.xml");
+    assert_eq!(invoke(&normalized_alias).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    #[cfg(windows)]
+    {
+        let case_alias = root.path().join("OUT/configuration.xml");
+        assert_eq!(invoke(&case_alias).status.code(), Some(FAILED));
+        assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    }
+    #[cfg(unix)]
+    {
+        let linked = root.path().join("link");
+        std::os::unix::fs::symlink(&destination, &linked).unwrap();
+        assert_eq!(
+            invoke(&linked.join("Configuration.xml")).status.code(),
+            Some(FAILED)
+        );
+        assert_eq!(fs::read(&inside).unwrap(), sentinel);
+    }
+    // A hard link to an existing source file is not a symbolic link. The
+    // named protected route must never truncate an existing report target.
+    let existing_report = root.path().join("old-report.json");
+    fs::hard_link(&inside, &existing_report).unwrap();
+    assert_eq!(invoke(&existing_report).status.code(), Some(FAILED));
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+
+    // A genuinely separate new report remains available, even on refusal.
+    let separate = root.path().join("reports/result.json");
+    assert_eq!(invoke(&separate).status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(fs::read(&inside).unwrap(), sentinel);
+}
+
+#[test]
+fn named_extension_cfe_report_cannot_alias_the_cfe_output() {
+    let root = TempDir::new("extension-cfe-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let cfe = root.path().join("extension.cfe");
+    let report = format!("--report={}", cfe.display());
+    let result = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--extension=Missing",
+        &absent_db,
+        &report,
+        cfe.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(FAILED));
+    assert!(text(&result.stderr).contains("extension report overlaps"));
+    assert!(
+        !cfe.exists(),
+        "failure report created a CFE-shaped report file"
+    );
+
+    let separate = root.path().join("reports/receipt.json");
+    let separate_flag = format!("--report={}", separate.display());
+    let failure = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--extension=Missing",
+        &absent_db,
+        &separate_flag,
+        cfe.to_str().unwrap(),
+    ]);
+    assert_eq!(failure.status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&separate).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(!cfe.exists());
+}
+
+#[test]
+fn complete_extension_bundle_report_is_protected_even_on_refusal() {
+    let root = TempDir::new("extension-bundle-report");
+    let absent_db = format!("--db-path={}", root.path().join("missing-db").display());
+    let destination = root.path().join("bundle");
+    let invoke = |report: &Path| {
+        let flag = format!("--report={}", report.display());
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "all-extensions",
+            &absent_db,
+            &flag,
+            destination.to_str().unwrap(),
+        ])
+    };
+    let inside = destination.join("receipt.json");
+    let failure = invoke(&inside);
+    assert_eq!(failure.status.code(), Some(FAILED));
+    assert!(text(&failure.stderr).contains("extension report overlaps"));
+    assert!(!destination.exists());
+    let outside = root.path().join("reports/receipt.json");
+    assert_eq!(invoke(&outside).status.code(), Some(FAILED));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(outside).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(!destination.exists());
 }
 
 #[test]
@@ -507,8 +860,8 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(report["operation"], "infobase config save");
-    // `--extension` is the platform's, not served yet; a missing file is the
-    // command line's error
+    // Named save is served locally; remote/application session options
+    // remain an explicit refusal instead of invoking the platform.
     assert_refused(
         &[
             "infobase",
@@ -516,9 +869,10 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
             "save",
             "--db-name=b",
             "--extension=E",
-            "x.cf",
+            "--sqlcmd=unused",
+            "x.cfe",
         ],
-        "Параметр `--extension` команды `infobase config save` не поддерживается",
+        "Параметр `--sqlcmd` команды `infobase config save` не поддерживается",
     );
     assert_malformed(
         &["infobase", "config", "save", "--db-name=b"],
@@ -528,6 +882,233 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
         &["infobase", "config", "load", "--db-name=b"],
         "Не указано значение параметра: путь к файлу конфигурации",
     );
+}
+
+#[test]
+fn postgres_save_validates_its_target_and_preserves_prior_output() {
+    let out = TempDir::new("postgres-save-target");
+    let file = out.path().join("prior.cf");
+    let report = out.path().join("report.json");
+    fs::write(&file, b"prior CF remains intact").unwrap();
+    let output = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--dbms=PostgreSQL",
+        "--db-name=save_target",
+        "--db-server=127.0.0.1 port=0",
+        "--db",
+        &format!("--report={}", report.display()),
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "[INFO] Сохранение конфигурации в файл...\n"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"prior CF remains intact");
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["operation"], "infobase config save");
+    assert_eq!(report["ok"], false);
+}
+
+#[test]
+fn mssql_create_apply_reaches_target_validation_before_any_connection() {
+    let output = run(&[
+        "infobase",
+        "create",
+        "--dbms=MSSQLServer",
+        "--db-server=127.0.0.1,0",
+        "--create-database",
+        "--load=not-opened.cf",
+        "--apply",
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("не указана информационная база"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn postgres_save_publishes_exact_rows_in_both_profiles_and_modes() {
+    use ibcmd_cf::archive::decode_packed_archive_with_policy;
+    use ibcmd_core::{
+        artifact::StorageProfileId, limits::ResourceLimits, source_policy::SourceOperationPolicy,
+    };
+    use std::{
+        collections::BTreeMap,
+        fmt::Write as _,
+        io::{ErrorKind, Read},
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+
+    fn packed(path: &Path) -> BTreeMap<String, Vec<u8>> {
+        decode_packed_archive_with_policy(
+            fs::File::open(path).unwrap(),
+            ResourceLimits::for_input_bytes(fs::metadata(path).unwrap().len()),
+            StorageProfileId::parse("storage:pg-save-test").unwrap(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .into_parts()
+        .2
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect()
+    }
+    fn message(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+        stream.write_all(&[tag]).unwrap();
+        stream
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+    }
+    fn row(stream: &mut TcpStream, columns: &[&[u8]]) {
+        let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+        for column in columns {
+            body.extend_from_slice(&(column.len() as u32).to_be_bytes());
+            body.extend_from_slice(column);
+        }
+        message(stream, b'D', &body);
+    }
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (platform, fixture) in [
+        ("8.3.27.2214", "external/config_compat/c10_e27/input.cf"),
+        ("8.5.1.1150", "file-infobase/tiny.cf"),
+    ] {
+        let expected = packed(&fixture_root.join(fixture));
+        assert!(expected.contains_key("root"));
+        for stored_only in [false, true] {
+            let dir = TempDir::new("pg-save-exact");
+            let destination = dir.path().join("saved.cf");
+            fs::write(&destination, b"previous output").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let rows = expected.clone();
+            let server = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("synthetic save endpoint: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut length = [0; 4];
+                stream.read_exact(&mut length).unwrap();
+                let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+                stream.read_exact(&mut startup).unwrap();
+                message(&mut stream, b'R', &0u32.to_be_bytes());
+                message(&mut stream, b'Z', b"I");
+                let mut queries = Vec::new();
+                loop {
+                    let mut header = [0; 5];
+                    stream.read_exact(&mut header).unwrap();
+                    let mut body =
+                        vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+                    stream.read_exact(&mut body).unwrap();
+                    if header[0] == b'X' {
+                        break;
+                    }
+                    assert_eq!(header[0], b'Q');
+                    let query = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                    let (tag, state) = if query.starts_with("BEGIN ") {
+                        ("BEGIN".to_owned(), b"T")
+                    } else if query == "COMMIT" {
+                        ("COMMIT".to_owned(), b"I")
+                    } else if query.starts_with("SET LOCAL ") {
+                        ("SET".to_owned(), b"T")
+                    } else if query.starts_with("LOCK TABLE ") {
+                        assert_eq!(
+                            query,
+                            if stored_only {
+                                "LOCK TABLE ONLY public.config IN ACCESS SHARE MODE"
+                            } else {
+                                "LOCK TABLE ONLY public.config, ONLY public.configsave IN ACCESS SHARE MODE"
+                            }
+                        );
+                        ("LOCK TABLE".to_owned(), b"T")
+                    } else if query
+                        .starts_with("SELECT c.relname::pg_catalog.text, c.oid::pg_catalog.text")
+                    {
+                        row(&mut stream, &[b"config", b"100", b"t"]);
+                        if !stored_only {
+                            row(&mut stream, &[b"configsave", b"101", b"t"]);
+                        }
+                        let tag = if stored_only { "SELECT 1" } else { "SELECT 2" };
+                        (tag.to_owned(), if queries.is_empty() { b"I" } else { b"T" })
+                    } else if query.ends_with("FROM ONLY public.config") {
+                        for (name, bytes) in &rows {
+                            let mut hex = String::new();
+                            for byte in bytes {
+                                write!(&mut hex, "{byte:02x}").unwrap();
+                            }
+                            let size = bytes.len().to_string();
+                            row(
+                                &mut stream,
+                                &[
+                                    name.as_bytes(),
+                                    b"0",
+                                    hex.as_bytes(),
+                                    size.as_bytes(),
+                                    size.as_bytes(),
+                                ],
+                            );
+                        }
+                        (format!("SELECT {}", rows.len()), b"T")
+                    } else if query == "SELECT DISTINCT filename::text FROM ONLY public.configsave"
+                    {
+                        assert!(!stored_only);
+                        ("SELECT 0".to_owned(), b"T")
+                    } else {
+                        panic!("unexpected save query: {query}");
+                    };
+                    message(&mut stream, b'C', format!("{tag}\0").as_bytes());
+                    message(&mut stream, b'Z', state);
+                    queries.push(query.to_owned());
+                }
+                queries
+            });
+            let server_arg = format!("--db-server={address}");
+            let platform_arg = format!("--platform={platform}");
+            let mut args = vec![
+                "infobase",
+                "config",
+                "save",
+                "--dbms=PostgreSQL",
+                "--db-name=synthetic_save",
+                "--db-user=synthetic",
+                &server_arg,
+                &platform_arg,
+            ];
+            if stored_only {
+                args.push("--db");
+            }
+            args.push(destination.to_str().unwrap());
+            let output = run(&args);
+            let queries = server.join().unwrap();
+            assert!(
+                output.status.success(),
+                "{platform}/{stored_only}: {output:?}"
+            );
+            assert_eq!(packed(&destination), expected);
+            assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+            assert_eq!(
+                queries.iter().any(|q| q.contains("configsave")),
+                !stored_only
+            );
+        }
+    }
 }
 
 #[test]
@@ -673,7 +1254,7 @@ fn apply_words_and_refusals_are_the_platforms_before_anything_runs() {
         (
             "--extension=E",
             FAILED,
-            "extension writes require --cluster-id",
+            "ordinary extension apply requires the exact measured platform build",
         ),
         ("--remote=http://h:1545", UNSUPPORTED, "Параметр `--remote`"),
         ("--pid=1", UNSUPPORTED, "Параметр `--pid`"),
@@ -696,16 +1277,42 @@ fn apply_words_and_refusals_are_the_platforms_before_anything_runs() {
             assert!(text(&output.stderr).contains(refused), "{option}");
         }
     }
+    // Explicit managed selection is different from the new direct, measured
+    // extension route. Its original verified-target guard still applies.
+    assert_exit(
+        &[
+            "infobase",
+            "config",
+            "apply",
+            "--dbms=MSSQLServer",
+            "--db-name=b",
+            "--extension=E",
+            "--infobase-id=00000000-0000-0000-0000-000000000002",
+        ],
+        FAILED,
+        "extension writes require --cluster-id",
+    );
     for dbms in ["IBMDB2", "OracleDatabase"] {
         assert_refused(
             &["infobase", "config", "apply", &format!("--dbms={dbms}")],
             &format!("СУБД `{dbms}` не поддерживается"),
         );
     }
-    assert_refused(
+    assert_exit(
         &["infobase", "config", "apply", "--dbms=PostgreSQL"],
-        "Команда `infobase config apply` для PostgreSQL не поддерживается",
+        FAILED,
+        "не указана информационная база",
     );
+    for (option, reason) in [
+        ("--dynamic=force", "PostgreSQL --dynamic=force"),
+        ("--session-terminate=force", "завершение чужих сеансов"),
+        ("--user=Example", "параметры входа в информационную базу"),
+    ] {
+        assert_refused(
+            &["infobase", "config", "apply", "--dbms=PostgreSQL", option],
+            reason,
+        );
+    }
     // what the platform accepts is accepted: the short spellings, the
     // session options that need nobody connected, a stray argument; the
     // run stops at the connection (a user without a password)

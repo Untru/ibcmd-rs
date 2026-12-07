@@ -329,6 +329,39 @@ pub fn parse_optional_bom(input: &[u8]) -> Result<NativeValue, NativeError> {
     }
 }
 
+/// A source-publication body with independently proved finite shape. Its
+/// base64 token can have any representable length. Keep the bounded parser
+/// unchanged for standalone compatibility routes.
+pub(super) fn parse_source_body(
+    input: &[u8],
+    maximum_depth: usize,
+    maximum_nodes: usize,
+) -> Result<NativeValue, NativeError> {
+    let mut parser = NativeParser::new(input);
+    parser.max_depth = maximum_depth;
+    parser.max_nodes = parser.max_nodes.min(maximum_nodes);
+    parser.offset = if input.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let value = parser.value(0)?;
+    parser.whitespace();
+    if parser.offset != input.len() {
+        return Err(NativeError::TrailingBytes);
+    }
+    Ok(value)
+}
+
+pub(super) fn inflate_source(blob: &[u8]) -> Result<Vec<u8>, NativeError> {
+    use ibcmd_cf::payload::PayloadDecoder;
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .decode_with_check(PayloadEncoding::RawDeflate, blob, &mut || Ok(()))
+        .map(|payload| payload.into_bytes())
+        .map_err(|error| NativeError::Payload(error.to_string()))
+}
+
 /// Validate a complete source row against a family-proved nesting shape before
 /// materializing its tree. Uses the canonical lexical scanner, retains no body,
 /// and imposes no plaintext-byte ceiling. Default/cohort APIs stay unchanged.
@@ -864,7 +897,12 @@ impl<'a> NativeParser<'a> {
         }
         let value = std::str::from_utf8(&self.input[start..self.offset])
             .map_err(|_| NativeError::InvalidUtf8)?;
-        Ok(NativeValue::Token(value.to_owned()))
+        let mut token = String::new();
+        token
+            .try_reserve_exact(value.len())
+            .map_err(|error| NativeError::Payload(error.to_string()))?;
+        token.push_str(value);
+        Ok(NativeValue::Token(token))
     }
 
     fn whitespace(&mut self) {

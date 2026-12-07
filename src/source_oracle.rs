@@ -130,7 +130,7 @@ struct OutputPlan {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -253,7 +253,7 @@ fn preflight_outputs<'a>(
 }
 
 #[cfg(windows)]
-fn open_parent_guard(parent: &Path) -> Result<File> {
+pub(crate) fn open_parent_guard(parent: &Path) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -268,7 +268,7 @@ fn open_parent_guard(parent: &Path) -> Result<File> {
 }
 
 #[cfg(not(windows))]
-fn open_parent_guard(parent: &Path) -> Result<File> {
+pub(crate) fn open_parent_guard(parent: &Path) -> Result<File> {
     File::open(parent).with_context(|| format!("failed to hold output parent {}", parent.display()))
 }
 
@@ -599,7 +599,7 @@ fn metadata_is_reparse_point(_metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> Result<FileIdentity> {
+pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file
@@ -612,7 +612,7 @@ fn file_identity(file: &File) -> Result<FileIdentity> {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> Result<FileIdentity> {
+pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -635,7 +635,7 @@ fn file_identity(file: &File) -> Result<FileIdentity> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_file: &File) -> Result<FileIdentity> {
+pub(crate) fn file_identity(_file: &File) -> Result<FileIdentity> {
     Ok(FileIdentity {})
 }
 

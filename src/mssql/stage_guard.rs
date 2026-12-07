@@ -145,6 +145,9 @@ pub(crate) enum TreeFiles<'a> {
     /// need): the files are hashed beside the export, which needs the model
     /// and not the disk for most of its time.
     Listed(&'a [PathBuf]),
+    /// Immutable source bytes held by a sparse operation. A differing output
+    /// is compared to those bytes, never to a reopened mutable path.
+    Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -281,6 +284,19 @@ pub(crate) fn verify_staged_state(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
+    let _engine = ibcmd_cancel::engine();
+    verify_staged_state_locked(request, base, staged)
+}
+
+/// For editor partial import, whose whole preflight already owns the engine.
+/// Do not reacquire the non-reentrant lock. In both entry points the staged
+/// export's process-wide offline rows and storage views are exclusively owned
+/// until the comparison completes.
+pub(crate) fn verify_staged_state_locked(
+    request: &GuardRequest<'_>,
+    base: StateBase<'_>,
+    staged: &[StagedRow<'_>],
+) -> Result<StageVerification> {
     let started = Instant::now();
     let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
@@ -334,6 +350,7 @@ pub(super) fn compare_tree_with_target(
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
 ) -> Result<TargetComparison> {
+    let _engine = ibcmd_cancel::engine();
     let started = Instant::now();
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let request = GuardRequest {
@@ -386,6 +403,12 @@ fn compare_state(
             &output_root,
             request.source_root,
             paths.to_vec(),
+            request.path_prefix,
+        ),
+        TreeFiles::Held(files) => TreeComparer::held(
+            &output_root,
+            request.source_root,
+            files,
             request.path_prefix,
         ),
         TreeFiles::Unlisted => TreeComparer::hashing(
@@ -442,6 +465,7 @@ fn compare_state(
 struct TreeFile {
     /// Its sha256, when the stage scanned it; else the comparer reads the file.
     sha256: Option<String>,
+    held_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// The configuration files of a walk, in scope, keyed as the comparer keys
@@ -482,7 +506,15 @@ fn hash_tree(
     .map_err(|error| format!("{error:#}"))?;
     Ok(hashed
         .into_iter()
-        .map(|(relative, sha256)| (relative, TreeFile { sha256 }))
+        .map(|(relative, sha256)| {
+            (
+                relative,
+                TreeFile {
+                    sha256,
+                    held_bytes: None,
+                },
+            )
+        })
         .collect())
 }
 
@@ -532,7 +564,15 @@ impl TreeComparer {
         let tree = files
             .into_iter()
             .filter(|(path, _)| in_scope(&scope, path))
-            .map(|(path, sha256)| (path, TreeFile { sha256 }))
+            .map(|(path, sha256)| {
+                (
+                    path,
+                    TreeFile {
+                        sha256,
+                        held_bytes: None,
+                    },
+                )
+            })
             .collect();
         Self {
             output_root: output_root.to_path_buf(),
@@ -542,6 +582,32 @@ impl TreeComparer {
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             outcome: Mutex::new(Outcome::default()),
+        }
+    }
+
+    fn held(
+        output_root: &Path,
+        tree_root: &Path,
+        files: &BTreeMap<String, Arc<Vec<u8>>>,
+        path_prefix: &[String],
+    ) -> Self {
+        let comparer = Self::new(output_root, tree_root, Vec::new(), path_prefix);
+        let tree = files
+            .iter()
+            .filter(|(path, _)| in_scope(&comparer.scope, path))
+            .map(|(path, bytes)| {
+                (
+                    path.clone(),
+                    TreeFile {
+                        sha256: Some(sha256_hex(bytes)),
+                        held_bytes: Some(Arc::clone(bytes)),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            tree: OnceLock::from(Ok(tree)),
+            ..comparer
         }
     }
 
@@ -629,6 +695,7 @@ impl TreeComparer {
         let mut matched = 0;
         for (relative, digest) in held
             .original_digests()
+            .context("stage verification requires an original filesystem census")?
             .filter(|(path, _)| in_comparison(path))
         {
             // A direct prefix can reach a file below a directory skipped by
@@ -712,7 +779,13 @@ impl FileSink for TreeComparer {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
                 sha256: Some(known),
+                ..
             }) if *known == sha256_hex(bytes) => None,
+            Some(TreeFile {
+                held_bytes: Some(original),
+                ..
+            }) => compare_content(&relative, bytes, original)
+                .map(|leaves| Difference::Changed { leaves }),
             Some(_) => {
                 let tree_bytes = self.read_tree_file(&relative)?;
                 compare_content(&relative, bytes, &tree_bytes)
@@ -1594,8 +1667,8 @@ mod tests {
                 &self.root
             }
 
-            fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_> {
-                Box::new(std::iter::once(("Catalogs/A.xml", &self.digest)))
+            fn original_digests(&self) -> Option<ibcmd_metadata_blob::OriginalSourceDigests<'_>> {
+                Some(Box::new(std::iter::once(("Catalogs/A.xml", &self.digest))))
             }
 
             fn read_original_path(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
@@ -1644,6 +1717,28 @@ mod tests {
                 .to_string()
                 .contains(FILE)
         );
+    }
+
+    #[test]
+    fn held_selection_compares_original_bytes_not_a_reopened_source_path() {
+        let relative = "CommonModules/Owner/Ext/Module.bsl";
+        let (old, _scratch) = comparer(&[(relative, b"old\n")], &[relative]);
+        let held = BTreeMap::from([(relative.to_owned(), Arc::new(b"old\n".to_vec()))]);
+        let checked = TreeComparer::held(
+            &old.output_root,
+            &old.tree_root,
+            &held,
+            &[relative.to_owned()],
+        );
+        fs::write(old.tree_root.join(relative), b"new\n").unwrap();
+        produce(&checked, relative, b"new\n");
+        let outcome = checked.finish().unwrap();
+        assert_eq!(outcome.compared, 1);
+        assert_eq!(outcome.differences.len(), 1);
+        assert!(matches!(
+            outcome.differences[0].difference,
+            Difference::Changed { .. }
+        ));
     }
 
     #[test]
@@ -1970,6 +2065,7 @@ mod tests {
 
     /// The tree the model exports for `rows` alone.
     fn exported_tree(rows: &BTreeMap<String, Vec<u8>>, folder: &Path) {
+        let _engine = ibcmd_cancel::engine();
         let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
         let sink = Arc::new(WriteTo {
             output_root: output_root.clone(),

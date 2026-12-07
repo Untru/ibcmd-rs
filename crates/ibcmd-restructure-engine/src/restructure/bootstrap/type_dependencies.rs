@@ -1,0 +1,288 @@
+//! Initial ordinary physical member declared-type use and reverse-use cache.
+//! The persisted dependencies name the alias, not its resolved field domain.
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::service_cache::{
+    TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY, TYPE_PATTERN_CLASS,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+use crate::metadata_model::brace::{Brace, NIL_UUID};
+use crate::restructure::{
+    caches::{facts::METADATA_REF, help_props::Entry, order::iteration_order},
+    create::Created,
+};
+
+use super::{
+    accumulation_registers::AccumulationRegister, constants::Constant, generated_types::Generated,
+    information_registers::InformationRegister,
+};
+
+pub(super) struct Dependencies {
+    uses: Vec<(String, Vec<String>)>,
+    dependants: Vec<(String, Vec<String>)>,
+}
+
+fn direct_refs(pattern: &Brace, declared: &BTreeMap<Uuid, &str>) -> Result<Vec<String>> {
+    let items = pattern
+        .as_list()
+        .context("type-use owner has no complete pattern")?;
+    let Some((header, items)) = items.split_first() else {
+        anyhow::bail!("type-use owner pattern is empty");
+    };
+    ensure!(
+        header.as_str() == Some("Pattern"),
+        "type-use owner pattern header differs"
+    );
+    let mut seen = BTreeSet::new();
+    let mut refs = Vec::new();
+    for item in items {
+        if let Some(fields) = item.as_list()
+            && fields.first().and_then(Brace::as_str) == Some("#")
+        {
+            let [_, value] = fields else {
+                anyhow::bail!("unrepresented stored type reference field");
+            };
+            let id = value
+                .as_atom()
+                .context("stored type reference identity is not an atom")?;
+            let identity = Uuid::parse_str(id).context("invalid stored type reference identity")?;
+            let Some(canonical) = declared.get(&identity) else {
+                continue;
+            };
+            ensure!(
+                seen.insert(identity),
+                "duplicate defined type reference in a stored pattern"
+            );
+            refs.try_reserve(1)?;
+            refs.push((*canonical).to_owned());
+        }
+    }
+    Ok(refs)
+}
+
+impl Dependencies {
+    /// The measured native traversal is Catalog then Document in complete
+    /// root collection order. Attribute, section and enclosing owner uses
+    /// retain repeated occurrences across distinct members.
+    pub(super) fn build(
+        created: &[Created],
+        constants: &[Constant],
+        generated: &[Generated],
+        registers: &[InformationRegister],
+        accumulations: &[AccumulationRegister],
+    ) -> Result<Self> {
+        let mut uses = Vec::<(String, Vec<String>)>::new();
+        let mut dependants = Vec::<(String, Vec<String>)>::new();
+        if generated.is_empty() {
+            return Ok(Self { uses, dependants });
+        }
+        let declared = generated
+            .iter()
+            .map(|owner| Ok((Uuid::parse_str(owner.type_id())?, owner.type_id())))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(
+            declared.len() == generated.len(),
+            "duplicate declared type identity"
+        );
+        let mut use_positions = BTreeMap::<String, usize>::new();
+        let mut reverse_positions = BTreeMap::<String, usize>::new();
+        let mut add_use = |owners: &[&str], referenced: Vec<String>| -> Result<()> {
+            if referenced.is_empty() {
+                return Ok(());
+            }
+            for owner in owners {
+                for id in &referenced {
+                    let position = if let Some(pos) = reverse_positions.get(id) {
+                        *pos
+                    } else {
+                        let pos = dependants.len();
+                        dependants.try_reserve(1)?;
+                        dependants.push((id.clone(), Vec::new()));
+                        reverse_positions.insert(id.clone(), pos);
+                        pos
+                    };
+                    dependants[position].1.try_reserve(1)?;
+                    dependants[position].1.push((*owner).to_owned());
+                }
+                let position = if let Some(pos) = use_positions.get(*owner) {
+                    *pos
+                } else {
+                    let pos = uses.len();
+                    uses.try_reserve(1)?;
+                    uses.push(((*owner).to_owned(), Vec::new()));
+                    use_positions.insert((*owner).to_owned(), pos);
+                    pos
+                };
+                uses[position].1.try_reserve(referenced.len())?;
+                uses[position].1.extend(referenced.iter().cloned());
+            }
+            Ok(())
+        };
+        // Independent native dual-profile mixed controls put singleton
+        // consumers first, then C/D members, then information registers.
+        for constant in constants {
+            add_use(
+                &[&constant.uuid],
+                direct_refs(constant.type_pattern(), &declared)?,
+            )?;
+        }
+        for item in created {
+            for attribute in &item.members.attributes {
+                add_use(
+                    &[&attribute.uuid, &item.uuid],
+                    direct_refs(&attribute.pattern, &declared)?,
+                )?;
+            }
+            for section in &item.members.sections {
+                for attribute in &section.attributes {
+                    add_use(
+                        &[&attribute.uuid, &section.uuid, &item.uuid],
+                        direct_refs(&attribute.pattern, &declared)?,
+                    )?;
+                }
+            }
+        }
+        // Registers differ from C/D enclosing usage: visit each member,
+        // then the owner once for each distinct declared alias identity.
+        for register in registers {
+            let mut owner_refs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for member in &register.members {
+                let refs = direct_refs(&member.pattern, &declared)?;
+                for id in &refs {
+                    if seen.insert(id.clone()) {
+                        owner_refs.push(id.clone());
+                    }
+                }
+                add_use(&[&member.header.uuid], refs)?;
+            }
+            add_use(&[&register.header.uuid], owner_refs)?;
+        }
+        for register in accumulations {
+            for member in &register.members {
+                ensure!(
+                    direct_refs(&member.pattern, &declared)?.is_empty(),
+                    "accumulation register defined-type dependency has no measured service contract"
+                );
+            }
+        }
+        Ok(Self { uses, dependants })
+    }
+
+    /// The normal owner properties already occupy their native insertion
+    /// slots. Then native inserts reverse keys in the dependency map's
+    /// hash order, the nil global summary, and use owners in map order.
+    pub(super) fn append(&self, insertion: &mut Vec<Entry>, mut global: Entry) -> Result<()> {
+        ensure!(
+            global.key == NIL_UUID,
+            "missing initial global property owner"
+        );
+        if self.uses.is_empty() {
+            insertion.push(global);
+            return Ok(());
+        }
+        let mut occupied = insertion
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.key.clone(), index))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            occupied.len() == insertion.len(),
+            "duplicate initial property entry"
+        );
+        ensure!(
+            !occupied.contains_key(&global.key),
+            "duplicate initial global property owner"
+        );
+        let dependant_by_key = self
+            .dependants
+            .iter()
+            .map(|(id, subjects)| (id.as_str(), subjects))
+            .collect::<BTreeMap<_, _>>();
+        let dependant_order = iteration_order(self.dependants.iter().map(|(id, _)| id.as_str()))?;
+        insertion.try_reserve(dependant_order.len())?;
+        for id in &dependant_order {
+            ensure!(
+                occupied.insert((*id).to_owned(), insertion.len()).is_none(),
+                "type property key aliases an owner"
+            );
+            insertion.push(Entry {
+                key: (*id).to_owned(),
+                props: vec![(
+                    TYPE_DEPENDANTS_PROPERTY.into(),
+                    property(dependant_by_key[id].iter().map(String::as_str))?,
+                )],
+            });
+        }
+        let [(dependants_id, dependants), (uses_id, uses)] = global.props.as_mut_slice() else {
+            anyhow::bail!("unrepresented global type property inventory");
+        };
+        ensure!(
+            dependants_id == TYPE_DEPENDANTS_PROPERTY && uses_id == TYPE_DEPENDENCIES_PROPERTY,
+            "initial global type property order differs"
+        );
+        let use_order = iteration_order(self.uses.iter().map(|(id, _)| id.as_str()))?;
+        let use_by_key = self
+            .uses
+            .iter()
+            .map(|(id, types)| (id.as_str(), types))
+            .collect::<BTreeMap<_, _>>();
+        *dependants = property(dependant_order.into_iter())?;
+        *uses = property(use_order.iter().copied())?;
+        occupied.insert(global.key.clone(), insertion.len());
+        insertion.try_reserve(
+            use_order
+                .len()
+                .checked_add(1)
+                .context("dependency key count overflow")?,
+        )?;
+        insertion.push(global);
+        for id in use_order {
+            let value = (
+                TYPE_DEPENDENCIES_PROPERTY.into(),
+                property(use_by_key[id].iter().map(String::as_str))?,
+            );
+            if let Some(index) = occupied.get(id) {
+                let existing = insertion
+                    .get_mut(*index)
+                    .context("missing existing type dependency owner")?;
+                ensure!(
+                    existing
+                        .props
+                        .iter()
+                        .all(|(key, _)| key != TYPE_DEPENDENCIES_PROPERTY),
+                    "duplicate type dependency property"
+                );
+                existing.props.try_reserve(1)?;
+                existing.props.push(value);
+            } else {
+                occupied.insert(id.to_owned(), insertion.len());
+                insertion.push(Entry {
+                    key: id.to_owned(),
+                    props: vec![value],
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn property<'a>(identities: impl Iterator<Item = &'a str>) -> Result<Brace> {
+    let mut values = vec![Brace::num(0), Brace::num(0)];
+    for id in identities {
+        values.try_reserve(1)?;
+        values.push(Brace::List(vec![
+            Brace::str("#"),
+            Brace::atom(METADATA_REF),
+            Brace::List(vec![Brace::num(1), Brace::atom(id)]),
+        ]));
+    }
+    values[1] = Brace::atom(values.len() - 2);
+    Ok(Brace::List(vec![
+        Brace::str("#"),
+        Brace::atom(TYPE_PATTERN_CLASS),
+        Brace::List(values),
+    ]))
+}

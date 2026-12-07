@@ -331,6 +331,8 @@ struct FlowchartXmlItem {
     events: BTreeMap<String, Option<String>>,
 }
 
+pub type OriginalSourceDigests<'a> = Box<dyn Iterator<Item = (&'a str, &'a [u8; 32])> + 'a>;
+
 /// The original source tree one operation holds open: the files it reads
 /// are the copies captured when the tree was opened, and the tree is checked
 /// for change before anything is published. A context built on one
@@ -341,8 +343,10 @@ struct FlowchartXmlItem {
 pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// The canonical root the tree was opened at.
     fn canonical_root(&self) -> &Path;
-    /// Path spelling and digest from the original census, without loading bodies.
-    fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_>;
+    /// Path spelling and digest from the held filesystem census, when present.
+    fn original_digests(&self) -> Option<OriginalSourceDigests<'_>> {
+        None
+    }
     /// The captured bytes of `path`, a path under the root, or why there are
     /// none: the path is outside the root or the census, or the file changed
     /// while it was read. An absent census member reports an I/O NotFound.
@@ -350,6 +354,11 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// Fails when a file read so far, or the tree's census, changed since
     /// the tree was opened.
     fn require_unchanged(&self) -> Result<()>;
+    /// The actual stored primitive layout of a closed native descriptor
+    /// source. Ordinary XML source censuses do not bind such a fact.
+    fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +519,13 @@ impl MetadataSourceContext {
             source.require_unchanged()?;
         }
         Ok(())
+    }
+
+    /// Layout owned by the immutable source, not inferred from host paths.
+    pub fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        self.original_source
+            .as_ref()
+            .and_then(|source| source.bound_form_layout())
     }
 
     /// The bytes of a source file: shared from memory when preloaded, else

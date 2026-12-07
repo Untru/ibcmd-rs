@@ -41,6 +41,16 @@ pub(crate) fn patch_with_context(
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
 ) -> Result<Compilation> {
+    patch_with_context_in(root, version, base_source, extension_source, None)
+}
+
+pub(crate) fn patch_with_context_in(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+    extension_source: Option<&Path>,
+    scratch_parent: Option<&Path>,
+) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
@@ -106,6 +116,7 @@ pub(crate) fn patch_with_context(
         &stage.context.descriptors,
         &overrides,
         &stage.projected_forms,
+        scratch_parent,
     )?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
@@ -568,7 +579,7 @@ impl Drop for ExportScratch {
         }
     }
 }
-fn verify_source(
+pub(crate) fn verify_source(
     root: &Path,
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
@@ -576,12 +587,18 @@ fn verify_source(
     descriptors: &DescriptorContext,
     expected_overrides: &DescriptorOverrides,
     projected_forms: &ProjectedForms,
+    scratch_parent: Option<&Path>,
 ) -> Result<()> {
-    let out = ExportScratch(std::env::temp_dir().join(format!(
-        "ibcmd-cfe-build-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    )));
+    let out = ExportScratch(
+        scratch_parent
+            .map(Path::to_owned)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "ibcmd-cfe-build-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )),
+    );
     let report = super::export_entries_with_base_to_source(
         "storage:cfe-bootstrap",
         entries
@@ -872,6 +889,7 @@ mod tests {
     }
     #[test]
     fn empty_native_extension_compiles_from_sources_without_base_rows() {
+        let _export = crate::test_scratch::extension_export_lock();
         let root = source_fixture();
         let compilation = patch(&root.0, InfobaseConfigSourceVersion::V2_21).unwrap();
         assert_eq!(
@@ -952,6 +970,7 @@ mod tests {
 
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
+        let _export = crate::test_scratch::extension_export_lock();
         let root = source_fixture();
         let path = root.0.join("Languages/Русский.xml");
         let xml = std::fs::read_to_string(&path).unwrap().replace(

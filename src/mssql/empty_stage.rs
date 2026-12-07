@@ -1749,6 +1749,11 @@ pub(super) fn stage_source_objects_base_free(
             blob: &row.blob,
         })
         .collect::<Vec<_>>();
+    let expected_stage = if args.script_only {
+        None
+    } else {
+        Some(super::base_free_stage_identity(&bulk)?)
+    };
     let (rows_path, prepare_path, apply_path) =
         bulk_stage_paths(args.script_output.as_ref(), &args.database);
     if let Some(parent) = rows_path.parent() {
@@ -1886,6 +1891,7 @@ pub(super) fn stage_source_objects_base_free(
         before,
         after,
         versions_blob: versions,
+        expected_stage,
         version_replacements: Vec::new(),
         verification,
         overrides: None,

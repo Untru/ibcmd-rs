@@ -22,7 +22,9 @@
 //! the object (`Description`, or `Code` when there is none, and `ID`, `Marked`; `Date_Time`, `ID`, `Marked`
 //! for a document, whose `ByDocDate` also lists the field).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::schema::common_attribute_layout::DOCUMENT_INDEX_KIND;
+use ibcmd_restructure::schema::field_columns;
 
 use crate::brace_list;
 use crate::metadata_model::brace::Brace;
@@ -77,9 +79,14 @@ impl RefTables {
         let mut tables = Self::default();
         for entry in &names.entries {
             if let Some(table) = &entry.table {
-                tables
-                    .by_type
-                    .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
+                if !table
+                    .type_id
+                    .eq_ignore_ascii_case(crate::metadata_model::brace::NIL_UUID)
+                {
+                    tables
+                        .by_type
+                        .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
+                }
                 tables
                     .by_object
                     .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
@@ -118,24 +125,76 @@ impl RefTables {
     }
 
     /// The items of a pattern with the defined types replaced by their own items.
-    fn expand(&self, items: &[Brace], depth: usize) -> Result<Vec<Brace>> {
-        if depth > 8 {
-            bail!("defined types nest deeper than 8 levels");
+    /// Use the active path, not a global visited set: shared descendants
+    /// expand at each occurrence in declared order.
+    pub(super) fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
+        struct Frame<'a> {
+            items: std::slice::Iter<'a, Brace>,
+            defined: Option<&'a str>,
         }
+        let mut stack = Vec::new();
+        stack.try_reserve(1).context("defined type work storage")?;
+        stack.push(Frame {
+            items: items.iter(),
+            defined: None,
+        });
+        let mut active = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for item in items {
-            let defined = item
+        while let Some(frame) = stack.last_mut() {
+            let Some(item) = frame.items.next() else {
+                if let Some(key) = frame.defined {
+                    active.remove(key);
+                }
+                stack.pop();
+                continue;
+            };
+            let reference = item
                 .as_list()
                 .filter(|fields| fields.first().and_then(Brace::as_str) == Some("#"))
                 .and_then(|fields| fields.get(1))
-                .and_then(Brace::as_atom)
-                .and_then(|id| self.defined.get(&id.to_ascii_lowercase()));
-            match defined {
-                Some(inner) => out.extend(self.expand(inner, depth + 1)?),
-                None => out.push(item.clone()),
+                .and_then(Brace::as_atom);
+            let defined = if let Some(id) = reference {
+                if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let mut key = String::new();
+                    key.try_reserve_exact(id.len())
+                        .context("defined type identity storage")?;
+                    key.push_str(id);
+                    key.make_ascii_lowercase();
+                    self.defined.get_key_value(&key)
+                } else {
+                    self.defined.get_key_value(id)
+                }
+            } else {
+                None
+            };
+            if let Some((key, inner)) = defined {
+                if !matches!(item.as_list(), Some([_, _])) {
+                    bail!("defined type reference contains an unrepresented field");
+                }
+                let key = key.as_str();
+                if active.contains(key) {
+                    bail!("cyclic defined type dependency at {key}");
+                }
+                active
+                    .try_reserve(1)
+                    .context("defined type active path storage")?;
+                stack.try_reserve(1).context("defined type work storage")?;
+                active.insert(key);
+                stack.push(Frame {
+                    items: inner.iter(),
+                    defined: Some(key),
+                });
+            } else {
+                out.try_reserve(1)
+                    .context("defined type expansion storage")?;
+                out.push(item);
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn has_defined_types(&self) -> bool {
+        !self.defined.is_empty()
     }
 
     /// Adds a table by hand (the object, its `Ref` type id and its table).
@@ -170,6 +229,16 @@ pub struct EntryInput<'a> {
 
 fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
     FieldEntry::new(name, nullable, types).to_brace()
+}
+
+pub(super) fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
+    ensure!(
+        field_columns(entry)?
+            .iter()
+            .all(|column| !column.sql_type.is_unbounded()),
+        "{role} physical key {name} contains an unindexable unlimited field"
+    );
+    Ok(())
 }
 
 fn one(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Vec<TypeEntry> {
@@ -242,7 +311,7 @@ pub(super) fn pattern_types(pattern: &Brace, refs: &RefTables) -> Result<Vec<Typ
     if items.first().and_then(Brace::as_str) != Some("Pattern") || items.len() < 2 {
         bail!("attribute has no type pattern items");
     }
-    let items = refs.expand(&items[1..], 0)?;
+    let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
     if items.is_empty() {
         bail!("attribute has no resolved type pattern items");
@@ -300,6 +369,7 @@ impl Layout {
         name: &str,
         mode: i64,
         extras: &[String],
+        index_name: Option<&str>,
         out: &mut Vec<Brace>,
     ) -> Result<()> {
         let additional = match mode {
@@ -345,7 +415,8 @@ impl Layout {
         }
         let mut keys = vec![name];
         keys.extend(&tail);
-        out.push(index(&format!("ByField{name}"), true, &keys));
+        let default_name = format!("ByField{name}");
+        out.push(index(index_name.unwrap_or(&default_name), true, &keys));
         Ok(())
     }
 }
@@ -532,13 +603,17 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             );
         let types = attribute_types(attribute, input.refs)?;
         let mode = attribute.indexing.unwrap_or(0);
-        fields.push(field(&name, nullable, types));
+        let entry = FieldEntry::new(&name, nullable, types);
+        if mode != 0 {
+            verify_index_key(&entry, &name, "indexed attribute")?;
+        }
+        fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
             .filter(|other| **other != name)
             .cloned()
             .collect();
-        layout.field_indexes(&name, mode, &others, &mut declared)?;
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
         if kind == Kind::Document && mode == 2 {
             date_extra.push(name);
         }
@@ -553,9 +628,23 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             &attribute.uuid,
             &format!("common attribute {}", attribute.name),
         )?;
-        fields.push(field(&name, false, attribute.types.clone()));
-        layout.field_indexes(&name, attribute.indexing, &additional, &mut declared)?;
-        if kind == Kind::Document && attribute.indexing == 2 {
+        let entry = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&entry, &name, "indexed common attribute")?;
+        }
+        fields.push(entry.to_brace());
+        let index_name = (kind == Kind::Document && attribute.indexing != 0)
+            .then(|| input.names.number_of(&attribute.uuid, DOCUMENT_INDEX_KIND))
+            .flatten()
+            .map(|number| format!("{DOCUMENT_INDEX_KIND}{number}"));
+        layout.field_indexes(
+            &name,
+            attribute.indexing,
+            &additional,
+            index_name.as_deref(),
+            &mut declared,
+        )?;
+        if kind == Kind::Document && attribute.indexing == 2 && index_name.is_none() {
             date_extra.push(name.clone());
         }
         if attribute.separates_data {
@@ -620,7 +709,13 @@ pub fn subtable(
     let mut fields = vec![field(
         &format!("LineNo{line}"),
         false,
-        one("N", 5, 0, "", 0),
+        one(
+            "N",
+            u64::from(section.line_number_length.digits()),
+            0,
+            "",
+            0,
+        ),
     )];
     let mut declared = Vec::new();
     for attribute in &section.attributes {
@@ -632,12 +727,14 @@ pub fn subtable(
         let types = attribute_types(attribute, refs)?;
         // The platform indexes some references to documents in a document's tabular section although the
         // flag says `DontIndex` (two attributes of the БСП demo): what decides it is not known.
+        // Explicit Index uses the same measured declared-index rule as other attributes.
         if types
             .iter()
             .any(|entry| entry.tag == "R" && entry.reference.starts_with("Document"))
             && kind == Kind::Document
         {
-            bail!(
+            anyhow::ensure!(
+                attribute.indexing == Some(1),
                 "attribute {} of section {} refers to a document: whether the platform indexes it is not known",
                 attribute.name,
                 section.name
@@ -680,6 +777,60 @@ pub fn subtable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_acyclic_defined_graph_lowers_without_a_fixed_depth_and_cycles_refuse() {
+        use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
+        fn reference(id: &str) -> Brace {
+            Brace::List(vec![Brace::str("#"), Brace::uuid(id)])
+        }
+        let ids = (1..=64)
+            .map(|n| uuid::Uuid::from_u128(n).to_string())
+            .collect::<Vec<_>>();
+        let mut refs = RefTables::default();
+        for pair in ids.windows(2) {
+            refs.defined
+                .insert(pair[0].clone(), vec![reference(&pair[1])]);
+        }
+        let primitive = Brace::List(vec![Brace::str("B")]);
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![primitive.clone()]);
+        let pattern = Brace::List(vec![Brace::str("Pattern"), reference(&ids[0])]);
+        assert_eq!(
+            pattern_types(&pattern, &refs).unwrap(),
+            type_entries(&Brace::List(vec![
+                Brace::str("Pattern"),
+                Brace::List(vec![Brace::str("B")])
+            ]))
+            .unwrap()
+        );
+        let direct = Brace::List(vec![Brace::str("S"), Brace::num(10), Brace::num(1)]);
+        let repeated = [reference(&ids[0]), direct.clone(), reference(&ids[8])];
+        assert_eq!(
+            refs.expand(&repeated).unwrap(),
+            vec![&primitive, &direct, &primitive]
+        );
+        {
+            let xdto = RefNames::default().with_defined_types(&refs);
+            let boolean = Brace::List(vec![Brace::str("Pattern"), primitive.clone()]);
+            assert_eq!(
+                attribute_property("Value", &pattern, false, &xdto).unwrap(),
+                attribute_property("Value", &boolean, false, &RefNames::default()).unwrap()
+            );
+            let uppercase = Brace::List(vec![
+                Brace::str("#"),
+                Brace::atom(ids[41].to_ascii_uppercase()),
+            ]);
+            assert_eq!(refs.expand(&[uppercase]).unwrap(), vec![&primitive]);
+        }
+        refs.defined
+            .insert(ids.last().unwrap().clone(), vec![reference(&ids[0])]);
+        let error = pattern_types(&pattern, &refs).unwrap_err();
+        assert!(format!("{error:#}").contains("cyclic defined type"));
+        let xdto = RefNames::default().with_defined_types(&refs);
+        let error = attribute_property("Value", &pattern, false, &xdto).unwrap_err();
+        assert!(format!("{error:#}").contains("cyclic defined type"));
+    }
 
     #[test]
     fn a_composite_with_one_reference_keeps_its_typed_column() {

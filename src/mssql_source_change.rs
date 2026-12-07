@@ -326,12 +326,12 @@ impl crate::module_blob::OriginalSourceTree for HeldSourceRoot {
         HeldSourceRoot::canonical_root(self)
     }
 
-    fn original_digests(&self) -> Box<dyn Iterator<Item = (&str, &[u8; 32])> + '_> {
-        Box::new(
+    fn original_digests(&self) -> Option<ibcmd_metadata_blob::OriginalSourceDigests<'_>> {
+        Some(Box::new(
             self.baseline
                 .files()
                 .map(|file| (file.path.as_str(), &file.sha256)),
-        )
+        ))
     }
 
     fn read_original_path(&self, path: &Path) -> anyhow::Result<Arc<Vec<u8>>> {

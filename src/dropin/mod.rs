@@ -31,10 +31,28 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
+mod check;
+mod create_apply;
+mod data_separation;
 mod export_queries;
 mod extension;
+pub(crate) mod extension_bundle;
+mod extension_bundle_import;
+pub mod extension_first_install;
+pub(crate) mod extension_output;
+mod extension_query;
+pub(crate) mod extension_save;
+mod extension_update;
+mod file_apply;
+mod first_profile;
+mod generation_id;
 pub mod help;
 pub mod parse;
+mod postgres_apply;
+mod postgres_extension_export;
+mod protected_report;
+mod repair;
+mod reset;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -51,6 +69,7 @@ pub use parse::{
     ApplyRequest, Common, CreateRequest, ExportRequest, ImportFilesRequest, ImportRequest,
     ImportSourceFormat, Invocation, LoadRequest, Refusal, SaveRequest,
 };
+pub(crate) use postgres_extension_export::export as export_postgres_extension;
 
 const PLANNED: &str = "не поддерживается в этой версии ibcmd-rs (планируется в следующих)";
 
@@ -78,7 +97,6 @@ pub fn refusal_exit_code(refusal: &Refusal) -> i32 {
         | Refusal::UnsupportedOption { .. }
         | Refusal::UnsupportedServer(_)
         | Refusal::UnsupportedDbms(_)
-        | Refusal::FileInfobase
         | Refusal::ImportArchive(_)
         | Refusal::Unsupported(_) => EXIT_UNSUPPORTED,
     }
@@ -113,33 +131,32 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
             println!("ibcmd-rs {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        // PostgreSQL is exported and imported (#369, #370); the rest stays
-        // the platform's.
-        Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config import files")
-        }
-        Ok(Invocation::Apply(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config apply")
-        }
-        Ok(Invocation::Save(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config save")
+        // Route the own supported PostgreSQL commands explicitly. A refusal
+        // never launches an external implementation.
+        Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
+            postgres_apply::run(request)
         }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
+        Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
+        Ok(Invocation::ImportAllExtensions(request)) => extension_bundle_import::run_all(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
+        Ok(Invocation::GenerationId(common)) => generation_id::run(common),
+        Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
+        Ok(Invocation::Check(common)) => check::run(common),
+        Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
+        Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
-        // A file infobase is exported, imported and saved; the rest stays
-        // the platform's for now.
-        Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
-        }
+        // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
+            file_apply::run(request)
         }
         Ok(Invocation::ImportFiles(request)) => run_import_files(request),
         Ok(Invocation::Apply(request)) => apply::run(request),
         Ok(Invocation::Save(request)) => run_save(request),
         Ok(Invocation::Load(request)) => run_load(request),
+        Ok(Invocation::Reset(common)) => reset::run(common),
+        Ok(Invocation::Repair(common)) => repair::run(common),
         Err(refusal) => {
             print_refusal(&refusal, &program_name());
             refusal_exit_code(&refusal)
@@ -153,26 +170,6 @@ fn is_postgres(common: &parse::Common) -> bool {
         .dbms
         .as_deref()
         .is_some_and(crate::infobase::is_postgres)
-}
-
-fn refuse_postgres(command: &str) -> i32 {
-    let refusal = Refusal::Unsupported(postgres_refusal(command));
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
-}
-
-/// A command ibcmd-rs does not run on PostgreSQL yet, from the `--dbms`
-/// flag here or from the settings in the library (`infobase::import_config`).
-pub(crate) fn postgres_refusal(command: &str) -> String {
-    format!(
-        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load"
-    )
-}
-
-fn refuse_file_infobase() -> i32 {
-    let refusal = Refusal::FileInfobase;
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
 }
 
 /// `ibcmd server ...` and the platform's other modes: refused.
@@ -240,12 +237,6 @@ pub fn refusal_message(refusal: &Refusal, program: &str) -> (String, bool) {
             "СУБД `{dbms}` не поддерживается в этой версии ibcmd-rs: поддерживаются MSSQLServer и PostgreSQL"
         ),
         Refusal::UnknownDbms(dbms) => format!("Указанный тип СУБД не поддерживается: '{dbms}'"),
-        Refusal::FileInfobase => {
-            "Для файловой информационной базы (--db-path) ibcmd-rs выполняет только \
-config export, config import и config save; эту команду выполните штатным ibcmd или укажите \
---dbms=MSSQLServer, --db-server и --db-name"
-                .to_string()
-        }
         Refusal::ImportArchive(path) => format!(
             "Импорт конфигурации из архива ({}) {PLANNED}",
             path.display()
@@ -680,11 +671,92 @@ fn run_create(mut request: CreateRequest) -> i32 {
     crate::mssql_dump::model_export::set_quiet_summaries(
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
-    let args = create_args(&request);
     CREATE.start();
+    if request.apply
+        && let Err(error) = create_apply::preflight(&request.common)
+    {
+        return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
+    }
+    if request.apply {
+        if let Err(error) = create_apply::bind_sql_target(&mut request.common) {
+            return CREATE.fail_with(&format!("{error:#}"), report.as_deref());
+        }
+        match first_profile::for_create(&request.common) {
+            Ok(Some(platform)) => request.common.platform = Some(platform),
+            Ok(None) => {}
+            Err(error) => return CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
+        }
+    }
+    let args = create_args(&request);
     match crate::infobase_create::create_infobase(&args) {
+        Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
+    }
+}
+
+enum OutputReport {
+    None,
+    Ordinary(PathBuf),
+    Protected(protected_report::ProtectedReport),
+}
+
+impl OutputReport {
+    fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
+        match path {
+            None => Ok(Self::None),
+            Some(path) if protected => Ok(Self::Protected(
+                protected_report::ProtectedReport::prepare(output, path)?,
+            )),
+            Some(path) => Ok(Self::Ordinary(path.to_owned())),
+        }
+    }
+
+    fn write(&self, value: &impl Serialize) -> anyhow::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Ordinary(path) => write_json(path, value),
+            Self::Protected(report) => report.write_json(value),
+        }
+    }
+
+    fn succeed(&self, operation: Operation, value: &impl Serialize) -> i32 {
+        self.succeed_with_suffix(operation, value, "")
+    }
+
+    fn succeed_with_suffix(
+        &self,
+        operation: Operation,
+        value: &impl Serialize,
+        suffix: impl std::fmt::Display,
+    ) -> i32 {
+        if let Err(error) = self.write(value) {
+            return operation.fail_with(&format!("{error:#}"), None);
+        }
+        operation.succeed_with_suffix(None, value, suffix)
+    }
+
+    fn record_failure(&self, operation: Operation, message: &str) {
+        let failure = FailureReport {
+            operation: operation.command,
+            ok: false,
+            error: message.to_owned(),
+        };
+        if let Err(error) = self.write(&failure) {
+            eprintln!("[ERROR] {error:#}");
+        }
+    }
+
+    fn fail(&self, operation: Operation, message: &str) -> i32 {
+        let code = operation.fail_with(message, None);
+        self.record_failure(operation, message);
+        code
+    }
+
+    fn refuse(&self, operation: Operation, message: &str) -> i32 {
+        let code = operation.refuse_with(message, None);
+        self.record_failure(operation, message);
+        code
     }
 }
 
@@ -704,10 +776,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
     } else {
         EXPORT
     };
-    let report = request.common.report.clone();
+    // Report custody is admitted before password handling, DB access or any
+    // failure report can materialize/overwrite an extension source tree.
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return operation.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
-        return operation.fail_with(&message, report.as_deref());
+        return report.fail(operation, &message);
     }
     if let Some(threads) = request.threads {
         crate::parallel::request_workers(threads);
@@ -739,19 +820,18 @@ fn run_export(mut request: ExportRequest) -> i32 {
             Ok(changes) if changes == "modified: all\n" => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
-                operation.record_failure(&message, report.as_deref());
+                report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
             Ok(changes) if changes.is_empty() => {
-                return operation
-                    .succeed(report.as_deref(), &serde_json::json!({ "unchanged": true }));
+                return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
-            Err(error) => return operation.fail_with(&format!("{error:#}"), report.as_deref()),
+            Err(error) => return report.fail(operation, &format!("{error:#}")),
         }
     }
     match crate::infobase::export_config_native(&args) {
-        Ok(value) => operation.succeed(report.as_deref(), &value),
+        Ok(value) => report.succeed(operation, &value),
         Err(error)
             if error
                 .downcast_ref::<crate::mssql_dump::incremental::NativeFullExportRequired>()
@@ -759,7 +839,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
         {
             let message = full_export_required_message(request.sync);
             eprintln!("[ERROR] {message}");
-            operation.record_failure(&message, report.as_deref());
+            report.record_failure(operation, &message);
             EXIT_FAILED
         }
         Err(error)
@@ -767,7 +847,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 .downcast_ref::<crate::file_extension_export::MissingExtension>()
                 .is_some() =>
         {
-            operation.refuse_with(&format!("{error:#}"), report.as_deref())
+            report.refuse(operation, &format!("{error:#}"))
         }
         Err(error) if error.downcast_ref::<OutputDirectoryNotEmpty>().is_some() => {
             let message = format!(
@@ -775,10 +855,10 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 Path::new(&request.path).display()
             );
             eprintln!("[ERROR] {message}");
-            operation.record_failure(&message, report.as_deref());
+            report.record_failure(operation, &message);
             EXIT_FAILED
         }
-        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => report.fail(operation, &format!("{error:#}")),
     }
 }
 
@@ -899,6 +979,12 @@ fn run_load(mut request: LoadRequest) -> i32 {
     }
     let args = load_args(&request);
     LOAD.start();
+    if request.common.extension.is_some() {
+        return match extension_bundle_import::load(&request) {
+            Ok(value) => LOAD.succeed(report.as_deref(), &value),
+            Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
     match crate::infobase::load_config(&args) {
         Ok(value) => LOAD.succeed(report.as_deref(), &value),
         Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
@@ -906,21 +992,39 @@ fn run_load(mut request: LoadRequest) -> i32 {
 }
 
 fn run_save(mut request: SaveRequest) -> i32 {
-    let report = request.common.report.clone();
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.common.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return SAVE.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         SAVE.start();
-        return SAVE.fail_with(&message, report.as_deref());
+        return report.fail(SAVE, &message);
+    }
+    SAVE.start();
+    if request.common.extension.is_some() {
+        return match extension_save::save(&request) {
+            Ok(value) => {
+                let path = request.path.to_string_lossy();
+                #[cfg(windows)]
+                let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+                report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
+            }
+            Err(error) => report.fail(SAVE, &format!("{error:#}")),
+        };
     }
     let args = save_args(&request);
-    SAVE.start();
     match crate::infobase::save_config(&args) {
         Ok(value) => {
             let path = request.path.to_string_lossy();
             #[cfg(windows)]
             let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-            SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+            report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
         }
-        Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => report.fail(SAVE, &format!("{error:#}")),
     }
 }
 
@@ -1190,7 +1294,6 @@ mod tests {
         for refusal in [
             Refusal::UnsupportedCommand("infobase config check".to_string()),
             Refusal::UnsupportedDbms("PostgreSQL".to_string()),
-            Refusal::FileInfobase,
             Refusal::Unsupported("Параметр `--sqlcmd` не поддерживается".to_string()),
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");

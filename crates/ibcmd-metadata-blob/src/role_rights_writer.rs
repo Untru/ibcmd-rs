@@ -284,15 +284,15 @@ fn source_envelope_supported(xml: &[u8]) -> bool {
                 }
                 seen_declaration = true;
             }
-            Event::Text(text) if depth == 0 => {
-                if !text
-                    .as_ref()
-                    .iter()
-                    .copied()
-                    .all(schema::is_source_whitespace)
-                {
-                    return false;
-                }
+            Event::Text(text)
+                if depth == 0
+                    && !text
+                        .as_ref()
+                        .iter()
+                        .copied()
+                        .all(schema::is_source_whitespace) =>
+            {
+                return false;
             }
             Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return false,
             Event::PI(_) | Event::DocType(_) => return false,

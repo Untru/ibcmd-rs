@@ -19,6 +19,8 @@ ibcmd-compiler = { path = "../ibcmd-compiler" }
 ibcmd-compiler-families = { path = "../ibcmd-compiler-families" }
 # The storage generation overlay's stored row names.
 ibcmd-dynamic-generation = { path = "../ibcmd-dynamic-generation" }
+# File snapshots use the descriptor that owns the publication lock.
+ibcmd-filedb = { path = "../ibcmd-filedb" }
 # The form body record and its container revision.
 ibcmd-form-body = { path = "../ibcmd-form-body" }
 # The module text packer of a form body.
@@ -32,6 +34,8 @@ ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
 ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
+# Portable service-record validation shared by all backend planners.
+ibcmd-restructure = { path = "../ibcmd-restructure" }
 # Canonical metadata kind names and native graphical scheme layout.
 ibcmd-schema = { path = "../ibcmd-schema" }
 # The database clients.
@@ -43,11 +47,6 @@ sha2 = "0.10"
 # client and its features are `ibcmd-sql`'s.
 tiberius = { version = "0.13", default-features = false }
 uuid = { version = "1.19", features = ["v4"] }
-
-[dev-dependencies]
-# The objects an extension adopts (`restructure::tests_s1`) and the brace
-# trees of the shared restructuring fixtures (`tests/support`).
-ibcmd-restructure = { path = "../ibcmd-restructure" }
 
 [lints.rust]
 unsafe_code = "forbid"

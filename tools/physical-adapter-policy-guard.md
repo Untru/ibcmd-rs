@@ -175,6 +175,14 @@ path: `141bb3eb8dce1bd7cb7f0477f893d0e98d2e920fdd384fbb8d1c6311d39817a8` to
 `3d272659525c543c2c5a548b0eec5ba3c5561a10d5023edb09bb1d094603420e`, count one.
 Every other record, the two stale ones included, is unchanged.
 
+### #884: Bounded PostgreSQL first repair
+
+`crates/ibcmd-config-apply/src/postgres_apply/repair.rs` joins the existing
+guarded crate as one empty-occurrence record. The typed schema and owned
+physical protocol constants select the exact models and catalog roles.
+The synthetic loopback module is test-only. Every prior file record,
+fingerprint and count is unchanged.
+
 Step 5f-2 of #559 moves the native form writer into `crates/ibcmd-form-writer/src/`.
 The six whole files (`dynamic_list.rs`, `form_chart.rs`, `form_planner.rs`
 from `crates/ibcmd-metadata-blob/src/`, and `form/load_8_5_1.rs`,

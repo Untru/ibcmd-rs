@@ -467,7 +467,7 @@ fn prepare_locked(
             .map(|(file_name, bytes)| crate::mssql_dump::StagedRow { file_name, bytes })
             .collect::<Vec<_>>();
         // Always verify; diagnostic environment switches cannot disable editor safety.
-        crate::mssql::verify_staged_state(
+        crate::mssql::verify_staged_state_locked(
             &crate::mssql::GuardRequest {
                 kind: crate::mssql::StageKind::Patch,
                 source_root: &tree,

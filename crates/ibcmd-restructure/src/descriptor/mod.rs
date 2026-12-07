@@ -1,7 +1,14 @@
 //! Shared native descriptor layouts and extension adoption identities.
 
+mod initial_members;
+pub use initial_members::{
+    EnumValueIdentity, InitialEnumValues, validate_initial_enumeration_header,
+};
+mod tabular_section;
+pub use tabular_section::LineNumberLength;
+
 /// How a family wraps a tabular section record `{11,...}`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TsWrapper {
     /// `{v,<ts>}`
     Bare(i64),

@@ -34,8 +34,10 @@ pub struct ConfigRow {
     pub binary: Vec<u8>,
 }
 
+pub(crate) const FILE_NAME_UNITS: usize = 128;
+
 const LAYOUT: [(&str, FieldKind, u32); 7] = [
-    ("FILENAME", FieldKind::VarString, 128),
+    ("FILENAME", FieldKind::VarString, FILE_NAME_UNITS as u32),
     ("CREATION", FieldKind::DateTime, 0),
     ("MODIFIED", FieldKind::DateTime, 0),
     ("ATTRIBUTES", FieldKind::Numeric, 5),
@@ -89,7 +91,7 @@ pub(crate) const RECORD: usize = PARTNO + 6;
 /// native files.
 fn blank_record() -> Vec<u8> {
     let mut r = vec![0u8; RECORD];
-    encode_var_string("", 128, &mut r[NAME..CREATION]).expect("empty name fits");
+    encode_var_string("", FILE_NAME_UNITS, &mut r[NAME..CREATION]).expect("empty name fits");
     r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(0, 5));
     r[DATASIZE..BINARY].copy_from_slice(&pack_decimal(0, 20));
     r[PARTNO..RECORD].copy_from_slice(&pack_decimal(0, 10));
@@ -115,6 +117,24 @@ pub(crate) fn read_records_bounded(
     with_binary: bool,
     max_retained_bytes: u64,
 ) -> Result<Vec<RawRecord>> {
+    read_records_selected(pager, table, with_binary, max_retained_bytes, None)
+}
+
+pub(crate) fn read_records_named(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<Vec<RawRecord>> {
+    read_records_selected(pager, table, true, u64::MAX, Some(names))
+}
+
+fn read_records_selected(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    with_binary: bool,
+    max_retained_bytes: u64,
+    names: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<RawRecord>> {
     check_layout(table)?;
     debug_assert_eq!(table.record_size(), RECORD);
     let records = Object::open(pager, table.records_page)?.read_all(pager)?;
@@ -125,10 +145,15 @@ pub(crate) fn read_records_bounded(
             records.len()
         )));
     }
-    let blob_object = if with_binary {
+    let blob_object = if with_binary && names.is_none() {
         Object::open(pager, table.blob_page)?.read_all(pager)?
     } else {
         Vec::new()
+    };
+    let selected_blob = if with_binary && names.is_some() {
+        Some(Object::open(pager, table.blob_page)?)
+    } else {
+        None
     };
     let mut out = Vec::new();
     let mut remaining_bytes = max_retained_bytes;
@@ -144,7 +169,10 @@ pub(crate) fn read_records_bounded(
                 )));
             }
         }
-        let file_name = decode_var_string(&rec[NAME..CREATION], 128)?;
+        let file_name = decode_var_string(&rec[NAME..CREATION], FILE_NAME_UNITS)?;
+        if names.is_some_and(|names| !names.contains(&file_name)) {
+            continue;
+        }
         let block = u32::from_le_bytes(rec[BINARY..BINARY + 4].try_into().unwrap());
         let len = u32::from_le_bytes(rec[BINARY + 4..BINARY + 8].try_into().unwrap());
         // Charge the declared value BEFORE allocating/copying its chain. Aliased
@@ -157,9 +185,13 @@ pub(crate) fn read_records_bounded(
                     table.name
                 ))
             })?;
-            blob::read_chain_checked(&blob_object, block, Some(len as u64), &|| {
-                pager.check_read()
-            })?
+            if let Some(object) = &selected_blob {
+                blob::read_object_chain(object, pager, block, u64::from(len))?
+            } else {
+                blob::read_chain_checked(&blob_object, block, Some(len as u64), &|| {
+                    pager.check_read()
+                })?
+            }
         } else if with_binary && len != 0 {
             return Err(corrupt(format!(
                 "Строка {file_name}: длина {len} без первого блока"
@@ -169,6 +201,11 @@ pub(crate) fn read_records_bounded(
         };
         let part_no = u32::try_from(unpack_decimal(&rec[PARTNO..RECORD], 10)?)
             .map_err(|_| corrupt(format!("Строка {file_name}: PARTNO вне диапазона u32")))?;
+        out.try_reserve(1).map_err(|error| {
+            crate::error::Error::Refused(format!(
+                "cannot allocate configuration row census: {error}"
+            ))
+        })?;
         out.push(RawRecord {
             number: number as u32,
             row: ConfigRow {
@@ -230,7 +267,7 @@ pub(crate) fn replace(
     let mut records = blank.repeat(total);
     for (i, row) in rows.iter().enumerate() {
         let r = &mut records[(i + 1) * RECORD..(i + 2) * RECORD];
-        encode_var_string(&row.file_name, 128, &mut r[NAME..CREATION])?;
+        encode_var_string(&row.file_name, FILE_NAME_UNITS, &mut r[NAME..CREATION])?;
         r[CREATION..MODIFIED].copy_from_slice(&row.creation.0);
         r[MODIFIED..ATTRIBUTES].copy_from_slice(&row.modified.0);
         r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(row.attributes as u64, 5));

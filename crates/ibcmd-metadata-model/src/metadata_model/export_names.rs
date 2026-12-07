@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::super::brace::Brace;
 use super::{ExportContext, NameIndex, atom, decode_object, item, list, object_names};
@@ -400,6 +400,104 @@ pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     collect_owned(row, &classes, &mut out);
     out
+}
+
+/// Complete ownership census for publication. The tolerant export index may
+/// skip a list it cannot interpret; a planner must instead refuse a known
+/// owned-group class whose count or member identities are inconsistent.
+pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> {
+    Ok(owned_objects_with_classes_strict(row)?
+        .into_iter()
+        .map(|(_, kind, id)| (kind, id))
+        .collect())
+}
+
+/// Keep the declaring collection class as well as the kind and identity.
+/// Registry planners must bind the exact parent-specific class rather than
+/// assume that every separately stored Form has the same registry class.
+pub fn owned_objects_with_classes_strict(
+    row: &Brace,
+) -> Result<Vec<(&'static str, &'static str, String)>> {
+    static CLASSES: OnceLock<HashMap<uuid::Uuid, (&'static str, &'static str)>> = OnceLock::new();
+    let classes = CLASSES.get_or_init(|| {
+        OWNED_CLASSES
+            .iter()
+            .copied()
+            .chain([
+                (
+                    ibcmd_schema::external_data_source_children::CUBE_FORMS_COLLECTION,
+                    "Form",
+                ),
+                (
+                    ibcmd_schema::external_data_source_children::TABLE_FORMS_COLLECTION,
+                    "Form",
+                ),
+                (
+                    ibcmd_schema::external_data_source_children::DIMENSION_TABLE_FORMS_COLLECTION,
+                    "Form",
+                ),
+            ])
+            .map(|(class, kind)| {
+                (
+                    uuid::Uuid::parse_str(class).expect("schema class UUID"),
+                    (class, kind),
+                )
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    let mut pending = Vec::new();
+    pending.try_reserve(1)?;
+    pending.push(row);
+    while let Some(node) = pending.pop() {
+        let Some(members) = node.as_list() else {
+            continue;
+        };
+        let known = members.first().and_then(Brace::as_atom).and_then(|class| {
+            classes
+                .get(&uuid::Uuid::parse_str(class).ok()?)
+                .map(|&(declared, kind)| (class, declared, kind))
+        });
+        if let Some((class, declared, kind)) = known {
+            ensure!(
+                ibcmd_1c_text::is_uuid_text(class),
+                "malformed owned metadata group class identity"
+            );
+            let listed = group_members(members)
+                .context("malformed owned metadata group count or members")?;
+            out.try_reserve(listed.len())?;
+            for member in listed {
+                let identity = member
+                    .as_atom()
+                    .context("malformed owned metadata group member")?;
+                ensure!(
+                    ibcmd_1c_text::is_uuid_text(identity),
+                    "malformed owned metadata group member identity"
+                );
+                let identity = uuid::Uuid::parse_str(identity)?;
+                ensure!(
+                    !identity.is_nil(),
+                    "malformed owned metadata group nil member"
+                );
+                out.push((declared, kind, identity.to_string()));
+            }
+        } else {
+            pending.try_reserve(members.len())?;
+            pending.extend(members.iter().rev());
+        }
+    }
+    Ok(out)
+}
+
+fn group_members(members: &[Brace]) -> Option<&[Brace]> {
+    let count = members
+        .get(1)
+        .and_then(Brace::as_atom)?
+        .parse::<usize>()
+        .ok()?;
+    let listed = members.get(2..)?;
+    (listed.len() == count && listed.iter().all(|member| member.as_atom().is_some()))
+        .then_some(listed)
 }
 
 fn collect_owned(

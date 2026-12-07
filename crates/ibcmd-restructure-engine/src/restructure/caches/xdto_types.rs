@@ -22,13 +22,16 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::Brace;
-use crate::module_blob::{decode_base64_mime, encode_base64};
+use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
+use crate::restructure::entry::RefTables;
 use crate::restructure::names::{deflate, inflate};
+use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
+use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
+use ibcmd_restructure::descriptor::LineNumberLength;
 
-const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
-const SUFFIX: &str = "}\r\n}\r\n}";
-const LINE: usize = 64;
+const PREFIX: &str = "{2,1,\r\n{\r\n";
+const SUFFIX: &str = "\r\n}\r\n}";
 const SEPARATOR: &str = "\r\r\n";
 
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -48,6 +51,181 @@ pub struct XdtoModel {
     bom: bool,
     /// The XML text without BOM, CRLF line ends.
     pub xml: String,
+}
+
+/// Complete type definitions in the metadata traversal order.
+pub struct InitialObject<'a> {
+    pub family: Family,
+    pub name: &'a str,
+    pub standard_lines: Vec<String>,
+    pub attribute_lines: Vec<String>,
+    pub section_blocks: Vec<String>,
+}
+
+/// Enumerations contribute a value type, but no object or section type.
+/// The validated descriptor supplies the names in its native child order.
+pub(crate) struct InitialEnumeration<'a> {
+    pub name: &'a str,
+    pub values: &'a [String],
+}
+
+fn object_block(definition: &InitialObject<'_>) -> String {
+    let mut block = definition.section_blocks.concat();
+    let object = definition.family.object();
+    let name = escape_xml_text(definition.name);
+    block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
+    for line in definition
+        .standard_lines
+        .iter()
+        .chain(&definition.attribute_lines)
+    {
+        block.push_str(line);
+    }
+    block.push_str("\t\t</objectType>\r\n");
+    block
+}
+
+fn reference_line(family: Family, name: &str) -> String {
+    let reference = family.reference();
+    let name = escape_xml_text(name);
+    format!(
+        "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
+    )
+}
+
+#[cfg(test)]
+mod initial_enumeration_tests {
+    use super::*;
+
+    #[test]
+    fn exact_native_base64_full_line_has_terminal_break() {
+        let xml = format!("<model>{}</model>", "x".repeat(30));
+        let model = XdtoModel::from_xml(&xml);
+        assert_eq!(xml.len() + 3, 48);
+        let row = model.render();
+        assert!(
+            std::str::from_utf8(&row)
+                .unwrap()
+                .ends_with("\r\r\n}\r\n}\r\n}")
+        );
+        assert_eq!(XdtoModel::parse(&row).unwrap(), model);
+    }
+
+    #[test]
+    fn xdto_property_xml_name_and_escaping_match_native_domain() {
+        let string =
+            crate::metadata_model::brace::parse_row_strict(b"{\"Pattern\",{\"S\",10,1}}").unwrap();
+        let refs = RefNames::default();
+        assert!(attribute_property("Sales & Service", &string, false, &refs).is_err());
+        assert!(attribute_property("Продажи-Сервис.2026", &string, false, &refs).is_ok());
+        assert!(
+            primitive_property("Sales & Service", "xs:string", false)
+                .contains("Sales &amp; Service")
+        );
+        assert!(
+            reference_property("Name", "CatalogRef.Sales & Service", false)
+                .contains("CatalogRef.Sales &amp; Service")
+        );
+    }
+
+    #[test]
+    fn empty_and_ordered_enumerations_use_exact_native_xdto_value_types() {
+        let names = vec!["Third".into(), "First".into(), "Second".into()];
+        let definitions = [
+            InitialEnumeration {
+                name: "AutonomyEmptyEnum",
+                values: &[],
+            },
+            InitialEnumeration {
+                name: "AutonomyValueEnum",
+                values: &names,
+            },
+        ];
+        let model = XdtoModel::initial_objects_and_enumerations(&[], &definitions).unwrap();
+        // Exact value-type block from the independent 27/85 File oracle.
+        let expected = concat!(
+            "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.AutonomyEmptyEnum\" base=\"d3p1:AnyMDEnum\">\r\n",
+            "\t\t\t<enumeration/>\r\n\t\t</valueType>\r\n",
+            "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.AutonomyValueEnum\" base=\"d3p1:AnyMDEnum\">\r\n",
+            "\t\t\t<enumeration/>\r\n\t\t\t<enumeration>Third</enumeration>\r\n\t\t\t<enumeration>First</enumeration>\r\n\t\t\t<enumeration>Second</enumeration>\r\n\t\t</valueType>\r\n"
+        );
+        let full = ibcmd_restructure::service_cache::EMPTY_XDTO_XML
+            .replace("\t</package>", &(expected.to_owned() + "\t</package>"));
+        assert_eq!(model.xml, full);
+        assert_eq!(XdtoModel::parse(&model.render()).unwrap(), model);
+        use sha2::{Digest, Sha256};
+        // The entire native inflated SI row (not just XML fragments) is
+        // identical for the two independently produced enum-only profiles.
+        let native = model.render();
+        assert_eq!(native.len(), 1121);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&native)),
+            "457b7b9778f2bb65291df3f6234b1c768eccb6fc0aa4e9d416f8e1a149c87125"
+        );
+    }
+
+    #[test]
+    fn enum_value_types_precede_all_object_blocks_and_refuse_aliases() {
+        let objects = [
+            InitialObject {
+                family: Family::Catalog,
+                name: "Каталог",
+                standard_lines: vec![],
+                attribute_lines: vec![],
+                section_blocks: vec![],
+            },
+            InitialObject {
+                family: Family::Document,
+                name: "Document",
+                standard_lines: vec![],
+                attribute_lines: vec![],
+                section_blocks: vec![],
+            },
+        ];
+        let values = vec!["Готово".into()];
+        let definitions = [InitialEnumeration {
+            name: "Состояние",
+            values: &values,
+        }];
+        let model = XdtoModel::initial_objects_and_enumerations(&objects, &definitions).unwrap();
+        let positions = [
+            "CatalogRef.Каталог",
+            "DocumentRef.Document",
+            "EnumRef.Состояние",
+            "<enumeration>Готово",
+            "CatalogObject.Каталог",
+            "DocumentObject.Document",
+        ]
+        .map(|name| model.xml.find(name).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let alias = vec!["First".into(), "first".into()];
+        assert!(
+            XdtoModel::initial_objects_and_enumerations(
+                &[],
+                &[InitialEnumeration {
+                    name: "Enum",
+                    values: &alias
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            XdtoModel::initial_objects_and_enumerations(
+                &[],
+                &[
+                    InitialEnumeration {
+                        name: "Enum",
+                        values: &[]
+                    },
+                    InitialEnumeration {
+                        name: "enum",
+                        values: &[]
+                    }
+                ]
+            )
+            .is_err()
+        );
+    }
 }
 
 /// What decides the standard properties of `CatalogObject.X`.
@@ -72,6 +250,84 @@ impl XdtoModel {
         }
     }
 
+    /// Build the first model without pretending an old neighbour exists.
+    /// Native writes all value types before all object/section blocks.
+    pub fn initial_objects(objects: &[InitialObject<'_>]) -> Result<Self> {
+        Self::initial_objects_and_enumerations(objects, &[])
+    }
+
+    /// Native writes all physical reference types first, then the ordered
+    /// enumeration value types, then the reference object/section blocks.
+    pub(crate) fn initial_objects_and_enumerations(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+    ) -> Result<Self> {
+        let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
+        let mut types = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for object in objects {
+            ensure!(
+                seen.insert(format!("{}.{}", object.family.object(), object.name)),
+                "duplicate initial XDTO object"
+            );
+            types.push_str(&reference_line(object.family, object.name));
+        }
+        for enumeration in enumerations {
+            ensure!(
+                seen.insert(format!("EnumRef.{}", enumeration.name.to_lowercase())),
+                "duplicate initial XDTO enumeration"
+            );
+            types.push_str(&ibcmd_restructure::service_cache::enumeration_xdto_type(
+                enumeration.name,
+                enumeration.values,
+            )?);
+        }
+        for object in objects {
+            types.push_str(&object_block(object));
+        }
+        model.append_initial_types(&types)?;
+        Ok(model)
+    }
+
+    pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
+        self.append_initial_types(&ibcmd_restructure::service_cache::constant_xdto_types(
+            name, value,
+        )?)
+    }
+
+    fn append_initial_types(&mut self, types: &str) -> Result<()> {
+        let at = self
+            .xml
+            .find(ibcmd_restructure::service_cache::XDTO_PACKAGE_END)
+            .context("initial model has no package end")?;
+        self.xml.insert_str(at, types);
+        Ok(())
+    }
+
+    pub(crate) fn append_initial_information_register(
+        &mut self,
+        name: &str,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<()> {
+        let block = ibcmd_restructure::service_cache::information_register_xdto_types(
+            name, properties, keys,
+        )?;
+        self.append_initial_types(&block)
+    }
+
+    pub(crate) fn append_initial_accumulation_register(
+        &mut self,
+        name: &str,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<()> {
+        let block = ibcmd_restructure::service_cache::accumulation_register_xdto_types(
+            name, properties, keys,
+        )?;
+        self.append_initial_types(&block)
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -82,6 +338,8 @@ impl XdtoModel {
         let body = text
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(SUFFIX))
+            .and_then(|rest| rest.strip_prefix("{#base64:"))
+            .and_then(|rest| rest.strip_suffix('}'))
             .context("the row is not an XDTO model ({2,1,{{#base64:...}}})")?;
         let stripped: String = body.split(SEPARATOR).collect();
         let bytes = decode_base64_mime(&stripped).context("the model is not base64")?;
@@ -95,16 +353,10 @@ impl XdtoModel {
         let mut xml = Vec::with_capacity(self.xml.len() + 3);
         xml.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         xml.extend_from_slice(self.xml.as_bytes());
-        let encoded = encode_base64(&xml);
-        let mut text = String::with_capacity(encoded.len() + encoded.len() / LINE * 3 + 64);
+        let token = platform_base64_token(&xml);
+        let mut text = String::with_capacity(PREFIX.len() + token.len() + SUFFIX.len());
         text.push_str(PREFIX);
-        let mut lines = encoded.as_bytes().chunks(LINE).peekable();
-        while let Some(line) = lines.next() {
-            text.push_str(std::str::from_utf8(line).unwrap_or_default());
-            if lines.peek().is_some() {
-                text.push_str(SEPARATOR);
-            }
-        }
+        text.push_str(&token);
         text.push_str(SUFFIX);
         let mut out = Vec::with_capacity(text.len() + 3);
         if self.bom {
@@ -268,23 +520,15 @@ impl XdtoModel {
         {
             bail!("the model has the types of {object}.{name} already");
         }
-        // the block: row types, then the object
-        let mut block = String::new();
-        for section in section_blocks {
-            block.push_str(section);
-        }
-        block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
-        for line in standard_lines {
-            block.push_str(line);
-        }
-        for line in attribute_lines {
-            block.push_str(line);
-        }
-        block.push_str("\t\t</objectType>\r\n");
+        let block = object_block(&InitialObject {
+            family,
+            name,
+            standard_lines: standard_lines.to_vec(),
+            attribute_lines: attribute_lines.to_vec(),
+            section_blocks: section_blocks.to_vec(),
+        });
         let reference = family.reference();
-        let value_type = format!(
-            "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
-        );
+        let value_type = reference_line(family, name);
 
         // positions are computed on the unchanged text; insert the later one first
         let block_at = self.block_position(family, predecessor, successor)?;
@@ -353,8 +597,16 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
-        self.add_section(Family::Catalog, catalog, section, after, row_lines)
+        self.add_section(
+            Family::Catalog,
+            catalog,
+            section,
+            after,
+            row_lines,
+            line_number_length,
+        )
     }
 
     /// The same for a document.
@@ -364,8 +616,16 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
-        self.add_section(Family::Document, document, section, after, row_lines)
+        self.add_section(
+            Family::Document,
+            document,
+            section,
+            after,
+            row_lines,
+            line_number_length,
+        )
     }
 
     fn add_section(
@@ -375,6 +635,7 @@ impl XdtoModel {
         section: &str,
         after: Option<&str>,
         row_lines: &[String],
+        line_number_length: LineNumberLength,
     ) -> Result<()> {
         let row = family.row();
         let row_name = format!("{row}.{owner}.{section}");
@@ -396,9 +657,7 @@ impl XdtoModel {
             .with_context(|| format!("the model has no {object_name}"))?;
 
         // the property of the section in the object
-        let property = format!(
-            "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row_name}\" lowerBound=\"0\" upperBound=\"99999\"/>\r\n"
-        );
+        let property = section_property_line(family, owner, section, line_number_length);
         let property_at = if let Some(after) = after {
             let anchor = format!("name=\"{after}\" type=\"d4p1:{row}.{owner}.{after}\"");
             let at = self.xml[object_start..object_end]
@@ -464,10 +723,20 @@ impl Family {
 }
 
 /// The property line of a tabular section in its owner's object type.
-pub fn section_property_line(family: Family, owner: &str, section: &str) -> String {
+pub fn section_property_line(
+    family: Family,
+    owner: &str,
+    section: &str,
+    line_number_length: LineNumberLength,
+) -> String {
     let row = family.row();
-    format!(
-        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row}.{owner}.{section}\" lowerBound=\"0\" upperBound=\"99999\"/>\r\n"
+    bounded_reference_property(
+        section,
+        &format!("{row}.{owner}.{section}"),
+        &format!(
+            " lowerBound=\"0\" upperBound=\"{}\"",
+            line_number_length.max_rows()
+        ),
     )
 }
 
@@ -479,6 +748,8 @@ pub fn section_row_block(
     row_lines: &[String],
 ) -> String {
     let row = family.row();
+    let owner = escape_xml_text(owner);
+    let section = escape_xml_text(section);
     let mut block = format!("\t\t<objectType name=\"{row}.{owner}.{section}\">\r\n");
     for line in row_lines {
         block.push_str(line);
@@ -489,6 +760,8 @@ pub fn section_row_block(
 
 /// `<property name="<name>" type="<type>"[ lowerBound="0"]/>` at the indent of an object type.
 pub fn primitive_property(name: &str, xsd_type: &str, lower_bound_zero: bool) -> String {
+    let name = escape_xml_text(name);
+    let xsd_type = escape_xml_text(xsd_type);
     let lower = if lower_bound_zero {
         " lowerBound=\"0\""
     } else {
@@ -504,6 +777,12 @@ pub fn reference_property(name: &str, type_name: &str, lower_bound_zero: bool) -
     } else {
         ""
     };
+    bounded_reference_property(name, type_name, lower)
+}
+
+fn bounded_reference_property(name: &str, type_name: &str, lower: &str) -> String {
+    let name = escape_xml_text(name);
+    let type_name = escape_xml_text(type_name);
     format!(
         "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
     )
@@ -546,11 +825,14 @@ pub fn standard_properties(name: &str, shape: CatalogShape) -> Vec<String> {
 /// `EnumRef.X`, ... (the kind's name and `Ref`). The types are the ones `a07b62f0` gives the objects that
 /// have a table.
 #[derive(Clone, Debug, Default)]
-pub struct RefNames {
+pub struct RefNames<'a> {
     by_type: BTreeMap<String, String>,
+    /// The physical field planner already owns this type graph; borrow it
+    /// instead of decoding or flattening descriptor aliases separately.
+    definitions: Option<&'a RefTables>,
 }
 
-impl RefNames {
+impl<'a> RefNames<'a> {
     /// From the names and tables row.
     pub fn build(names: &NamesTables) -> Self {
         let mut by_type = BTreeMap::new();
@@ -567,7 +849,15 @@ impl RefNames {
                 format!("{kind}Ref.{name}"),
             );
         }
-        Self { by_type }
+        Self {
+            by_type,
+            definitions: None,
+        }
+    }
+
+    pub(crate) fn with_defined_types(mut self, definitions: &'a RefTables) -> Self {
+        self.definitions = definitions.has_defined_types().then_some(definitions);
+        self
     }
 
     pub fn get(&self, type_id: &str) -> Option<&str> {
@@ -587,17 +877,54 @@ pub fn attribute_property(
     name: &str,
     pattern: &Brace,
     nullable: bool,
-    refs: &RefNames,
+    refs: &RefNames<'_>,
 ) -> Result<String> {
+    attribute_property_with_binary(name, pattern, nullable, refs, false)
+}
+
+/// Register fields include the measured plain BinaryData property. Other
+/// first-publication families retain their existing attribute domain.
+pub(crate) fn information_register_property(
+    name: &str,
+    pattern: &Brace,
+    nullable: bool,
+    refs: &RefNames<'_>,
+) -> Result<String> {
+    attribute_property_with_binary(name, pattern, nullable, refs, true)
+}
+
+fn attribute_property_with_binary(
+    name: &str,
+    pattern: &Brace,
+    nullable: bool,
+    refs: &RefNames<'_>,
+    binary: bool,
+) -> Result<String> {
+    ensure!(
+        is_ncname(name),
+        "XDTO property name {name:?} is not an XML NCName"
+    );
     let items = pattern.as_list().context("a pattern is not a list")?;
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
     }
     let lower = if nullable { " lowerBound=\"0\"" } else { "" };
-    let [_, item] = items else {
-        if items.len() < 3 {
-            bail!("the pattern of {name} has no type");
+    let item = if let Some(definitions) = refs.definitions {
+        let expanded = definitions.expand(&items[1..])?;
+        match expanded.as_slice() {
+            [item] => Some(*item),
+            [] => bail!("the expanded pattern of {name} has no type"),
+            _ => None,
         }
+    } else {
+        match &items[1..] {
+            [item] => Some(item),
+            [] => bail!("the pattern of {name} has no type"),
+            _ => None,
+        }
+    };
+    let Some(item) = item else {
+        let name = escape_xml_text(name);
         return Ok(format!(
             "\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n"
         ));
@@ -607,6 +934,12 @@ pub fn attribute_property(
         .first()
         .and_then(Brace::as_str)
         .context("a pattern item has no tag")?;
+    if binary
+        && fields.len() == 1
+        && tag == ibcmd_restructure::schema::information_register_layout::BINARY_PATTERN_TAG
+    {
+        return Ok(primitive_property(name, "xs:base64Binary", nullable));
+    }
     Ok(match tag {
         "B" => primitive_property(name, "xs:boolean", nullable),
         "S" => primitive_property(name, "xs:string", nullable),
@@ -619,6 +952,7 @@ pub fn attribute_property(
                 .context("a type item has no id")?
                 .to_ascii_lowercase();
             let core = |type_name: &str| {
+                let name = escape_xml_text(name);
                 format!(
                     "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
                 )
@@ -628,6 +962,10 @@ pub fn attribute_property(
             } else if id == UUID_TYPE {
                 core("UUID")
             } else if let Some(reference) = refs.get(&id) {
+                ensure!(
+                    is_ncname(reference),
+                    "XDTO reference type {reference:?} is not an XML NCName"
+                );
                 reference_property(name, reference, nullable)
             } else {
                 bail!(

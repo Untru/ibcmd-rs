@@ -103,7 +103,7 @@ impl std::error::Error for FilesRefused {}
 impl FilesRefused {
     /// `ConfigSave` already holds a stage, which the platform's `import
     /// files` would add to.
-    pub(super) fn existing_stage(rows: i64) -> Self {
+    pub(crate) fn existing_stage(rows: i64) -> Self {
         unsupported(format!(
             "Загрузка невозможна: в ConfigSave уже есть подготовленная загрузка (строк: {rows}); \
              платформа добавила бы к ней загружаемые файлы, а добавление к подготовленной \

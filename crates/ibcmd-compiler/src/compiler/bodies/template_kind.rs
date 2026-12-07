@@ -8,6 +8,7 @@ use std::fmt::{self, Display, Formatter};
 
 use super::BodyProfileError;
 use crate::compiler::families::native::NativeError;
+use crate::compiler::families::template_payload::TemplatePayloadError;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TemplateKind {
@@ -136,5 +137,14 @@ impl From<BodyProfileError> for TemplateCodecError {
 impl From<NativeError> for TemplateCodecError {
     fn from(source: NativeError) -> Self {
         Self::Native(source.to_string())
+    }
+}
+
+impl From<TemplatePayloadError> for TemplateCodecError {
+    fn from(source: TemplatePayloadError) -> Self {
+        match source {
+            TemplatePayloadError::Native(source) => Self::Native(source.to_string()),
+            TemplatePayloadError::InvalidShape(reason) => Self::InvalidShape(reason),
+        }
     }
 }

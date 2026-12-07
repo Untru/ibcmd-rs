@@ -9,6 +9,7 @@ mod address;
 mod live_tests;
 mod script;
 mod tds;
+mod transaction;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,6 +64,39 @@ impl SqlClient for MssqlClient {
 
     fn run_script(&self, script: &str, variables: ScriptVariables) -> Result<()> {
         self.pool.run_script(script, variables)
+    }
+
+    fn run_script_with_precommit(
+        &self,
+        work: &str,
+        variables: ScriptVariables,
+        before_commit: &mut dyn FnMut(&mut dyn super::SqlSession) -> Result<()>,
+    ) -> Result<super::SqlCommitReceipt> {
+        self.pool
+            .run_script_with_precommit(work, variables, before_commit)
+    }
+
+    fn run_local_stage_with_precommit(
+        &self,
+        stage: &super::LocalStage<'_>,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn super::SqlSession) -> Result<()>,
+    ) -> Result<super::SqlCommitReceipt> {
+        self.pool
+            .run_local_stage_with_precommit(stage, work, variables, check, before_commit)
+    }
+
+    fn run_script_with_precommit_guarded(
+        &self,
+        work: &str,
+        variables: ScriptVariables,
+        check: &mut dyn FnMut() -> Result<()>,
+        before_commit: &mut dyn FnMut(&mut dyn super::SqlSession) -> Result<()>,
+    ) -> Result<super::SqlCommitReceipt> {
+        self.pool
+            .run_script_with_precommit_guarded(work, variables, check, before_commit)
     }
 
     fn execute(&self, statement: &str, params: &[SqlParam<'_>]) -> Result<u64> {

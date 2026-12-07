@@ -1,5 +1,10 @@
 //! Information-register enum values and native effective-property rules.
 
+/// Shared owner slots used by the writer and the exact native comparison.
+pub const PERIODICITY_SLOT: usize = 18;
+pub const WRITE_MODE_SLOT: usize = 19;
+pub const MAIN_FILTER_ON_PERIOD_SLOT: usize = 23;
+
 pub const PERIODICITY: &[(&str, i64)] = &[
     ("Nonperiodical", 0),
     ("Year", 1),
