@@ -194,10 +194,6 @@ fn descriptor(rows: &BTreeMap<String, Vec<u8>>, uuid: &str) -> Result<Brace> {
 /// The exact declared graph, including owned form/template/subsystem and EDS
 /// descriptor rows, must be closed. Typed names validate the measured layouts;
 /// every recognized child group must have valid counts and UUIDs.
-fn graph(rows: &BTreeMap<String, Vec<u8>>) -> Result<InfobaseConfigSourceVersion> {
-    Ok(descriptor_graph(rows)?.0)
-}
-
 pub(super) fn descriptor_graph(
     rows: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(InfobaseConfigSourceVersion, BTreeSet<String>)> {
@@ -281,14 +277,45 @@ pub(super) fn descriptor_graph(
 pub struct CheckedRows {
     pub source_version: InfobaseConfigSourceVersion,
     rows: BTreeMap<String, Arc<Vec<u8>>>,
+    settled_source: bool,
 }
 
 fn checked(tables: MainTables) -> Result<CheckedRows> {
+    checked_with_scope(tables, false)
+}
+
+/// A first-install reference source must be compared to active, ordinary
+/// metadata, not to a prepared/dynamic or default synthesized configuration.
+pub(super) fn checked_settled(tables: MainTables) -> Result<CheckedRows> {
+    let (active, staged) = &tables;
+    ensure!(
+        !active.is_empty() && staged.is_empty(),
+        "main source binding requires a nonempty, settled active configuration"
+    );
+    config_dump_info::validate_ordinary_inventory(
+        active
+            .get(service::VERSIONS)
+            .context("missing active versions")?,
+        &active.keys().cloned().collect(),
+    )?;
+    checked_with_scope(tables, true)
+}
+
+fn checked_with_scope(tables: MainTables, settled: bool) -> Result<CheckedRows> {
     let (active, staged) = tables;
     let rows = effective(active, staged).context("Нарушена целостность структуры конфигурации")?;
-    let source_version = graph(&rows).context("Нарушена целостность структуры конфигурации")?;
+    let (source_version, descriptors) =
+        descriptor_graph(&rows).context("Нарушена целостность структуры конфигурации")?;
+    if settled {
+        ensure!(
+            rows.keys()
+                .all(|name| uuid::Uuid::parse_str(name).is_err() || descriptors.contains(name)),
+            "unclassified standalone descriptor in active main configuration"
+        );
+    }
     Ok(CheckedRows {
         source_version,
+        settled_source: settled,
         rows: rows
             .into_iter()
             .map(|(name, bytes)| (name, Arc::new(bytes)))
@@ -318,6 +345,25 @@ pub fn capture_mssql(
     checked(tables)
 }
 
+/// Use the same held file descriptor as the extension registry reader.
+#[doc(hidden)]
+pub fn capture_settled_file(db: &mut ibcmd_filedb::FileDb) -> Result<CheckedRows> {
+    checked_settled(super::file_infobase::load_checked_main_tables_on(db)?)
+}
+
+/// Use the same admitted transaction and independent physical counts as the
+/// MSSQL extension registry reader.
+#[doc(hidden)]
+pub fn capture_settled_mssql(
+    sql: &SqlExec,
+    database: &str,
+    counts: config_save::MssqlGenerationCounts,
+) -> Result<CheckedRows> {
+    checked_settled(config_save::read_mssql_main_tables_for_check(
+        sql, database, counts,
+    )?)
+}
+
 struct Discard;
 impl FileSink for Discard {
     fn accept(&self, _path: &Path, _bytes: &[u8]) -> Result<()> {
@@ -328,7 +374,47 @@ impl FileSink for Discard {
 impl CheckedRows {
     /// Reuse strict typed root metadata extraction on these same bytes, not
     /// an actual export. The sink writes nothing, including when conversion fails.
-    pub fn verify(self, mut args: MssqlDumpConfigArgs) -> Result<()> {
+    pub fn verify(self, args: MssqlDumpConfigArgs) -> Result<()> {
+        self.render(args, false, Arc::new(Discard))
+    }
+
+    /// Render every source asset from the captured main rows, with both
+    /// completeness gates. The comparison sink writes no files.
+    #[doc(hidden)]
+    pub fn verify_main_source(
+        self,
+        args: MssqlDumpConfigArgs,
+        requested: InfobaseConfigSourceVersion,
+        sink: Arc<dyn FileSink>,
+    ) -> Result<()> {
+        ensure!(
+            self.settled_source && !self.rows.is_empty(),
+            "main source comparison requires a settled active snapshot"
+        );
+        ensure!(
+            self.source_version == requested,
+            "active main configuration source dialect differs from requested profile"
+        );
+        for variable in [
+            "IBCMD_RS_LEGACY_EXPORT",
+            "IBCMD_RS_MODEL_EXPORT",
+            "IBCMD_RS_MODEL_EXPORT_SHADOW",
+            "IBCMD_RS_XML_2_21_FORM_PASS",
+        ] {
+            ensure!(
+                std::env::var_os(variable).is_none(),
+                "main source binding cannot use the research override {variable}"
+            );
+        }
+        self.render(args, true, sink)
+    }
+
+    fn render(
+        self,
+        mut args: MssqlDumpConfigArgs,
+        complete_assets: bool,
+        sink: Arc<dyn FileSink>,
+    ) -> Result<()> {
         // A diagnostic export override must never stand in for the captured
         // infobase's own bytes, or write out a separate research artifact.
         for variable in [
@@ -347,12 +433,18 @@ impl CheckedRows {
             return Ok(());
         }
         args.source_version = self.source_version;
-        args.extract_module_text = false;
+        args.extract_module_text = complete_assets;
         args.extract_metadata_xml = true;
         args.require_complete_root_metadata = true;
         args.require_complete_source_assets = false;
         args.collect_all_source_asset_diagnostics = false;
         args.no_binary_rows = true;
+        if complete_assets {
+            args.model_export = true;
+            args.legacy_export = false;
+            args.inflate = false;
+            args.chart_series_names = super::MoxelChartSeriesAutomaticName::Stored;
+        }
         args.include_config_save = false;
         args.main_configuration = true;
         args.rows_dir = None;
@@ -372,25 +464,114 @@ impl CheckedRows {
         args.sync = false;
         args.write_binary_rows = false;
         args.write_manifest = false;
-        super::dump_config_with(
+        let report = super::dump_config_with(
             &args,
             DumpHooks {
                 rows_snapshot: Some(Arc::new(self.rows)),
                 sql: Some(SqlExec::detached(
                     "metadata check uses immutable captured rows",
                 )),
-                sink: Some(Arc::new(Discard)),
+                sink: Some(sink),
                 ..DumpHooks::default()
             },
         )
         .context("Нарушена целостность структуры конфигурации")?;
+        if complete_assets {
+            verify_main_source_assets(&report.source_assets)?;
+        }
         Ok(())
     }
+}
+
+/// The generic source audit probes every non-dotted Config name as a possible
+/// metadata object. The three ordinary service rows validated by
+/// `checked_settled` are deliberately not XML/asset descriptors. Admit their
+/// exact, fully accounted diagnostic set while retaining every other strict
+/// asset failure. Callers must independently validate the complete inventory,
+/// root references, version and versions framing/semantics before using this
+/// source-only gate; an unvalidated generic export cannot use it.
+const SERVICE_METADATA_MISS: &str = "source_asset.discovery.metadata_decode_miss.object_code";
+
+fn service_miss(name: &str) -> super::SourceAssetCompletenessEntry {
+    super::source_asset_audit_entry(
+        "Config",
+        name,
+        None,
+        SERVICE_METADATA_MISS.to_owned(),
+        "source_asset_candidate_missing",
+    )
+}
+
+pub(super) fn verify_main_source_assets(
+    report: &super::SourceAssetCompletenessReport,
+) -> Result<()> {
+    let Err(strict_failure) = report.ensure_complete(true) else {
+        return Ok(());
+    };
+    let expected_misses = BTreeSet::from([service::ROOT, service::VERSION, service::VERSIONS])
+        .into_iter()
+        .map(service_miss)
+        .collect::<Vec<_>>();
+    let count = expected_misses.len();
+    if report.scope == super::SourceAssetCompletenessScope::Full
+        && !report.candidate_set_complete
+        && report.status == super::SourceAssetCompletenessStatus::Unknown
+        && report.opaque == 0
+        && report.opaque_property_count == 0
+        && report.missing == count
+        && report.emitted.checked_add(report.missing) == Some(report.expected)
+        && report.reasons == BTreeMap::from([(SERVICE_METADATA_MISS.to_owned(), count)])
+        && report.affected_assets == expected_misses
+    {
+        return Ok(());
+    }
+    Err(strict_failure).context("active main source asset check")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_install_source_audit_excludes_only_complete_validated_service_misses() {
+        let report = |names: &[&str]| {
+            let mut report = super::super::SourceAssetCompletenessReport::default();
+            for name in names {
+                report.record_affected_reason(service_miss(name));
+            }
+            report.finish_inventory(
+                super::super::SourceAssetCompletenessScope::Full,
+                false,
+                names.len(),
+            );
+            report
+        };
+        let complete = report(&[service::ROOT, service::VERSION, service::VERSIONS]);
+        assert!(verify_main_source_assets(&complete).is_ok());
+        assert!(
+            complete.ensure_complete(true).is_err(),
+            "generic asset gate remains strict"
+        );
+        for names in [
+            vec![service::ROOT, service::VERSION],
+            vec![service::ROOT, service::VERSION, service::VERSION],
+            vec![
+                service::ROOT,
+                service::VERSION,
+                service::VERSIONS,
+                "unclassified",
+            ],
+        ] {
+            assert!(verify_main_source_assets(&report(&names)).is_err());
+        }
+        let mut missing = complete.clone();
+        missing.missing += 1;
+        missing.expected += 1;
+        assert!(verify_main_source_assets(&missing).is_err());
+        let mut opaque = complete.clone();
+        opaque.opaque = 1;
+        assert!(verify_main_source_assets(&opaque).is_err());
+    }
 
     #[test]
     fn empty_only_when_no_preparation_exists() {

@@ -19,7 +19,9 @@ use crate::{
     legacy_version::InfobaseConfigSourceVersion as Version,
     metadata_model::xml::MetadataXml,
     mssql_dump::{
-        cas::CasManifest, extension::validate_cfe_root_descriptor, read_postgres_active_extension,
+        FileSink, PostgresMetadataReader, cas::CasManifest, config_check,
+        config_save::MssqlGenerationCounts, extension::validate_cfe_root_descriptor,
+        read_postgres_active_extension,
     },
     mssql_extension_stage::extension_namespace_prefix,
     mssql_extensions::inventory::local_stage_members,
@@ -29,9 +31,11 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use ibcmd_core::storage::StoragePatchOutcome;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -203,6 +207,63 @@ impl SourceTree {
     }
 }
 
+/// Compare the strict held-source rendering directly to the sealed input
+/// bytes. The optional generation inventory is not an authoring input.
+struct MainSourceSink {
+    output_root: PathBuf,
+    remaining: Mutex<BTreeMap<PathBuf, (u64, [u8; 32])>>,
+}
+
+impl MainSourceSink {
+    fn new(output_root: PathBuf, source: &TreeWitness) -> Self {
+        let mut expected = source.file_digests();
+        expected.remove(Path::new("ConfigDumpInfo.xml"));
+        Self {
+            output_root,
+            remaining: Mutex::new(expected),
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        let remaining = self
+            .remaining
+            .lock()
+            .map_err(|_| anyhow::anyhow!("main source comparison sink poisoned"))?;
+        ensure!(
+            remaining.is_empty(),
+            "main reference source contains a file absent from active metadata: {}",
+            remaining
+                .keys()
+                .next()
+                .context("missing main source comparison receipt")?
+                .display()
+        );
+        Ok(())
+    }
+}
+
+impl FileSink for MainSourceSink {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        crate::cancel::check()?;
+        let relative = path.strip_prefix(&self.output_root)?;
+        if relative == Path::new("ConfigDumpInfo.xml") {
+            return Ok(());
+        }
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let expected = self
+            .remaining
+            .lock()
+            .map_err(|_| anyhow::anyhow!("main source comparison sink poisoned"))?
+            .remove(relative);
+        ensure!(
+            expected == Some((u64::try_from(bytes.len())?, digest)),
+            "active main source differs from the supplied reference source at {}",
+            relative.display()
+        );
+        Ok(())
+    }
+}
+
 fn check_candidate_id(id: Option<Uuid>, config: Uuid) -> Result<()> {
     if let Some(id) = id {
         ensure!(
@@ -288,9 +349,10 @@ fn member(
 fn held_inventory(
     common: &Common,
     version: Version,
+    base: Option<&SourceTree>,
 ) -> Result<(&'static str, Vec<RegistryIdentity>)> {
     let connection = super::postgres_apply::resolve(common)?;
-    if let Some(path) = &connection.file_infobase {
+    let (backend, rows, active) = if let Some(path) = &connection.file_infobase {
         let mut db = ibcmd_filedb::FileDb::open_source(path, || {
             crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
         })?;
@@ -306,41 +368,91 @@ fn held_inventory(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        return Ok(("File", rows));
+        let active = base
+            .map(|_| config_check::capture_settled_file(&mut db))
+            .transpose()?;
+        ("File", rows, active)
+    } else if let Some(target) = connection.postgres()? {
+        let (rows, active) = if base.is_some() {
+            read_postgres_active_extension(&target, |reader| {
+                let rows = postgres_registry_on(reader, version)?;
+                let active = reader.settled_extension_main()?;
+                Ok((rows, Some(active)))
+            })?
+        } else {
+            (postgres_registry(&target, version)?, None)
+        };
+        ("PostgreSQL", rows, active)
+    } else {
+        crate::infobase::ensure_mssql(&connection.dbms)?;
+        let (rows, active) =
+            with_mssql_extension_stage_reader(common, &connection, |sql, counts| {
+                let rows = mssql_registry(sql, counts, version)?;
+                let active = base
+                    .map(|_| {
+                        config_check::capture_settled_mssql(
+                            sql,
+                            &connection.db_name,
+                            MssqlGenerationCounts {
+                                config: counts["Config"],
+                                configsave: counts["ConfigSave"],
+                            },
+                        )
+                    })
+                    .transpose()?;
+                Ok((rows, active))
+            })?;
+        ("MSSQLServer", rows, active)
+    };
+    if let Some(base) = base {
+        let output_root = PathBuf::from("first-install-main-binding");
+        let sink = Arc::new(MainSourceSink::new(output_root.clone(), &base.witness));
+        let args = crate::infobase::dump_args(
+            &connection,
+            None,
+            None,
+            common.trust_server_certificate,
+            common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
+            output_root,
+            Vec::new(),
+            version,
+        );
+        active
+            .context("missing held active main source")?
+            .verify_main_source(args, version, sink.clone())?;
+        sink.finish()?;
     }
-    if let Some(target) = connection.postgres()? {
-        return Ok(("PostgreSQL", postgres_registry(&target, version)?));
-    }
-    crate::infobase::ensure_mssql(&connection.dbms)?;
-    let rows = with_mssql_extension_stage_reader(common, &connection, |sql, counts| {
-        mssql_registry(sql, counts, version)
-    })?;
-    Ok(("MSSQLServer", rows))
+    Ok((backend, rows))
 }
 
 pub(super) fn postgres_registry(
     target: &crate::sql::postgres::PgTarget,
     version: Version,
 ) -> Result<Vec<RegistryIdentity>> {
-    read_postgres_active_extension(target, |reader| {
-        pg_layout(reader)?;
-        pg_settled(reader)?;
-        local_stage_members(&postgres_inventory(reader)?)?
-            .into_iter()
-            .map(|(name, id, root)| {
-                member(
-                    name,
-                    id,
-                    read_archive(cas_digest(root)?, Some(version), |hashes| {
-                        hashes
-                            .iter()
-                            .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
-                            .collect::<Result<BTreeMap<_, _>>>()
-                    })?,
-                )
-            })
-            .collect::<Result<Vec<_>>>()
-    })
+    read_postgres_active_extension(target, |reader| postgres_registry_on(reader, version))
+}
+
+fn postgres_registry_on(
+    reader: &mut PostgresMetadataReader<'_>,
+    version: Version,
+) -> Result<Vec<RegistryIdentity>> {
+    pg_layout(reader)?;
+    pg_settled(reader)?;
+    local_stage_members(&postgres_inventory(reader)?)?
+        .into_iter()
+        .map(|(name, id, root)| {
+            member(
+                name,
+                id,
+                read_archive(cas_digest(root)?, Some(version), |hashes| {
+                    hashes
+                        .iter()
+                        .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
+                        .collect::<Result<BTreeMap<_, _>>>()
+                })?,
+            )
+        })
+        .collect::<Result<Vec<_>>>()
 }
 
 pub(super) fn mssql_registry(
@@ -377,6 +489,15 @@ pub(super) fn mssql_registry(
 
 pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport> {
     let _engine = ibcmd_cancel::engine();
+    ensure!(
+        !args.trust_server_certificate
+            || (args.db_name.is_some()
+                && args
+                    .dbms
+                    .as_deref()
+                    .is_some_and(|backend| backend.eq_ignore_ascii_case("MSSQLServer"))),
+        "--trust-server-certificate requires an explicit MSSQL target"
+    );
     let profile = MssqlNativePlatformProfile::from_str(&args.platform_profile, false)
         .map_err(anyhow::Error::msg)?;
     ensure!(
@@ -488,9 +609,10 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
             db_server: args.db_server.clone(),
             db_user: args.db_user.clone(),
             db_pwd_env: args.db_pwd_env.clone(),
+            trust_server_certificate: args.trust_server_certificate,
             ..Default::default()
         };
-        let (backend, inventory) = held_inventory(&common, dialect)?;
+        let (backend, inventory) = held_inventory(&common, dialect, base.as_ref())?;
         verify_registry(&inventory, identity, args.proposed_registry_id)?;
         Some(RegistryObservation {
             backend,
@@ -498,7 +620,7 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
             idle_generation_verified: true,
             rows: inventory.len(),
             proposed_registry_id_checked: args.proposed_registry_id.is_some(),
-            target_base_source_bound: false,
+            target_base_source_bound: base.is_some(),
         })
     } else {
         ensure!(
@@ -564,6 +686,7 @@ mod tests {
             db_server: None,
             db_user: None,
             db_pwd_env: None,
+            trust_server_certificate: false,
             proposed_registry_id: None,
             temp: None,
         }
@@ -686,6 +809,152 @@ mod tests {
             assert_eq!(fs::read(&db_file).unwrap(), before);
             assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn actual_first_install_binds_main_reference_source_to_active_target() {
+        use std::ffi::OsString;
+        let _export = crate::test_scratch::extension_export_lock();
+        let scratch = TestScratch::new("first-install-active-base");
+        let main_fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+        for (platform, modern, main_fixture) in [
+            ("8.3.27.2214", false, "empty-xml-8.3.27"),
+            ("8.5.1.1529", true, "empty-xml-8.5.1"),
+        ] {
+            let root = scratch.join(platform);
+            fs::create_dir(&root).unwrap();
+            let tree = root.join("extension");
+            fixture(&tree, modern);
+            let db = root.join("db");
+            fresh_file(&db, platform);
+            let main_input = root.join("main-input");
+            let main_fixture = main_fixtures.join(main_fixture);
+            let witness = seal_tree(&main_fixture, None, true).unwrap();
+            witness
+                .copy_source_child(&main_fixture, Path::new(""), &main_input)
+                .unwrap();
+            // Include a real asset from the compact clean-room module fixture.
+            let module = "CommonModules/ФайловаяБазаПроверка";
+            let module_descriptor = format!("{module}.xml");
+            let module_body = format!("{module}/Ext/Module.bsl");
+            let tiny = main_fixtures.join("tiny-source");
+            let descriptor = fs::read_to_string(tiny.join(&module_descriptor)).unwrap();
+            let descriptor = if modern {
+                descriptor
+            } else {
+                descriptor
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+            };
+            fs::create_dir_all(main_input.join(module).join("Ext")).unwrap();
+            fs::write(main_input.join(&module_descriptor), descriptor).unwrap();
+            fs::copy(tiny.join(&module_body), main_input.join(&module_body)).unwrap();
+            let configuration = main_input.join("Configuration.xml");
+            let xml = fs::read_to_string(&configuration).unwrap();
+            fs::write(
+                &configuration,
+                xml.replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                ),
+            )
+            .unwrap();
+            let main = root.join("main");
+            let temp = root.join("temp");
+            fs::create_dir(&temp).unwrap();
+            let db_arg = OsString::from(format!("--db-path={}", db.display()));
+            let platform_arg = OsString::from(format!("--platform={platform}"));
+            let run = |action: &str, tail: OsString| {
+                assert_eq!(
+                    crate::dropin::run_infobase(&[
+                        "config".into(),
+                        action.into(),
+                        db_arg.clone(),
+                        platform_arg.clone(),
+                        tail,
+                    ]),
+                    0,
+                    "{platform} {action}"
+                );
+            };
+            run("import", main_input.into_os_string());
+            run("apply", "--dynamic=disable".into());
+            run("export", main.clone().into_os_string());
+            let db_file = db.join("1Cv8.1CD");
+            let backup = ibcmd_filedb::backup_file(&db);
+            let before = fs::read(&db_file).unwrap();
+            let previous_backup = fs::read(&backup).unwrap();
+            let request = ExtensionFirstInstallCheckArgs {
+                source_dir: Some(tree),
+                base_source: Some(main.clone()),
+                db_path: Some(db),
+                temp: Some(temp.clone()),
+                ..args(&format!("platform-{platform}"))
+            };
+            let report = check(&request).unwrap();
+            assert!(!report.publication_supported);
+            assert!(report.registry.unwrap().target_base_source_bound);
+            let descriptor = main.join("Configuration.xml");
+            let original = fs::read_to_string(&descriptor).unwrap();
+            let old = "<Name>";
+            let changed = original.replacen(old, "<Name>Unrelated", 1);
+            assert_ne!(changed, original);
+            fs::write(&descriptor, changed).unwrap();
+            assert!(
+                check(&request).is_err(),
+                "a stale main source must be refused"
+            );
+            fs::write(&descriptor, original).unwrap();
+            let body = main.join(module_body);
+            let original_body = fs::read(&body).unwrap();
+            let mut changed_body = original_body.clone();
+            changed_body.extend_from_slice(b"\r\n// unrelated local edit\r\n");
+            fs::write(&body, changed_body).unwrap();
+            let error = check(&request).unwrap_err();
+            assert!(format!("{error:#}").contains("active main source differs"));
+            fs::write(&body, original_body).unwrap();
+            let extra = main.join("extra.xml");
+            fs::write(&extra, "unrelated").unwrap();
+            assert!(
+                check(&request).is_err(),
+                "an unclassified main source file must be refused"
+            );
+            fs::remove_file(&extra).unwrap();
+            assert!(
+                check(&request)
+                    .unwrap()
+                    .registry
+                    .unwrap()
+                    .target_base_source_bound
+            );
+            assert_eq!(fs::read(&db_file).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), previous_backup);
+            assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn certificate_opt_in_requires_explicit_mssql_target() {
+        let mut request = args("platform-8.3.27.2214");
+        request.trust_server_certificate = true;
+        assert!(
+            check(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("explicit MSSQL target")
+        );
+        request.db_name = Some("disposable".into());
+        request.dbms = Some("PostgreSQL".into());
+        assert!(
+            check(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("explicit MSSQL target")
+        );
     }
 
     #[test]

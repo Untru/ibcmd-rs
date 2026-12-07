@@ -27,6 +27,13 @@ pub(crate) struct TreeWitness {
 }
 
 impl TreeWitness {
+    pub(in crate::dropin) fn file_digests(&self) -> BTreeMap<PathBuf, (u64, [u8; 32])> {
+        self.files
+            .iter()
+            .map(|(path, file)| (path.clone(), (file.len, file.digest)))
+            .collect()
+    }
+
     /// Import is the complete ordinary source directory, not a selective
     /// editor/VCS walk which can silently ignore dot paths and empty subtrees.
     pub(in crate::dropin) fn require_complete_source_paths(&self) -> Result<()> {
