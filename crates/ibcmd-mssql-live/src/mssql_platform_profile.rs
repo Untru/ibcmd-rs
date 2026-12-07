@@ -583,6 +583,9 @@ pub(crate) enum ManagedRegistrationEvidence<'a> {
 }
 
 #[cfg(windows)]
+const MANAGED_RAC_MSSQL_DBMS: &str = "MSSQLServer";
+
+#[cfg(windows)]
 pub(crate) struct ManagedPhysicalRegistration {
     pub name: String,
     pub dbms: String,
@@ -596,7 +599,7 @@ impl ManagedPhysicalRegistration {
     pub(crate) fn require_target(&self, server: &str, database: &str) -> Result<()> {
         if !self.scheduled_jobs_denied
             || self.name != database
-            || self.dbms != "MSSQLServer"
+            || self.dbms != MANAGED_RAC_MSSQL_DBMS
             || self.database != database
             || normalized_sql_server(&self.server) != normalized_sql_server(server)
         {

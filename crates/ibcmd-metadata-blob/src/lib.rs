@@ -5062,7 +5062,7 @@ fn flowchart_base_ranges(
     code: &str,
     base_range: Range<usize>,
 ) -> Result<(String, Range<usize>, Range<usize>)> {
-    let head_fields = scan_wrapped_braced_fields(plain, base_range)?;
+    let head_fields = scan_flowchart_wrapped_fields(plain, base_range)?;
     // Every item but a connection line (1) and a decoration (0) wraps its
     // base record `{4,<id>,<title>,<name>,<tab order>}` one level deeper:
     // start, end, condition, activity, the nested business process (10),
@@ -5073,7 +5073,7 @@ fn flowchart_base_ranges(
         .is_some_and(|range| range_starts_with_brace(plain, range));
     let _ = code;
     let base_fields = if wrapped {
-        scan_wrapped_braced_fields(
+        scan_flowchart_wrapped_fields(
             plain,
             head_fields
                 .first()
@@ -6903,12 +6903,17 @@ fn patch_recalculation_metadata_text(
     properties: &SimpleMetadataXmlProperties,
     xml: &[u8],
 ) -> Result<String> {
+    use ibcmd_schema::metadata_kind::{
+        RECALCULATION_DIMENSIONS, RECALCULATION_MSSQL_OWNER_TAIL, RECALCULATION_OWNER_TAG,
+        RECALCULATION_ROOT_TAG,
+    };
     let document = xml::MetadataXml::parse(xml)?;
     if let Some(lock) = document
         .object()?
         .path(&["Properties", "DataLockControlMode"])
     {
-        let code = ["0", "1"]
+        let lock_modes = ["0", "1"];
+        let code = lock_modes
             .into_iter()
             .find(|code| {
                 ibcmd_schema::external_data_source::data_lock_name(code) == Some(lock.text.trim())
@@ -6920,18 +6925,19 @@ fn patch_recalculation_metadata_text(
         let root = scan_braced_fields(&text, skip_ascii_ws(&text, text_start))?;
         let value = |range: &Range<usize>| text[range.clone()].trim();
         ensure!(
-            root.len() == 4 && value(&root[0]) == "1" && matches!(value(&root[2]), "0" | "1"),
+            root.len() == 4
+                && value(&root[0]) == RECALCULATION_ROOT_TAG
+                && lock_modes.contains(&value(&root[2])),
             "unsupported selected Recalculation root layout"
         );
         let owner = scan_braced_fields(&text, root[1].start)?;
         let dimensions = scan_braced_fields(&text, root[3].start)?;
         ensure!(
             owner.len() == 9
-                && value(&owner[0]) == "4"
-                && value(&owner[8]) == "1"
+                && value(&owner[0]) == RECALCULATION_OWNER_TAG
+                && value(&owner[8]) == RECALCULATION_MSSQL_OWNER_TAIL
                 && value(&owner[7]).contains(&format!("{{1,0,{}}},", properties.uuid))
-                && dimensions.first().map(value)
-                    == Some(ibcmd_schema::metadata_kind::RECALCULATION_DIMENSIONS),
+                && dimensions.first().map(value) == Some(RECALCULATION_DIMENSIONS),
             "unsupported selected Recalculation owner layout"
         );
         // Existing MSSQL rows use the mode in the outer record, after the owner.
@@ -9179,6 +9185,35 @@ mod tests {
         assert!(inflated.contains("\"NewApp\""));
         assert!(inflated.contains("{1,\"en\",\"New app\"}"));
         assert!(inflated.contains("\"New comment\""));
+    }
+
+    #[test]
+    fn selected_recalculation_writes_mode_outside_the_header() -> anyhow::Result<()> {
+        let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let types = "55555555-5555-4555-8555-555555555555";
+        let header = format!(r#"{{3,{{1,0,{id}}},"Result",{{0}},""}}"#);
+        let owner =
+            format!("{{4,{types},{types},{types},{types},{types},{types},{{0,{header}}},1}}");
+        let dimensions = ibcmd_schema::metadata_kind::RECALCULATION_DIMENSIONS;
+        let active = format!("\u{feff}{{1,{owner},0,{{{dimensions},0}}}}");
+        let xml = format!(
+            r#"<MetaDataObject><Recalculation uuid="{id}"><Properties><Name>Result</Name><DataLockControlMode>Managed</DataLockControlMode></Properties></Recalculation></MetaDataObject>"#
+        );
+        let packed = super::pack_simple_metadata_blob_from_xml(
+            &deflate_raw(active.as_bytes())?,
+            xml.as_bytes(),
+        )?;
+        let expected = format!("\u{feff}{{1,{owner},1,{{{dimensions},0}}}}");
+        assert_eq!(inflate_raw(&packed.blob)?, expected.as_bytes());
+        let unknown = xml.replace(">Managed<", ">AutomaticAndManaged<");
+        assert!(
+            super::pack_simple_metadata_blob_from_xml(
+                &deflate_raw(active.as_bytes())?,
+                unknown.as_bytes()
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -17262,6 +17297,16 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
             format!("{{{completion_head},2,{completion_shape},{{1,{{0,\"OnDone\"}}}}}}");
         let base_plain = format!(
             "{{5,{{{{1,{style},1,20,20}}}},3,2,{start_item},1,{line_item},3,{completion_item},4}}"
+        );
+        let deeply_wrapped_body = base_plain.replace(
+            &start_item,
+            &format!("{}{start_item}{}", "{".repeat(256), "}".repeat(256)),
+        );
+        assert!(
+            super::validate_native_flowchart(deeply_wrapped_body.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("wrapper depth")
         );
         let grid_only = base_plain.replace(",1,20,20}", ",1,27,20}");
         assert_ne!(base_plain, grid_only);

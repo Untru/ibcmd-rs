@@ -23,6 +23,9 @@ pub const DOCUMENT_JOURNAL_KIND: &str = "DocumentJournal";
 pub const ENUM_KIND: &str = "Enum";
 pub const FILTER_CRITERION_KIND: &str = "FilterCriterion";
 pub const RECALCULATION_KIND: &str = "Recalculation";
+pub const RECALCULATION_ROOT_TAG: &str = "1";
+pub const RECALCULATION_OWNER_TAG: &str = "4";
+pub const RECALCULATION_MSSQL_OWNER_TAIL: &str = "1";
 /// The child collection marker in a native Recalculation descriptor.
 pub const RECALCULATION_DIMENSIONS: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
 pub const HTTP_SERVICE_KIND: &str = "HTTPService";
