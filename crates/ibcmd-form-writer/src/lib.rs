@@ -26555,6 +26555,14 @@ mod tests {
         Ok(())
     }
 
+    // A valid dynamic-list main attribute without external metadata bindings.
+    const ROOT_PATCH_LIST_ATTRIBUTE: &str = concat!(
+        r#"<Attributes><Attribute name="Rows" id="1"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>"#,
+        r#"<MainAttribute>true</MainAttribute><Settings xsi:type="DynamicList">"#,
+        "<ManualQuery>false</ManualQuery><DynamicDataRead>true</DynamicDataRead>",
+        "</Settings></Attribute></Attributes>",
+    );
+
     #[test]
     fn refuses_unclassified_root_bag_entries_on_ordinary_form_patch() -> anyhow::Result<()> {
         use super::RootPatchDefaults;
@@ -26568,7 +26576,7 @@ mod tests {
             for members in [
                 "<UseForFoldersAndItems>Items</UseForFoldersAndItems>",
                 "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite>",
-                "<Attributes><Attribute name=\"Rows\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes>",
+                ROOT_PATCH_LIST_ATTRIBUTE,
             ] {
                 let xml = format!(
                     "{head}{members}<AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
@@ -26643,9 +26651,7 @@ mod tests {
             let tail = "<AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>";
             let catalog =
                 format!("{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems>{tail}");
-            let list = format!(
-                "{head}<Attributes><Attribute name=\"Rows\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes>{tail}"
-            );
+            let list = format!("{head}{ROOT_PATCH_LIST_ATTRIBUTE}{tail}");
             let plain = format!("{head}{tail}");
             super::pack_native_form_body_blob_for_patch(plain.as_bytes(), None, None, None, None)?;
             for xml in [catalog, list] {

@@ -52,6 +52,26 @@ def component(package: dict, checksum: str | None, root_id: str) -> dict:
     return item
 
 
+def add_bundled_zlib(components: list[dict], dependencies: list[dict]) -> None:
+    # Cargo exposes the Rust wrapper but not the native library it builds.
+    # The pinned stock-zlib/static features and ZLIB_NO_VCPKG guarantee that
+    # libz-sys 1.1.20 builds its bundled zlib 1.3.1, not a system library.
+    wrapper_ref = "pkg:cargo/libz-sys@1.1.20"
+    wrappers = [item for item in components if item.get("name") == "libz-sys"]
+    edges = [item for item in dependencies if item.get("ref") == wrapper_ref]
+    if (len(wrappers) != 1 or wrappers[0].get("bom-ref") != wrapper_ref
+            or wrappers[0].get("version") != "1.1.20" or len(edges) != 1):
+        raise SystemExit("expected the locked libz-sys wrapper for bundled zlib 1.3.1")
+    zlib_ref = "pkg:generic/zlib@1.3.1"
+    components.append({
+        "type": "library", "bom-ref": zlib_ref, "name": "zlib", "version": "1.3.1",
+        "purl": zlib_ref, "licenses": [{"expression": "Zlib"}],
+    })
+    components.sort(key=lambda item: (item["name"], item["version"]))
+    edges[0]["dependsOn"] = sorted(set(edges[0]["dependsOn"]) | {zlib_ref})
+    dependencies.append({"ref": zlib_ref, "dependsOn": []})
+
+
 def main() -> None:
     args = arguments()
     manifest = pathlib.Path(args.manifest_path).resolve()
@@ -113,6 +133,7 @@ def main() -> None:
             }
         )
 
+    add_bundled_zlib(components, dependencies)
     root_ref = f"pkg:cargo/{root_package['name']}@{root_package['version']}"
     bom = {
         "bomFormat": "CycloneDX",
