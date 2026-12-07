@@ -132,7 +132,9 @@ fn source_identity(path: &Path, archive: &Archive) -> Result<AuthoredIdentity> {
     })
 }
 
-fn compile_tree(
+/// Shared source/graph compiler for first-install diagnostics and verified
+/// standalone CFE output; neither path infers a main configuration context.
+pub(super) fn compile_tree(
     root: &Path,
     base: Option<&Path>,
     dialect: Version,
@@ -155,6 +157,10 @@ fn compile_tree(
         entries.push((target.key().as_str().to_owned(), payload.into_bytes()));
     }
     Archive::admit_requested(entries, Some(dialect))
+}
+
+pub(super) fn verify_authored_identity(path: &Path, archive: &Archive) -> Result<()> {
+    source_identity(path, archive).map(|_| ())
 }
 
 fn verify_cfe_source(

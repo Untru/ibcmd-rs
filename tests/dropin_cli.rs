@@ -309,6 +309,310 @@ fn config_import_out_refuses_unsafe_external_source_and_context() {
 }
 
 #[test]
+fn config_import_out_builds_local_extensions_on_both_profiles() {
+    use sha2::{Digest, Sha256};
+
+    let scratch = TempDir::new("standalone-cfe-import-out");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (profile, legacy_fixture, modern, option) in [
+        ("8.3.27.2214", "native-8.3.27", false, "--out"),
+        ("8.5.1.1529", "native-8.5.1", true, "-o"),
+    ] {
+        // Two immutable native empty XML trees plus an own-module authored
+        // variant on each dialect. The clean-room module fixture only needs
+        // a maintained Version; its original native files stay unchanged.
+        for rich in [false, true] {
+            let tag = format!("{profile}-{rich}");
+            let source = scratch.path().join(format!("source-{tag}"));
+            let reference = repo
+                .join("tests/fixtures/native-evidence/extension-empty")
+                .join(legacy_fixture);
+            if !rich {
+                fs::create_dir_all(source.join("Languages")).unwrap();
+                fs::copy(
+                    reference.join("Configuration.xml"),
+                    source.join("Configuration.xml"),
+                )
+                .unwrap();
+                fs::copy(
+                    reference.join("Language.xml"),
+                    source.join("Languages/Русский.xml"),
+                )
+                .unwrap();
+            } else {
+                let reference = repo.join(if modern {
+                    "tests/fixtures/external/v85_extension/test_extension"
+                } else {
+                    "tests/fixtures/external/test_extension/expected"
+                });
+                for (relative, mut bytes) in file_export_tree(&reference) {
+                    if relative == Path::new("Configuration.xml") {
+                        let xml = String::from_utf8(bytes).unwrap();
+                        assert!(xml.contains("<Version/>"));
+                        bytes = xml
+                            .replace("<Version/>", "<Version>1.0.0.1</Version>")
+                            .into_bytes();
+                    }
+                    let target = source.join(relative);
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(target, bytes).unwrap();
+                }
+            }
+            let before = file_export_tree(&source);
+            let mut expected = before.clone();
+            expected.remove(Path::new("ConfigDumpInfo.xml"));
+            let output = scratch.path().join(format!("{tag}.cfe"));
+            let rendered = scratch.path().join(format!("rendered-{tag}"));
+            let report = scratch.path().join(format!("report-{tag}.json"));
+            let temp = scratch.path().join(format!("temp-{tag}"));
+            fs::create_dir(&temp).unwrap();
+            fs::write(temp.join("sentinel"), b"unrelated").unwrap();
+            let default = scratch.path().join(format!("absent-default-{tag}"));
+            let context = scratch.path().join(format!("context-{tag}"));
+            fs::create_dir(&context).unwrap();
+            fs::write(context.join("1Cv8.1CD"), b"not an infobase").unwrap();
+            let data = scratch.path().join(format!("absent-data-{tag}"));
+            let argument = if rich {
+                source.join("Configuration.xml")
+            } else {
+                source.clone()
+            };
+            let compile = || {
+                Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                    .args(["infobase", "config", "import", option])
+                    .arg(&output)
+                    .args(["--platform", profile, "--db-path"])
+                    .arg(&context)
+                    .arg("--data")
+                    .arg(&data)
+                    .arg("--temp")
+                    .arg(&temp)
+                    .arg("--report")
+                    .arg(&report)
+                    .arg(&argument)
+                    .env("PATH", "")
+                    .env("TEMP", &default)
+                    .env("TMP", &default)
+                    .env("TMPDIR", &default)
+                    .output()
+                    .unwrap()
+            };
+            let result = compile();
+            assert!(
+                result.status.success(),
+                "{tag}: {}\n{}",
+                text(&result.stdout),
+                text(&result.stderr)
+            );
+            let export = run(&[
+                "cf",
+                "export",
+                output.to_str().unwrap(),
+                rendered.to_str().unwrap(),
+                "--platform",
+                profile,
+            ]);
+            assert!(export.status.success(), "{tag}: {}", text(&export.stderr));
+            assert_eq!(file_export_tree(&rendered), expected, "{tag}");
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            assert_eq!(
+                receipt["source_files"].as_u64(),
+                Some(expected.len() as u64)
+            );
+            assert_eq!(
+                receipt["identical_files"].as_u64(),
+                Some(expected.len() as u64)
+            );
+            assert_eq!(
+                receipt["bytes_written"].as_u64(),
+                Some(fs::metadata(&output).unwrap().len())
+            );
+            let prior = fs::read(&output).unwrap();
+            println!(
+                "{tag}: {} complete source files, {} bytes, Configuration.xml SHA256 {:x}, CFE SHA256 {:x}",
+                expected.len(),
+                expected.values().map(Vec::len).sum::<usize>(),
+                Sha256::digest(&expected[Path::new("Configuration.xml")]),
+                Sha256::digest(&prior),
+            );
+            let prior_report = fs::read(&report).unwrap();
+            assert!(!compile().status.success());
+            assert_eq!(fs::read(&output).unwrap(), prior);
+            assert_eq!(fs::read(&report).unwrap(), prior_report);
+            assert_eq!(file_export_tree(&source), before);
+            assert_eq!(
+                fs::read(context.join("1Cv8.1CD")).unwrap(),
+                b"not an infobase"
+            );
+            assert!(!data.exists() && !default.exists());
+            assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+            assert_eq!(fs::read(temp.join("sentinel")).unwrap(), b"unrelated");
+        }
+    }
+}
+
+#[test]
+fn config_import_out_refuses_unavailable_extension_context_and_invalid_source() {
+    let scratch = TempDir::new("standalone-cfe-refusals");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = repo.join("tests/fixtures/native-evidence/extension-empty/native-8.3.27");
+    let source = scratch.path().join("source");
+    fs::create_dir_all(source.join("Languages")).unwrap();
+    fs::copy(
+        fixture.join("Configuration.xml"),
+        source.join("Configuration.xml"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture.join("Language.xml"),
+        source.join("Languages/Русский.xml"),
+    )
+    .unwrap();
+    let before = file_export_tree(&source);
+    let output = scratch.path().join("out.cfe");
+    let temp = scratch.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    let inside = source.join("inside.cfe");
+    let report_inside = source.join("report.json");
+    let ordinary = repo.join("tests/fixtures/file-infobase/empty-xml-8.3.27");
+    for (destination, argument, flags) in [
+        (&output, &source, vec!["--platform", "8.5.1.1529"]),
+        (&output, &source, vec!["--platform", "8.3.27"]),
+        (&output, &source, vec!["--dbms=MSSQLServer"]),
+        (&output, &source, vec!["--no-verify"]),
+        (
+            &output,
+            &source,
+            vec!["--report", report_inside.to_str().unwrap()],
+        ),
+        (&output, &source, vec!["--temp", source.to_str().unwrap()]),
+        (&inside, &source, vec![]),
+        (&output, &ordinary, vec![]),
+    ] {
+        let mut args = vec![
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            destination.to_str().unwrap(),
+        ];
+        args.extend(flags);
+        args.push(argument.to_str().unwrap());
+        assert!(!run(&args).status.success(), "{args:?}");
+        assert!(!output.exists() && !inside.exists() && !report_inside.exists());
+        assert_eq!(file_export_tree(&source), before);
+    }
+    let build = |argument: &Path, profile: &str| {
+        run(&[
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            output.to_str().unwrap(),
+            "--platform",
+            profile,
+            "--temp",
+            temp.to_str().unwrap(),
+            argument.to_str().unwrap(),
+        ])
+    };
+    // Retain the exact measured unsupported root purpose from both native
+    // fixtures. The compiler must not invent an unknown stored code.
+    let old_mobile = scratch.path().join("mobile-27");
+    let old_reference = repo.join("tests/fixtures/external/extension_roots/values");
+    let result = run(&[
+        "cf",
+        "export",
+        old_reference.join("input.cfe").to_str().unwrap(),
+        old_mobile.to_str().unwrap(),
+        "--platform",
+        "8.3.27.2214",
+    ]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    assert_eq!(
+        fs::read(old_mobile.join("Configuration.xml")).unwrap(),
+        fs::read(old_reference.join("Configuration.xml")).unwrap()
+    );
+    let modern_mobile = repo.join("tests/fixtures/external/v85_extension/roots_values_v85");
+    for (profile, mobile) in [("8.3.27.2214", &old_mobile), ("8.5.1.1529", &modern_mobile)] {
+        let retained = file_export_tree(mobile);
+        let result = build(mobile, profile);
+        assert!(!result.status.success());
+        let error = text(&result.stderr);
+        assert!(
+            error.contains("MobilePlatformApplication") && error.contains("no known stored code"),
+            "{profile}: {error}"
+        );
+        assert!(!output.exists());
+        assert_eq!(file_export_tree(mobile), retained);
+    }
+    let borrowed = repo.join("tests/fixtures/external/v85_extension/adopted_catalog_modules");
+    let before_borrowed = file_export_tree(&borrowed);
+    let result = build(&borrowed, "8.5.1.1529");
+    assert!(!result.status.success());
+    assert!(
+        text(&result.stderr).contains("main-configuration context"),
+        "{}",
+        text(&result.stderr)
+    );
+    assert_eq!(file_export_tree(&borrowed), before_borrowed);
+    assert!(!output.exists());
+    let extra = source.join("unconsumed.bin");
+    fs::write(&extra, b"unrepresented source").unwrap();
+    let augmented = file_export_tree(&source);
+    assert!(!build(&source, "8.3.27.2214").status.success());
+    assert!(!output.exists());
+    assert_eq!(file_export_tree(&source), augmented);
+    fs::remove_file(&extra).unwrap();
+    let root = source.join("Configuration.xml");
+    let original = fs::read(&root).unwrap();
+    let interface = source.join("Ext/CommandInterface.xml");
+    fs::create_dir(interface.parent().unwrap()).unwrap();
+    fs::write(&interface, b"<CommandInterface/>").unwrap();
+    let result = build(&source, "8.3.27.2214");
+    assert!(!result.status.success());
+    assert!(text(&result.stderr).contains("inherited property state"));
+    assert!(!output.exists());
+    fs::remove_file(&interface).unwrap();
+    fs::remove_dir(interface.parent().unwrap()).unwrap();
+    let unmeasured = String::from_utf8(original.clone()).unwrap().replace(
+        "<xr:Property>CommandInterface</xr:Property>",
+        "<xr:Property>ManagedApplicationModule</xr:Property>",
+    );
+    fs::write(&root, unmeasured.as_bytes()).unwrap();
+    let result = build(&source, "8.3.27.2214");
+    assert!(!result.status.success());
+    assert!(text(&result.stderr).contains("inherited property state"));
+    assert!(!output.exists());
+    let versionless = String::from_utf8(original.clone())
+        .unwrap()
+        .replace("<Version>1.0.1.1</Version>", "<Version/>");
+    fs::write(&root, versionless.as_bytes()).unwrap();
+    assert!(!build(&source, "8.3.27.2214").status.success());
+    assert!(!output.exists());
+    fs::write(&root, b"<corrupt").unwrap();
+    assert!(!build(&source, "8.3.27.2214").status.success());
+    assert!(!output.exists());
+    fs::write(&root, &original).unwrap();
+    let refusal = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "import", "--out"])
+        .arg(&output)
+        .arg("--temp")
+        .arg(&temp)
+        .arg(&source)
+        .env("PATH", "")
+        .env("IBCMD_RS_CFE_BUILD_KEEP", "1")
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    assert!(text(&refusal.stderr).contains("research override"));
+    assert!(!output.exists());
+    assert_eq!(file_export_tree(&source), before);
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+}
+
+#[test]
 fn config_import_out_builds_ordinary_cf_without_accessing_context() {
     let scratch = TempDir::new("config-import-out");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
