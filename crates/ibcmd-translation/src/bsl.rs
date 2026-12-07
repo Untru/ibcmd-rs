@@ -17,6 +17,14 @@ pub struct NstrOptions<'a> {
     pub target_languages: &'a [&'a str],
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
+    pub placeholder_policy: NstrPlaceholderPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NstrPlaceholderPolicy {
+    #[default]
+    Validate,
+    LanguageTool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,8 +104,8 @@ pub fn translate_nstr(
     Ok(NstrTranslation { text, findings })
 }
 
-/// Report decisions without producing replacement text. Conflicts and unsafe
-/// placeholder changes remain visible alongside decisions for other calls.
+/// Report decisions without producing replacement text. Conflicts and
+/// placeholder mismatches remain visible alongside decisions for other calls.
 pub fn preview_nstr(
     module: &str,
     projects: &[DictionaryProject],
@@ -139,7 +147,7 @@ fn plan_nstr(
     targets.sort();
     targets.dedup();
     let line_starts = line_starts(module);
-    let tokens = tokenize(module, &line_starts)?;
+    let tokens = tokenize_for_domain(module, &line_starts, Domain::Interface)?;
     let shadows_nstr = tokens.windows(2).any(|pair| {
         matches!((&pair[0].kind, &pair[1].kind),
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
@@ -195,6 +203,13 @@ fn plan_nstr(
                     findings.push(unsupported(line, "NStr has no literal first argument"));
                     continue;
                 };
+                if matches!(&literal.kind, TokenKind::PatchedString) {
+                    findings.push(unsupported(
+                        line,
+                        "NStr literal contains extension directives",
+                    ));
+                    continue;
+                }
                 let TokenKind::String(value) = &literal.kind else {
                     findings.push(unsupported(
                         line,
@@ -269,10 +284,11 @@ fn plan_nstr(
                             let value = normalized_line_breaks(&entry.value);
                             finding.origins.push(entry.into());
                             finding.value = Some(value.as_ref().to_owned());
-                            let placeholder_error = match (&expected, placeholders(&value)) {
+                            let actual = placeholders(&value);
+                            let placeholder_error = match (&expected, &actual) {
                                 (None, _) => Some("malformed source placeholder blocks"),
                                 (_, None) => Some("malformed placeholder in"),
-                                (Some(expected), Some(actual)) if expected != &actual => {
+                                (Some(expected), Some(actual)) if expected != actual => {
                                     Some("changed placeholders in")
                                 }
                                 _ => None,
@@ -283,13 +299,20 @@ fn plan_nstr(
                                     entry.file.display(),
                                     entry.line
                                 );
-                                if apply {
-                                    return Err(at(line, message));
+                                let compatible_mismatch = options.placeholder_policy
+                                    == NstrPlaceholderPolicy::LanguageTool
+                                    && expected.is_some()
+                                    && actual.is_some();
+                                if !compatible_mismatch {
+                                    if apply {
+                                        return Err(at(line, message));
+                                    }
+                                    finding.description = Some(message);
+                                    finding.status = NstrStatus::InvalidTranslation;
+                                    findings.push(finding);
+                                    continue;
                                 }
                                 finding.description = Some(message);
-                                finding.status = NstrStatus::InvalidTranslation;
-                                findings.push(finding);
-                                continue;
                             }
                             if finding.previous.as_deref() == Some(value.as_ref()) {
                                 finding.status = NstrStatus::Unchanged;
@@ -378,15 +401,25 @@ impl Token<'_> {
 pub(crate) enum TokenKind<'a> {
     Identifier(&'a str),
     String(String),
+    PatchedString,
     Punctuation(char),
 }
 
 struct BslString<'a> {
     value: String,
     comments: Vec<(usize, &'a str)>,
+    patched: bool,
 }
 
 pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
+    tokenize_for_domain(module, lines, Domain::Model)
+}
+
+fn tokenize_for_domain<'a>(
+    module: &'a str,
+    lines: &[usize],
+    domain: Domain,
+) -> Result<Vec<Token<'a>>, NstrError> {
     let mut tokens = Vec::new();
     let mut offset = 0;
     while offset < module.len() {
@@ -407,7 +440,18 @@ pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token
                 bsl_string(remaining).map_err(|reason| at(line_at(lines, start), reason))?;
             offset += len;
             string_comments = string.comments;
-            TokenKind::String(string.value)
+            if string.patched {
+                if domain == Domain::Model {
+                    return Err(at(
+                        line_at(lines, start),
+                        "model translation cannot resolve references in patched BSL strings",
+                    ));
+                }
+                // The text of the effective literal depends on extension edits.
+                TokenKind::PatchedString
+            } else {
+                TokenKind::String(string.value)
+            }
         } else if c.is_alphabetic() || c == '_' {
             let length = remaining
                 .char_indices()
@@ -432,6 +476,7 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
     let mut chars = input.char_indices().skip(1).peekable();
     let mut value = String::new();
     let mut comments = Vec::new();
+    let mut patched = false;
     let mut continuation = 0;
     while let Some((offset, c)) = chars.next() {
         match c {
@@ -439,12 +484,22 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
                 chars.next();
                 value.push('"');
             }
-            '"' => return Ok((offset + 1, BslString { value, comments })),
+            '"' => {
+                return Ok((
+                    offset + 1,
+                    BslString {
+                        value,
+                        comments,
+                        patched,
+                    },
+                ));
+            }
             '\r' | '\n' => {
-                let (pipe, has_comment) = bsl_continuation(&mut chars)?;
+                let (pipe, has_comment, has_directive) = bsl_continuation(input, &mut chars)?;
                 if has_comment {
                     comments.push((continuation, &input[offset..pipe]));
                 }
+                patched |= has_directive;
                 continuation += 1;
                 value.push('\n');
             }
@@ -455,9 +510,11 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
 }
 
 fn bsl_continuation(
+    input: &str,
     chars: &mut Peekable<impl Iterator<Item = (usize, char)>>,
-) -> Result<(usize, bool), &'static str> {
+) -> Result<(usize, bool, bool), &'static str> {
     let mut has_comment = false;
+    let mut has_directive = false;
     loop {
         while chars
             .peek()
@@ -466,14 +523,34 @@ fn bsl_continuation(
             chars.next();
         }
         match chars.next() {
-            Some((pipe, '|')) => return Ok((pipe, has_comment)),
+            Some((pipe, '|')) => return Ok((pipe, has_comment, has_directive)),
             Some((_, '/')) if chars.peek().is_some_and(|(_, next)| *next == '/') => {
                 has_comment = true;
+                chars.find(|(_, next)| matches!(next, '\r' | '\n'));
+            }
+            Some((hash, '#')) if is_extension_directive_line(&input[hash + 1..]) => {
+                has_directive = true;
                 chars.find(|(_, next)| matches!(next, '\r' | '\n'));
             }
             _ => return Err("missing continuation in multiline string"),
         }
     }
+}
+
+fn is_extension_directive_line(input: &str) -> bool {
+    let text = input.split(['\r', '\n']).next().expect("first line");
+    let directive = text.split("//").next().expect("directive before comment");
+    matches!(
+        directive.trim().to_lowercase().as_str(),
+        "insert"
+            | "endinsert"
+            | "delete"
+            | "enddelete"
+            | "вставка"
+            | "конецвставки"
+            | "удаление"
+            | "конецудаления"
+    )
 }
 
 fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {

@@ -9,6 +9,7 @@ mod adopted_form_row_pictures;
 pub use adopted_form_row_pictures::project_inherited_form_row_pictures;
 mod form_choice_lists;
 pub use form_choice_lists::project_choice_list_readback;
+mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_commands::{
     project_excluded_table_button_command_names, project_implicit_button_command_names,
@@ -476,10 +477,9 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     ) else {
         return false;
     };
-    documents_equal(
-        &expected.with_root(collapse_column_merges(a)),
-        &actual.with_root(b),
-    )
+    let expected = expected.with_root(collapse_column_merges(a));
+    let actual = actual.with_root(b);
+    documents_equal(&expected, &actual) || spreadsheet_readback::equivalent(&expected, &actual)
 }
 
 #[cfg(test)]
@@ -557,6 +557,104 @@ mod tests {
             ),
         ] {
             assert!(!eq(source.as_bytes(), changed.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn spreadsheet_preserves_effective_cell_formats_after_pool_renumbering() {
+        let input = include_str!("../tests/fixtures/spreadsheet-editor-format.xml");
+        let output = include_str!("../tests/fixtures/spreadsheet-native-format.xml");
+        assert!(super::spreadsheet_source_input_equal(
+            input.as_bytes(),
+            output.as_bytes()
+        ));
+        for (original, changed) in [
+            ("<f>1</f>", "<f>2</f>"),
+            ("<font>0</font>", "<font>1</font>"),
+            ("<border>0</border>", "<border>1</border>"),
+            ("<i>3</i>", "<i>2</i>"),
+            ("<h>1</h>", "<h>2</h>"),
+            ("Example label", "Changed label"),
+            ("<parameter>ExampleParameter", "<parameter>ChangedParameter"),
+            (
+                "<fillType>Parameter</fillType>",
+                "<fillType>Template</fillType>",
+            ),
+        ] {
+            let changed_output = output.replacen(original, changed, 1);
+            assert_ne!(output, changed_output);
+            assert!(
+                !super::spreadsheet_source_input_equal(input.as_bytes(), changed_output.as_bytes()),
+                "{original}"
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_rejects_pool_rewrites_behind_scoped_attributes() {
+        let form = |attributes: &str, widths: [u8; 2]| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><rowsItem{attributes}><row><c><c><f>1</f></c></c></row></rowsItem><format><width>{}</width></format><format><width>{}</width></format></document>",
+                widths[0], widths[1],
+            )
+        };
+        let input = form(" xmlns:unused='urn:example'", [10, 20]);
+        let actual = form("", [20, 10]);
+        assert!(!super::spreadsheet_source_input_equal(
+            input.as_bytes(),
+            actual.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn spreadsheet_rejects_font_pool_rewrites_behind_scoped_attributes() {
+        let form = |format_attributes: &str, reference_attributes: &str, fonts: [&str; 2]| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><font faceName='{}'/><font faceName='{}'/><format{format_attributes}><font{reference_attributes}>0</font></format></document>",
+                fonts[0], fonts[1],
+            )
+        };
+        let attribute = " xmlns:unused='urn:example'";
+        let actual = form("", "", ["B", "A"]);
+        for input in [
+            form(attribute, "", ["A", "B"]),
+            form("", attribute, ["A", "B"]),
+        ] {
+            assert!(!super::spreadsheet_source_input_equal(
+                input.as_bytes(),
+                actual.as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn spreadsheet_checks_every_print_header_and_footer_format_reference() {
+        let input = include_str!("../tests/fixtures/spreadsheet-editor-format.xml");
+        let output = include_str!("../tests/fixtures/spreadsheet-native-format.xml");
+        let equivalent = super::spreadsheet_source_input_equal;
+        for tag in [
+            "leftHeader",
+            "leftFooter",
+            "centerHeader",
+            "centerFooter",
+            "rightHeader",
+            "rightFooter",
+        ] {
+            let with_format = |source: &str, index: usize| {
+                source.replace(
+                    "</document>",
+                    &format!("<{tag}><f>{index}</f></{tag}></document>"),
+                )
+            };
+            let expected = with_format(input, 1);
+            assert!(
+                !equivalent(expected.as_bytes(), with_format(output, 1).as_bytes()),
+                "{tag} points to a different format"
+            );
+            assert!(
+                equivalent(expected.as_bytes(), with_format(output, 2).as_bytes()),
+                "{tag} points to the same format"
+            );
         }
     }
 

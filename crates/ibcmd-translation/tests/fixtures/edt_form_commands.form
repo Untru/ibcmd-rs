@@ -1,0 +1,7 @@
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <formCommands>
+    <name>Show</name>
+    <title><key>en</key><value>Open</value></title>
+    <id>21</id>
+  </formCommands>
+</form:Form>

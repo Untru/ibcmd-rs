@@ -1211,6 +1211,51 @@ fn edt_extension_adoption_matches_designer_fixture_in_both_routes() {
 }
 
 #[test]
+fn adopted_common_module_preserves_multilingual_synonyms() {
+    let fixture = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&fixture, ReaderLimits::default()).unwrap();
+    let path = "src/CommonModules/ProbeModule/ProbeModule.mdo";
+    let module = std::fs::read_to_string(fixture.join(path))
+        .unwrap()
+        .replace(
+            "<objectBelonging>Adopted</objectBelonging>",
+            concat!(
+                "<synonym><key>en</key><value>Example module</value></synonym>",
+                "<synonym><key>ro</key><value>Modul exemplu</value></synonym>",
+                "<synonym><key>ru</key><value>Пример модуля</value></synonym>",
+                "<objectBelonging>Adopted</objectBelonging>",
+            ),
+        )
+        .replace(
+            "<module>Extended</module>",
+            "<module>Extended</module><synonym>Extended</synonym>",
+        );
+    let project = replace_fixture_source(&source, path, module.as_bytes());
+    let converted = edt_to_xml(&project, &options()).unwrap();
+    let output = converted
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/ProbeModule.xml")
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    for (code, text) in [
+        ("en", "Example module"),
+        ("ro", "Modul exemplu"),
+        ("ru", "Пример модуля"),
+    ] {
+        assert!(
+            output.contains(&format!("<v8:lang>{code}</v8:lang>")),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("<v8:content>{text}</v8:content>")),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
     let fixture = extension_adoption_fixture();
     let source = read_xml_source(fixture.join("edt"), ReaderLimits::default()).unwrap();

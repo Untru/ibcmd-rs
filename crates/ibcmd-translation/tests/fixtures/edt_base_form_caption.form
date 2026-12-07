@@ -1,0 +1,7 @@
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items>
+    <name>Field</name>
+    <title><key>en</key><value>Example</value></title>
+    <id>4</id>
+  </items>
+</form:Form>
