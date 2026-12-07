@@ -1793,7 +1793,8 @@ pub struct ExtensionFirstInstallCheckArgs {
     /// Compile these ordinary sources or strictly verify the supplied CFE.
     #[arg(long, required_unless_present = "cfe")]
     pub source_dir: Option<PathBuf>,
-    /// Lookup-only source context for the main configuration.
+    /// Lookup-only main source context, verified against the active metadata
+    /// when an explicit target is also supplied.
     #[arg(long, requires = "source_dir")]
     pub base_source: Option<PathBuf>,
     /// Only observe an explicitly requested File target; no install is made.
@@ -1810,6 +1811,9 @@ pub struct ExtensionFirstInstallCheckArgs {
     pub db_user: Option<String>,
     #[arg(long)]
     pub db_pwd_env: Option<String>,
+    /// Explicit opt-in to trust the MSSQL certificate for this diagnostic.
+    #[arg(long, requires = "db_name")]
+    pub trust_server_certificate: bool,
     /// Explicit proposed registry UUID, not the CFE Configuration identity.
     #[arg(long, requires = "source_dir")]
     pub proposed_registry_id: Option<Uuid>,
