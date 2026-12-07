@@ -286,7 +286,9 @@ pub(super) fn declared_common_form_ids(
     let configuration = descriptor(rows, &root_id)?;
     Ok(root::top_level_objects(&configuration)?
         .into_iter()
-        .filter_map(|(kind, id)| (kind == "CommonForm").then_some(id))
+        .filter_map(|(kind, id)| {
+            (kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND).then_some(id)
+        })
         .collect())
 }
 

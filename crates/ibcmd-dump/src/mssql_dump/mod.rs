@@ -1984,13 +1984,6 @@ impl StorageImageSourceExportReport {
     /// A written module does not prove the form itself was convertible.
     #[doc(hidden)]
     pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
-        self.complete_source_paths_checked(false)
-    }
-
-    fn complete_source_paths_checked(
-        &self,
-        validated_cf_services: bool,
-    ) -> Result<&BTreeSet<PathBuf>> {
         anyhow::ensure!(
             self.storage.failed == 0
                 && self.storage.opaque == 0
@@ -2009,11 +2002,7 @@ impl StorageImageSourceExportReport {
             "extension metadata receipt is scoped, not full"
         );
         receipt.metadata.ensure_complete(true)?;
-        if validated_cf_services {
-            config_check::verify_main_source_assets(&receipt.assets)?;
-        } else {
-            receipt.assets.ensure_complete(true)?;
-        }
+        receipt.assets.ensure_complete(true)?;
         anyhow::ensure!(
             self.files_written == receipt.paths.len()
                 && self
@@ -3627,9 +3616,17 @@ pub fn export_packed_cf_archive_to_source(
     )
 }
 
+/// A complete ordinary archive proof established before source rendering.
+/// Only these validated service rows and declared root forms are exempt from
+/// generic descriptor and subordinate-form discovery respectively.
+struct VerifiedOrdinaryCf {
+    service_rows: BTreeSet<String>,
+    common_forms: BTreeSet<String>,
+}
+
 /// Complete, self-contained ordinary CF source publication. Validate the
 /// actual archive inventory and root/descriptor graph before recognizing the
-/// three non-source service rows. The caller renders into a private payload
+/// non-source service rows. The caller renders into a private payload
 /// and publishes only the returned complete path receipt.
 #[doc(hidden)]
 pub fn export_verified_cf_archive_to_source(
@@ -3666,7 +3663,22 @@ pub fn export_verified_cf_archive_to_source(
             .all(|name| descriptors.contains(name)),
         "ordinary CF contains an unreferenced standalone descriptor row"
     );
-    let common_forms = config_check::declared_common_form_ids(&rows)?;
+    let mut service_rows = [service::ROOT, service::VERSION, service::VERSIONS]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if let Some(deleted) = rows.get(service::DELETED) {
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(deleted)?;
+        anyhow::ensure!(
+            ibcmd_module_blob::parse_deleted_plain(&plain)?.is_empty(),
+            "ordinary CF contains a nonempty deleted service list"
+        );
+        service_rows.insert(service::DELETED.to_owned());
+    }
+    let verified = VerifiedOrdinaryCf {
+        service_rows,
+        common_forms: config_check::declared_common_form_ids(&rows)?,
+    };
     let entries = order
         .into_iter()
         .map(|name| {
@@ -3683,9 +3695,9 @@ pub fn export_verified_cf_archive_to_source(
         false,
         source_version,
         None,
-        Some(&common_forms),
+        Some(&verified),
     )?;
-    let paths = report.complete_source_paths_checked(true)?.clone();
+    let paths = report.complete_source_paths()?.clone();
     Ok((report, paths))
 }
 
@@ -3733,7 +3745,7 @@ fn export_packed_entries_to_source_with_receipt(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
-    verified_common_forms: Option<&BTreeSet<String>>,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -3766,7 +3778,7 @@ fn export_packed_entries_to_source_with_receipt(
         source_version,
         foreign,
         true,
-        verified_common_forms,
+        verified_cf,
     )
 }
 
@@ -3784,7 +3796,7 @@ fn export_direct_storage_rows_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
-    verified_common_forms: Option<&BTreeSet<String>>,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
     prepare_output_dir(output_dir, overwrite)?;
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
@@ -3820,7 +3832,7 @@ fn export_direct_storage_rows_to_source(
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
         foreign,
-        verified_common_forms,
+        verified_cf,
     )?;
     let successful = dumped
         .rows
@@ -3849,12 +3861,7 @@ fn export_direct_storage_rows_to_source(
         // Only the verified ordinary CF path has independently proved these
         // complete non-source service rows. An invalid or unknown row keeps
         // the normal writer's opaque/refusal classification.
-        use ibcmd_restructure::service_cache::configuration_rows as service;
-        if verified_common_forms.is_some()
-            && matches!(
-                record.logical_name.as_str(),
-                service::ROOT | service::VERSION | service::VERSIONS
-            )
+        if verified_cf.is_some_and(|verified| verified.service_rows.contains(&record.logical_name))
         {
             entries.push(StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -4324,7 +4331,7 @@ fn dump_table_rows_with_options_mode(
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
     foreign: Option<&ForeignReferences>,
-    verified_common_forms: Option<&BTreeSet<String>>,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<DumpedTable> {
     let table_dir = output_dir.join(table);
     if write_binary_rows {
@@ -4359,7 +4366,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let metadata_audit = if extract_metadata_xml
+    let mut metadata_audit = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -4368,6 +4375,14 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataTextRowsAudit::default()
     };
+    if let Some(verified) = verified_cf {
+        // These service rows are completely validated, not unrecognized
+        // metadata or assets. Keep every other discovery miss for the
+        // ordinary strict full-source completeness proof.
+        metadata_audit
+            .misses
+            .retain(|name, _| !verified.service_rows.contains(name));
+    }
     let metadata_texts = &metadata_audit.rows;
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
         validate_interface_descriptors(metadata_texts)?;
@@ -4719,13 +4734,15 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(metadata_texts, verified_common_forms);
+    let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
+        metadata_texts,
+        verified_cf.map(|verified| &verified.common_forms),
+    );
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let source_asset_discovery_misses = source_asset_discovery_misses(
+    let mut source_asset_discovery_misses = source_asset_discovery_misses(
         metadata_texts,
         &file_names_owned.iter().map(String::as_str).collect(),
         &rows_by_file_name,
@@ -4738,6 +4755,9 @@ fn dump_table_rows_with_options_mode(
         &form_refs,
         &template_refs,
     );
+    if let Some(verified) = verified_cf {
+        source_asset_discovery_misses.retain(|name, _| !verified.service_rows.contains(name));
+    }
     let standalone_refs = if needs_standalone_refs
         && source_assets
             .values()
@@ -4869,8 +4889,8 @@ fn dump_table_rows_with_options_mode(
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
-    let capture_source_receipt = generate_config_dump_info
-        && (verified_common_forms.is_some() || extension::active().is_some());
+    let capture_source_receipt =
+        generate_config_dump_info && (verified_cf.is_some() || extension::active().is_some());
     let output = OutputWriter::inline().with_existing_folder(output_dir);
     let output = if capture_source_receipt {
         output.recording_written()

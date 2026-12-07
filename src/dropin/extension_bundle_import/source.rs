@@ -238,8 +238,11 @@ impl SourceArchive {
         &mut self,
         requested: Option<Version>,
     ) -> Result<Archive> {
-        let archive =
-            self.decode_packed_profile(StorageProfileId::parse("storage:cfe-bundle-stage")?, 0)?;
+        let archive = self.decode_packed_profile(
+            StorageProfileId::parse("storage:cfe-bundle-stage")?,
+            0,
+            SourceOperationPolicy::Source,
+        )?;
         ensure!(
             crate::extension::is_extension(&archive),
             "source is not an extension CFE"
@@ -255,6 +258,7 @@ impl SourceArchive {
         &mut self,
         profile: StorageProfileId,
         budget_floor: u64,
+        policy: SourceOperationPolicy,
     ) -> Result<ibcmd_cf::archive::PackedCfArchive> {
         // Decode a bound byte snapshot; an input writer cannot supply a
         // transient different archive and restore the original preimage later.
@@ -270,6 +274,14 @@ impl SourceArchive {
             if count == 0 {
                 break;
             }
+            let completed = bytes
+                .len()
+                .checked_add(count)
+                .context("source archive length overflow")?;
+            ensure!(
+                u64::try_from(completed)? <= self.len,
+                "source archive grew after preflight"
+            );
             bytes.try_reserve(count)?;
             bytes.extend_from_slice(&block[..count]);
             hasher.update(&block[..count]);
@@ -283,7 +295,7 @@ impl SourceArchive {
             std::io::Cursor::new(bytes),
             ResourceLimits::for_input_bytes(self.len.max(budget_floor)),
             profile,
-            SourceOperationPolicy::Source,
+            policy,
             &mut || {
                 crate::cancel::check()
                     .map_err(|error| StorageBuildError::Interrupted(error.to_string()))

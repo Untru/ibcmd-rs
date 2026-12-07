@@ -5,6 +5,7 @@ use super::{EXPORT, OutputReport, parse::FileExportRequest};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use anyhow::ensure;
 use ibcmd_core::artifact::StorageProfileId;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use std::path::Path;
 
 pub(super) fn run(request: FileExportRequest) -> i32 {
@@ -35,6 +36,7 @@ pub(super) fn run(request: FileExportRequest) -> i32 {
             let archive = source.decode_packed_profile(
                 StorageProfileId::parse("storage:cf-cli")?,
                 crate::commands::cf::memory_budget_override().map_err(anyhow::Error::msg)?,
+                SourceOperationPolicy::Bounded,
             )?;
             ensure!(
                 !crate::extension::is_extension(&archive)
