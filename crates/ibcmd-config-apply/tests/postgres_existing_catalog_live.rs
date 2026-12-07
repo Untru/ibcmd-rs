@@ -530,7 +530,16 @@ struct Receipt {
 }
 
 fn receipt(client: &PgClient, model: &PhysicalTable) -> Result<Receipt> {
-    let table = format!("public.{}", Renderer::new(63)?.identifier(&model.name)?);
+    receipt_at(client, "public", model)
+}
+
+fn receipt_at(client: &PgClient, schema: &str, model: &PhysicalTable) -> Result<Receipt> {
+    let renderer = Renderer::new(63)?;
+    let table = format!(
+        "{}.{}",
+        renderer.identifier(schema)?,
+        renderer.identifier(&model.name)?
+    );
     let relation = client.query_scalar("SELECT json_build_object('oid',c.oid::bigint,'filenode',pg_relation_filenode(c.oid)::bigint,'rowtype',c.reltype::bigint,'arraytype',t.typarray::bigint,'indexes',(SELECT json_agg(json_build_object('oid',ic.oid::bigint,'type',ic.reltype::bigint,'name',ic.relname,'primary',i.indisprimary,'definition',pg_get_indexdef(ic.oid)) ORDER BY ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),'columns',(SELECT json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'notnull',a.attnotnull) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped))::text FROM pg_class c JOIN pg_type t ON t.oid=c.reltype WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&table)])?;
     let Some(SqlValue::Text(relation)) = relation else {
         bail!("missing live Catalog relation identity")
@@ -612,6 +621,300 @@ fn verify_rebuilt(before: &Receipt, after: &Receipt, added: &str) -> Result<()> 
                 .eq(old_columns.iter())
     );
     Ok(())
+}
+
+fn source_with_module(
+    original: &Path,
+    target: &Path,
+    modern: bool,
+    changed: bool,
+) -> Result<String> {
+    fs::create_dir(target)?;
+    for path in roster(original)?.into_keys() {
+        if path == Path::new("ConfigDumpInfo.xml") {
+            continue;
+        }
+        let output = target.join(&path);
+        fs::create_dir_all(output.parent().context("generated source parent")?)?;
+        let mut bytes = fs::read(original.join(&path))?;
+        if path == Path::new("Configuration.xml") {
+            let text = String::from_utf8(bytes)?;
+            ensure!(
+                text.matches("<Catalog>AAFirst</Catalog>").count() == 1,
+                "unexpected clean-room Catalog roster"
+            );
+            bytes=text.replace("<Catalog>AAFirst</Catalog>","<CommonModule>ФайловаяБазаПроверка</CommonModule>\r\n\t\t\t<Catalog>AAFirst</Catalog>").into_bytes();
+        }
+        fs::write(output, bytes)?;
+    }
+    let relative = Path::new("CommonModules/ФайловаяБазаПроверка.xml");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/tiny-source");
+    let mut descriptor = fs::read_to_string(fixtures.join(relative))?;
+    if !modern {
+        descriptor = descriptor
+            .replace("version=\"2.21\"", "version=\"2.20\"")
+            .replace(
+                " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                "",
+            );
+    }
+    let metadata = MetadataXml::parse(descriptor.as_bytes())?;
+    let module = metadata
+        .object()?
+        .attr("uuid")
+        .context("module UUID")?
+        .to_owned();
+    let output = target.join(relative);
+    fs::create_dir_all(output.parent().context("module descriptor parent")?)?;
+    fs::write(output, descriptor)?;
+    let body = Path::new("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
+    let mut bytes = fs::read(fixtures.join(body))?;
+    if changed {
+        bytes.extend_from_slice(b"\r\n// later ordinary module body\r\n");
+    }
+    let output = target.join(body);
+    fs::create_dir_all(output.parent().context("module body parent")?)?;
+    fs::write(output, bytes)?;
+    Ok(module)
+}
+
+/// A resident generation binds the entire main metadata postimage, not just
+/// the rebuilt heap. Subsequent ordinary body publication must fail closed
+/// until the operator restores/cancels the stage and resolves that lease.
+#[test]
+#[ignore = "requires exact CLI, compact witnesses and explicitly authorized disposable numeric loopback PostgreSQL"]
+fn resident_lease_refuses_later_module_and_unbound_marker() -> Result<()> {
+    let (platform, modern) = match std::env::var("IBCMD_RS_PG_TEST_PROFILE")?.as_str() {
+        "83" => ("8.3.27.2214", false),
+        "85" => ("8.5.1.1529", true),
+        _ => bail!("exact measured profile required"),
+    };
+    let exe = PathBuf::from(std::env::var("IBCMD_RS_PG_TEST_EXE")?);
+    let old = PathBuf::from(std::env::var("IBCMD_RS_PG_TEST_INITIAL")?);
+    let new = PathBuf::from(std::env::var("IBCMD_RS_PG_TEST_ADDITION")?);
+    ensure!(exe.is_absolute() && fs::symlink_metadata(&exe)?.is_file());
+    let sha = format!("{:x}", Sha256::digest(fs::read(&exe)?));
+    ensure!(sha.eq_ignore_ascii_case(&std::env::var("IBCMD_RS_PG_TEST_EXE_SHA256")?));
+    require_witnesses(&old, &new, platform)?;
+    let (other_uuid, affected_uuid, _) = catalog_uuids(&old, &new)?;
+    let server = std::env::var("IBCMD_RS_PG_TEST_SERVER")?;
+    let user = std::env::var("IBCMD_RS_PG_TEST_USER")?;
+    let password = std::env::var("IBCMD_RS_PG_TEST_PASSWORD")?;
+    let target = PgTarget::new(&server, "postgres", Some(&user), Some(&password))?;
+    ensure!(
+        target
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    );
+    let admin = PgClient::new(target.clone());
+    let database = format!("ibcmd_817_lease_{}", Uuid::new_v4().simple());
+    let scratch = std::env::temp_dir().join(&database);
+    directory(scratch.parent().context("owned scratch parent")?)?;
+    ensure!(
+        !scratch.exists()
+            && scalar(
+                &admin,
+                "SELECT count(*) FROM pg_database WHERE datname::text=$1",
+                &[SqlParam::Text(&database)]
+            )? == 0
+    );
+    fs::create_dir(&scratch)?;
+    let mut fixture = Fixture {
+        admin: &admin,
+        database: database.clone(),
+        scratch,
+        oid: None,
+        cleaned: false,
+    };
+    let runner = Runner {
+        exe: &exe,
+        target: &target,
+        platform,
+        password: &password,
+    };
+    let result = (|| -> Result<()> {
+        let initial_source = fixture.scratch.join("initial-module");
+        let structural_source = fixture.scratch.join("structural-module");
+        let body_source = fixture.scratch.join("later-module");
+        let module = source_with_module(&old, &initial_source, modern, false)?;
+        ensure!(source_with_module(&new, &structural_source, modern, false)? == module);
+        ensure!(source_with_module(&new, &body_source, modern, true)? == module);
+        fs::write(fixture.scratch.join("settings.json"), "{}")?;
+        fs::create_dir(fixture.scratch.join("data"))?;
+        runner.cli(&fixture, &["infobase", "create", "--create-database"], None)?;
+        fixture.oid = fixture.current_oid()?;
+        ensure!(fixture.oid.is_some());
+        runner.cli(
+            &fixture,
+            &["infobase", "config", "import"],
+            Some(&initial_source),
+        )?;
+        let apply = [
+            "infobase",
+            "config",
+            "apply",
+            "--dynamic=disable",
+            "--session-terminate=disable",
+        ];
+        runner.cli(&fixture, &apply, None)?;
+        let client = PgClient::new(PgTarget {
+            database,
+            ..target.clone()
+        });
+        let applied = client.with_session(read)?;
+        let initial_names = names(&applied)?;
+        let number = initial_names
+            .number_of(&affected_uuid, "Reference")
+            .context("affected Catalog")?;
+        let other = only_model(
+            &applied,
+            initial_names
+                .number_of(&other_uuid, "Reference")
+                .context("unrelated Catalog")?,
+        )?;
+        let affected = only_model(&applied, number)?;
+        seed(&client, &affected)?;
+        seed(&client, &other)?;
+        let original = receipt(&client, &affected)?;
+        let unrelated = receipt(&client, &other)?;
+        runner.cli(
+            &fixture,
+            &["infobase", "config", "import"],
+            Some(&structural_source),
+        )?;
+        let staged = client.with_session(read)?;
+        let root = fixture.scratch.join("data").join("config-apply-recovery");
+        let prior = artifact_dirs(&root)?;
+        runner.cli(&fixture, &apply, None)?;
+        let artifact = single_artifact(&root, &prior)?;
+        let retained: Value =
+            serde_json::from_slice(&fs::read(artifact.join("populated-postimage.json"))?)?;
+        let schema = retained["namespace"]["metadata"]["name"]
+            .as_str()
+            .context("retained namespace identity")?;
+        let suffix = schema
+            .strip_prefix("ibcmd_recovery_")
+            .context("resident namespace name")?;
+        ensure!(suffix.len() == 32 && Uuid::parse_str(suffix)?.simple().to_string() == suffix);
+        let schema_sql = Renderer::new(63)?.identifier(schema)?;
+        let committed = client.with_session(read)?;
+        let rebuilt_model = only_model(&committed, number)?;
+        let rebuilt = receipt(&client, &rebuilt_model)?;
+        let retained_receipt = receipt_at(&client, schema, &affected)?;
+        let artifact_roster = roster(&root)?;
+        runner.cli(
+            &fixture,
+            &["infobase", "config", "import"],
+            Some(&body_source),
+        )?;
+        let body_stage = client.with_session(read)?;
+        ensure!(body_stage.active == committed.active && !body_stage.staged.is_empty());
+        ensure!(
+            body_stage
+                .staged
+                .iter()
+                .filter(|row| Uuid::parse_str(&row.name).is_ok())
+                .all(|row| body_stage.active.iter().any(|active| active
+                    .name
+                    .eq_ignore_ascii_case(&row.name)
+                    && active.part == row.part
+                    && active.bytes == row.bytes
+                    && active.attributes == row.attributes)),
+            "not a body-only stage"
+        );
+        let body_prefix = format!("{module}.");
+        ensure!(
+            body_stage.staged.iter().any(|row| row
+                .name
+                .to_ascii_lowercase()
+                .starts_with(&body_prefix)
+                && body_stage.active.iter().any(|active| active
+                    .name
+                    .eq_ignore_ascii_case(&row.name)
+                    && active.part == row.part
+                    && active.bytes != row.bytes)),
+            "actual module payload did not change"
+        );
+        let applied = runner.cli(&fixture, &apply, None);
+        if applied.is_ok() {
+            ensure!(
+                client.with_session(read)? != body_stage,
+                "unexpected body apply success without publication"
+            );
+            bail!("unresolved resident lease allowed later body metadata publication");
+        }
+        let error = applied.expect_err("later ordinary body apply must refuse");
+        ensure!(
+            format!("{error:#}").contains("retained PostgreSQL generation"),
+            "wrong resident refusal: {error:#}"
+        );
+        let require_unchanged = || -> Result<()> {
+            ensure!(
+                client.with_session(read)? == body_stage
+                    && receipt(&client, &rebuilt_model)? == rebuilt
+                    && receipt(&client, &other)? == unrelated
+                    && receipt_at(&client, schema, &affected)? == retained_receipt
+                    && roster(&root)? == artifact_roster,
+                "lease refusal changed metadata or public/retained artifact state"
+            );
+            Ok(())
+        };
+        require_unchanged()?;
+        // Corrupt only this disposable own namespace marker; the generated
+        // name must prevent destructive metadata publication, not grant any
+        // ownership. Restore the exact previous marker after the refusal.
+        let comment = client.query_scalar(
+            "SELECT obj_description(oid,'pg_namespace') FROM pg_namespace WHERE nspname::text=$1",
+            &[SqlParam::Text(schema)],
+        )?;
+        let Some(SqlValue::Text(comment)) = comment else {
+            bail!("missing original resident marker")
+        };
+        ensure!(comment.starts_with("ibcmd-postgres-retained-generation-v1:"));
+        exact_command(
+            &client,
+            &format!("COMMENT ON SCHEMA {schema_sql} IS NULL"),
+            "COMMENT",
+        )?;
+        let error = runner
+            .cli(&fixture, &apply, None)
+            .expect_err("unbound generated namespace must refuse");
+        ensure!(
+            format!("{error:#}").contains("unclassified retained PostgreSQL namespace"),
+            "wrong missing-marker refusal: {error:#}"
+        );
+        require_unchanged()?;
+        exact_command(
+            &client,
+            &format!(
+                "COMMENT ON SCHEMA {schema_sql} IS '{}'",
+                comment.replace('\'', "''")
+            ),
+            "COMMENT",
+        )?;
+        runner.cli(&fixture, &["infobase", "config", "reset"], None)?;
+        ensure!(
+            client.with_session(read)? == committed && receipt(&client, &rebuilt_model)? == rebuilt
+        );
+        runner.resident(&fixture, "postgres-config-recover", &artifact)?;
+        ensure!(
+            client.with_session(read)? == staged
+                && receipt(&client, &affected)? == original
+                && receipt(&client, &other)? == unrelated
+                && roster(&root)? == artifact_roster,
+            "lease became stranded after valid stage reset"
+        );
+        println!(
+            "{platform}: later real module and missing retained marker both refused; reset and exact recovery preserved original heap"
+        );
+        Ok(())
+    })();
+    fixture.cleanup()?;
+    require_witnesses(&old, &new, platform)?;
+    ensure!(format!("{:x}", Sha256::digest(fs::read(&exe)?)) == sha);
+    result
 }
 
 #[test]
