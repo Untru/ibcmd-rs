@@ -69,7 +69,7 @@ impl Timestamp {
         Some(Timestamp(out))
     }
 
-    /// The current UTC time, as the platform stamps rows it writes.
+    /// The current UTC time for callers that use a UTC storage convention.
     pub fn now_utc() -> Self {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -87,6 +87,11 @@ impl Timestamp {
             (rem % 60) as u32,
         )
         .unwrap_or(Timestamp([0; 7]))
+    }
+
+    /// The native File configuration-apply wall clock.
+    pub fn now_local() -> crate::Result<Self> {
+        crate::local_clock::now()
     }
 
     pub fn digits(&self) -> String {

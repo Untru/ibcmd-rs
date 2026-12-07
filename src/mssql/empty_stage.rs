@@ -633,6 +633,7 @@ pub(crate) struct EmptyStage {
     /// Every file of the tree, as the stage walked it: what the guard compares
     /// with the export without walking the tree again.
     pub tree_files: Vec<PathBuf>,
+    pub projected_forms: crate::extension::inherited_form_body::ProjectedForms,
 }
 
 impl EmptyStage {
@@ -679,13 +680,14 @@ pub(crate) fn prepare_empty_objects_with_base(
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {
-    prepare_empty_stage_with_base(root, version, None)
+    prepare_empty_stage_with_base(root, version, None, None)
 }
 
 pub(crate) fn prepare_empty_stage_with_base(
     root: &Path,
     version: Option<&str>,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
@@ -693,15 +695,29 @@ pub(crate) fn prepare_empty_stage_with_base(
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
-    let files = read_descriptor_xmls(&paths)?;
+    let mut files = read_descriptor_xmls(&paths)?;
+    if let Some(overrides) = overrides {
+        for (path, bytes) in &mut files {
+            if let Some(completed) = overrides.get(path) {
+                *bytes = completed.clone();
+            }
+        }
+    }
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
     if let Some(base) = base {
         if !context.extension {
             bail!("a main-configuration reference context is only for extensions");
         }
         crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+        projected_forms =
+            crate::extension::inherited_form_body::prepare(&files, base, &context.version)?;
+        context
+            .descriptors
+            .source
+            .add_preloaded_inputs(&projected_forms);
     }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
@@ -732,6 +748,7 @@ pub(crate) fn prepare_empty_stage_with_base(
         stubs,
         service,
         tree_files: walked.files,
+        projected_forms,
     })
 }
 
@@ -1764,6 +1781,11 @@ fn stage_base_free(
             blob: &row.blob,
         })
         .collect::<Vec<_>>();
+    let expected_stage = if args.script_only {
+        None
+    } else {
+        Some(super::base_free_stage_identity(&bulk)?)
+    };
     let (rows_path, prepare_path, apply_path) =
         bulk_stage_paths(args.script_output.as_ref(), &args.database);
     if let Some(parent) = rows_path.parent() {
@@ -1893,6 +1915,7 @@ fn stage_base_free(
         before,
         after,
         versions_blob: versions,
+        expected_stage,
         version_replacements: Vec::new(),
         verification,
         overrides: None,

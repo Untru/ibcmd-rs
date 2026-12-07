@@ -266,7 +266,96 @@ pub fn generate_container_configinfo_manifest(
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
 
+    let bytes = write_manifest(identity, &entries)?;
+    if bytes.len() > MAX_CONFIGINFO_BYTES {
+        return Err(ExtensionStageError::LimitExceeded(format!(
+            "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
+            bytes.len()
+        )));
+    }
+    validate_configinfo_manifest(&bytes)?;
+    Ok(bytes)
+}
+
+/// Complete Source manifest writer for a new stage of an existing measured
+/// extension. The caller owns the captured manifest identity and must prove
+/// the full graph and safety of the proposed transition, and supplies the
+/// storage schema's content-name admission for normalized keys. This is not the old
+/// standalone compatibility or SQL script path.
+pub fn generate_source_configinfo_manifest(
+    identity: &ConfigInfoIdentity,
+    rows: &[ExtensionStageRow],
+    source_content_name: impl Fn(&str) -> bool,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<u8>, ExtensionStageError> {
+    if !READABLE_CONFIGINFO_STORAGE_FORMATS_85.contains(&identity.storage_format)
+        || identity.configuration_id.is_nil()
+    {
+        return Err(ExtensionStageError::InvalidConfigInfo(
+            "unclassified Source extension profile or identity".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(rows.len()).map_err(|error| {
+        ExtensionStageError::Io(format!("cannot allocate manifest entries: {error}"))
+    })?;
+    for row in rows {
+        check().map_err(ExtensionStageError::Io)?;
+        validate_logical_name(&row.logical_name)?;
+        let key = row.logical_name.trim_end_matches(' ').to_lowercase();
+        if row.attributes != 0
+            || row.part_no != 0
+            || row.logical_name.trim_end_matches(' ') != row.logical_name
+            || !source_content_name(&key)
+            || !seen.insert(key)
+        {
+            return Err(ExtensionStageError::InvalidRow(
+                "unclassified or ambiguous Source extension content row".into(),
+            ));
+        }
+        let mut digest = Sha1::new();
+        for chunk in row.binary_data.chunks(8192) {
+            check().map_err(ExtensionStageError::Io)?;
+            digest.update(chunk);
+        }
+        entries.push(ConfigInfoEntry {
+            logical_name: row.logical_name.clone(),
+            packed_sha1: digest.finalize().into(),
+        });
+    }
+    entries.sort_by(|a, b| a.logical_name.cmp(&b.logical_name));
+    let bytes = write_manifest(identity, &entries)?;
+    let actual = validate_source_configinfo_manifest(&bytes, check)?;
+    if &actual.identity != identity || actual.entries != entries {
+        return Err(ExtensionStageError::InvalidConfigInfo(
+            "generated Source manifest differs from its complete mapping".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_manifest(
+    identity: &ConfigInfoIdentity,
+    entries: &[ConfigInfoEntry],
+) -> Result<Vec<u8>, ExtensionStageError> {
     let mut text = String::new();
+    let capacity = identity
+        .descriptor
+        .len()
+        .checked_mul(2)
+        .and_then(|n| {
+            entries
+                .iter()
+                .try_fold(n.checked_add(256)?, |total, entry| {
+                    total.checked_add(entry.logical_name.len().checked_mul(2)?.checked_add(64)?)
+                })
+        })
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo("manifest output size overflow".into())
+        })?;
+    text.try_reserve_exact(capacity)
+        .map_err(|error| ExtensionStageError::Io(format!("cannot allocate manifest: {error}")))?;
     text.push('\u{feff}');
     write!(
         text,
@@ -277,7 +366,7 @@ pub fn generate_container_configinfo_manifest(
         entries.len()
     )
     .expect("writing to String cannot fail");
-    for entry in &entries {
+    for entry in entries {
         write!(
             text,
             ",\"{}\",{}",
@@ -287,37 +376,46 @@ pub fn generate_container_configinfo_manifest(
         .expect("writing to String cannot fail");
     }
     text.push('}');
-    if text.len() > MAX_CONFIGINFO_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
-            text.len()
-        )));
-    }
-    let bytes = text.into_bytes();
-    // Keep generation and validation coupled so malformed future formatting
-    // changes fail before any SQL can be produced.
-    validate_configinfo_manifest(&bytes)?;
-    Ok(bytes)
+    Ok(text.into_bytes())
 }
 
 /// Parses and validates the evidenced three-record 8.3.27 configinfo shape.
 pub fn validate_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, validate_readable_storage_format)
+    validate_manifest_with_format_gate(
+        bytes,
+        validate_readable_storage_format,
+        true,
+        &mut || Ok(()),
+    )
+}
+
+/// Complete read-only Source manifest admission. The bounded stage and
+/// compatibility entry points retain their existing limits and format gates.
+pub fn validate_source_configinfo_manifest(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest_with_format_gate(bytes, validate_readable_storage_format, false, check)
 }
 
 /// Read a persisted CAS graph without admitting its format for staging, activation or CFE generation.
 pub fn validate_read_only_sql_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, |storage_format| {
-        if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) {
-            Ok(())
-        } else {
-            validate_readable_storage_format(storage_format)
-        }
-    })
+    validate_manifest_with_format_gate(
+        bytes,
+        |storage_format| {
+            if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) {
+                Ok(())
+            } else {
+                validate_readable_storage_format(storage_format)
+            }
+        },
+        true,
+        &mut || Ok(()),
+    )
 }
 
 /// Validates a standalone CFE's manifest, including evidenced older container
@@ -327,20 +425,28 @@ pub fn validate_read_only_sql_configinfo_manifest(
 pub fn validate_container_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, |storage_format| {
-        if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) {
-            Ok(())
-        } else {
-            validate_readable_storage_format(storage_format)
-        }
-    })
+    validate_manifest_with_format_gate(
+        bytes,
+        |storage_format| {
+            if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) {
+                Ok(())
+            } else {
+                validate_readable_storage_format(storage_format)
+            }
+        },
+        true,
+        &mut || Ok(()),
+    )
 }
 
 fn validate_manifest_with_format_gate(
     bytes: &[u8],
     validate_format: impl FnOnce(u32) -> Result<(), ExtensionStageError>,
+    bounded: bool,
+    check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    if bytes.len() > MAX_CONFIGINFO_BYTES {
+    check().map_err(ExtensionStageError::Io)?;
+    if bounded && bytes.len() > MAX_CONFIGINFO_BYTES {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
             bytes.len()
@@ -349,7 +455,7 @@ fn validate_manifest_with_format_gate(
     let text = std::str::from_utf8(bytes).map_err(|error| {
         ExtensionStageError::InvalidConfigInfo(format!("manifest is not UTF-8: {error}"))
     })?;
-    let records = split_top_level_records(text.trim_start_matches('\u{feff}'))?;
+    let records = split_top_level_records(text.trim_start_matches('\u{feff}'), check)?;
     if records.len() != 3 {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "expected three top-level records, got {}",
@@ -357,19 +463,19 @@ fn validate_manifest_with_format_gate(
         )));
     }
 
-    let header = split_braced_fields(records[0])?;
+    let header = split_braced_fields(records[0], check)?;
     if header.len() != 2 || header[0].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "header must be `{0,{216,0,{80321,0}}}`".to_owned(),
         ));
     }
-    let header_body = split_braced_fields(header[1])?;
+    let header_body = split_braced_fields(header[1], check)?;
     if header_body.len() != 3 || header_body[0].trim() != "216" || header_body[1].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "unsupported configinfo header".to_owned(),
         ));
     }
-    let format = split_braced_fields(header_body[2])?;
+    let format = split_braced_fields(header_body[2], check)?;
     if format.len() != 2 || format[1].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "invalid storage-format record".to_owned(),
@@ -380,7 +486,7 @@ fn validate_manifest_with_format_gate(
     })?;
     validate_format(storage_format)?;
 
-    let identity = split_braced_fields(records[1])?;
+    let identity = split_braced_fields(records[1], check)?;
     if identity.len() != 3 || identity[0].trim() != "2" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "invalid configuration identity record".to_owned(),
@@ -394,33 +500,47 @@ fn validate_manifest_with_format_gate(
         .filter(|byte| !byte.is_ascii_whitespace())
         .count();
     let maximum_descriptor_base64 = MAX_CONFIGINFO_DESCRIPTOR_BYTES.div_ceil(3) * 4;
-    if descriptor_encoded_len > maximum_descriptor_base64 {
+    if bounded && descriptor_encoded_len > maximum_descriptor_base64 {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo descriptor base64 has {descriptor_encoded_len} characters; maximum is {maximum_descriptor_base64}"
         )));
     }
-    let descriptor = decode_base64_mime(identity[2]).ok_or_else(|| {
+    let descriptor = decode_manifest_base64(identity[2], bounded, check)?.ok_or_else(|| {
         ExtensionStageError::InvalidConfigInfo("identity descriptor is not base64".to_owned())
     })?;
-    validate_descriptor(&descriptor)?;
+    if bounded {
+        validate_descriptor(&descriptor)?;
+    }
 
-    let mapping = split_braced_fields(records[2])?;
+    let mapping = split_braced_fields(records[2], check)?;
     let count = parse_count(mapping.first().copied().unwrap_or_default())?;
-    if count > MAX_STORAGE_ENTRIES {
+    if bounded && count > MAX_STORAGE_ENTRIES {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo declares {count} rows; maximum is {MAX_STORAGE_ENTRIES}"
         )));
     }
-    if mapping.len() != count.saturating_mul(2).saturating_add(1) {
+    let expected_fields = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo(
+                "mapping count overflows addressable input".into(),
+            )
+        })?;
+    if mapping.len() != expected_fields {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "configinfo declares {count} rows but has {} mapping fields",
             mapping.len()
         )));
     }
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|error| {
+        ExtensionStageError::Io(format!("cannot allocate manifest entries: {error}"))
+    })?;
     let mut previous: Option<&str> = None;
     for index in 0..count {
-        let logical_name = parse_quoted(mapping[index * 2 + 1]).ok_or_else(|| {
+        check().map_err(ExtensionStageError::Io)?;
+        let logical_name = parse_quoted(mapping[index * 2 + 1], check)?.ok_or_else(|| {
             ExtensionStageError::InvalidConfigInfo(format!(
                 "mapping entry {index} has an invalid logical name"
             ))
@@ -431,11 +551,12 @@ fn validate_manifest_with_format_gate(
                 "mapping logical names must be unique and sorted".to_owned(),
             ));
         }
-        let digest = decode_base64_mime(mapping[index * 2 + 2]).ok_or_else(|| {
-            ExtensionStageError::InvalidConfigInfo(format!(
-                "mapping entry {index} digest is not base64"
-            ))
-        })?;
+        let digest =
+            decode_manifest_base64(mapping[index * 2 + 2], bounded, check)?.ok_or_else(|| {
+                ExtensionStageError::InvalidConfigInfo(format!(
+                    "mapping entry {index} digest is not base64"
+                ))
+            })?;
         let packed_sha1: [u8; 20] = digest.try_into().map_err(|digest: Vec<u8>| {
             ExtensionStageError::InvalidConfigInfo(format!(
                 "mapping entry {index} digest has {} bytes instead of 20",
@@ -1031,12 +1152,21 @@ impl Drop for TempSqlScript {
     }
 }
 
-fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
+fn split_top_level_records<'a>(
+    value: &'a str,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<&'a str>, ExtensionStageError> {
     let mut records = Vec::new();
     let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
+        if index.is_multiple_of(8192) {
+            check().map_err(ExtensionStageError::Io)?;
+        }
         while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b',') {
+            if index.is_multiple_of(8192) {
+                check().map_err(ExtensionStageError::Io)?;
+            }
             index += 1;
         }
         if index == bytes.len() {
@@ -1051,6 +1181,9 @@ fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError
         let mut depth = 0_usize;
         let mut quoted = false;
         while index < bytes.len() {
+            if index.is_multiple_of(8192) {
+                check().map_err(ExtensionStageError::Io)?;
+            }
             match bytes[index] {
                 b'"' if quoted && bytes.get(index + 1) == Some(&b'"') => index += 1,
                 b'"' => quoted = !quoted,
@@ -1061,6 +1194,11 @@ fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError
                     })?;
                     if depth == 0 {
                         index += 1;
+                        records.try_reserve(1).map_err(|error| {
+                            ExtensionStageError::Io(format!(
+                                "cannot allocate manifest records: {error}"
+                            ))
+                        })?;
                         records.push(&value[start..index]);
                         break;
                     }
@@ -1078,7 +1216,10 @@ fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError
     Ok(records)
 }
 
-fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
+fn split_braced_fields<'a>(
+    value: &'a str,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<&'a str>, ExtensionStageError> {
     let value = value.trim();
     let inner = value
         .strip_prefix('{')
@@ -1091,6 +1232,9 @@ fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
     let mut quoted = false;
     let mut index = 0;
     while index < bytes.len() {
+        if index.is_multiple_of(8192) {
+            check().map_err(ExtensionStageError::Io)?;
+        }
         match bytes[index] {
             b'"' if quoted && bytes.get(index + 1) == Some(&b'"') => index += 1,
             b'"' => quoted = !quoted,
@@ -1101,6 +1245,9 @@ fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
                 })?
             }
             b',' if !quoted && depth == 0 => {
+                fields.try_reserve(1).map_err(|error| {
+                    ExtensionStageError::Io(format!("cannot allocate manifest fields: {error}"))
+                })?;
                 fields.push(&inner[start..index]);
                 start = index + 1;
             }
@@ -1113,6 +1260,9 @@ fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
             "unterminated nested value".to_owned(),
         ));
     }
+    fields.try_reserve(1).map_err(|error| {
+        ExtensionStageError::Io(format!("cannot allocate manifest fields: {error}"))
+    })?;
     fields.push(&inner[start..]);
     Ok(fields)
 }
@@ -1129,17 +1279,80 @@ fn parse_count(value: &str) -> Result<usize, ExtensionStageError> {
     })
 }
 
-fn parse_quoted(value: &str) -> Option<String> {
-    let inner = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+fn parse_quoted(
+    value: &str,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Option<String>, ExtensionStageError> {
+    let Some(inner) = value
+        .trim()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+    else {
+        return Ok(None);
+    };
     let mut output = String::new();
+    output.try_reserve_exact(inner.len()).map_err(|error| {
+        ExtensionStageError::Io(format!("cannot allocate manifest name: {error}"))
+    })?;
     let mut chars = inner.chars().peekable();
+    let mut consumed = 0usize;
     while let Some(ch) = chars.next() {
+        if consumed.is_multiple_of(8192) {
+            check().map_err(ExtensionStageError::Io)?;
+        }
+        consumed += 1;
         if ch == '"' && chars.next_if_eq(&'"').is_none() {
-            return None;
+            return Ok(None);
         }
         output.push(ch);
     }
-    Some(output)
+    Ok(Some(output))
+}
+
+fn decode_manifest_base64(
+    input: &str,
+    bounded: bool,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Option<Vec<u8>>, ExtensionStageError> {
+    if bounded {
+        return Ok(decode_base64_mime(input));
+    }
+    let mut output = Vec::new();
+    let mut block = [0u8; 8192];
+    let mut used = 0;
+    let mut decode = |block: &[u8]| -> Result<bool, ExtensionStageError> {
+        let Ok(text) = std::str::from_utf8(block) else {
+            return Ok(false);
+        };
+        let Some(bytes) = decode_base64_mime(text) else {
+            return Ok(false);
+        };
+        output.try_reserve(bytes.len()).map_err(|error| {
+            ExtensionStageError::Io(format!("cannot allocate manifest descriptor: {error}"))
+        })?;
+        output.extend(bytes);
+        Ok(true)
+    };
+    for (offset, byte) in input.bytes().enumerate() {
+        if offset.is_multiple_of(block.len()) {
+            check().map_err(ExtensionStageError::Io)?;
+        }
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        block[used] = byte;
+        used += 1;
+        if used == block.len() {
+            if !decode(&block)? {
+                return Ok(None);
+            }
+            used = 0;
+        }
+    }
+    if !decode(&block[..used])? {
+        return Ok(None);
+    }
+    Ok(Some(output))
 }
 
 fn quote_ident(value: &str) -> Result<String, ExtensionStageError> {
@@ -1232,6 +1445,50 @@ mod tests {
     }
 
     #[test]
+    fn existing_source_manifest_keeps_complete_identity_without_compatibility_quota() {
+        let content_name =
+            |key: &str| !["configinfo", "root", "version", "versions"].contains(&key);
+        for format in READABLE_CONFIGINFO_STORAGE_FORMATS_85 {
+            let mut identity = identity();
+            identity.storage_format = format;
+            identity.descriptor = vec![17; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
+            let rows = content_rows();
+            let manifest =
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Ok(()))
+                    .unwrap();
+            let decoded = validate_source_configinfo_manifest(&manifest, &mut || Ok(())).unwrap();
+            assert_eq!(decoded.identity, identity);
+            assert_eq!(decoded.entries.len(), rows.len());
+            assert!(generate_container_configinfo_manifest(&identity, &rows).is_err());
+            for name in [
+                "configinfo",
+                "root",
+                "version",
+                "VERSIONS",
+                "6A5F6DAC-3040-4142-B853-482F745E1E4B",
+            ] {
+                let mut invalid = rows.clone();
+                invalid.push(ExtensionStageRow::new(name, vec![7]));
+                assert!(
+                    generate_source_configinfo_manifest(
+                        &identity,
+                        &invalid,
+                        content_name,
+                        &mut || Ok(())
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                generate_source_configinfo_manifest(&identity, &rows, content_name, &mut || Err(
+                    "cancelled".into()
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn validates_observed_8327_configinfo_from_disposable_clone() {
         const OBSERVED: &str = "\u{feff}{0,\r\n{216,0,\r\n{80321,0}\r\n}\r\n},\r\n{2,6a5f6dac-3040-4142-b853-482f745e1e4b,Isv9796IMjgEO/krkgUBBp0jqtSi0d7gjfXa86TeIBkZ2NKe+L/1b0PRwiErPs0O\r\r\n2o1xJ7fu36lgSvepLng9FaQzpfs3cu2KgG9VtgGsIuUMUBQ4SiFkJA0v6aqE04Es\r\r\n+NzoyoLc3Lu/ITq662fLSMY6dxDHnwrioIL1CPH1A8vDMm4mjSP/BBQJD9AkRr9K\r\r\nBLQglGRk1gwGVn8lbzTUqY/ARrAbKdsIp/BYKXD0Zsw=},\r\n{2,\"6a5f6dac-3040-4142-b853-482f745e1e4b\",YH+2hS0BbTZJ43VJ2BAY0d2Yu5Y=,\"efc14f05-e4ab-4235-8c63-9082143c3ca9\",IjlhwQxSukXqNZWmFzb6tUtWuOY=}";
         let parsed = validate_configinfo_manifest(OBSERVED.as_bytes()).unwrap();
@@ -1268,6 +1525,33 @@ mod tests {
             validate_configinfo_manifest(short_digest.as_bytes()),
             Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("instead of 20")
         ));
+    }
+
+    #[test]
+    fn source_manifest_preserves_large_opaque_descriptor_without_stage_quota() {
+        let id = Uuid::from_u128(17);
+        let descriptor = vec![41; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
+        let encoded = encode_base64(&descriptor);
+        let digest = encode_base64(&[1; 20]);
+        let text = format!(
+            "\u{feff}{{0,{{216,0,{{80327,0}}}}}},\r\n{{2,{id},{encoded}}},\r\n{{1,\"{id}\",{digest}}}"
+        );
+        assert!(validate_configinfo_manifest(text.as_bytes()).is_err());
+        let admitted =
+            validate_source_configinfo_manifest(text.as_bytes(), &mut || Ok(())).unwrap();
+        assert_eq!(admitted.identity.descriptor, descriptor);
+        let mut checks = 0;
+        assert!(
+            validate_source_configinfo_manifest(text.as_bytes(), &mut || {
+                checks += 1;
+                if checks > 3 {
+                    Err("cancelled".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        );
     }
 
     #[test]

@@ -24,11 +24,11 @@
 | `infobase` · версия формата и RAS | — | — | `--platform`, `--source-version` · `--rac`, `--ras-endpoint`, `--cluster-id`, `--infobase-id` для операций с расширениями |
 | `infobase create` | — | `--locale`, `-l` · `--date-offset` · `--create-database` · `--load` · `--import` · `--force`, `-F` | `--source-format`, `--source-profile` для `--import` · `--verify`, `--no-verify` |
 | `infobase config` · авторизация 1С | — | `--user`, `-u` · `--password`, `-P` | — |
-| `infobase config export` | `<каталог>` | `--extension`, `-e` · `--threads`, `-T` · `--force` · `--ignore-unresolved-refs` · `--base`, `-b` · `--sync` | `--chart-series-names` |
+| `infobase config export` | `<каталог>` | `--file`, `-f` (обычный CF) · `--extension`, `-e` · `--threads`, `-T` · `--force` · `--ignore-unresolved-refs` · `--base`, `-b` · `--sync` | `--chart-series-names` |
 | `infobase config export info` | — | `--out`, `-o` | — |
 | `infobase config export status` | — | `--base`, `-b` · `--out`, `-o` · `--short`, `-s` | — |
 | `infobase config export objects` | `<объекты...>` | `--out`, `-o` · `--recursive`, `-r` · `--threads`, `-T` | — |
-| `infobase config import` | `<каталог>` | `--extension`, `-e` | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
+| `infobase config import` | `<каталог>` / `<корневой.xml>` | `--extension`, `-e` · `--out`, `-o` (обычный CF, самостоятельный EPF/ERF из XML) | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
 | `infobase config import files` | `<файлы...>` | `--base-dir`, `--partial`, `--no-check` | `--verify`, `--no-verify` |
 | `infobase config apply` | — | `--extension`, `-e` · `--force`, `-F` · `--dynamic` · `--session-terminate`, `--session-terminate-message` | `--exclusivity`, `--recovery-backup`, `--i-have-a-backup` |
 | `infobase config save` | `<файл.cf>` | `--db` | — |
@@ -38,9 +38,9 @@
 |---|---|
 | `infobase` | `--pid`, `-p` · `--remote`, `-r` |
 | `infobase create` | `--restore`, `--apply` |
-| `infobase config export` | `--file`, `-f` · `--archive`, `-A` · `--base` и `--sync` одновременно или любой из них вместе с `--extension` |
+| `infobase config export` | `--file`, `-f` для CFE вне допущенной локальной области, EPF/ERF и сочетаний с SQL/поименованным расширением · `--archive`, `-A` · `--base` и `--sync` одновременно или любой из них вместе с `--extension` |
 | `infobase config export info`, `status`, `objects` | `--extension`, `-e` · `--archive`, `-A` и `--ignore-unresolved-refs` для `objects` |
-| `infobase config import` | `--out`, `-o` · `--threads`, `-T` |
+| `infobase config import` | `--out`, `-o` для CFE, SQL-контекста, расширения и EDT · `--threads`, `-T` |
 | `infobase config import files` | `--extension`, `-e` · `--archive` |
 | `infobase config save` | `--extension`, `-e` |
 | `infobase config load` | `--extension`, `-e` · `--force`, `-F` |

@@ -1,0 +1,67 @@
+## ADDED Requirements
+
+### Requirement: Bounded measured own repair of an interrupted first publication
+
+The local main `infobase config repair` route SHALL perform no native
+platform operation. For a genuinely settled ordinary configuration it
+SHALL be a no-op, even when a metadata descriptor is absent; it SHALL NOT
+discard or apply a valid preparation. The measured default, `--commit`,
+`--rollback`, and `--fix-metadata` combinations have the same result in
+the admitted settled and pre-removal first-publication states.
+
+For File, a status-200 first publication with complete physical `.new`
+copies, the original schema and exactly the declared, intended empty NG
+relations SHALL remove only those relations and restore idle schema markers
+atomically, retaining the preparation and all unrelated rows. Subsequent
+own apply SHALL resume from the complete verified first stage, not treat
+the prepublication copies as a published configuration. Unknown service
+markers, malformed protocols, dynamic state, populated pending relations,
+unrepresented prospective services and later generation statuses SHALL
+refuse before any write.
+
+#### Scenario: A measured settled ordinary state
+
+- **GIVEN** the valid physical ordinary preimage and settled schema, including a stage or an absent application descriptor
+- **WHEN** any admitted repair mode is requested
+- **THEN** repair SHALL preserve the whole preimage without a new persistent change.
+
+#### Scenario: Interrupted first File publication before removal of old relations
+
+- **GIVEN** complete physical prepublication copies of a represented first preparation, and the original core catalog and exact empty pending NG definitions
+- **WHEN** repair is requested in the measured status-200 state
+- **THEN** repair SHALL atomically remove only the proved pending tables and restore the original idle schema state
+- **AND** the retained preparation SHALL be publishable by the own first executor, and repeated repair SHALL be a no-op.
+
+#### Scenario: Recovery cannot be proved
+
+- **GIVEN** inconsistent copies, unknown or populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope
+- **WHEN** repair is requested
+- **THEN** repair SHALL refuse without changing the preimage or its prior backup.
+
+#### Scenario: Early PostgreSQL first publication with empty pending relations
+
+- **GIVEN** an explicit supported platform, the exact measured empty core schema and name book, complete physical first copies, a represented prospective mobile record (and, if present, the exact prospective DBNames and per-object SI records), and the exact empty declared initial tables without a configuration-generated seed cohort or EDS
+- **WHEN** repair is requested before any old-relation removal
+- **THEN** a single held transaction SHALL remove only the independently proven pending relations and reset the idle schema markers, retaining every other physical row and relation
+- **AND** own first apply SHALL prove the retained stage and core under the same publication locks before resuming, and repair after completion SHALL be a no-op.
+
+#### Scenario: Captured first PostgreSQL enumeration preparation
+
+- **GIVEN** the same exact first-generation proof and a planned ordinary Enumeration relation with descriptor-derived generated records
+- **WHEN** recovery encounters the measured early empty relation, or the late relation containing its complete exact generated record multiset and verified prospective DBNames/SI
+- **THEN** repair SHALL discard only the verified pending generation and preserve the complete stage for resumption
+- **AND** an unexpected row, partially or wholly missing generated set, absent planned seed relation, unsupported seed cohort, unmeasured column or catalog property SHALL refuse before the persistent generation is changed.
+- **AND** only the measured populated 8.5.1 Enumeration reference-storage variation SHALL be admitted.
+
+#### Scenario: Aborted own SQL Server first publication
+
+- **GIVEN** an ordinary prepared stage on either exact measured SQL Server profile, before any own publication
+- **WHEN** the own first-publication transaction aborts before COMMIT, including after successful DDL, generated-record DML and postcondition checks
+- **THEN** the complete staged preimage and physical relation census SHALL remain unchanged, with no durable pending generation
+- **AND** settled repair SHALL be a no-op, subsequent own apply SHALL publish the retained stage, and repeated apply and repair SHALL preserve the resulting schema and data.
+
+Settled SQL no-op support SHALL certify the held complete core storage and
+transaction completion. The bounded PostgreSQL first-publication extension
+and own SQL Server rollback do not claim recovery of durable legacy SQL
+Server pending generations, other populated seed cohorts, EDS handling,
+later File/SQL phases or full #884 acceptance.

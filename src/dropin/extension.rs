@@ -179,6 +179,9 @@ pub(super) fn run_import(request: &ImportRequest) -> i32 {
 }
 
 pub(super) fn run_apply(request: &ApplyRequest) -> i32 {
+    if request.common.cluster_id.is_none() && request.common.infobase_id.is_none() {
+        return super::extension_bundle_import::activation::run_cli(request, false);
+    }
     match apply_args(request)
         .and_then(|args| crate::mssql_extension_load::activate_staged_extension(&args))
     {

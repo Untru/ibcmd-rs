@@ -64,6 +64,8 @@ jobs:
           npx --yes @fission-ai/openspec@1.6.0 validate add-pr-round-trip-gate --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-configuration-translation --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-agent-session --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate replace-native-configuration-operations --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate portable-selected-import-files --strict --no-interactive
 
   quality:
     name: Quality

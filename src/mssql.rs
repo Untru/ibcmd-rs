@@ -50,7 +50,7 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_picture_policy,
+    compile_evidenced_template_with_picture_policy, compile_scalar_source_template,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
@@ -111,7 +111,8 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, verify_staged_state, wanted as stage_guard_wanted,
+    GuardRequest, StageKind, TreeFiles, strict_source_content_equal, verify_staged_state,
+    verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
 
@@ -528,6 +529,9 @@ pub struct StageSourceObjectsReport {
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
     pub versions_blob: GeneratedBlobReport,
+    /// Identity of the whole base-free stage prepared by the writer.
+    #[serde(skip)]
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub version_replacements: Vec<VersionReplacement>,
     /// What the guard compared with the tree, when it ran.
     pub verification: Option<StageVerification>,
@@ -4459,6 +4463,7 @@ fn stage_source_objects_patch(
             bytes: patched_versions.blob.len(),
             sha256: patched_versions.output_sha256,
         },
+        expected_stage: None,
         version_replacements: patched_versions.replacements,
         verification,
         overrides,
@@ -5893,6 +5898,8 @@ fn prepare_raw_template_body_row(
     };
     let compiled = if kind == TemplateKind::DataCompositionSchema {
         compile_dcs_template_file(&body_path, &bytes, source)
+    } else if kind == TemplateKind::TextDocument {
+        compile_scalar_source_template(kind, &bytes).map_err(anyhow::Error::from)
     } else {
         compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).map_err(anyhow::Error::from)
     };
@@ -6077,13 +6084,12 @@ fn prepare_binary_template_body_row(
             body_path.display()
         )
     })?;
-    let blob =
-        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).with_context(|| {
-            format!(
-                "failed to pack binary Template body {}",
-                body_path.display()
-            )
-        })?;
+    let blob = compile_scalar_source_template(kind, &bytes).with_context(|| {
+        format!(
+            "failed to pack binary Template body {}",
+            body_path.display()
+        )
+    })?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,
@@ -6751,7 +6757,9 @@ fn prepare_form_body_row(
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    if !source_listing::exists(&form_path) && !source_listing::exists(&module_path) {
+    let has_form_layout = source_listing::exists(&form_path)
+        || source.is_some_and(|source| source.has_preloaded_input(&form_path));
+    if !has_form_layout && !source_listing::exists(&module_path) {
         // An ordinary form's body is `Ext/Form.bin`, the stored row
         // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
         let ordinary = form_path.with_extension("bin");
@@ -6772,7 +6780,7 @@ fn prepare_form_body_row(
         return Err(anyhow!("unsupported Form body: {reason}"));
     }
     let body_id = format!("{}.0", properties.uuid);
-    let form_xml = if source_listing::exists(&form_path) {
+    let form_xml = if has_form_layout {
         read_stage_source(source, &form_path)
             .with_context(|| format!("failed to read Form XML {}", form_path.display()))?
     } else {
@@ -6821,24 +6829,49 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
+    let inherited_form = if let Some(source) =
+        source.filter(|source| source.has_external_form_sources())
+        && !form_xml.is_empty()
+    {
+        let xml = read_stage_source(Some(source), xml_path)?;
+        crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
+            .map(|uuid| source.external_form_source(&uuid))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let pack_from_source = || {
+        if let Some(inherited) = inherited_form.as_deref() {
+            ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+                inherited,
+            )
+        } else {
+            pack_native_form_body_blob(
+                &form_xml,
+                module_text.as_deref(),
+                source,
+                Some(native_items_root.as_path()),
+            )
+        }
+    };
     let native = || {
         (!form_xml.is_empty())
             .then(|| {
-                pack_native_form_body_blob(
-                    &form_xml,
-                    module_text.as_deref(),
-                    source,
-                    Some(native_items_root.as_path()),
-                )
-                .inspect_err(|error| {
-                    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                        eprintln!(
-                            "native form writer refused {}: {error:#}",
-                            form_path.display()
-                        );
-                    }
-                })
-                .ok()
+                pack_from_source()
+                    .inspect_err(|error| {
+                        if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                            eprintln!(
+                                "native form writer refused {}: {error:#}",
+                                form_path.display()
+                            );
+                        }
+                    })
+                    .ok()
             })
             .flatten()
     };
@@ -6903,12 +6936,7 @@ fn prepare_form_body_row(
         let refusal = if form_xml.is_empty() {
             "the form has a module but no Form.xml".to_string()
         } else {
-            match pack_native_form_body_blob(
-                &form_xml,
-                module_text.as_deref(),
-                source,
-                Some(native_items_root.as_path()),
-            ) {
+            match pack_from_source() {
                 Ok(_) => "the native writer accepted it on a second run".to_string(),
                 Err(error) => format!("{error:#}"),
             }
@@ -6969,12 +6997,7 @@ fn prepare_form_body_row(
         // The patch of the target's layout is the last resort after the native
         // writer; its own refusal (a binding to a removed attribute, ...) is
         // the reason worth naming.
-        let refusal = match pack_native_form_body_blob(
-            &form_xml,
-            module_text.as_deref(),
-            source,
-            Some(native_items_root.as_path()),
-        ) {
+        let refusal = match pack_from_source() {
             Err(error) => format!("{error:#}"),
             Ok(_) => "it accepts the form on a second run".to_string(),
         };
@@ -7348,16 +7371,37 @@ fn pack_module_body_source_with_source(
 ) -> Result<PreparedModuleBody> {
     let bytes = read_stage_source(source, path)
         .with_context(|| format!("failed to read module body source {}", path.display()))?;
+    pack_module_body_bytes(path, body_id, axes, &bytes)
+}
+
+/// A selected module uses precisely the same compiler as the MSSQL stage,
+/// but consumes the bytes already held by the selected import operation.
+pub(crate) fn pack_selected_module_body(
+    path: &Path,
+    body_id: &str,
+    metadata_xml: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let axes = mssql_compile_axes_from_metadata_xml(metadata_xml)?;
+    Ok(pack_module_body_bytes(path, body_id, &axes, bytes)?.blob)
+}
+
+fn pack_module_body_bytes(
+    path: &Path,
+    body_id: &str,
+    axes: &CompileAxes,
+    bytes: &[u8],
+) -> Result<PreparedModuleBody> {
     let is_container = path.extension().and_then(|extension| extension.to_str()) == Some("bin");
     let classification = compile_mssql_source(
         axes,
         body_id,
         &path.to_string_lossy(),
         if is_container {
-            SourcePayload::ModuleContainer { container: &bytes }
+            SourcePayload::ModuleContainer { container: bytes }
         } else {
             SourcePayload::ModuleText {
-                text: &bytes,
+                text: bytes,
                 info: None,
             }
         },
@@ -7374,7 +7418,7 @@ fn pack_module_body_source_with_source(
         }
     };
     let text_bytes = if is_container {
-        pack_module_blob_container_bytes(&bytes)?.text_bytes
+        pack_module_blob_container_bytes(bytes)?.text_bytes
     } else {
         bytes.len()
     };
@@ -7622,7 +7666,7 @@ fn source_xml_version(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("failed to read source XML version from {}", path.display()))
 }
 
-fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
+pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
 
@@ -9756,6 +9800,17 @@ fn bulk_stage_part_count(rows: &[BulkStageRow<'_>]) -> usize {
         .sum()
 }
 
+/// A base-free stage writes all source parts with attributes zero. Derive
+/// its receipt from the very same bulk parts sent to the SQL writer.
+fn base_free_stage_identity(
+    rows: &[BulkStageRow<'_>],
+) -> Result<ibcmd_config_apply::snapshot::StageIdentity> {
+    ibcmd_config_apply::snapshot::StageIdentity::from_parts(rows.iter().flat_map(|row| {
+        bulk_stage_parts(row.blob, CONFIG_ROW_PART_BYTES)
+            .map(move |(part, bytes)| (row.file_name, part as u32, 0, row.blob.len() as u64, bytes))
+    }))
+}
+
 fn write_bulk_stage_rows_in_parts(
     path: &Path,
     rows: &[BulkStageRow<'_>],
@@ -9798,11 +9853,14 @@ fn bulk_stage_table_name(database: &str) -> String {
 }
 
 fn build_bulk_stage_prepare_sql(table: &str) -> String {
+    // Native storage file names are exact identifiers. tempdb can have a
+    // different collation from the actual infobase; keep the stage's grouping
+    // and both Config joins independent of either database's default.
     format!(
         "SET NOCOUNT ON;\n\
          USE tempdb;\n\
          IF OBJECT_ID(N'tempdb.dbo.{name}', N'U') IS NOT NULL DROP TABLE dbo.{table};\n\
-         CREATE TABLE dbo.{table} (FileName nvarchar(128) NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
+         CREATE TABLE dbo.{table} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
         name = quote_string(&quote_ident(table)),
         table = quote_ident(table),
     )
@@ -9811,7 +9869,8 @@ fn build_bulk_stage_prepare_sql(table: &str) -> String {
 /// The per-row batches' semantics in one statement: `root` and `version`
 /// copied from Config, every staged row taking its Attributes from the Config
 /// row of the same name (required for Kind 1, else 0), PartNo 0, and the
-/// same final row count.
+/// same final row count. SQL Server also pads text equality with spaces, even
+/// under BIN2; compare the actual UTF-16 byte lengths as part of the identity.
 fn build_bulk_stage_apply_sql(
     database: &str,
     table: &str,
@@ -9851,7 +9910,7 @@ fn build_bulk_stage_apply_body(
          IF EXISTS (SELECT 1 FROM {stage} GROUP BY FileName, DataSize HAVING SUM(DATALENGTH(BinaryData)) <> DataSize)\n\
              THROW 55003, 'A staged row lost bytes on its way in', 1;\n\
          IF EXISTS (SELECT 1 FROM {stage} s WHERE s.Kind = 1 AND NOT EXISTS\n\
-                    (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName AND c.PartNo = 0))\n\
+                    (SELECT 1 FROM dbo.Config c WHERE c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0))\n\
              THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
          BEGIN TRAN;\n\
          {empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
@@ -9863,7 +9922,7 @@ fn build_bulk_stage_apply_body(
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
          FROM {stage} s\n\
-         LEFT JOIN dbo.Config c ON c.FileName = s.FileName AND c.PartNo = 0;\n\
+         LEFT JOIN dbo.Config c ON c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0;\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {expected_total_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
          COMMIT;\n\
@@ -11899,6 +11958,32 @@ mod tests {
         assert!(sql.find("COMMIT;").unwrap() < drop);
         assert!(drop < sql.find("sp_releaseapplock").unwrap());
         assert!(sql.find("THROW 57269").unwrap() < sql.find("DELETE FROM dbo.ConfigSave").unwrap());
+    }
+
+    #[test]
+    fn bulk_stage_uses_exact_file_name_identity_across_database_collations() {
+        // An actual local SQL Server uses Latin1_General_CI_AS in tempdb
+        // and Cyrillic_General_CI_AS in the newly created infobase. Neither
+        // setting may dictate the identity of a staged native file name.
+        let prepare = super::build_bulk_stage_prepare_sql("ibcmd_rs_stage_Db_1");
+        assert!(
+            prepare.contains("FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL")
+        );
+        let apply = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true);
+        assert_eq!(
+            apply
+                .matches("c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName")
+                .count(),
+            2,
+            "both existence and attribute joins must use the same exact identity"
+        );
+        assert!(!apply.contains("c.FileName = s.FileName"));
+        assert_eq!(
+            apply
+                .matches("DATALENGTH(c.FileName) = DATALENGTH(s.FileName)")
+                .count(),
+            2
+        );
     }
 
     #[test]

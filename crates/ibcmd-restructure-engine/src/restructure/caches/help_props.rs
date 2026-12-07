@@ -16,14 +16,11 @@
 //! | 3 | `{"#",fc01b5df-97fe-449b-83d4-218a090e681e,<Ref TypeId>}` | the `Ref` generated type |
 //! | 24 | `{"#",9cd510d6-...,{0,N,{"#",157fa490-...,{1,<set>}}...}}` | the type sets that mention the object; an object nothing refers to has none |
 //!
-//! **Order.** The entries are in the iteration order of the map, and that depends on the insertion order
-//! of all 2376 keys, which is *not* the root's order (measured: the tail of the row has the
-//! nested elements of documents, data processors and registers interleaved). A new catalog changes
-//! the position of a few other entries (case c: 5 of 2377 moved, apart from the new one) and these
-//! moves are not reproducible without that order, so [`HelpProps::add_entry_approximately`] puts
-//! the new key where the *table* puts a key inserted last and reports that the row is not
-//! byte-exact. The row is a cache the platform tolerates stale (measured, `docs/apply/restructuring.md`
-//! 12.5); it rewrites it at the next native apply.
+//! **Order.** The entries are in the iteration order of the map. The planner
+//! reconstructs the insertion order and the nil entry's aggregates from the
+//! metadata registry and type binding properties. For unclassified cases,
+//! [`HelpProps::add_entry_approximately`] retains the previous last-inserted
+//! placement. The platform rewrites the row at the next structural apply.
 
 use anyhow::{Context, Result, bail};
 
@@ -42,6 +39,17 @@ fn help_reference(uuid: &str) -> Brace {
             "v8config://v8cfgHelp/mdobject/id{uuid}/{HELP_PAGE}"
         )),
     ])
+}
+
+fn ref_type_property(facts: &ObjectFacts) -> Result<(String, Brace)> {
+    Ok((
+        "3".to_owned(),
+        Brace::List(vec![
+            Brace::str("#"),
+            Brace::atom(TYPE_REF_CLASS),
+            Brace::atom(&facts.generated_type("Ref")?.type_id),
+        ]),
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,14 +149,31 @@ impl HelpProps {
         if has_help {
             props.push(("0".to_owned(), help_reference(&facts.uuid)));
         }
-        props.push((
-            "3".to_owned(),
-            Brace::List(vec![
-                Brace::str("#"),
-                Brace::atom(TYPE_REF_CLASS),
-                Brace::atom(&facts.generated_type("Ref")?.type_id),
-            ]),
-        ));
+        props.push(ref_type_property(facts)?);
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
+    /// Native enum entries without an owned help body: the QuickChoice
+    /// flag contributes property 10 only when enabled, followed by Ref.
+    /// Measured on the complete public Coverage enum family on both profiles.
+    pub fn enum_entry(facts: &ObjectFacts) -> Result<Entry> {
+        anyhow::ensure!(
+            facts.kind == ibcmd_restructure::service_cache::ENUM_KIND,
+            "not an enum descriptor"
+        );
+        let mut props = Vec::new();
+        match facts.number("QuickChoice")? {
+            0 => {}
+            1 => props.push((
+                ibcmd_restructure::service_cache::ENUM_QUICK_CHOICE_PROPERTY.into(),
+                Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+            )),
+            _ => bail!("invalid enum QuickChoice flag"),
+        }
+        props.push(ref_type_property(facts)?);
         Ok(Entry {
             key: facts.uuid.clone(),
             props,
@@ -170,14 +195,7 @@ impl HelpProps {
         if has_help {
             props.push(("0".to_owned(), help_reference(&facts.uuid)));
         }
-        props.push((
-            "3".to_owned(),
-            Brace::List(vec![
-                Brace::str("#"),
-                Brace::atom(TYPE_REF_CLASS),
-                Brace::atom(&facts.generated_type("Ref")?.type_id),
-            ]),
-        ));
+        props.push(ref_type_property(facts)?);
         Ok(Entry {
             key: facts.uuid.clone(),
             props,

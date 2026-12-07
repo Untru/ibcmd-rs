@@ -9,6 +9,7 @@
 
 pub mod change;
 pub mod facts;
+mod help_order;
 pub mod help_props;
 pub mod members;
 pub mod names_tables;

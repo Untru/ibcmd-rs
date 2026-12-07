@@ -12,6 +12,9 @@ use std::{
 
 /// Reads only the inventory, retaining the exact shared writer's bytes.
 pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
+    if args.extension.is_some() {
+        anyhow::bail!("export info/status of extensions is not supported yet");
+    }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
         sqlcmd: args.sqlcmd.as_deref(),
@@ -19,15 +22,14 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
+        named_extension: false,
     };
     let config =
         super::resolve_export_query_connection(request, "infobase config export info/status")?;
-    if args.extension.is_some() {
-        anyhow::bail!("export info/status of extensions is not supported yet");
-    }
+    let postgres_snapshot = config.take_postgres_query_snapshot()?;
     let dump = super::dump_args(
         &config,
-        None,
+        postgres_snapshot,
         args.sqlcmd.as_deref(),
         args.trust_server_certificate,
         &args.db_pwd_env,
@@ -35,7 +37,8 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
         Vec::new(),
         config.legacy_source_version()?,
     );
-    crate::mssql_dump::read_config_dump_info(&dump)
+    // Inventory-only reads still install the shared offline storage view.
+    ibcmd_cancel::exclusive(|| crate::mssql_dump::read_config_dump_info(&dump))
 }
 
 /// Version comparison intentionally differs from editor byte-diff status.
@@ -85,7 +88,7 @@ fn guarded_write_with(
     result
 }
 
-fn validate_unlinked_path(path: &Path) -> Result<()> {
+pub(crate) fn validate_unlinked_path(path: &Path) -> Result<()> {
     use std::fs;
     for component in path.ancestors() {
         match fs::symlink_metadata(component) {
@@ -196,6 +199,12 @@ impl FileSink for ObjectSink {
 }
 
 pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: bool) -> Result<()> {
+    if args.extension.is_some() {
+        anyhow::bail!("export objects of extensions is not supported yet");
+    }
+    if names.is_empty() {
+        anyhow::bail!("no metadata objects selected");
+    }
     anyhow::ensure!(
         !args.output_dir.as_os_str().is_empty(),
         "object output directory must not be empty"
@@ -215,17 +224,13 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
+        named_extension: false,
     };
     let config = super::resolve_export_query_connection(request, "infobase config export objects")?;
-    if args.extension.is_some() {
-        anyhow::bail!("export objects of extensions is not supported yet");
-    }
-    if names.is_empty() {
-        anyhow::bail!("no metadata objects selected");
-    }
+    let postgres_snapshot = config.take_postgres_query_snapshot()?;
     let mut dump = super::dump_args(
         &config,
-        None,
+        postgres_snapshot,
         args.sqlcmd.as_deref(),
         args.trust_server_certificate,
         &args.db_pwd_env,
@@ -235,17 +240,19 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
     );
     dump.objects = names.to_vec();
     let sink = Arc::new(ObjectSink::new(root)?);
-    let report = dump_config_with(
-        &dump,
-        DumpHooks {
-            rows_snapshot: None,
-            sql: None,
-            sink: Some(sink.clone()),
-            object_recursion: Some(recursive),
-            select_objects: Some(crate::stored_objects::stored_rows_selected),
-            native_versions: false,
-        },
-    )?;
+    let report = ibcmd_cancel::exclusive(|| {
+        dump_config_with(
+            &dump,
+            DumpHooks {
+                rows_snapshot: None,
+                sql: None,
+                sink: Some(sink.clone()),
+                object_recursion: Some(recursive),
+                select_objects: Some(crate::stored_objects::stored_rows_selected),
+                native_versions: false,
+            },
+        )
+    })?;
     report.ensure_selected_complete()?;
     sink.publish()
 }

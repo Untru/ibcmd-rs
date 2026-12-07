@@ -19,7 +19,7 @@ use super::{
     permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, serialize};
-use crate::metadata_model::export::values::{header, localized_element, reference_name};
+use crate::metadata_model::export::values::{Header, header, localized_element, reference_name};
 use crate::metadata_model::export::{
     Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
 };
@@ -35,6 +35,7 @@ struct RootRow<'a> {
     objects: Vec<(&'static str, Vec<String>)>,
     tuple: &'a [Brace],
     shape: ConfigurationShape,
+    properties_header: Header,
 }
 
 fn identity_of(node: &Brace) -> Result<String> {
@@ -79,6 +80,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     let mut contained = Vec::with_capacity(SECTIONS.len());
     let mut objects = Vec::new();
     let mut tuple = None;
+    let mut properties_header = None;
     for (index, section) in SECTIONS.iter().enumerate() {
         let node = list(item(items, 3 + index)?)?;
         let class_id = atom(item(node, 0)?)?;
@@ -99,8 +101,13 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
                 tuple = Some(properties);
                 // The properties header is keyed by the module group.
                 let first = list(item(properties, 1)?)?;
+                if atom(item(first, 0)?)? != "0" {
+                    bail!("the Configuration header wrapper does not open with 0");
+                }
                 let head = header(item(first, 1)?)?;
-                (head.uuid.to_ascii_lowercase(), &body[2..])
+                let object_id = head.uuid.to_ascii_lowercase();
+                properties_header = Some(head);
+                (object_id, &body[2..])
             }
             Wrapper::Directory => {
                 if atom(item(body, 0)?)? != "6" {
@@ -186,6 +193,8 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
         objects,
         tuple,
         shape,
+        properties_header: properties_header
+            .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
 }
 
@@ -216,7 +225,7 @@ pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
     if parsed.shape != ConfigurationShape::V68 {
         return None;
     }
-    let compatibility = packed(parsed.tuple, 26).ok()?;
+    let compatibility = stored_compatibility(parsed.tuple).ok()?;
     let extension = packed(parsed.tuple, 43).ok()?;
     if extension <= compatibility {
         return None;
@@ -245,6 +254,62 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
         .into_iter()
         .flat_map(|(kind, uuids)| uuids.into_iter().map(move |uuid| (kind.to_string(), uuid)))
         .collect())
+}
+
+/// Configuration facts used by service-information writers. The root UUID
+/// identifies the configuration; its properties header identifies the
+/// contained module group and must not replace that UUID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationServiceFacts {
+    pub uuid: String,
+    /// The contained properties/module-group identity owns Configuration assets.
+    pub module_group_uuid: String,
+    pub name: String,
+    pub synonym: Brace,
+    pub include_help_in_contents: bool,
+    pub compatibility: u32,
+    /// Top-level child groups in the shared XML metadata order. Each group
+    /// retains the descriptor's own object order.
+    pub children: Vec<(String, Vec<String>)>,
+}
+
+pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFacts> {
+    let root = read_row(row)?;
+    let mut children = Vec::with_capacity(root.objects.len());
+    let mut seen = BTreeSet::new();
+    for (kind, objects) in root.objects {
+        let (rank, _) = ibcmd_schema::configuration_root::child_xml_kind(kind)
+            .ok_or_else(|| anyhow!("no XML metadata order for {kind}"))?;
+        if !seen.insert(kind) {
+            bail!("two slots list {kind} objects");
+        }
+        children.push((rank, kind.to_owned(), objects));
+    }
+    children.sort_by_key(|(rank, _, _)| *rank);
+    let module_group_uuid = root.properties_header.uuid.to_ascii_lowercase();
+    let group = ibcmd_core::identity::ObjectUuid::parse(&module_group_uuid)
+        .map_err(|_| anyhow!("Configuration module group has an invalid UUID"))?;
+    if group.to_string() == NIL_UUID || module_group_uuid == root.uuid {
+        bail!("Configuration module group identity is nil or aliases the root");
+    }
+    if children
+        .iter()
+        .any(|(_, _, objects)| objects.iter().any(|object| object == &module_group_uuid))
+    {
+        bail!("Configuration module group conflicts with a declared descriptor identity");
+    }
+    Ok(ConfigurationServiceFacts {
+        uuid: root.uuid,
+        module_group_uuid,
+        name: root.properties_header.name,
+        synonym: root.properties_header.synonym,
+        include_help_in_contents: include_help_flag(root.tuple)?.parse()?,
+        compatibility: stored_compatibility(root.tuple)?,
+        children: children
+            .into_iter()
+            .map(|(_, kind, objects)| (kind, objects))
+            .collect(),
+    })
 }
 
 /// What the Configuration row contributes to a name index: itself (under
@@ -316,6 +381,10 @@ fn flag(tuple: &[Brace], index: usize) -> Result<&'static str> {
     }
 }
 
+fn include_help_flag(tuple: &[Brace]) -> Result<&'static str> {
+    flag(tuple, 13)
+}
+
 fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result<&'static str> {
     let value = atom(item(tuple, index)?)?;
     table
@@ -347,6 +416,10 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
+fn stored_compatibility(tuple: &[Brace]) -> Result<u32> {
+    packed(tuple, 26)
+}
+
 /// The top-level objects by kind in `<ChildObjects>` order, as XML elements.
 fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> {
     let mut groups = Vec::with_capacity(row.objects.len());
@@ -370,7 +443,15 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
             let name = full
                 .strip_prefix(kind)
                 .and_then(|rest| rest.strip_prefix('.'))
-                .filter(|name| !name.is_empty() && !name.contains('.'))
+                // CommonAttribute's declared top-level name may itself
+                // contain a period (the root collection proves ownership).
+                .filter(|name| {
+                    if kind == ibcmd_schema::common_attribute::KIND {
+                        ibcmd_1c_text::is_source_path_segment(name)
+                    } else {
+                        !name.is_empty() && !name.contains('.')
+                    }
+                })
                 .ok_or_else(|| anyhow!("{uuid} is {full}, not a top-level {kind}"))?;
             element.children.push(leaf(kind, name));
         }
@@ -442,12 +523,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         }
     }
 
-    // The header, keyed by the module group.
-    let first = list(item(t, 1)?)?;
-    if atom(item(first, 0)?)? != "0" {
-        bail!("the Configuration header wrapper does not open with 0");
-    }
-    let head = header(item(first, 1)?)?;
+    // The header, keyed by the module group, was checked by read_row.
+    let head = &parsed.properties_header;
 
     // Compatibility: fields 26 and 43 hold the same value in every row
     // `root.rs` writes and in every corpus; the 60-field shape is read at 43,
@@ -459,7 +536,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // in field 43 (80324 and 80327 in the stage of the БСП demo, twice). The
     // platform prints field 26 as `CompatibilityMode` and field 43 as
     // `ConfigurationExtensionCompatibilityMode`.
-    let compat_26 = packed(t, 26)?;
+    let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
     let staged = compat_43 > compat_26
         && shape == ConfigurationShape::V68
@@ -792,7 +869,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         "UpdateCatalogAddress",
         xml_text(string(item(t, 16)?)?),
     ));
-    push(leaf("IncludeHelpInContents", flag(t, 13)?));
+    push(leaf("IncludeHelpInContents", include_help_flag(t)?));
     push(leaf("UseManagedFormInOrdinaryApplication", flag(t, 28)?));
     push(leaf("UseOrdinaryFormInManagedApplication", flag(t, 29)?));
     push(el("AdditionalFullTextSearchDictionaries"));
@@ -953,11 +1030,12 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
 mod tests {
     use std::fs;
 
-    use super::super::super::brace::parse_row;
+    use super::super::super::brace::{Brace, parse_row};
     use super::super::super::export::{ExportContext, NameIndex, export_descriptor, object_names};
     use super::super::super::objects::parts::compatibility;
     use super::super::super::{DescriptorContext, compile_descriptor};
     use super::super::{FUNCTIONALITIES, SECTIONS};
+    use super::configuration_service_facts;
     use super::top_level_objects;
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
@@ -1136,6 +1214,24 @@ mod tests {
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
         let tree = parse_row(&row).unwrap();
+        let service = configuration_service_facts(&tree).unwrap();
+        assert_eq!(service.uuid, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(service.name, "C");
+        assert!(service.include_help_in_contents);
+        assert_eq!(service.compatibility, 80327);
+        assert_eq!(
+            service.children,
+            [("Language".into(), vec![language_uuid.into()])]
+        );
+        assert_eq!(
+            service.synonym,
+            Brace::List(vec![
+                Brace::num(1),
+                Brace::str("ru"),
+                Brace::str("Конфигурация \"C\""),
+            ])
+        );
+        assert!(configuration_service_facts(&Brace::List(vec![])).is_err());
         let names = object_names("Configuration", &tree).unwrap();
         assert_eq!(names.uuid, "11111111-1111-1111-1111-111111111111");
         assert_eq!(names.full_name, "Configuration");

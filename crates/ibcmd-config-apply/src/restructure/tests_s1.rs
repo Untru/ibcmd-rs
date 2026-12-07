@@ -7,7 +7,7 @@ use super::tests_plan::{
 };
 use crate::apply_check::{ChangeOp, Reason, ReasonClass, RuleId, Seg, Verdict};
 use crate::mssql_config_apply::gate::{GateBlocker, GateVerdict};
-use crate::restructure::s1::{decide, own_refusal, without_names};
+use crate::restructure::s1::{decide, decide_plan, own_refusal, without_names};
 use std::collections::HashSet;
 
 fn seg(name: &str, label: Option<&str>) -> Seg {
@@ -153,6 +153,50 @@ fn a_planned_attribute_is_let_through_and_its_blocker_withdrawn() {
     assert!(phase.params_rewrites.is_empty());
     // The fixture stage has the `deleted` row of a native import (an empty list): the phase answers for it.
     assert_eq!(phase.consumed_staged_rows, 1);
+}
+
+#[test]
+fn typed_structural_decision_retains_native_defaults_and_source_bindings() {
+    use crate::restructure::plan::value::{ColumnValue, NativeDefault};
+    use crate::restructure::schema::SqlType;
+    let (verdict, plan) = decide_plan(
+        conservative(&[CATALOG]),
+        &check_of_a2(),
+        &inputs(OLD_ROW, NEW_ROW),
+        &options(),
+    );
+    assert!(!verdict.restructuring_required, "{:?}", verdict.blockers);
+    let plan = plan.unwrap();
+    let table = plan
+        .tables()
+        .find(|table| table.table.name == "_Reference20")
+        .unwrap();
+    let added = table
+        .insert_columns
+        .iter()
+        .position(|column| column == "_Fld11034")
+        .unwrap();
+    assert!(matches!(
+        &table.copy_values[added],
+        ColumnValue::Default {
+            value: NativeDefault::EmptyString,
+            column_type: SqlType::NVarChar(50),
+            ..
+        }
+    ));
+    assert!(table.copy_values.iter().any(|value| matches!(
+        value,
+        ColumnValue::Source { table, column } if table == "_Reference20" && column == "_IDRRef"
+    )));
+    let mut unexplained = conservative(&[CATALOG]);
+    unexplained.block("unexplained", "unclassified additional mutation");
+    let (refused, plan) = decide_plan(
+        unexplained,
+        &check_of_a2(),
+        &inputs(OLD_ROW, NEW_ROW),
+        &options(),
+    );
+    assert!(refused.restructuring_required && plan.is_none());
 }
 
 #[test]

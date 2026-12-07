@@ -1,0 +1,680 @@
+//! Existing ordinary copy admission over the complete held physical rows.
+//! Metadata owner/kind resolution is the existing shared apply-check, not a
+//! second approximation of its descriptor graph.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_apply_check::apply_check::{
+    Inputs, RowProvider,
+    roles::{RowName, parse_row_name},
+};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry};
+use ibcmd_metadata_model::metadata_model::root::{
+    export::configuration_service_facts, validate_service_version_plain,
+};
+use ibcmd_restructure::{
+    configuration_service::{
+        ConfigurationVersions, inflate_complete_row, parse_native_database_versions_plain,
+        parse_root_plain, parse_version_plain,
+    },
+    service_cache::{COMMON_TEMPLATE_KIND, configuration_rows as service},
+};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapProfile, retained_scalar_template_kind, validate_module_payload,
+    validate_retained_scalar_template_body,
+};
+
+use crate::snapshot::{ConfigurationSnapshot, StoredRow};
+
+pub(super) struct Rows<'a> {
+    rows: BTreeMap<String, Vec<&'a StoredRow>>,
+}
+
+impl<'a> Rows<'a> {
+    /// The caller's snapshot fingerprint has checked the part sequences and
+    /// declared totals; mixed spelling across parts is also unclassified.
+    pub(super) fn new(rows: &'a [StoredRow]) -> Result<Self> {
+        let mut groups = BTreeMap::<String, Vec<&StoredRow>>::new();
+        for row in rows {
+            crate::cancel::check()?;
+            let parts = groups.entry(row.name.to_lowercase()).or_default();
+            ensure!(
+                parts.first().is_none_or(|first| first.name == row.name),
+                "ambiguous physical row name {}",
+                row.name
+            );
+            parts.push(row);
+        }
+        for parts in groups.values_mut() {
+            parts.sort_by_key(|row| row.part);
+        }
+        Ok(Self { rows: groups })
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        self.rows.keys()
+    }
+
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.rows.contains_key(&name.to_lowercase())
+    }
+
+    pub(super) fn stored(&self, name: &str) -> Option<Vec<u8>> {
+        self.rows.get(&name.to_lowercase()).map(|parts| {
+            parts
+                .iter()
+                .flat_map(|row| row.bytes.iter().copied())
+                .collect()
+        })
+    }
+
+    fn same_bytes(&self, other: &Self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        match (self.rows.get(&key), other.rows.get(&key)) {
+            (Some(left), Some(right)) => left
+                .iter()
+                .flat_map(|row| &row.bytes)
+                .eq(right.iter().flat_map(|row| &row.bytes)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Structural metadata does not change physical attribute flags on an
+    /// unrelated or already retained row. Timestamps are stage-owned.
+    fn same_attributes(&self, other: &Self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        let (Some(old), Some(new)) = (self.rows.get(&key), other.rows.get(&key)) else {
+            return false;
+        };
+        let Some(first) = old.first() else {
+            return false;
+        };
+        old.iter()
+            .chain(new)
+            .all(|row| row.attributes == first.attributes && row.name == first.name)
+    }
+
+    fn plain(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.stored(name)
+            .map(|row| inflate_complete_row(&row))
+            .transpose()
+            .with_context(|| format!("invalid complete row {name}"))
+    }
+
+    fn descriptors(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.names()
+            .filter(|name| matches!(parse_row_name(name), RowName::Descriptor(_)))
+            .map(|name| {
+                crate::cancel::check()?;
+                let bytes = self.plain(name)?.context("indexed descriptor vanished")?;
+                ibcmd_restructure::brace::parse_row_strict(&bytes)
+                    .with_context(|| format!("incomplete descriptor {name}"))?;
+                Ok((name.clone(), bytes))
+            })
+            .collect()
+    }
+
+    fn selected(&self, names: &[String]) -> BTreeMap<String, Vec<u8>> {
+        names
+            .iter()
+            .filter_map(|name| self.stored(name).map(|bytes| (name.clone(), bytes)))
+            .collect()
+    }
+
+    fn versions(&self) -> Result<ConfigurationVersions> {
+        parse_native_database_versions_plain(
+            &self
+                .plain(service::VERSIONS)?
+                .context("missing complete versions map")?,
+        )
+    }
+}
+
+fn is_service(name: &str) -> bool {
+    [service::ROOT, service::VERSION, service::VERSIONS].contains(&name)
+}
+
+fn inventory(
+    active: &Rows<'_>,
+    stage: Option<&Rows<'_>>,
+    versions: &ConfigurationVersions,
+    profile: Option<BootstrapProfile>,
+) -> Result<()> {
+    let effective_contains =
+        |name: &str| active.contains(name) || stage.is_some_and(|rows| rows.contains(name));
+    for name in [service::ROOT, service::VERSION, service::VERSIONS] {
+        ensure!(
+            effective_contains(name),
+            "ordinary configuration lacks {name}"
+        );
+    }
+    let listed = &versions.entries;
+    let rows = stage.unwrap_or(active);
+    for name in rows.names() {
+        ensure!(
+            !name.ends_with(service::STAGE_NEW_SUFFIX),
+            "unfinished configuration row {name}"
+        );
+        if stage.is_some() && name == service::DELETED {
+            continue;
+        }
+        ensure!(
+            is_service(name)
+                || (listed.contains_key(name)
+                    && matches!(
+                        parse_row_name(name),
+                        RowName::Descriptor(_) | RowName::Body { .. }
+                    )),
+            "unclassified physical configuration row {name}"
+        );
+    }
+    for (name, version) in listed {
+        crate::cancel::check()?;
+        ensure!(
+            effective_contains(name) || uuid::Uuid::parse_str(version)?.is_nil(),
+            "versions entry has no complete physical row {name}"
+        );
+    }
+    let plain = |name: &str| -> Result<Vec<u8>> {
+        if let Some(rows) = stage
+            && let Some(bytes) = rows.plain(name)?
+        {
+            return Ok(bytes);
+        }
+        active
+            .plain(name)?
+            .with_context(|| format!("missing service {name}"))
+    };
+    let root = parse_root_plain(&plain(service::ROOT)?)?;
+    let owner = &root.configuration_uuid;
+    ensure!(
+        !uuid::Uuid::parse_str(owner)?.is_nil()
+            && listed
+                .get(owner)
+                .is_some_and(|stamp| uuid::Uuid::parse_str(stamp).is_ok_and(|uuid| !uuid.is_nil()))
+            && effective_contains(owner),
+        "ordinary versions lacks its root descriptor"
+    );
+    let descriptor = ibcmd_restructure::brace::parse_row_strict(&plain(owner)?)?;
+    let facts = configuration_service_facts(&descriptor)?;
+    ensure!(
+        facts.uuid == *owner,
+        "ordinary root and configuration descriptor identities differ"
+    );
+    let version = plain(service::VERSION)?;
+    // A repeated empty-stage no-op need not identify a target platform.
+    // Bind the service compatibility even then, without inferring its target.
+    // Actual publication checks the full selected profile's service contract.
+    if let Some(profile) = profile {
+        validate_service_version_plain(&version, facts.compatibility, xml_dialect(profile))?;
+    } else {
+        ensure!(
+            parse_version_plain(&version)?.compatibility == facts.compatibility,
+            "configuration version compatibility differs from its descriptor"
+        );
+    }
+    if stage.is_some() {
+        let old_root = parse_root_plain(
+            &active
+                .plain(service::ROOT)?
+                .context("missing active root")?,
+        )?;
+        ensure!(
+            old_root.configuration_uuid == root.configuration_uuid
+                && old_root.signature == root.signature,
+            "module-only stage changes the root identity or opaque signature"
+        );
+        // The checker below interprets the complete empty/removal marker
+        // using the existing shared rule. Do not duplicate its protocol.
+    }
+    Ok(())
+}
+
+fn xml_dialect(profile: BootstrapProfile) -> &'static str {
+    match profile {
+        BootstrapProfile::Platform83 => "2.20",
+        BootstrapProfile::Platform85 => "2.21",
+    }
+}
+
+/// Complete effective inventory and typed root binding for a native dispatch
+/// or repeated empty-stage check. Path is entered only after the ordinary
+/// physical inventory/reset guard has admitted every named native pair.
+pub(crate) fn validate_native_inventory_bindings(
+    source: &ConfigurationSnapshot,
+    active: &ConfigurationVersions,
+    staged: Option<&ConfigurationVersions>,
+) -> Result<()> {
+    let old = Rows::new(&source.active)?;
+    inventory(&old, None, active, None)?;
+    if let Some(versions) = staged {
+        let stage = Rows::new(&source.staged)?;
+        inventory(&old, Some(&stage), versions, None)?;
+    }
+    Ok(())
+}
+
+struct Provider<'a, 'r> {
+    old: &'r Rows<'a>,
+    staged: &'r Rows<'a>,
+    changed: RefCell<BTreeSet<String>>,
+    template_owners: RefCell<BTreeMap<String, String>>,
+    profile: BootstrapProfile,
+    compatibility: u32,
+}
+
+fn ordinary_module(blob: &[u8]) -> Result<()> {
+    validate_module_payload(blob)?;
+    // Do not try to interpret or regenerate protected/opaque module text.
+    // The existing reader accepts only ordinary UTF-8 source in a container.
+    if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
+        ibcmd_module_blob::unpack_module_blob_text(blob)?;
+    }
+    Ok(())
+}
+
+impl<'a, 'r> Provider<'a, 'r> {
+    fn new(old: &'r Rows<'a>, staged: &'r Rows<'a>, profile: BootstrapProfile) -> Result<Self> {
+        Ok(Self {
+            old,
+            staged,
+            changed: RefCell::default(),
+            template_owners: RefCell::default(),
+            profile,
+            compatibility: parse_version_plain(
+                &old.plain(service::VERSION)?
+                    .context("missing active version")?,
+            )?
+            .compatibility,
+        })
+    }
+
+    /// Classify every physically staged body of a declared CommonTemplate
+    /// even when its bytes are identical. Both ordinary publication routes
+    /// must bind the root owner, exact retained descriptor, suffix and codec.
+    fn validate_staged_templates(&self, inputs: &Inputs) -> Result<()> {
+        let root_owner =
+            parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
+                .configuration_uuid;
+        let root = ibcmd_restructure::brace::parse_row_strict(
+            inputs
+                .old_descriptors
+                .get(&root_owner)
+                .context("missing active root descriptor")?,
+        )?;
+        let templates: BTreeSet<_> = configuration_service_facts(&root)?
+            .children
+            .into_iter()
+            .find_map(|(kind, ids)| (kind == COMMON_TEMPLATE_KIND).then_some(ids))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        for name in self.staged.names() {
+            if let RowName::Body { owner, suffix } = parse_row_name(name)
+                && templates.contains(owner)
+            {
+                self.validate_template_body(name, owner, suffix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_template_versions(&self, inputs: &Inputs) -> Result<()> {
+        let changed = self.changed.borrow();
+        for (owner, body) in self.template_owners.borrow().iter() {
+            for name in [owner, body] {
+                let before = inputs
+                    .old_versions
+                    .get(name)
+                    .context("scalar template has no active version entry")?;
+                let after = inputs
+                    .new_versions
+                    .get(name)
+                    .context("scalar template has no staged version entry")?;
+                ensure!(
+                    !uuid::Uuid::parse_str(before)?.is_nil()
+                        && !uuid::Uuid::parse_str(after)?.is_nil()
+                        && (!changed.contains(body) || before != after),
+                    "selected scalar template owner/body version is nil or did not advance: {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_template_body(&self, name: &str, owner: &str, suffix: &str) -> Result<()> {
+        // The caller binds the declared root owner; the shared apply
+        // checker independently resolves it in its complete graph. Never
+        // use byte equality alone to admit a physically staged Template.
+        ensure!(
+            self.staged.contains(owner) && self.old.same_bytes(self.staged, owner),
+            "selected CommonTemplate requires its exact retained descriptor"
+        );
+        let descriptor = self
+            .old
+            .stored(owner)
+            .context("missing retained CommonTemplate descriptor")?;
+        let kind =
+            retained_scalar_template_kind(self.profile, self.compatibility, owner, &descriptor)?;
+        let previous = self
+            .old
+            .stored(name)
+            .context("existing CommonTemplate route has no prior body")?;
+        let next = self
+            .staged
+            .stored(name)
+            .context("staged CommonTemplate body vanished")?;
+        validate_retained_scalar_template_body(kind, suffix, &previous)
+            .context("invalid retained CommonTemplate body")?;
+        validate_retained_scalar_template_body(kind, suffix, &next)
+            .context("invalid staged CommonTemplate body")?;
+        ensure!(
+            self.template_owners
+                .borrow_mut()
+                .insert(owner.to_owned(), name.to_owned())
+                .is_none(),
+            "duplicate scalar template body role"
+        );
+        if !self.old.same_bytes(self.staged, name) {
+            self.changed.borrow_mut().insert(name.to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl RowProvider for Provider<'_, '_> {
+    fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self.old.selected(names))
+    }
+    fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self.staged.selected(names))
+    }
+    fn validate_copy_body(&self, name: &str, owner_kind: &str, suffix: &str) -> Result<()> {
+        if owner_kind == COMMON_TEMPLATE_KIND {
+            let RowName::Body { owner, .. } = parse_row_name(name) else {
+                anyhow::bail!("invalid CommonTemplate body identity");
+            };
+            ensure!(
+                self.template_owners
+                    .borrow()
+                    .get(owner)
+                    .is_some_and(|bound| bound == name),
+                "CommonTemplate copy is not bound to its declared root owner and typed body"
+            );
+            return Ok(());
+        }
+        if self.old.same_bytes(self.staged, name) {
+            return Ok(());
+        }
+        ensure!(
+            SourceAssetRegistry
+                .route_by_suffix(owner_kind, suffix)
+                .is_some_and(|route| route.codec() == SourceAssetCodec::Module),
+            "non-module body requires a typed lifecycle/service transition"
+        );
+        let old = self
+            .old
+            .stored(name)
+            .context("existing module route has no prior body")?;
+        let pending = self
+            .staged
+            .stored(name)
+            .context("classified body vanished")?;
+        ordinary_module(&old).context("active module is not ordinary copy-ready source")?;
+        ordinary_module(&pending).context("staged module is not ordinary copy-ready source")?;
+        self.changed.borrow_mut().insert(name.to_owned());
+        Ok(())
+    }
+}
+
+fn checked_inputs(old: &Rows<'_>, staged: &Rows<'_>, profile: BootstrapProfile) -> Result<Inputs> {
+    let old_versions = old.versions()?;
+    let new_versions = staged.versions()?;
+    inventory(old, None, &old_versions, Some(profile))?;
+    inventory(old, Some(staged), &new_versions, Some(profile))?;
+    let active_generation = uuid::Uuid::parse_str(&old_versions.generation)?;
+    let staged_generation = uuid::Uuid::parse_str(&new_versions.generation)?;
+    ensure!(
+        !active_generation.is_nil()
+            && !staged_generation.is_nil()
+            && active_generation != staged_generation,
+        "ordinary module generation is nil or reuses the active generation"
+    );
+    let members = |versions: &ConfigurationVersions| {
+        versions
+            .entries
+            .keys()
+            .filter(|name| !is_service(name))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    ensure!(
+        members(&old_versions) == members(&new_versions),
+        "object/asset membership requires a typed lifecycle transition"
+    );
+    let old_descriptors = old.descriptors()?;
+    let staged_descriptors = staged.descriptors()?;
+    Ok(Inputs {
+        xml_version: Some(xml_dialect(profile).into()),
+        old_descriptors,
+        old_root: old.plain(service::ROOT)?,
+        old_version: old.plain(service::VERSION)?,
+        old_inventory: old_versions.entries.keys().cloned().collect(),
+        new_inventory: new_versions.entries.keys().cloned().collect(),
+        old_versions: old_versions.entries,
+        new_versions: new_versions.entries,
+        staged_descriptors,
+        staged_root: staged.plain(service::ROOT)?,
+        staged_version: staged.plain(service::VERSION)?,
+        staged_deleted: staged.plain(service::DELETED)?,
+        staged_has_versions: true,
+        staged_names: staged.names().cloned().collect(),
+    })
+}
+
+pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<bool> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    // Only dispatch here. The chosen route subsequently validates *all*
+    // complete descriptor frames; do not inflate them twice just to find
+    // whether a retained descriptor changed.
+    for name in staged
+        .names()
+        .filter(|name| matches!(parse_row_name(name), RowName::Descriptor(_)))
+    {
+        if !old.same_bytes(&staged, name) && old.plain(name)? != staged.plain(name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn check_change(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<()> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile)?;
+    ensure!(
+        inputs
+            .staged_descriptors
+            .iter()
+            .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
+        "metadata descriptor changes require a typed service transition"
+    );
+    let provider = Provider::new(&old, &staged, profile)?;
+    provider.validate_staged_templates(&inputs)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    ensure!(
+        !verdict.needs_restructuring
+            && verdict.is_conclusive()
+            && verdict.objects.iter().all(|object| object.changes == 0),
+        "shared apply check requires a typed transition: {:?}",
+        verdict.reasons
+    );
+    let changed = provider.changed.borrow();
+    // Even a body considered semantically safe by the general checker is
+    // not admitted here unless its changed bytes were classified as a
+    // measured ordinary module or scalar Template.
+    for name in staged.names() {
+        if matches!(parse_row_name(name), RowName::Body { .. }) && !old.same_bytes(&staged, name) {
+            ensure!(
+                changed.contains(name),
+                "changed non-module body requires its typed transition: {name}"
+            );
+        }
+    }
+    ensure!(
+        !changed.is_empty(),
+        "existing module publication has no changed ordinary module body or admitted scalar template"
+    );
+    for name in changed.iter() {
+        let before = inputs
+            .old_versions
+            .get(name)
+            .context("module has no active version entry")?;
+        let after = inputs
+            .new_versions
+            .get(name)
+            .context("module has no staged version entry")?;
+        ensure!(
+            before != after && !uuid::Uuid::parse_str(after)?.is_nil(),
+            "changed module {name} has no new version identity"
+        );
+    }
+    provider.validate_template_versions(&inputs)
+}
+
+/// The narrow structural route first accounts for every byte of the retained
+/// object and asset census. The shared semantic checker and structure engine
+/// must independently agree on the sole changed Catalog descriptor.
+pub(super) fn catalog_addition(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<(ibcmd_apply_check::apply_check::Verdict, String)> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile)?;
+    let changed = inputs
+        .staged_descriptors
+        .iter()
+        .filter(|(name, bytes)| inputs.old_descriptors.get(*name) != Some(*bytes))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let [owner] = changed.as_slice() else {
+        anyhow::bail!(
+            "existing File structural route requires one retained Catalog descriptor change"
+        );
+    };
+    let active_root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
+    ensure!(
+        active_root.is_unsigned(),
+        "existing Catalog structural route requires unsigned ordinary root"
+    );
+    let root_id = active_root.configuration_uuid;
+    let root = ibcmd_restructure::brace::parse_row_strict(
+        inputs
+            .old_descriptors
+            .get(&root_id)
+            .context("missing active root descriptor")?,
+    )?;
+    let facts = configuration_service_facts(&root)?;
+    // This ordinary field-addition proof does not establish any implication
+    // for configured authorization or data-separation state.
+    ensure!(
+        !facts.children.iter().any(|(kind, ids)| kind
+            == ibcmd_restructure::service_cache::ROLE_KIND
+            && !ids.is_empty()),
+        "existing Catalog structural route has unmeasured Role-owned field semantics"
+    );
+    for (_, ids) in facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == ibcmd_restructure::schema::common_attribute_layout::KIND)
+    {
+        for id in ids {
+            let descriptor = ibcmd_restructure::brace::parse_row_strict(
+                inputs
+                    .old_descriptors
+                    .get(id)
+                    .context("declared CommonAttribute descriptor missing")?,
+            )?;
+            let (_,_,separator)=ibcmd_metadata_model::metadata_model::simple::export::common_attribute_separator_identity(&descriptor)?;
+            ensure!(
+                !separator,
+                "existing Catalog structural route does not establish data-separation semantics"
+            );
+        }
+    }
+    ensure!(
+        facts.children.iter().any(|(kind, ids)| kind
+            == ibcmd_restructure::service_cache::CATALOG_KIND
+            && ids.contains(owner)),
+        "existing File structural route requires a declared retained Catalog"
+    );
+    for name in staged.names() {
+        if name == owner || name == service::VERSIONS {
+            ensure!(
+                old.same_attributes(&staged, name),
+                "existing Catalog stage changes retained storage attributes for {name}"
+            );
+            continue;
+        }
+        if name == service::DELETED {
+            let bytes = staged
+                .plain(name)?
+                .context("empty removal marker vanished")?;
+            let count = std::str::from_utf8(&bytes)?
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .parse::<usize>()?;
+            ensure!(
+                count == 0,
+                "existing Catalog additive stage cannot remove rows"
+            );
+        } else {
+            ensure!(
+                old.same_bytes(&staged, name) && old.same_attributes(&staged, name),
+                "existing Catalog additive stage changes unrelated row {name}"
+            );
+        }
+    }
+    let before = inputs
+        .old_versions
+        .get(owner)
+        .context("retained Catalog has no active version")?;
+    let after = inputs
+        .new_versions
+        .get(owner)
+        .context("retained Catalog has no staged version")?;
+    ensure!(
+        before != after
+            && !uuid::Uuid::parse_str(before)?.is_nil()
+            && !uuid::Uuid::parse_str(after)?.is_nil(),
+        "changed Catalog has no new nonnil version identity"
+    );
+    // The complete unrelated stage equality check above remains the rule:
+    // no changed body is admitted in this structural transition. Equality
+    // alone, however, is not the typed admission of a staged template.
+    let provider = Provider::new(&old, &staged, profile)?;
+    provider.validate_staged_templates(&inputs)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    ensure!(
+        provider.changed.borrow().is_empty(),
+        "existing Catalog additive stage changes a body"
+    );
+    provider.validate_template_versions(&inputs)?;
+    ensure!(
+        verdict.needs_restructuring && !verdict.incomplete,
+        "shared check did not prove a structural Catalog transition: {:?}",
+        verdict.reasons
+    );
+    Ok((verdict, owner.clone()))
+}

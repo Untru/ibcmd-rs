@@ -105,9 +105,11 @@ pub fn prepare_dump_config_with(
         let platform = {
             let probe_args: &MssqlDumpConfigArgs = args;
             let probe = || {
-                crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
-                    probe_args,
-                )
+                ibcmd_cancel::exclusive(|| {
+                    crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
+                        probe_args,
+                    )
+                })
             };
             let server = (!offline || given(matches, "server")).then_some(args.server.as_str());
             resolve_platform(
@@ -284,11 +286,7 @@ fn profile_xml(
     explicit_xml: bool,
     source_version: &mut InfobaseConfigSourceVersion,
 ) -> Result<()> {
-    let build = profile
-        .id()
-        .strip_prefix("platform-")
-        .unwrap_or(profile.id());
-    let profile_platform = crate::platform::parse(build)?;
+    let profile_platform = crate::platform::for_native_profile(profile)?;
     match platform {
         Some(platform) => {
             if platform != profile_platform && platform != profile_platform.release_spec()? {

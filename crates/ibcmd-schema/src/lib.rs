@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod characteristics;
+pub mod command_service_cache;
+pub mod common_resource;
 pub mod configuration_mobile;
 pub mod configuration_rights;
 pub mod configuration_root;
@@ -4755,6 +4757,23 @@ impl<'a> MetadataDataPath<'a> {
     pub const fn member_name(self) -> &'a str {
         self.member_name
     }
+}
+
+/// The adopted owner families whose children may supply a form binding.
+pub fn form_metadata_owner_family(value: &str) -> Option<GeneratedMetadataOwnerFamily> {
+    let (family, name) = value.split_once('.')?;
+    if name.is_empty() || name.contains('.') {
+        return None;
+    }
+    let family = GeneratedMetadataOwnerFamily::parse(family)?;
+    matches!(
+        family,
+        GeneratedMetadataOwnerFamily::Catalog
+            | GeneratedMetadataOwnerFamily::Document
+            | GeneratedMetadataOwnerFamily::DataProcessor
+            | GeneratedMetadataOwnerFamily::InformationRegister
+    )
+    .then_some(family)
 }
 
 /// Parse one exact metadata data path used by form bindings.
@@ -19593,6 +19612,8 @@ pub mod metadata_child_storage_facts {
         }
     }
 }
+pub mod common_attribute;
+pub mod functional_option_cache;
 /// Closed legacy record revisions and normalized configuration coordinates.
 pub mod metadata_kind;
 pub mod metadata_record_upgrades;
@@ -19605,5 +19626,8 @@ pub mod websocket_client;
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
 
+pub mod accumulation_register;
 pub mod dcs_picture_values;
+pub mod information_register;
 pub mod information_register_policy;
+pub mod metadata_attribute_body;

@@ -27,7 +27,7 @@
 //! writes for an adopted object.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,6 +35,12 @@ use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
 use ibcmd_core::storage::StorageImage;
+
+pub(super) mod base_snapshot;
+pub use base_snapshot::{
+    file_active_extension_base_provider, file_active_extension_base_provider_for_write,
+    mssql_active_extension_base_provider,
+};
 use sha1::{Digest, Sha1};
 
 use super::{
@@ -47,8 +53,11 @@ use crate::sql::SqlExec;
 mod defined_types;
 mod form;
 mod project;
+mod standalone;
 #[doc(hidden)]
 pub use defined_types::{BaseDefinedType, read_base_defined_type};
+#[doc(hidden)]
+pub use standalone::standalone_local_cfe_paths;
 #[doc(hidden)]
 pub mod properties;
 pub(super) mod root;
@@ -448,6 +457,10 @@ impl std::fmt::Debug for ExtensionContext {
 pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
+    /// Managed-form XML bodies in the explicitly supplied main source, by
+    /// their form descriptor UUID. This index never adds an extension entry.
+    pub form_sources: BTreeMap<String, PathBuf>,
+    pub main_source_root: Option<PathBuf>,
     /// Standard fields declared by main-configuration catalogues, keyed by
     /// the catalogue object UUID (not its mutable name).
     pub catalog_fields: BTreeMap<String, ibcmd_form_body::MetadataTableStandardAttributes>,
@@ -508,9 +521,7 @@ impl ExtensionContext {
         let _ = self.indexes.set(ResolvedIndexes {
             type_index: type_index.clone(),
             object_refs: object_refs.clone(),
-            catalog_fields: BTreeMap::new(),
-            constant_type_patterns: BTreeMap::new(),
-            compatibility_mode: None,
+            ..ResolvedIndexes::default()
         });
     }
 
@@ -610,19 +621,19 @@ impl ExtensionContext {
     /// Add base children to the form's reference universe by adopted object
     /// identity. Keep the extension's own references authoritative and refuse
     /// a child whose effective name cannot be established unambiguously.
-    pub(crate) fn inherit_form_catalog_children(
+    pub(crate) fn inherit_form_metadata_children(
         &self,
         form_refs: &mut BTreeMap<String, String>,
     ) -> Result<()> {
         let Some(base) = self.base_indexes() else {
             return Ok(());
         };
-        let mut inherited = Vec::new();
+        let mut inherited = BTreeMap::new();
         for (uuid, header) in &self.adopted {
-            let Some(name) = form_refs
-                .get(uuid)
-                .filter(|name| is_catalog_reference(name))
-            else {
+            let Some(name) = form_refs.get(uuid) else {
+                continue;
+            };
+            let Some(family) = ibcmd_schema::form_metadata_owner_family(name) else {
                 continue;
             };
             let base_uuid = header.extended_object.as_deref().unwrap_or(uuid);
@@ -630,23 +641,24 @@ impl ExtensionContext {
                 .object_refs
                 .get(&base_uuid.to_ascii_lowercase())
                 .with_context(|| {
-                    format!("adopted catalogue {uuid} has no base object {base_uuid}")
+                    format!("adopted form data owner {uuid} has no base object {base_uuid}")
                 })?;
-            if !is_catalog_reference(base_name) {
-                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            if ibcmd_schema::form_metadata_owner_family(base_name) != Some(family) {
+                bail!("adopted form data owner {uuid} has a different base metadata kind");
             }
             let prefix = format!("{base_name}.");
             for (child_id, child_name) in &base.object_refs {
                 let Some(suffix) = child_name.strip_prefix(&prefix) else {
                     continue;
                 };
-                let Some((kind, child)) = suffix.split_once('.') else {
-                    continue;
-                };
-                if child.is_empty()
-                    || child.contains('.')
-                    || !ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
-                {
+                let supported = ibcmd_schema::parse_metadata_data_path(child_name).is_some()
+                    || (family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog
+                        && suffix.split_once('.').is_some_and(|(kind, child)| {
+                            !child.is_empty()
+                                && !child.contains('.')
+                                && ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
+                        }));
+                if !supported {
                     continue;
                 }
                 let effective = format!("{name}.{suffix}");
@@ -654,7 +666,7 @@ impl ExtensionContext {
                     .get(child_id)
                     .is_some_and(|existing| existing != &effective)
                 {
-                    bail!("conflicting effective catalogue child {child_id}");
+                    bail!("conflicting effective form data owner child {child_id}");
                 }
                 for adopted_child in self.adopted.values().filter(|item| {
                     item.extended_object
@@ -665,10 +677,14 @@ impl ExtensionContext {
                         .get(&adopted_child.uuid)
                         .is_none_or(|existing| existing != &effective)
                     {
-                        bail!("unresolved adopted catalogue child {child_id}");
+                        bail!("unresolved adopted form data owner child {child_id}");
                     }
                 }
-                inherited.push((child_id.clone(), effective));
+                if let Some(previous) = inherited.insert(child_id.clone(), effective.clone())
+                    && previous != effective
+                {
+                    bail!("conflicting adopted owners of form data child {child_id}");
+                }
             }
         }
         form_refs.extend(inherited);
@@ -692,12 +708,8 @@ impl ExtensionContext {
 }
 
 fn is_catalog_reference(name: &str) -> bool {
-    let Some((family, object)) = name.split_once('.') else {
-        return false;
-    };
-    family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog.token()
-        && !object.is_empty()
-        && !object.contains('.')
+    ibcmd_schema::form_metadata_owner_family(name)
+        == Some(ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog)
 }
 
 static ACTIVE: RwLock<Option<Arc<ExtensionContext>>> = RwLock::new(None);
@@ -784,8 +796,78 @@ mod effective_catalog_fields_regression {
         let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
         let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
 
-        context.inherit_form_catalog_children(&mut names).unwrap();
+        context.inherit_form_metadata_children(&mut names).unwrap();
         assert_eq!(names[child], "Catalog.Renamed.Attribute.Field");
+    }
+
+    #[test]
+    fn inherited_form_data_paths_resolve_exact_documents_and_data_processors() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let child_id = "10000000-0000-4000-8000-000000000003";
+        let foreign_id = "10000000-0000-4000-8000-000000000004";
+        for (family, suffix) in [
+            ("Document", "TabularSection.Lines.Attribute.Product"),
+            ("DataProcessor", "Attribute.Options"),
+            ("InformationRegister", "Dimension.Product"),
+        ] {
+            let header = AdoptedHeader {
+                uuid: own.to_owned(),
+                properties: Vec::new(),
+                extended_object: Some(base_id.to_owned()),
+                added_values: Vec::new(),
+            };
+            let base = ResolvedIndexes {
+                object_refs: [
+                    (base_id.to_owned(), format!("{family}.Original")),
+                    (child_id.to_owned(), format!("{family}.Original.{suffix}")),
+                    (foreign_id.to_owned(), format!("{family}.Foreign.{suffix}")),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+            let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+            let mut names = [(own.to_owned(), format!("{family}.Renamed"))].into();
+            context.inherit_form_metadata_children(&mut names).unwrap();
+            assert_eq!(names[child_id], format!("{family}.Renamed.{suffix}"));
+            assert!(!names.contains_key(foreign_id));
+        }
+    }
+
+    #[test]
+    fn inherited_form_child_aliases_must_have_one_effective_owner() {
+        let own_a = "10000000-0000-4000-8000-000000000001";
+        let own_b = "10000000-0000-4000-8000-000000000002";
+        let main_id = "10000000-0000-4000-8000-000000000003";
+        let field_id = "10000000-0000-4000-8000-000000000004";
+        let header = |id: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(main_id.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (main_id.to_owned(), "Document.Main".to_owned()),
+                (
+                    field_id.to_owned(),
+                    "Document.Main.Attribute.Code".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own_a), header(own_b)])
+            .with_base_provider(Some(provider));
+        let mut names = [
+            (own_a.to_owned(), "Document.First".to_owned()),
+            (own_b.to_owned(), "Document.Second".to_owned()),
+        ]
+        .into();
+        assert!(context.inherit_form_metadata_children(&mut names).is_err());
+        assert!(!names.contains_key(field_id));
     }
 
     #[test]
@@ -824,7 +906,7 @@ mod effective_catalog_fields_regression {
         .into();
         let original = names.clone();
 
-        assert!(context.inherit_form_catalog_children(&mut names).is_err());
+        assert!(context.inherit_form_metadata_children(&mut names).is_err());
         assert_eq!(names, original);
     }
 
@@ -862,7 +944,7 @@ mod effective_catalog_fields_regression {
         // Forms live in their separate form-reference index, not object_refs.
         let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
 
-        context.inherit_form_catalog_children(&mut names).unwrap();
+        context.inherit_form_metadata_children(&mut names).unwrap();
         assert_eq!(names[base_field], "Catalog.Renamed.Attribute.Field");
         assert!(!names.contains_key(base_form));
     }
@@ -1080,6 +1162,84 @@ pub fn export_extension_image_to_source(
     )
 }
 
+/// Database-style extension export from the exact assembled active CAS
+/// archive. Retain Source accounting rather than constructing a second,
+/// compatibility-bounded in-memory StorageImage of the same payloads.
+#[doc(hidden)]
+pub fn export_active_extension_rows_to_source(
+    mut rows: BTreeMap<String, Vec<u8>>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    base: BaseIndexProvider,
+    source_profile: &'static str,
+) -> Result<StorageImageSourceExportReport> {
+    use super::cas::CasManifest;
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{
+        limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::StorageBuildError,
+    };
+    let packed_manifest = rows
+        .remove("configinfo")
+        .context("active CAS archive has no manifest")?;
+    let manifest = CasManifest::decode_source(&packed_manifest)?;
+    let identity = manifest.identity();
+    let observed = match identity.storage_format {
+        80_327 => InfobaseConfigSourceVersion::V2_20,
+        80_501 => InfobaseConfigSourceVersion::V2_21,
+        _ => bail!("unclassified active CAS archive profile"),
+    };
+    anyhow::ensure!(
+        observed == source_version && !identity.configuration_id.is_nil(),
+        "active CAS archive identity or profile differs"
+    );
+    let root = identity.configuration_id.hyphenated().to_string();
+    let mut decoder =
+        PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
+    let mut records = Vec::new();
+    records.try_reserve_exact(manifest.entries().len())?;
+    for entry in manifest.entries() {
+        crate::cancel::check()?;
+        let packed = rows
+            .remove(&entry.logical_name)
+            .context("active CAS archive is missing a manifest body")?;
+        entry.content_hash.verify_source_bytes(&packed)?;
+        decoder.verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        })?;
+        if entry.logical_name == root {
+            validate_cfe_root_descriptor(&packed, &root)?;
+        }
+        records.push((
+            DirectStorageExportRecord {
+                logical_name: entry.logical_name.clone(),
+                logical_key: entry.logical_name.clone(),
+                part_count: 1,
+                packed_bytes: packed.len(),
+            },
+            packed,
+        ));
+    }
+    anyhow::ensure!(
+        rows.is_empty()
+            && records
+                .iter()
+                .any(|(record, _)| record.logical_name == root),
+        "active CAS archive contains an incomplete or unclassified manifest inventory"
+    );
+    let physical_entries = records.len();
+    export_extension_records_to_source(
+        records,
+        Some(source_profile.to_owned()),
+        physical_entries,
+        output_dir,
+        false,
+        source_version,
+        Some(base),
+        true,
+    )
+}
+
 /// File and database extensions share the same adoption normalization and XML
 /// projection. A CFE's manifest is checked against the exact packed payloads
 /// before it is accepted; it is a container index, not an XML source asset.
@@ -1132,12 +1292,7 @@ pub fn export_extension_entries_with_base_to_source(
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
-        .context("CFE configuration root descriptor")?
-        .context("CFE configuration root has no adopted header")?;
-    if !root.is_root {
-        bail!("CFE manifest identity {root_name} does not name a configuration root");
-    }
+    validate_cfe_root_descriptor(root_payload, &root_name)?;
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
         let payload = names
@@ -1311,6 +1466,7 @@ fn export_extension_records_to_source(
         // foreign references.
         None,
         write_dump_info,
+        None,
     );
     let context = active();
     drop(guard);
@@ -1358,6 +1514,9 @@ fn export_extension_records_to_source(
         }
     }
     entries.extend(refused);
+    // Successful projection only rewrites paths already in the writer's
+    // receipt. Removal on a projection error is paired with a failed row;
+    // a strict source caller cannot authorize that incomplete receipt.
     report.storage = StorageExportReport::from_parts(
         report.storage.source_profile.clone(),
         report.storage.physical_entries,
@@ -1403,6 +1562,73 @@ pub fn base_index_provider(
     Arc::new(move || fetch_base_indexes(&sql, &database, source_version).ok())
 }
 
+#[doc(hidden)]
+pub struct BaseDescriptorSources {
+    pub references: BTreeMap<String, String>,
+    pub descriptors: BTreeMap<String, (PathBuf, Vec<u8>)>,
+}
+
+/// Read selected base descriptors using the same catalogue owner and type
+/// indexes as the main-configuration exporter.
+#[doc(hidden)]
+pub fn read_base_descriptor_sources(
+    sql: &SqlExec,
+    database: &str,
+    ids: &std::collections::BTreeSet<String>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<BaseDescriptorSources> {
+    let rows = super::fetch::fetch_metadata_rows(sql, database, "Config")?;
+    let texts = super::build_metadata_text_rows(&rows);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    if ids.is_empty() {
+        return Ok(BaseDescriptorSources {
+            references: objects.references,
+            descriptors: BTreeMap::new(),
+        });
+    }
+    let types = super::build_metadata_type_indexes_from_texts(&texts);
+    let forms = super::build_complete_form_source_reference_index(&texts);
+    let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
+    let type_leaves =
+        super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
+    let mut descriptors = BTreeMap::new();
+    for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
+        let source = super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
+            row,
+            &types.references,
+            &types.reference_collisions,
+            &objects.references,
+            &objects.resolutions,
+            &objects.references,
+            &objects.references,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &forms,
+            &templates,
+            &BTreeMap::new(),
+            version,
+            &type_leaves,
+        )
+        .with_context(|| format!("cannot export the active base descriptor {}", row.file_name))?;
+        anyhow::ensure!(
+            descriptors
+                .insert(row.file_name.clone(), (source.relative_path, source.xml))
+                .is_none(),
+            "active base descriptor {} is ambiguous",
+            row.file_name,
+        );
+    }
+    anyhow::ensure!(
+        ids.iter().all(|id| descriptors.contains_key(id)),
+        "an active base descriptor is absent"
+    );
+    Ok(BaseDescriptorSources {
+        references: objects.references,
+        descriptors,
+    })
+}
+
 /// The indexes of [`fetch_base_indexes`] over metadata rows already read.
 #[expect(private_interfaces, reason = "moved verbatim in #559; cleanup later")]
 pub(crate) fn base_indexes_from_rows(
@@ -1410,10 +1636,31 @@ pub(crate) fn base_indexes_from_rows(
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
     let texts = super::build_metadata_text_rows(rows);
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    base_indexes_from_texts(&texts, source_version)
+}
+
+/// A closed declared base graph cannot silently lose a descriptor while it
+/// is converted to the indexes used by the extension renderer.
+pub(super) fn base_indexes_from_rows_checked(
+    rows: &[super::ConfigRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<ResolvedIndexes> {
+    let audit = super::build_metadata_text_rows_audited(rows);
+    anyhow::ensure!(
+        audit.rows.len() == rows.len() && audit.misses.is_empty(),
+        "incomplete extension base metadata index"
+    );
+    Ok(base_indexes_from_texts(&audit.rows, source_version))
+}
+
+fn base_indexes_from_texts(
+    texts: &[super::MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> ResolvedIndexes {
+    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
-        &texts,
+        texts,
         &objects.references,
         &types.references,
     );
@@ -1456,9 +1703,10 @@ pub(crate) fn base_indexes_from_rows(
         catalog_fields,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
-            &texts,
+            texts,
             source_version,
         ),
+        ..ResolvedIndexes::default()
     }
 }
 
@@ -1514,6 +1762,27 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+    /// The outer Configuration UUID rather than its inner module-group UUID.
+    root_identity: Option<String>,
+}
+
+/// Check the standalone CFE configuration root before using its manifest.
+pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
+    let root = normalize_row(packed)
+        .context("CFE configuration root descriptor")?
+        .context("CFE configuration root has no adopted header")?;
+    if !root.is_root {
+        bail!("CFE manifest identity {root_name} does not name a configuration root");
+    }
+    let identity = root
+        .root_identity
+        .context("CFE configuration root has no valid outer UUID")?;
+    if !identity.eq_ignore_ascii_case(root_name) {
+        bail!(
+            "CFE manifest identity {root_name} does not match the root descriptor UUID {identity}"
+        );
+    }
+    Ok(())
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
@@ -1532,11 +1801,22 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
+    let root_identity = if is_root {
+        let text = normalized.text.trim();
+        if scan_braced_end(text, 0) == Some(text.len()) {
+            super::refs::configuration_root_envelope_identity(text)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let packed = ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
         is_root,
+        root_identity,
     }))
 }
 
@@ -1672,7 +1952,20 @@ fn adjust_form_files(
     let adopted = entry
         .logical_name
         .strip_suffix(".0")
-        .is_some_and(|uuid| context.adopted(uuid).is_some());
+        .and_then(|uuid| context.adopted(uuid));
+    let inherited_tables = adopted
+        .and_then(|header| {
+            let base = context.base_indexes()?;
+            let uuid = header.extended_object.as_ref().unwrap_or(&header.uuid);
+            base.form_sources.get(uuid)
+        })
+        .map(|source| {
+            let bytes = std::fs::read(source).with_context(|| {
+                format!("failed to read main form tables from {}", source.display())
+            })?;
+            ibcmd_form_writer::inherited_form_table_bindings(&bytes)
+        })
+        .transpose()?;
     let old_root = context
         .compatibility()
         .is_some_and(|compatibility| compatibility < FIRST_COMPATIBILITY_WITH_SCHEMA_NAMESPACE);
@@ -1685,10 +1978,10 @@ fn adjust_form_files(
         let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         let mut adjusted = text.clone();
-        if let Some(upgraded) = form::upgrade_items(&adjusted) {
+        if let Some(upgraded) = form::upgrade_items(&adjusted, inherited_tables.as_ref()) {
             adjusted = upgraded;
         }
-        if adopted {
+        if adopted.is_some() {
             let packed = packed_rows
                 .get(&entry.logical_name)
                 .context("the adopted form's storage body is missing")?;
@@ -1866,6 +2159,36 @@ mod tests {
         assert!(normalize_descriptor(text).is_err());
     }
 
+    #[test]
+    fn cfe_root_descriptor_must_match_manifest_configuration_identity() {
+        let packed = include_bytes!(
+            "../../../../../tests/fixtures/native-evidence/extension-empty/rows/6a5f6dac-3040-4142-b853-482f745e1e4b.bin"
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_ok()
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6A5F6DAC-3040-4142-B853-482F745E1E4B").is_ok()
+        );
+        for wrong in [
+            "efc14f05-e4ab-4235-8c63-9082143c3ca9",
+            "3bb3cd0d-9a33-4347-a696-a171c77bee19",
+        ] {
+            assert!(
+                validate_cfe_root_descriptor(packed, wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match the root descriptor UUID")
+            );
+        }
+        let mut trailing = ibcmd_module_blob::inflate_raw(packed).unwrap();
+        trailing.extend_from_slice(b"{}");
+        let packed = ibcmd_module_blob::deflate_raw(&trailing).unwrap();
+        assert!(
+            validate_cfe_root_descriptor(&packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_err()
+        );
+    }
+
     /// The extension context is process-wide, and the ordinary converters read
     /// it: a test that runs an extension export beside the other tests of this
     /// process would turn some of them into extension conversions. Such a test
@@ -1900,6 +2223,7 @@ mod tests {
         ) {
             return;
         }
+        let _engine = ibcmd_cancel::engine();
         use crate::mssql_dump::MetadataSourceFailureClass;
         use crate::mssql_dump::configuration_interface_pair_tests::{fixture, physical, tuple_mut};
         use ibcmd_metadata_model::metadata_model::brace::Brace;
@@ -1948,11 +2272,8 @@ mod tests {
         use flate2::{Compression, write::DeflateEncoder};
         use std::io::Write as _;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        // The isolated child still uses the engine's shared global-state lock.
+        let _engine = ibcmd_cancel::engine();
 
         const ROOT: &str = "6a5f6dac-3040-4142-b853-482f745e1e4b";
         const LANGUAGE: &str = "efc14f05-e4ab-4235-8c63-9082143c3ca9";
@@ -2289,11 +2610,7 @@ mod tests {
         let dir = root.join(case);
         let image = upstream_image(&dir)?;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let out = std::env::temp_dir().join(format!(
             "ibcmd-upstream-{}-{}",
             std::process::id(),

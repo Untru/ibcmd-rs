@@ -8,19 +8,29 @@
 //! This import builds the same stage with the file infobase's builder
 //! (`crate::file_infobase::plan_stage`) over the database's `config` rows,
 //! checks it, and replaces `configsave` with it in one transaction.
+//! Selected-file import uses a separate direct delta planner and the checked
+//! physical transaction owner; it never deletes/replaces an occupied stage.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use ibcmd_config_apply::snapshot::{StoredTimestamp, postgres as snapshot};
 use ibcmd_filedb::{ConfigRow, Timestamp};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cli::InfobaseConfigImportArgs;
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport};
 use crate::sql::SqlParam;
-use crate::sql::postgres::{PgClient, PgConnection, copy_rows, decode_bytea};
+use crate::sql::postgres::{
+    PgClient, PgConnection, TransactionMarker, TransactionStatus, copy_rows, decode_bytea,
+    query_on_with_tag,
+};
 
 pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
 ) -> Result<InfobaseConfigImportReport> {
+    if args.native_files.is_some() {
+        return crate::file_infobase::import_selected_postgres(config, args);
+    }
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow!("no PostgreSQL database"))?;
@@ -53,14 +63,32 @@ pub(crate) fn load_cf(
     config: &ConnectionConfig,
     input: &std::path::Path,
 ) -> Result<InfobaseConfigImportReport> {
+    load_cf_with_check(config, input, &mut || {
+        crate::cancel::check().map_err(Into::into)
+    })
+}
+
+fn load_cf_with_check(
+    config: &ConnectionConfig,
+    input: &std::path::Path,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<InfobaseConfigImportReport> {
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow!("no PostgreSQL database"))?;
     let database = target.database.clone();
     PgClient::new(target).with_session(|connection| {
-        begin_stage(connection)?;
-        let stage = crate::file_infobase::plan_cf_stage(read_rows(connection, "config")?, input)?;
-        let before = write_stage(connection, &stage.rows)
+        let identities = core_identities(connection)?;
+        let mut tx = snapshot::LockedSnapshot::begin(connection)?;
+        ensure!(
+            core_identities(tx.connection())? == identities,
+            "PostgreSQL CF core relation identities changed"
+        );
+        ibcmd_config_apply::config_reset::require_ordinary_stage_context(tx.snapshot())?;
+        let stage =
+            crate::file_infobase::plan_cf_stage_from_snapshot(&tx.snapshot().active, input)?;
+        check()?;
+        let before = write_stage(tx, &stage.rows, &identities, check)
             .with_context(|| format!("не удалось записать configsave базы {}", database))?;
         let after = stage.rows.len();
         Ok(stage.load_report(
@@ -71,6 +99,60 @@ pub(crate) fn load_cf(
             None,
         ))
     })
+}
+
+/// Pre-admit ordinary local physical tables before name-based locks, then
+/// compare OIDs under the held snapshot and again before publication.
+fn core_identities(connection: &mut PgConnection) -> Result<BTreeMap<String, u32>> {
+    const CORE: [&str; 6] = [
+        "config",
+        "configsave",
+        "dbschema",
+        "files",
+        "params",
+        "schemastorage",
+    ];
+    let names = CORE.join("','");
+    let query = format!(
+        "SELECT c.relname::pg_catalog.text, c.oid::pg_catalog.text, (c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('{names}') ORDER BY c.relname"
+    );
+    let state = connection
+        .transaction_status()
+        .context("CF catalog session undrained")?;
+    ensure!(
+        matches!(
+            state,
+            TransactionStatus::Idle | TransactionStatus::InTransaction
+        ),
+        "CF catalog session failed"
+    );
+    let marker = connection.transaction_marker();
+    let mut identities = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let (_, tag) = query_on_with_tag(connection, &query, &[], &mut |mut row| {
+        ensure!(
+            row.values.len() == 3 && row.i64(2)? == 1,
+            "nonordinary PostgreSQL CF core relation"
+        );
+        let name = row.take_text(0)?;
+        let oid = row.take_text(1)?.parse::<u32>()?;
+        ensure!(
+            oid != 0
+                && CORE.contains(&name.as_str())
+                && seen.insert(oid)
+                && identities.insert(name, oid).is_none(),
+            "invalid PostgreSQL CF relation identity"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        identities.len() == CORE.len()
+            && tag.as_deref() == Some("SELECT 6")
+            && connection.transaction_status() == Some(state)
+            && connection.transaction_marker() == marker,
+        "incomplete PostgreSQL CF relation census"
+    );
+    Ok(identities)
 }
 
 /// Hold the configuration generation stable until its replacement stage commits.
@@ -174,279 +256,183 @@ fn copy_row(row: &ConfigRow, timestamp: &str) -> Vec<u8> {
     bytes
 }
 
-/// Replaces `configsave` with `rows` in one transaction; returns the rows it
-/// held before.
-fn write_stage(connection: &mut PgConnection, rows: &[ConfigRow]) -> Result<usize> {
-    let written = (|| -> Result<usize> {
-        let mut before = 0;
-        let mut can_copy = false;
-        connection.query(
-            "SELECT count(*), has_database_privilege(current_database(), 'TEMP') FROM configsave",
-            &mut |row| {
-                let count = row
-                    .first()
-                    .and_then(Option::as_deref)
-                    .context("missing configsave count")?;
-                before = std::str::from_utf8(count)?.parse()?;
-                can_copy = row.get(1).and_then(Option::as_deref) == Some(b"t");
-                Ok(())
-            },
-        )?;
-        connection.query("DELETE FROM configsave", &mut |_| Ok(()))?;
-        if !can_copy {
-            for row in rows {
-                connection.query(&insert_statement(row), &mut |_| Ok(()))?;
-            }
-            return Ok(before);
-        }
-        // Keep the platform-specific mvarchar cast and the database's local
-        // timestamp on the server. The wire representation uses core PG types.
-        connection.query(
+/// Stage changes are admitted and verified on the held six-table snapshot.
+fn transaction_owned(connection: &PgConnection, marker: TransactionMarker) -> Result<()> {
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction)
+            && connection.transaction_marker() == Some(marker),
+        "PostgreSQL CF stage transaction ownership changed"
+    );
+    Ok(())
+}
+
+fn checked_command(
+    connection: &mut PgConnection,
+    marker: TransactionMarker,
+    statement: &str,
+    expected: &str,
+) -> Result<()> {
+    transaction_owned(connection, marker)?;
+    let tags =
+        connection.query_with_tags(statement, &mut |_| bail!("unexpected CF stage command row"))?;
+    ensure!(
+        tags == [expected],
+        "PostgreSQL CF stage command completion not confirmed"
+    );
+    transaction_owned(connection, marker)
+}
+
+fn require_insert_layout(connection: &mut PgConnection, marker: TransactionMarker) -> Result<()> {
+    snapshot::require_configsave_layout(connection)?;
+    let mut observed = false;
+    let (_, tag) = query_on_with_tag(
+        connection,
+        "SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid='public.configsave'::pg_catalog.regclass AND contype NOT IN ('p','n'))",
+        &[],
+        &mut |row| {
+            ensure!(
+                !observed && row.values.len() == 1 && row.i64(0)? == 1,
+                "CF stage requires the measured ordinary INSERT layout"
+            );
+            observed = true;
+            Ok(())
+        },
+    )?;
+    ensure!(
+        observed && tag.as_deref() == Some("SELECT 1"),
+        "CF stage INSERT layout observation not confirmed"
+    );
+    transaction_owned(connection, marker)
+}
+
+fn stage_params(row: &ConfigRow) -> [Result<SqlParam<'_>>; 5] {
+    [
+        Ok(SqlParam::Text(&row.file_name)),
+        i32::try_from(row.attributes)
+            .map(SqlParam::I32)
+            .map_err(Into::into),
+        i64::try_from(row.data_size)
+            .map(SqlParam::I64)
+            .map_err(Into::into),
+        Ok(SqlParam::Binary(&row.binary)),
+        i32::try_from(row.part_no)
+            .map(SqlParam::I32)
+            .map_err(Into::into),
+    ]
+}
+
+/// The old stage is replaced only after all physical inputs are read and
+/// held. Every COPY/INSERT and commit has its own exact receipt.
+fn write_stage(
+    mut tx: snapshot::LockedSnapshot<'_>,
+    rows: &[ConfigRow],
+    identities: &BTreeMap<String, u32>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<usize> {
+    let before = tx.snapshot().staged.len();
+    let connection = tx.connection();
+    let marker = connection
+        .transaction_marker()
+        .context("CF stage transaction missing")?;
+    transaction_owned(connection, marker)?;
+    checked_command(
+        connection,
+        marker,
+        "SET LOCAL search_path=pg_catalog,public,pg_temp",
+        "SET",
+    )?;
+    require_insert_layout(connection, marker)?;
+    let mut metadata = None;
+    let (_, tag) = query_on_with_tag(
+        connection,
+        "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(),'TEMP'),pg_catalog.to_char(LOCALTIMESTAMP(0), 'YYYY-MM-DD\"T\"HH24:MI:SS.US AD')",
+        &[],
+        &mut |mut row| {
+            ensure!(
+                metadata.is_none() && row.values.len() == 2,
+                "CF stage clock observation ambiguous"
+            );
+            let copy = row.i64(0)?;
+            ensure!(copy == 0 || copy == 1, "invalid TEMP observation");
+            metadata = Some((copy == 1, StoredTimestamp::PostgreSql(row.take_text(1)?)));
+            Ok(())
+        },
+    )?;
+    ensure!(
+        tag.as_deref() == Some("SELECT 1"),
+        "CF stage clock observation not confirmed"
+    );
+    let (can_copy, timestamp) = metadata.context("missing CF stage clock")?;
+    transaction_owned(connection, marker)?;
+    check()?;
+    checked_command(
+        connection,
+        marker,
+        "DELETE FROM ONLY public.configsave",
+        &format!("DELETE {before}"),
+    )?;
+    if can_copy {
+        check()?;
+        checked_command(
+            connection,
+            marker,
             "CREATE TEMP TABLE ibcmd_stage (name text, attributes int4, size int8, data bytea, part int4) ON COMMIT DROP",
-            &mut |_| Ok(()),
+            "CREATE TABLE",
         )?;
         copy_rows(
             connection,
             "pg_temp.ibcmd_stage",
             &["name", "attributes", "size", "data", "part"],
             rows.iter().map(|row| {
-                [
-                    Ok(SqlParam::Text(&row.file_name)),
-                    i32::try_from(row.attributes)
-                        .map(SqlParam::I32)
-                        .map_err(Into::into),
-                    i64::try_from(row.data_size)
-                        .map(SqlParam::I64)
-                        .map_err(Into::into),
-                    Ok(SqlParam::Binary(&row.binary)),
-                    i32::try_from(row.part_no)
-                        .map(SqlParam::I32)
-                        .map_err(Into::into),
-                ]
+                let mut params = stage_params(row);
+                if let Err(error) = check() {
+                    params[0] = Err(error);
+                }
+                params
             }),
         )?;
-        connection.query(
-            "INSERT INTO configsave (filename, creation, modified, attributes, datasize, binarydata, partno) \
-             SELECT name::mvarchar, LOCALTIMESTAMP(0), LOCALTIMESTAMP(0), attributes, size, data, part FROM pg_temp.ibcmd_stage",
-            &mut |_| Ok(()),
+        transaction_owned(connection, marker)?;
+        check()?;
+        checked_command(
+            connection,
+            marker,
+            "INSERT INTO public.configsave (filename, creation, modified, attributes, datasize, binarydata, partno) SELECT name::public.mvarchar, LOCALTIMESTAMP(0), LOCALTIMESTAMP(0), attributes, size, data, part FROM pg_temp.ibcmd_stage",
+            &format!("INSERT 0 {}", rows.len()),
         )?;
-        Ok(before)
-    })();
-    match written {
-        Ok(before) => {
-            connection.query("COMMIT", &mut |_| Ok(()))?;
-            Ok(before)
-        }
-        Err(error) => {
-            let _ = connection.query("ROLLBACK", &mut |_| Ok(()));
-            Err(error)
+    } else {
+        for row in rows {
+            check()?;
+            transaction_owned(connection, marker)?;
+            let params = stage_params(row).into_iter().collect::<Result<Vec<_>>>()?;
+            let (_, tag) = query_on_with_tag(
+                connection,
+                "INSERT INTO public.configsave (filename, creation, modified, attributes, datasize, binarydata, partno) VALUES (CAST($1 AS public.mvarchar), LOCALTIMESTAMP(0), LOCALTIMESTAMP(0), $2, $3, $4, $5)",
+                &params,
+                &mut |_| bail!("unexpected CF stage INSERT row"),
+            )?;
+            ensure!(
+                tag.as_deref() == Some("INSERT 0 1"),
+                "CF stage INSERT completion not confirmed"
+            );
+            transaction_owned(connection, marker)?;
         }
     }
-}
-
-fn insert_statement(row: &ConfigRow) -> String {
-    let name = row.file_name.replace('\\', "\\\\").replace('\'', "''");
-    let mut hex = String::with_capacity(row.binary.len() * 2);
-    for byte in &row.binary {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    format!(
-        "INSERT INTO configsave (filename, creation, modified, attributes, datasize, binarydata, partno) \
-         VALUES (CAST(E'{}' AS mvarchar), LOCALTIMESTAMP(0), LOCALTIMESTAMP(0), {}, {}, decode('{hex}', 'hex'), {})",
-        name, row.attributes, row.data_size, row.part_no
-    )
+    tx.commit(|connection, before| {
+        let after = snapshot::read(connection)?;
+        crate::file_infobase::verify_cf_stage_postimage(before, &after, rows, &timestamp)?;
+        require_insert_layout(connection, marker)?;
+        ensure!(
+            core_identities(connection)? == *identities,
+            "PostgreSQL CF core relation identities changed"
+        );
+        check()
+    })?;
+    Ok(before)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wire_queries(
-        can_create_temp: bool,
-        run: impl FnOnce(&ConnectionConfig) -> Result<InfobaseConfigImportReport>,
-    ) -> Vec<String> {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        fn send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
-            stream.write_all(&[tag]).unwrap();
-            stream
-                .write_all(&((body.len() + 4) as u32).to_be_bytes())
-                .unwrap();
-            stream.write_all(body).unwrap();
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
-            let mut size = [0; 4];
-            stream.read_exact(&mut size).unwrap();
-            let mut startup = vec![0; u32::from_be_bytes(size) as usize - 4];
-            stream.read_exact(&mut startup).unwrap();
-            send(&mut stream, b'R', &0u32.to_be_bytes());
-            send(&mut stream, b'Z', b"I");
-            let mut queries = Vec::new();
-            let mut copy_frames = Vec::new();
-            loop {
-                let mut header = [0; 5];
-                stream.read_exact(&mut header).unwrap();
-                let mut body =
-                    vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
-                stream.read_exact(&mut body).unwrap();
-                if header[0] == b'X' {
-                    break;
-                }
-                match header[0] {
-                    b'd' => {
-                        copy_frames.push(body);
-                        continue;
-                    }
-                    b'c' => {
-                        assert_eq!(
-                            copy_frames.first().unwrap(),
-                            b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0"
-                        );
-                        assert_eq!(copy_frames.pop().unwrap(), (-1i16).to_be_bytes());
-                        assert!(copy_frames.len() > 1);
-                        for row in &copy_frames[1..] {
-                            let mut fields = row.as_slice();
-                            let mut count = [0; 2];
-                            fields.read_exact(&mut count).unwrap();
-                            assert_eq!(i16::from_be_bytes(count), 5);
-                            for expected in [None, Some(4), Some(8), None, Some(4)] {
-                                let mut length = [0; 4];
-                                fields.read_exact(&mut length).unwrap();
-                                let length = usize::try_from(i32::from_be_bytes(length)).unwrap();
-                                if let Some(expected) = expected {
-                                    assert_eq!(length, expected);
-                                }
-                                fields = &fields[length..];
-                            }
-                            assert!(fields.is_empty());
-                        }
-                        send(&mut stream, b'C', b"COPY\0");
-                        send(&mut stream, b'Z', b"T");
-                        continue;
-                    }
-                    b'Q' => {}
-                    tag => panic!("unexpected frontend message {tag}"),
-                }
-                queries.push(String::from_utf8(body[..body.len() - 1].to_vec()).unwrap());
-                if queries.last().unwrap().starts_with("SELECT count(*)") {
-                    let mut row = *b"\0\x02\0\0\0\x010\0\0\0\x01t";
-                    if !can_create_temp {
-                        *row.last_mut().unwrap() = b'f';
-                    }
-                    send(&mut stream, b'D', &row);
-                }
-                if queries.last().unwrap().starts_with("COPY ") {
-                    send(&mut stream, b'G', &[1, 0, 5, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
-                    continue;
-                }
-                send(&mut stream, b'C', b"OK\0");
-                send(&mut stream, b'Z', b"I");
-            }
-            queries
-        });
-        let version = crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let config = ConnectionConfig {
-            dbms: "PostgreSQL".into(),
-            db_server: address,
-            db_name: "synthetic".into(),
-            db_user: None,
-            db_pwd: None,
-            password_source: None,
-            native_config: None,
-            format: crate::cli::InfobaseConfigFormat::Xml,
-            legacy_adapter: crate::adapters::mssql_legacy::MssqlLegacyAdapter::from_legacy_selector(
-                version,
-            ),
-            xml_version_given: true,
-            file_infobase: None,
-            postgres_snapshot: None,
-        };
-        let result = run(&config);
-        let queries = worker.join().unwrap();
-        assert!(result.is_ok(), "{result:?}");
-        queries
-    }
-
-    fn assert_locked_stage(queries: &[String]) {
-        assert_eq!(queries.first().map(String::as_str), Some("BEGIN"));
-        assert_eq!(
-            queries.get(1).map(String::as_str),
-            Some("LOCK TABLE config, configsave IN SHARE ROW EXCLUSIVE MODE")
-        );
-        assert!(queries[2].ends_with("FROM config"));
-        assert!(queries.iter().any(|sql| sql
-            == "COPY pg_temp.ibcmd_stage (name, attributes, size, data, part) FROM STDIN BINARY"));
-        assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
-    }
-
-    #[test]
-    fn a_cf_load_locks_both_tables_before_reading_its_base() {
-        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/file-infobase/tiny.cf");
-        let queries = wire_queries(true, |config| {
-            let report = load_cf(config, &input)?;
-            assert_eq!(report.operation, "infobase config load");
-            assert_eq!(report.format, "cf");
-            Ok(report)
-        });
-        assert_locked_stage(&queries);
-    }
-    #[test]
-    fn a_role_without_temp_stages_rows_with_inserts() {
-        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/file-infobase/tiny.cf");
-        let queries = wire_queries(false, |config| load_cf(config, &input));
-        assert!(
-            !queries
-                .iter()
-                .any(|query| query.starts_with("COPY ") || query.starts_with("CREATE TEMP"))
-        );
-        assert!(
-            queries
-                .iter()
-                .any(|query| query.starts_with("INSERT INTO configsave"))
-        );
-        assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
-    }
-
-    #[test]
-    fn row_names_quote_backslashes_independently_of_the_server_setting() {
-        let row = ConfigRow {
-            file_name: r"a\'b".into(),
-            part_no: 0,
-            creation: Timestamp::now_utc(),
-            modified: Timestamp::now_utc(),
-            attributes: 0,
-            data_size: 0,
-            binary: vec![],
-        };
-        assert!(insert_statement(&row).contains(r"CAST(E'a\\''b' AS mvarchar)"));
-    }
-
-    #[test]
-    fn a_row_is_inserted_with_its_name_quoted_and_bytes_in_hex() {
-        let row = ConfigRow {
-            file_name: "a'b".to_string(),
-            part_no: 1,
-            creation: Timestamp::now_utc(),
-            modified: Timestamp::now_utc(),
-            attributes: 0,
-            data_size: 20,
-            binary: vec![0, 0xab],
-        };
-        assert_eq!(
-            insert_statement(&row),
-            "INSERT INTO configsave (filename, creation, modified, attributes, datasize, binarydata, partno) \
-             VALUES (CAST(E'a''b' AS mvarchar), LOCALTIMESTAMP(0), LOCALTIMESTAMP(0), 0, 20, decode('00ab', 'hex'), 1)"
-        );
-    }
-}
+#[path = "postgres_infobase/cf_stage_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod xml_copy_tests {

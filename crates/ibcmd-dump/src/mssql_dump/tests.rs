@@ -7141,6 +7141,34 @@ fn filter_criterion_owned_forms_resolve_to_owner_paths_not_common_forms_collisio
 
     let index = build_form_source_reference_index_from_texts(&rows);
 
+    // A verified root declaration establishes the zero-owner case only.
+    // Unlisted ownerless forms and root-declared forms with subordinate
+    // owners must still be reported, including the multiple-owner case.
+    let root_forms = BTreeSet::from([form_a_uuid.to_owned()]);
+    let ownerless = rows
+        .iter()
+        .filter(|row| row.file_name == form_a_uuid || row.file_name == form_b_uuid)
+        .cloned()
+        .collect::<Vec<_>>();
+    let diagnostics =
+        build_form_owner_resolution_diagnostics_from_texts(&ownerless, Some(&root_forms));
+    assert!(!diagnostics.contains_key(&format!("{form_a_uuid}.0")));
+    assert!(diagnostics.contains_key(&format!("{form_b_uuid}.0")));
+    let contradictory =
+        build_form_owner_resolution_diagnostics_from_texts(&rows, Some(&root_forms));
+    assert!(contradictory.contains_key(&format!("{form_a_uuid}.0")));
+    let mut multiple_owners = rows.clone();
+    multiple_owners.push(
+        metadata_text_row_from_text(
+            owner_b_uuid,
+            owner_text(owner_b_uuid, "OtherOwner", form_a_uuid),
+        )
+        .unwrap(),
+    );
+    let multiple =
+        build_form_owner_resolution_diagnostics_from_texts(&multiple_owners, Some(&root_forms));
+    assert!(multiple.contains_key(&format!("{form_a_uuid}.0")));
+
     let form_a_ref = index.get(form_a_uuid).expect("form A resolved");
     let form_b_ref = index.get(form_b_uuid).expect("form B resolved");
 
@@ -7453,6 +7481,61 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
     );
     let report_json = serde_json::to_string(report).unwrap();
     assert!(!report_json.contains(opaque_raw));
+}
+
+#[test]
+fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
+    let mut root = StorageExportEntryReport::supported_packed(
+        "root",
+        "root",
+        1,
+        1,
+        vec!["Configuration.xml".to_owned()],
+    );
+    root.message = Some("validated identity".to_owned());
+    let mut omitted = StorageExportEntryReport::supported_packed(
+        "native-omitted",
+        "native-omitted",
+        1,
+        1,
+        Vec::new(),
+    );
+    omitted.message = Some("native omits this source asset".to_owned());
+    let mut assets = SourceAssetCompletenessReport {
+        native_omitted: 1,
+        ..Default::default()
+    };
+    assets.finish_inventory(SourceAssetCompletenessScope::Full, true, 1);
+    let mut report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 1,
+        storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
+        source_receipt: Some(StorageImageSourceReceipt {
+            paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
+            metadata: RootMetadataInventoryReport {
+                scope: RootMetadataInventoryScope::Full,
+                candidate_set_complete: true,
+                ..Default::default()
+            },
+            assets,
+        }),
+    };
+    assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    // Keep the legacy JSON contract unchanged, including informative notes.
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("source_receipt")
+            .is_none()
+    );
+    report
+        .source_receipt
+        .as_mut()
+        .unwrap()
+        .assets
+        .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
+    assert!(report.complete_source_paths().is_err());
 }
 
 #[test]
@@ -28434,6 +28517,7 @@ fn external_enum_design_time_values_read_base_context_without_raw_conflict_fallb
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     let owner_uuid = "11111111-1111-4111-8111-111111111111";
     let value_uuid = "22222222-2222-4222-8222-222222222222";
@@ -32361,6 +32445,28 @@ fn extracts_session_parameter_xml_with_type_from_metadata_blob() {
 
 #[test]
 fn an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type() {
+    // Ordinary converters also inspect the shared extension context.
+    const CHILD: &str = "IBCMD_RS_EMPTY_ADOPTED_PATTERN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mssql_dump::tests::an_empty_typed_pattern_is_only_valid_for_an_uncontrolled_adopted_type",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated adopted-pattern test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{AdoptedHeader, ExtensionContext, activate};
     let uuid = "11111111-1111-4111-8111-111111111111";
     let text = format!(
@@ -53861,6 +53967,7 @@ fn a_form_parse_context_takes_the_extension_export_running_when_it_is_built() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
     use super::form_body_entry::active_form_extension_export;
 
@@ -55615,6 +55722,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         );
         return;
     }
+    let _engine = ibcmd_cancel::engine();
     let root = std::env::temp_dir().join(format!(
         "ibcmd-adopted-row-cleanup-{}",
         uuid::Uuid::new_v4()
@@ -55661,6 +55769,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         true,
         false,
         false,
+        None,
         None,
     )
     .unwrap();

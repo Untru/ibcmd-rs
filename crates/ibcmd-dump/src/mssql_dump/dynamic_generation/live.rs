@@ -34,6 +34,7 @@ fn the_expression_publishes_the_rows_the_overlay_describes() -> anyhow::Result<(
     let Some(database) = std::env::var_os("IBCMD_RS_DYNGEN_DB") else {
         return Ok(());
     };
+    let _engine = ibcmd_cancel::engine();
     let database = database.to_string_lossy().into_owned();
     let main = std::env::var_os("IBCMD_RS_DYNGEN_MAIN").is_some();
     let sql = SqlExec::from_options(SqlOptions::integrated("localhost", None))?;

@@ -57,7 +57,7 @@ pub fn parse_versions(blob: &[u8]) -> Result<VersionsRow> {
 
 /// Parse an already fully validated/inflated ordinary version map. Storage
 /// callers can derive allocation from the actual stream without decoding twice.
-pub(super) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
+pub(crate) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
     let text = std::str::from_utf8(strip_bom(plain))
         .map_err(|_| anyhow!("versions: the row is not UTF-8"))?;
     let inner = text
@@ -82,7 +82,9 @@ pub(super) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
         .and_then(|value| Uuid::parse_str(value.trim()).ok())
         .ok_or_else(|| anyhow!("versions: invalid generation"))?;
     let rest = fields.next().unwrap_or("");
-    let mut entries = Vec::with_capacity(count);
+    // Count is validated against the actual inventory after parsing. Never
+    // allocate from the untrusted declared count.
+    let mut entries = Vec::new();
     let mut remaining = rest.trim();
     while !remaining.is_empty() {
         let after_quote = remaining

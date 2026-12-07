@@ -4,15 +4,19 @@
 //! data page headers. Entry payload bytes are fetched on an explicit read.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashSet},
     error::Error,
     fmt,
     io::{self, Read, Seek, SeekFrom},
 };
 
 use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 
 use crate::{format::Revision, format15, format16};
+
+mod claim_index;
+use claim_index::ClaimIndex;
 
 const ELEMENT_HEADER_PREFIX_SIZE: usize = 20;
 const PAGE_MULTIPLIER: usize = 16;
@@ -69,15 +73,66 @@ pub struct StreamingReader<R> {
     source: R,
     index: ContainerIndex,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
 }
 
 impl<R: Read + Seek> StreamingReader<R> {
-    pub fn open(mut source: R, limits: ResourceLimits) -> Result<Self, ReaderError> {
-        let index = build_index(&mut source, limits)?;
+    /// Opens with an explicitly selected operation policy and cooperative checks.
+    pub fn open_with_policy(
+        mut source: R,
+        limits: ResourceLimits,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, ReaderError> {
+        check().map_err(ReaderError::Storage)?;
+        let index = build_index(&mut source, limits, policy, check)?;
+        check().map_err(ReaderError::Storage)?;
         Ok(Self {
             source,
             index,
             limits,
+            policy,
+        })
+    }
+
+    pub fn read_entry_data_checked(
+        &mut self,
+        index: usize,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Option<Vec<u8>>, ReaderError> {
+        check().map_err(ReaderError::Storage)?;
+        let chain = &self
+            .index
+            .entries
+            .get(index)
+            .ok_or(ReaderError::EntryIndexOutOfRange {
+                index,
+                count: self.index.entries.len(),
+            })?
+            .data;
+        let data = chain
+            .as_ref()
+            .map(|chain| {
+                read_chain_payload(
+                    &mut self.source,
+                    chain,
+                    if self.policy == SourceOperationPolicy::Source {
+                        self.index.stream_length
+                    } else {
+                        self.limits.max_encoded_bytes()
+                    },
+                    self.policy,
+                    check,
+                )
+            })
+            .transpose()?;
+        check().map_err(ReaderError::Storage)?;
+        Ok(data)
+    }
+
+    pub fn open(source: R, limits: ResourceLimits) -> Result<Self, ReaderError> {
+        Self::open_with_policy(source, limits, SourceOperationPolicy::Bounded, &mut || {
+            Ok(())
         })
     }
 
@@ -102,7 +157,7 @@ impl<R: Read + Seek> StreamingReader<R> {
     }
 
     pub fn read_entry_header(&mut self, index: usize) -> Result<Vec<u8>, ReaderError> {
-        let chain = self
+        let chain = &self
             .index
             .entries
             .get(index)
@@ -110,28 +165,22 @@ impl<R: Read + Seek> StreamingReader<R> {
                 index,
                 count: self.index.entries.len(),
             })?
-            .header
-            .clone();
-        read_chain_payload(&mut self.source, &chain, self.limits.max_encoded_bytes())
+            .header;
+        read_chain_payload(
+            &mut self.source,
+            chain,
+            if self.policy == SourceOperationPolicy::Source {
+                self.index.stream_length
+            } else {
+                self.limits.max_encoded_bytes()
+            },
+            self.policy,
+            &mut || Ok(()),
+        )
     }
 
     pub fn read_entry_data(&mut self, index: usize) -> Result<Option<Vec<u8>>, ReaderError> {
-        let chain = self
-            .index
-            .entries
-            .get(index)
-            .ok_or(ReaderError::EntryIndexOutOfRange {
-                index,
-                count: self.index.entries.len(),
-            })?
-            .data
-            .clone();
-        chain
-            .as_ref()
-            .map(|chain| {
-                read_chain_payload(&mut self.source, chain, self.limits.max_encoded_bytes())
-            })
-            .transpose()
+        self.read_entry_data_checked(index, &mut || Ok(()))
     }
 
     pub fn read_named_data(&mut self, name: &str) -> Result<Option<Vec<u8>>, ReaderError> {
@@ -144,6 +193,7 @@ impl<R: Read + Seek> StreamingReader<R> {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ReaderError {
+    Storage(StorageBuildError),
     Io {
         operation: &'static str,
         position: u64,
@@ -236,6 +286,7 @@ pub enum ReaderError {
 impl fmt::Display for ReaderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(source) => fmt::Display::fmt(source, formatter),
             Self::Io {
                 operation,
                 position,
@@ -352,6 +403,7 @@ impl fmt::Display for ReaderError {
 impl Error for ReaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Storage(error) => Some(error),
             Self::Limit(error) => Some(error),
             _ => None,
         }
@@ -411,97 +463,53 @@ struct BlockFields {
     next_page_address: u64,
 }
 
-#[derive(Clone, Copy)]
-struct ClaimedRange {
-    start: u64,
-    end: u64,
-    owner: u64,
-    order: usize,
-}
-
-struct ClaimIndex {
-    by_start: BTreeMap<u64, ClaimedRange>,
-    next_order: usize,
-}
-
-impl ClaimIndex {
-    fn with_initial(start: u64, end: u64, owner: u64) -> Self {
-        let mut index = Self {
-            by_start: BTreeMap::new(),
-            next_order: 0,
-        };
-        index.insert_unchecked(start, end, owner);
-        index
-    }
-
-    fn ensure_unclaimed(&self, address: u64, end: u64) -> Result<(), ReaderError> {
-        let predecessor = self
-            .by_start
-            .range(..address)
-            .next_back()
-            .map(|(_, claimed)| claimed)
-            .filter(|claimed| address < claimed.end);
-        let mut successors = self
-            .by_start
-            .range(address..end)
-            .map(|(_, claimed)| claimed);
-        let successor = successors.next();
-        let Some(mut conflict) = predecessor.or(successor) else {
-            return Ok(());
-        };
-
-        // A malformed candidate may span multiple existing ranges. Preserve the
-        // former linear check's observable error by reporting the earliest claim.
-        if let Some(claimed) = successor
-            && claimed.order < conflict.order
-        {
-            conflict = claimed;
-        }
-        for claimed in successors {
-            if claimed.order < conflict.order {
-                conflict = claimed;
-            }
-        }
-
-        if address == conflict.start {
-            return Err(ReaderError::RepeatedAddress {
-                address,
-                claimed_by: conflict.owner,
-            });
-        }
-        Err(ReaderError::Overlap {
-            address,
-            end,
-            conflicting_address: conflict.start,
-            conflicting_end: conflict.end,
-        })
-    }
-
-    fn insert_unchecked(&mut self, start: u64, end: u64, owner: u64) {
-        let order = self.next_order;
-        self.next_order += 1;
-        let previous = self.by_start.insert(
-            start,
-            ClaimedRange {
-                start,
-                end,
-                owner,
-                order,
-            },
-        );
-        debug_assert!(previous.is_none());
-    }
-}
-
 struct IndexState {
     claims: ClaimIndex,
     pages: usize,
     maximum_pages: usize,
+    policy: SourceOperationPolicy,
+}
+
+// Membership is never enumerated, so Source hashing preserves cycle diagnostics.
+enum ChainAddresses {
+    Bounded(BTreeSet<u64>),
+    Source(HashSet<u64>),
+}
+impl ChainAddresses {
+    fn new(policy: SourceOperationPolicy) -> Self {
+        match policy {
+            SourceOperationPolicy::Bounded => Self::Bounded(BTreeSet::new()),
+            SourceOperationPolicy::Source => Self::Source(HashSet::new()),
+        }
+    }
+    fn insert(&mut self, address: u64) -> Result<bool, ReaderError> {
+        match self {
+            Self::Bounded(values) => Ok(values.insert(address)),
+            Self::Source(values) => {
+                values
+                    .try_reserve(1)
+                    .map_err(|error| reader_allocation("CF chain address membership", error))?;
+                Ok(values.insert(address))
+            }
+        }
+    }
+}
+
+fn reader_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> ReaderError {
+    ReaderError::Storage(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
 }
 
 fn build_index<R: Read + Seek>(
     source: &mut R,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ContainerIndex, ReaderError> {
     let stream_length = stream_length(source)?;
     let layout = detect_layout(source, stream_length)?;
@@ -519,27 +527,42 @@ fn build_index<R: Read + Seek>(
             .unwrap(),
     );
 
-    let maximum_pages = limits.max_entries().saturating_mul(PAGE_MULTIPLIER).max(1);
+    let maximum_pages = match policy {
+        SourceOperationPolicy::Bounded => {
+            limits.max_entries().saturating_mul(PAGE_MULTIPLIER).max(1)
+        }
+        // Every claimed page owns a disjoint physical header; a sparse large
+        // file does not require allocating its possible page count up front.
+        SourceOperationPolicy::Source => {
+            usize::try_from(stream_length / layout.block_header_size as u64).unwrap_or(usize::MAX)
+        }
+    };
+    let maximum_encoded = match policy {
+        SourceOperationPolicy::Bounded => limits.max_encoded_bytes(),
+        SourceOperationPolicy::Source => stream_length,
+    };
     let mut state = IndexState {
         claims: ClaimIndex::with_initial(
             layout.base_offset,
             layout.base_offset + layout.file_header_size as u64,
             0,
-        ),
+        )?,
         pages: 0,
         maximum_pages,
+        policy,
     };
-    index_free_pages(source, stream_length, layout, marker, &mut state)?;
+    index_free_pages(source, stream_length, layout, marker, &mut state, check)?;
     let toc = index_chain(
         source,
         stream_length,
         layout,
         layout.file_header_size as u64,
         &mut state,
+        check,
     )?;
     let mut structural_bytes = toc.data_size;
-    ensure_structural_limit(structural_bytes, limits)?;
-    let toc_bytes = read_chain_payload(source, &toc, limits.max_encoded_bytes())?;
+    ensure_structural_limit(structural_bytes, maximum_encoded)?;
+    let toc_bytes = read_chain_payload(source, &toc, maximum_encoded, policy, check)?;
     if toc_bytes.len() % layout.record_size != 0 {
         return Err(ReaderError::TocSizeNotDivisible {
             size: toc.data_size,
@@ -547,7 +570,7 @@ fn build_index<R: Read + Seek>(
         });
     }
     let entry_count = toc_bytes.len() / layout.record_size;
-    if entry_count > limits.max_entries() {
+    if policy == SourceOperationPolicy::Bounded && entry_count > limits.max_entries() {
         return Err(ResourceLimitError::EntryCountExceeded {
             maximum: limits.max_entries(),
             actual: entry_count,
@@ -555,9 +578,19 @@ fn build_index<R: Read + Seek>(
         .into());
     }
 
-    let mut entries = Vec::with_capacity(entry_count);
+    let mut entries = if policy == SourceOperationPolicy::Bounded {
+        Vec::with_capacity(entry_count)
+    } else {
+        Vec::new()
+    };
+    if policy == SourceOperationPolicy::Source {
+        entries
+            .try_reserve_exact(entry_count)
+            .map_err(|error| reader_allocation("CF container entries", error))?;
+    }
     let mut encoded_payload_bytes = 0_u64;
     for (index, raw) in toc_bytes.chunks_exact(layout.record_size).enumerate() {
+        check().map_err(ReaderError::Storage)?;
         let header_address = read_address(raw, 0, layout.address_width);
         let data_address = read_address(raw, layout.address_width, layout.address_width);
         let marker = read_address(raw, layout.address_width * 2, layout.address_width);
@@ -571,30 +604,44 @@ fn build_index<R: Read + Seek>(
             return Err(ReaderError::AbsentHeaderAddress { index });
         }
 
-        let header = index_chain(source, stream_length, layout, header_address, &mut state)?;
+        let header = index_chain(
+            source,
+            stream_length,
+            layout,
+            header_address,
+            &mut state,
+            check,
+        )?;
         structural_bytes = structural_bytes.checked_add(header.data_size).ok_or(
             ReaderError::StructuralBytesExceeded {
-                maximum: limits.max_encoded_bytes(),
+                maximum: maximum_encoded,
                 actual: u64::MAX,
             },
         )?;
-        ensure_structural_limit(structural_bytes, limits)?;
-        let header_bytes = read_chain_payload(source, &header, limits.max_encoded_bytes())?;
+        ensure_structural_limit(structural_bytes, maximum_encoded)?;
+        let header_bytes = read_chain_payload(source, &header, maximum_encoded, policy, check)?;
         let name = element_name(&header_bytes, index)?;
 
         let data = if data_address == layout.sentinel {
             None
         } else {
-            let chain = index_chain(source, stream_length, layout, data_address, &mut state)?;
+            let chain = index_chain(
+                source,
+                stream_length,
+                layout,
+                data_address,
+                &mut state,
+                check,
+            )?;
             encoded_payload_bytes = encoded_payload_bytes.checked_add(chain.data_size).ok_or(
                 ResourceLimitError::EncodedBytesExceeded {
-                    maximum: limits.max_encoded_bytes(),
+                    maximum: maximum_encoded,
                     actual: u64::MAX,
                 },
             )?;
-            if encoded_payload_bytes > limits.max_encoded_bytes() {
+            if encoded_payload_bytes > maximum_encoded {
                 return Err(ResourceLimitError::EncodedBytesExceeded {
-                    maximum: limits.max_encoded_bytes(),
+                    maximum: maximum_encoded,
                     actual: encoded_payload_bytes,
                 }
                 .into());
@@ -688,11 +735,13 @@ fn index_free_pages<R: Read + Seek>(
     layout: Layout,
     start: u64,
     state: &mut IndexState,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(), ReaderError> {
     let mut address = start;
-    let mut seen = BTreeSet::new();
+    let mut seen = ChainAddresses::new(state.policy);
     while address != layout.sentinel {
-        if !seen.insert(address) {
+        check().map_err(ReaderError::Storage)?;
+        if !seen.insert(address)? {
             return Err(ReaderError::Cycle {
                 start_address: start,
                 address,
@@ -731,8 +780,14 @@ fn index_free_pages<R: Read + Seek>(
             });
         }
         state.claims.ensure_unclaimed(physical, end)?;
-        state.claims.insert_unchecked(physical, end, start);
-        state.pages += 1;
+        state.claims.insert_unchecked(physical, end, start)?;
+        state.pages = state
+            .pages
+            .checked_add(1)
+            .ok_or(ReaderError::PageCountExceeded {
+                maximum: state.maximum_pages,
+                actual: usize::MAX,
+            })?;
         if state.pages > state.maximum_pages {
             return Err(ReaderError::PageCountExceeded {
                 maximum: state.maximum_pages,
@@ -750,15 +805,17 @@ fn index_chain<R: Read + Seek>(
     layout: Layout,
     start_address: u64,
     state: &mut IndexState,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ChainIndex, ReaderError> {
     let mut address = start_address;
-    let mut seen = BTreeSet::new();
+    let mut seen = ChainAddresses::new(state.policy);
     let mut pages = Vec::new();
     let mut declared_size = None;
     let mut collected = 0_u64;
 
     loop {
-        if !seen.insert(address) {
+        check().map_err(ReaderError::Storage)?;
+        if !seen.insert(address)? {
             return Err(ReaderError::Cycle {
                 start_address,
                 address,
@@ -824,7 +881,12 @@ fn index_chain<R: Read + Seek>(
             })?;
         state
             .claims
-            .insert_unchecked(physical, page_end, start_address);
+            .insert_unchecked(physical, page_end, start_address)?;
+        if state.policy == SourceOperationPolicy::Source {
+            pages
+                .try_reserve(1)
+                .map_err(|error| reader_allocation("CF chain pages", error))?;
+        }
         pages.push(PageIndex {
             address,
             payload_offset: header_end,
@@ -949,7 +1011,10 @@ fn read_chain_payload<R: Read + Seek>(
     source: &mut R,
     chain: &ChainIndex,
     maximum: u64,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<u8>, ReaderError> {
+    check().map_err(ReaderError::Storage)?;
     if chain.data_size > maximum {
         return Err(ResourceLimitError::EncodedBytesExceeded {
             maximum,
@@ -963,8 +1028,18 @@ fn read_chain_payload<R: Read + Seek>(
             actual: chain.data_size,
         })
     })?;
-    let mut output = Vec::with_capacity(capacity);
+    let mut output = if policy == SourceOperationPolicy::Bounded {
+        Vec::with_capacity(capacity)
+    } else {
+        Vec::new()
+    };
+    if policy == SourceOperationPolicy::Source {
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|error| reader_allocation("CF chain payload", error))?;
+    }
     for page in &chain.pages {
+        check().map_err(ReaderError::Storage)?;
         let length = usize::try_from(page.data_length).map_err(|_| {
             ReaderError::Limit(ResourceLimitError::EncodedBytesExceeded {
                 maximum,
@@ -979,17 +1054,30 @@ fn read_chain_payload<R: Read + Seek>(
                 actual: u64::MAX,
             })?;
         output.resize(end, 0);
-        read_exact_at(source, page.payload_offset, &mut output[start..end])?;
+        if policy == SourceOperationPolicy::Bounded {
+            read_exact_at(source, page.payload_offset, &mut output[start..end])?;
+        } else {
+            let mut position = page.payload_offset;
+            for chunk in output[start..end].chunks_mut(64 * 1024) {
+                check().map_err(ReaderError::Storage)?;
+                read_exact_at(source, position, chunk)?;
+                position =
+                    position
+                        .checked_add(chunk.len() as u64)
+                        .ok_or(ReaderError::RangeOverflow {
+                            address: position,
+                            length: chunk.len() as u64,
+                        })?;
+            }
+        }
     }
+    check().map_err(ReaderError::Storage)?;
     Ok(output)
 }
 
-fn ensure_structural_limit(actual: u64, limits: ResourceLimits) -> Result<(), ReaderError> {
-    if actual > limits.max_encoded_bytes() {
-        return Err(ReaderError::StructuralBytesExceeded {
-            maximum: limits.max_encoded_bytes(),
-            actual,
-        });
+fn ensure_structural_limit(actual: u64, maximum: u64) -> Result<(), ReaderError> {
+    if actual > maximum {
+        return Err(ReaderError::StructuralBytesExceeded { maximum, actual });
     }
     Ok(())
 }
@@ -1054,27 +1142,120 @@ mod tests {
 
     use ibcmd_core::limits::ResourceLimits;
 
-    use super::{ClaimIndex, ClaimedRange, ReaderError, StreamingReader};
+    use super::{ClaimIndex, ReaderError, StreamingReader};
     use crate::format15;
+
+    #[test]
+    fn source_reader_uses_actual_container_instead_of_compatibility_shape_quotas() {
+        use crate::writer::{Format15Document, Format15Element, write_format15_to_vec};
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let document = Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        );
+        let bytes = write_format15_to_vec(&document).unwrap();
+        let limits = ResourceLimits::new(1, 1, 1024, 1024, 2).unwrap();
+        assert!(StreamingReader::open(Cursor::new(&bytes), limits).is_err());
+        let mut source = StreamingReader::open_with_policy(
+            Cursor::new(&bytes),
+            limits,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(source.index().entries.len(), 2);
+        assert_eq!(
+            source
+                .read_entry_data_checked(1, &mut || Ok(()))
+                .unwrap()
+                .unwrap(),
+            b"second"
+        );
+        let tiny = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
+        let mut source = StreamingReader::open_with_policy(
+            Cursor::new(&bytes),
+            tiny,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .read_entry_data_checked(0, &mut || Ok(()))
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn source_reader_preserves_complete_container_corruption_refusals() {
+        use crate::writer::{Format15Document, Format15Element, write_format15_to_vec};
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let toc = format15::FILE_HEADER_SIZE + format15::BLOCK_HEADER_SIZE;
+        let address = std::mem::size_of::<u32>();
+        let mut marker = bytes.clone();
+        marker[toc + 2 * address..toc + 3 * address].fill(0);
+        let mut overlap = bytes.clone();
+        overlap
+            [toc + format15::ELEMENT_ADDRESS_SIZE..toc + format15::ELEMENT_ADDRESS_SIZE + address]
+            .copy_from_slice(&bytes[toc..toc + address]);
+        let mut bad_address = bytes.clone();
+        bad_address[toc + address..toc + 2 * address]
+            .copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        let mut cycle = bytes.clone();
+        cycle[format15::FILE_HEADER_SIZE..toc].copy_from_slice(&block_header(
+            1024,
+            512,
+            format15::FILE_HEADER_SIZE as u64,
+            8,
+        ));
+        let truncated = bytes[..bytes.len() - 1].to_vec();
+        for malformed in [marker, overlap, bad_address, cycle, truncated] {
+            let bounded = StreamingReader::open(Cursor::new(&malformed), ResourceLimits::default())
+                .err()
+                .unwrap();
+            let source = StreamingReader::open_with_policy(
+                Cursor::new(&malformed),
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(source, bounded);
+        }
+    }
 
     fn legacy_ensure_unclaimed(
         address: u64,
         end: u64,
-        claims: &[ClaimedRange],
+        claims: &[(u64, u64, u64)],
     ) -> Result<(), ReaderError> {
-        for claimed in claims {
-            if address == claimed.start {
+        for &(start, claimed_end, owner) in claims {
+            if address == start {
                 return Err(ReaderError::RepeatedAddress {
                     address,
-                    claimed_by: claimed.owner,
+                    claimed_by: owner,
                 });
             }
-            if address < claimed.end && claimed.start < end {
+            if address < claimed_end && start < end {
                 return Err(ReaderError::Overlap {
                     address,
                     end,
-                    conflicting_address: claimed.start,
-                    conflicting_end: claimed.end,
+                    conflicting_address: start,
+                    conflicting_end: claimed_end,
                 });
             }
         }
@@ -1084,26 +1265,16 @@ mod tests {
     #[test]
     fn claim_index_matches_legacy_overlap_errors() {
         let ranges = [(40, 50, 4), (0, 10, 0), (20, 30, 2), (60, 70, 6)];
-        let mut index = ClaimIndex::with_initial(ranges[0].0, ranges[0].1, ranges[0].2);
+        let mut index = ClaimIndex::with_initial(ranges[0].0, ranges[0].1, ranges[0].2).unwrap();
         for &(start, end, owner) in &ranges[1..] {
-            index.insert_unchecked(start, end, owner);
+            index.insert_unchecked(start, end, owner).unwrap();
         }
-        let legacy = ranges
-            .into_iter()
-            .enumerate()
-            .map(|(order, (start, end, owner))| ClaimedRange {
-                start,
-                end,
-                owner,
-                order,
-            })
-            .collect::<Vec<_>>();
 
         for address in 0..80 {
             for end in address + 1..=80 {
                 assert_eq!(
                     index.ensure_unclaimed(address, end),
-                    legacy_ensure_unclaimed(address, end, &legacy),
+                    legacy_ensure_unclaimed(address, end, &ranges),
                     "candidate range {address}..{end}"
                 );
             }
@@ -1112,7 +1283,7 @@ mod tests {
 
     #[test]
     fn claim_index_accepts_adjacent_ranges() {
-        let index = ClaimIndex::with_initial(10, 20, 10);
+        let index = ClaimIndex::with_initial(10, 20, 10).unwrap();
 
         assert_eq!(index.ensure_unclaimed(0, 10), Ok(()));
         assert_eq!(index.ensure_unclaimed(20, 30), Ok(()));
@@ -1252,6 +1423,105 @@ mod tests {
         assert_eq!(reader.index().entries.len(), 5);
         assert_eq!(reader.read_named_data("root").unwrap(), Some(expected));
         assert_eq!(reader.read_named_data("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn fragmented_containers_preserve_index_and_payload_under_both_policies() {
+        use std::time::Instant;
+
+        use super::Layout;
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+
+        const PAGE_COUNT: usize = 8192;
+        const PAYLOAD_SIZE: usize = 8;
+        let expected: Vec<u8> = (0..PAGE_COUNT as u64).flat_map(u64::to_le_bytes).collect();
+        for layout in [Layout::format15(), Layout::format16()] {
+            let base = layout.base_offset as usize;
+            let toc = layout.file_header_size;
+            let named = toc + layout.block_header_size + layout.record_size;
+            let name = element_header("fragmented");
+            let data = named + layout.block_header_size + name.len();
+            let page_width = layout.block_header_size + PAYLOAD_SIZE;
+            // Traverse a full permutation of densely packed physical pages;
+            // the odd multiplier is invertible modulo the power-of-two count.
+            let page = |ordinal: usize| data + ((ordinal * 4051) % PAGE_COUNT) * page_width;
+            let address_bytes =
+                |address: u64| address.to_le_bytes()[..layout.address_width].to_vec();
+            let mut bytes = vec![0; base + data + PAGE_COUNT * page_width];
+            if base != 0 {
+                let preamble = decode_base64(include_str!(
+                    "../../../tests/fixtures/cf/format16-clean-room.cf.b64"
+                ));
+                bytes[..base].copy_from_slice(&preamble[..base]);
+            }
+            let mut file_header = address_bytes(layout.sentinel);
+            file_header.extend_from_slice(&512_u32.to_le_bytes());
+            file_header.extend_from_slice(&1_u32.to_le_bytes());
+            file_header.extend_from_slice(&0_u32.to_le_bytes());
+            bytes[base..base + toc].copy_from_slice(&file_header);
+
+            let mut record = address_bytes(named as u64);
+            record.extend(address_bytes(page(0) as u64));
+            record.extend(address_bytes(layout.sentinel));
+            let mut write_page = |address: usize, total: u64, next: u64, payload: &[u8]| {
+                let header = block_header(total, payload.len() as u64, next, layout.field_width);
+                let start = base + address;
+                let payload_start = start + layout.block_header_size;
+                bytes[start..payload_start].copy_from_slice(&header);
+                bytes[payload_start..payload_start + payload.len()].copy_from_slice(payload);
+            };
+            write_page(toc, record.len() as u64, layout.sentinel, &record);
+            write_page(named, name.len() as u64, layout.sentinel, &name);
+            for ordinal in 0..PAGE_COUNT {
+                let next = if ordinal + 1 == PAGE_COUNT {
+                    layout.sentinel
+                } else {
+                    page(ordinal + 1) as u64
+                };
+                let total = if ordinal == 0 {
+                    expected.len() as u64
+                } else {
+                    0
+                };
+                write_page(page(ordinal), total, next, &(ordinal as u64).to_le_bytes());
+            }
+
+            let limits =
+                ResourceLimits::new(8, PAGE_COUNT, bytes.len() as u64, bytes.len() as u64, 200)
+                    .unwrap();
+            let started = Instant::now();
+            let mut bounded = StreamingReader::open(Cursor::new(&bytes), limits).unwrap();
+            let bounded_index_time = started.elapsed();
+            let started = Instant::now();
+            let mut source = StreamingReader::open_with_policy(
+                Cursor::new(&bytes),
+                limits,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let source_index_time = started.elapsed();
+            println!(
+                "{:?}: {} fragmented pages; Bounded index {:?}, Source index {:?}",
+                layout.revision, PAGE_COUNT, bounded_index_time, source_index_time
+            );
+            assert_eq!(bounded.index().revision, layout.revision);
+            assert_eq!(source.index(), bounded.index());
+            assert_eq!(source.index().indexed_pages, PAGE_COUNT + 2);
+            let chain = source.index().entries[0].data.as_ref().unwrap();
+            assert_eq!(chain.pages.len(), PAGE_COUNT);
+            for (ordinal, indexed) in chain.pages.iter().enumerate() {
+                assert_eq!(indexed.address, page(ordinal) as u64);
+            }
+            assert_eq!(
+                bounded.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+            assert_eq!(
+                source.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+        }
     }
 
     fn block_header(data: u64, page: u64, next: u64, width: usize) -> Vec<u8> {

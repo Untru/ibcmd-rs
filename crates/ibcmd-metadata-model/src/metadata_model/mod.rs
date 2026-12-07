@@ -15,6 +15,7 @@ pub mod index;
 // The metadata XML element tree is `ibcmd-metadata-blob`'s, beside the
 // packers that read the same XML.
 pub use ibcmd_metadata_blob::xml;
+pub use ibcmd_xml::names as xml_names;
 
 // Shared encoders owned by the simple-objects track: type descriptions,
 // typed values and the attribute body every "attribute-like" object shares.
@@ -71,6 +72,187 @@ pub struct DescriptorContext {
     pub version: String,
 }
 
+/// Generated immutable descriptor inventory. Unlike an ordinary XML tree,
+/// a missing source member must never trigger a host filesystem lookup.
+struct ClosedDescriptorSource {
+    root: PathBuf,
+    files: std::collections::HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
+    layout: ibcmd_platform::FormLayout,
+}
+
+impl std::fmt::Debug for ClosedDescriptorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClosedDescriptorSource")
+            .field("root", &self.root)
+            .field("file_count", &self.files.len())
+            .field("layout", &self.layout)
+            .finish()
+    }
+}
+impl ibcmd_metadata_blob::OriginalSourceTree for ClosedDescriptorSource {
+    fn canonical_root(&self) -> &Path {
+        &self.root
+    }
+    fn read_original_path(&self, path: &Path) -> Result<std::sync::Arc<Vec<u8>>> {
+        self.files.get(path).cloned().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "descriptor is not part of the closed source tree",
+            )
+            .into()
+        })
+    }
+    fn require_unchanged(&self) -> Result<()> {
+        Ok(())
+    }
+    fn bound_form_layout(&self) -> Option<ibcmd_platform::FormLayout> {
+        Some(self.layout)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_descriptor_source_has_no_filesystem_fallback_or_path_aliases() {
+    use ibcmd_metadata_blob::OriginalSourceTree;
+    let root = PathBuf::from("virtual-descriptor-context");
+    let member = root.join("Configuration.xml");
+    let bytes = std::sync::Arc::new(b"captured descriptor".to_vec());
+    let source = ClosedDescriptorSource {
+        root: root.clone(),
+        files: std::collections::HashMap::from([(member.clone(), bytes.clone())]),
+        layout: ibcmd_platform::FormLayout::V8_3,
+    };
+    assert!(std::sync::Arc::ptr_eq(
+        &source.read_original_path(&member).unwrap(),
+        &bytes
+    ));
+    assert!(
+        source
+            .read_original_path(&root.join("missing.xml"))
+            .is_err()
+    );
+    assert!(source.read_original_path(Path::new("Cargo.toml")).is_err());
+    for invalid in [
+        root.join("../outside.xml"),
+        root.join("StyleItems/CON.xml"),
+        root.join("StyleItems/ name.xml"),
+    ] {
+        let files = [(member.clone(), bytes.clone()), (invalid, bytes.clone())];
+        let error = DescriptorContext::with_closed_files(
+            &root,
+            "2.20",
+            &files,
+            root::ConfigurationShape::V68,
+        )
+        .err()
+        .expect("invalid path must be rejected before XML parsing");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid closed descriptor relative path"),
+            "{error:#}"
+        );
+    }
+    for duplicate in [member.clone(), root.join("configuration.xml")] {
+        let files = [(member.clone(), bytes.clone()), (duplicate, bytes.clone())];
+        let error = DescriptorContext::with_closed_files(
+            &root,
+            "2.20",
+            &files,
+            root::ConfigurationShape::V68,
+        )
+        .err()
+        .expect("aliased path must be rejected before XML parsing");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate or aliased closed descriptor path"),
+            "{error:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_context_layout_does_not_depend_on_reused_virtual_path() {
+    let root = PathBuf::from("virtual-layout-descriptor-context");
+    let member = root.join("Configuration.xml");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1/Configuration.xml");
+    let modern = std::fs::read_to_string(fixture).unwrap();
+    let legacy = modern.replace("Version8_5_1", "Version8_3_27");
+    assert_ne!(modern, legacy);
+    let style=std::sync::Arc::new(std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native/StyleItems/CovStyleColorLinen.xml")).unwrap());
+    let style_path = root.join("StyleItems/CovStyleColorLinen.xml");
+    let files = |configuration: String| {
+        [
+            (
+                member.clone(),
+                std::sync::Arc::new(configuration.into_bytes()),
+            ),
+            (style_path.clone(), style.clone()),
+        ]
+    };
+    assert!(
+        DescriptorContext::with_closed_files(
+            &root,
+            "2.20",
+            &files(legacy.clone()),
+            root::ConfigurationShape::V76
+        )
+        .is_err()
+    );
+    let modern_compat_legacy_layout = DescriptorContext::with_closed_files(
+        &root,
+        "2.21",
+        &files(legacy.clone()),
+        root::ConfigurationShape::V68,
+    )
+    .unwrap();
+    let legacy_compat_modern_layout = DescriptorContext::with_closed_files(
+        &root,
+        "2.21",
+        &files(legacy),
+        root::ConfigurationShape::V76,
+    )
+    .unwrap();
+    let modern = DescriptorContext::with_closed_files(
+        &root,
+        "2.21",
+        &files(modern),
+        root::ConfigurationShape::V76,
+    )
+    .unwrap();
+    assert!(!common::stores_layout_8_5_1(&modern_compat_legacy_layout));
+    assert!(common::stores_layout_8_5_1(&legacy_compat_modern_layout));
+    assert_eq!(
+        objects::parts::compatibility(&legacy_compat_modern_layout),
+        objects::parts::Compat(8, 3, 27)
+    );
+    assert!(common::stores_layout_8_5_1(&modern));
+    let old = compile_descriptor(
+        "StyleItem",
+        &style_path,
+        &style,
+        &modern_compat_legacy_layout,
+    )
+    .unwrap();
+    let new = compile_descriptor("StyleItem", &style_path, &style, &modern).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        new,
+        compile_descriptor(
+            "StyleItem",
+            &style_path,
+            &style,
+            &legacy_compat_modern_layout
+        )
+        .unwrap()
+    );
+    assert!(!common::stores_layout_8_5_1(&modern_compat_legacy_layout));
+}
+
 impl DescriptorContext {
     pub fn new(root: &Path, version: &str) -> Result<Self> {
         Ok(Self {
@@ -102,6 +284,73 @@ impl DescriptorContext {
                 .context("failed to index the source tree")?,
             source: MetadataSourceContext::with_preloaded(root.to_path_buf(), preloaded),
             version: version.to_string(),
+        })
+    }
+
+    /// Compile from a closed native graph with the actual stored root shape,
+    /// not a process-global path cache or a compatibility guess.
+    pub fn with_closed_files(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        stored_shape: root::ConfigurationShape,
+    ) -> Result<Self> {
+        let stored_layout = if stored_shape == root::ConfigurationShape::V76 {
+            ibcmd_platform::FormLayout::V8_5_1
+        } else {
+            ibcmd_platform::FormLayout::V8_3
+        };
+        anyhow::ensure!(
+            stored_layout <= ibcmd_platform::of_xml_dialect(version).form_layout(),
+            "stored descriptor layout is newer than the selected platform"
+        );
+        let mut preloaded = std::collections::HashMap::new();
+        let mut names = std::collections::HashSet::new();
+        preloaded.try_reserve(files.len())?;
+        names.try_reserve(files.len())?;
+        for (path, bytes) in files {
+            let relative = path
+                .strip_prefix(root)
+                .context("descriptor outside closed root")?;
+            let mut path_names = Vec::new();
+            for part in relative.components() {
+                let std::path::Component::Normal(name) = part else {
+                    bail!("invalid closed descriptor relative path")
+                };
+                let name = name
+                    .to_str()
+                    .context("closed descriptor path is not Unicode")?;
+                anyhow::ensure!(
+                    ibcmd_1c_text::is_source_path_segment(name),
+                    "invalid closed descriptor relative path"
+                );
+                path_names.push(name.to_lowercase());
+            }
+            anyhow::ensure!(
+                !path_names.is_empty() && names.insert(path_names.join("/")),
+                "duplicate or aliased closed descriptor path"
+            );
+            anyhow::ensure!(
+                preloaded.insert(path.clone(), bytes.clone()).is_none(),
+                "duplicate closed descriptor path"
+            );
+        }
+        anyhow::ensure!(
+            preloaded.contains_key(&root.join("Configuration.xml")),
+            "closed descriptor source lacks its configuration"
+        );
+        Ok(Self {
+            root: root.to_path_buf(),
+            index: ConfigIndex::build_from_files_strict(root, files)
+                .context("failed to index closed descriptor tree")?,
+            source: MetadataSourceContext::with_original_source(std::sync::Arc::new(
+                ClosedDescriptorSource {
+                    root: root.to_path_buf(),
+                    files: preloaded,
+                    layout: stored_layout,
+                },
+            )),
+            version: version.to_owned(),
         })
     }
 

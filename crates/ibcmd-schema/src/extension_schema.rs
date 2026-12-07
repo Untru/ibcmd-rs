@@ -28,6 +28,28 @@ impl ExtensionDefinedTypeServiceLayout {
     pub const REGISTER_TAIL: &str = "698908ed-0576-4d61-83c0-0355f34aedea";
 }
 
+/// Catalogue object-delta record classes measured on 8.3.27.2214 (#817).
+pub struct ExtensionAdoptedCatalogFieldLayout;
+
+impl ExtensionAdoptedCatalogFieldLayout {
+    pub const COLLECTIONS: &[&str] = &[
+        "cf4abea7-37b2-11d4-940f-008048da11f9",
+        "932159f9-95b2-4e76-a8dd-8849fe5c5ded",
+    ];
+    pub const ATTRIBUTE: &str = "fbd478f7-e93e-4eb4-8f67-28a24b7a8651";
+}
+
+/// Compact owned document field records measured on 8.3.27.2214 (#817).
+pub struct ExtensionAdoptedDocumentFieldLayout;
+
+impl ExtensionAdoptedDocumentFieldLayout {
+    pub const COLLECTIONS: &[&str] = &[
+        "45e46cbc-3e24-4165-8b7b-cc98a6f80211",
+        "21c53e09-8950-4b5e-a6a0-1054f1bbc274",
+    ];
+    pub const ATTRIBUTE: &str = "f4d10b46-c33b-4bd2-afa0-b51b0e4edc8b";
+}
+
 /// Catalogue change-registration payloads and table names observed on 8.3.27.2214 (#817).
 pub struct ExtensionCatalogRegistrationLayout;
 

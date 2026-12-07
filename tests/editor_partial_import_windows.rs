@@ -493,6 +493,7 @@ fn inspect(case: &Case, phase: &str) {
             database: &format!("public_windows_plan_{}_{}", case.marker.nonce, phase),
             rows_dir: None,
             file_infobase: Some(&case.db()),
+            postgres: None,
             configuration,
             output: &output.join(format!("{name}.cf")),
             overwrite: false,

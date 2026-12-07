@@ -49,6 +49,17 @@ impl Backing for &File {
     }
 }
 
+// In-memory inspection of the retained clean-room core catalog. This
+// backing is not used for a writable filesystem publication.
+impl Backing for io::Cursor<Vec<u8>> {
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.get_ref().len() as u64)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) struct Pager<'a> {
     file: Box<dyn Backing + 'a>,
     page_size: usize,
@@ -102,7 +113,9 @@ impl<'a> Pager<'a> {
         self.read_budget = budget;
     }
     pub(crate) fn read_is_bounded(&self) -> bool {
-        self.read_budget.is_some()
+        self.read_budget
+            .as_ref()
+            .is_some_and(|budget| budget.is_bounded())
     }
     pub(crate) fn check_read(&self) -> Result<()> {
         self.read_budget

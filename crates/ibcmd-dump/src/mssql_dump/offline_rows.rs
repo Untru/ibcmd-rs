@@ -70,6 +70,9 @@ type Parts = Vec<StoredPart>;
 #[derive(Debug)]
 pub(super) struct OfflineRows {
     rows: BTreeMap<String, Parts>,
+    // An affirmative PostgreSQL snapshot proved both physical main tables
+    // empty, not merely an empty effective overlay.
+    empty_postgres_main: bool,
     /// The published view under the last overlay a query saw.
     overlay_view: Mutex<Option<Arc<OverlayView>>>,
 }
@@ -204,6 +207,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         })
     }
@@ -215,8 +219,18 @@ impl OfflineRows {
                 .into_iter()
                 .map(|(file_name, bytes)| (file_name, vec![StoredPart::memory(bytes)]))
                 .collect(),
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_empty_postgres_main(mut self) -> Self {
+        self.empty_postgres_main = self.rows.is_empty();
+        self
+    }
+
+    pub(super) fn empty_postgres_main(&self) -> bool {
+        self.empty_postgres_main
     }
 
     /// Every row, its parts assembled: name -> stored bytes.
@@ -285,6 +299,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            empty_postgres_main: false,
             overlay_view: Mutex::new(None),
         })
     }
@@ -473,7 +488,7 @@ impl OfflineRows {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::{OfflineRows, parse_part_file_name, read_parts};
     use crate::mssql_dump::args::MssqlDumpConfigArgs;
@@ -678,9 +693,6 @@ mod tests {
         );
     }
 
-    /// One test at a time may hold a folder active.
-    static FOLDER: Mutex<()> = Mutex::new(());
-
     const BASE_GENERATION: &str = "848a0a59-8803-445f-b89d-3cfae4f98bbd";
 
     fn versions_row(names: &[&str], generation: &str) -> Vec<u8> {
@@ -746,9 +758,7 @@ mod tests {
     /// rows, whether or not the run asks for the main configuration.
     #[test]
     fn a_folder_of_rows_takes_the_generation_overlay_and_no_staged_rows() {
-        let _one = FOLDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let alias = format!("a_dynupdate_{GENERATION}");
         let published_versions = format!("versions_dynupdate_{GENERATION}");
         let dir = folder_of(&owned_rows(&[
@@ -778,9 +788,7 @@ mod tests {
     /// No marker: nothing moves, aliases of unlisted generations included.
     #[test]
     fn a_folder_of_rows_without_a_marker_keeps_every_row() {
-        let _one = FOLDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let alias = format!("a_dynupdate_{GENERATION}");
         let dir = folder_of(&owned_rows(&[
             ("a", vec![1]),
@@ -828,9 +836,7 @@ mod tests {
     /// rows under its published names, not nothing.
     #[test]
     fn a_selected_run_lists_the_alias_rows_of_an_aliased_object() {
-        let _one = FOLDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let object = "a627e390-8fad-4a95-afe6-674f54813188";
         let dir = aliased_object_folder();
         let active = super::activate(&dir).unwrap();
@@ -866,9 +872,7 @@ mod tests {
     /// database that has the same table.
     #[test]
     fn an_installed_overlay_is_the_view_of_its_database_only() {
-        let _one = FOLDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let dir = aliased_object_folder();
         let active = super::activate(&dir).unwrap();
         let views = crate::mssql_dump::dynamic_generation::StorageViewScope::begin("f2_installed");
@@ -908,9 +912,7 @@ mod tests {
     /// that follow it in the same process (the activation's among them).
     #[test]
     fn an_export_leaves_no_overlay_behind() {
-        let _one = FOLDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let dir = aliased_object_folder();
         let out = std::env::temp_dir().join(format!(
             "ibcmd-rs-f2-export-{}-{}",

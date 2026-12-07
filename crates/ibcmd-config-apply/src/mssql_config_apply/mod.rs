@@ -27,6 +27,9 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+mod first;
+#[cfg(test)]
+pub(crate) mod first_route_tests;
 pub mod gate;
 pub mod model;
 pub mod objects;
@@ -43,7 +46,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -146,6 +149,10 @@ pub(crate) type AdoptionReader =
 
 #[derive(Debug, Clone)]
 pub struct ConfigApplyOptions {
+    /// Combined create/application is bound to its own prepared stage, not a
+    /// replacement discovered later by the planner.
+    #[doc(hidden)]
+    pub expected_stage: Option<crate::snapshot::StageIdentity>,
     /// Source apply's original export dependency proof, never caller SQL.
     #[doc(hidden)]
     pub source_preimages: Option<dynamic::SourceOwnerPreimages>,
@@ -190,12 +197,10 @@ pub struct ConfigApplyOptions {
 }
 
 /// The XML dialect the restructure check decodes descriptors with.
-fn xml_version_of(profile: MssqlNativePlatformProfile) -> Option<&'static str> {
-    match profile {
-        MssqlNativePlatformProfile::Platform8_3_27_1989
-        | MssqlNativePlatformProfile::Platform8_3_27_2214 => Some("2.20"),
-        MssqlNativePlatformProfile::Platform8_5_1_1150 => Some("2.21"),
-    }
+fn xml_version_of(profile: MssqlNativePlatformProfile) -> Result<&'static str> {
+    Ok(ibcmd_platform_spec::platform::for_native_profile(profile)?
+        .xml_version()
+        .as_str())
 }
 
 /// The ONE place that picks the structural gate. Callers that need another
@@ -211,7 +216,7 @@ pub fn structural_gate<'a>(
     Ok(match options.gate {
         GateChoice::ApplyCheck => Box::new(ApplyCheckGate::new(
             sql,
-            xml_version_of(options.platform_profile),
+            Some(xml_version_of(options.platform_profile)?),
         )),
         GateChoice::Conservative => Box::new(options.conservative_gate()),
     })
@@ -231,12 +236,10 @@ fn restructure_gate<'a>(
     sql: &'a SqlExec,
     options: &ConfigApplyOptions,
 ) -> Result<Box<dyn StructuralGate + 'a>> {
+    let xml_version = Some(xml_version_of(options.platform_profile)?);
     match kind {
         AllowRestructure::S1 => Ok(Box::new(gate::FirstThen::new(
-            Box::new(ApplyCheckGate::new(
-                sql,
-                xml_version_of(options.platform_profile),
-            )),
+            Box::new(ApplyCheckGate::new(sql, xml_version)),
             Box::new(
                 crate::restructure::s1::S1Gate::new(
                     sql,
@@ -244,7 +247,7 @@ fn restructure_gate<'a>(
                     crate::restructure::plan::PlanOptions::default(),
                     options.read_adoptions,
                 )
-                .xml_version(xml_version_of(options.platform_profile))
+                .xml_version(xml_version)
                 .size_limit(options.restructure_limit.clone()),
             ),
         ))),
@@ -265,6 +268,7 @@ impl ConfigApplyOptions {
         activation_rows: &'static dyn crate::mssql_main_activation::MainActivationRowSource,
     ) -> Self {
         Self {
+            expected_stage: None,
             source_preimages: None,
             read_adoptions,
             activation_rows,
@@ -961,6 +965,7 @@ pub struct ConfigApplyPlan {
     new: objects::NewObjects,
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
+    portable: Option<first::PortablePublication>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -984,7 +989,7 @@ pub fn plan_with_gate(
     let mut timings = ApplyTimings::default();
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+    let storage = crate::mssql_platform_profile::verify_initial_mssql_storage_profile(
         options.platform_profile,
         client,
         database,
@@ -998,6 +1003,13 @@ pub fn plan_with_gate(
     )?;
     let mut report = blank_report(options, &storage, ApplyMode::Exclusive);
     if staged.is_empty() {
+        ensure!(
+            options.expected_stage.is_none(),
+            "created stage no longer matches the prepared configuration"
+        );
+        // A build admitted solely for initial publication does not acquire
+        // new existing-generation write capabilities. An empty stage remains
+        // a read-only no-op, after the normal exact-build storage check.
         report.nothing_to_apply = true;
         timings.inventory_ms = ms(started);
         timings.total_ms = ms(total);
@@ -1012,7 +1024,36 @@ pub fn plan_with_gate(
             new: objects::NewObjects::default(),
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
+            portable: None,
         });
+    }
+    if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
+        let mut plan = first::plan(client, options, report, staged, &storage)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    ensure!(
+        options.expected_stage.is_none(),
+        "created base no longer has an empty active configuration"
+    );
+    // Keep general existing-generation admission distinct from the exact,
+    // complete own ordinary-module planner. An initial-only build without
+    // that separately declared capability still fails the generic gate.
+    if let Err(generic) = options.platform_profile.require_config_apply_supported() {
+        if options
+            .platform_profile
+            .require_portable_existing_module_supported()
+            .is_err()
+        {
+            return Err(generic);
+        }
+        let mut plan = first::plan_existing_module(client, options, report, staged, &storage)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
     }
     let replaced = read_row_metas(
         client,
@@ -1751,6 +1792,7 @@ pub fn plan_with_gate(
         new,
         registration,
         removals,
+        portable: None,
     })
 }
 
@@ -1865,33 +1907,37 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    recovery::write_recovery(
-        client,
-        &recovery::RecoveryRequest {
-            database: &options.database,
-            dir: &dir,
-            token: &token,
-            blobs: options.recovery_blobs,
-            staged: &plan.staged,
-            replaced: &plan.replaced,
-            mobile_versions_before: plan.mobile_versions_before.as_deref(),
-            reset_change_registrations: plan
-                .inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.reset_change_registrations),
-            new_objects: &plan.new,
-            removals: &plan.removals,
-            registration: &plan.registration,
-            params_rewrites: plan
-                .inputs
-                .as_ref()
-                .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
-            bound_params_preimages: None,
-            backup: plan.report.backup.as_ref(),
-            dynamic_generation: None,
-            appended_existing_rows: &[],
-        },
-    )?;
+    if let Some(portable) = &plan.portable {
+        portable.write_recovery(options, &dir, &token)?;
+    } else {
+        recovery::write_recovery(
+            client,
+            &recovery::RecoveryRequest {
+                database: &options.database,
+                dir: &dir,
+                token: &token,
+                blobs: options.recovery_blobs,
+                staged: &plan.staged,
+                replaced: &plan.replaced,
+                mobile_versions_before: plan.mobile_versions_before.as_deref(),
+                reset_change_registrations: plan
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.reset_change_registrations),
+                new_objects: &plan.new,
+                removals: &plan.removals,
+                registration: &plan.registration,
+                params_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
+                bound_params_preimages: None,
+                backup: plan.report.backup.as_ref(),
+                dynamic_generation: None,
+                appended_existing_rows: &[],
+            },
+        )?;
+    }
     plan.report.recovery_dir = Some(dir);
     plan.report.timings.recovery_ms = ms(started);
 
@@ -1908,6 +1954,9 @@ pub fn apply_with_gate(
                 })
         {
             return Err(typed);
+        }
+        if plan.portable.is_some() {
+            return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
         }
         return Err(error.context("the config apply transaction failed; the database is unchanged"));
     }

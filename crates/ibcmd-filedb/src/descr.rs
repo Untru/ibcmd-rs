@@ -191,15 +191,38 @@ impl Field {
 }
 
 /// One table of the infobase.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub name: String,
     pub fields: Vec<Field>,
     pub index_names: Vec<String>,
+    pub indexes: Vec<IndexDefinition>,
     /// Header pages of the record, blob and index objects; 0 = absent.
     pub records_page: u32,
     pub blob_page: u32,
     pub index_page: u32,
+}
+
+/// A native index component and its declared prefix length (zero for scalar fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexField {
+    pub name: String,
+    pub length: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDefinition {
+    pub name: String,
+    pub unique: bool,
+    pub fields: Vec<IndexField>,
+}
+
+/// A physical table definition, without page addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDefinition {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub indexes: Vec<IndexDefinition>,
 }
 
 impl Table {
@@ -238,6 +261,7 @@ fn parse_table_checked(text: &str, check: &dyn Fn() -> Result<()>) -> Result<Tab
         .to_string();
     let mut fields = Vec::new();
     let mut index_names = Vec::new();
+    let mut indexes = Vec::new();
     let mut files: Option<[u32; 3]> = None;
     for part in items.iter().skip(2) {
         check()?;
@@ -253,11 +277,41 @@ fn parse_table_checked(text: &str, check: &dyn Fn() -> Result<()>) -> Result<Tab
             }
             "Indexes" => {
                 for i in &list[1..] {
-                    if let Some(index_name) =
-                        i.as_list().and_then(|l| l.first()).and_then(Value::as_text)
-                    {
-                        index_names.push(index_name.to_string());
+                    let parts = i.as_list().ok_or_else(|| corrupt("index is not a list"))?;
+                    let index_name = parts
+                        .first()
+                        .and_then(Value::as_text)
+                        .ok_or_else(|| corrupt("index has no name"))?;
+                    let unique = match parts.get(1).and_then(Value::as_text) {
+                        Some("0") => false,
+                        Some("1") => true,
+                        _ => return Err(corrupt("invalid index uniqueness flag")),
+                    };
+                    let mut columns = Vec::new();
+                    for field in &parts[2..] {
+                        let field = field
+                            .as_list()
+                            .ok_or_else(|| corrupt("invalid index field"))?;
+                        if field.len() != 2 {
+                            return Err(corrupt("invalid index field width"));
+                        }
+                        columns.push(IndexField {
+                            name: field[0]
+                                .as_text()
+                                .ok_or_else(|| corrupt("invalid index field name"))?
+                                .to_owned(),
+                            length: field[1]
+                                .as_text()
+                                .and_then(|n| n.parse().ok())
+                                .ok_or_else(|| corrupt("invalid index field length"))?,
+                        });
                     }
+                    index_names.push(index_name.to_owned());
+                    indexes.push(IndexDefinition {
+                        name: index_name.to_owned(),
+                        unique,
+                        fields: columns,
+                    });
                 }
             }
             "Files" => {
@@ -282,6 +336,7 @@ fn parse_table_checked(text: &str, check: &dyn Fn() -> Result<()>) -> Result<Tab
         name,
         fields,
         index_names,
+        indexes,
         records_page,
         blob_page,
         index_page,
@@ -291,7 +346,7 @@ fn parse_table_checked(text: &str, check: &dyn Fn() -> Result<()>) -> Result<Tab
 fn parse_field(table: &str, value: &Value) -> Result<Field> {
     let bad = || corrupt(format!("Таблица {table}: неверное описание поля"));
     let list = value.as_list().ok_or_else(bad)?;
-    if list.len() < 6 {
+    if list.len() != 6 {
         return Err(bad());
     }
     let text = |i: usize| list[i].as_text().ok_or_else(bad);
@@ -338,6 +393,22 @@ fn read_metadata_chain(data: &[u8], start: u32, pager: &mut Pager<'_>) -> Result
 
 /// Reads the locale and every table description from the root object.
 pub(crate) fn read_tables(pager: &mut Pager<'_>) -> Result<(String, BTreeMap<String, Table>)> {
+    read_tables_checked(pager, &std::collections::BTreeSet::new())
+}
+
+/// General writes interpret existing descriptors; the read-only parser keeps
+/// its historical compatibility, but a targeted write must not lose meaning.
+pub(crate) fn check_mutation_definitions(
+    pager: &mut Pager<'_>,
+    names: &std::collections::BTreeSet<&str>,
+) -> Result<(String, BTreeMap<String, Table>)> {
+    read_tables_checked(pager, names)
+}
+
+fn read_tables_checked(
+    pager: &mut Pager<'_>,
+    mutation_names: &std::collections::BTreeSet<&str>,
+) -> Result<(String, BTreeMap<String, Table>)> {
     let root = Object::open(pager, 2)?;
     let data = root.read_all(pager)?;
     let head = read_metadata_chain(&data, 1, pager)?;
@@ -363,9 +434,214 @@ pub(crate) fn read_tables(pager: &mut Pager<'_>) -> Result<(String, BTreeMap<Str
         let text =
             String::from_utf8(text_bytes).map_err(|_| corrupt("Описание таблицы не в UTF-8"))?;
         let table = parse_table_checked(&text, &|| pager.check_read())?;
+        if mutation_names.contains(table.name.as_str()) {
+            if tables.contains_key(&table.name) {
+                return Err(corrupt("duplicate table definition in mutation target"));
+            }
+            require_known_replacement(&text, &|| pager.check_read())?;
+        }
         tables.insert(table.name.clone(), table);
     }
     Ok((locale, tables))
+}
+
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+fn definition_text(table: &Table) -> String {
+    let fields = table
+        .fields
+        .iter()
+        .map(|field| {
+            let kind = match field.kind {
+                FieldKind::Binary => "B",
+                FieldKind::Bool => "L",
+                FieldKind::Numeric => "N",
+                FieldKind::FixedString => "NC",
+                FieldKind::VarString => "NVC",
+                FieldKind::RowVersion => "RV",
+                FieldKind::Text => "NT",
+                FieldKind::Image => "I",
+                FieldKind::DateTime => "DT",
+            };
+            format!(
+                "{{{},{},{},{},{},{}}}",
+                quoted(&field.name),
+                quoted(kind),
+                u8::from(field.nullable),
+                field.length,
+                field.precision,
+                quoted(if field.case_insensitive { "CI" } else { "CS" })
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\r\n");
+    let indexes = table
+        .indexes
+        .iter()
+        .map(|index| {
+            let fields = index
+                .fields
+                .iter()
+                .map(|field| format!("{{{},{}}}", quoted(&field.name), field.length))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{{},{},{fields}}}",
+                quoted(&index.name),
+                u8::from(index.unique)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\r\n");
+    format!(
+        "{{{},0,\r\n{{\"Fields\",\r\n{fields}}},\r\n{{\"Indexes\"{}}},\r\n{{\"Recordlock\",\"0\"}},\r\n{{\"Files\",{},{},{}}}\r\n}}",
+        quoted(&table.name),
+        if indexes.is_empty() {
+            String::new()
+        } else {
+            format!(",\r\n{indexes}")
+        },
+        table.records_page,
+        table.blob_page,
+        table.index_page
+    )
+}
+
+fn require_known_replacement(text: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let value = parse_braces_checked(text, check)?;
+    let items = value
+        .as_list()
+        .ok_or_else(|| corrupt("table description is not a list"))?;
+    if items.get(1).and_then(Value::as_text) != Some("0") {
+        return Err(crate::Error::Refused(
+            "table description has an unknown header".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for part in items.iter().skip(2) {
+        check()?;
+        let list = part
+            .as_list()
+            .ok_or_else(|| crate::Error::Refused("unclassified table description member".into()))?;
+        let tag = list.first().and_then(Value::as_text);
+        if !seen.insert(tag) {
+            return Err(crate::Error::Refused(
+                "duplicate table description section".into(),
+            ));
+        }
+        match tag {
+            Some("Fields") => {
+                for field in &list[1..] {
+                    check()?;
+                    if !field.as_list().is_some_and(|parts| {
+                        parts.len() == 6
+                            && matches!(parts[2].as_text(), Some("0" | "1"))
+                            && matches!(parts[5].as_text(), Some("CI" | "CS"))
+                    }) {
+                        return Err(crate::Error::Refused(
+                            "unclassified field description flags".into(),
+                        ));
+                    }
+                }
+            }
+            Some("Indexes" | "Files") => {}
+            Some("Recordlock") if list.len() == 2 && list[1].as_text() == Some("0") => {}
+            _ => {
+                return Err(crate::Error::Refused(
+                    "unclassified table description section or record-lock mode".into(),
+                ));
+            }
+        }
+    }
+    if !seen.contains(&Some("Fields")) || !seen.contains(&Some("Files")) {
+        return Err(crate::Error::Refused(
+            "missing table description section".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Changes only requested table descriptions, retaining all other descriptions verbatim.
+pub(crate) fn change_tables(
+    pager: &mut Pager<'_>,
+    changes: &[(String, Option<Table>)],
+) -> Result<Vec<u32>> {
+    let mut root = Object::open(pager, 2)?;
+    let bytes = root.read_all(pager)?;
+    let head = read_metadata_chain(&bytes, 1, pager)?;
+    if head.len() < 36 {
+        return Err(corrupt("root metadata is truncated"));
+    }
+    let count = u32::from_le_bytes(head[32..36].try_into().unwrap()) as usize;
+    let end = count
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(36))
+        .filter(|n| *n <= head.len())
+        .ok_or_else(|| corrupt("root table count exceeds list"))?;
+    if head.len() != end {
+        return Err(crate::Error::Refused(
+            "root table list contains unclassified trailing bytes".into(),
+        ));
+    }
+    let mut descriptions = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for number in head[36..end].chunks_exact(4) {
+        let text = read_metadata_chain(
+            &bytes,
+            u32::from_le_bytes(number.try_into().unwrap()),
+            pager,
+        )?;
+        let table = parse_table_checked(
+            std::str::from_utf8(&text).map_err(|_| corrupt("table description is not UTF-8"))?,
+            &|| pager.check_read(),
+        )?;
+        if let Some((name, replacement)) = changes.iter().find(|(name, _)| *name == table.name) {
+            seen.insert(name.clone());
+            if let Some(replacement) = replacement {
+                require_known_replacement(
+                    std::str::from_utf8(&text)
+                        .map_err(|_| corrupt("table description is not UTF-8"))?,
+                    &|| pager.check_read(),
+                )?;
+                descriptions.push(definition_text(replacement).into_bytes());
+            }
+        } else {
+            descriptions.push(text);
+        }
+    }
+    for (name, table) in changes {
+        if !seen.contains(name)
+            && let Some(table) = table
+        {
+            descriptions.push(definition_text(table).into_bytes());
+        }
+    }
+    // The first value is the root table list. Its size determines the stable
+    // consecutive block addresses of every description in the new blob image.
+    let mut new_head = head[..32].to_vec();
+    new_head.extend_from_slice(
+        &u32::try_from(descriptions.len())
+            .map_err(|_| corrupt("table count exceeds native width"))?
+            .to_le_bytes(),
+    );
+    let head_size = 36 + descriptions.len() * 4;
+    let mut block = 1 + head_size.div_ceil(blob::DATA);
+    for text in &descriptions {
+        new_head.extend_from_slice(
+            &u32::try_from(block)
+                .map_err(|_| corrupt("metadata exceeds native block count"))?
+                .to_le_bytes(),
+        );
+        block += text.len().div_ceil(blob::DATA);
+    }
+    let mut values = vec![new_head.as_slice()];
+    values.extend(descriptions.iter().map(Vec::as_slice));
+    let (content, _) = blob::build(&values, root.len as usize / blob::BLOCK)?;
+    root.rewrite(pager, &content)?;
+    pager.flush_header()?;
+    Ok(root.owned_pages().collect())
 }
 
 #[cfg(test)]
@@ -392,6 +668,22 @@ mod tests {
     }
 
     #[test]
+    fn physical_table_descriptions_have_complete_value_equality() {
+        let first = parse_table(CONFIG).unwrap();
+        let second = parse_table(CONFIG).unwrap();
+        assert_eq!(first, second);
+        let mut different_order = second.clone();
+        different_order.fields.reverse();
+        assert_ne!(first, different_order);
+        let mut different_pages = second.clone();
+        different_pages.records_page += 1;
+        assert_ne!(first, different_pages);
+        let mut different_index = second;
+        different_index.indexes[0].unique = true;
+        assert_ne!(first, different_index);
+    }
+
+    #[test]
     fn malformed_descriptions_fail_closed() {
         for text in [
             "",
@@ -401,6 +693,47 @@ mod tests {
             "{\"T\",0,{\"Files\",1,2}}",
         ] {
             assert!(parse_table(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_definition_never_discards_unknown_description_state() {
+        require_known_replacement(CONFIG, &|| Ok(())).unwrap();
+        assert!(
+            require_known_replacement(
+                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Recordlock\",\"1\""),
+                &|| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            require_known_replacement(
+                &CONFIG.replace("\"Recordlock\",\"0\"", "\"Unknown\",\"opaque\""),
+                &|| Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mutating_known_definitions_refuses_unknown_flags_or_duplicate_sections() {
+        for valid in [
+            "{\"T\",0,{\"Fields\",{\"A\",\"B\",0,1,0,\"CS\"}},{\"Files\",1,2,0}}",
+            "{\"T\",0,{\"Fields\",{\"A\",\"B\",1,1,0,\"CS\"}},{\"Indexes\"},{\"Recordlock\",\"0\"},{\"Files\",1,2,0}}",
+        ] {
+            require_known_replacement(valid, &|| Ok(())).unwrap();
+        }
+        for invalid in [
+            CONFIG.replace("\"NVC\",0,128", "\"NVC\",2,128"),
+            CONFIG.replace("128,0,\"CI\"", "128,0,\"UNKNOWN\""),
+            CONFIG.replace("{\"Files\",6,7,8}", "{\"Files\",9,7,8},{\"Files\",6,7,8}"),
+        ] {
+            // Historical read path intentionally tolerates these spellings.
+            assert!(parse_table(&invalid).is_ok());
+            assert!(
+                require_known_replacement(&invalid, &|| Ok(())).is_err(),
+                "{invalid}"
+            );
         }
     }
 }

@@ -218,7 +218,7 @@ fn common_attribute(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
                 enumerated(
                     item.child_text("Use"),
                     "content Use",
-                    &[("Auto", 0), ("Use", 1), ("DontUse", 2)]
+                    ibcmd_schema::common_attribute::ContentUse::XML_CODES
                 )?,
                 uuid_or_nil(item.child_text("ConditionalSeparation"), context)?,
             ]);
@@ -245,12 +245,12 @@ fn common_attribute(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
         enumerated(
             properties.child_text("DataSeparation"),
             "DataSeparation",
-            &[("Separate", 0), ("DontUse", 1)]
+            ibcmd_schema::common_attribute::DataSeparation::XML_CODES
         )?,
         enumerated(
             properties.child_text("AutoUse"),
             "AutoUse",
-            &[("Use", 0), ("DontUse", 1)]
+            ibcmd_schema::common_attribute::AutoUse::XML_CODES
         )?,
         brace_list![
             Brace::num(1),
@@ -269,7 +269,7 @@ fn common_attribute(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
         enumerated(
             properties.child_text("SeparatedDataUse"),
             "SeparatedDataUse",
-            &[("Independently", 0), ("IndependentlyAndSimultaneously", 1)]
+            ibcmd_schema::common_attribute::SeparatedDataUse::XML_CODES
         )?,
         separation("ConfigurationExtensionsSeparation")?,
         data_history(properties.child_text("DataHistory"))?,

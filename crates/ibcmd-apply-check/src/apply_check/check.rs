@@ -72,6 +72,12 @@ pub trait RowProvider {
     fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>>;
     /// Inflated rows of the ConfigSave, by name.
     fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>>;
+
+    /// Storage providers can validate copy-ready body framing after the
+    /// shared metadata model has resolved the owner and native body suffix.
+    fn validate_copy_body(&self, _name: &str, _owner_kind: &str, _suffix: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Turns a stored descriptor into the element tree the diff compares.
@@ -475,9 +481,25 @@ pub(crate) fn check_planned(
                     ));
                     continue;
                 }
-                let role = owner_kind_of(owner).and_then(|kind| body_role(kind, suffix));
+                let owner_kind = owner_kind_of(owner);
+                let role = owner_kind.and_then(|kind| body_role(kind, suffix));
                 match role {
                     Some(role) if role.effect == Effect::Safe => {
+                        if let Err(error) = owner_kind
+                            .map(|kind| rows.validate_copy_body(name, kind, suffix))
+                            .transpose()
+                        {
+                            verdict.stats.unreadable += 1;
+                            verdict.push_reason(reason(
+                                ReasonClass::Unknown,
+                                RuleId::BodyRowUnreadable,
+                                &labels.of(owner),
+                                name,
+                                role.name,
+                                &format!("staged body has invalid copy framing: {error:#}"),
+                            ));
+                            continue;
+                        }
                         *verdict
                             .stats
                             .body_rows_by_role
