@@ -52,12 +52,13 @@ use ibcmd_form_schema::{
     FormControlBorderSchema, FormControlBorderStyle, FormFieldGroupHorizontalAlign,
     FormFieldSchema, FormFieldVerticalAlign, FormFixingInTable,
     FormInputFieldExtendedOptionSlot as InputFieldSlot, FormPictureDecorationSchema,
-    FormRootVerticalAlign, FormRootVerticalAlignSchema, FormTableCurrentRowUse,
-    FormTableHorizontalScrollBar, FormTableInitialListView, FormTablePropertyBagKey as TableBagKey,
-    FormTableSchema, FormTableSearchOnInput, FormTooltipRepresentation,
-    FormWarningOnEditRepresentation, encode_form_table_command_bar_location,
-    form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
-    form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
+    FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVerticalAlign,
+    FormRootVerticalAlignSchema, FormTableCurrentRowUse, FormTableHorizontalScrollBar,
+    FormTableInitialListView, FormTablePropertyBagKey as TableBagKey, FormTableSchema,
+    FormTableSearchOnInput, FormTooltipRepresentation, FormWarningOnEditRepresentation,
+    encode_form_table_command_bar_location, form_text_document_context_menu_child_is_valid,
+    form_tooltip_representation_schema, form_tooltip_representation_supports_xml_tag,
+    normalize_form_table_command_bar_location_xml,
 };
 use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
 use ibcmd_schema::{
@@ -1437,6 +1438,7 @@ fn native_data_path_form(
 fn native_dynamic_list_references(
     properties: &FormXmlBodyProperties,
     list: &str,
+    document_order: bool,
 ) -> Vec<(bool, crate::dynamic_list::ListPath)> {
     use crate::dynamic_list::parse_list_path;
     let mut tables = Vec::new();
@@ -1448,44 +1450,58 @@ fn native_dynamic_list_references(
     if let Some(bar) = &properties.auto_command_bar {
         stack.extend(bar.child_items.iter());
     }
+    if document_order {
+        stack.reverse();
+    }
     let mut all = Vec::new();
     while let Some(item) = stack.pop() {
         if item.tag == "Table" && item.data_path.as_deref() == Some(list) {
             tables.push(item.name.clone());
         }
         all.push(item);
-        stack.extend(item.child_items.iter());
+        if document_order {
+            stack.extend(item.child_items.iter().rev());
+        } else {
+            stack.extend(item.child_items.iter());
+        }
     }
     // (is a <UseAlways> field, the path)
     let mut out = Vec::new();
-    let mut push = |text: &str, use_always: bool, tables: &[String]| {
+    let mut current_row = Vec::new();
+    let mut push = |text: &str, tables: &[String]| {
         if let Some(path) = parse_list_path(text, list, tables) {
-            out.push((use_always, path));
+            // A control's CurrentData reads a row through its table. The
+            // native writer enumerates the list's own bindings first.
+            if document_order && path.via_current_row {
+                current_row.push((false, path));
+            } else {
+                out.push((false, path));
+            }
         }
     };
     for item in &all {
         if let Some(path) = item.data_path.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         if let Some(path) = item.title_data_path.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         for name in ["FooterDataPath", "HeaderDataPath"] {
             if let Some(path) = item.scalars.get(name) {
-                push(path, false, &tables);
+                push(path, &tables);
             }
         }
         if item.tag == "Table"
             && item.data_path.as_deref() == Some(list)
             && let Some(path) = item.scalars.get("RowPictureDataPath")
         {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         for link in &item.choice_parameter_links {
-            push(&link.data_path, false, &tables);
+            push(&link.data_path, &tables);
         }
         if let Some((path, _)) = &item.type_link {
-            push(path, false, &tables);
+            push(path, &tables);
         }
     }
     // The form's conditional appearance: every leaf text that is a path.
@@ -1501,19 +1517,19 @@ fn native_dynamic_list_references(
             };
             let text = after[..end].trim();
             if !text.is_empty() && after[end..].starts_with("</") {
-                push(text, false, &tables);
+                push(text, &tables);
             }
             rest = &after[end..];
         }
     }
     for item in &properties.command_interface_items {
         if let Some(path) = item.attribute.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
     }
     for attribute in &properties.attributes {
         for block in &attribute.additional_columns {
-            push(&block.table, false, &tables);
+            push(&block.table, &tables);
         }
     }
     if let Some(attribute) = properties
@@ -1541,6 +1557,7 @@ fn native_dynamic_list_references(
             out.push((true, path));
         }
     }
+    out.extend(current_row);
     out
 }
 
@@ -1587,19 +1604,31 @@ fn native_dynamic_list_bag(
 }
 
 fn native_dynamic_list_field_maps(
+    form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
+    source: Option<&dyn MetadataSource>,
 ) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
-    use crate::dynamic_list::FieldMap;
+    use crate::dynamic_list::{FieldMap, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
-        let references = native_dynamic_list_references(properties, &attribute.name);
-        let mut map = FieldMap::default();
-        for (_, path) in &references {
-            map.add_path(path);
-        }
+        let ordered = form_text
+            .and_then(|text| native_query_fields(text, &attribute.name, source))
+            .and_then(|fields| {
+                let references = native_dynamic_list_references(properties, &attribute.name, true);
+                let map = FieldMap::from_query_fields(fields, &references)?;
+                Some((references, map))
+            });
+        let (references, mut map) = ordered.unwrap_or_else(|| {
+            let references = native_dynamic_list_references(properties, &attribute.name, false);
+            let mut map = FieldMap::default();
+            for (_, path) in &references {
+                map.add_path(path);
+            }
+            (references, map)
+        });
         // Plain English standard attributes take their Russian twin.
         let kind = attribute
             .settings
@@ -3093,21 +3122,102 @@ fn format_native_table_record(
 /// and the twenty-four keys below rebuild from the source with **no misses**
 /// over every record that carries them.
 ///
-/// A report form is refused. Its bag holds eleven more keys -- the
-/// configuration's four default report forms, the default variant name, a
-/// whole composition-settings value and the name of the report the form was
-/// developed from -- and nothing in `Form.xml` decides any of them. The name
-/// alone disagrees with the main attribute in 26 of 207 forms, so it cannot
-/// be derived.
-///
-/// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
-/// and no property says which. They are omitted, which is what the majority
-/// of the corpus does and what the export reads back either way.
+/// A report's default forms, variant state and source report name come from
+/// the stored bag. A catalog's optional storage keys are recovered separately.
+#[derive(Default)]
+pub(crate) struct RootPatchDefaults {
+    adopted_form: bool,
+    native_8_5_layout: bool,
+    empty_group_list: bool,
+    catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
+    report_values: Vec<(&'static str, String)>,
+}
+
+impl RootPatchDefaults {
+    fn for_adopted_form() -> Self {
+        Self {
+            adopted_form: true,
+            empty_group_list: true,
+            catalog_storage_values: CATALOG_STORAGE_DEFAULTS
+                .map(|(_, value)| Some(value.to_owned())),
+            ..Self::default()
+        }
+    }
+
+    fn from_base(blob: &[u8]) -> Option<Self> {
+        let body = parse_form_body_blob(blob).ok()?;
+        let fields = scan_braced_fields(&body.layout, 0).ok()?;
+        let at = |index: usize| {
+            fields
+                .get(index)
+                .map(|range| body.layout[range.clone()].trim())
+        };
+        let discriminator = fields
+            .first()
+            .map(|range| body.layout[range.clone()].trim());
+        if FormRootItemReferenceSchema::from_raw_layout(
+            discriminator,
+            FormRootItemReferenceSchema::GROUP_LIST_KEY,
+        )
+        .is_none()
+            && !ibcmd_form_body::layout_8_5_1::has_valid_form_body_8_5_1_trailer(&body)
+        {
+            return None;
+        }
+        let bag = FormRootPropertyBagSchema::from_raw_layout(
+            at(FormRootPropertyBagSchema::COUNT_SLOT),
+            fields.len(),
+        )?;
+        let mut values = BTreeMap::new();
+        for index in 0..bag.entry_count() {
+            let slot = bag.key_slot(index);
+            let key = at(slot)?;
+            key.parse::<usize>().ok()?;
+            if values.insert(key, at(slot + 1)?).is_some() {
+                return None;
+            }
+        }
+        let report_values = if values
+            .get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY)
+            .is_some_and(|value| is_form_property_bag_enum_value(value, FORM_REPORT_FORM_TYPE_UUID))
+        {
+            if values.keys().any(|key| {
+                !FormRootPropertyBagSchema::REPORT_SOURCE_KEYS.contains(key)
+                    && !FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS.contains(key)
+            }) {
+                return None;
+            }
+            FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+                .into_iter()
+                .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            empty_group_list: values.get(FormRootItemReferenceSchema::GROUP_LIST_KEY)
+                == Some(&EMPTY_GROUP_LIST),
+            catalog_storage_values: CATALOG_STORAGE_DEFAULTS
+                .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
+            report_values,
+            ..Self::default()
+        })
+    }
+}
+
+const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
+const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
+    (FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY, "{\"B\",0}"),
+    ("25", "{\"U\"}"),
+    ("26", "{\"B\",1}"),
+];
+
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     report_attributes: &[FormXmlAttribute],
     items: &BTreeMap<String, NativeItemTarget>,
     main_attribute_class: &str,
+    defaults: RootPatchDefaults,
 ) -> Result<Vec<(&'static str, String)>> {
     // The id of the item a property names, 0 when it names none -- the same
     // shape the table bag's `<UserSettingsGroup>` carries.
@@ -3136,12 +3246,24 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
-    match effective_form_attribute_class(properties, main_attribute_class) {
+    const CATALOG_OBJECT: &str = "cfg:CatalogObject";
+    const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
+    let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
+    anyhow::ensure!(
+        defaults.report_values.is_empty()
+            || main_attribute_class == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE,
+        "the stored report state would be lost after changing the form's main attribute class"
+    );
+    match main_attribute_class {
         "cfg:DynamicList" => {
-            bag.push((
-                "1",
-                format!("{{\"N\",{}}}", item_id(properties.group_list.as_deref())?),
-            ));
+            if let Some(group) = properties.group_list.as_deref() {
+                bag.push(("1", format!("{{\"N\",{}}}", item_id(Some(group))?)));
+            } else if defaults.empty_group_list {
+                bag.push((
+                    FormRootItemReferenceSchema::GROUP_LIST_KEY,
+                    EMPTY_GROUP_LIST.to_owned(),
+                ));
+            }
         }
         "cfg:DocumentObject" => {
             let auto_time = match properties.auto_time {
@@ -3171,25 +3293,47 @@ fn native_root_property_bag(
             bag.push(("25", "{\"U\"}".to_string()));
             bag.push(("26", "{\"B\",1}".to_string()));
         }
-        "cfg:CatalogObject" | "cfg:ChartOfCharacteristicTypesObject" => {
+        CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
-                let code = match folders {
-                    FormXmlUseForFoldersAndItems::Items => "0",
-                    FormXmlUseForFoldersAndItems::Folders => "1",
-                    FormXmlUseForFoldersAndItems::FoldersAndItems => {
-                        return Err(anyhow!(
-                            "<UseForFoldersAndItems>FoldersAndItems</UseForFoldersAndItems> is not measured"
-                        ));
-                    }
-                };
+                if (defaults.adopted_form || main_attribute_class == CHARACTERISTIC_TYPE_OBJECT)
+                    && folders == FormXmlUseForFoldersAndItems::FoldersAndItems
+                {
+                    return Err(anyhow!(
+                        "FoldersAndItems is not measured for this form layout"
+                    ));
+                }
+                let code = form_use_for_folders_and_items_code(folders);
                 bag.push((
                     "0",
-                    format!("{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{code}}}"),
+                    format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
                 ));
             }
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
+                bag.extend(
+                    CATALOG_STORAGE_DEFAULTS
+                        .into_iter()
+                        .map(|(key, value)| (key, value.to_owned())),
+                );
+            } else {
+                for ((key, _), value) in CATALOG_STORAGE_DEFAULTS
+                    .into_iter()
+                    .zip(defaults.catalog_storage_values)
+                {
+                    if let Some(mut value) = value {
+                        if defaults.native_8_5_layout
+                            && key == FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY
+                            && let Some(explicit) = properties.auto_fill_check
+                        {
+                            anyhow::ensure!(
+                                is_form_property_bag_bool_value(&value),
+                                "stored AutoFillCheck is not a Boolean"
+                            );
+                            value = format!("{{\"B\",{}}}", u8::from(explicit));
+                        }
+                        bag.push((key, value));
+                    }
+                }
+            }
         }
         "cfg:TaskObject"
         | "cfg:ExchangePlanObject"
@@ -3198,7 +3342,7 @@ fn native_root_property_bag(
         | "cfg:ChartOfCalculationTypesObject" => {
             bag.push(("24", "{\"B\",0}".to_string()));
         }
-        // A report form's bag carries eleven keys nothing in Form.xml decides
+        // A report form's bag carries stored keys nothing in Form.xml decides
         // -- the default forms, the variant name, a settings value, the
         // report's name -- and the export reads none of them back. The eight
         // it does read are written from the root's own elements:
@@ -3287,6 +3431,14 @@ fn native_root_property_bag(
                 &[("Auto", "0")],
             )? {
                 bag.push(("29", value));
+            }
+            if !defaults.report_values.is_empty() {
+                anyhow::ensure!(
+                    properties.report_form_type.is_some(),
+                    "the source does not identify the type of the stored report form"
+                );
+                bag.extend(defaults.report_values);
+                bag.sort_by_key(|(key, _)| key.parse::<u8>().expect("numeric root bag key"));
             }
         }
         // Both forms of both corpora whose main attribute is a settings
@@ -3627,10 +3779,8 @@ fn native_table_property_bag(
             "14",
             format!("{{\"#\",eac7bfa0-10b4-4369-996c-d258871ad519,{update}}}"),
         ));
-        bag.push(("15", "{\"U\"}".to_string()));
-        let group = match item.user_settings_group.as_deref() {
-            None => "0".to_string(),
-            Some(name) => match items.get(name) {
+        if let Some(name) = item.user_settings_group.as_deref() {
+            let group = match items.get(name) {
                 Some(target) => target.id.clone(),
                 // The group is sometimes spelled as `<id>:<namespace>`.
                 None => match name.split_once(':') {
@@ -3641,10 +3791,9 @@ fn native_table_property_bag(
                         ));
                     }
                 },
-            },
-        };
-        bag.push(("16", format!("{{\"N\",{group}}}")));
-        bag.push(("19", "{\"S\",\"\"}".to_string()));
+            };
+            bag.push(("16", format!("{{\"N\",{group}}}")));
+        }
         bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
     } else {
         // Key 3 `<ViewMode>` and key 4
@@ -6530,6 +6679,7 @@ fn format_native_form_body(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
 ) -> Result<String> {
     format_native_form_body_with_bindings(
         form_text,
@@ -6538,6 +6688,7 @@ fn format_native_form_body(
         module_text,
         source,
         items_root,
+        defaults,
     )
 }
 
@@ -6548,6 +6699,7 @@ fn format_native_form_body_with_bindings(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
 ) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
@@ -6636,12 +6788,19 @@ fn format_native_form_body_with_bindings(
         command_class,
         form_main_table_kind(bindings).as_deref(),
     )?;
-    let dynamic_lists = native_dynamic_list_field_maps(properties)?;
+    // Adopted forms resolve against inherited declaration order. Classic
+    // query field order is measured for ordinary forms.
+    let query_source = if defaults.adopted_form {
+        None
+    } else {
+        form_text
+    };
+    let dynamic_lists = native_dynamic_list_field_maps(query_source, properties, source)?;
     let inherited_dynamic_lists;
     let binding_lists = if std::ptr::eq(properties, bindings) {
         &dynamic_lists
     } else {
-        inherited_dynamic_lists = native_dynamic_list_field_maps(bindings)?;
+        inherited_dynamic_lists = native_dynamic_list_field_maps(None, bindings, None)?;
         &inherited_dynamic_lists
     };
     let data_paths = NativeDataPaths {
@@ -6842,6 +7001,7 @@ fn format_native_form_body_with_bindings(
         &bindings.attributes,
         &items,
         &main_attribute_class,
+        defaults,
     )?;
     let root = ibcmd_form_native::format_root_layout(&ibcmd_form_native::NativeRootLayout {
         head: &root_head,
@@ -7197,7 +7357,14 @@ pub fn compile_native_form_body_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    compile_native_form_body_8_3_with_bindings(form_xml, module_text, source, items_root, None)
+    compile_native_form_body_8_3_inner(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        None,
+        RootPatchDefaults::default(),
+    )
 }
 
 fn compile_native_form_body_8_3_with_bindings(
@@ -7206,6 +7373,24 @@ fn compile_native_form_body_8_3_with_bindings(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
     inherited_form: Option<&FormXmlBodyProperties>,
+) -> Result<String> {
+    compile_native_form_body_8_3_inner(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        inherited_form,
+        RootPatchDefaults::for_adopted_form(),
+    )
+}
+
+fn compile_native_form_body_8_3_inner(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_form: Option<&FormXmlBodyProperties>,
+    defaults: RootPatchDefaults,
 ) -> Result<String> {
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
@@ -7223,6 +7408,7 @@ fn compile_native_form_body_8_3_with_bindings(
             &module,
             source,
             items_root,
+            defaults,
         );
     };
     let bindings = inherited_form_bindings(&properties, inherited);
@@ -7233,6 +7419,7 @@ fn compile_native_form_body_8_3_with_bindings(
         &module,
         source,
         items_root,
+        defaults,
     )
 }
 
@@ -7314,7 +7501,7 @@ pub fn inherited_form_binding_records(
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
     let form_text = std::str::from_utf8(form_xml)?;
-    let lists = native_dynamic_list_field_maps(&properties).unwrap_or_default();
+    let lists = native_dynamic_list_field_maps(None, &properties, None).unwrap_or_default();
     let declarations = properties
         .attributes
         .iter()
@@ -24703,51 +24890,99 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    // An adopted form can carry a separate base document, interceptor codes,
-    // or both. The adapter checks the XML after this cheap token prefilter.
+    compile_native_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        RootPatchDefaults::default(),
+    )
+}
+
+fn compile_native_form_body_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
+) -> Result<String> {
+    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+        return Ok(body);
+    }
+    compile_native_form_body_ordinary_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        defaults,
+    )
+}
+
+fn compile_adopted_form_if_needed(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<Option<String>> {
+    // The adapter verifies the adoption markers after the cheap token prefilter.
     if [b"BaseForm".as_slice(), b"callType".as_slice()]
         .into_iter()
         .any(|token| form_xml.windows(token.len()).any(|window| window == token))
-        && let Some(body) = crate::adopted_form::compile_adopted_form_body_base_free(
+    {
+        return crate::adopted_form::compile_adopted_form_body_base_free(
             form_xml,
             module_text,
             source,
             items_root,
-        )?
-    {
-        return Ok(body);
+        );
     }
-    compile_native_form_body_ordinary(form_xml, module_text, source, items_root)
+    Ok(None)
 }
 
+// The adopted-form adapter compiles its local and inherited component bodies
+// without re-entering the adoption dispatcher.
 fn compile_native_form_body_ordinary(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_ordinary_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        RootPatchDefaults::for_adopted_form(),
+    )
+}
+
+fn compile_native_form_body_ordinary_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
+) -> Result<String> {
     // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
     // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
     // for a configuration kept in an 8.3 compatibility mode.
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml)
-        && XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return crate::form::load_8_5_1::compile_xml_2_21_form_body_in_layout_8_3(
-            form_xml,
-            module_text,
-            source,
-            items_root,
-        );
-    }
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        return crate::form::load_8_5_1::compile_native_form_body_8_5_1(
+        use ibcmd_form_body::FormLayout;
+        let layout = if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) {
+            FormLayout::V8_3
+        } else {
+            FormLayout::V8_5_1
+        };
+        return crate::form::load_8_5_1::compile_xml_2_21_form_body_with_defaults(
             form_xml,
             module_text,
             source,
             items_root,
+            layout,
+            defaults,
         );
     }
-    compile_native_form_body_8_3(form_xml, module_text, source, items_root)
+    compile_native_form_body_8_3_inner(form_xml, module_text, source, items_root, None, defaults)
 }
 
 /// The root's `pack_native_form_body_blob`, the source read through
@@ -24758,7 +24993,40 @@ pub fn pack_native_form_body_blob_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    let body = compile_native_form_body_through(form_xml, module_text, source, items_root)?;
+    pack_native_form_body_blob_for_patch(form_xml, module_text, source, items_root, None)
+}
+
+/// Keeps measured source-invisible defaults from the target's previous
+/// ordinary form body when the native writer recompiles that form for a patch.
+pub fn pack_native_form_body_blob_for_patch(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+) -> Result<PackedRawDeflatedBlob> {
+    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+        return pack_native_compiled_form_body(&body);
+    }
+    let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
+    let defaults = match base {
+        Some(base) => {
+            RootPatchDefaults::from_base(base).context("cannot read stored Form root defaults")?
+        }
+        _ => RootPatchDefaults::default(),
+    };
+    let body = compile_native_form_body_ordinary_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        defaults,
+    )?;
+    let body = if xml_2_21 {
+        body
+    } else {
+        form::load_8_5_1::format_8_3_form_storage(&body)?
+    };
     pack_native_compiled_form_body(&body)
 }
 
@@ -25182,6 +25450,7 @@ mod tests {
             &properties.attributes,
             &Default::default(),
             "",
+            super::RootPatchDefaults::for_adopted_form(),
         )?;
         let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         for expected in ["7", "21", "27", "29"] {
@@ -25211,6 +25480,7 @@ mod tests {
             &bindings.attributes,
             &Default::default(),
             "cfg:ReportObject",
+            super::RootPatchDefaults::for_adopted_form(),
         )?;
         for (key, id) in [("5", "13"), ("6", "19"), ("20", "27")] {
             let uuid = super::FORM_REPORT_ATTRIBUTE_REF_UUID;
@@ -25223,6 +25493,7 @@ mod tests {
             &properties.attributes,
             &Default::default(),
             "cfg:ReportObject",
+            super::RootPatchDefaults::for_adopted_form(),
         )
         .unwrap_err();
         assert!(refusal.to_string().contains("ResultSheet"));
@@ -25606,7 +25877,8 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>use</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain =
+            super::format_native_form_body(None, &properties, "", None, None, Default::default())?;
         let body = super::parse_form_body_plain(&plain)?;
         let fields = super::scan_braced_fields(&body.layout, 0)?;
         let start = super::form_layout_child_items_tail_start(&body.layout, &fields).unwrap();
@@ -25627,7 +25899,8 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>{value}</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain =
+            super::format_native_form_body(None, &properties, "", None, None, Default::default())?;
         Ok(super::parse_form_body_plain(&plain)?.layout)
     }
 
@@ -26064,6 +26337,348 @@ mod tests {
         assert_eq!(parsed.trailing_fields, 7);
 
         Ok(())
+    }
+
+    #[test]
+    fn packs_form_with_native_brace_and_module_line_breaks() -> anyhow::Result<()> {
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+</Form>"#;
+        let module = b"// first\n// second\r\n";
+        let packed = super::pack_native_form_body_blob_through(xml, Some(module), None, None)?;
+        let plain = super::inflate_raw(&packed.blob)?;
+        let plain = std::str::from_utf8(&plain)?;
+        assert!(plain.starts_with("\u{feff}{4,\r\n{"));
+        assert!(plain.contains("\"// first\r\n// second\r\n\""));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_only_observed_catalog_and_list_root_properties() -> anyhow::Result<()> {
+        use super::{FormXmlBodyProperties, FormXmlUseForFoldersAndItems};
+        let items = std::collections::BTreeMap::new();
+        let mut properties = FormXmlBodyProperties::default();
+        assert!(
+            super::native_root_property_bag(
+                &properties,
+                &properties.attributes,
+                &items,
+                "cfg:CatalogObject",
+                Default::default()
+            )?
+            .is_empty()
+        );
+        assert!(
+            super::native_root_property_bag(
+                &properties,
+                &properties.attributes,
+                &items,
+                "cfg:DynamicList",
+                Default::default()
+            )?
+            .is_empty()
+        );
+        for (folders, code) in [
+            (FormXmlUseForFoldersAndItems::Items, "0"),
+            (FormXmlUseForFoldersAndItems::Folders, "1"),
+            (FormXmlUseForFoldersAndItems::FoldersAndItems, "2"),
+        ] {
+            properties.use_for_folders_and_items = Some(folders);
+            assert_eq!(
+                super::native_root_property_bag(
+                    &properties,
+                    &properties.attributes,
+                    &items,
+                    "cfg:CatalogObject",
+                    Default::default()
+                )?,
+                [(
+                    "0",
+                    format!(
+                        "{{\"#\",{},{code}}}",
+                        super::FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID
+                    )
+                )]
+            );
+        }
+        properties.group_list = Some("17:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
+        assert_eq!(
+            super::native_root_property_bag(
+                &properties,
+                &properties.attributes,
+                &items,
+                "cfg:DynamicList",
+                Default::default()
+            )?,
+            [("1", "{\"N\",17}".to_owned())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_forms_keep_the_upstream_root_defaults() -> anyhow::Result<()> {
+        let properties = super::FormXmlBodyProperties::default();
+        let items = std::collections::BTreeMap::new();
+        let catalog = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &items,
+            "cfg:CatalogObject",
+            super::RootPatchDefaults::for_adopted_form(),
+        )?;
+        assert_eq!(
+            catalog,
+            super::CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned()))
+        );
+        let list = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &items,
+            "cfg:DynamicList",
+            super::RootPatchDefaults::for_adopted_form(),
+        )?;
+        assert_eq!(list, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_source_invisible_catalog_defaults_for_a_form_patch() -> anyhow::Result<()> {
+        use super::RootPatchDefaults;
+
+        let xml = format!(
+            "{FORM_XML_HEAD}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let all_defaults = super::CATALOG_STORAGE_DEFAULTS.map(|(_, value)| Some(value.to_owned()));
+        let only_auto_fill = [Some("{\"B\",1}".to_owned()), None, None];
+        for expected in [all_defaults, only_auto_fill] {
+            let base = super::format_native_form_body(
+                None,
+                &properties,
+                "",
+                None,
+                None,
+                RootPatchDefaults {
+                    catalog_storage_values: expected.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let base = super::deflate_raw(base.as_bytes())?;
+            let packed = super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&base),
+            )?;
+            let defaults = RootPatchDefaults::from_base(&packed.blob).unwrap();
+            assert_eq!(defaults.catalog_storage_values, expected);
+            assert!(!defaults.empty_group_list);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_an_unreadable_existing_form_instead_of_using_defaults() {
+        for dialect in ["2.20", "2.21"] {
+            let xml = format!("{}</Form>", FORM_XML_HEAD.replace("2.20", dialect));
+            let error = super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(b"not a stored form"),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot read stored Form root defaults")
+            );
+        }
+    }
+
+    #[test]
+    fn two_twenty_one_keeps_defaults_in_both_storage_layouts() -> anyhow::Result<()> {
+        use super::{
+            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
+        };
+        use ibcmd_form_body::FormLayout;
+
+        let head = FORM_XML_HEAD.replace("2.20", "2.21");
+        let xml = format!(
+            "{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let patched = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
+        let compile = |xml: &str, layout, defaults| {
+            compile_xml_2_21_form_body_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                layout,
+                defaults,
+            )
+        };
+        let values = |body: &str| {
+            Ok::<_, anyhow::Error>(
+                RootPatchDefaults::from_base(&super::deflate_raw(body.as_bytes())?)
+                    .unwrap()
+                    .catalog_storage_values,
+            )
+        };
+        for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
+            let ordinary = compile(&xml, layout, RootPatchDefaults::default())?;
+            assert_eq!(values(&ordinary)?, [None, None, None]);
+            let adopted = compile(&xml, layout, RootPatchDefaults::for_adopted_form())?;
+            assert_eq!(
+                values(&adopted)?,
+                super::CATALOG_STORAGE_DEFAULTS.map(|(_, value)| Some(value.to_owned()))
+            );
+            let only_auto_fill = [Some("{\"B\",1}".to_owned()), None, None];
+            let base = compile(
+                &xml,
+                layout,
+                RootPatchDefaults {
+                    catalog_storage_values: only_auto_fill.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let base = super::deflate_raw(base.as_bytes())?;
+            let recompile =
+                |xml| compile(xml, layout, RootPatchDefaults::from_base(&base).unwrap());
+            assert_eq!(values(&recompile(&xml)?)?, only_auto_fill);
+            let expected = if layout == FormLayout::V8_5_1 {
+                "{\"B\",0}"
+            } else {
+                "{\"B\",1}"
+            };
+            assert_eq!(
+                values(&recompile(&patched)?)?,
+                [Some(expected.to_owned()), None, None]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_patch_keeps_stored_state_beside_changed_xml_properties() -> anyhow::Result<()> {
+        use super::RootPatchDefaults;
+
+        let stored_values = vec![
+            ("8", r#"{"S","urn:form:example"}"#.to_owned()),
+            ("12", r#"{"S","DifferentReport"}"#.to_owned()),
+            ("18", r#"{"S","SavedVariant"}"#.to_owned()),
+        ];
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let xml = format!(
+                "{head}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+                 <ReportResultViewMode>Auto</ReportResultViewMode>\
+                 <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                RootPatchDefaults {
+                    report_values: stored_values.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let source = xml.replace(
+                "<AutoShowState>Auto</AutoShowState>",
+                "<AutoShowState>DontShow</AutoShowState>",
+            );
+            let packed = super::pack_native_form_body_blob_for_patch(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&super::deflate_raw(body.as_bytes())?),
+            )?;
+            let result = super::parse_form_body_blob(&packed.blob)?;
+            let layout = &result.layout;
+            let fields = super::scan_braced_fields(layout, 0)?;
+            let range = super::form_root_property_bag_value_range(layout, &fields, "21").unwrap();
+            assert_eq!(
+                layout[range].trim(),
+                r##"{"#",f26c3706-a6ca-45cb-869a-e6ad38cd5f78,1}"##
+            );
+            assert_eq!(
+                RootPatchDefaults::from_base(&packed.blob)
+                    .unwrap()
+                    .report_values,
+                stored_values
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn allocates_manual_list_ids_from_the_sorted_query_fields() -> anyhow::Result<()> {
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+    <ChildItems><LabelField name="Current" id="6"><DataPath>Items.RowsView.CurrentData.Ref</DataPath></LabelField>
+    <Table name="RowsView" id="1"><DataPath>Rows</DataPath><ChildItems>
+        <LabelField name="Files" id="2"><DataPath>Rows.HasFiles</DataPath></LabelField>
+        <LabelField name="Code" id="3"><DataPath>Rows.Code</DataPath></LabelField>
+        <LabelField name="Description" id="4"><DataPath>Rows.Description</DataPath></LabelField>
+        <LabelField name="Reference" id="5"><DataPath>Rows.Ref</DataPath></LabelField>
+    </ChildItems></Table></ChildItems>
+    <Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <UseAlways><Field>Rows.Ref</Field></UseAlways>
+        <Settings xsi:type="DynamicList">
+            <ManualQuery>true</ManualQuery>
+            <MainTable>Catalog.Probe</MainTable>
+            <QueryText>ВЫБРАТЬ C.Ссылка, C.ПометкаУдаления, C.Предопределенный, C.Код, C.Наименование, 1 КАК HasFiles ИЗ Справочник.Probe КАК C</QueryText>
+        </Settings>
+    </Attribute></Attributes>
+</Form>"#;
+        // A Cyrillic alias after the canonical standard fields is the same
+        // order measured on the native catalog control.
+        let xml = xml.replace("HasFiles", "ЕстьФайлы");
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None)?;
+        let (map, required) = &lists["Rows"];
+        let entries = map
+            .entries
+            .iter()
+            .map(|field| (field.name.as_str(), field.id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                ("ЕстьФайлы", 6),
+                ("Code", 7),
+                ("Description", 9),
+                ("Ref", 12)
+            ]
+        );
+        assert_eq!(required, &["12"]);
+        Ok(())
+    }
+
+    #[test]
+    fn allocates_automatic_list_ids_using_the_catalog_declarations() {
+        use super::dynamic_list::{FieldMap, catalog_query_fields, parse_list_path};
+
+        let metadata = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject><Catalog><Properties>
+<Name>Probe</Name><CodeLength>9</CodeLength><DescriptionLength>100</DescriptionLength>
+<Hierarchical>false</Hierarchical><HierarchyType>HierarchyFoldersAndItems</HierarchyType><Owners/>
+</Properties><ChildObjects>
+<Attribute><Properties><Name>SortKey</Name><PasswordMode>false</PasswordMode></Properties></Attribute>
+<Attribute><Properties><Name>PrivateField</Name><PasswordMode>true</PasswordMode></Properties></Attribute>
+</ChildObjects></Catalog></MetaDataObject>"#;
+        let fields = catalog_query_fields(metadata, "Probe").unwrap();
+        let paths = ["Rows.Description", "Rows.Code", "Rows.SortKey", "Rows.Ref"]
+            .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+        let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+        let ids = map.entries.iter().map(|field| field.id).collect::<Vec<_>>();
+        assert_eq!(ids, [3, 4, 9, 13]);
     }
 
     #[test]

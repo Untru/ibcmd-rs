@@ -28,6 +28,7 @@ members = [
     "crates/ibcmd-1c-vocab",
     "crates/ibcmd-form-body",
     "crates/ibcmd-module-blob",
+    "crates/ibcmd-native-deflate",
     "crates/ibcmd-compiler-families",
     "crates/ibcmd-compiler",
     "crates/ibcmd-compiler-readiness",
