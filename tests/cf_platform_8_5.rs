@@ -296,3 +296,275 @@ fn base_free_bootstrap_ignores_research_entry_overrides() {
     export_v85(&built, &rebuilt);
     assert_same_tree(&tree, &rebuilt);
 }
+
+#[test]
+fn form_child_items_title_location_and_table_mark_required_complete_round_trip_8_5_1_1529() {
+    let scratch = Scratch::new("issue-905");
+    let tree = scratch.join("base-tree");
+    export_v85(&common::fixture(CASE).join("input.cf"), &tree);
+
+    // Promote the synthetic 2.21 tree to native 8.5.1 compatibility so forms compile
+    // in the native rev-59 / rev-73 8.5.1 layout (matching issue #905).
+    let cfg_path = tree.join("Configuration.xml");
+    let cfg = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace(
+            "<CompatibilityMode>Version8_3_27</CompatibilityMode>",
+            "<CompatibilityMode>Version8_5_1</CompatibilityMode>",
+        )
+        .replace(
+            "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>",
+            "<ConfigurationExtensionCompatibilityMode>Version8_5_1</ConfigurationExtensionCompatibilityMode>",
+        );
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let form_rel = "CommonForms/ФормаСлева/Ext/Form.xml";
+    let form_path = tree.join(form_rel);
+    let table_additions = |table: &str, base_id: u32| {
+        format!(
+            "\t\t\t<SearchStringAddition name=\"{table}СтрокаПоиска\" id=\"{id0}\">\r\n\
+\t\t\t\t<AdditionSource>\r\n\
+\t\t\t\t\t<Item>{table}</Item>\r\n\
+\t\t\t\t\t<Type>SearchStringRepresentation</Type>\r\n\
+\t\t\t\t</AdditionSource>\r\n\
+\t\t\t\t<ContextMenu name=\"{table}СтрокаПоискаКонтекстноеМеню\" id=\"{id1}\"/>\r\n\
+\t\t\t\t<ExtendedTooltip name=\"{table}СтрокаПоискаРасширеннаяПодсказка\" id=\"{id2}\"/>\r\n\
+\t\t\t</SearchStringAddition>\r\n\
+\t\t\t<ViewStatusAddition name=\"{table}СостояниеПросмотра\" id=\"{id3}\">\r\n\
+\t\t\t\t<AdditionSource>\r\n\
+\t\t\t\t\t<Item>{table}</Item>\r\n\
+\t\t\t\t\t<Type>ViewStatusRepresentation</Type>\r\n\
+\t\t\t\t</AdditionSource>\r\n\
+\t\t\t\t<ContextMenu name=\"{table}СостояниеПросмотраКонтекстноеМеню\" id=\"{id4}\"/>\r\n\
+\t\t\t\t<ExtendedTooltip name=\"{table}СостояниеПросмотраРасширеннаяПодсказка\" id=\"{id5}\"/>\r\n\
+\t\t\t</ViewStatusAddition>\r\n\
+\t\t\t<SearchControlAddition name=\"{table}УправлениеПоиском\" id=\"{id6}\">\r\n\
+\t\t\t\t<AdditionSource>\r\n\
+\t\t\t\t\t<Item>{table}</Item>\r\n\
+\t\t\t\t\t<Type>SearchControl</Type>\r\n\
+\t\t\t\t</AdditionSource>\r\n\
+\t\t\t\t<ContextMenu name=\"{table}УправлениеПоискомКонтекстноеМеню\" id=\"{id7}\"/>\r\n\
+\t\t\t\t<ExtendedTooltip name=\"{table}УправлениеПоискомРасширеннаяПодсказка\" id=\"{id8}\"/>\r\n\
+\t\t\t</SearchControlAddition>\r\n",
+            id0 = base_id,
+            id1 = base_id + 1,
+            id2 = base_id + 2,
+            id3 = base_id + 3,
+            id4 = base_id + 4,
+            id5 = base_id + 5,
+            id6 = base_id + 6,
+            id7 = base_id + 7,
+            id8 = base_id + 8,
+        )
+    };
+    let make_form = |root_title_loc: &str, table1_mrc: &str, table2_mrc: &str, input_mrc: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:dcssch=\"http://v8.1c.ru/8.1/data-composition-system/schema\" xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.21\">\r\n\
+{root_title_loc}\t<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/>\r\n\
+\t<ChildItems>\r\n\
+\t\t<Table name=\"OptionRows\" id=\"1\">\r\n\
+\t\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n\
+{table1_mrc}\t\t\t<DataPath>OptionRows</DataPath>\r\n\
+\t\t\t<ContextMenu name=\"OptionRowsКонтекстноеМеню\" id=\"2\"/>\r\n\
+\t\t\t<AutoCommandBar name=\"OptionRowsКоманднаяПанель\" id=\"3\"/>\r\n\
+\t\t\t<ExtendedTooltip name=\"OptionRowsРасширеннаяПодсказка\" id=\"4\"/>\r\n\
+{t1_additions}\t\t</Table>\r\n\
+\t\t<Table name=\"RequiredRows\" id=\"14\">\r\n\
+{table2_mrc}\t\t\t<DataPath>RequiredRows</DataPath>\r\n\
+\t\t\t<ContextMenu name=\"RequiredRowsКонтекстноеМеню\" id=\"15\"/>\r\n\
+\t\t\t<AutoCommandBar name=\"RequiredRowsКоманднаяПанель\" id=\"16\"/>\r\n\
+\t\t\t<ExtendedTooltip name=\"RequiredRowsРасширеннаяПодсказка\" id=\"17\"/>\r\n\
+{t2_additions}\t\t</Table>\r\n\
+\t\t<InputField name=\"SampleInput\" id=\"27\">\r\n\
+\t\t\t<DataPath>SampleValue</DataPath>\r\n\
+{input_mrc}\t\t\t<ContextMenu name=\"SampleInputКонтекстноеМеню\" id=\"28\"/>\r\n\
+\t\t\t<ExtendedTooltip name=\"SampleInputРасширеннаяПодсказка\" id=\"29\"/>\r\n\
+\t\t</InputField>\r\n\
+\t</ChildItems>\r\n\
+\t<Attributes>\r\n\
+\t\t<Attribute name=\"OptionRows\" id=\"1\">\r\n\
+\t\t\t<Type>\r\n\
+\t\t\t\t<v8:Type>v8:ValueTable</v8:Type>\r\n\
+\t\t\t</Type>\r\n\
+\t\t</Attribute>\r\n\
+\t\t<Attribute name=\"RequiredRows\" id=\"2\">\r\n\
+\t\t\t<Type>\r\n\
+\t\t\t\t<v8:Type>v8:ValueTable</v8:Type>\r\n\
+\t\t\t</Type>\r\n\
+\t\t</Attribute>\r\n\
+\t\t<Attribute name=\"SampleValue\" id=\"3\">\r\n\
+\t\t\t<Type>\r\n\
+\t\t\t\t<v8:Type>xs:string</v8:Type>\r\n\
+\t\t\t\t<v8:StringQualifiers>\r\n\
+\t\t\t\t\t<v8:Length>10</v8:Length>\r\n\
+\t\t\t\t\t<v8:AllowedLength>Variable</v8:AllowedLength>\r\n\
+\t\t\t\t</v8:StringQualifiers>\r\n\
+\t\t\t</Type>\r\n\
+\t\t</Attribute>\r\n\
+\t</Attributes>\r\n\
+</Form>",
+            t1_additions = table_additions("OptionRows", 5),
+            t2_additions = table_additions("RequiredRows", 18),
+        )
+    };
+
+    // 1. Control build without the new properties.
+    fs::write(&form_path, make_form("", "", "", "")).unwrap();
+    let control_cf = scratch.join("control.cf");
+    ok(&ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        "--base-free".as_ref(),
+        "--platform".as_ref(),
+        "8.5.1.1529".as_ref(),
+        tree.as_os_str(),
+        control_cf.as_os_str(),
+    ]));
+
+    // 2. Direct `cf bootstrap --base-free --platform 8.5.1.1529` + `cf export --platform 8.5.1.1529`
+    //    across Left / LeftIfPossible / Top and Table/InputField MarkRequiredComplete.
+    for (title_loc, t1_mrc, t2_mrc, inp_mrc) in [
+        ("Top", "false", "true", "true"),
+        ("LeftIfPossible", "true", "false", "false"),
+        ("Left", "false", "true", "false"),
+    ] {
+        let src_dir = scratch.join(&format!("src-{title_loc}"));
+        let export_control = ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            control_cf.as_os_str(),
+            src_dir.as_os_str(),
+            "--platform".as_ref(),
+            "8.5.1.1529".as_ref(),
+        ]));
+        assert_eq!(export_control["source_version"], "2.21");
+        fs::write(
+            src_dir.join(form_rel),
+            make_form(
+                &format!("\t<ChildItemsTitleLocation>{title_loc}</ChildItemsTitleLocation>\r\n"),
+                &format!("\t\t\t<MarkRequiredComplete>{t1_mrc}</MarkRequiredComplete>\r\n"),
+                &format!("\t\t\t<MarkRequiredComplete>{t2_mrc}</MarkRequiredComplete>\r\n"),
+                &format!("\t\t\t<MarkRequiredComplete>{inp_mrc}</MarkRequiredComplete>\r\n"),
+            ),
+        )
+        .unwrap();
+
+        let compiled_cf = scratch.join(&format!("compiled-{title_loc}.cf"));
+        ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            "--base-free".as_ref(),
+            "--platform".as_ref(),
+            "8.5.1.1529".as_ref(),
+            src_dir.as_os_str(),
+            compiled_cf.as_os_str(),
+        ]));
+
+        // Compiled .0 blob must differ from control .cf (properties were actually written).
+        let (ctrl_recs, comp_recs) = (records(&control_cf), records(&compiled_cf));
+        let form_blob_name = comp_recs
+            .keys()
+            .find(|name| name.ends_with(".0") && comp_recs[*name] != ctrl_recs[*name])
+            .expect("compiled form .0 blob must differ from control");
+        assert!(form_blob_name.ends_with(".0"));
+
+        let exported_dir = scratch.join(&format!("exported-{title_loc}"));
+        ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            compiled_cf.as_os_str(),
+            exported_dir.as_os_str(),
+            "--platform".as_ref(),
+            "8.5.1.1529".as_ref(),
+        ]));
+        let exported_form = fs::read_to_string(exported_dir.join(form_rel)).unwrap();
+        assert!(
+            exported_form.contains(&format!(
+                "<ChildItemsTitleLocation>{title_loc}</ChildItemsTitleLocation>"
+            )),
+            "{exported_form}"
+        );
+        let t1_start = exported_form.find("<Table name=\"OptionRows\"").unwrap();
+        let t1_end = t1_start + exported_form[t1_start..].find("</Table>").unwrap();
+        let t1_slice = &exported_form[t1_start..t1_end];
+        assert!(
+            t1_slice.contains(&format!(
+                "<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n\t\t\t<MarkRequiredComplete>{t1_mrc}</MarkRequiredComplete>"
+            )),
+            "{t1_slice}"
+        );
+        let t2_start = exported_form.find("<Table name=\"RequiredRows\"").unwrap();
+        let t2_end = t2_start + exported_form[t2_start..].find("</Table>").unwrap();
+        let t2_slice = &exported_form[t2_start..t2_end];
+        assert!(
+            t2_slice.contains(&format!(
+                "<MarkRequiredComplete>{t2_mrc}</MarkRequiredComplete>"
+            )),
+            "{t2_slice}"
+        );
+        let inp_start = exported_form
+            .find("<InputField name=\"SampleInput\"")
+            .unwrap();
+        let inp_end = inp_start + exported_form[inp_start..].find("</InputField>").unwrap();
+        let inp_slice = &exported_form[inp_start..inp_end];
+        assert!(
+            inp_slice.contains(&format!(
+                "<MarkRequiredComplete>{inp_mrc}</MarkRequiredComplete>"
+            )),
+            "{inp_slice}"
+        );
+    }
+
+    // 3. Indexed `cf export --index --platform 8.5.1.1529` -> edit Form.xml -> `cf load --base`.
+    let indexed_dir = scratch.join("indexed");
+    ok(&ibcmd_rs(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        control_cf.as_os_str(),
+        indexed_dir.as_os_str(),
+        "--platform".as_ref(),
+        "8.5.1.1529".as_ref(),
+        "--index".as_ref(),
+    ]));
+    let indexed_form_path = indexed_dir.join(form_rel);
+    let indexed_form = fs::read_to_string(&indexed_form_path).unwrap();
+    let edited_form = indexed_form
+        .replace(
+            "\t<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/>\r\n",
+            "\t<ChildItemsTitleLocation>Top</ChildItemsTitleLocation>\r\n\t<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/>\r\n",
+        )
+        .replace(
+            "\t\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n",
+            "\t\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n\t\t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n",
+        );
+    assert_ne!(indexed_form, edited_form);
+    fs::write(&indexed_form_path, &edited_form).unwrap();
+
+    let loaded_cf = scratch.join("loaded.cf");
+    ok(&ibcmd_rs(&[
+        "cf".as_ref(),
+        "load".as_ref(),
+        indexed_dir.as_os_str(),
+        loaded_cf.as_os_str(),
+        "--base".as_ref(),
+        control_cf.as_os_str(),
+        "--platform".as_ref(),
+        "8.5.1.1529".as_ref(),
+    ]));
+    assert!(loaded_cf.exists());
+
+    let loaded_export = scratch.join("loaded-export");
+    ok(&ibcmd_rs(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        loaded_cf.as_os_str(),
+        loaded_export.as_os_str(),
+        "--platform".as_ref(),
+        "8.5.1.1529".as_ref(),
+    ]));
+    assert_eq!(
+        fs::read_to_string(loaded_export.join(form_rel)).unwrap(),
+        edited_form
+    );
+}
