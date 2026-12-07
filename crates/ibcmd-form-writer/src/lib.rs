@@ -3279,7 +3279,7 @@ impl RootPatchDefaults {
         );
         // A shared storage-only bag does not distinguish catalog forms from
         // fixed object cohorts. The latter must match the writer's defaults.
-        if !stored_keys.is_empty() && class != "cfg:CatalogObject" {
+        if !stored_keys.is_empty() && class != FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE {
             anyhow::ensure!(
                 CATALOG_STORAGE_DEFAULTS
                     .iter()
@@ -3324,7 +3324,7 @@ impl RootPatchDefaults {
         class: &str,
     ) -> Result<()> {
         self.validate_destination(class)?;
-        if self.native_8_5_layout && class == "cfg:CatalogObject" {
+        if self.native_8_5_layout && class == FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE {
             self.validate_explicit_autofill(properties)?;
         }
         anyhow::ensure!(
@@ -16407,12 +16407,21 @@ fn replace_form_repost_on_write(layout: &mut String, value: bool) -> Result<()> 
     if !form_layout_uses_property_bag(layout, &fields) {
         return Ok(());
     }
-    let Some(range) = form_root_property_bag_value_range(layout, &fields, "4") else {
+    let Some(range) = checked_form_root_property_bag_value_range(
+        layout,
+        &fields,
+        FormRootPropertyBagSchema::DOCUMENT_REPOST_ON_WRITE_KEY,
+    )?
+    else {
         return Ok(());
     };
     if !is_form_property_bag_bool_value(&layout[range.clone()]) {
         return Ok(());
     }
+    anyhow::ensure!(
+        is_complete_stored_form_property_bag_bool(&layout[range.clone()]),
+        StoredFormRootAdmissionError("stored RepostOnWrite is not a complete measured Boolean")
+    );
     layout.replace_range(range, if value { r#"{"B",1}"# } else { r#"{"B",0}"# });
     Ok(())
 }
@@ -16422,12 +16431,21 @@ fn replace_form_auto_fill_check(layout: &mut String, value: bool) -> Result<()> 
     if !form_layout_uses_property_bag(layout, &fields) {
         return Ok(());
     }
-    let Some(range) = form_root_property_bag_value_range(layout, &fields, "24") else {
+    let Some(range) = checked_form_root_property_bag_value_range(
+        layout,
+        &fields,
+        FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY,
+    )?
+    else {
         return Ok(());
     };
     if !is_form_property_bag_bool_value(&layout[range.clone()]) {
         return Ok(());
     }
+    anyhow::ensure!(
+        is_complete_stored_form_property_bag_bool(&layout[range.clone()]),
+        StoredFormRootAdmissionError("stored AutoFillCheck is not a complete measured Boolean")
+    );
     layout.replace_range(range, if value { r#"{"B",1}"# } else { r#"{"B",0}"# });
     Ok(())
 }
@@ -16493,12 +16511,19 @@ fn replace_form_report_attribute_ref(
     if !form_layout_uses_property_bag(layout, &fields) {
         return Ok(());
     }
-    let Some(range) = form_root_property_bag_value_range(layout, &fields, property_key) else {
+    let Some(range) = checked_form_root_property_bag_value_range(layout, &fields, property_key)?
+    else {
         return Ok(());
     };
     if !is_form_property_bag_enum_value(&layout[range.clone()], FORM_REPORT_ATTRIBUTE_REF_UUID) {
         return Ok(());
     }
+    anyhow::ensure!(
+        is_complete_measured_report_ref(&layout[range.clone()]),
+        StoredFormRootAdmissionError(
+            "stored report attribute reference is not a complete measured value"
+        )
+    );
     layout.replace_range(
         range,
         &format!(
@@ -16519,12 +16544,17 @@ fn replace_form_property_bag_enum(
     if !form_layout_uses_property_bag(layout, &fields) {
         return Ok(());
     }
-    let Some(range) = form_root_property_bag_value_range(layout, &fields, property_key) else {
+    let Some(range) = checked_form_root_property_bag_value_range(layout, &fields, property_key)?
+    else {
         return Ok(());
     };
     if !is_form_property_bag_enum_value(&layout[range.clone()], uuid) {
         return Ok(());
     }
+    anyhow::ensure!(
+        is_measured_stored_root_value(property_key, &layout[range.clone()]),
+        StoredFormRootAdmissionError("stored root enum is not a complete measured value")
+    );
     layout.replace_range(range, &format!(r##"{{"#",{uuid},{code}}}"##));
     Ok(())
 }
@@ -16539,7 +16569,12 @@ fn replace_form_use_for_folders_and_items(
             "cannot patch Form UseForFoldersAndItems without an existing property bag"
         ));
     }
-    let range = form_root_property_bag_value_range(layout, &fields, "0").ok_or_else(|| {
+    let range = checked_form_root_property_bag_value_range(
+        layout,
+        &fields,
+        FormRootPropertyBagSchema::CATALOG_USE_FOR_FOLDERS_KEY,
+    )?
+    .ok_or_else(|| {
         anyhow!("cannot patch Form UseForFoldersAndItems without an existing property-bag value")
     })?;
     if !is_form_use_for_folders_and_items_value(&layout[range.clone()]) {
@@ -16865,6 +16900,45 @@ fn form_root_property_bag_value_range(
         index += 2;
     }
     None
+}
+
+/// A legacy writer may recognize a property prefix in an older root. Before
+/// changing that value, prove the declared bag has complete, unique pairs,
+/// rather than trusting the first occurrence in a partially read bag.
+fn checked_form_root_property_bag_value_range(
+    layout: &str,
+    fields: &[Range<usize>],
+    property_key: &str,
+) -> Result<Option<Range<usize>>> {
+    let Some(target) = form_root_property_bag_value_range(layout, fields, property_key) else {
+        return Ok(None);
+    };
+    let at = |index: usize| fields.get(index).map(|range| layout[range.clone()].trim());
+    let schema = FormRootPropertyBagSchema::from_raw_layout(
+        at(FormRootPropertyBagSchema::COUNT_SLOT),
+        fields.len(),
+    );
+    let schema = schema.ok_or(StoredFormRootAdmissionError(
+        "cannot read complete legacy Form root property bag",
+    ))?;
+    let mut keys = BTreeSet::new();
+    for entry in 0..schema.entry_count() {
+        let slot = schema.key_slot(entry);
+        let (Some(key), Some(value)) = (at(slot), at(slot + 1)) else {
+            anyhow::bail!(StoredFormRootAdmissionError(
+                "cannot read complete legacy Form root property bag"
+            ));
+        };
+        anyhow::ensure!(
+            canonical_root_id(key).is_some()
+                && keys.insert(key)
+                && complete_root_value_fields(value).is_some(),
+            StoredFormRootAdmissionError(
+                "cannot read complete unique legacy Form root property bag"
+            )
+        );
+    }
+    Ok(Some(target))
 }
 
 fn form_root_command_set_range(layout: &str, fields: &[Range<usize>]) -> Option<Range<usize>> {
@@ -27265,6 +27339,146 @@ mod tests {
                     .is_some()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_property_replacements_do_not_overwrite_unmeasured_root_59_fragment_values()
+    -> anyhow::Result<()> {
+        let source = format!(
+            "{FORM_XML_HEAD}<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+             <RepostOnWrite>true</RepostOnWrite><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let body = super::compile_native_form_body_ordinary_with_defaults(
+            source.as_bytes(),
+            None,
+            None,
+            None,
+            Default::default(),
+        )?;
+        let container = super::FormBodyContainer::parse(&body)?;
+        // An old-style bag on a root-59 fragment lacks the modern complete
+        // trailer. The replacement helpers still recognize this bag.
+        let legacy = body[container.layout_range].replacen("{50,", "{59,", 1);
+        assert!(legacy.starts_with("{59,"));
+        assert!(super::RootPatchDefaults::read_known_layout(&legacy)?.is_none());
+        let variant = |key: &str, value: &str| -> anyhow::Result<String> {
+            let mut layout = legacy.clone();
+            let fields = super::scan_braced_fields(&layout, 0)?;
+            let range = super::form_root_property_bag_value_range(&layout, &fields, key).unwrap();
+            layout.replace_range(range, value);
+            Ok(layout)
+        };
+        let mut measured = legacy.clone();
+        super::replace_form_auto_time(&mut measured, super::FormXmlAutoTime::DontUse)?;
+        assert_ne!(measured, legacy, "measured legacy edits stay supported");
+        let mut unmeasured = variant(
+            "2",
+            &format!(r##"{{"#",{},99}}"##, super::FORM_AUTO_TIME_UUID),
+        )?;
+        let saved = unmeasured.clone();
+        let Err(error) =
+            super::replace_form_auto_time(&mut unmeasured, super::FormXmlAutoTime::DontUse)
+        else {
+            anyhow::bail!("legacy fragment rewrote an unmeasured AutoTime value");
+        };
+        assert!(
+            error
+                .downcast_ref::<super::StoredFormRootAdmissionError>()
+                .is_some()
+        );
+        assert_eq!(unmeasured, saved);
+        let mut duplicate = legacy.clone();
+        let fields = super::scan_braced_fields(&duplicate, 0)?;
+        let bag = ibcmd_form_schema::FormRootPropertyBagSchema::from_raw_layout(
+            Some(
+                &duplicate
+                    [fields[ibcmd_form_schema::FormRootPropertyBagSchema::COUNT_SLOT].clone()],
+            ),
+            fields.len(),
+        )
+        .unwrap();
+        let duplicate_key = (0..bag.entry_count())
+            .map(|entry| bag.key_slot(entry))
+            .find(|slot| duplicate[fields[*slot].clone()].trim() == "3")
+            .unwrap();
+        duplicate.replace_range(fields[duplicate_key].clone(), "2");
+        for mut broken in [duplicate, variant("3", "1")?] {
+            let saved = broken.clone();
+            let Err(error) =
+                super::replace_form_auto_time(&mut broken, super::FormXmlAutoTime::DontUse)
+            else {
+                anyhow::bail!(
+                    "legacy replacement accepted an ambiguous or incomplete property bag"
+                );
+            };
+            assert!(
+                error
+                    .downcast_ref::<super::StoredFormRootAdmissionError>()
+                    .is_some()
+            );
+            assert_eq!(broken, saved);
+        }
+        for (key, replace) in [
+            (
+                "4",
+                super::replace_form_repost_on_write as fn(&mut String, bool) -> anyhow::Result<()>,
+            ),
+            ("24", super::replace_form_auto_fill_check),
+        ] {
+            let mut unmeasured = variant(key, r#"{"B",0,"unknown"}"#)?;
+            let saved = unmeasured.clone();
+            let Err(error) = replace(&mut unmeasured, true) else {
+                anyhow::bail!("legacy fragment rewrote an unmeasured Boolean value");
+            };
+            assert!(
+                error
+                    .downcast_ref::<super::StoredFormRootAdmissionError>()
+                    .is_some()
+            );
+            assert_eq!(unmeasured, saved);
+        }
+        let report = format!(
+            "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+             <ReportResultViewMode>Auto</ReportResultViewMode><ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+             <ReportResult>13</ReportResult><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let body = super::compile_native_form_body_ordinary_with_defaults(
+            report.as_bytes(),
+            None,
+            None,
+            None,
+            Default::default(),
+        )?;
+        let container = super::FormBodyContainer::parse(&body)?;
+        let mut report_layout = body[container.layout_range].replacen("{50,", "{59,", 1);
+        let attrs = super::parse_form_xml_body_properties(format!("{FORM_XML_HEAD}<Attributes><Attribute name=\"Result\" id=\"14\"/></Attributes></Form>").as_bytes())?.attributes;
+        let fields = super::scan_braced_fields(&report_layout, 0)?;
+        let range =
+            super::form_root_property_bag_value_range(&report_layout, &fields, "5").unwrap();
+        report_layout.replace_range(
+            range,
+            &format!(
+                r##"{{"#",{},{{1,{{13}},"unknown"}}}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            ),
+        );
+        let saved = report_layout.clone();
+        let Err(error) = super::replace_form_report_attribute_ref(
+            &mut report_layout,
+            "5",
+            "ReportResult",
+            "Result",
+            &attrs,
+        ) else {
+            anyhow::bail!("legacy fragment rewrote an unmeasured report reference");
+        };
+        assert!(
+            error
+                .downcast_ref::<super::StoredFormRootAdmissionError>()
+                .is_some()
+        );
+        assert_eq!(report_layout, saved);
         Ok(())
     }
 

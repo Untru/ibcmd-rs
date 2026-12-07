@@ -6569,6 +6569,7 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
     pub const CATALOG_USE_FOR_FOLDERS_KEY: &'static str = "0";
+    pub const CATALOG_OBJECT_TYPE: &'static str = "cfg:CatalogObject";
     pub const DOCUMENT_AUTO_TIME_KEY: &'static str = "2";
     pub const DOCUMENT_POSTING_MODE_KEY: &'static str = "3";
     pub const DOCUMENT_REPOST_ON_WRITE_KEY: &'static str = "4";
@@ -6641,7 +6642,7 @@ impl FormRootPropertyBagSchema {
     /// A patch also checks the destination cohort and the retained values.
     pub fn admits_stored_patch_keys(keys: &[&str]) -> bool {
         [
-            "cfg:CatalogObject",
+            Self::CATALOG_OBJECT_TYPE,
             "cfg:DynamicList",
             "cfg:DocumentObject",
             Self::REPORT_OBJECT_TYPE,
@@ -6669,7 +6670,7 @@ impl FormRootPropertyBagSchema {
         let exact =
             |allowed: &[&str]| subset(allowed) && allowed.iter().all(|key| keys.contains(key));
         match class {
-            "cfg:CatalogObject" => subset(&Self::CATALOG_KEYS),
+            Self::CATALOG_OBJECT_TYPE => subset(&Self::CATALOG_KEYS),
             "cfg:ChartOfCharacteristicTypesObject" => {
                 subset(&Self::CATALOG_KEYS)
                     && Self::CATALOG_STORAGE_KEYS
