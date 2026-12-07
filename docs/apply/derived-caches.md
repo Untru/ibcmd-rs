@@ -276,8 +276,9 @@ Add to the platform's own derived state that a twin comparison tolerates:
 
 ## 11. What is left
 
-- **`c4629235` unrecognized baselines** (see 4): when the planner cannot
-  reproduce the stored order, the result remains marked approximate.
+- **`c4629235` approximate placement** (see 4). The result remains marked
+  approximate when the new entry has type bindings or the registry, property
+  classification, or aggregate memberships cannot be matched.
 - **The service properties** of section 6 are the common attributes that list an object: none for a new object of
   the corpus (the risk is closed there); the refusal of another `AutoUse = Use` common attribute is S1-F's.
 - **Defined types** of attributes: refused (the `Ref` and composite mapping is built).
