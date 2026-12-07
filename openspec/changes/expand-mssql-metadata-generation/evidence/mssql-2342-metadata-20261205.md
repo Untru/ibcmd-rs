@@ -605,7 +605,8 @@ proposed and expected rows as parameters to session-local storage. The
 publication transaction compares the staged inventory by physical spelling
 and hashes. Before COMMIT, it checks the original SPID, the bound database
 and the empty stage. The transport requires an explicit COMMIT receipt on
-that session. The usual guard script remains available as an artifact.
+that session. The guard script is retained for inspection and refuses
+execution with error 57254.
 
 Two live SQL Server 16.0.1220.3 tests verified parameter transfer, precommit
 observation and receipt on the original SPID, confirmed rollback for a

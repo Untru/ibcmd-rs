@@ -1403,6 +1403,11 @@ fn activate_staged_main_verified_inner(
         args.interrupt_sessions,
     )
     .map_err(anyhow::Error::new)?;
+    if exact_configuration_module_online {
+        // The text artifact cannot reproduce the original connection or the
+        // typed parameters and commit receipt owned by the public command.
+        rendered.sql.insert_str(0, "-- Inspection only. The CLI owns the original SQL session and the commit receipt.\nTHROW 57254, 'Inspection-only source publication artifact', 1;\n");
+    }
     crate::mssql_main_activation::protect_live_script(
         &args.database,
         args.live_checkpoint,
@@ -1432,8 +1437,13 @@ fn activate_staged_main_verified_inner(
         .with_context(|| format!("failed to create {}", artifact_root.display()))?;
     let token = &rendered.report.recovery_token[..16];
     let script = args.script_output.clone().unwrap_or_else(|| {
+        let purpose = if exact_configuration_module_online {
+            "inspect_activation"
+        } else {
+            "activate"
+        };
         artifact_root.join(format!(
-            "activate_{}_{}.sql",
+            "{purpose}_{}_{}.sql",
             safe_file_stem(&args.database),
             token
         ))
