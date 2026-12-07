@@ -179,6 +179,16 @@ fn verify_cfe_source(
         None,
     )?;
     ensure!(stage.context.extension, "source is not an extension");
+    ensure!(
+        stage.preparation_failures.is_empty(),
+        "cannot prepare inherited form layouts:\n{}",
+        stage
+            .preparation_failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.source, failure.error))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     crate::extension::build::verify_source(
         root,
         &archive.rows,

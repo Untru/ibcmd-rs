@@ -24,11 +24,17 @@ const READABLE_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/readable";
 
 pub(crate) type DescriptorOverrides = BTreeMap<PathBuf, Arc<Vec<u8>>>;
 
+#[derive(Default)]
+pub(crate) struct PreparedDescriptors {
+    pub overrides: DescriptorOverrides,
+    pub failures: BTreeMap<String, String>,
+}
+
 pub(crate) fn prepare(
     source: &Path,
     witness: &Path,
     version: InfobaseConfigSourceVersion,
-) -> Result<DescriptorOverrides> {
+) -> Result<PreparedDescriptors> {
     let witness = witness.canonicalize()?;
     let original = XmlReader::from_slice(&fs::read(source.join("Configuration.xml"))?)?;
     let reference =
@@ -46,40 +52,64 @@ pub(crate) fn prepare(
         }
     })?
     else {
-        return Ok(DescriptorOverrides::new());
+        return Ok(PreparedDescriptors::default());
     };
-    let mut completed = DescriptorOverrides::new();
+    let mut prepared = PreparedDescriptors::default();
     let mut ids = BTreeSet::new();
+    let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
-        let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|name| name.to_str()) != Some("xml") {
             continue;
         }
-        ensure!(
-            entry.file_type()?.is_file(),
-            "register descriptor is not a regular file"
-        );
-        let original = XmlReader::from_slice(&fs::read(&path)?)?;
-        let object = metadata_object(&original, version, "InformationRegister")?;
-        let properties = required_child(object, "Properties")?;
-        validate_scope(properties)?;
-        if property(properties, "ObjectBelonging")?.as_deref() != Some("Adopted")
-            || child(object, "InternalInfo")?.is_some_and(contains_generated_types)
-        {
-            continue;
-        }
         let relative = path.strip_prefix(source)?;
-        let reference = XmlReader::from_slice(&read_witness(&witness, relative)?)
-            .with_context(|| format!("read extension reference for {}", relative.display()))?;
-        let (bytes, generated_ids) = complete(&original, &reference, version)
-            .with_context(|| format!("complete generated types for {}", relative.display()))?;
-        for id in generated_ids {
-            ensure!(ids.insert(id), "duplicate generated type UUID {id}");
+        let restored = (|| {
+            ensure!(
+                entry.file_type()?.is_file(),
+                "register descriptor is not a regular file"
+            );
+            restore_descriptor(&path, &witness, relative, version, &mut ids)
+        })();
+        match restored {
+            Ok(Some(bytes)) => {
+                prepared.overrides.insert(path, Arc::new(bytes));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                prepared.failures.insert(
+                    relative.to_string_lossy().replace('\\', "/"),
+                    format!("{error:#}"),
+                );
+            }
         }
-        completed.insert(path, Arc::new(bytes));
     }
-    Ok(completed)
+    Ok(prepared)
+}
+
+fn restore_descriptor(
+    path: &Path,
+    witness: &Path,
+    relative: &Path,
+    version: InfobaseConfigSourceVersion,
+    ids: &mut BTreeSet<Uuid>,
+) -> Result<Option<Vec<u8>>> {
+    let original = XmlReader::from_slice(&fs::read(path)?)?;
+    let object = metadata_object(&original, version, "InformationRegister")?;
+    let properties = required_child(object, "Properties")?;
+    validate_scope(properties)?;
+    if property(properties, "ObjectBelonging")?.as_deref() != Some("Adopted")
+        || child(object, "InternalInfo")?.is_some_and(contains_generated_types)
+    {
+        return Ok(None);
+    }
+    let reference = XmlReader::from_slice(&read_witness(witness, relative)?)?;
+    let (bytes, generated_ids) = complete(&original, &reference, version)?;
+    if let Some(id) = ids.intersection(&generated_ids).next() {
+        bail!("duplicate generated type UUID {id}");
+    }
+    ids.extend(generated_ids);
+    Ok(Some(bytes))
 }
 
 fn read_witness(root: &Path, relative: &Path) -> Result<Vec<u8>> {

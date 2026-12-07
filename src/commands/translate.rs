@@ -311,7 +311,19 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
             report.published = published;
             report.ok = true;
         }
-        Err(error) => report.errors.push(format!("{error:#}")),
+        Err(error) => match error.downcast_ref::<super::cf::CfCommandError>() {
+            Some(build) if !build.report().errors().is_empty() => {
+                report
+                    .errors
+                    .extend(build.report().errors().iter().map(|issue| {
+                        match issue.element.as_deref() {
+                            Some(element) => format!("{element}: {}", issue.message),
+                            None => issue.message.clone(),
+                        }
+                    }));
+            }
+            _ => report.errors.push(format!("{error:#}")),
+        },
     }
     report
 }
