@@ -608,6 +608,68 @@ fn an_own_attribute_added_to_an_adopted_document_loads() {
 }
 
 #[test]
+fn an_adopted_tabular_section_added_to_an_adopted_catalog_loads() {
+    let tag = "compiled-adopted-section";
+    let (base, tree) = exported("adopted/catalog_object_module", "input.cfe", tag);
+    let donor = common::fixture("adopted/document_children").join("Documents/Документ.xml");
+    let donor = fs::read_to_string(donor).unwrap();
+    let start = donor.find("\t\t\t<TabularSection ").unwrap();
+    let close = "\t\t\t</TabularSection>";
+    let end = start + donor[start..].find(close).unwrap() + close.len();
+    let section = donor[start..end]
+        .replace("DocumentTabularSection", "CatalogTabularSection")
+        .replace(".Документ.", ".Справочник.");
+    let path = "Catalogs/Справочник.xml";
+    let original_xml = fs::read(tree.join(path)).unwrap();
+    edit(
+        &tree.join(path),
+        "<ChildObjects/>",
+        &format!("<ChildObjects>\r\n{section}\r\n\t\t</ChildObjects>"),
+    );
+    let (report, _, output) = load_back(&tree, &base, tag, "cfe", true);
+    assert_eq!(
+        report["compiled_objects"],
+        serde_json::json!(["Catalogs/Справочник"])
+    );
+
+    use ibcmd_restructure_engine::restructure::caches::facts::TABULAR_SECTIONS;
+    use ibcmd_rs::metadata_model::brace::{self, Brace};
+    let owner = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&original_xml)
+        .unwrap()
+        .uuid;
+    let read_owner = |path: &Path| {
+        let entries = packed_entries(path);
+        let mut decoded = Vec::new();
+        flate2::read::DeflateDecoder::new(entries[&owner].as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        brace::parse_row(&decoded).unwrap()
+    };
+    let base_row = read_owner(&base);
+    let mut new_row = read_owner(&output);
+    let is_section_collection = |item: &Brace| {
+        item.as_list()
+            .and_then(|items| items.first())
+            .and_then(Brace::as_atom)
+            == Some(TABULAR_SECTIONS)
+    };
+    let items = new_row.as_list_mut().unwrap();
+    let at = items.iter().position(is_section_collection).unwrap();
+    if let Some(old) = base_row
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|item| is_section_collection(item))
+    {
+        items[at] = old.clone();
+    } else {
+        items.remove(at);
+        items[2] = Brace::atom(items[2].as_atom().unwrap().parse::<usize>().unwrap() - 1);
+    }
+    assert_eq!(new_row, base_row, "changed the existing adopted snapshot");
+}
+
+#[test]
 fn a_mixed_adopted_edit_is_verified_before_the_destination_is_touched() {
     let base = common::fixture("adopted/document_children").join("input.cfe");
     let tree = platform_edited_tree("ext_own_attribute", "compiled-mixed-adoption");
