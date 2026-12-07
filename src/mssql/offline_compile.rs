@@ -10,6 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
+use crate::extension::build::is_adopted;
 use crate::metadata_model::brace::{self, Brace};
 
 /// The name the prefetched rows are filed under; no database is reached.
@@ -51,6 +52,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
+    let extension = base.contains_key("configinfo") && !base.contains_key("root");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
     let base_rows_for_structure = base
@@ -100,19 +102,30 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_attribute_appends = std::collections::HashMap::new();
     let mut donor_paths = Vec::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
-        if fresh.contains(&relative(xml)) {
+        let fresh = fresh.contains(&relative(xml));
+        if fresh && !extension {
             return Ok(false);
         }
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
-        let adopted = metadata
-            .object()?
-            .child("Properties")
-            .and_then(|properties| properties.child_text("ObjectBelonging"))
-            .map(str::trim)
-            == Some("Adopted");
+        let object = metadata.object()?;
+        let adopted = is_adopted(object);
+        if fresh {
+            let existing_snapshot = adopted
+                && matches!(
+                    properties.kind.as_str(),
+                    "Catalog" | "Document" | "ExchangePlan"
+                )
+                && base_rows_for_structure.contains_key(&properties.uuid);
+            anyhow::ensure!(
+                !existing_snapshot,
+                "{}: cannot change separately stored children while preserving the native adopted snapshot",
+                relative(xml)
+            );
+            return Ok(false);
+        }
         // Adopted common modules carry only their controlled fields. The
         // ordinary metadata overlay expects a complete descriptor, including
         // unchecked flags that native extension XML omits.
