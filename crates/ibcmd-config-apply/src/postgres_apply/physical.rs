@@ -484,6 +484,15 @@ pub(super) fn verify_pending_empty(
     verify_generation(connection, table, renderer, None, "ng")
 }
 
+pub(super) fn verify_pending_seed(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    group: &InitialTableRows,
+) -> Result<()> {
+    verify_generation(connection, table, renderer, Some(group), "ng")
+}
+
 fn verify_generation(
     connection: &mut PgConnection,
     table: &PhysicalTable,
@@ -586,7 +595,7 @@ fn verify_generation(
         }
     }
     if let Some(group) = group {
-        verify_initial_records(connection, group, renderer)?;
+        verify_initial_records_at(connection, group, renderer, &relation)?;
     }
     Ok(())
 }
@@ -688,13 +697,14 @@ pub(super) fn insert_initial_records(
 
 /// Compare the complete held value multiset; the typed bytea and unsigned
 /// decimal sort order agrees with the native plan, including duplicates.
-pub(super) fn verify_initial_records(
+fn verify_initial_records_at(
     connection: &mut PgConnection,
     group: &InitialTableRows,
     renderer: &Renderer,
+    relation: &str,
 ) -> Result<()> {
     group.validate(group.definition())?;
-    let relation = qualified(&group.table().to_ascii_lowercase())?;
+    let relation = qualified(relation)?;
     let columns = group
         .columns()
         .iter()
