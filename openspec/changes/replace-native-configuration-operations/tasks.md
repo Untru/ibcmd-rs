@@ -105,9 +105,10 @@ and `verify-change` / `review-change` to each integrated increment.
   snapshots and measured native output; 4/4 live SQL cells passed.
   [Design](design-local-extension-inventory-890.md).
 - [ ] 7k (#884). Recover measured interrupted publication states; verify
-  exact stage, schema and pending physical preimages. The empty-pending
-  first File and settled-only SQL subroutes do not complete interrupted SQL,
-  populated File generations or later-phase acceptance.
+  exact stage, schema and pending physical preimages. Bounded first File
+  and PostgreSQL repair, settled SQL no-ops and own atomic SQL Server
+  rollback do not complete recovery of persistent legacy SQL Server
+  generations, other populated cohorts or later-phase acceptance.
 - [x] 7l (#886). Publish declared Catalog/Document attributes and tabular
   members through one shared typed first plan on both profiles. Verify exact
   File XML/CF cycles and 4/4 live SQL cells with exact schema and row census.

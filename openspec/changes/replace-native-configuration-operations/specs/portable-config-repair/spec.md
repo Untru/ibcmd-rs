@@ -53,7 +53,15 @@ refuse before any write.
 - **AND** an unexpected row, partially or wholly missing generated set, absent planned seed relation, unsupported seed cohort, unmeasured column or catalog property SHALL refuse before the persistent generation is changed.
 - **AND** only the measured populated 8.5.1 Enumeration reference-storage variation SHALL be admitted.
 
+#### Scenario: Aborted own SQL Server first publication
+
+- **GIVEN** an ordinary prepared stage on either exact measured SQL Server profile, before any own publication
+- **WHEN** the own first-publication transaction aborts before COMMIT, including after successful DDL, generated-record DML and postcondition checks
+- **THEN** the complete staged preimage and physical relation census SHALL remain unchanged, with no durable pending generation
+- **AND** settled repair SHALL be a no-op, subsequent own apply SHALL publish the retained stage, and repeated apply and repair SHALL preserve the resulting schema and data.
+
 Settled SQL no-op support SHALL certify the held complete core storage and
 transaction completion. The bounded PostgreSQL first-publication extension
-does not claim interrupted SQL Server recovery, other populated seed cohorts,
-EDS handling, later File/SQL phases or full #884 acceptance.
+and own SQL Server rollback do not claim recovery of durable legacy SQL
+Server pending generations, other populated seed cohorts, EDS handling,
+later File/SQL phases or full #884 acceptance.
