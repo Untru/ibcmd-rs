@@ -640,7 +640,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
             if number(item(node, 0)?)? != 0 {
                 bail!("the {label} list does not open with 0");
             }
-            let count = number(item(node, 1)?)? as usize;
+            let count = usize::try_from(number(item(node, 1)?)?)
+                .map_err(|_| anyhow!("the {label} list declares a negative item count"))?;
             if node.len() != 2 + count {
                 bail!(
                     "the {label} list declares {count} items and holds {}",
@@ -651,6 +652,13 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
             let mut uuids = Vec::with_capacity(count);
             for entry in &node[2..] {
                 let fields = list(entry)?;
+                if fields.len() != 3 {
+                    bail!(
+                        "a {label} entry has {} fields instead of 3: {}",
+                        fields.len(),
+                        short(entry)
+                    );
+                }
                 if string(item(fields, 0)?)? != "#"
                     || atom(item(fields, 1)?)? != DESIGN_TIME_REFERENCE_CLASS_ID
                 {
@@ -660,7 +668,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
                     );
                 }
                 let target = list(item(fields, 2)?)?;
-                if number(item(target, 0)?)? != 1 {
+                if target.len() != 2 || number(item(target, 0)?)? != 1 {
                     bail!("a {label} reference does not open with 1");
                 }
                 let uuid = atom(item(target, 1)?)?.to_ascii_lowercase();

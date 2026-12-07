@@ -155,6 +155,27 @@ fn typed_field(
     })
 }
 
+fn typed_mode_field(
+    fields: &[&str],
+    index: usize,
+    name: &'static str,
+    map: impl Fn(u8) -> Option<&'static str>,
+) -> Result<&'static str, ConfigurationPropertiesEvidenceError> {
+    let field = field_at(fields, index, name)?;
+    let bytes = field.as_bytes();
+    if bytes.len() != 1 {
+        return Err(if field_class(field) == FieldClass::Scalar {
+            ConfigurationPropertiesEvidenceError::UnprovenFieldMismatch { field: index }
+        } else {
+            ConfigurationPropertiesEvidenceError::UnexpectedFieldShape { field: name }
+        });
+    }
+    map(bytes[0]).ok_or(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+        field: name,
+        byte: bytes[0],
+    })
+}
+
 /// Parses the six typed fields and fail-closed-verifies every field of the
 /// Configuration `<Properties>` tuple this module still cannot decode against
 /// the evidenced all-default reference. `fields` is that tuple already split
@@ -180,13 +201,13 @@ pub fn parse_configuration_properties_evidenced_default_block_on(
         });
     }
 
-    let data_lock_control_mode_xml = typed_field(
+    let data_lock_control_mode_xml = typed_mode_field(
         fields,
         policy.data_lock_control_mode_tuple_field(),
         "DataLockControlMode",
         |digit| policy.data_lock_control_mode_xml(digit),
     )?;
-    let object_autonumeration_mode_xml = typed_field(
+    let object_autonumeration_mode_xml = typed_mode_field(
         fields,
         policy.object_autonumeration_mode_tuple_field(),
         "ObjectAutonumerationMode",
@@ -617,7 +638,7 @@ mod tests {
         assert_eq!(fields.data_lock_control_mode_xml, "Managed");
         assert_eq!(fields.object_autonumeration_mode_xml, "AutoFree");
 
-        let mut bad_auto = base;
+        let mut bad_auto = base.clone();
         bad_auto[auto_start] = b'2';
         assert_eq!(
             parse(&bad_auto),
@@ -625,6 +646,17 @@ mod tests {
                 field: "ObjectAutonumerationMode",
                 byte: b'2',
             })
+        );
+
+        let mut wide_lock = base;
+        wide_lock.splice(lock_start..lock_end, *b"10");
+        assert_eq!(
+            parse(&wide_lock),
+            Err(
+                ConfigurationPropertiesEvidenceError::UnprovenFieldMismatch {
+                    field: policy.data_lock_control_mode_tuple_field(),
+                }
+            )
         );
     }
 

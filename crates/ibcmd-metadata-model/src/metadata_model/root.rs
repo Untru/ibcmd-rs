@@ -1082,6 +1082,9 @@ fn content_items(p: &Element, context: &DescriptorContext) -> Result<Vec<String>
     let Some(content) = p.child("Content") else {
         return Ok(Vec::new());
     };
+    if !content.text.trim().is_empty() {
+        bail!("Configuration Content holds unexpected direct text");
+    }
     let items: Vec<_> = content.children_named("Item").collect();
     if items.len() != content.children.len() {
         bail!("Configuration Content holds an unexpected child element");
