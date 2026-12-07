@@ -223,8 +223,10 @@ impl Runner<'_> {
             .arg(format!(
                 "--settings={}",
                 fixture.scratch.join("settings.json").display()
-            ))
-            .arg(format!("--data={}", fixture.scratch.join("data").display()));
+            ));
+        if operation != ["infobase", "config", "reset"] {
+            cmd.arg(format!("--data={}", fixture.scratch.join("data").display()));
+        }
         if let Some(source) = source {
             cmd.arg(source);
         }
