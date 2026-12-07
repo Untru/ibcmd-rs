@@ -46,36 +46,106 @@ const LAYOUT: [(&str, FieldKind, u32); 7] = [
     ("PARTNO", FieldKind::Numeric, 10),
 ];
 
-pub(crate) fn check_layout(table: &Table) -> Result<()> {
-    let same = table.fields.len() == LAYOUT.len()
+/// Historical 8.1/8.2 single-part layout: 6 columns (`DATASIZE N(10)`, no
+/// `PARTNO`, 290-byte record, 386-byte `BYNAME` index key).
+const LEGACY_LAYOUT: [(&str, FieldKind, u32); 6] = [
+    ("FILENAME", FieldKind::VarString, FILE_NAME_UNITS as u32),
+    ("CREATION", FieldKind::DateTime, 0),
+    ("MODIFIED", FieldKind::DateTime, 0),
+    ("ATTRIBUTES", FieldKind::Numeric, 5),
+    ("DATASIZE", FieldKind::Numeric, 10),
+    ("BINARYDATA", FieldKind::Image, 0),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigLayout {
+    Partitioned,
+    LegacySinglePart,
+}
+
+impl ConfigLayout {
+    pub(crate) const fn record_size(self) -> usize {
+        match self {
+            Self::Partitioned => RECORD,
+            Self::LegacySinglePart => LEGACY_RECORD,
+        }
+    }
+
+    pub(crate) const fn key_len(self) -> usize {
+        match self {
+            Self::Partitioned => index::CONFIG_KEY_LEN,
+            Self::LegacySinglePart => index::LEGACY_CONFIG_KEY_LEN,
+        }
+    }
+
+    fn blank_record(self) -> Vec<u8> {
+        match self {
+            Self::Partitioned => blank_record(),
+            Self::LegacySinglePart => legacy_blank_record(),
+        }
+    }
+}
+
+fn matches_layout(table: &Table, expected: &[(&str, FieldKind, u32)]) -> bool {
+    table.fields.len() == expected.len()
         && table
             .fields
             .iter()
-            .zip(LAYOUT)
-            .all(|(f, (name, kind, len))| {
-                f.name == name
+            .zip(expected)
+            .all(|(f, &(name, kind, len))| {
+                f.name.eq_ignore_ascii_case(name)
                     && f.kind == kind
                     && f.length == len
                     && f.precision == 0
                     && !f.nullable
                     && f.case_insensitive == (name == "FILENAME")
-            });
-    if !same {
+            })
+}
+
+pub(crate) fn detect_layout(table: &Table) -> Result<ConfigLayout> {
+    let layout = if matches_layout(table, &LAYOUT) {
+        ConfigLayout::Partitioned
+    } else if matches_layout(table, &LEGACY_LAYOUT) {
+        ConfigLayout::LegacySinglePart
+    } else {
         return Err(Error::Refused(format!(
             "Таблица {} устроена не как таблицы конфигурации (FILENAME … PARTNO)",
             table.name
         )));
-    }
+    };
     if table.records_page == 0 || table.blob_page == 0 || table.index_page == 0 {
         return Err(corrupt(format!(
             "Таблица {}: нет объекта записей, blob или индекса",
             table.name
         )));
     }
-    Ok(())
+    Ok(layout)
 }
 
-// Offsets inside a 301-byte record.
+pub(crate) fn check_layout(table: &Table) -> Result<()> {
+    detect_layout(table).map(|_| ())
+}
+
+pub(crate) fn key_for_row(
+    layout: ConfigLayout,
+    collation: index::Collation,
+    file_name: &str,
+    part_no: u32,
+) -> Result<Vec<u8>> {
+    match layout {
+        ConfigLayout::Partitioned => index::config_key(collation, file_name, part_no),
+        ConfigLayout::LegacySinglePart => {
+            if part_no != 0 {
+                return Err(Error::Refused(format!(
+                    "Строка {file_name} часть {part_no}: таблица без PARTNO не поддерживает многочастные строки"
+                )));
+            }
+            index::legacy_config_key(collation, file_name)
+        }
+    }
+}
+
+// Offsets inside a 301-byte partitioned record and 290-byte legacy record.
 const NAME: usize = 1;
 const CREATION: usize = NAME + 258;
 const MODIFIED: usize = CREATION + 7;
@@ -84,6 +154,9 @@ const DATASIZE: usize = ATTRIBUTES + 3;
 const BINARY: usize = DATASIZE + 11;
 const PARTNO: usize = BINARY + 8;
 pub(crate) const RECORD: usize = PARTNO + 6;
+const LEGACY_BINARY: usize = DATASIZE + 6;
+pub(crate) const LEGACY_RECORD: usize = LEGACY_BINARY + 8;
+const LEGACY_MAX_DATASIZE: u64 = 9_999_999_999;
 
 /// A record holding the defaults of every field: an empty name of spaces,
 /// zero dates, packed zeros. Record 0 and free records are this record with
@@ -95,6 +168,14 @@ fn blank_record() -> Vec<u8> {
     r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(0, 5));
     r[DATASIZE..BINARY].copy_from_slice(&pack_decimal(0, 20));
     r[PARTNO..RECORD].copy_from_slice(&pack_decimal(0, 10));
+    r
+}
+
+fn legacy_blank_record() -> Vec<u8> {
+    let mut r = vec![0u8; LEGACY_RECORD];
+    encode_var_string("", FILE_NAME_UNITS, &mut r[NAME..CREATION]).expect("empty name fits");
+    r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(0, 5));
+    r[DATASIZE..LEGACY_BINARY].copy_from_slice(&pack_decimal(0, 10));
     r
 }
 
@@ -135,12 +216,13 @@ fn read_records_selected(
     max_retained_bytes: u64,
     names: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<RawRecord>> {
-    check_layout(table)?;
-    debug_assert_eq!(table.record_size(), RECORD);
+    let layout = detect_layout(table)?;
+    let record_size = layout.record_size();
+    debug_assert_eq!(table.record_size(), record_size);
     let records = Object::open(pager, table.records_page)?.read_all(pager)?;
-    if records.len() % RECORD != 0 {
+    if records.len() % record_size != 0 {
         return Err(corrupt(format!(
-            "Таблица {}: длина объекта записей {} не кратна {RECORD}",
+            "Таблица {}: длина объекта записей {} не кратна {record_size}",
             table.name,
             records.len()
         )));
@@ -157,7 +239,7 @@ fn read_records_selected(
     };
     let mut out = Vec::new();
     let mut remaining_bytes = max_retained_bytes;
-    for (number, rec) in records.as_chunks::<RECORD>().0.iter().enumerate().skip(1) {
+    for (number, rec) in records.chunks_exact(record_size).enumerate().skip(1) {
         pager.check_read()?;
         match rec[0] {
             0 => {}
@@ -173,8 +255,26 @@ fn read_records_selected(
         if names.is_some_and(|names| !names.contains(&file_name)) {
             continue;
         }
-        let block = u32::from_le_bytes(rec[BINARY..BINARY + 4].try_into().unwrap());
-        let len = u32::from_le_bytes(rec[BINARY + 4..BINARY + 8].try_into().unwrap());
+        let (binary_offset, data_size, part_no) = match layout {
+            ConfigLayout::Partitioned => (
+                BINARY,
+                unpack_decimal(&rec[DATASIZE..BINARY], 20)?,
+                u32::try_from(unpack_decimal(&rec[PARTNO..RECORD], 10)?).map_err(|_| {
+                    corrupt(format!("Строка {file_name}: PARTNO вне диапазона u32"))
+                })?,
+            ),
+            ConfigLayout::LegacySinglePart => (
+                LEGACY_BINARY,
+                unpack_decimal(&rec[DATASIZE..LEGACY_BINARY], 10)?,
+                0,
+            ),
+        };
+        let block = u32::from_le_bytes(rec[binary_offset..binary_offset + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(
+            rec[binary_offset + 4..binary_offset + 8]
+                .try_into()
+                .unwrap(),
+        );
         // Charge the declared value BEFORE allocating/copying its chain. Aliased
         // records consume the budget again even when their blob pointer repeats.
         pager.materialize_record(if with_binary { len as u64 } else { 0 })?;
@@ -199,8 +299,6 @@ fn read_records_selected(
         } else {
             Vec::new()
         };
-        let part_no = u32::try_from(unpack_decimal(&rec[PARTNO..RECORD], 10)?)
-            .map_err(|_| corrupt(format!("Строка {file_name}: PARTNO вне диапазона u32")))?;
         out.try_reserve(1).map_err(|error| {
             crate::error::Error::Refused(format!(
                 "cannot allocate configuration row census: {error}"
@@ -214,7 +312,7 @@ fn read_records_selected(
                 creation: Timestamp(rec[CREATION..MODIFIED].try_into().unwrap()),
                 modified: Timestamp(rec[MODIFIED..ATTRIBUTES].try_into().unwrap()),
                 attributes: unpack_decimal(&rec[ATTRIBUTES..DATASIZE], 5)? as u32,
-                data_size: unpack_decimal(&rec[DATASIZE..BINARY], 20)?,
+                data_size,
                 binary,
             },
         });
@@ -230,7 +328,8 @@ pub(crate) fn replace(
     rows: &[ConfigRow],
     collation: index::Collation,
 ) -> Result<std::collections::BTreeSet<u32>> {
-    check_layout(table)?;
+    let layout = detect_layout(table)?;
+    let record_size = layout.record_size();
     let ps = pager.page_size();
     let mut records_object = Object::open(pager, table.records_page)?;
     let mut blob_object = Object::open(pager, table.blob_page)?;
@@ -249,10 +348,16 @@ pub(crate) fn replace(
                 row.file_name, row.part_no
             )));
         }
-        keys.push(index::config_key(collation, &row.file_name, row.part_no)?);
+        keys.push(key_for_row(layout, collation, &row.file_name, row.part_no)?);
         if row.attributes > 99_999 {
             return Err(Error::Refused(format!(
                 "Строка {}: ATTRIBUTES вне N(5)",
+                row.file_name
+            )));
+        }
+        if layout == ConfigLayout::LegacySinglePart && row.data_size > LEGACY_MAX_DATASIZE {
+            return Err(Error::Refused(format!(
+                "Строка {}: DATASIZE вне N(10)",
                 row.file_name
             )));
         }
@@ -261,20 +366,29 @@ pub(crate) fn replace(
     let values: Vec<&[u8]> = rows.iter().map(|r| r.binary.as_slice()).collect();
     let (blob_content, refs) = blob::build(&values, (blob_object.len as usize) / blob::BLOCK)?;
 
-    let old_records = (records_object.len as usize) / RECORD;
+    let old_records = (records_object.len as usize) / record_size;
     let total = (rows.len() + 1).max(old_records);
-    let blank = blank_record();
+    let blank = layout.blank_record();
     let mut records = blank.repeat(total);
     for (i, row) in rows.iter().enumerate() {
-        let r = &mut records[(i + 1) * RECORD..(i + 2) * RECORD];
+        let r = &mut records[(i + 1) * record_size..(i + 2) * record_size];
         encode_var_string(&row.file_name, FILE_NAME_UNITS, &mut r[NAME..CREATION])?;
         r[CREATION..MODIFIED].copy_from_slice(&row.creation.0);
         r[MODIFIED..ATTRIBUTES].copy_from_slice(&row.modified.0);
         r[ATTRIBUTES..DATASIZE].copy_from_slice(&pack_decimal(row.attributes as u64, 5));
-        r[DATASIZE..BINARY].copy_from_slice(&pack_decimal(row.data_size, 20));
-        r[BINARY..BINARY + 4].copy_from_slice(&refs[i].0.to_le_bytes());
-        r[BINARY + 4..BINARY + 8].copy_from_slice(&refs[i].1.to_le_bytes());
-        r[PARTNO..RECORD].copy_from_slice(&pack_decimal(row.part_no as u64, 10));
+        match layout {
+            ConfigLayout::Partitioned => {
+                r[DATASIZE..BINARY].copy_from_slice(&pack_decimal(row.data_size, 20));
+                r[BINARY..BINARY + 4].copy_from_slice(&refs[i].0.to_le_bytes());
+                r[BINARY + 4..BINARY + 8].copy_from_slice(&refs[i].1.to_le_bytes());
+                r[PARTNO..RECORD].copy_from_slice(&pack_decimal(row.part_no as u64, 10));
+            }
+            ConfigLayout::LegacySinglePart => {
+                r[DATASIZE..LEGACY_BINARY].copy_from_slice(&pack_decimal(row.data_size, 10));
+                r[LEGACY_BINARY..LEGACY_BINARY + 4].copy_from_slice(&refs[i].0.to_le_bytes());
+                r[LEGACY_BINARY + 4..LEGACY_BINARY + 8].copy_from_slice(&refs[i].1.to_le_bytes());
+            }
+        }
     }
     // Record 0 and the free chain over the unused tail.
     let first_free = if rows.len() + 1 < total {
@@ -286,8 +400,8 @@ pub(crate) fn replace(
     records[1..5].copy_from_slice(&first_free.to_le_bytes());
     for n in rows.len() + 1..total {
         let next = if n + 1 < total { n as u32 + 1 } else { 0 };
-        records[n * RECORD] = 1;
-        records[n * RECORD + 1..n * RECORD + 5].copy_from_slice(&next.to_le_bytes());
+        records[n * record_size] = 1;
+        records[n * record_size + 1..n * record_size + 5].copy_from_slice(&next.to_le_bytes());
     }
 
     let entries: Vec<(u32, Vec<u8>)> = keys
@@ -295,7 +409,7 @@ pub(crate) fn replace(
         .enumerate()
         .map(|(i, key)| (i as u32 + 1, key))
         .collect();
-    let index_content = index::rebuild(&old_index, ps, entries)?;
+    let index_content = index::rebuild_config(&old_index, ps, layout.key_len(), entries)?;
 
     records_object.rewrite(pager, &records)?;
     blob_object.rewrite(pager, &blob_content)?;
@@ -325,20 +439,20 @@ pub(crate) fn reindex(
     table: &Table,
     collation: index::Collation,
 ) -> Result<()> {
-    check_layout(table)?;
+    let layout = detect_layout(table)?;
     let records = read_records(pager, table, false)?;
     let entries = records
         .iter()
         .map(|r| {
             Ok((
                 r.number,
-                index::config_key(collation, &r.row.file_name, r.row.part_no)?,
+                key_for_row(layout, collation, &r.row.file_name, r.row.part_no)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut index_object = Object::open(pager, table.index_page)?;
     let old = index_object.read_all(pager)?;
-    let content = index::rebuild(&old, pager.page_size(), entries)?;
+    let content = index::rebuild_config(&old, pager.page_size(), layout.key_len(), entries)?;
     index_object.rewrite(pager, &content)?;
     pager.flush_header()
 }

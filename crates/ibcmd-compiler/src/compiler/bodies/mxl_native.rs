@@ -2541,13 +2541,18 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     Some(italic),
                     Some(underline),
                     Some(strikeout),
-                    Some(scale),
-                ) = (face, height, weight, italic, underline, strikeout, scale)
+                ) = (face, height, weight, italic, underline, strikeout)
                 else {
                     bail!("an Absolute <font> leaves a member unspelled");
                 };
+                // Native 8.3.27 encodes an Absolute <font> without `scale` using
+                // mask 63 (bit 9 = MOXCEL_FONT_SCALE_BIT clear) and trailing 100.
+                let (mask, scale) = match scale {
+                    Some(scale) => (575_usize, scale),
+                    None => (63_usize, 100_usize),
+                };
                 Ok(format!(
-                    "{{7,0,575,{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
+                    "{{7,0,{mask},{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
                     quote(face)
                 ))
             }
@@ -3685,5 +3690,53 @@ mod native_font_tests {
         let unknown_namespace = oem.replace(SYSTEM_FONTS_NS, "https://invalid.example/fonts");
         assert_ne!(unknown_namespace, oem);
         assert!(write_native_moxel_body(unknown_namespace.as_bytes(), None).is_err());
+    }
+
+    #[test]
+    fn absolute_font_without_scale_uses_mask_63_and_round_trips() {
+        let native = String::from_utf8(source("8.3.27.2214", "CovSheetAutoFontHeight")).unwrap();
+        let without_scale = native.replace(
+            "<font height=\"9\" kind=\"AutoFont\"/>",
+            "<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\"/>",
+        );
+        assert_ne!(without_scale, native);
+        let body = write_native_moxel_body(without_scale.as_bytes(), None).unwrap();
+        assert!(
+            body.replace(['\r', '\n'], "")
+                .contains("{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"),
+            "{body}"
+        );
+        let actual = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, without_scale);
+
+        let with_scale = native.replace(
+            "<font height=\"9\" kind=\"AutoFont\"/>",
+            "<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>",
+        );
+        let body_with_scale = write_native_moxel_body(with_scale.as_bytes(), None).unwrap();
+        assert!(
+            body_with_scale
+                .replace(['\r', '\n'], "")
+                .contains("{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"),
+            "{body_with_scale}"
+        );
+        let actual_with_scale = ibcmd_moxel::extract_moxel_body_xml(
+            &body_with_scale,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual_with_scale, with_scale);
     }
 }

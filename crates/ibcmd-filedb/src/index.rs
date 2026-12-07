@@ -26,6 +26,7 @@ use crate::error::{Error, Result, corrupt};
 use std::collections::BTreeSet;
 
 pub(crate) const CONFIG_KEY_LEN: usize = 392;
+pub(crate) const LEGACY_CONFIG_KEY_LEN: usize = 386;
 const LEAF_HEADER: usize = 30;
 const BRANCH_HEADER: usize = 12;
 const NONE: u32 = 0xFFFF_FFFF;
@@ -132,6 +133,21 @@ pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result
         )));
     }
     key.resize(CONFIG_KEY_LEN, 0);
+    Ok(key)
+}
+
+/// The 386-byte `BYNAME` key of a historical single-part CONFIG-family table
+/// (`FILENAME` NVC(128) CI without `PARTNO`, as written by 1C in 8.1/8.2
+/// compatibility mode).
+pub fn legacy_config_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
+    let mut key = collation_name_key(collation, file_name)?;
+    if key.len() > LEGACY_CONFIG_KEY_LEN {
+        return Err(Error::Refused(format!(
+            "Имя строки «{file_name}»: ключ занимает {} байт при физическом размере {LEGACY_CONFIG_KEY_LEN}",
+            key.len()
+        )));
+    }
+    key.resize(LEGACY_CONFIG_KEY_LEN, 0);
     Ok(key)
 }
 
@@ -392,15 +408,16 @@ fn read_leaf(
 /// the descriptor page keep their places; tree pages come from the remaining
 /// pages, the unused ones are chained as free. The result is never shorter
 /// than `old`.
-pub(crate) fn rebuild(
+pub(crate) fn rebuild_config(
     old: &[u8],
     page_size: usize,
+    expected_key_len: usize,
     entries: Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<u8>> {
     let (_, key_len) = descriptor(old, page_size)?;
-    if key_len != CONFIG_KEY_LEN {
+    if key_len != expected_key_len {
         return Err(Error::Refused(format!(
-            "Индекс с ключом {key_len} байт: запись поддержана только для таблиц семейства CONFIG"
+            "Индекс с ключом {key_len} байт: ожидался ключ {expected_key_len} байт для таблицы семейства CONFIG"
         )));
     }
     if u32::from_le_bytes(old[8..12].try_into().unwrap()) != 0 {
@@ -409,6 +426,15 @@ pub(crate) fn rebuild(
         ));
     }
     rebuild_one(old, page_size, entries, true)
+}
+
+#[cfg(test)]
+pub(crate) fn rebuild(
+    old: &[u8],
+    page_size: usize,
+    entries: Vec<(u32, Vec<u8>)>,
+) -> Result<Vec<u8>> {
+    rebuild_config(old, page_size, CONFIG_KEY_LEN, entries)
 }
 
 fn rebuild_one(
