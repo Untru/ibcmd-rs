@@ -23,3 +23,26 @@ include `--db-path` and `--data` without accessing the context.
 - **WHEN** the user requests file export
 - **THEN** the command SHALL refuse before publishing a source tree and SHALL
   preserve the input and any existing destination
+
+### Requirement: Ordinary configuration output from XML
+
+`infobase config import --out=<configuration.cf> <directory>` (including
+`-o`) SHALL compile a self-contained ordinary XML configuration with the own
+base-free compiler. It SHALL verify the complete authored source before
+exclusive publication of a new CF. It SHALL leave the optional File context
+and original source unchanged and SHALL operate without a platform process.
+
+#### Scenario: New ordinary configuration file
+
+- **GIVEN** a complete ordinary XML source directory and a new CF destination
+- **WHEN** the user requests output for an admitted source dialect
+- **THEN** a valid CF SHALL be published after the strict source comparison;
+  its own offline export SHALL reproduce the source content and complete paths
+
+#### Scenario: Failed compilation or unsafe destination
+
+- **GIVEN** an incomplete or inconsistent source, existing output, overlapping
+  source/report/output paths, or an unsupported route option
+- **WHEN** the user requests CF output
+- **THEN** the command SHALL refuse without publishing a CF or changing the
+  source or the context

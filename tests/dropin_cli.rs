@@ -30,6 +30,220 @@ fn file_export_tree(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>>
 }
 
 #[test]
+fn config_import_out_builds_ordinary_cf_without_accessing_context() {
+    let scratch = TempDir::new("config-import-out");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+    for (profile, fixture, option) in [
+        ("8.3.27.2214", "empty-xml-8.3.27", "--out"),
+        ("8.5.1.1529", "empty-xml-8.5.1", "-o"),
+    ] {
+        let original = fixtures.join(fixture);
+        let original_files = file_export_tree(&original);
+        let output = scratch.path().join(format!("{profile}.cf"));
+        let context = scratch.path().join(format!("context-{profile}"));
+        let data = scratch.path().join(format!("absent-data-{profile}"));
+        let actual = scratch.path().join(format!("export-{profile}"));
+        let report = scratch.path().join(format!("report-{profile}.json"));
+        // Even an existing, deliberately invalid context is never opened.
+        fs::create_dir(&context).unwrap();
+        fs::write(context.join("1Cv8.1CD"), b"context sentinel").unwrap();
+        let context_before = file_export_tree(&context);
+        let source = if option == "-o" {
+            original.join("Configuration.xml")
+        } else {
+            original.clone()
+        };
+        let result = run(&[
+            "infobase",
+            "config",
+            "import",
+            option,
+            output.to_str().unwrap(),
+            "--db-path",
+            context.to_str().unwrap(),
+            "--data",
+            data.to_str().unwrap(),
+            "--platform",
+            profile,
+            "--report",
+            report.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            text(&result.stdout),
+            text(&result.stderr)
+        );
+        let exported = run(&[
+            "infobase",
+            "config",
+            "export",
+            "--file",
+            output.to_str().unwrap(),
+            "--platform",
+            profile,
+            actual.to_str().unwrap(),
+        ]);
+        assert!(exported.status.success(), "{}", text(&exported.stderr));
+        let mut expected_files = original_files.clone();
+        expected_files.remove(Path::new("ConfigDumpInfo.xml"));
+        let mut actual_files = file_export_tree(&actual);
+        assert!(
+            actual_files
+                .remove(Path::new("ConfigDumpInfo.xml"))
+                .is_some()
+        );
+        assert_eq!(actual_files, expected_files);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(
+            receipt["source_files"].as_u64(),
+            Some(expected_files.len() as u64)
+        );
+        assert_eq!(
+            receipt["identical_files"].as_u64(),
+            Some(expected_files.len() as u64)
+        );
+        assert_eq!(
+            receipt["bytes_written"].as_u64(),
+            Some(fs::metadata(&output).unwrap().len())
+        );
+        assert_eq!(file_export_tree(&original), original_files);
+        assert_eq!(file_export_tree(&context), context_before);
+        assert!(!data.exists());
+
+        // An existing artifact must never be replaced, even on a repeat.
+        let bytes = fs::read(&output).unwrap();
+        let repeat = run(&[
+            "infobase",
+            "config",
+            "import",
+            option,
+            output.to_str().unwrap(),
+            "--platform",
+            profile,
+            original.to_str().unwrap(),
+        ]);
+        assert!(!repeat.status.success());
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn config_import_out_refuses_unconsumed_source_and_overlapping_outputs() {
+    let scratch = TempDir::new("config-import-out-refusals");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty-xml-8.3.27");
+    let source = scratch.path().join("source");
+    for (relative, bytes) in file_export_tree(&fixture) {
+        let path = source.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let before = file_export_tree(&source);
+    let output = scratch.path().join("out.cf");
+    let inside = source.join("inside.cf");
+    let report_inside = source.join("inside.json");
+    let source_arg = source.to_str().unwrap();
+    let out_arg = output.to_str().unwrap();
+    for (flags, dest) in [
+        (vec![], inside.to_str().unwrap()),
+        (vec!["--report", report_inside.to_str().unwrap()], out_arg),
+        (vec!["--temp", source_arg], out_arg),
+        (vec!["--platform", "8.5.1.1529"], out_arg),
+        (vec!["--no-verify"], out_arg),
+    ] {
+        let mut args = vec!["infobase", "config", "import", "--out", dest];
+        args.extend(flags);
+        args.push(source_arg);
+        let result = run(&args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(!output.exists() && !inside.exists() && !report_inside.exists());
+        assert_eq!(file_export_tree(&source), before);
+    }
+
+    let extra = source.join("unconsumed.bin");
+    fs::write(&extra, b"not a configuration body").unwrap();
+    let augmented = file_export_tree(&source);
+    assert!(
+        !run(&["infobase", "config", "import", "--out", out_arg, source_arg])
+            .status
+            .success()
+    );
+    assert!(!output.exists());
+    assert_eq!(file_export_tree(&source), augmented);
+    fs::remove_file(&extra).unwrap();
+    assert_eq!(file_export_tree(&source), before);
+
+    let refusal = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "import", "--out", out_arg, source_arg])
+        .env("PATH", "")
+        .env("IBCMD_RS_BASE_FREE_ENTRIES_FROM", "unrelated.cf")
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    assert!(text(&refusal.stderr).contains("research override"));
+    assert!(!output.exists());
+    assert_eq!(file_export_tree(&source), before);
+}
+
+#[test]
+fn config_import_out_rebuilds_nonempty_cf_trees_on_both_profiles() {
+    let scratch = TempDir::new("config-import-out-nonempty");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/home_page/two_variable/input.cf");
+    let original_cf = fs::read(&input).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let source = scratch.path().join(format!("source-{profile}"));
+        let cf = scratch.path().join(format!("rebuilt-{profile}.cf"));
+        let export = scratch.path().join(format!("export-{profile}"));
+        let result = run(&[
+            "infobase",
+            "config",
+            "export",
+            "--file",
+            input.to_str().unwrap(),
+            "--platform",
+            profile,
+            source.to_str().unwrap(),
+        ]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        let source_files = file_export_tree(&source);
+        assert_eq!(source_files.len(), 11);
+        let result = run(&[
+            "infobase",
+            "config",
+            "import",
+            "--out",
+            cf.to_str().unwrap(),
+            "--platform",
+            profile,
+            source.to_str().unwrap(),
+        ]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        let result = run(&[
+            "infobase",
+            "config",
+            "export",
+            "--file",
+            cf.to_str().unwrap(),
+            "--platform",
+            profile,
+            export.to_str().unwrap(),
+        ]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        let mut expected = source_files.clone();
+        expected.remove(Path::new("ConfigDumpInfo.xml"));
+        let mut actual = file_export_tree(&export);
+        assert!(actual.remove(Path::new("ConfigDumpInfo.xml")).is_some());
+        assert_eq!(actual, expected);
+        assert_eq!(file_export_tree(&source), source_files);
+        assert_eq!(fs::read(&input).unwrap(), original_cf);
+    }
+}
+
+#[test]
 fn config_export_file_uses_own_complete_cf_reader_without_platform() {
     use std::collections::BTreeMap;
 

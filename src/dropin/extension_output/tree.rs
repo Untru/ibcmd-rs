@@ -26,6 +26,31 @@ pub(crate) struct TreeWitness {
     files: BTreeMap<PathBuf, FileWitness>,
 }
 
+/// Complete ordinary source input, compiled only from a bound private copy.
+pub(in crate::dropin) struct SourceTree {
+    pub(in crate::dropin) root: PathBuf,
+    pub(in crate::dropin) witness: TreeWitness,
+}
+
+impl SourceTree {
+    pub(in crate::dropin) fn open(path: &Path) -> Result<Self> {
+        let root = std::path::absolute(path)?;
+        crate::infobase::export_commands::validate_unlinked_path(&root)?;
+        let witness = seal_tree(&root, None, true)?;
+        witness.require_complete_source_paths()?;
+        Ok(Self { root, witness })
+    }
+
+    pub(in crate::dropin) fn copy(&self, dest: &Path) -> Result<()> {
+        self.witness
+            .copy_source_child(&self.root, Path::new(""), dest)
+    }
+
+    pub(in crate::dropin) fn verify(&self) -> Result<()> {
+        verify_tree(&self.root, &self.witness, true)
+    }
+}
+
 impl TreeWitness {
     pub(in crate::dropin) fn file_digests(&self) -> BTreeMap<PathBuf, (u64, [u8; 32])> {
         self.files

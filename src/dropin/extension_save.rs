@@ -279,7 +279,7 @@ pub(super) struct SaveReport {
     cleanup_warning: Option<String>,
 }
 
-fn absent(path: &Path) -> Result<()> {
+pub(super) fn absent(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -287,9 +287,9 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 
-struct SaveCustody {
+pub(super) struct SaveCustody {
     requested_parent: PathBuf,
-    canonical_parent: PathBuf,
+    pub(super) canonical_parent: PathBuf,
     _parent_guard: File,
     parent_identity: FileIdentity,
     temporary_identity: Option<FileIdentity>,
@@ -298,7 +298,7 @@ fn custody_error(error: anyhow::Error) -> StorageBuildError {
     StorageBuildError::Interrupted(format!("extension save output custody: {error:#}"))
 }
 impl SaveCustody {
-    fn new(parent: &Path) -> Result<Self> {
+    pub(super) fn new(parent: &Path) -> Result<Self> {
         ensure!(
             cfg!(any(windows, unix)),
             "CFE publication requires measured output identity support"

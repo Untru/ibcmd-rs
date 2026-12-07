@@ -205,10 +205,14 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7ah (#914). Replace existing extension deletion with complete selected
   registry/CAS ownership, shared-digest, peer/application and repeat/rollback
   proof; do not infer deletion or garbage collection from unrelated snapshots.
-- [ ] 7ai (#831). Serve the standalone ordinary CF `config export --file`
+- [x] 7ai (#831). Serve the standalone ordinary CF `config export --file`
   route through the existing verified ordinary source writer and atomic
   directory custody. CFE/EPF/ERF and other CLI route combinations remain
   separate. [Design](design-offline-config-file-export.md).
+- [x] 7aj (#831). Serve the standalone ordinary XML `config import --out`
+  route through the base-free compiler, complete source verification and
+  guarded no-clobber CF publication. Prove both supported dialects and
+  refusal without source or File-context changes.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

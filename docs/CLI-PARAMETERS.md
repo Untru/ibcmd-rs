@@ -28,7 +28,7 @@
 | `infobase config export info` | — | `--out`, `-o` | — |
 | `infobase config export status` | — | `--base`, `-b` · `--out`, `-o` · `--short`, `-s` | — |
 | `infobase config export objects` | `<объекты...>` | `--out`, `-o` · `--recursive`, `-r` · `--threads`, `-T` | — |
-| `infobase config import` | `<каталог>` | `--extension`, `-e` | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
+| `infobase config import` | `<каталог>` | `--extension`, `-e` · `--out`, `-o` (обычный CF из XML) | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
 | `infobase config import files` | `<файлы...>` | `--base-dir`, `--partial`, `--no-check` | `--verify`, `--no-verify` |
 | `infobase config apply` | — | `--extension`, `-e` · `--force`, `-F` · `--dynamic` · `--session-terminate`, `--session-terminate-message` | `--exclusivity`, `--recovery-backup`, `--i-have-a-backup` |
 | `infobase config save` | `<файл.cf>` | `--db` | — |
@@ -40,7 +40,7 @@
 | `infobase create` | `--restore`, `--apply` |
 | `infobase config export` | `--file`, `-f` для CFE/EPF/ERF и сочетаний с SQL/поименованным расширением · `--archive`, `-A` · `--base` и `--sync` одновременно или любой из них вместе с `--extension` |
 | `infobase config export info`, `status`, `objects` | `--extension`, `-e` · `--archive`, `-A` и `--ignore-unresolved-refs` для `objects` |
-| `infobase config import` | `--out`, `-o` · `--threads`, `-T` |
+| `infobase config import` | `--out`, `-o` для CFE/EPF/ERF, SQL-контекста, расширения и EDT · `--threads`, `-T` |
 | `infobase config import files` | `--extension`, `-e` · `--archive` |
 | `infobase config save` | `--extension`, `-e` |
 | `infobase config load` | `--extension`, `-e` · `--force`, `-F` |

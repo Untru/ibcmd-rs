@@ -3634,15 +3634,30 @@ pub fn export_verified_cf_archive_to_source(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StorageImageSourceExportReport, BTreeSet<PathBuf>)> {
+    let (_, source_profile, entries) = archive.into_parts();
+    export_verified_ordinary_cf_entries_to_source(
+        source_profile.as_str(),
+        entries.into_iter().map(|entry| entry.into_parts()),
+        output_dir,
+        source_version,
+    )
+}
+
+/// Render complete strict ordinary CF rows assembled by the source compiler.
+#[doc(hidden)]
+pub fn export_verified_ordinary_cf_entries_to_source(
+    source_profile: &str,
+    entries: impl ExactSizeIterator<Item = (String, Vec<u8>)>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<(StorageImageSourceExportReport, BTreeSet<PathBuf>)> {
     use ibcmd_restructure::service_cache::configuration_rows as service;
 
     config_check::require_verified_source_environment()?;
-    let (_, source_profile, entries) = archive.into_parts();
     let mut rows = BTreeMap::new();
     let mut folded = BTreeSet::new();
     let mut order = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let (name, payload) = entry.into_parts();
+    for (name, payload) in entries {
         anyhow::ensure!(
             folded.insert(name.to_lowercase()),
             "ambiguous CF entry {name}"
@@ -3689,7 +3704,7 @@ pub fn export_verified_cf_archive_to_source(
         })
         .collect::<Result<Vec<_>>>()?;
     let report = export_packed_entries_to_source_with_receipt(
-        source_profile.as_str(),
+        source_profile,
         entries,
         output_dir,
         false,

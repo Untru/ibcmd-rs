@@ -793,7 +793,7 @@ fn content_kind(relative: &str) -> ContentKind {
 
 /// `None` when the two contents are the same file; otherwise where they
 /// differ (a few lines of text for a message).
-fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
     if state == tree {
         return None;
     }

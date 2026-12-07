@@ -3,7 +3,7 @@
 use super::{
     extension_bundle::validate_name,
     extension_bundle_import::{Archive, source::SourceCfe},
-    extension_output::{TreeWitness, seal_tree, verify_tree, with_private_payload},
+    extension_output::{SourceTree, TreeWitness, with_private_payload},
     extension_query::{ClientReadSession, mssql_inventory, postgres_inventory},
     extension_save::{
         cas_digest,
@@ -183,29 +183,6 @@ fn verify_cfe_source(
         &stage.projected_forms,
         Some(scratch),
     )
-}
-
-/// Source comparison consumes only bound copies; a concurrent writer cannot
-/// transiently supply different source bytes to the strict compiler.
-struct SourceTree {
-    root: PathBuf,
-    witness: TreeWitness,
-}
-impl SourceTree {
-    fn open(path: &Path) -> Result<Self> {
-        let root = std::path::absolute(path)?;
-        crate::infobase::export_commands::validate_unlinked_path(&root)?;
-        let witness = seal_tree(&root, None, true)?;
-        witness.require_complete_source_paths()?;
-        Ok(Self { root, witness })
-    }
-    fn copy(&self, dest: &Path) -> Result<()> {
-        self.witness
-            .copy_source_child(&self.root, Path::new(""), dest)
-    }
-    fn verify(&self) -> Result<()> {
-        verify_tree(&self.root, &self.witness, true)
-    }
 }
 
 /// Compare the strict held-source rendering directly to the sealed input
@@ -679,6 +656,7 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
 
 #[cfg(test)]
 mod tests {
+    use super::super::extension_output::seal_tree;
     use super::*;
     use crate::test_scratch::TestScratch;
     use std::fs;

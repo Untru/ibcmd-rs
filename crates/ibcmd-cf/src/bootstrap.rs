@@ -796,6 +796,11 @@ pub trait BootstrapPublicationCustody {
     fn bind_temporary(&mut self, path: &Path, file: &File) -> Result<(), StorageBuildError>;
     fn check_temporary(&self, path: &Path, opened: Option<&File>) -> Result<(), StorageBuildError>;
     fn check_published(&self, path: &Path) -> Result<(), StorageBuildError>;
+    /// Optional input preimage check at the commit boundary. Cleanup of a
+    /// still-owned temporary output must not depend on the input preimage.
+    fn before_publish(&self) -> Result<(), StorageBuildError> {
+        Ok(())
+    }
 }
 
 struct UncheckedPublication;
@@ -881,6 +886,10 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
     // Publication is the commit point. No cancellation error is emitted
     // after this irreversible, no-clobber link has succeeded.
     check().map_err(BootstrapError::Storage)?;
+    guard
+        .custody
+        .before_publish()
+        .map_err(BootstrapError::Storage)?;
     guard.verify(None).map_err(BootstrapError::Storage)?;
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}
@@ -1444,6 +1453,55 @@ mod tests {
             ));
             assert!(!destination.exists());
             assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn changed_source_preimage_refuses_before_link_and_cleans_owned_temporary() {
+        struct ChangedSource<'a>(&'a Path);
+        impl BootstrapPublicationCustody for ChangedSource<'_> {
+            fn check_parent(&self) -> Result<(), StorageBuildError> {
+                Ok(())
+            }
+            fn bind_temporary(&mut self, _: &Path, _: &File) -> Result<(), StorageBuildError> {
+                Ok(())
+            }
+            fn check_temporary(&self, _: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
+                Ok(())
+            }
+            fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
+                unreachable!()
+            }
+            fn before_publish(&self) -> Result<(), StorageBuildError> {
+                let files = fs::read_dir(self.0)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(files.len(), 1);
+                assert!(files[0].metadata().unwrap().len() > 0);
+                Err(StorageBuildError::Interrupted(
+                    "changed source preimage".into(),
+                ))
+            }
+        }
+        for revision in [Revision::Format15, Revision::Format16] {
+            let scratch = TempDirectory::new("source-preimage");
+            let output = scratch.0.join("output.cf");
+            let error = publish_bootstrap_patch_new_guarded_with_policy(
+                compiled_patch(),
+                profile(revision),
+                &output,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+                &mut ChangedSource(&scratch.0),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, BootstrapError::Storage(StorageBuildError::Interrupted(reason)) if reason == "changed source preimage")
+            );
+            assert!(!output.exists());
+            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
         }
     }
 
