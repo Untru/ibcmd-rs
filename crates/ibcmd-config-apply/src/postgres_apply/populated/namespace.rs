@@ -13,6 +13,15 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const COMMENT_FORMAT: &str = "ibcmd-postgres-retained-generation-v1:";
+const RESERVED_SCHEMA_PREFIX: &str = "ibcmd_recovery_";
+
+fn generated_schema_name(name: &str) -> bool {
+    name.strip_prefix(RESERVED_SCHEMA_PREFIX)
+        .is_some_and(|suffix| {
+            suffix.len() == 32
+                && Uuid::parse_str(suffix).is_ok_and(|id| id.simple().to_string() == suffix)
+        })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +82,7 @@ pub(super) fn catalogs() -> Vec<&'static str> {
             "pg_ts_parser",
             "pg_ts_template",
         ])
+        .chain(catalog::PUBLICATION_CATALOGS.iter().copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -121,15 +131,20 @@ fn public_identity(c: &mut PgConnection) -> Result<[u8; 32]> {
     physical::generation_identity(c)
 }
 
-/// Detect a typed, intact lease for this exact public generation, not a
-/// namespace prefix or an arbitrary count of old recovery directories.
+/// Refusal-only admission on every nonempty main metadata publication.
+/// The owner holds the complete public table lockset first; all own lease
+/// creation/recovery/finalization serializes on the same locks. An exact
+/// generated namespace without its measured marker is not ownership, but
+/// must refuse publication instead of stranding an unclassified original.
 pub(in crate::postgres_apply) fn require_resolved_generation(c: &mut PgConnection) -> Result<()> {
-    let database = context::database(c)?;
     let mut names = Vec::new();
     query_on(
         c,
-        "SELECT nspname::text FROM pg_namespace WHERE obj_description(oid,'pg_namespace') IS NOT NULL ORDER BY nspname",
-        &[],
+        "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE pg_catalog.starts_with(nspname::text,$1) OR pg_catalog.starts_with(coalesce(pg_catalog.obj_description(oid,'pg_namespace'),''),$2) ORDER BY nspname",
+        &[
+            SqlParam::Text(RESERVED_SCHEMA_PREFIX),
+            SqlParam::Text(COMMENT_FORMAT),
+        ],
         &mut |mut row| {
             names.push(row.take_text(0)?);
             Ok(())
@@ -142,13 +157,17 @@ pub(in crate::postgres_apply) fn require_resolved_generation(c: &mut PgConnectio
             .as_deref()
             .and_then(|v| v.strip_prefix(COMMENT_FORMAT))
         else {
+            ensure!(
+                !generated_schema_name(&name),
+                "unclassified retained PostgreSQL namespace has no recognized ownership marker"
+            );
             continue;
         };
         let (lease, seal) = serde_json::from_str::<(Lease, Option<Seal>)>(payload)
             .context("unclassified retained PostgreSQL generation marker")?;
         let seal =
             seal.context("unsealed retained PostgreSQL namespace requires explicit recovery")?;
-        if lease.database != database
+        if lease.database != context::database(c)?
             || lease.name() != name
             || lease.owner != metadata.owner
             || !metadata.closed
@@ -161,7 +180,7 @@ pub(in crate::postgres_apply) fn require_resolved_generation(c: &mut PgConnectio
         let current_identity = public_identity(c)?;
         ensure!(
             seal.public_generation == current_identity,
-            "a retained own PostgreSQL generation has changed public identity; refusing another structural publication"
+            "a retained own PostgreSQL generation has changed public identity; refusing another main metadata publication"
         );
         let owned = Owned {
             lease,
@@ -170,7 +189,7 @@ pub(in crate::postgres_apply) fn require_resolved_generation(c: &mut PgConnectio
         };
         owned.require_current(c)?;
         anyhow::bail!(
-            "an intact retained PostgreSQL generation {} binds the current public identity; use postgres-config-finalize with its artifact, or recover it before another physical publication; successor-chain support is not yet implemented",
+            "an intact retained PostgreSQL generation {} binds the current public identity; reset any later stage and use postgres-config-finalize with its artifact, or recover it before another main metadata publication; successor-chain support is not yet implemented",
             owned.name()
         );
     }
@@ -194,7 +213,7 @@ impl Lease {
     }
     pub(super) fn name(&self) -> String {
         format!(
-            "ibcmd_recovery_{}",
+            "{RESERVED_SCHEMA_PREFIX}{}",
             Uuid::from_bytes(self.generation).simple()
         )
     }

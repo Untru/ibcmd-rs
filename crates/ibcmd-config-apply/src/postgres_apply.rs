@@ -53,6 +53,8 @@ pub struct Report {
     pub recovery_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_generation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_recovery_scope: Option<&'static str>,
     pub warnings: Vec<String>,
 }
 
@@ -201,6 +203,7 @@ pub fn apply_with_structural_build(
             rebuilt_tables: 0,
             recovery_dir: None,
             retained_generation:None,
+            resident_recovery_scope:None,
             warnings: Vec::new(),
         };
         if report.nothing_to_apply {
@@ -272,7 +275,7 @@ pub fn apply_with_structural_build(
             physical::verify_preserved(transaction.connection(), &preserved)?;
             if let Some(preview)=prepared.take(){
                 catalog::require_ddl_admission(&mut transaction,&catalogs)?;
-                populated::require_resolved_generation(transaction.connection())?;
+                catalog::require_no_publications(&mut transaction)?;
                 repair::require_core_catalog(transaction.connection(),&repair::core_relations()?)?;
                 let (source,connection)=transaction.source_and_connection()?;
                 let context=context.as_ref().context("structural context missing")?;
@@ -312,7 +315,13 @@ pub fn apply_with_structural_build(
             ensure!(repair::public_objects(transaction.connection())?==*objects,"PostgreSQL resume catalog identities changed before writing");
         }
         physical::validate_write(transaction.snapshot(), plan.output())?;
-        // This complete artifact is durable before DDL or row publication.
+        // A resident Catalog binds the complete main metadata postimage.
+        // A later body/template publication invalidates that artifact as
+        // surely as another rebuild. No-op returned above; staging/reset
+        // are separate and may restore this exact settled preimage.
+        populated::require_resolved_generation(transaction.connection())?;
+        // File-synced preimages precede DDL. The resident artifact is fully
+        // sealed before the commit attempt, with checked Unix directory flush.
         let mut recovery = if let Some(structure)=&prepared {
             recovery::save_resident(&options.recovery_root,transaction.snapshot(),&plan,context.as_ref().context("structural context missing")?.record()?,structure)?
         } else { recovery::save(
@@ -326,6 +335,7 @@ pub fn apply_with_structural_build(
         if let Some(structure)=&mut prepared {
             report.rebuilt_tables=structure.recovery.names().len();
             report.retained_generation=Some(structure.namespace_name());
+            report.resident_recovery_scope=Some("process-and-transaction-only");
             structure.execute(transaction.connection(),&renderer)?;
         }
         for table in plan.created_tables() {
@@ -374,7 +384,10 @@ pub fn apply_with_structural_build(
                     let post_objects = repair::public_objects(connection)?;
                     ensure!(objects.iter().all(|(id,name)|post_objects.get(id)==Some(name)),"PostgreSQL resumed publication replaced a retained catalog object");
                 }
-                if let Some(structure)=&prepared {return structure.seal(recovery.path());}
+                if let Some(structure)=&prepared {
+                    structure.seal(recovery.path())?;
+                    return recovery.sync_resident_directories();
+                }
                 let created = plan
                     .created_tables()
                     .iter()
@@ -390,6 +403,7 @@ pub fn apply_with_structural_build(
             verify_and_seal(transaction.connection(), &recovery)?;
             transaction.rollback()?;
             report.retained_generation=None;
+            report.resident_recovery_scope=None;
         } else {
             // Verify above and inside the owner before attempting COMMIT.
             // From the attempt onwards a lost receipt is ambiguous; retain
@@ -463,6 +477,7 @@ fn resident(client: &PgClient, artifact: &std::path::Path, finalize: bool) -> Re
         let mut transaction =
             LockedSnapshot::begin_resident(connection, &admitted, &catalogs, &private)?;
         catalog::require_ddl_admission(&mut transaction, &catalogs)?;
+        catalog::require_no_publications(&mut transaction)?;
         physical::canonical_output(transaction.connection())?;
         resident
             .context

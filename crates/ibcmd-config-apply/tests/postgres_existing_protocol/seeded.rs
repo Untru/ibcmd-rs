@@ -535,6 +535,16 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
             } else if sql.contains("json_build_object") {
                 let name = table_name(std::str::from_utf8(&params[0]).unwrap());
                 (&[25], one(working.definition(name).to_string()))
+            } else if sql.contains("pg_catalog.starts_with(nspname::text") {
+                assert_eq!(state, b'T');
+                assert_eq!(
+                    params,
+                    vec![
+                        b"ibcmd_recovery_".to_vec(),
+                        b"ibcmd-postgres-retained-generation-v1:".to_vec()
+                    ]
+                );
+                (&[25], vec![])
             } else if sql.contains("count(*) FROM pg_catalog.pg_event_trigger") {
                 (&[20], one("0".into()))
             } else if sql.contains("SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class") {

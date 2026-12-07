@@ -380,6 +380,25 @@ impl Artifact {
         self.retained = true;
     }
 
+    /// The resident artifact's files were individually flushed. Unix also
+    /// flushes the directory entries before the database commit, including
+    /// newly created recovery parents. No checked portable Windows directory
+    /// flush is available in the current dependency set; the documented
+    /// contract is process/transaction recovery, not host-crash durability.
+    pub(super) fn sync_resident_directories(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let absolute = fs::canonicalize(&self.dir)
+                .context("resolve resident recovery directory for precommit flush")?;
+            for directory in absolute.ancestors() {
+                File::open(directory)?.sync_all().with_context(|| {
+                    format!("flush resident recovery directory {}", directory.display())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn seal(&self, created: &[TableState]) -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)

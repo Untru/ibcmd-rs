@@ -1050,7 +1050,8 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
                 && !rehearsal.executed
                 && rehearsal.rebuilt_tables == 1
                 && rehearsal.recovery_dir.is_none()
-                && rehearsal.retained_generation.is_none(),
+                && rehearsal.retained_generation.is_none()
+                && rehearsal.resident_recovery_scope.is_none(),
             "unexpected rehearsal receipt"
         );
         ensure!(
@@ -1066,7 +1067,11 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
         println!(
             "{platform}: full structural rehearsal rolled back exact held source and physical row identities"
         );
-        if let Err(error) = runner.cli(&fixture, &apply, None) {
+        let report_path = fixture.scratch.join("resident-apply-report.json");
+        let report_arg = format!("--report={}", report_path.display());
+        let mut reported_apply = apply.to_vec();
+        reported_apply.push(&report_arg);
+        if let Err(error) = runner.cli(&fixture, &reported_apply, None) {
             ensure!(
                 client.with_session(read)? == before
                     && receipt(&client, &affected)? == affected_before
@@ -1077,6 +1082,17 @@ fn populated_catalog_addition_preserves_cells_and_repeat() -> Result<()> {
         }
         let after = client.with_session(read)?;
         let artifact = single_artifact(&recovery_root, &prior_artifacts)?;
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(&report_path)?)?;
+        ensure!(
+            report["ok"].as_bool() == Some(true)
+                && report["apply"]["resident_recovery_scope"].as_str()
+                    == Some("process-and-transaction-only")
+                && report["apply"]["recovery_dir"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == artifact.as_path())
+                && report["apply"]["retained_generation"].as_str().is_some(),
+            "missing or overstated retained recovery receipt"
+        );
         ensure!(
             after.staged.is_empty()
                 && after.active != before.active

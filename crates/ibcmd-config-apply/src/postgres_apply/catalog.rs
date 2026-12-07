@@ -27,6 +27,40 @@ pub(super) const PERSISTENT: &[&str] = &[
     "pg_type",
 ];
 
+/// Logical publications may cover all tables or a schema without a direct
+/// pg_publication_rel entry. Hold every governing catalog before observing
+/// the ordinary local DDL/recovery admission.
+pub(super) const PUBLICATION_CATALOGS: &[&str] = &[
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+];
+
+fn require_zero_publications(counts: &[i64]) -> Result<()> {
+    ensure!(
+        counts == [0],
+        "unrepresented PostgreSQL logical publication; resident Catalog DDL requires an ordinary local database"
+    );
+    Ok(())
+}
+
+pub(super) fn require_no_publications(
+    transaction: &mut crate::snapshot::postgres::LockedSnapshot<'_>,
+) -> Result<()> {
+    transaction.require_catalog_lockset(PUBLICATION_CATALOGS)?;
+    let mut counts = Vec::new();
+    query_on(
+        transaction.connection(),
+        "SELECT count(*) FROM pg_catalog.pg_publication",
+        &[],
+        &mut |row| {
+            counts.push(row.i64(0)?);
+            Ok(())
+        },
+    )?;
+    require_zero_publications(&counts)
+}
+
 pub(super) fn namespace(connection: &mut PgConnection) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     query_on(
@@ -389,6 +423,20 @@ pub(super) fn reserve_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_ddl_admits_only_complete_empty_logical_publication_census() {
+        assert!(require_zero_publications(&[0]).is_ok());
+        for counts in [&[][..], &[1][..], &[0, 0][..], &[-1][..]] {
+            assert!(require_zero_publications(counts).is_err());
+        }
+        let locks = super::super::populated::catalog_lockset();
+        assert!(
+            PUBLICATION_CATALOGS
+                .iter()
+                .all(|catalog| locks.contains(catalog))
+        );
+    }
 
     #[test]
     fn namespace_reservation_refuses_existing_and_cross_table_generation_names() {
