@@ -37,7 +37,7 @@ refuse before any write.
 
 - **GIVEN** the same complete first-generation proof, including the exact planned ordinary Enumeration logical and physical definition and its complete descriptor-derived generated records
 - **WHEN** status-200 recovery observes a populated pending Enumeration relation
-- **THEN** repair SHALL require the full measured index definition and a complete exact typed multiset of generated reference and ordinal cells independently derived from the retained preparation
+- **THEN** repair SHALL require the full measured index definition, the exact verified live index key census under the held descriptor and a complete exact typed multiset of generated reference and ordinal cells independently derived from the retained preparation
 - **AND** it SHALL discard only that proved pending generation, preserving the retained preparation and all unrelated state, so subsequent own first apply recreates the same complete generated records
 - **AND** extra, missing (within a populated relation), changed, duplicated or unclassified record cells, differing indexes or non-Enumeration populated relations SHALL refuse without modifying the preimage or its existing backup.
 

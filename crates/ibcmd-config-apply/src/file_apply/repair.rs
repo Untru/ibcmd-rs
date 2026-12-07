@@ -350,6 +350,13 @@ fn validate_pending(
                         && enum_seed_keys(&rows)? == enum_seed_keys(&expected)?,
                     "pending File Enumeration generated records differ: {name}"
                 );
+                // The measured ordinary Enum has one unique reference
+                // index. Its definition alone does not prove that the live
+                // native B-tree contains the same keys as the held records.
+                ensure!(
+                    session.verify_table_indexes(&name)? == rows.len(),
+                    "pending File Enumeration index key census differs: {name}"
+                );
             }
         }
     }

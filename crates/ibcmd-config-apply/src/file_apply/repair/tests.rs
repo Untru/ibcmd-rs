@@ -224,6 +224,12 @@ fn populated_ordinary_enum_repair_preserves_stage_and_recreates_exact_donor_rows
         let mut reordered = seed_rows.clone();
         reordered.reverse();
         mutate_rows(&base, &seed_definition.name, &reordered);
+        let mut held = open_for_write(&base).unwrap();
+        assert_eq!(
+            held.verify_table_indexes(&seed_definition.name).unwrap(),
+            seed_rows.len()
+        );
+        drop(held);
         let before_repair = fs::read(&base).unwrap();
         let result = repair(&base, Some(profile)).unwrap();
         assert!(!result.nothing_to_repair);
@@ -265,6 +271,10 @@ fn populated_ordinary_enum_repair_preserves_stage_and_recreates_exact_donor_rows
             let actual = session.rows(&actual_name).unwrap();
             assert_eq!(actual.len(), expected_rows.len());
             assert!(actual.iter().all(|row| expected_rows.contains(row)));
+            assert_eq!(
+                session.verify_table_indexes(&actual_name).unwrap(),
+                actual.len()
+            );
         }
         drop(session);
         let settled = fs::read(&base).unwrap();
