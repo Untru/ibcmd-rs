@@ -152,8 +152,12 @@ Preview reports addressed edits, skipped resources, missing values and
 blocking problems without changing any input or output tree. A missing
 translation preserves the existing value and is reported. Strict coverage
 makes a missing translation a blocking issue. Malformed input, unsafe
-ambiguity, invalid placeholders and unresolved required references block
-publication. Stage changes outside the source, validate the staged result,
+ambiguity, malformed placeholders and unresolved required references block
+publication. By default, a change to the placeholder set also blocks publication.
+For parity with Language Tool, `--language-tool-placeholders` allows a well-formed
+placeholder mismatch in interface mode and exposes the dictionary provenance in
+the report. It is incompatible with strict coverage. Stage changes outside the
+source, validate the staged result,
 then publish it to a new destination. Preserve the existing output on
 failure. Use the existing CF/CFE builder and its platform profiles for
 packaging. Keep conversion and build commands behaving as before when

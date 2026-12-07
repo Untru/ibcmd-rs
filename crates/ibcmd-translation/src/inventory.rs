@@ -1,7 +1,7 @@
 use crate::template::{self, TemplateProblem};
 use crate::{
     DictionaryProject, Domain, InterfacePart, InterfaceSelection, KeyCase, Lookup, NstrOptions,
-    NstrStatus, Outcome, Storage, TranslationEntry, preview_nstr, resolve,
+    NstrPlaceholderPolicy, NstrStatus, Outcome, Storage, TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
@@ -28,6 +28,7 @@ pub struct PreviewOptions<'a> {
     pub target_languages: &'a [&'a str],
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
+    pub placeholder_policy: NstrPlaceholderPolicy,
     /// Logical resource or nested-object prefixes. An empty slice inventories the entire tree.
     pub scopes: &'a [&'a str],
 }
@@ -407,6 +408,7 @@ fn preview_module(
         target_languages: options.target_languages,
         storages: options.storages,
         key_case: options.key_case,
+        placeholder_policy: options.placeholder_policy,
     };
     let findings = match preview_nstr(module, projects, &nstr) {
         Ok(findings) => findings,

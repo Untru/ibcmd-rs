@@ -15,8 +15,8 @@ use ibcmd_edt::{
 };
 use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, InterfacePart, InterfaceSelection, Inventory,
-    KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, Outcome, PreviewEntry,
-    PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
+    KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
+    PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
     apply_xml_translations, preview_interface, resolve, translate_model_trees, translate_nstr,
     validate_interface_languages,
 };
@@ -165,6 +165,9 @@ pub struct TranslateArgs {
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
+    /// Reproduce Language Tool's interface placeholder mismatches and report their provenance.
+    #[arg(long, conflicts_with = "strict")]
+    pub language_tool_placeholders: bool,
     /// Write the stable JSON report to stdout, including when translation fails.
     #[arg(long)]
     pub json: bool,
@@ -309,6 +312,10 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
     let input = args.resolve_input()?;
+    ensure!(
+        !args.language_tool_placeholders || input.mode == TranslationMode::Interface,
+        "--language-tool-placeholders requires interface translation"
+    );
     report.mode = Some(input.mode);
     let requested_destination = args.output.as_ref().or(args.build.as_ref());
     let publication = requested_destination
@@ -389,6 +396,11 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             KeyCase::Exact
         },
         scopes: &scopes,
+        placeholder_policy: if args.language_tool_placeholders {
+            NstrPlaceholderPolicy::LanguageTool
+        } else {
+            NstrPlaceholderPolicy::Validate
+        },
     };
     let translated = match input.mode {
         TranslationMode::Interface => {
@@ -823,6 +835,7 @@ fn translate_interface(
                 target_languages: &nstr,
                 storages: options.storages,
                 key_case: options.key_case,
+                placeholder_policy: options.placeholder_policy,
             },
         )
         .with_context(|| format!("module {}", entry.path()))?;
