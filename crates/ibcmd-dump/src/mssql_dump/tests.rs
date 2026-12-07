@@ -7141,6 +7141,34 @@ fn filter_criterion_owned_forms_resolve_to_owner_paths_not_common_forms_collisio
 
     let index = build_form_source_reference_index_from_texts(&rows);
 
+    // A verified root declaration establishes the zero-owner case only.
+    // Unlisted ownerless forms and root-declared forms with subordinate
+    // owners must still be reported, including the multiple-owner case.
+    let root_forms = BTreeSet::from([form_a_uuid.to_owned()]);
+    let ownerless = rows
+        .iter()
+        .filter(|row| row.file_name == form_a_uuid || row.file_name == form_b_uuid)
+        .cloned()
+        .collect::<Vec<_>>();
+    let diagnostics =
+        build_form_owner_resolution_diagnostics_from_texts(&ownerless, Some(&root_forms));
+    assert!(!diagnostics.contains_key(&format!("{form_a_uuid}.0")));
+    assert!(diagnostics.contains_key(&format!("{form_b_uuid}.0")));
+    let contradictory =
+        build_form_owner_resolution_diagnostics_from_texts(&rows, Some(&root_forms));
+    assert!(contradictory.contains_key(&format!("{form_a_uuid}.0")));
+    let mut multiple_owners = rows.clone();
+    multiple_owners.push(
+        metadata_text_row_from_text(
+            owner_b_uuid,
+            owner_text(owner_b_uuid, "OtherOwner", form_a_uuid),
+        )
+        .unwrap(),
+    );
+    let multiple =
+        build_form_owner_resolution_diagnostics_from_texts(&multiple_owners, Some(&root_forms));
+    assert!(multiple.contains_key(&format!("{form_a_uuid}.0")));
+
     let form_a_ref = index.get(form_a_uuid).expect("form A resolved");
     let form_b_ref = index.get(form_b_uuid).expect("form B resolved");
 
@@ -55741,6 +55769,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         true,
         false,
         false,
+        None,
         None,
     )
     .unwrap();

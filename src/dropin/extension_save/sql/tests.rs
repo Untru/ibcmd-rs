@@ -18,6 +18,11 @@ enum Fault {
     BaseGraph,
     BaseTag,
     MissingPeer,
+    BadEpoch,
+    BadVersion,
+    UnknownCas,
+    MissingSelected,
+    WrongDialect,
 }
 
 struct Fixture {
@@ -383,6 +388,11 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
         }
     } else if query == "SELECT count(*) FROM ONLY public.config" {
         result.push(vec![(fixture.base.len() * 2).to_string()]);
+    } else if query == "SELECT count(*) FROM ONLY public.configcas" {
+        result.push(vec![
+            (fixture.packed.len() * 2 + usize::from(fixture.fault == Fault::UnknownCas))
+                .to_string(),
+        ]);
     } else if query.starts_with("SELECT count(*) FROM ONLY public.") && !query.contains("WHERE") {
         result.push(vec![
             usize::from(fixture.fault == Fault::Prepared && query.ends_with(".configcassave"))
@@ -408,7 +418,7 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
         ]);
     } else if query.starts_with("SELECT encode(_idrref") {
         for (i, (name, blob)) in fixture.registry().into_iter().enumerate() {
-            result.push(vec![
+            let mut fields = vec![
                 hex(&[(i + 1) as u8; 16]),
                 name.into(),
                 (i + 1).to_string(),
@@ -417,7 +427,16 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
                 "f".into(),
                 hex(blob),
                 Registry::EMPTY_FILE_MASTER_NODE.into(),
-            ]);
+            ];
+            if query.contains("_version::bigint") {
+                fields.push("2026-12-06 12:00:00".into());
+                fields.push(if fixture.fault == Fault::BadEpoch && i == 1 {
+                    "0".into()
+                } else {
+                    "12".into()
+                });
+            }
+            result.push(fields);
         }
     } else if query == "SELECT filename::text FROM ONLY public.config" {
         for name in fixture.base.keys() {
@@ -468,6 +487,29 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
                 ]);
             }
         }
+    } else if query.starts_with("SELECT filename::text,partno::bigint")
+        && query.ends_with("FROM ONLY public.configcas")
+    {
+        for hash in fixture.packed.keys() {
+            for part in fixture.parts(&hash.to_hex())? {
+                result.push(vec![
+                    part.name,
+                    part.part.to_string(),
+                    part.total.to_string(),
+                    part.attributes.to_string(),
+                    part.bytes.len().to_string(),
+                ]);
+            }
+        }
+        if fixture.fault == Fault::UnknownCas {
+            result.push(vec![
+                "unknown-cas".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ]);
+        }
     } else {
         bail!("unknown PostgreSQL fixture query {query}");
     }
@@ -492,6 +534,14 @@ fn row(stream: &mut std::net::TcpStream, fields: &[String]) {
 }
 
 fn with_pg_wire<T>(fixture: Fixture, read: impl FnOnce(&PgTarget) -> T) -> (T, Vec<String>) {
+    with_pg_wire_wait(fixture, std::time::Duration::from_secs(8), read)
+}
+
+fn with_pg_wire_wait<T>(
+    fixture: Fixture,
+    accept_wait: std::time::Duration,
+    read: impl FnOnce(&PgTarget) -> T,
+) -> (T, Vec<String>) {
     use std::{
         io::{ErrorKind, Read},
         net::TcpListener,
@@ -510,7 +560,7 @@ fn with_pg_wire<T>(fixture: Fixture, read: impl FnOnce(&PgTarget) -> T) -> (T, V
     .unwrap();
     let (finished, done) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + accept_wait;
         let (mut stream, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -590,6 +640,11 @@ fn with_pg_wire<T>(fixture: Fixture, read: impl FnOnce(&PgTarget) -> T) -> (T, V
             message(&mut stream, b'C', format!("{tag}\0").as_bytes());
             message(&mut stream, b'Z', if tx { b"T" } else { b"I" });
         }
+        if log.is_empty() {
+            // An accepted connection that issued no SQL is not a
+            // preconnection refusal.
+            log.push("CONNECTED WITHOUT SQL".to_owned());
+        }
         log
     });
     let result = read(&target);
@@ -638,6 +693,263 @@ fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
 
 fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
     named_export_fixture_with(format, fault, |_, _| {})
+}
+
+#[test]
+fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
+    for (format, platform) in [(80327, "8.3.27.2214"), (80501, "8.5.1.1529")] {
+        for fault in [
+            Fault::None,
+            Fault::Prepared,
+            Fault::BadEpoch,
+            Fault::BadVersion,
+            Fault::UnknownCas,
+            Fault::MissingPeer,
+            Fault::MissingSelected,
+            Fault::WrongDialect,
+            Fault::BaseGraph,
+            Fault::Truncated,
+            Fault::ChangedOid,
+            Fault::Commit,
+        ] {
+            // The existing synthetic CFE root Version is empty; the wire
+            // fixture has a counted "1.0" Version field. Align only the fixture
+            // Version for the complete held registry check, not platform data.
+            let mut fixture = named_export_fixture(format, fault);
+            let version_end = fixture.blob.len() - Registry::TRAILER_BYTES;
+            assert_eq!(
+                &fixture.blob[version_end - 5..version_end],
+                &[Registry::UTF8_MARKER, 3, b'1', b'.', b'0']
+            );
+            fixture.blob.splice(
+                version_end - 5..version_end,
+                [Registry::EMPTY_STRING_MARKER],
+            );
+            let mut fixture = fixture.with_peer();
+            if fault == Fault::BadVersion {
+                let peer = fixture.peer.as_mut().unwrap();
+                let index = peer.len() - Registry::TRAILER_BYTES - 1;
+                peer.splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
+            }
+            if fault == Fault::MissingSelected {
+                fixture.blob.clear();
+            }
+            let requested_platform = if fault == Fault::WrongDialect {
+                if format == 80327 {
+                    "8.5.1.1529"
+                } else {
+                    "8.3.27.2214"
+                }
+            } else {
+                platform
+            };
+            let scratch = crate::test_scratch::TestScratch::new("pg-ordinary-apply-noop");
+            let settings = scratch.join("settings.json");
+            let report = scratch.join("report.json");
+            std::fs::write(&settings, "{}").unwrap();
+            // The public apply route owns its engine mutex. The fixture may
+            // wait for another root unit test holding that same global gate.
+            let (code, log) =
+                with_pg_wire_wait(fixture, std::time::Duration::from_secs(60), |target| {
+                    let args = [
+                        "config".into(),
+                        "apply".into(),
+                        "--extension=E".into(),
+                        "--dbms=PostgreSQL".into(),
+                        format!("--db-server={}:{}", target.host, target.port),
+                        "--db-name=synthetic_cfe".into(),
+                        format!("--platform={requested_platform}"),
+                        format!("--settings={}", settings.display()),
+                        format!("--report={}", report.display()),
+                    ];
+                    crate::dropin::run_infobase(
+                        &args
+                            .into_iter()
+                            .map(std::ffi::OsString::from)
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+            if fault == Fault::None {
+                assert_eq!(code, 0, "{platform} {value}");
+                assert_eq!(value["extension"], "E");
+                assert_eq!(value["no_op"], true);
+                assert_eq!(value["applied"], false);
+                assert_eq!(value["consumed_staged_rows"], 0);
+                assert_eq!(value["new_cas_rows"], 0);
+                assert_eq!(log.last().unwrap(), "COMMIT");
+            } else {
+                assert_ne!(code, 0, "accepted {platform} {fault:?}");
+                assert_eq!(value["ok"], false);
+                if fault == Fault::Prepared {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("independent lifecycle storage evidence")
+                    );
+                }
+                if fault != Fault::Commit {
+                    assert_eq!(log.last().unwrap(), "ROLLBACK");
+                }
+            }
+            assert!(
+                log.iter()
+                    .any(|query| query == "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            );
+            assert!(log.iter().all(|query| !query.starts_with("INSERT")
+                && !query.starts_with("UPDATE")
+                && !query.starts_with("DELETE")));
+        }
+    }
+}
+
+#[test]
+fn postgres_named_apply_refuses_unmeasured_or_managed_requests_before_connecting() {
+    for (platform, option) in [
+        ("8.3.27.2214", "--user=example"),
+        (
+            "8.3.27.2214",
+            "--cluster-id=00000000-0000-0000-0000-000000000001",
+        ),
+        (
+            "8.3.27.2214",
+            "--infobase-id=00000000-0000-0000-0000-000000000001",
+        ),
+        ("8.3.27.2214", "--rac=unused"),
+        ("8.3.27.2214", "--sqlcmd=unused"),
+        ("8.3.27.2214", "--db-path=unused"),
+        ("8.3.27.2214", "--ras-endpoint=unused"),
+        ("8.3.27.2214", "--dynamic=force"),
+        ("8.3.27.2214", "--session-terminate=force"),
+        ("8.3.27.2214", "--exclusivity=assumed"),
+        ("8.5.1.1150", "--dynamic=disable"),
+    ] {
+        let scratch = crate::test_scratch::TestScratch::new("pg-ordinary-apply-direct-only");
+        let settings = scratch.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let (code, log) = with_pg_wire_wait(
+            named_export_fixture(80327, Fault::None),
+            std::time::Duration::from_secs(60),
+            |target| {
+                let args = [
+                    "config".into(),
+                    "apply".into(),
+                    "--extension=E".into(),
+                    "--dbms=PostgreSQL".into(),
+                    format!("--db-server={}:{}", target.host, target.port),
+                    "--db-name=synthetic_cfe".into(),
+                    format!("--platform={platform}"),
+                    format!("--settings={}", settings.display()),
+                    option.to_owned(),
+                ];
+                crate::dropin::run_infobase(
+                    &args
+                        .into_iter()
+                        .map(std::ffi::OsString::from)
+                        .collect::<Vec<_>>(),
+                )
+            },
+        );
+        assert_ne!(code, 0, "accepted {platform} {option}");
+        assert!(log.is_empty(), "opened database for {platform} {option}");
+    }
+}
+
+#[test]
+fn postgres_apply_refuses_unsupported_session_message_and_backup_before_connecting() {
+    for named in [true, false] {
+        for (option, diagnostic) in [
+            (
+                "--session-terminate-message=x",
+                "завершение чужих сеансов не поддерживается",
+            ),
+            ("--recovery-backup=file", "PostgreSQL --recovery-backup"),
+        ] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-ordinary-apply-options");
+            let settings = scratch.join("settings.json");
+            let report = scratch.join("report.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let (code, log) = with_pg_wire_wait(
+                named_export_fixture(80327, Fault::None),
+                std::time::Duration::from_secs(60),
+                |target| {
+                    let mut args = vec![
+                        "config".into(),
+                        "apply".into(),
+                        "--dbms=PostgreSQL".into(),
+                        format!("--db-server={}:{}", target.host, target.port),
+                        "--db-name=synthetic_cfe".into(),
+                        "--platform=8.3.27.2214".into(),
+                        format!("--settings={}", settings.display()),
+                        format!("--report={}", report.display()),
+                        "--session-terminate=disable".into(),
+                        option.to_owned(),
+                    ];
+                    if named {
+                        args.push("--extension=E".into());
+                    }
+                    crate::dropin::run_infobase(
+                        &args
+                            .into_iter()
+                            .map(std::ffi::OsString::from)
+                            .collect::<Vec<_>>(),
+                    )
+                },
+            );
+            assert_ne!(code, 0, "accepted named={named} {option}");
+            assert!(log.is_empty(), "opened database for named={named} {option}");
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(value["ok"], false);
+            assert!(value["error"].as_str().unwrap().contains(diagnostic));
+        }
+    }
+}
+
+#[test]
+fn postgres_named_apply_refuses_rebound_storage_backend() {
+    use crate::dropin::{
+        extension_bundle_import::activation,
+        parse::{Invocation, parse_infobase},
+    };
+    let scratch = crate::test_scratch::TestScratch::new("pg-ordinary-apply-backend-binding");
+    let settings = scratch.join("settings.json");
+    let report = scratch.join("report.json");
+    std::fs::write(&settings, "{}").unwrap();
+    let (code, log) = with_pg_wire(named_export_fixture(80327, Fault::None), |target| {
+        let args = [
+            "config".into(),
+            "apply".into(),
+            "--extension=E".into(),
+            "--dbms=MSSQLServer".into(),
+            format!("--db-server={}:{}", target.host, target.port),
+            "--db-name=synthetic_cfe".into(),
+            "--platform=8.3.27.2214".into(),
+            format!("--settings={}", settings.display()),
+            format!("--report={}", report.display()),
+        ];
+        let Invocation::Apply(request) = parse_infobase(
+            &args
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap() else {
+            panic!("expected apply request")
+        };
+        activation::run_cli(&request, true)
+    });
+    assert_ne!(code, 0);
+    assert!(log.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("resolved another storage backend")
+    );
 }
 
 #[test]

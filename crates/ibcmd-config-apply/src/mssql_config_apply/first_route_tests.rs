@@ -78,7 +78,7 @@ pub(crate) fn enum_stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, true, false, None)
 }
 
-fn constant_stage_profile(is85: bool) -> ConfigurationSnapshot {
+pub(crate) fn constant_stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, true, None)
 }
 

@@ -15,6 +15,225 @@ fn run(args: &[&str]) -> Output {
     run_with_stdin(args, None)
 }
 
+fn file_export_tree(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    walkdir::WalkDir::new(path)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().strip_prefix(path).unwrap().to_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn config_export_file_uses_own_complete_cf_reader_without_platform() {
+    use std::collections::BTreeMap;
+
+    let scratch = TempDir::new("config-export-file");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/home_page/two_variable/input.cf");
+    let original = fs::read(&input).unwrap();
+    let input_arg = input.to_str().unwrap();
+    for (profile, file_option) in [("8.3.27.2214", "--file"), ("8.5.1.1529", "-f")] {
+        let expected = scratch.path().join(format!("expected-{profile}"));
+        let actual = scratch.path().join(format!("actual-{profile}"));
+        let context = scratch.path().join(format!("absent-context-{profile}"));
+        let data = scratch.path().join(format!("absent-data-{profile}"));
+        let reference = run(&[
+            "cf",
+            "export",
+            input_arg,
+            expected.to_str().unwrap(),
+            "--platform",
+            profile,
+        ]);
+        assert!(reference.status.success(), "{}", text(&reference.stderr));
+        let result = run(&[
+            "infobase",
+            "config",
+            "export",
+            file_option,
+            input_arg,
+            "--db-path",
+            context.to_str().unwrap(),
+            "--data",
+            data.to_str().unwrap(),
+            "--platform",
+            profile,
+            actual.to_str().unwrap(),
+        ]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        let files = file_export_tree(&actual);
+        assert_eq!(files, file_export_tree(&expected));
+        assert_eq!(files.len(), 11);
+        assert!(files.contains_key(Path::new("Configuration.xml")));
+        assert!(files.contains_key(Path::new("ConfigDumpInfo.xml")));
+        assert_eq!(fs::read(&input).unwrap(), original);
+        assert!(!context.exists() && !data.exists());
+    }
+
+    let bad_input = scratch.path().join("invalid.cf");
+    fs::write(&bad_input, b"not a CF").unwrap();
+    let bad_output = scratch.path().join("bad-output");
+    let failure = run(&[
+        "infobase",
+        "config",
+        "export",
+        "--file",
+        bad_input.to_str().unwrap(),
+        "--platform",
+        "8.3.27.2214",
+        bad_output.to_str().unwrap(),
+    ]);
+    assert!(!failure.status.success());
+    assert!(!bad_output.exists());
+    assert_eq!(fs::read(&bad_input).unwrap(), b"not a CF");
+    let existing = scratch.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("sentinel"), b"preserve").unwrap();
+    let failure = run(&[
+        "infobase",
+        "config",
+        "export",
+        "--file",
+        input_arg,
+        "--platform",
+        "8.3.27.2214",
+        existing.to_str().unwrap(),
+    ]);
+    assert!(!failure.status.success());
+    assert_eq!(
+        file_export_tree(&existing),
+        BTreeMap::from([(PathBuf::from("sentinel"), b"preserve".to_vec())])
+    );
+    let override_output = scratch.path().join("override-output");
+    let refusal = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "export",
+            "--file",
+            input_arg,
+            "--platform",
+            "8.3.27.2214",
+            override_output.to_str().unwrap(),
+        ])
+        .env("PATH", "")
+        .env("IBCMD_RS_FORM_BODY_OVERRIDE_DIR", scratch.path())
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    assert!(text(&refusal.stderr).contains("research override"));
+    assert!(!override_output.exists());
+}
+
+#[test]
+fn config_export_file_admits_only_validated_ordinary_service_rows() {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    fn write_cf(path: &Path, entries: &[(String, Vec<u8>)]) {
+        let document = Format15Document::new(
+            u32::try_from(entries.len()).unwrap(),
+            entries
+                .iter()
+                .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+                .collect(),
+        );
+        fs::write(path, write_format15_to_vec(&document).unwrap()).unwrap();
+    }
+
+    let scratch = TempDir::new("config-export-file-services");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/home_page/two_variable/input.cf");
+    let file = fs::File::open(&input).unwrap();
+    let len = file.metadata().unwrap().len();
+    let archive = decode_packed_archive(
+        file,
+        ResourceLimits::for_input_bytes(len),
+        StorageProfileId::parse("storage:test").unwrap(),
+    )
+    .unwrap();
+    let (_, _, packed) = archive.into_parts();
+    let entries: Vec<_> = packed.into_iter().map(|entry| entry.into_parts()).collect();
+    let export = |input: &Path, output: &Path| {
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "--file",
+            input.to_str().unwrap(),
+            "--platform",
+            "8.3.27.2214",
+            output.to_str().unwrap(),
+        ])
+    };
+    let reference = scratch.path().join("reference");
+    let run_original = export(&input, &reference);
+    assert!(
+        run_original.status.success(),
+        "{}",
+        text(&run_original.stderr)
+    );
+
+    // Native config save may retain a documented empty deletion list. It
+    // contributes no source file and must preserve the entire source tree.
+    let mut saved = entries.clone();
+    saved.push((
+        "deleted".to_owned(),
+        ibcmd_module_blob::deleted_row(&[]).unwrap(),
+    ));
+    let saved_cf = scratch.path().join("saved.cf");
+    let saved_out = scratch.path().join("saved-out");
+    write_cf(&saved_cf, &saved);
+    let run_saved = export(&saved_cf, &saved_out);
+    assert!(run_saved.status.success(), "{}", text(&run_saved.stderr));
+    assert_eq!(file_export_tree(&saved_out), file_export_tree(&reference));
+
+    saved.last_mut().unwrap().1 =
+        ibcmd_module_blob::deleted_row(&["ordinary_fixture_row".to_owned()]).unwrap();
+    let unfinished = scratch.path().join("unfinished.cf");
+    let unfinished_out = scratch.path().join("unfinished-out");
+    write_cf(&unfinished, &saved);
+    let refusal = export(&unfinished, &unfinished_out);
+    assert!(!refusal.status.success());
+    assert!(text(&refusal.stderr).contains("nonempty deleted"));
+    assert!(!unfinished_out.exists());
+
+    let orphan_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned();
+    let mut orphan = entries;
+    let payload = orphan
+        .iter()
+        .find(|(name, _)| uuid::Uuid::parse_str(name).is_ok())
+        .unwrap()
+        .1
+        .clone();
+    let versions = orphan
+        .iter_mut()
+        .find(|(name, _)| name == "versions")
+        .unwrap();
+    versions.1 = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+        &versions.1,
+        std::slice::from_ref(&orphan_uuid),
+        false,
+    )
+    .unwrap()
+    .blob;
+    orphan.push((orphan_uuid, payload));
+    let orphan_cf = scratch.path().join("orphan.cf");
+    let orphan_out = scratch.path().join("orphan-out");
+    write_cf(&orphan_cf, &orphan);
+    let refusal = export(&orphan_cf, &orphan_out);
+    assert!(!refusal.status.success());
+    assert!(text(&refusal.stderr).contains("unreferenced standalone descriptor"));
+    assert!(!orphan_out.exists());
+}
+
 #[test]
 fn first_install_diagnostic_is_own_read_only_route_and_not_activation() {
     let cfe = Path::new(env!("CARGO_MANIFEST_DIR"))

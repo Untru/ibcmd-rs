@@ -3,6 +3,9 @@
 //! ExternalDataSource is witnessed immediately before IntegrationService on
 //! native 8.3.27.2214 and 8.5.1.1529. Interface follows CommonPicture; native 8.5.1 puts Bot before PaletteColor.
 
+/// Root-owned form family; its members have no subordinate form owner.
+pub const COMMON_FORM_KIND: &str = "CommonForm";
+
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
     "Subsystem",
@@ -33,7 +36,7 @@ const CHILD_XML_ORDER: &[&str] = &[
     "CommonCommand",
     "CommandGroup",
     "Constant",
-    "CommonForm",
+    COMMON_FORM_KIND,
     "Catalog",
     "Document",
     "DocumentNumerator",

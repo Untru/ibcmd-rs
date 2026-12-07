@@ -194,6 +194,20 @@ impl PostgresMetadataReader<'_> {
         ensure!(held, "extension base is not held by this metadata reader");
         extension_base::capture(self)
     }
+
+    /// Bind complete active main sources to the very same certified ordinary
+    /// snapshot used for the extension registry, with no second connection.
+    pub fn settled_extension_main(&mut self) -> Result<super::config_check::CheckedRows> {
+        let held = matches!(self.scope, MetadataReadScope::ActiveExtension);
+        ensure!(
+            held,
+            "extension main configuration is not held by this metadata reader"
+        );
+        super::config_check::checked_settled((
+            read_table(self.connection, "config")?,
+            read_table(self.connection, "configsave")?,
+        ))
+    }
 }
 
 #[doc(hidden)]
