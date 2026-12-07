@@ -54,7 +54,7 @@ refused without changing either the file or backup.
 - `cargo test --locked -p ibcmd-config-apply --test catalog_existing_file -- --nocapture`: 4/4 (both target profiles, actual compact File databases).
 - `cargo test --locked -p ibcmd-filedb -p ibcmd-restructure -p ibcmd-restructure-engine -p ibcmd-config-apply --lib`: 560 passed, zero failed, three existing ignored oracle-dependent tests. In particular the fresh File record-object test proves generation zero for empty allocation and one for first populated write. The earlier suite run lacked 12 pinned public XML inputs and failed on `NotFound`; copying just those exact blobs from the already verified submodule pin resolved all six fixture-only failures.
 - `cargo clippy --locked -p ibcmd-filedb -p ibcmd-restructure -p ibcmd-restructure-engine -p ibcmd-config-apply --all-targets -- -D warnings`: passed; the final File dispatch/physical-binding delta repeated the targeted 4/4 and config-apply all-target Clippy successfully.
-- `cargo test --locked -p ibcmd-rs --lib dropin::first_profile::tests::file_structural_name_policy_preserves_exact_build_selection --no-default-features`: 1/1. Exact declared 1529 selects reusable names; old exact release, legacy family selector and absent selector retain append behavior. The normal settings resolution supplies that exact target.
+- `cargo test --locked -p ibcmd-rs --lib dropin::first_profile::tests::file_structural_name_policy_preserves_exact_build_selection --no-default-features`: 1/1 on the original cohort. The independent review tightened the exact-build selector; see the corrected contract below.
 - Strict OpenSpec valid, physical-adapter guard/self-tests passed. Four new guarded production paths are registered with empty occurrence lists; every prior allowance remains unchanged. No new dependency or vendor change.
 
 This is an ordinary, unsigned, additive bounded File case. Unmeasured
@@ -66,3 +66,95 @@ chain remains a separate #817 integration. There is no claim of full native
 stdout or populated current SQL parity. No real SQL database, runtime access,
 tenant data, security policy, licensing state, native executable or opaque
 state was created or changed for this increment.
+
+## Independent review corrections (2026-12-07)
+
+Base `fec98f0d8e2844a72f6346fbf75cec405f57c219`; first correction
+`a73c89ade472f16b2902310514085a89e8cec90e`; final correction
+`dec2ef65af687a60e083682e9a99ccfaa75175b2`. On the uncorrected base,
+`cargo test --locked -p ibcmd-config-apply --test catalog_existing_file`
+gave 4/4 previously green and four RED controls: wrong coarse target,
+unclassified actual application relation, duplicate global number, and
+entry above the allocation header. Each RED fixture was a disposable
+clean-room structural-consistency case with an unexpectedly successful
+publication. An additional independently failing control (two ordinary
+Catalogs, unbound application column in an untouched sibling relation)
+remained RED before the exact column census was added.
+
+The correction binds an explicit **8.3.27.2214** or **8.5.1.1529** target
+to the held structural context. An absent, coarse, mismatched or other
+unmeasured exact build does not admit this structural transition. The
+first, module-only and no-stage routes keep their original profile
+behavior. The numbering policy is not inferred from compatibility or
+source format. 8.5.1.1150 is not admitted by this measured structural
+route merely because it previously used append numbering.
+
+The held main DBNames book must have valid UUID/role identities, unique
+global numbers and case-normalized owner/role pairs, nonzero entries at
+or below the representable header. Each declared table/sub-table identity
+and allocated attribute role must be bound to the ledger. An allocated
+attribute or line-number role cannot serve as a relation identity. A
+numbered tabular-section line field must bind the same section owner;
+standard unnumbered register line fields remain unallocated. Historical
+append-only entries need not have a current physical field, but they
+remain occupied. Exact 1529 retains its narrower measured free-slot
+admission and refuses cleanup cases not yet modeled. This check does not
+change the permissive read parser or unrelated allocation-route behavior.
+
+The physical relation set must equal the union of the measured original
+File core catalog and the held typed DBSchema. Application column names
+and order must match the same `physical_tables` projection as the shared
+planner and File materializer, including untouched application relations.
+Unknown table/column layouts fail closed. The existing target's exact
+definition, index/layout verification and global proposed-attribute check
+remain in place. No core content, unrelated application rows, or security
+state is used to invent allocations.
+
+Independent self-review of `a73c89ade` proved two further failing controls:
+a physically consistent synthetic table declaration used either the allocated
+attribute or line-number role as its relation identity. Both negative tests
+unexpectedly succeeded in publication before the role check. Both now refuse
+with the source and previous backup byte-identical.
+
+Final `catalog_existing_file`: **13/13**, including all seven observed RED
+regressions, duplicate owner and wrong declared ledger-role controls,
+explicit build/profile mismatch, both exact populated positive cases and
+coarse repeat/no-op. The original physical file and previous backup are
+byte-identical on every refusal. Both positives retain two rows and all
+ordinary original scalar values/indexes; 2214 max 56→57, 1529 max 56 with
+new allocation 55. The physical adapter policy is green with the existing
+unchanged baseline, including the final role correction. The preceding
+correction `a73c89ade` also passed the complete `ibcmd-restructure` and
+`ibcmd-restructure-engine` lib suites, the config-apply `portable::` and
+`file_apply::` regressions, and all-target Clippy for those three crates.
+No new dependencies, native executable or live SQL.
+
+## Integrated review follow-up (#917)
+
+On the previous exact tip `b5581c082498521440dd31d71c9d0cd6e672e4c4`,
+the existing `file_snapshot::existing_module_refuses_registration_and_incomplete_or_unclassified_stage`
+refused publication but failed the expected `metadata descriptor` diagnostic.
+Preserve that prior diagnostic while retaining the exact supported build
+requirement for structural publication; the existing test is unchanged.
+
+Three new RED controls independently added a real ordinary Catalog attribute
+with physically staged, unchanged sibling scalar CommonTemplates: an
+identical malformed body, an identical unknown body suffix with complete
+versions membership, and an identical body with nil version identity.
+Each previously published unexpectedly. Reuse the ordinary provider's
+declared-root template scan, retained descriptor and complete prior/new
+body codec validation, owner/body version admission and copy-owner binding
+for the structural route. The existing complete unrelated-row byte and
+storage-attribute equality check still forbids changing a template body in
+this structural transition, even if otherwise a valid scalar format.
+
+Final actual File compact fixtures on both explicit profiles: all 18/18
+`catalog_existing_file` controls, including the original 13, three RED→GREEN
+template refusals, valid unchanged text/binary/empty-template siblings, and
+a valid changed template refused. Every refusal compares the original whole
+file and prior backup. Valid sibling application confirms the unchanged
+template bytes, consumed stage and exact preimage backup. All 18/18
+`file_snapshot` controls passed, including the previously failing legacy
+diagnostic and the retained module-only/first-generation routes. No native
+platform executable, external SQL database, security state or user data
+was used; only the compact own-created File cases and pinned public XML.
