@@ -79,6 +79,9 @@ impl LocusMap for EdtConfiguration {
                 fp(&["useOrdinaryFormInManagedApplication"], Codec::BoolPresence)
             }
             cfg::F_REPORTS_VARIANTS_STORAGE => fp(&["reportsVariantsStorage"], Codec::PlainText),
+            cfg::F_CONTENT => {
+                fp(&["content"], Codec::RefList(formats_xml::ref_list::RefListDialect::Edt))
+            }
             cfg::F_DEFAULT_REPORT_FORM => fp(&["defaultReportForm"], Codec::PlainText),
             cfg::F_DEFAULT_REPORT_VARIANT_FORM => {
                 fp(&["defaultReportVariantForm"], Codec::PlainText)
@@ -210,6 +213,7 @@ static EDT_ORDER: &[FieldId] = &[
     cfg::F_USE_MANAGED_FORM_IN_ORDINARY,
     cfg::F_USE_ORDINARY_FORM_IN_MANAGED,
     cfg::F_REPORTS_VARIANTS_STORAGE,
+    cfg::F_CONTENT,
     cfg::F_DEFAULT_REPORT_FORM,
     cfg::F_DEFAULT_REPORT_VARIANT_FORM,
     cfg::F_DEFAULT_REPORT_SETTINGS_FORM,
