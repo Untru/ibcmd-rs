@@ -52,13 +52,13 @@ use ibcmd_form_schema::{
     FormControlBorderSchema, FormControlBorderStyle, FormFieldGroupHorizontalAlign,
     FormFieldSchema, FormFieldVerticalAlign, FormFixingInTable,
     FormInputFieldExtendedOptionSlot as InputFieldSlot, FormPictureDecorationSchema,
-    FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVerticalAlign,
-    FormRootVerticalAlignSchema, FormTableCurrentRowUse, FormTableHorizontalScrollBar,
-    FormTableInitialListView, FormTablePropertyBagKey as TableBagKey, FormTableSchema,
-    FormTableSearchOnInput, FormTooltipRepresentation, FormWarningOnEditRepresentation,
-    encode_form_table_command_bar_location, form_text_document_context_menu_child_is_valid,
-    form_tooltip_representation_schema, form_tooltip_representation_supports_xml_tag,
-    normalize_form_table_command_bar_location_xml,
+    FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVariantAppearanceSchema,
+    FormRootVerticalAlign, FormRootVerticalAlignSchema, FormTableCurrentRowUse,
+    FormTableHorizontalScrollBar, FormTableInitialListView, FormTablePropertyBagKey as TableBagKey,
+    FormTableSchema, FormTableSearchOnInput, FormTooltipRepresentation,
+    FormWarningOnEditRepresentation, encode_form_table_command_bar_location,
+    form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
+    form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
 };
 use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
 use ibcmd_schema::{
@@ -3144,6 +3144,7 @@ pub(crate) struct RootPatchDefaults {
     native_8_5_layout: bool,
     empty_group_list: bool,
     empty_custom_settings_folder: bool,
+    empty_report_references: BTreeSet<&'static str>,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
     stored_keys: Vec<String>,
@@ -3257,6 +3258,12 @@ impl RootPatchDefaults {
                 .get(FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY)
                 .and_then(|value| measured_root_item_id(value))
                 == Some(0),
+            empty_report_references: REPORT_ATTRIBUTE_REFERENCE_KEYS
+                .into_iter()
+                .filter(|key| {
+                    values.get(key).and_then(|value| measured_report_ref(value)) == Some(None)
+                })
+                .collect(),
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
             report_values,
@@ -3338,6 +3345,16 @@ impl RootPatchDefaults {
 }
 
 const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
+const REPORT_ATTRIBUTE_REFERENCE_KEYS: [&str; 3] = [
+    FormRootPropertyBagSchema::REPORT_RESULT_KEY,
+    FormRootPropertyBagSchema::REPORT_DETAILS_DATA_KEY,
+    FormRootVariantAppearanceSchema::PROPERTY_BAG_KEY,
+];
+
+fn empty_report_reference() -> String {
+    format!(r##"{{"#",{FORM_REPORT_ATTRIBUTE_REF_UUID},{{0,""}}}}"##)
+}
+
 const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
     (FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY, "{\"B\",0}"),
     (
@@ -3520,13 +3537,27 @@ fn native_root_property_bag(
             // Native `ibcmd import` stores numeric `ReportResult`/`DetailsData`
             // values (even with `xsi:type="xs:decimal"`) as attribute-id
             // references `{#,11cfd3e0-...,{1,{<id>},""}}`.
-            let report_value =
-                |_property: &str, name: &str| -> Result<String> { attribute_ref(name) };
-            if let Some(name) = scalar("ReportResult") {
-                bag.push(("5", report_value("ReportResult", name)?));
-            }
-            if let Some(name) = scalar("DetailsData") {
-                bag.push(("6", report_value("DetailsData", name)?));
+            let report_value = |property: &str, key: &str| -> Result<Option<String>> {
+                if let Some(name) = scalar(property) {
+                    return attribute_ref(name).map(Some);
+                }
+                // The exporter omits the measured empty reference. Retain it
+                // only when the stored form actually carried that sentinel.
+                Ok(defaults
+                    .empty_report_references
+                    .contains(key)
+                    .then(empty_report_reference))
+            };
+            for (tag, key) in [
+                ("ReportResult", FormRootPropertyBagSchema::REPORT_RESULT_KEY),
+                (
+                    "DetailsData",
+                    FormRootPropertyBagSchema::REPORT_DETAILS_DATA_KEY,
+                ),
+            ] {
+                if let Some(value) = report_value(tag, key)? {
+                    bag.push((key, value));
+                }
             }
             if let Some(value) = enumerated(
                 "ReportFormType",
@@ -3535,8 +3566,11 @@ fn native_root_property_bag(
             )? {
                 bag.push(("7", value));
             }
-            if let Some(name) = scalar("VariantAppearance") {
-                bag.push(("20", attribute_ref(name)?));
+            if let Some(value) = report_value(
+                "VariantAppearance",
+                FormRootVariantAppearanceSchema::PROPERTY_BAG_KEY,
+            )? {
+                bag.push((FormRootVariantAppearanceSchema::PROPERTY_BAG_KEY, value));
             }
             if let Some(value) = enumerated(
                 "AutoShowState",
@@ -16515,9 +16549,6 @@ fn replace_form_report_attribute_ref(
     else {
         return Ok(());
     };
-    if !is_form_property_bag_enum_value(&layout[range.clone()], FORM_REPORT_ATTRIBUTE_REF_UUID) {
-        return Ok(());
-    }
     anyhow::ensure!(
         is_complete_measured_report_ref(&layout[range.clone()]),
         StoredFormRootAdmissionError(
@@ -17078,33 +17109,40 @@ fn is_complete_measured_root_enum(value: &str, uuid: &str, variants: &[(&str, &s
     *stored_uuid == uuid && variants.iter().any(|(_, measured)| code == measured)
 }
 
-fn is_complete_measured_report_ref(value: &str) -> bool {
-    let Some(fields) = complete_root_value_fields(value) else {
-        return false;
-    };
+/// A complete stored report reference is either the native empty sentinel
+/// (`{0,""}`) or one canonical attribute identifier (`{1,{id},""}`).
+/// An outer `None` is unmeasured; `Some(None)` is the measured empty value.
+fn measured_report_ref(value: &str) -> Option<Option<u64>> {
+    let fields = complete_root_value_fields(value)?;
     let [r##""#""##, uuid, payload] = fields.as_slice() else {
-        return false;
+        return None;
     };
     if *uuid != FORM_REPORT_ATTRIBUTE_REF_UUID {
-        return false;
+        return None;
     }
-    let Some(payload) = complete_root_value_fields(payload) else {
-        return false;
-    };
-    let ["1", ids, r#""""#] = payload.as_slice() else {
-        return false;
-    };
-    let Some(ids) = complete_root_value_fields(ids) else {
-        return false;
-    };
-    matches!(ids.as_slice(), [id] if canonical_root_id(id).is_some())
+    let payload = complete_root_value_fields(payload)?;
+    match payload.as_slice() {
+        ["0", r#""""#] => Some(None),
+        ["1", ids, r#""""#] => {
+            let ids = complete_root_value_fields(ids)?;
+            let [id] = ids.as_slice() else {
+                return None;
+            };
+            canonical_root_id(id).map(Some)
+        }
+        _ => None,
+    }
+}
+
+fn is_complete_measured_report_ref(value: &str) -> bool {
+    measured_report_ref(value).is_some()
 }
 
 /// Source-visible values are rebuilt from XML. Before that can happen the
 /// complete stored representation must be one the writer accounts for;
 /// an optional exporter that omits an unknown value is not admission.
 fn is_measured_stored_root_value(key: &str, value: &str) -> bool {
-    use ibcmd_form_schema::{FormRootPropertyBagSchema as Bag, FormRootVariantAppearanceSchema};
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
     match key {
         Bag::CATALOG_USE_FOR_FOLDERS_KEY => is_form_use_for_folders_and_items_value(value),
         FormRootItemReferenceSchema::GROUP_LIST_KEY
@@ -27325,6 +27363,110 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_report_patch_preserves_empty_references_and_allows_explicit_replacement()
+    -> anyhow::Result<()> {
+        let empty = format!(
+            r##"{{"#",{},{{0,""}}}}"##,
+            super::FORM_REPORT_ATTRIBUTE_REF_UUID
+        );
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let source = format!(
+                "{head}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>\
+                 <DetailsData>19</DetailsData><VariantAppearance>27</VariantAppearance>\
+                 <AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>\
+                 <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            for (key, tag, id) in [
+                ("5", "ReportResult", "13"),
+                ("6", "DetailsData", "19"),
+                ("20", "VariantAppearance", "27"),
+            ] {
+                let stored = with_test_root_bag_value(&body, key, &empty)?;
+                let omitted = source.replace(&format!("<{tag}>{id}</{tag}>"), "");
+                let value = |blob: &[u8]| -> anyhow::Result<String> {
+                    let parsed = super::parse_form_body_blob(blob)?;
+                    let fields = super::scan_braced_fields(&parsed.layout, 0)?;
+                    let range =
+                        super::form_root_property_bag_value_range(&parsed.layout, &fields, key)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("missing report root reference {key}")
+                            })?;
+                    // Native packing adds line breaks between tuple members;
+                    // these references contain no source text or line breaks.
+                    Ok(parsed.layout[range].trim().replace("\r\n", ""))
+                };
+                let patched = super::pack_native_form_body_blob_for_patch(
+                    omitted.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )?;
+                assert_eq!(value(&patched.blob)?, empty, "omitted {tag} on {dialect}");
+                let replaced = super::pack_native_form_body_blob_for_patch(
+                    source.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )?;
+                assert_eq!(
+                    value(&replaced.blob)?,
+                    format!(
+                        r##"{{"#",{},{{1,{{{id}}},""}}}}"##,
+                        super::FORM_REPORT_ATTRIBUTE_REF_UUID
+                    ),
+                    "explicit {tag} on {dialect}"
+                );
+                for malformed in [
+                    format!(
+                        r##"{{"#",{},{{0,"unknown"}}}}"##,
+                        super::FORM_REPORT_ATTRIBUTE_REF_UUID
+                    ),
+                    format!(
+                        r##"{{"#",{},{{0,"",0}}}}"##,
+                        super::FORM_REPORT_ATTRIBUTE_REF_UUID
+                    ),
+                    format!(
+                        r##"{{"#",{},{{0,""}},0}}"##,
+                        super::FORM_REPORT_ATTRIBUTE_REF_UUID
+                    ),
+                    format!(
+                        r##"{{"#",{},{{0,""}}}}"##,
+                        super::FORM_REPORT_FORM_TYPE_UUID
+                    ),
+                ] {
+                    let corrupted = with_test_root_bag_value(&body, key, &malformed)?;
+                    let Err(error) = super::pack_native_form_body_blob_for_patch(
+                        source.as_bytes(),
+                        None,
+                        None,
+                        None,
+                        Some(&corrupted),
+                    ) else {
+                        anyhow::bail!("accepted malformed empty {tag} on {dialect}");
+                    };
+                    assert!(
+                        error
+                            .downcast_ref::<super::StoredFormRootAdmissionError>()
+                            .is_some()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_legacy_layout_is_distinct_from_malformed_known_root() -> anyhow::Result<()> {
         for fragment in ["{38,0}", "{42,0}", "{59,0}"] {
             assert!(super::RootPatchDefaults::read_known_layout(fragment)?.is_none());
@@ -27451,34 +27593,67 @@ mod tests {
             Default::default(),
         )?;
         let container = super::FormBodyContainer::parse(&body)?;
-        let mut report_layout = body[container.layout_range].replacen("{50,", "{59,", 1);
+        let report_layout = body[container.layout_range].replacen("{50,", "{59,", 1);
         let attrs = super::parse_form_xml_body_properties(format!("{FORM_XML_HEAD}<Attributes><Attribute name=\"Result\" id=\"14\"/></Attributes></Form>").as_bytes())?.attributes;
-        let fields = super::scan_braced_fields(&report_layout, 0)?;
-        let range =
-            super::form_root_property_bag_value_range(&report_layout, &fields, "5").unwrap();
-        report_layout.replace_range(
-            range,
-            &format!(
-                r##"{{"#",{},{{1,{{13}},"unknown"}}}}"##,
-                super::FORM_REPORT_ATTRIBUTE_REF_UUID
-            ),
-        );
-        let saved = report_layout.clone();
-        let Err(error) = super::replace_form_report_attribute_ref(
-            &mut report_layout,
+        let set_report_ref = |layout: &str, value: &str| -> anyhow::Result<String> {
+            let fields = super::scan_braced_fields(layout, 0)?;
+            let range = super::form_root_property_bag_value_range(layout, &fields, "5").unwrap();
+            let mut changed = layout.to_owned();
+            changed.replace_range(range, value);
+            Ok(changed)
+        };
+        let mut empty = set_report_ref(&report_layout, &super::empty_report_reference())?;
+        super::replace_form_report_attribute_ref(
+            &mut empty,
             "5",
             "ReportResult",
             "Result",
             &attrs,
-        ) else {
-            anyhow::bail!("legacy fragment rewrote an unmeasured report reference");
-        };
-        assert!(
-            error
-                .downcast_ref::<super::StoredFormRootAdmissionError>()
-                .is_some()
-        );
-        assert_eq!(report_layout, saved);
+        )?;
+        assert!(empty.contains(&format!(
+            r##"{{"#",{},{{1,{{14}},""}}}}"##,
+            super::FORM_REPORT_ATTRIBUTE_REF_UUID
+        )));
+        for malformed in [
+            format!(
+                r##"{{"#",{},{{1,{{13}},"unknown"}}}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            ),
+            format!(
+                r##"{{"#",{},{{0,"unknown"}}}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            ),
+            format!(
+                r##"{{"#",{},{{0,"",0}}}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            ),
+            format!(
+                r##"{{"#",{},{{0,""}},0}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            ),
+            format!(
+                r##"{{"#",{},{{0,""}}}}"##,
+                super::FORM_REPORT_FORM_TYPE_UUID
+            ),
+        ] {
+            let mut broken = set_report_ref(&report_layout, &malformed)?;
+            let saved = broken.clone();
+            let Err(error) = super::replace_form_report_attribute_ref(
+                &mut broken,
+                "5",
+                "ReportResult",
+                "Result",
+                &attrs,
+            ) else {
+                anyhow::bail!("legacy fragment accepted an unmeasured report reference");
+            };
+            assert!(
+                error
+                    .downcast_ref::<super::StoredFormRootAdmissionError>()
+                    .is_some()
+            );
+            assert_eq!(broken, saved);
+        }
         Ok(())
     }
 
