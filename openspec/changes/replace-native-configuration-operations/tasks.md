@@ -225,6 +225,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   External `config export --file` remains separate: the projected writer
   receipt and native sibling publication contract still need proof.
   [Evidence](evidence/standalone-external-import-out-20261207.md).
+- [x] 7al (#831). Serve standalone local CFE `config export --file` for
+  the measured self-contained root/Language/own CommonModule graph, with
+  pre-admitted source paths, strict manifest, complete writer receipt and
+  independent base-free graph validation on both dialects. Other CFE
+  families and borrowed/unresolved main context remain separate.
+  [Evidence](evidence/standalone-cfe-export-831-20261207.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
