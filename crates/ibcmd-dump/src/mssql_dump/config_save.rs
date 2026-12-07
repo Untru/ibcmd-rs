@@ -1910,6 +1910,28 @@ pub fn write_rows_cfe_with_policy(
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     custody: &mut dyn BootstrapPublicationCustody,
 ) -> Result<(RowsCf, Option<String>)> {
+    write_verified_package_with_policy(rows, output, check, custody, true)
+}
+
+/// Publish complete independently verified ordinary CF rows with Source
+/// accounting and the same exclusive output custody used for a saved CFE.
+#[doc(hidden)]
+pub fn write_rows_cf_guarded_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<(RowsCf, Option<String>)> {
+    write_verified_package_with_policy(rows, output, check, custody, false)
+}
+
+fn write_verified_package_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+    extension: bool,
+) -> Result<(RowsCf, Option<String>)> {
     let policy = SourceOperationPolicy::Source;
     let (patch, storage_word, elements, packed_bytes) =
         prepare_rows_container(rows, policy, check)?;
@@ -1917,8 +1939,12 @@ pub fn write_rows_cfe_with_policy(
         Revision::Format15,
         storage_word,
         StorageProfileId::parse(STORAGE_PROFILE)?,
-    )
-    .with_extension();
+    );
+    let profile = if extension {
+        profile.with_extension()
+    } else {
+        profile
+    };
     let report = publish_bootstrap_patch_new_guarded_with_policy(
         patch,
         profile,

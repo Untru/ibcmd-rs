@@ -76,6 +76,83 @@ fn plans_case_a2_like_the_platform_did() {
 }
 
 #[test]
+fn column_copies_expose_sources_defaults_and_folder_predicates() {
+    use super::plan::value::{ColumnValue, FolderCondition, FolderMarker, NativeDefault};
+    let plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
+    let table = &plan.objects[0].tables[0];
+    let value = |name: &str| {
+        &table.copy_values[table
+            .insert_columns
+            .iter()
+            .position(|column| column == name)
+            .unwrap()]
+    };
+    assert_eq!(
+        value("_IDRRef"),
+        &ColumnValue::Source {
+            table: "_Reference20".into(),
+            column: "_IDRRef".into()
+        }
+    );
+    assert_eq!(
+        value("_Fld11034"),
+        &ColumnValue::Default {
+            value: NativeDefault::EmptyString,
+            column_type: SqlType::NVarChar(50),
+            when: Some(FolderCondition {
+                table: "_Reference20".into(),
+                marker: FolderMarker::Item
+            }),
+        }
+    );
+    let sources: Vec<_> = plan.objects[0]
+        .tables
+        .iter()
+        .map(|table| table.table.name.as_str())
+        .collect();
+    assert_eq!(
+        table
+            .copy_values
+            .iter()
+            .map(|value| value.mssql(&sources).unwrap())
+            .collect::<Vec<_>>(),
+        table.insert_values
+    );
+}
+
+#[test]
+fn alter_defaults_and_predicates_have_the_same_typed_source() {
+    use super::plan::{
+        Method,
+        value::{ColumnValue, FolderCondition, FolderMarker, NativeDefault},
+    };
+    let mut settings = options();
+    settings.method = Method::AlterAdd;
+    let plan = plan(&inputs(OLD_ROW, NEW_ROW), &settings).unwrap();
+    let added = &plan.objects[0].alter[0];
+    assert_eq!(
+        added.value_model,
+        ColumnValue::Default {
+            value: NativeDefault::EmptyString,
+            column_type: SqlType::NVarChar(50),
+            when: None
+        }
+    );
+    assert_eq!(
+        added.predicate,
+        Some(FolderCondition {
+            table: "_Reference20".into(),
+            marker: FolderMarker::Item
+        })
+    );
+    assert_eq!(
+        added.value,
+        added.value_model.mssql(&["_Reference20"]).unwrap()
+    );
+    assert_eq!(added.marker.as_deref(), Some(FolderMarker::Item.mssql()));
+}
+
+#[test]
 fn the_statements_are_the_platforms_for_the_object() {
     let plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
     let statements = plan.statements();
@@ -231,6 +308,10 @@ fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
         },
         insert_columns: vec!["_PDInitialized".to_owned()],
         insert_values: vec!["T4._PDInitialized".to_owned()],
+        copy_values: vec![super::plan::value::ColumnValue::Source {
+            table: "_RefSInf100".into(),
+            column: "_PDInitialized".into(),
+        }],
         create: false,
     });
 

@@ -319,7 +319,10 @@ pub(super) fn build(
         allocate_shared_fields(&item.uuid, &mut running, &common)?;
         for section in &item.members.sections {
             running.allocate(&section.uuid, "VT")?;
-            running.allocate(&section.uuid, "LineNo")?;
+            running.allocate(
+                &section.uuid,
+                ibcmd_restructure::names::LINE_NUMBER_FIELD_KIND,
+            )?;
             for attribute in &section.attributes {
                 running.allocate(&attribute.uuid, "Fld")?;
             }

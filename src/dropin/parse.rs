@@ -699,6 +699,13 @@ pub struct FileExportRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutRequest {
+    pub common: Common,
+    pub source: PathBuf,
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportAllExtensionsRequest {
     pub common: Common,
     pub threads: Option<usize>,
@@ -898,6 +905,7 @@ pub enum Invocation {
     ImportAllExtensions(ImportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
+    ImportOut(ImportOutRequest),
     ImportFiles(ImportFilesRequest),
     Apply(ApplyRequest),
     Save(SaveRequest),
@@ -1130,6 +1138,72 @@ fn parse_file_export(scan: &Scan) -> Result<Invocation, Refusal> {
     }))
 }
 
+fn parse_import_out(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = &scan.error {
+        return Err(error.clone());
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_owned()));
+        }
+    }
+    if [Opt::Dbms, Opt::DbServer, Opt::DbName, Opt::Extension]
+        .iter()
+        .any(|opt| scan.has(*opt))
+    {
+        return Err(Refusal::UnsupportedOption {
+            option: scan.spelled(Opt::Out).unwrap_or("--out").into(),
+            command: scan.command(),
+        });
+    }
+    for (opt, spelled, _) in &scan.options {
+        if !matches!(
+            opt,
+            Opt::Out
+                | Opt::DbPath
+                | Opt::Data
+                | Opt::Temp
+                | Opt::Platform
+                | Opt::SourceVersion
+                | Opt::Report
+                | Opt::Verify
+                | Opt::BaseFree
+                | Opt::SourceFormat
+        ) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.clone(),
+                command: scan.command(),
+            });
+        }
+    }
+    let (format, _) = parse_import_source_format(scan)?;
+    if format != ImportSourceFormat::Xml {
+        return Err(Refusal::UnsupportedOption {
+            option: "--source-format=edt".into(),
+            command: scan.command(),
+        });
+    }
+    let common = common(scan)?;
+    let output = scan
+        .value(Opt::Out)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| Refusal::MissingValue("out".into()))?;
+    let source = match scan.arguments.as_slice() {
+        [] => {
+            return Err(Refusal::MissingValue(
+                "путь к каталогу файлов конфигурации".into(),
+            ));
+        }
+        [path] => PathBuf::from(path),
+        [_, extra, ..] => return Err(Refusal::Parse(extra.to_string_lossy().into_owned())),
+    };
+    Ok(Invocation::ImportOut(ImportOutRequest {
+        common,
+        source,
+        output: PathBuf::from(output),
+    }))
+}
+
 fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
@@ -1347,6 +1421,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Export && scan.has(Opt::File) {
         return parse_file_export(&scan);
+    }
+    if node.kind == NodeKind::Import && scan.has(Opt::Out) {
+        return parse_import_out(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)

@@ -2,6 +2,7 @@
 
 mod initial;
 mod repair;
+mod structural;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -10,7 +11,9 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use serde::Serialize;
 
-use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
+use crate::portable::{
+    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first,
+};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
     ConfigurationSnapshot, PortableConfigurationState, StageIdentity, StoredRow, StoredTimestamp,
@@ -28,6 +31,7 @@ pub struct FileApplyReport {
     pub params_rows: usize,
     pub files_rows: usize,
     pub created_tables: usize,
+    pub restructured_tables: usize,
     pub backup: Option<PathBuf>,
     pub preserved_platform_state: Vec<String>,
     pub warnings: Vec<String>,
@@ -44,6 +48,7 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
         params_rows: snapshot.params.len(),
         files_rows: snapshot.files.len(),
         created_tables: 0,
+        restructured_tables: 0,
         backup: None,
         preserved_platform_state: Vec::new(),
         warnings: Vec::new(),
@@ -59,6 +64,17 @@ pub fn apply_with_expected_stage(
     path: &Path,
     profile: Option<BootstrapProfile>,
     expected_stage: Option<StageIdentity>,
+) -> Result<FileApplyReport> {
+    apply_with_structural_build(path, profile, expected_stage, None)
+}
+
+/// Preserve the explicit build's measured existing structural policy. An
+/// unnamed build can still use first, module-only and empty-stage routes.
+pub fn apply_with_structural_build(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+    expected_stage: Option<StageIdentity>,
+    structural_build: Option<ExistingStructuralBuild>,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
     let raw = file::read_physical(&mut session)?;
@@ -87,7 +103,8 @@ pub fn apply_with_expected_stage(
     let plan = if state.is_first_application() {
         plan_first(&source.configuration, &options, &now)?
     } else {
-        let context = read_change_context(&mut session, &source, profile)?;
+        let context =
+            read_change_context_with_build(&mut session, &source, profile, structural_build)?;
         plan_change(&source.configuration, &context, &now)?
     };
     if let Some(mobile) = pending_mobile {
@@ -110,6 +127,16 @@ pub fn read_change_context(
     source: &FileSnapshot,
     profile: BootstrapProfile,
 ) -> Result<ChangeContext> {
+    read_change_context_with_build(session, source, profile, None)
+}
+
+/// Bind an explicitly identified target build to the held physical source.
+pub fn read_change_context_with_build(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    profile: BootstrapProfile,
+    structural_build: Option<ExistingStructuralBuild>,
+) -> Result<ChangeContext> {
     source.require_current(session)?;
     // Existing active/pending extension publication is a separate transition.
     initial::require_environment(session, &source.configuration)?;
@@ -128,12 +155,18 @@ pub fn read_change_context(
             work |= !session.rows(name)?.is_empty();
         }
     }
-    ChangeContext::verified(
+    let context = ChangeContext::verified(
         &source.configuration,
         source.source_identity().to_owned(),
         profile,
         work,
-    )
+    )?
+    .with_structural_build(structural_build);
+    if crate::portable::has_descriptor_changes(&source.configuration)? {
+        Ok(context.with_structural_facts(structural::facts(session, source)?))
+    } else {
+        Ok(context)
+    }
 }
 
 /// The backend consumes a shared semantic plan; it does not manufacture schema
@@ -183,6 +216,11 @@ pub fn apply_plan(
             tables::initial_records(definition, plan.initial_rows_for(&definition.name))
         })
         .collect::<Result<Vec<_>>>()?;
+    let rewritten = if plan.structural_plan().is_some() {
+        Some(structural::prepare(&mut session, source, plan)?)
+    } else {
+        None
+    };
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -229,9 +267,16 @@ pub fn apply_plan(
         );
         mutations.push(Mutation::Define { definition, rows });
     }
+    if let Some(rewritten) = &rewritten {
+        mutations.push(Mutation::Define {
+            definition: &rewritten.definition,
+            rows: &rewritten.rows,
+        });
+    }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len();
+    result.restructured_tables = usize::from(rewritten.is_some());
     result.warnings = plan.warnings().to_vec();
     result.preserved_platform_state = plan
         .preserved_platform_state()

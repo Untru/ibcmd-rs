@@ -12,6 +12,7 @@ pub const COMMON_COMMAND_KIND: &str = "CommonCommand";
 pub const COMMAND_KIND: &str = "Command";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
+pub const ROLE_KIND: &str = "Role";
 pub const REPORT_KIND: &str = "Report";
 pub const DATA_PROCESSOR_KIND: &str = "DataProcessor";
 pub const TASK_KIND: &str = "Task";

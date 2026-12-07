@@ -53,8 +53,11 @@ use crate::sql::SqlExec;
 mod defined_types;
 mod form;
 mod project;
+mod standalone;
 #[doc(hidden)]
 pub use defined_types::{BaseDefinedType, read_base_defined_type};
+#[doc(hidden)]
+pub use standalone::standalone_local_cfe_paths;
 #[doc(hidden)]
 pub mod properties;
 pub(super) mod root;
