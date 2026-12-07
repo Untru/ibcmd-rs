@@ -311,6 +311,16 @@ fn an_entry_of_the_properties_row_goes_where_a_last_inserted_key_goes() {
 
 const CRLF: &str = "\r\n";
 
+#[test]
+fn xdto_cache_terminates_a_full_final_base64_line() {
+    // The UTF-8 BOM and the 45 XML bytes encode to one full 64-character line.
+    let xml = format!("<model>{}</model>", "a".repeat(30));
+    let model = XdtoModel::from_xml(xml);
+    let row = model.render();
+    assert!(row.ends_with(b"\r\r\n}\r\n}\r\n}"));
+    assert_eq!(XdtoModel::parse(&row).unwrap(), model);
+}
+
 fn model() -> XdtoModel {
     let lines = [
         "<model>",
