@@ -277,6 +277,23 @@ pub(super) fn descriptor_graph(
     ))
 }
 
+/// Root-declared CommonForms are independent objects rather than forms of
+/// another metadata object. The caller has already validated the complete
+/// ordinary descriptor graph, so these are proven owner-free identities.
+pub(super) fn declared_common_form_ids(
+    rows: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    let root_id = parse_root_plain(&inflate_complete_row(
+        rows.get(service::ROOT).context("no effective root row")?,
+    )?)?
+    .configuration_uuid;
+    let configuration = descriptor(rows, &root_id)?;
+    Ok(root::top_level_objects(&configuration)?
+        .into_iter()
+        .filter_map(|(kind, id)| (kind == "CommonForm").then_some(id))
+        .collect())
+}
+
 /// The immutable captured effective generation and its validated graph.
 pub struct CheckedRows {
     pub source_version: InfobaseConfigSourceVersion,
@@ -386,6 +403,73 @@ impl CheckedRows {
         .context("Нарушена целостность структуры конфигурации")?;
         Ok(())
     }
+}
+
+/// The generic source audit probes every non-dotted Config name as a possible
+/// metadata object. The three ordinary service rows validated by
+/// `checked_settled` are deliberately not XML/asset descriptors. Admit their
+/// exact, fully accounted diagnostic set while retaining every other strict
+/// asset failure. Callers must independently validate the complete inventory,
+/// root references, version and versions framing/semantics before using this
+/// source-only gate; an unvalidated generic export cannot use it.
+const SERVICE_METADATA_MISS: &str = "source_asset.discovery.metadata_decode_miss.object_code";
+
+fn service_miss(name: &str) -> super::SourceAssetCompletenessEntry {
+    super::source_asset_audit_entry(
+        "Config",
+        name,
+        None,
+        SERVICE_METADATA_MISS.to_owned(),
+        "source_asset_candidate_missing",
+    )
+}
+
+pub(super) fn verify_main_source_assets(
+    report: &super::SourceAssetCompletenessReport,
+) -> Result<()> {
+    let Err(strict_failure) = report.ensure_complete(true) else {
+        return Ok(());
+    };
+    let expected_misses = BTreeSet::from([service::ROOT, service::VERSION, service::VERSIONS])
+        .into_iter()
+        .map(service_miss)
+        .collect::<Vec<_>>();
+    let count = expected_misses.len();
+    if report.scope == super::SourceAssetCompletenessScope::Full
+        && !report.candidate_set_complete
+        && report.status == super::SourceAssetCompletenessStatus::Unknown
+        && report.opaque == 0
+        && report.opaque_property_count == 0
+        && report.missing == count
+        && report.emitted.checked_add(report.missing) == Some(report.expected)
+        && report.reasons == BTreeMap::from([(SERVICE_METADATA_MISS.to_owned(), count)])
+        && report.affected_assets == expected_misses
+    {
+        return Ok(());
+    }
+    Err(strict_failure).context("active main source asset check")
+}
+
+/// Protected, complete ordinary source publication cannot use a research-only
+/// override to supply other bytes, alter rendering, or emit extra artifacts.
+pub(super) fn require_verified_source_environment() -> Result<()> {
+    for variable in [
+        "IBCMD_RS_LEGACY_EXPORT",
+        "IBCMD_RS_MODEL_EXPORT",
+        "IBCMD_RS_MODEL_EXPORT_SHADOW",
+        "IBCMD_RS_XML_2_21_FORM_PASS",
+        "IBCMD_RS_ROW_OVERRIDE_DIR",
+        "IBCMD_RS_FORM_BODY_OVERRIDE_DIR",
+        "IBCMD_RS_EXTENSION_MODE",
+        "IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT",
+        "IBCMD_RS_PROFILE_INDEXES_ONLY",
+    ] {
+        ensure!(
+            std::env::var_os(variable).is_none(),
+            "verified source export cannot use the research override {variable}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

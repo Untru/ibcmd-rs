@@ -1984,6 +1984,13 @@ impl StorageImageSourceExportReport {
     /// A written module does not prove the form itself was convertible.
     #[doc(hidden)]
     pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
+        self.complete_source_paths_checked(false)
+    }
+
+    fn complete_source_paths_checked(
+        &self,
+        validated_cf_services: bool,
+    ) -> Result<&BTreeSet<PathBuf>> {
         anyhow::ensure!(
             self.storage.failed == 0
                 && self.storage.opaque == 0
@@ -2002,7 +2009,11 @@ impl StorageImageSourceExportReport {
             "extension metadata receipt is scoped, not full"
         );
         receipt.metadata.ensure_complete(true)?;
-        receipt.assets.ensure_complete(true)?;
+        if validated_cf_services {
+            config_check::verify_main_source_assets(&receipt.assets)?;
+        } else {
+            receipt.assets.ensure_complete(true)?;
+        }
         anyhow::ensure!(
             self.files_written == receipt.paths.len()
                 && self
@@ -3588,6 +3599,7 @@ pub fn export_storage_image_to_source(
         source_version,
         None,
         true,
+        None,
     )
 }
 
@@ -3615,6 +3627,68 @@ pub fn export_packed_cf_archive_to_source(
     )
 }
 
+/// Complete, self-contained ordinary CF source publication. Validate the
+/// actual archive inventory and root/descriptor graph before recognizing the
+/// three non-source service rows. The caller renders into a private payload
+/// and publishes only the returned complete path receipt.
+#[doc(hidden)]
+pub fn export_verified_cf_archive_to_source(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<(StorageImageSourceExportReport, BTreeSet<PathBuf>)> {
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    config_check::require_verified_source_environment()?;
+    let (_, source_profile, entries) = archive.into_parts();
+    let mut rows = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    let mut order = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (name, payload) = entry.into_parts();
+        anyhow::ensure!(
+            folded.insert(name.to_lowercase()),
+            "ambiguous CF entry {name}"
+        );
+        order.push(name.clone());
+        anyhow::ensure!(rows.insert(name, payload).is_none(), "duplicate CF entry");
+    }
+    let names = rows.keys().cloned().collect();
+    config_dump_info::validate_cf_inventory(
+        rows.get(service::VERSIONS)
+            .context("CF has no versions inventory")?,
+        &names,
+    )?;
+    let (_, descriptors) = config_check::descriptor_graph(&rows)?;
+    anyhow::ensure!(
+        rows.keys()
+            .filter(|name| uuid::Uuid::parse_str(name).is_ok())
+            .all(|name| descriptors.contains(name)),
+        "ordinary CF contains an unreferenced standalone descriptor row"
+    );
+    let common_forms = config_check::declared_common_form_ids(&rows)?;
+    let entries = order
+        .into_iter()
+        .map(|name| {
+            let payload = rows
+                .remove(&name)
+                .context("verified CF entry disappeared")?;
+            Ok((name, payload))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let report = export_packed_entries_to_source_with_receipt(
+        source_profile.as_str(),
+        entries,
+        output_dir,
+        false,
+        source_version,
+        None,
+        Some(&common_forms),
+    )?;
+    let paths = report.complete_source_paths_checked(true)?.clone();
+    Ok((report, paths))
+}
+
 /// References into a configuration that is not part of the exported
 /// storage: an external data processor/report names configuration objects
 /// and types through its `copyinfo` (`crate::external`). Merged into the
@@ -3640,6 +3714,26 @@ pub fn export_packed_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
+) -> Result<StorageImageSourceExportReport> {
+    export_packed_entries_to_source_with_receipt(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        foreign,
+        None,
+    )
+}
+
+fn export_packed_entries_to_source_with_receipt(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    foreign: Option<&ForeignReferences>,
+    verified_common_forms: Option<&BTreeSet<String>>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -3672,6 +3766,7 @@ pub fn export_packed_entries_to_source(
         source_version,
         foreign,
         true,
+        verified_common_forms,
     )
 }
 
@@ -3689,6 +3784,7 @@ fn export_direct_storage_rows_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
+    verified_common_forms: Option<&BTreeSet<String>>,
 ) -> Result<StorageImageSourceExportReport> {
     prepare_output_dir(output_dir, overwrite)?;
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
@@ -3724,6 +3820,7 @@ fn export_direct_storage_rows_to_source(
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
         foreign,
+        verified_common_forms,
     )?;
     let successful = dumped
         .rows
@@ -3746,6 +3843,25 @@ fn export_direct_storage_rows_to_source(
                 record.part_count,
                 record.packed_bytes,
                 message.clone(),
+            ));
+            continue;
+        }
+        // Only the verified ordinary CF path has independently proved these
+        // complete non-source service rows. An invalid or unknown row keeps
+        // the normal writer's opaque/refusal classification.
+        use ibcmd_restructure::service_cache::configuration_rows as service;
+        if verified_common_forms.is_some()
+            && matches!(
+                record.logical_name.as_str(),
+                service::ROOT | service::VERSION | service::VERSIONS
+            )
+        {
+            entries.push(StorageExportEntryReport::supported_packed(
+                record.logical_name.clone(),
+                record.logical_key.clone(),
+                record.part_count,
+                record.packed_bytes,
+                Vec::new(),
             ));
             continue;
         }
@@ -3950,6 +4066,7 @@ fn dump_table_rows_eager(
         false,
         false,
         inventory_plan.config_dump_info_eligible(),
+        None,
         None,
     )
 }
@@ -4161,6 +4278,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         None,
+        None,
     )
 }
 
@@ -4186,6 +4304,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         true,
         false,
         None,
+        None,
     )
 }
 
@@ -4205,6 +4324,7 @@ fn dump_table_rows_with_options_mode(
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
     foreign: Option<&ForeignReferences>,
+    verified_common_forms: Option<&BTreeSet<String>>,
 ) -> Result<DumpedTable> {
     let table_dir = output_dir.join(table);
     if write_binary_rows {
@@ -4600,7 +4720,7 @@ fn dump_table_rows_with_options_mode(
         &subsystem_refs,
     );
     let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(metadata_texts);
+        build_form_owner_resolution_diagnostics_from_texts(metadata_texts, verified_common_forms);
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
@@ -4749,7 +4869,8 @@ fn dump_table_rows_with_options_mode(
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
-    let capture_source_receipt = generate_config_dump_info && extension::active().is_some();
+    let capture_source_receipt = generate_config_dump_info
+        && (verified_common_forms.is_some() || extension::active().is_some());
     let output = OutputWriter::inline().with_existing_folder(output_dir);
     let output = if capture_source_receipt {
         output.recording_written()
@@ -6134,7 +6255,7 @@ fn dump_table_rows_streamed(
     );
     let detail_started = PartClock::start();
     let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(source_asset_metadata_texts);
+        build_form_owner_resolution_diagnostics_from_texts(source_asset_metadata_texts, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",

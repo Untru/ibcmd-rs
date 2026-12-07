@@ -44,6 +44,7 @@ mod extension_query;
 pub(crate) mod extension_save;
 mod extension_update;
 mod file_apply;
+mod file_export;
 mod first_profile;
 mod generation_id;
 pub mod help;
@@ -138,6 +139,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
+        Ok(Invocation::ExportFile(request)) => file_export::run(request),
         Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
         Ok(Invocation::ImportAllExtensions(request)) => extension_bundle_import::run_all(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),

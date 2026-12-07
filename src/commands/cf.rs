@@ -90,7 +90,7 @@ fn limits_for_len(input_bytes: usize) -> Result<ResourceLimits, String> {
     ))
 }
 
-fn memory_budget_override() -> Result<u64, String> {
+pub(crate) fn memory_budget_override() -> Result<u64, String> {
     match std::env::var(MEMORY_BUDGET_ENV) {
         Err(std::env::VarError::NotPresent) => Ok(0),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!(
