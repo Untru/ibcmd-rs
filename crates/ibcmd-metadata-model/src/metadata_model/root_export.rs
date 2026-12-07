@@ -458,9 +458,16 @@ fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result
         })
 }
 
-/// `80324` -> `Version8_3_24`.
+/// Legacy `Version8_1` compatibility code stored in Configuration field 26
+/// (measured on native 8.3.27.2214 and 8.5.1.1529).
+const VERSION_8_1_PACKED: u32 = 1;
+
+/// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
+    if value == VERSION_8_1_PACKED {
+        return "Version8_1".to_string();
+    }
     format!(
         "Version{}_{}_{}",
         value / 10000,
@@ -474,7 +481,7 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
     value
         .parse::<u32>()
         .ok()
-        .filter(|value| *value >= 80000)
+        .filter(|value| *value == VERSION_8_1_PACKED || *value >= 80000)
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
@@ -601,8 +608,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
     let staged = compat_43 > compat_26
-        && shape == ConfigurationShape::V68
-        && own_shape == ConfigurationShape::V68;
+        && shape == own_shape
+        && matches!(shape, ConfigurationShape::V68 | ConfigurationShape::V76);
     if compat_26 != compat_43 && !staged {
         bail!(
             "Configuration fields 26 and 43 hold {compat_26} and {compat_43}; no corpus shows which one the platform prints"
@@ -1277,6 +1284,19 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // Legacy `Version8_1` stores `1` in field 26 while field 43 keeps the
+        // platform's extension compatibility mode.
+        let staged_v81 = text.replacen("80327", "1", 1);
+        assert_ne!(staged_v81, text);
+        let exported_v81 =
+            export_descriptor("Configuration", staged_v81.as_bytes(), &context).unwrap();
+        assert!(exported_v81.contains("<CompatibilityMode>Version8_1</CompatibilityMode>"));
+        assert!(exported_v81.contains(
+            "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
+        ));
+        let service_v81 =
+            configuration_service_facts(&parse_row(staged_v81.as_bytes()).unwrap()).unwrap();
+        assert_eq!(service_v81.compatibility, 1);
         let tree = parse_row(&row).unwrap();
         let service = configuration_service_facts(&tree).unwrap();
         assert_eq!(service.uuid, "11111111-1111-1111-1111-111111111111");

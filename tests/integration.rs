@@ -76,6 +76,7 @@ mod form_events;
 mod home_page_work_area;
 mod import_files;
 mod interface_metadata;
+mod legacy_compat81_parity;
 // Its descriptor capability boundary is Unix-only.
 #[cfg(unix)]
 mod mcp_adapter;
