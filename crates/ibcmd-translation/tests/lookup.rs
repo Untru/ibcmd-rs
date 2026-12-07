@@ -244,12 +244,37 @@ fn folded_keys_keep_conflicting_alternatives() {
 }
 
 #[test]
+fn lstr_escapes_match_language_tool() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "src/CommonForms/Example/Form_ro.lstr",
+        include_str!("fixtures/langtool_escapes_ro.lstr"),
+    );
+    let projects = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut lookup = interface_lookup();
+    for (key, expected) in [
+        ("Item.Hint.Title", "aplicațieunde"),
+        ("Item.LineBreak.Title", "aplicație\nunde"),
+        ("Item.LiteralBackslash.Title", r"aplicație\unde"),
+        ("Item.UnicodeLike.Title", "aplicațieu021B"),
+    ] {
+        lookup.context = Some(("CommonForms/Example/Form", key));
+        let Outcome::Translated(entry) = resolve(&projects, &lookup) else {
+            panic!("missing fixture translation for {key}");
+        };
+        assert_eq!(entry.value, expected, "{key}");
+    }
+}
+
+#[test]
 fn malformed_and_unsupported_dictionaries_return_a_location() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(
         root,
-        "src/CommonModules/OrderLabels/Module_ro.lstr",
+        "src/CommonModules/OrderLabels/Module_ro.properties",
         "#Translations for: interface\nBad=\\u012X\n",
     );
     let error = DictionaryProject::read(root, "Main").err().unwrap();
