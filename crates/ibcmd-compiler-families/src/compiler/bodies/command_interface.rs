@@ -158,6 +158,12 @@ pub fn decode_command_interface(
     body_from_native(native)
 }
 
+pub fn validate_command_interface_body(blob: &[u8]) -> Result<(), CommandInterfaceCodecError> {
+    let native = inflate_and_parse(blob)?;
+    body_from_native(native)?;
+    Ok(())
+}
+
 fn body_from_native(
     native: NativeValue,
 ) -> Result<CommandInterfaceBody, CommandInterfaceCodecError> {

@@ -206,6 +206,61 @@ impl Synonyms {
         self.insert_object(property, object, pairs, collections, kind_of_class)
     }
 
+    /// Prepend initial section-7 (`Explanation`) entries whose owners (such as
+    /// top-level and nested subsystems) precede `CLASS_ORDER` in native
+    /// insertion order, combining them with any already populated root-owned
+    /// entries in one hash table.
+    pub(crate) fn prepend_initial_explanations(
+        &mut self,
+        leading: &[(String, Vec<(String, String)>)],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        if leading.is_empty() {
+            return Ok(());
+        }
+        let property = ibcmd_restructure::service_cache::subsystem_service_cache::SUBSYSTEM_EXPLANATION_PROPERTY;
+        let &(_, index) = PROPERTY_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == property)
+            .with_context(|| format!("facbfffe has no section for {property}"))?;
+        let section = self
+            .sections
+            .get(index)
+            .with_context(|| format!("facbfffe has no section {index}"))?;
+        let existing_keys: std::collections::BTreeSet<String> =
+            section.entries.iter().map(|(key, _)| key.clone()).collect();
+        let existing_insertion: Vec<String> = if existing_keys.is_empty() {
+            Vec::new()
+        } else {
+            insertion_order(&existing_keys, collections, kind_of_class)
+                .with_context(|| format!("facbfffe section {index}"))?
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut values: std::collections::BTreeMap<String, Brace> =
+            section.entries.iter().cloned().collect();
+        let mut insertion = Vec::with_capacity(leading.len() + existing_insertion.len());
+        let mut seen = existing_keys;
+        for (object, pairs) in leading {
+            if !seen.insert(object.clone()) {
+                bail!("facbfffe section {index} has {object} already");
+            }
+            let mut value = Self::value(pairs);
+            ibcmd_metadata_model::metadata_model::common::crlf_strings(&mut value);
+            values.insert(object.clone(), value);
+            insertion.push(object.clone());
+        }
+        insertion.extend(existing_insertion);
+        let order = iteration_order(insertion.iter().map(String::as_str))?;
+        self.sections[index].entries = order
+            .into_iter()
+            .map(|key| (key.to_owned(), values[key].clone()))
+            .collect();
+        Ok(())
+    }
+
     fn insert_object(
         &mut self,
         property: &str,
@@ -296,5 +351,60 @@ mod initial_tests {
                 .is_err()
         );
         assert_eq!(initial, before);
+    }
+
+    #[test]
+    fn prepend_initial_explanations_places_subsystems_before_class_order_and_normalizes_crlf() {
+        let catalog = "00000001-0000-4000-8000-000000000001";
+        let sub_top = "00000009-0000-4000-8000-000000000002";
+        let sub_child = "00000011-0000-4000-8000-000000000003";
+        let collections = vec![Collection {
+            class: crate::restructure::caches::root::CATALOG_CLASS.into(),
+            objects: vec![catalog.into()],
+        }];
+        let mut synonyms = Synonyms {
+            sections: vec![Section { entries: vec![] }; 8],
+        };
+        synonyms
+            .add_initial_object(
+                "Explanation",
+                catalog,
+                &[("en".into(), "Catalog exp".into())],
+                &collections,
+                &crate::restructure::caches::root::kind_of_class,
+            )
+            .unwrap();
+        synonyms
+            .prepend_initial_explanations(
+                &[
+                    (sub_top.into(), vec![("en".into(), "L1\nL2".into())]),
+                    (sub_child.into(), vec![("en".into(), "Child".into())]),
+                ],
+                &collections,
+                &crate::restructure::caches::root::kind_of_class,
+            )
+            .unwrap();
+        // All three collide in bucket 1: insertion order (sub_top, sub_child, catalog)
+        // produces reverse dump order (catalog, sub_child, sub_top).
+        let keys: Vec<&str> = synonyms.sections[7]
+            .entries
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(keys, vec![catalog, sub_child, sub_top]);
+        assert_eq!(
+            synonyms.sections[7].entries[2].1,
+            Synonyms::value(&[("en".into(), "L1\r\nL2".into())])
+        );
+        // Duplicate key is refused.
+        assert!(
+            synonyms
+                .prepend_initial_explanations(
+                    &[(sub_top.into(), vec![("en".into(), "Dup".into())])],
+                    &collections,
+                    &crate::restructure::caches::root::kind_of_class,
+                )
+                .is_err()
+        );
     }
 }

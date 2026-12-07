@@ -17,6 +17,7 @@ pub use ibcmd_schema::metadata_kind::{
     CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
     FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND, ROLE_KIND, StaticRegistryKind,
 };
+pub use ibcmd_schema::subsystem_service_cache;
 
 pub mod configuration_rows {
     /// Import's removal list; a first publication consumes its empty marker.

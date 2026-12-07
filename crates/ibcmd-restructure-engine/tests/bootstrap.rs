@@ -38,10 +38,14 @@ mod initial_constants;
 mod initial_enums;
 #[path = "../../../tests/common/initial_resources.rs"]
 mod initial_resources;
+#[path = "../../../tests/common/initial_subsystems.rs"]
+mod initial_subsystems;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
+#[path = "bootstrap/subsystems.rs"]
+mod subsystems;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -210,6 +214,7 @@ struct SourceAdditions {
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
+    subsystems: bool,
 }
 
 fn source_with_additions(
@@ -450,6 +455,17 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.subsystems {
+        initial_subsystems::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -482,6 +498,19 @@ fn source_with_additions(
         );
         staged_rows.insert(
             format!("{}.0", Uuid::from_u128(initial_commands::PICTURE_ID)),
+            deflate(
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    initial_commands::PNG_BASE64
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+    if additions.subsystems {
+        staged_rows.insert(
+            format!("{}.0", Uuid::from_u128(initial_subsystems::PICTURE_ID)),
             deflate(
                 format!(
                     "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
