@@ -30,5 +30,7 @@ assets or identities SHALL refuse rather than silently insert or omit rows.
 - **THEN** it SHALL refuse without publishing a changed infobase or reporting successful completion.
 
 Live SQL acceptance, other seed families, subsequent structural transitions
-and populated interruption repair remain independent work. Synthetic SQL
-tests are not a claim of live acceptance.
+and remaining interruption states are independent work. Bounded populated
+ordinary File Enumeration repair is specified separately by the portable
+config repair capability. Synthetic SQL tests are not a claim of live
+acceptance.

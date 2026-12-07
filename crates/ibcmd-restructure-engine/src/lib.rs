@@ -25,5 +25,5 @@ mod compiler {
     pub use ibcmd_compiler_families::compiler::families;
 }
 mod module_blob {
-    pub use ibcmd_1c_text::{decode_base64_mime_lenient as decode_base64_mime, encode_base64};
+    pub use ibcmd_1c_text::decode_base64_mime_lenient as decode_base64_mime;
 }

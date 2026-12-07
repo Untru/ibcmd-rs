@@ -104,6 +104,11 @@ def main() -> None:
             normalized_text(root / "crates/ibcmd-edt/vendor/morph1c" / relative),
             0o100644,
         ))
+    files.append((
+        f"{package_root}/third-party/zlib/LICENSE",
+        normalized_text(root / "crates/ibcmd-native-deflate/ZLIB-LICENSE"),
+        0o100644,
+    ))
 
     epoch = max(source_date_epoch(root), 315532800)
     stamp = datetime.datetime.fromtimestamp(epoch, datetime.UTC)
