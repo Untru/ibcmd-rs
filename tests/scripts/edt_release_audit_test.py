@@ -200,7 +200,8 @@ class MarkerBoundary(unittest.TestCase):
 
 def add_zlib_fixture(bom):
     bom["components"].extend([
-        {"name": "libz-sys", "version": "1.1.20", "bom-ref": "pkg:cargo/libz-sys@1.1.20",
+        {"type": "library", "name": "libz-sys", "version": "1.1.20", "bom-ref": "pkg:cargo/libz-sys@1.1.20",
+         "purl": "pkg:cargo/libz-sys@1.1.20",
          "licenses": [{"expression": "MIT OR Apache-2.0"}]},
         {"type": "library", "name": "zlib", "version": "1.3.1",
          "bom-ref": "pkg:generic/zlib@1.3.1", "purl": "pkg:generic/zlib@1.3.1",
@@ -366,7 +367,8 @@ class ProjectLicenseDistribution(unittest.TestCase):
             audit.audit_sbom(self.sbom)
 
     def test_missing_or_wrong_native_zlib_sbom_record_is_rejected(self):
-        for defect in ("missing", "version", "license", "wrapper", "edge", "duplicate"):
+        for defect in ("missing", "version", "license", "wrapper", "wrapper_type", "wrapper_purl",
+                       "edge", "edge_type", "duplicate"):
             with self.subTest(defect=defect):
                 bom = json.loads(json.dumps(self.bom))
                 zlib = next(component for component in bom["components"] if component["name"] == "zlib")
@@ -379,12 +381,20 @@ class ProjectLicenseDistribution(unittest.TestCase):
                 elif defect == "wrapper":
                     wrapper = next(component for component in bom["components"] if component["name"] == "libz-sys")
                     wrapper["version"] = "1.1.21"
+                elif defect == "wrapper_type":
+                    wrapper = next(component for component in bom["components"] if component["name"] == "libz-sys")
+                    wrapper["type"] = "application"
+                elif defect == "wrapper_purl":
+                    wrapper = next(component for component in bom["components"] if component["name"] == "libz-sys")
+                    wrapper["purl"] = "pkg:cargo/libz-sys@1.1.21"
                 elif defect == "edge":
                     bom["dependencies"][0]["dependsOn"] = []
+                elif defect == "edge_type":
+                    bom["dependencies"][0]["dependsOn"] = "pkg:generic/zlib@1.3.1"
                 else:
                     bom["components"].append(dict(zlib))
                 self.sbom.write_text(json.dumps(bom), encoding="utf-8")
-                diagnostic = "locked libz-sys" if defect == "wrapper" else "zlib"
+                diagnostic = "locked libz-sys" if defect.startswith("wrapper") else "zlib"
                 with self.assertRaisesRegex(SystemExit, diagnostic):
                     audit.audit_sbom(self.sbom)
                 changed = {**self.entries, f"{self.archive_root}/sbom.cdx.json": json.dumps(bom).encode("utf-8")}

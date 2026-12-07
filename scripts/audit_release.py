@@ -297,7 +297,7 @@ def audit_sbom_document(bom: dict) -> None:
                 if component.get("name") == "libz-sys"]
     wrapper_ref = "pkg:cargo/libz-sys@1.1.20"
     if len(wrappers) != 1 or any(wrappers[0].get(key) != expected for key, expected in {
-        "version": "1.1.20", "bom-ref": wrapper_ref,
+        "type": "library", "version": "1.1.20", "bom-ref": wrapper_ref, "purl": wrapper_ref,
         "licenses": [{"expression": "MIT OR Apache-2.0"}],
     }.items()):
         raise SystemExit("release SBOM must identify the locked libz-sys wrapper")
@@ -311,7 +311,8 @@ def audit_sbom_document(bom: dict) -> None:
         raise SystemExit("release SBOM must identify the bundled zlib 1.3.1 and its actual license")
     wrapper_edges = [item for item in bom.get("dependencies", []) if item.get("ref") == wrapper_ref]
     native_edges = [item for item in bom.get("dependencies", []) if item.get("ref") == native_ref]
-    if (len(wrapper_edges) != 1 or wrapper_edges[0].get("dependsOn", []).count(native_ref) != 1
+    wrapper_dependencies = wrapper_edges[0].get("dependsOn") if len(wrapper_edges) == 1 else None
+    if (not isinstance(wrapper_dependencies, list) or wrapper_dependencies.count(native_ref) != 1
             or native_edges != [{"ref": native_ref, "dependsOn": []}]):
         raise SystemExit("release SBOM is missing the exact bundled zlib dependency edge")
 
