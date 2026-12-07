@@ -770,7 +770,8 @@ fn render_existing_module(
             && source.published_schema == output.published_schema
             && source.schema_storage == output.schema_storage
             && plan.created_tables().is_empty()
-            && plan.initial_rows().is_empty(),
+            && plan.initial_rows().is_empty()
+            && plan.structural_plan().is_none(),
         "ordinary existing module plan contains an unclassified structural/service change"
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;

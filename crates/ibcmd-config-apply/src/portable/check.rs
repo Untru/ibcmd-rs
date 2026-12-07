@@ -84,6 +84,21 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// Structural metadata does not change physical attribute flags on an
+    /// unrelated or already retained row. Timestamps are stage-owned.
+    fn same_attributes(&self, other: &Self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        let (Some(old), Some(new)) = (self.rows.get(&key), other.rows.get(&key)) else {
+            return false;
+        };
+        let Some(first) = old.first() else {
+            return false;
+        };
+        old.iter()
+            .chain(new)
+            .all(|row| row.attributes == first.attributes && row.name == first.name)
+    }
+
     fn plain(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.stored(name)
             .map(|row| inflate_complete_row(&row))
@@ -349,16 +364,11 @@ impl RowProvider for Provider<'_, '_> {
     }
 }
 
-pub(super) fn check_change(
-    source: &ConfigurationSnapshot,
-    profile: BootstrapProfile,
-) -> Result<()> {
-    let old = Rows::new(&source.active)?;
-    let staged = Rows::new(&source.staged)?;
+fn checked_inputs(old: &Rows<'_>, staged: &Rows<'_>, profile: BootstrapProfile) -> Result<Inputs> {
     let old_versions = old.versions()?;
     let new_versions = staged.versions()?;
-    inventory(&old, None, &old_versions, Some(profile))?;
-    inventory(&old, Some(&staged), &new_versions, Some(profile))?;
+    inventory(old, None, &old_versions, Some(profile))?;
+    inventory(old, Some(staged), &new_versions, Some(profile))?;
     let active_generation = uuid::Uuid::parse_str(&old_versions.generation)?;
     let staged_generation = uuid::Uuid::parse_str(&new_versions.generation)?;
     ensure!(
@@ -381,13 +391,7 @@ pub(super) fn check_change(
     );
     let old_descriptors = old.descriptors()?;
     let staged_descriptors = staged.descriptors()?;
-    ensure!(
-        staged_descriptors
-            .iter()
-            .all(|(name, bytes)| old_descriptors.get(name) == Some(bytes)),
-        "metadata descriptor changes require a typed service transition"
-    );
-    let inputs = Inputs {
+    Ok(Inputs {
         xml_version: Some(xml_dialect(profile).into()),
         old_descriptors,
         old_root: old.plain(service::ROOT)?,
@@ -402,7 +406,40 @@ pub(super) fn check_change(
         staged_deleted: staged.plain(service::DELETED)?,
         staged_has_versions: true,
         staged_names: staged.names().cloned().collect(),
-    };
+    })
+}
+
+pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<bool> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    // Only dispatch here. The chosen route subsequently validates *all*
+    // complete descriptor frames; do not inflate them twice just to find
+    // whether a retained descriptor changed.
+    for name in staged
+        .names()
+        .filter(|name| matches!(parse_row_name(name), RowName::Descriptor(_)))
+    {
+        if !old.same_bytes(&staged, name) && old.plain(name)? != staged.plain(name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn check_change(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<()> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile)?;
+    ensure!(
+        inputs
+            .staged_descriptors
+            .iter()
+            .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
+        "metadata descriptor changes require a typed service transition"
+    );
     let provider = Provider {
         old: &old,
         staged: &staged,
@@ -499,4 +536,146 @@ pub(super) fn check_change(
         }
     }
     Ok(())
+}
+
+/// The narrow structural route first accounts for every byte of the retained
+/// object and asset census. The shared semantic checker and structure engine
+/// must independently agree on the sole changed Catalog descriptor.
+pub(super) fn catalog_addition(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<(ibcmd_apply_check::apply_check::Verdict, String)> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile)?;
+    let changed = inputs
+        .staged_descriptors
+        .iter()
+        .filter(|(name, bytes)| inputs.old_descriptors.get(*name) != Some(*bytes))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let [owner] = changed.as_slice() else {
+        anyhow::bail!(
+            "existing File structural route requires one retained Catalog descriptor change"
+        );
+    };
+    let active_root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
+    ensure!(
+        active_root.is_unsigned(),
+        "existing Catalog structural route requires unsigned ordinary root"
+    );
+    let root_id = active_root.configuration_uuid;
+    let root = ibcmd_restructure::brace::parse_row_strict(
+        inputs
+            .old_descriptors
+            .get(&root_id)
+            .context("missing active root descriptor")?,
+    )?;
+    let facts = configuration_service_facts(&root)?;
+    // This ordinary field-addition proof does not establish any implication
+    // for configured authorization or data-separation state.
+    ensure!(
+        !facts.children.iter().any(|(kind, ids)| kind
+            == ibcmd_restructure::service_cache::ROLE_KIND
+            && !ids.is_empty()),
+        "existing Catalog structural route has unmeasured Role-owned field semantics"
+    );
+    for (_, ids) in facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == ibcmd_restructure::schema::common_attribute_layout::KIND)
+    {
+        for id in ids {
+            let descriptor = ibcmd_restructure::brace::parse_row_strict(
+                inputs
+                    .old_descriptors
+                    .get(id)
+                    .context("declared CommonAttribute descriptor missing")?,
+            )?;
+            let (_,_,separator)=ibcmd_metadata_model::metadata_model::simple::export::common_attribute_separator_identity(&descriptor)?;
+            ensure!(
+                !separator,
+                "existing Catalog structural route does not establish data-separation semantics"
+            );
+        }
+    }
+    ensure!(
+        facts.children.iter().any(|(kind, ids)| kind
+            == ibcmd_restructure::service_cache::CATALOG_KIND
+            && ids.contains(owner)),
+        "existing File structural route requires a declared retained Catalog"
+    );
+    for name in staged.names() {
+        if name == owner || name == service::VERSIONS {
+            ensure!(
+                old.same_attributes(&staged, name),
+                "existing Catalog stage changes retained storage attributes for {name}"
+            );
+            continue;
+        }
+        if name == service::DELETED {
+            let bytes = staged
+                .plain(name)?
+                .context("empty removal marker vanished")?;
+            let count = std::str::from_utf8(&bytes)?
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .parse::<usize>()?;
+            ensure!(
+                count == 0,
+                "existing Catalog additive stage cannot remove rows"
+            );
+        } else {
+            ensure!(
+                old.same_bytes(&staged, name) && old.same_attributes(&staged, name),
+                "existing Catalog additive stage changes unrelated row {name}"
+            );
+        }
+    }
+    let before = inputs
+        .old_versions
+        .get(owner)
+        .context("retained Catalog has no active version")?;
+    let after = inputs
+        .new_versions
+        .get(owner)
+        .context("retained Catalog has no staged version")?;
+    ensure!(
+        before != after
+            && !uuid::Uuid::parse_str(before)?.is_nil()
+            && !uuid::Uuid::parse_str(after)?.is_nil(),
+        "changed Catalog has no new nonnil version identity"
+    );
+    struct UnchangedBodies<'a, 'r> {
+        old: &'r Rows<'a>,
+        staged: &'r Rows<'a>,
+    }
+    impl RowProvider for UnchangedBodies<'_, '_> {
+        fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+            Ok(self.old.selected(names))
+        }
+        fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+            Ok(self.staged.selected(names))
+        }
+        fn validate_copy_body(&self, name: &str, _owner_kind: &str, _suffix: &str) -> Result<()> {
+            ensure!(
+                self.old.same_bytes(self.staged, name),
+                "existing Catalog additive stage changes a body"
+            );
+            Ok(())
+        }
+    }
+    let verdict = ibcmd_apply_check::apply_check::check(
+        &inputs,
+        &UnchangedBodies {
+            old: &old,
+            staged: &staged,
+        },
+    );
+    ensure!(
+        verdict.needs_restructuring && !verdict.incomplete,
+        "shared check did not prove a structural Catalog transition: {:?}",
+        verdict.reasons
+    );
+    Ok((verdict, owner.clone()))
 }

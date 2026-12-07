@@ -735,13 +735,14 @@ pub fn set_si_version(text: &[u8], name: &str, version: Uuid) -> Result<Vec<u8>>
         "text after siVersions at byte {}",
         scanner.pos
     );
+    ensure!(members.len() >= 2, "siVersions header is incomplete");
     let head = atom(text, members[0])?;
     ensure!(head == "0", "siVersions starts with {head}, not 0");
     let count = atom(text, members[1])?
         .parse::<usize>()
         .map_err(|_| anyhow!("siVersions has no count"))?;
     ensure!(
-        members.len() == 2 + 2 * count,
+        count.checked_mul(2) == Some(members.len() - 2),
         "siVersions declares {count} entries and holds {} members",
         members.len() - 2
     );
@@ -757,6 +758,82 @@ pub fn set_si_version(text: &[u8], name: &str, version: Uuid) -> Result<Vec<u8>>
     bail!("siVersions has no entry for {name}")
 }
 
+/// An ordinary publication renews the complete native service epoch, even
+/// when none of the individual cache payloads change. Validate the entire
+/// existing raw map first; preserve its spelling/order and all non-version
+/// bytes, and never infer a service ID from arbitrary Params row names.
+fn cache_version_spans(text: &[u8]) -> Result<Vec<((usize, usize), Uuid)>> {
+    use ibcmd_restructure::service_cache::CACHE_ORDER;
+
+    let mut scanner = Scanner::new(text);
+    let members = scanner.list()?;
+    scanner.skip_ws();
+    ensure!(scanner.pos == text.len(), "trailing siVersions text");
+    ensure!(
+        members.len() == 2 + 2 * CACHE_ORDER.len(),
+        "invalid service version count"
+    );
+    const FORMAT_TAG: &str = "0";
+    let expected_count = CACHE_ORDER.len().to_string();
+    ensure!(
+        atom(text, members[0])? == FORMAT_TAG && atom(text, members[1])? == expected_count,
+        "unmeasured service version header"
+    );
+    let expected: BTreeSet<_> = CACHE_ORDER.iter().copied().collect();
+    let mut names = BTreeSet::new();
+    let mut versions = BTreeSet::new();
+    let mut spans = Vec::with_capacity(CACHE_ORDER.len());
+    for pair in members[2..].chunks_exact(2) {
+        let name = unquote(text, pair[0])?.to_ascii_lowercase();
+        ensure!(
+            expected.contains(name.as_str()) && names.insert(name),
+            "unknown or duplicate service version name"
+        );
+        let raw_version = atom(text, pair[1])?;
+        ensure!(
+            raw_version.len() == uuid::fmt::Hyphenated::LENGTH,
+            "noncanonical service version token"
+        );
+        let version = Uuid::parse_str(raw_version)?;
+        ensure!(
+            !version.is_nil() && versions.insert(version),
+            "nil or duplicate service version"
+        );
+        spans.push((pair[1], version));
+    }
+    ensure!(
+        names.len() == expected.len(),
+        "incomplete service version inventory"
+    );
+    Ok(spans)
+}
+
+pub fn validate_cache_versions(text: &[u8]) -> Result<()> {
+    cache_version_spans(text).map(|_| ())
+}
+
+/// Renew every known cache version to a non-nil GUID distinct from every
+/// preimage GUID and from all other versions of this publication.
+pub fn renew_cache_versions(text: &[u8]) -> Result<Vec<u8>> {
+    let spans = cache_version_spans(text)?;
+    let mut used: BTreeSet<_> = spans.iter().map(|(_, version)| *version).collect();
+    let mut output = Vec::with_capacity(text.len());
+    let mut offset = 0;
+    for ((start, end), _) in spans {
+        let version = loop {
+            let next = Uuid::new_v4();
+            if used.insert(next) {
+                break next;
+            }
+        };
+        output.extend_from_slice(&text[offset..start]);
+        output.extend_from_slice(version.hyphenated().to_string().as_bytes());
+        offset = end;
+    }
+    output.extend_from_slice(&text[offset..]);
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +847,53 @@ mod tests {
     const T1: &str = "4f549963-efb2-4d60-9681-322a4740fb01";
     const C1: &str = "ba059c99-b392-42dd-8e4e-2e425601fce6";
     const A1: &str = "a1a1a1a1-0000-4000-8000-000000000001";
+
+    #[test]
+    fn service_epoch_renews_every_version_without_changing_map_spelling() {
+        use ibcmd_restructure::service_cache::CACHE_ORDER;
+        let mut map = format!("\u{feff}{{0, {}", CACHE_ORDER.len());
+        // The native inventory is typed; preserve the actual stored ordering.
+        for (at, name) in CACHE_ORDER.iter().rev().enumerate() {
+            map.push_str(&format!(
+                ",\r\n\"{}\",{}",
+                name.to_ascii_uppercase(),
+                Uuid::from_u128(100 + at as u128)
+            ));
+        }
+        map.push_str("}\r\n");
+        let old = cache_version_spans(map.as_bytes()).unwrap();
+        let renewed = renew_cache_versions(map.as_bytes()).unwrap();
+        let new = cache_version_spans(&renewed).unwrap();
+        let original_versions: BTreeSet<_> = old.iter().map(|(_, v)| *v).collect();
+        assert_eq!(old.len(), CACHE_ORDER.len());
+        assert!(new.iter().all(|(_, v)| !original_versions.contains(v)));
+        let mut spelling = renewed.clone();
+        for (span, original) in old.iter().zip(&new) {
+            assert_eq!(span.0, original.0);
+            spelling[span.0.0..span.0.1].copy_from_slice(&map.as_bytes()[span.0.0..span.0.1]);
+        }
+        assert_eq!(spelling, map.as_bytes());
+        for malformed in [
+            map.replace(&CACHE_ORDER[0].to_ascii_uppercase(), "unknown.si"),
+            map.replace(
+                &CACHE_ORDER[0].to_ascii_uppercase(),
+                &CACHE_ORDER[1].to_ascii_uppercase(),
+            ),
+            map.replace(&Uuid::from_u128(100).to_string(), &Uuid::nil().to_string()),
+            map.replace(
+                &Uuid::from_u128(100).to_string(),
+                &Uuid::from_u128(101).to_string(),
+            ),
+            map.replace("{0, 16", "{0, 15"),
+            format!("{map}garbage"),
+            "{0}".into(),
+        ] {
+            assert!(
+                renew_cache_versions(malformed.as_bytes()).is_err(),
+                "accepted malformed map {malformed}"
+            );
+        }
+    }
 
     // classes: 0 configuration, 1 data processor, 2 form, 3 template, 4 command, 5 attribute
     fn record(uuid: &str, parent: &str, kind: usize, name: &str, syn: &str) -> String {

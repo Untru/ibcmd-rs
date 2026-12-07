@@ -193,6 +193,36 @@ pub(super) fn for_existing(
         .transpose()
 }
 
+/// Resolve the declared target once; retain exact 1529 numbering separately
+/// from its coarse XML/physical family, including explicit settings bindings.
+pub(super) fn for_existing_file(
+    common: &Common,
+    config: &ConnectionConfig,
+) -> Result<(
+    Option<BootstrapProfile>,
+    ibcmd_config_apply::restructure::plan::NameAllocation,
+)> {
+    let target = existing_platform(common, config)?;
+    Ok((
+        target.map(as_profile).transpose()?,
+        name_allocation_for(target),
+    ))
+}
+
+fn name_allocation_for(
+    target: Option<PlatformSpec>,
+) -> ibcmd_config_apply::restructure::plan::NameAllocation {
+    use ibcmd_config_apply::restructure::plan::NameAllocation;
+    if target.is_some_and(|spec| {
+        spec.native_profile()
+            == Some(crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529)
+    }) {
+        NameAllocation::Platform85_1529
+    } else {
+        NameAllocation::AppendOnly
+    }
+}
+
 /// Bind explicitly configured targets before create writes an infobase. When
 /// nothing names the target, keep create's own actual result authoritative.
 pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
@@ -246,6 +276,22 @@ mod tests {
             native_config: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn file_structural_name_policy_preserves_exact_build_selection() {
+        use ibcmd_config_apply::restructure::plan::NameAllocation;
+        assert_eq!(
+            name_allocation_for(Some(crate::platform::parse("8.5.1.1529").unwrap())),
+            NameAllocation::Platform85_1529
+        );
+        for value in ["8.3.27.2214", "8.5.1.1150", "8.5.1"] {
+            assert_eq!(
+                name_allocation_for(Some(crate::platform::parse(value).unwrap())),
+                NameAllocation::AppendOnly
+            );
+        }
+        assert_eq!(name_allocation_for(None), NameAllocation::AppendOnly);
     }
 
     #[test]
