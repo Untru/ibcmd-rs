@@ -12694,6 +12694,9 @@ struct ConfigurationProperties {
     reports_user_settings_storage: Option<ConfigurationRootReference>,
     reports_variants_storage: Option<ConfigurationRootReference>,
     form_data_settings_storage: Option<ConfigurationRootReference>,
+    /// `<Content>`, decoded from tuple field 27 on the CF-container decode
+    /// path and emitted by the evidenced branch of the writer.
+    content: Vec<String>,
     /// The three default report forms, decoded from tuple fields 30/31/32.
     /// Populated only by the CF-container decode path, and emitted only by
     /// the evidenced branch of the writer that owns that span.
@@ -38520,7 +38523,8 @@ fn format_configuration_source_xml(
     );
     if evidenced.is_some() {
         let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-        insert.push_str(policy.storage_and_content_segment());
+        insert.push_str(policy.storage_before_content_segment());
+        push_content_items_xml(&mut insert, &properties.content);
         for (name, reference) in [
             ("DefaultReportForm", &properties.default_report_form),
             (
@@ -38629,7 +38633,16 @@ fn format_configuration_source_xml(
     }
     if let Some(evidenced) = evidenced {
         let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-        insert.push_str(policy.data_lock_and_object_autonumeration_segment());
+        push_optional_simple_property_xml(
+            &mut insert,
+            "DataLockControlMode",
+            Some(evidenced.data_lock_control_mode_xml),
+        );
+        push_optional_simple_property_xml(
+            &mut insert,
+            "ObjectAutonumerationMode",
+            Some(evidenced.object_autonumeration_mode_xml),
+        );
         insert.push_str(&format!(
             "\t\t\t<ModalityUseMode>{}</ModalityUseMode>\r\n\
 \t\t\t<SynchronousPlatformExtensionAndAddInCallUseMode>{}</SynchronousPlatformExtensionAndAddInCallUseMode>\r\n\
@@ -38715,6 +38728,21 @@ fn insert_configuration_root_child_objects_xml(
     }
     children.push_str("\t\t</ChildObjects>\r\n");
     xml.insert_str(index, &children);
+}
+
+fn push_content_items_xml(properties: &mut String, content: &[String]) {
+    if content.is_empty() {
+        properties.push_str("\t\t\t<Content/>\r\n");
+    } else {
+        properties.push_str("\t\t\t<Content>\r\n");
+        for reference in content {
+            properties.push_str(&format!(
+                "\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
+                escape_xml_text(reference)
+            ));
+        }
+        properties.push_str("\t\t\t</Content>\r\n");
+    }
 }
 
 fn push_optional_simple_property_xml(xml: &mut String, name: &str, value: Option<&str>) {
@@ -38896,18 +38924,7 @@ fn format_subsystem_source_xml(
         } else {
             properties.push_str("\t\t\t<Picture/>\r\n");
         }
-        if subsystem.content.is_empty() {
-            properties.push_str("\t\t\t<Content/>\r\n");
-        } else {
-            properties.push_str("\t\t\t<Content>\r\n");
-            for reference in &subsystem.content {
-                properties.push_str(&format!(
-                    "\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">{}</xr:Item>\r\n",
-                    escape_xml_text(reference)
-                ));
-            }
-            properties.push_str("\t\t\t</Content>\r\n");
-        }
+        push_content_items_xml(&mut properties, &subsystem.content);
         xml.insert_str(offset, &properties);
     }
     if let Some(offset) = xml.find("\t</Subsystem>") {

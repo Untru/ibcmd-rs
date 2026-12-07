@@ -743,7 +743,6 @@ fn properties_tuple(
         ("AdditionalFullTextSearchDictionaries", &[][..]),
         ("DynamicListsUserSettingsStorage", &[][..]),
         ("URLExternalDataStorage", &[][..]),
-        ("Content", &[][..]),
         ("DefaultReportAppearanceTemplate", &[][..]),
         ("DefaultDynamicListSettingsForm", &[][..]),
         ("DefaultDataHistoryChangeHistoryForm", &[][..]),
@@ -755,8 +754,6 @@ fn properties_tuple(
         ("MobileApplicationURLs", &[][..]),
         ("MainClientApplicationWindowMode", &["Normal"][..]),
         ("DefaultInterface", &[][..]),
-        ("DataLockControlMode", &["Managed"][..]),
-        ("ObjectAutonumerationMode", &["NotAutoFree"][..]),
         ("DatabaseTablespacesUseMode", &["DontUse"][..]),
         ("DefaultConstantsForm", &[][..]),
     ] {
@@ -818,6 +815,7 @@ fn properties_tuple(
     }
 
     let roles = default_roles(p, context)?;
+    let content_refs = content_items(p, context)?;
     let functionalities = mobile_functionalities(p)?;
     let permissions = permissions_of(&functionalities);
     let messages = mobile_permission_messages(p)?;
@@ -877,10 +875,23 @@ fn properties_tuple(
         Brace::str(text_of(p, "Vendor")),
         Brace::str(text_of(p, "Version")),
         Brace::str(text_of(p, "UpdateCatalogAddress")),
-        // 17 .. 21
-        Brace::num(1),
+        // 17: `DataLockControlMode` (measured on native 8.3.27.2214 and 8.5.1.1529).
+        enum_of(
+            p,
+            "DataLockControlMode",
+            &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)],
+            "Managed",
+        )?,
+        // 18
         pair(),
-        Brace::num(1),
+        // 19: `ObjectAutonumerationMode` (measured on native 8.3.27.2214 and 8.5.1.1529).
+        enum_of(
+            p,
+            "ObjectAutonumerationMode",
+            &[("AutoFree", 0), ("NotAutoFree", 1)],
+            "NotAutoFree",
+        )?,
+        // 20
         pair(),
         // 21: `DefaultRunMode` (`0` on acc, the one `OrdinaryApplication`
         // corpus, `1` on the other 20).
@@ -897,8 +908,9 @@ fn properties_tuple(
         reference(p, "FormDataSettingsStorage", "SettingsStorage", context)?,
         // 26
         compatibility.clone(),
-        // 27
-        pair(),
+        // 27: `<Content>` (design-time metadata object references, measured on
+        // native 8.3.27.2214 and 8.5.1.1529).
+        design_time_references_list(&content_refs),
         // 28, 29
         flag_of(p, "UseManagedFormInOrdinaryApplication")?,
         flag_of(p, "UseOrdinaryFormInManagedApplication")?,
@@ -925,7 +937,7 @@ fn properties_tuple(
         // 38
         interface_8_3,
         // 39
-        roles_list(&roles),
+        design_time_references_list(&roles),
         // 40
         permission_table(&permissions),
         // 41
@@ -1066,14 +1078,35 @@ fn default_roles(p: &Element, context: &DescriptorContext) -> Result<Vec<String>
         .collect()
 }
 
-/// `{0,<n>,{"#",<design-time reference>,{1,<role>}}...}`
-fn roles_list(roles: &[String]) -> Brace {
-    let mut items = vec![Brace::num(0), Brace::num(roles.len() as i64)];
-    for role in roles {
+fn content_items(p: &Element, context: &DescriptorContext) -> Result<Vec<String>> {
+    let Some(content) = p.child("Content") else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<_> = content.children_named("Item").collect();
+    if items.len() != content.children.len() {
+        bail!("Configuration Content holds an unexpected child element");
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let text = item.text.trim();
+            context
+                .index
+                .uuid_of(text)
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("Configuration Content: {text} is not in the tree"))
+        })
+        .collect()
+}
+
+/// `{0,<n>,{"#",<design-time reference>,{1,<uuid>}}...}`
+fn design_time_references_list(uuids: &[String]) -> Brace {
+    let mut items = vec![Brace::num(0), Brace::num(uuids.len() as i64)];
+    for uuid in uuids {
         items.push(brace_list![
             Brace::str("#"),
             Brace::atom(DESIGN_TIME_REFERENCE_CLASS_ID),
-            brace_list![Brace::num(1), Brace::uuid(role)],
+            brace_list![Brace::num(1), Brace::uuid(uuid)],
         ]);
     }
     Brace::List(items)
