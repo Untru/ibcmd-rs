@@ -579,3 +579,58 @@ fn bounded_reader_counts_shared_blob_chains_before_copying() {
     };
     assert!(err.to_string().contains("retained"), "{err}");
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn legacy_compat81_mixed_case_single_part_tables_read_verify_and_write() {
+    let dir = unpack("compat81-mixed-case");
+    let mut db = FileDb::open(&dir.0).unwrap();
+    assert_eq!(db.locale(), "ru_RU");
+    assert_eq!(db.table("CONFIG").unwrap().name, "Config");
+    assert_eq!(db.table("CONFIGSAVE").unwrap().name, "ConfigSave");
+    assert_eq!(db.table("PARAMS").unwrap().name, "Params");
+    assert_eq!(db.table("FILES").unwrap().name, "Files");
+
+    for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+        let rows = db.config_rows(table).unwrap();
+        assert_eq!(
+            db.verify_index(table).unwrap(),
+            rows.len(),
+            "native BYNAME index must match records for {table}"
+        );
+        assert!(rows.iter().all(|r| r.part_no == 0));
+    }
+    let config = db.config_rows("CONFIG").unwrap();
+    let names: Vec<&str> = config.iter().map(|r| r.file_name.as_str()).collect();
+    for service in ["root", "version", "versions"] {
+        assert!(names.contains(&service), "{service} in {names:?}");
+    }
+    assert!(config.iter().all(|r| r.data_size == r.binary.len() as u64));
+    drop(db);
+
+    // Validate layout checks and round-trip replace on mixed-case single-part ConfigSave.
+    let session = open_for_write(&dir.0).unwrap();
+    session
+        .validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])
+        .unwrap();
+    drop(session);
+
+    let report = replace_config_table(&dir.0, "CONFIGSAVE", &config).unwrap();
+    assert_eq!(report.rows_after, config.len());
+    let mut reopened = FileDb::open(&dir.0).unwrap();
+    assert_eq!(reopened.config_rows("CONFIGSAVE").unwrap(), config);
+    assert_eq!(reopened.verify_index("CONFIGSAVE").unwrap(), config.len());
+    drop(reopened);
+
+    // Multi-part rows are cleanly refused on legacy single-part tables without PARTNO.
+    let err =
+        replace_config_table(&dir.0, "CONFIGSAVE", &[row("split", 1, b"x".to_vec())]).unwrap_err();
+    assert!(matches!(err, Error::Refused(_)), "{err}");
+    assert_eq!(
+        FileDb::open(&dir.0)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap(),
+        config
+    );
+}

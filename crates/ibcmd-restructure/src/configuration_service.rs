@@ -34,11 +34,13 @@ pub fn parse_root_plain(bytes: &[u8]) -> Result<ConfigurationRoot> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
     let fields = ibcmd_1c_text::split_1c_braced_fields(text, 0)
         .context("configuration root fields are malformed")?;
-    let [format, identity, signature] = fields.as_slice() else {
-        bail!("configuration root has an unknown shape")
+    let (format, identity, signature) = match fields.as_slice() {
+        [format, identity] => (*format, *identity, ""),
+        [format, identity, signature] => (*format, *identity, *signature),
+        _ => bail!("configuration root has an unknown shape"),
     };
     ensure!(
-        number::<u32>(&Brace::atom(*format), "configuration root format")?
+        number::<u32>(&Brace::atom(format), "configuration root format")?
             == CONFIGURATION_ROOT_FORMAT,
         "unsupported configuration root format"
     );
@@ -56,7 +58,7 @@ pub fn parse_root_plain(bytes: &[u8]) -> Result<ConfigurationRoot> {
         value.clone()
     };
     Ok(ConfigurationRoot {
-        configuration_uuid: uuid(&Brace::atom(*identity), "root configuration identity")?,
+        configuration_uuid: uuid(&Brace::atom(identity), "root configuration identity")?,
         signature,
     })
 }
@@ -239,8 +241,8 @@ fn parse_versions_with_count_contract(
     contract: VersionsCountContract,
 ) -> Result<ConfigurationVersions> {
     let tree = parse_row_strict(bytes).context("configuration versions")?;
-    let (count, generation, pairs) = versions_layout(&tree)?;
-    let actual_count = pairs.len() / 2 + 1;
+    let (count, raw_pairs) = versions_layout(&tree)?;
+    let actual_count = raw_pairs.len() / 2;
     match contract {
         VersionsCountContract::Exact => ensure!(
             count == actual_count,
@@ -251,14 +253,16 @@ fn parse_versions_with_count_contract(
             "native database versions count does not cover a complete generation prefix"
         ),
     }
+    let (generation, entries) =
+        versions_entries_checked(raw_pairs, count, contract, &mut || Ok(()))?;
     Ok(ConfigurationVersions {
-        generation: uuid(generation, "configuration generation")?,
-        entries: versions_entries_checked(pairs, contract, &mut || Ok(()))?,
+        generation,
+        entries,
     })
 }
 
-fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
-    let [tag, count, header, generation, pairs @ ..] = tree
+fn versions_layout(tree: &Brace) -> Result<(usize, &[Brace])> {
+    let [tag, count, raw_pairs @ ..] = tree
         .as_list()
         .context("configuration versions is not a list")?
     else {
@@ -269,23 +273,25 @@ fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
         "unsupported versions format"
     );
     ensure!(
-        header.as_str() == Some(""),
-        "configuration versions has no generation header"
+        raw_pairs.len() >= 2,
+        "configuration versions has an unknown shape"
     );
     ensure!(
-        pairs.len().is_multiple_of(2),
+        raw_pairs.len().is_multiple_of(2),
         "configuration versions ends inside a pair"
     );
-    Ok((number(count, "versions pair count")?, generation, pairs))
+    Ok((number(count, "versions pair count")?, raw_pairs))
 }
 
 fn versions_entries_checked(
-    pairs: &[Brace],
+    raw_pairs: &[Brace],
+    counted_pairs: usize,
     contract: VersionsCountContract,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<(String, BTreeMap<String, String>)> {
+    let mut generation = None;
     let mut entries = BTreeMap::new();
-    for pair in pairs.chunks_exact(2) {
+    for (pair_index, pair) in raw_pairs.chunks_exact(2).enumerate() {
         check()?;
         let [name, value] = pair else {
             unreachable!("exact pairs")
@@ -293,10 +299,18 @@ fn versions_entries_checked(
         let name = name
             .as_str()
             .context("configuration versions name is not a string")?;
-        ensure!(
-            !name.is_empty(),
-            "configuration versions contains a second generation header"
-        );
+        if name.is_empty() {
+            ensure!(
+                pair_index < counted_pairs,
+                "configuration versions generation header is outside the counted prefix"
+            );
+            ensure!(
+                generation.is_none(),
+                "configuration versions contains a second generation header"
+            );
+            generation = Some(uuid(value, "configuration generation")?);
+            continue;
+        }
         let value = uuid(value, "file generation")?;
         let normalized_name = match contract {
             VersionsCountContract::Exact => name.to_ascii_lowercase(),
@@ -307,7 +321,8 @@ fn versions_entries_checked(
             "configuration versions contains duplicate name {name}"
         );
     }
-    Ok(entries)
+    let generation = generation.context("configuration versions has no generation header")?;
+    Ok((generation, entries))
 }
 
 /// Convert only the measured complete ordinary archive inventory to the
@@ -341,16 +356,18 @@ pub fn convert_cf_versions_for_database_with_check(
     const EMBEDDED: [&str; 3] = [ROOT, VERSION, VERSIONS];
     check()?;
     let tree = parse_row_strict(bytes).context("CF versions")?;
-    let (count, generation, pairs) = versions_layout(&tree)?;
+    let (count, raw_pairs) = versions_layout(&tree)?;
+    let (generation, entries) =
+        versions_entries_checked(raw_pairs, count, VersionsCountContract::Exact, check)?;
     let mut map = ConfigurationVersions {
-        generation: uuid(generation, "configuration generation")?,
-        entries: versions_entries_checked(pairs, VersionsCountContract::Exact, check)?,
+        generation,
+        entries,
     };
     ensure!(
         map.generation != NIL_UUID,
         "CF versions generation identity is nil"
     );
-    let complete_count = pairs.len() / 2 + 1;
+    let complete_count = raw_pairs.len() / 2;
     let incomplete = count != complete_count;
     ensure!(
         !incomplete || (count > 0 && count.checked_add(2) == Some(complete_count)),
@@ -386,9 +403,13 @@ pub fn convert_cf_versions_for_database_with_check(
     );
     // The archive's serialized order, not sorted map order, determines the
     // two identities that native load does not consume at a count deficit.
-    for pair in pairs.rchunks_exact(2).take(complete_count - count) {
+    for pair in raw_pairs.rchunks_exact(2).take(complete_count - count) {
         check()?;
         let name = pair[0].as_str().context("validated CF versions entry")?;
+        ensure!(
+            !name.is_empty(),
+            "CF versions generation header falls inside the uncounted trailing suffix"
+        );
         *map.entries
             .get_mut(&name.to_ascii_lowercase())
             .context("validated CF versions name")? = NIL_UUID.to_owned();
@@ -473,6 +494,14 @@ mod tests {
         let parsed = parse_root_plain(row.as_bytes()).unwrap();
         assert_eq!(parsed.configuration_uuid, ID);
         assert_eq!(parsed.signature, Brace::atom(""));
+        assert!(parsed.is_unsigned());
+        // Legacy 8.1/8.2 CF archives store a 2-tuple unsigned root `{2,<uuid>}`
+        // without the trailing empty signature slot.
+        let legacy_two_tuple = format!("{{2,{ID}}}");
+        let parsed_legacy = parse_root_plain(legacy_two_tuple.as_bytes()).unwrap();
+        assert_eq!(parsed_legacy.configuration_uuid, ID);
+        assert_eq!(parsed_legacy.signature, Brace::atom(""));
+        assert!(parsed_legacy.is_unsigned());
         let opaque = format!("{{2,{ID},{{1,opaque}}}}");
         assert_eq!(
             parse_root_plain(opaque.as_bytes()).unwrap().signature,
@@ -480,11 +509,12 @@ mod tests {
         );
         for bad in [
             format!("{{999,{ID},}}"),
-            format!("{{2,{ID}}}"),
             format!("{{2,{ID},,extra}}"),
+            "{2}".into(),
             "{2,bad,}".into(),
+            "{2,bad}".into(),
         ] {
-            assert!(parse_root_plain(bad.as_bytes()).is_err());
+            assert!(parse_root_plain(bad.as_bytes()).is_err(), "{bad}");
         }
     }
     #[test]
@@ -541,6 +571,19 @@ mod tests {
         ] {
             assert!(parse_versions_plain(bad.as_bytes()).is_err(), "{bad}");
         }
+        // Historical configurations can place the single `""` generation header
+        // after one or more named pairs (not necessarily at pair index 0).
+        const GEN: &str = "44444444-4444-4444-8444-444444444444";
+        let nonfirst = format!(r#"{{1,3,"a",{ID},"",{GEN},"b",{ID}}}"#);
+        let parsed_nonfirst = parse_versions_plain(nonfirst.as_bytes()).unwrap();
+        assert_eq!(parsed_nonfirst.generation, GEN);
+        assert_eq!(parsed_nonfirst.entries.len(), 2);
+        assert_eq!(parsed_nonfirst.entries["a"], ID);
+        assert_eq!(parsed_nonfirst.entries["b"], ID);
+        let dup_nonfirst = format!(r#"{{1,4,"a",{ID},"",{GEN},"b",{ID},"",{GEN}}}"#);
+        assert!(parse_versions_plain(dup_nonfirst.as_bytes()).is_err());
+        let uncounted_gen = format!(r#"{{1,1,"a",{ID},"",{GEN},"b",{ID}}}"#);
+        assert!(parse_native_database_versions_plain(uncounted_gen.as_bytes()).is_err());
     }
     #[test]
     fn native_initial_maps_omit_only_embedded_service_versions() {
