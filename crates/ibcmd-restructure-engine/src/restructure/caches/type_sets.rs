@@ -73,6 +73,23 @@ pub const FAMILIES: &[(&str, &[(&str, u32)])] = &[
     ),
 ];
 
+const REGISTER_FAMILIES: &[(&str, &[(&str, u32)])] = &[
+    (
+        ibcmd_restructure::schema::information_register_layout::RECORD_SET_TYPE_SET,
+        &[(
+            ibcmd_restructure::schema::information_register_layout::KIND,
+            ibcmd_restructure::schema::information_register_layout::RECORD_SET_SLOT,
+        )],
+    ),
+    (
+        ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_TYPE_SET,
+        &[(
+            ibcmd_restructure::schema::accumulation_register_layout::KIND,
+            ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_SLOT,
+        )],
+    ),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeSets {
     /// `(set uuid, members)` in row order. A member is `{"#",<type id>}`, or a primitive type
@@ -139,7 +156,7 @@ impl TypeSets {
     /// Adds the generated types of a new object of `kind`. `types` are `(index, TypeId)`.
     /// A set that is not sorted is refused (only sorted sets are understood).
     pub fn add_object(&mut self, kind: &str, types: &[(u32, String)]) -> Result<()> {
-        for (set, families) in FAMILIES {
+        for (set, families) in FAMILIES.iter().chain(REGISTER_FAMILIES) {
             for (family_kind, index) in *families {
                 if *family_kind != kind {
                     continue;

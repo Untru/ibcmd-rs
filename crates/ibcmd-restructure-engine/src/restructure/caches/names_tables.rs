@@ -179,16 +179,14 @@ impl NamesTables {
     /// before it (`predecessor`), or right before the one it lists after (`successor`).
     pub fn add_object(&mut self, new: &NewTable<'_>) -> Result<()> {
         let NewTable {
-            kind,
-            name,
+            kind: _,
+            name: _,
             object,
-            table_number,
-            ref_type_id,
+            table_number: _,
+            ref_type_id: _,
             predecessor,
             successor,
         } = *new;
-        let (russian_kind, prefix) =
-            kind_names(kind).with_context(|| format!("no table names are known for {kind}"))?;
         if !self.entries.iter().all(|entry| entry.object != object) {
             bail!("a07b62f0 has an entry for {object} already");
         }
@@ -205,21 +203,35 @@ impl NamesTables {
         } else {
             bail!("a07b62f0: the new object has neither a predecessor nor a successor");
         };
-        self.entries.insert(
-            at,
-            Entry {
-                name: format!("{kind}.{name}"),
-                russian_name: format!("{russian_kind}.{name}"),
-                object: object.to_ascii_lowercase(),
-                a: 1,
-                b: 0,
-                table: Some(TableRef {
-                    sql: format!("{prefix}{table_number}"),
-                    number: table_number,
-                    type_id: ref_type_id.to_ascii_lowercase(),
-                }),
-            },
-        );
+        self.entries.insert(at, new.entry()?);
         Ok(())
+    }
+}
+
+impl NewTable<'_> {
+    /// Build one typed table entry for either an initial traversal or an insertion.
+    pub fn entry(&self) -> Result<Entry> {
+        let Self {
+            kind,
+            name,
+            object,
+            table_number,
+            ref_type_id,
+            ..
+        } = *self;
+        let (russian_kind, prefix) =
+            kind_names(kind).with_context(|| format!("no table names are known for {kind}"))?;
+        Ok(Entry {
+            name: format!("{kind}.{name}"),
+            russian_name: format!("{russian_kind}.{name}"),
+            object: object.to_ascii_lowercase(),
+            a: 1,
+            b: 0,
+            table: Some(TableRef {
+                sql: format!("{prefix}{table_number}"),
+                number: table_number,
+                type_id: ref_type_id.to_ascii_lowercase(),
+            }),
+        })
     }
 }

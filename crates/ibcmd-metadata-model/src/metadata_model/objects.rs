@@ -181,6 +181,21 @@ mod tests {
         let row = compile("Version8_5_1");
         assert!(row.contains("{1,\r\n{3,\r\n{1,0,a03d3535-090a-46f5-a411-3567c8c12bc1}"));
         assert!(strip_layout(&row).contains(&format!("{nil},0}},{{4,4,{{2}},5}}}},0}}")));
+        // Native 8.5.1.1529 Coverage stores palette Violet at index eight.
+        let violet = enum_xml.replace("pal:Red", "pal:Violet");
+        fs::write(&path, &violet).unwrap();
+        let context = DescriptorContext::new(&root, "2.21").unwrap();
+        let row = compile_descriptor("Enum", &path, violet.as_bytes(), &context).unwrap();
+        assert!(strip_layout(std::str::from_utf8(&row).unwrap()).contains("{4,4,{8},5}"));
+        let tree = super::super::brace::parse_row(&row).unwrap();
+        let context = super::super::export::ExportContext {
+            names: super::super::export::NameIndex::default(),
+            version: "2.21".into(),
+            compat: super::parts::Compat(8, 5, 1),
+        };
+        let decoded = super::super::export::decode_object("Enum", &tree, &context).unwrap();
+        let xml = super::super::export::write_document(&decoded, "2.21");
+        assert!(xml.contains("<Color>pal:Violet</Color>"));
     }
 
     /// Drops the CRLF the serializer puts before nested lists and closing

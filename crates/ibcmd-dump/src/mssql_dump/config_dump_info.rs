@@ -510,6 +510,16 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
     if origin == VersionsBlobOrigin::ExtensionConfigInfo {
         return parse_extension_config_info(text);
     }
+    Ok(parse_main_versions(text, false)?.1)
+}
+
+/// The same measured pair layout serves generation-id, including the
+/// native uncounted tail. Its stricter read checks are opt-in and do not
+/// change the existing export/manifest path.
+fn parse_main_versions(
+    text: &str,
+    require_complete: bool,
+) -> Result<(Uuid, Vec<ConfigVersionEntry>)> {
     let fields = split_1c_braced_fields(text, 0)
         .ok_or_else(|| anyhow!("Config versions row is not a structured 1C list"))?;
     if fields.first().map(|field| field.trim()) != Some("1") {
@@ -530,9 +540,13 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
             fields.len()
         );
     }
+    if require_complete && count == 0 {
+        bail!("Config versions row does not count its generation entry");
+    }
 
     let mut named = BTreeMap::<String, (Uuid, bool)>::new();
-    let mut generation_seen = false;
+    let mut folded_names = BTreeSet::new();
+    let mut generation = None;
     for (pair_index, pair) in fields[2..].chunks_exact(2).enumerate() {
         let name = parse_1c_quoted_string(pair[0].trim())
             .ok_or_else(|| anyhow!("Config versions row contains an invalid entry name"))?;
@@ -540,11 +554,14 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
         let version = Uuid::parse_str(version_text)
             .with_context(|| format!("Config versions entry {name:?} has invalid UUID"))?;
         if name.is_empty() {
-            if pair_index != 0 || generation_seen {
+            if pair_index != 0 || generation.is_some() {
                 bail!("Config versions generation entry is not the first pair");
             }
-            generation_seen = true;
+            generation = Some(version);
             continue;
+        }
+        if require_complete && !folded_names.insert(name.to_lowercase()) {
+            bail!("Config versions row contains aliased entry {name}");
         }
         // The generation entry is the first of the `count` pairs.
         if named
@@ -554,19 +571,20 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
             bail!("Config versions row contains duplicate entry {name}");
         }
     }
-    if !generation_seen {
-        bail!("Config versions row has no generation entry");
-    }
+    let generation = generation.context("Config versions row has no generation entry")?;
 
-    Ok(named
-        .into_iter()
-        .filter(|(name, _)| !VERSIONS_EMBEDDED_SERVICE_NAMES.contains(&name.as_str()))
-        .map(|(id, (version, counted))| ConfigVersionEntry {
-            id,
-            version: config_version(version),
-            counted,
-        })
-        .collect())
+    Ok((
+        generation,
+        named
+            .into_iter()
+            .filter(|(name, _)| !VERSIONS_EMBEDDED_SERVICE_NAMES.contains(&name.as_str()))
+            .map(|(id, (version, counted))| ConfigVersionEntry {
+                id,
+                version: config_version(version),
+                counted,
+            })
+            .collect(),
+    ))
 }
 
 /// `configinfo`: `{0,{216,0,{<compat>,0}}},{2,<root>,},{N,("entry",<sha1 base64>)xN}`.
@@ -699,9 +717,50 @@ pub(super) fn unlisted_entries<'a>(
         .collect())
 }
 
-pub(super) fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+#[doc(hidden)]
+pub fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
     let origin = VersionsBlobOrigin::MssqlConfigTable;
     let versions = without_unstored_nil_versions(parse_versions_blob(blob, origin)?, names);
+    validate_versions_inventory(&versions, names, origin)
+}
+
+pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -> Result<Uuid> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
+        .context("Config versions is not a complete stored row")?;
+    ibcmd_restructure::brace::parse_row_strict(&plain).context("Config versions framing")?;
+    let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
+    let (generation, versions) = parse_main_versions(text, true)?;
+    let origin = VersionsBlobOrigin::MssqlConfigTable;
+    let versions = without_unstored_nil_versions(versions, names);
+    validate_versions_inventory(&versions, names, origin)?;
+    Ok(generation)
+}
+
+/// Ordinary selected staging must not flatten dynamic or unfinished storage,
+/// even when such service entries are omitted by the export inventory model.
+#[doc(hidden)]
+pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    super::config_save::refuse_unfinished_operation(names.iter().map(String::as_str))?;
+    anyhow::ensure!(
+        names
+            .iter()
+            .all(|name| !is_dynamic_update_entry(&name.to_ascii_lowercase())
+                && !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_SERVICE_NAME)),
+        "selected import needs the complete ordinary Config inventory"
+    );
+    validate_effective_inventory(blob, names)
+}
+
+/// A standalone CF carries the complete archive inventory, including service
+/// rows under the CF-specific manifest rules. Validate its own framing and
+/// all entry identities before an atomic source export recognizes them.
+pub(super) fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)?;
+    ibcmd_restructure::brace::parse_row_strict(&plain).context("CF versions framing")?;
+    let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
+    let (_, versions) = parse_main_versions(text, true)?;
+    let origin = VersionsBlobOrigin::CfStorageImage;
+    let versions = without_unstored_nil_versions(versions, names);
     validate_versions_inventory(&versions, names, origin)
 }
 
@@ -1129,7 +1188,7 @@ fn build_config_dump_children(
     Ok(Some(children_by_owner))
 }
 
-fn config_version(version: Uuid) -> String {
+pub(super) fn config_version(version: Uuid) -> String {
     let mut value = String::with_capacity(40);
     for byte in version.to_bytes_le() {
         value.push_str(&format!("{byte:02x}"));
@@ -1159,6 +1218,18 @@ fn format_config_dump_info_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_selected_inventory_rejects_dynamic_alias_before_decoding_payload() {
+        let names = BTreeSet::from(["root".to_owned(), "body_DYNUPDATE_unclassified".to_owned()]);
+        let error = validate_ordinary_inventory(b"not a compressed row", &names).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("complete ordinary Config inventory"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn inventory_attempts_commit_their_own_input_and_xml_pair() {

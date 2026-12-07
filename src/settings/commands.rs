@@ -105,9 +105,11 @@ pub fn prepare_dump_config_with(
         let platform = {
             let probe_args: &MssqlDumpConfigArgs = args;
             let probe = || {
-                crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
-                    probe_args,
-                )
+                ibcmd_cancel::exclusive(|| {
+                    crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
+                        probe_args,
+                    )
+                })
             };
             let server = (!offline || given(matches, "server")).then_some(args.server.as_str());
             resolve_platform(

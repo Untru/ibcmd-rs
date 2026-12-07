@@ -21,8 +21,9 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_without_bom,
-    required_list, required_text, required_token, serialize_without_bom, text, token,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inflate_source, inline_list,
+    parse_bool_token, parse_optional_bom, parse_source_body, parse_without_bom, required_list,
+    required_text, required_token, serialize_without_bom, text, token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
 
@@ -1235,7 +1236,8 @@ fn decode_module(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
         .map_err(|error| AssetCodecError::Module(error.to_string()))
 }
 
-fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     let value = inline_list(vec![
         token("1"),
         inline_list(vec![token("0"), token("0"), token("-1"), token("-1")]),
@@ -1245,18 +1247,69 @@ fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     deflate_bytes(&plain).map_err(native_error)
 }
 
-fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
-    let value = parse_without_bom(&plain).map_err(native_error)?;
-    let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
+    let value = parse_optional_bom(&plain).map_err(native_error)?;
+    let payload = picture_payload(&value)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(payload.len() / 4 * 3)
+        .map_err(|error| AssetCodecError::InvalidModel(error.to_string()))?;
+    canonical_base64(payload, true, |byte| output.push(byte))?;
+    Ok(output)
+}
+
+fn picture_payload(value: &NativeValue) -> Result<&str, AssetCodecError> {
+    let root = exact_list(value, 3, "picture body").map_err(native_error)?;
     exact_token(&root[0], "1", "picture body marker").map_err(native_error)?;
-    let dimensions = exact_list(&root[1], 4, "picture dimensions").map_err(native_error)?;
-    for (value, expected) in dimensions.iter().zip(["0", "0", "-1", "-1"]) {
-        exact_token(value, expected, "picture dimension").map_err(native_error)?;
+    let header = exact_list(&root[1], 4, "picture transparency header").map_err(native_error)?;
+    let [flag, reserved, x, y] = header else {
+        return Err(AssetCodecError::InvalidModel(
+            "invalid picture header arity".into(),
+        ));
+    };
+    let transparent = parse_bool_token(flag, "picture transparency flag").map_err(native_error)?;
+    exact_token(reserved, "0", "picture reserved member").map_err(native_error)?;
+    let coordinate = |value, name| -> Result<i32, AssetCodecError> {
+        required_token(value, name)
+            .map_err(native_error)?
+            .parse()
+            .map_err(|_| AssetCodecError::InvalidModel("invalid picture pixel coordinate".into()))
+    };
+    let pixel = (
+        coordinate(x, "picture pixel x")?,
+        coordinate(y, "picture pixel y")?,
+    );
+    // Measured writers distinguish an absent pixel under either flag, and
+    // an actual nonnegative pixel under LoadTransparent. Other shapes lose
+    // information on source export and remain refused.
+    if pixel != (-1, -1) && !(transparent && pixel.0 >= 0 && pixel.1 >= 0) {
+        return Err(AssetCodecError::InvalidModel(
+            "inconsistent picture transparency pixel".into(),
+        ));
     }
     let payload = exact_list(&root[2], 1, "picture payload wrapper").map_err(native_error)?;
     let payload = exact_list(&payload[0], 1, "picture payload").map_err(native_error)?;
-    decode_base64_token(&payload[0])
+    // Native pictures wrap base64 at 64 columns with CRCRLF. Preserve the
+    // canonical decoder's padding-bit checks after removing only line breaks.
+    required_token(&payload[0], "base64 token")
+        .map_err(native_error)?
+        .strip_prefix(ibcmd_schema::common_resource::Base64Payload::PREFIX)
+        .ok_or_else(|| AssetCodecError::InvalidModel("base64 field has no marker".into()))
+}
+
+/// Verify a packed picture before promoting its unchanged stored bytes.
+pub fn verify_picture_source(blob: &[u8]) -> Result<(), AssetCodecError> {
+    use ibcmd_schema::common_resource::CommonPictureBody;
+    let plain = inflate_source(blob).map_err(native_error)?;
+    let value = parse_source_body(
+        &plain,
+        CommonPictureBody::MAX_DEPTH,
+        CommonPictureBody::MAX_NODES,
+    )
+    .map_err(native_error)?;
+    canonical_base64(picture_payload(&value)?, true, |_| ())
 }
 
 fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
@@ -1371,15 +1424,33 @@ fn decode_base64_token(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> 
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
-    if !value.len().is_multiple_of(4) || !value.is_ascii() {
+    let mut output = Vec::with_capacity(value.len() / 4 * 3);
+    canonical_base64(value, false, |byte| output.push(byte))?;
+    Ok(output)
+}
+
+fn canonical_base64(
+    value: &str,
+    allow_line_breaks: bool,
+    mut emit: impl FnMut(u8),
+) -> Result<(), AssetCodecError> {
+    let mut bytes = value
+        .bytes()
+        .filter(|byte| !allow_line_breaks || !matches!(*byte, b'\r' | b'\n'));
+    let length = bytes.clone().count();
+    if !length.is_multiple_of(4) || !value.is_ascii() {
         return Err(AssetCodecError::InvalidModel(
             "base64 length is not canonical".into(),
         ));
     }
-    let mut output = Vec::with_capacity(value.len() / 4 * 3);
-    let chunks = value.as_bytes().chunks_exact(4);
-    let chunk_count = chunks.len();
-    for (index, chunk) in chunks.enumerate() {
+    let chunk_count = length / 4;
+    for index in 0..chunk_count {
+        let chunk: [u8; 4] = [
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+            bytes.next().unwrap(),
+        ];
         let last = index + 1 == chunk_count;
         let a = base64_value(chunk[0])?;
         let b = base64_value(chunk[1])?;
@@ -1405,15 +1476,15 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
                 "base64 padding bits are non-zero".into(),
             ));
         }
-        output.push((a << 2) | (b >> 4));
+        emit((a << 2) | (b >> 4));
         if !c_padding {
-            output.push((b << 4) | (c >> 2));
+            emit((b << 4) | (c >> 2));
         }
         if !d_padding {
-            output.push((c << 6) | d);
+            emit((c << 6) | d);
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn base64_value(byte: u8) -> Result<u8, AssetCodecError> {
@@ -1816,6 +1887,83 @@ mod tests {
             registry.canonical_owner_name(role_route, "Editor", Some("malformed")),
             Err(SourceAssetRelationError::OwnerMismatch)
         );
+    }
+
+    #[test]
+    fn source_picture_publication_has_no_compatibility_ratio_ceiling() {
+        use ibcmd_cf::payload::{PayloadEncoding, encode_payload_with_policy};
+        use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+        let body = format!(
+            "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+            "A".repeat(2_400_000)
+        );
+        let packed = encode_payload_with_policy(
+            PayloadEncoding::RawDeflate,
+            body.as_bytes(),
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            decode_picture(&packed).is_err(),
+            "standalone compatibility stays bounded"
+        );
+        verify_picture_source(&packed).unwrap();
+        let mut trailing = packed.clone();
+        trailing.push(0);
+        assert!(verify_picture_source(&trailing).is_err());
+        assert!(verify_picture_source(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn native_common_picture_bom_and_legacy_payloads_share_exact_framing() {
+        let pixel = include_bytes!(
+            "../../../../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png"
+        );
+        let plain = concat!(
+            "\u{feff}{1,\r\n{0,0,-1,-1},\r\n{\r\n",
+            "{#base64:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8Dw\r\r\n",
+            "HwAFAAH/iZk9HQAAAABJRU5ErkJggg==}\r\n}\r\n}"
+        );
+        // Independent synthetic native 27/85 import/apply produced this BOM envelope.
+        let native = deflate_bytes(plain.as_bytes()).unwrap();
+        assert_eq!(decode_picture(&native).unwrap(), pixel);
+        for header in ["{1,0,-1,-1}", "{1,0,3,4}"] {
+            let transparent = plain.replace("{0,0,-1,-1}", header);
+            assert_eq!(
+                decode_picture(&deflate_bytes(transparent.as_bytes()).unwrap()).unwrap(),
+                pixel
+            );
+        }
+        let asset = Asset::from_bytes(pixel.to_vec(), "image/png").unwrap();
+        let legacy = encode_picture(&asset).unwrap();
+        assert!(!inflate(&legacy).unwrap().starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(decode_picture(&legacy).unwrap(), pixel);
+        let double_bom = format!("\u{feff}{plain}");
+        for malformed in [
+            double_bom,
+            plain.replace("{0,0,-1,-1}", "{0,0,-1}"),
+            plain.replace("{0,0,-1,-1}", "{0,0,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{2,0,-1,-1}"),
+            plain.replace("{0,0,-1,-1}", "{1,1,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,-1,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,3,unknown}"),
+            plain.replace("{1,", "{999,"),
+            format!("{plain}{{0}}"),
+            plain.replace("ggg==", "ggh=="),
+            plain.replace("\r\r\n", "\t"),
+        ] {
+            let packed = deflate_bytes(malformed.as_bytes()).unwrap();
+            assert!(decode_picture(&packed).is_err());
+            assert!(verify_picture_source(&packed).is_err());
+        }
+        let mut trailing = native.clone();
+        trailing.push(42);
+        assert!(decode_picture(&trailing).is_err());
+        let mut truncated = native;
+        truncated.pop();
+        assert!(decode_picture(&truncated).is_err());
     }
 
     #[test]

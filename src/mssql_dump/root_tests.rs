@@ -185,6 +185,7 @@ mod extension_flag_tests {
     /// `ibcmd-compiler`; here another test may hold the process-wide state.)
     #[test]
     fn both_root_callers_read_a_root_flag_of_2_while_an_extension_is_active() {
+        let _export = crate::test_scratch::extension_export_lock();
         let plain = b"\xef\xbb\xbf{10,\r\n{0},\r\n{0},2,1,2,4294967295}";
         let blob = crate::module_blob::deflate_raw(plain).unwrap();
         let registry = crate::profile_registry::load_bundled_profile_registry().unwrap();

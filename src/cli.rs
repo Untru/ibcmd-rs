@@ -167,6 +167,8 @@ pub enum Commands {
     MssqlLoadConfig(MssqlLoadConfigArgs),
     /// List configuration extensions directly from the SQL Server registry.
     MssqlExtensionList(MssqlExtensionListArgs),
+    /// Diagnose a proposed first extension installation, with no database writes.
+    ExtensionFirstInstallCheck(ExtensionFirstInstallCheckArgs),
     /// Export one or all configuration extensions directly from SQL Server CAS.
     MssqlDumpExtension(MssqlDumpExtensionArgs),
     /// Compile and stage one or all configuration extensions in ConfigCASSave.
@@ -1779,6 +1781,45 @@ pub struct MssqlExtensionListArgs {
     /// Output representation.
     #[arg(long, value_enum, default_value_t = MssqlExtensionListFormat::Table)]
     pub format: MssqlExtensionListFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ExtensionFirstInstallCheckArgs {
+    /// Exact bundled profile under which the proposed XML/CFE is checked.
+    #[arg(long)]
+    pub platform_profile: String,
+    #[arg(long, required_unless_present = "source_dir")]
+    pub cfe: Option<PathBuf>,
+    /// Compile these ordinary sources or strictly verify the supplied CFE.
+    #[arg(long, required_unless_present = "cfe")]
+    pub source_dir: Option<PathBuf>,
+    /// Lookup-only main source context, verified against the active metadata
+    /// when an explicit target is also supplied.
+    #[arg(long, requires = "source_dir")]
+    pub base_source: Option<PathBuf>,
+    /// Only observe an explicitly requested File target; no install is made.
+    #[arg(long, conflicts_with = "db_name", requires = "source_dir")]
+    pub db_path: Option<PathBuf>,
+    /// Only observe an explicitly requested SQL target.
+    #[arg(long, requires_all = ["source_dir", "dbms", "db_server"])]
+    pub db_name: Option<String>,
+    #[arg(long, requires = "db_name")]
+    pub dbms: Option<String>,
+    #[arg(long, requires = "db_name")]
+    pub db_server: Option<String>,
+    #[arg(long, requires = "db_name")]
+    pub db_user: Option<String>,
+    #[arg(long)]
+    pub db_pwd_env: Option<String>,
+    /// Explicit opt-in to trust the MSSQL certificate for this diagnostic.
+    #[arg(long, requires = "db_name")]
+    pub trust_server_certificate: bool,
+    /// Explicit proposed registry UUID, not the CFE Configuration identity.
+    #[arg(long, requires = "source_dir")]
+    pub proposed_registry_id: Option<Uuid>,
+    /// Existing parent for private disposable source comparison.
+    #[arg(long)]
+    pub temp: Option<PathBuf>,
 }
 
 /// Which stored image of an extension `mssql-dump-extension` reads.

@@ -11,6 +11,9 @@ use serde::Serialize;
 use crate::cli::MssqlExtensionListArgs;
 use crate::sql::{SqlBackend, SqlExec, SqlOptions, SqlRow};
 
+pub(crate) mod inventory;
+pub(crate) mod update;
+
 const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = [0x43, 0xc2, 0x9a, 0x14];
 const SHA1_BYTES: usize = 20;
 const ENVELOPE_PREFIX_BYTES: usize = 4 + SHA1_BYTES;

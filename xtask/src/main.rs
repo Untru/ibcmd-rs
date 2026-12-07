@@ -1440,6 +1440,9 @@ targeted = { path = "crates/targeted" }
                 .iter()
                 .any(|step| step.name == "OpenSpec build-offline-converter")
         );
+        assert!(steps.iter().any(|step| {
+            step.name == "OpenSpec replace-native-configuration-operations"
+        }));
         assert!(
             steps
                 .iter()

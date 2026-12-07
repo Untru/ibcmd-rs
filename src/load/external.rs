@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use super::{LoadError, LoadReport, TreeDiff, compiled, keys_by_output};
+use super::{LoadError, LoadReport, ScratchScope, TreeDiff, compiled, keys_by_output};
 use crate::{
     external::{export, header, rename},
     legacy_version::InfobaseConfigSourceVersion,
@@ -31,13 +31,14 @@ const INTERNAL_ONLY: [&str; 4] = [
 ];
 
 /// `Ok(None)` when `base` is not an external object.
-pub(crate) fn load_external(
+pub(super) fn load_external(
     edited: &Path,
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
     diff: &TreeDiff,
     report: &mut LoadReport,
+    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<Option<()>, LoadError> {
     let (archive, limits) = compiled::decode_base(base)?;
     let entries = archive
@@ -58,7 +59,7 @@ pub(crate) fn load_external(
     let name = main.name.as_str();
     let folder = main.kind.internal_folder();
 
-    let scratch = Scratch::new()?;
+    let scratch = scratch_scope.allocate("ibcmd-load-external", true)?;
     let exported = crate::mssql_dump::export_packed_entries_to_source(
         "storage:cf-cli",
         adapted.entries.clone(),
@@ -371,30 +372,6 @@ fn entries_text(archive: &ibcmd_cf::archive::CfArchive, key: &str) -> Result<Str
         .find(|entry| entry.logical_key().as_str().eq_ignore_ascii_case(key))
         .with_context(|| format!("the base has no entry {key}"))?;
     String::from_utf8(inflate_raw(entry.packed_payload())?).context("the main row is not UTF-8")
-}
-
-/// A scratch directory removed when dropped.
-struct Scratch(std::path::PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!(
-            "ibcmd-load-external-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 #[cfg(test)]

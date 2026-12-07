@@ -1047,11 +1047,13 @@ pub use config_dump_info::read_config_dump_info;
 #[doc(hidden)]
 pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
-    read_config_dump_info_with_sql,
+    read_config_dump_info_with_sql, validate_effective_inventory, validate_ordinary_inventory,
 };
+pub mod config_check;
 mod config_dump_info;
 mod config_rows;
 pub mod config_save;
+mod data_separation;
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,
@@ -1070,7 +1072,11 @@ mod postgres_infobase;
 pub use file_infobase::{
     FileInfobaseConfig, file_extension_base_provider, file_infobase_config, file_infobase_effective,
 };
-pub use postgres_infobase::PostgresExportSnapshot;
+pub use postgres_infobase::{
+    PostgresExportSnapshot, PostgresExtensionPropertyWriter, PostgresExtensionStageScope,
+    PostgresMetadataReader, mutate_postgres_active_extension, read_postgres_active_extension,
+    read_postgres_extension_registry,
+};
 mod form;
 mod form_body;
 pub use form_body::{
@@ -1959,6 +1965,56 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
+    /// Not the legacy per-row manifest: this is the writer's complete
+    /// path ledger and typed conversion audit for a held extension tree.
+    #[serde(skip)]
+    pub source_receipt: Option<StorageImageSourceReceipt>,
+}
+
+#[derive(Debug)]
+pub struct StorageImageSourceReceipt {
+    paths: BTreeSet<PathBuf>,
+    metadata: RootMetadataInventoryReport,
+    assets: SourceAssetCompletenessReport,
+}
+
+impl StorageImageSourceExportReport {
+    /// Require the whole writer's output, not the primary path in each row
+    /// (a single source body may emit XML and several companion files).
+    /// A written module does not prove the form itself was convertible.
+    #[doc(hidden)]
+    pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
+        anyhow::ensure!(
+            self.storage.failed == 0
+                && self.storage.opaque == 0
+                && self.storage.supported == self.storage.logical_entries
+                && self.storage.entries.len() == self.storage.logical_entries,
+            "extension writer is incomplete: {} failed and {} opaque storage rows",
+            self.storage.failed,
+            self.storage.opaque
+        );
+        let receipt = self
+            .source_receipt
+            .as_ref()
+            .context("missing extension source writer receipt")?;
+        anyhow::ensure!(
+            receipt.metadata.scope == RootMetadataInventoryScope::Full,
+            "extension metadata receipt is scoped, not full"
+        );
+        receipt.metadata.ensure_complete(true)?;
+        receipt.assets.ensure_complete(true)?;
+        anyhow::ensure!(
+            self.files_written == receipt.paths.len()
+                && self
+                    .storage
+                    .entries
+                    .iter()
+                    .flat_map(|row| &row.outputs)
+                    .all(|path| receipt.paths.contains(Path::new(path))),
+            "extension writer omitted or added reported files"
+        );
+        Ok(&receipt.paths)
+    }
 }
 
 struct DirectStorageExportRecord {
@@ -2219,6 +2275,17 @@ impl<'a> ConfigTable<'a> {
             headers.into_iter().map(|header| header.file_name).collect(),
             plain_active,
         ))
+    }
+
+    /// Native selection can distinguish genuine empty PostgreSQL storage
+    /// from an empty overlay of a pending/incomplete configuration. Other
+    /// backends keep their existing selection protocol.
+    pub fn names_for_postgres_selection(&self) -> Result<(BTreeSet<String>, bool)> {
+        let names = self.names()?;
+        let genuinely_empty = self.main_configuration
+            && names.is_empty()
+            && offline_rows::active().is_some_and(|rows| rows.empty_postgres_main());
+        Ok((names, genuinely_empty))
     }
 
     /// The named rows as stored (raw deflate for most), each assembled from
@@ -3037,6 +3104,8 @@ pub enum StateBase<'a> {
     /// Nothing is stored: the staged rows are the whole configuration (a
     /// stage for an empty infobase, offline).
     Nothing,
+    /// The caller already holds a checked, complete immutable Config snapshot.
+    Memory(&'a BTreeMap<String, Arc<Vec<u8>>>),
     /// A folder of `<FileName>__part<N>.bin` files: the Config table as the
     /// lab keeps it (`IBCMD_RS_BASE_ROWS_DIR`).
     Folder(&'a Path),
@@ -3083,6 +3152,8 @@ pub struct StateExportReport {
 /// of the stored rows; `output_root` only names the files (the sink receives
 /// `output_root` joined with each relative path). `ConfigDumpInfo.xml` is not
 /// produced: it holds generation ids no stage keeps.
+/// The caller must own the engine lock throughout this operation, as it uses
+/// the same process-wide offline rows and storage views as editor exports.
 #[doc(hidden)]
 pub fn export_staged_state(
     base: StateBase<'_>,
@@ -3098,6 +3169,10 @@ pub fn export_staged_state(
     let _detached = dynamic_generation::StorageViewScope::begin("");
     let stored = match base {
         StateBase::Nothing => offline_rows::OfflineRows::from_memory(std::iter::empty()),
+        StateBase::Memory(rows) => offline_rows::OfflineRows::from_memory(
+            rows.iter()
+                .map(|(name, bytes)| (name.clone(), Arc::clone(bytes))),
+        ),
         StateBase::Folder(dir) => offline_rows::OfflineRows::load(dir)?,
         StateBase::Database { sql, database } => {
             // Every stored row: `with_staged` folds the generation history itself.
@@ -3513,6 +3588,7 @@ pub fn export_storage_image_to_source(
         source_version,
         None,
         true,
+        None,
     )
 }
 
@@ -3540,6 +3616,106 @@ pub fn export_packed_cf_archive_to_source(
     )
 }
 
+/// A complete ordinary archive proof established before source rendering.
+/// Only these validated service rows and declared root forms are exempt from
+/// generic descriptor and subordinate-form discovery respectively.
+struct VerifiedOrdinaryCf {
+    service_rows: BTreeSet<String>,
+    common_forms: BTreeSet<String>,
+}
+
+/// Complete, self-contained ordinary CF source publication. Validate the
+/// actual archive inventory and root/descriptor graph before recognizing the
+/// non-source service rows. The caller renders into a private payload
+/// and publishes only the returned complete path receipt.
+#[doc(hidden)]
+pub fn export_verified_cf_archive_to_source(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<(StorageImageSourceExportReport, BTreeSet<PathBuf>)> {
+    let (_, source_profile, entries) = archive.into_parts();
+    export_verified_ordinary_cf_entries_to_source(
+        source_profile.as_str(),
+        entries.into_iter().map(|entry| entry.into_parts()),
+        output_dir,
+        source_version,
+    )
+}
+
+/// Render complete strict ordinary CF rows assembled by the source compiler.
+#[doc(hidden)]
+pub fn export_verified_ordinary_cf_entries_to_source(
+    source_profile: &str,
+    entries: impl ExactSizeIterator<Item = (String, Vec<u8>)>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<(StorageImageSourceExportReport, BTreeSet<PathBuf>)> {
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    config_check::require_verified_source_environment()?;
+    let mut rows = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    let mut order = Vec::with_capacity(entries.len());
+    for (name, payload) in entries {
+        anyhow::ensure!(
+            folded.insert(name.to_lowercase()),
+            "ambiguous CF entry {name}"
+        );
+        order.push(name.clone());
+        anyhow::ensure!(rows.insert(name, payload).is_none(), "duplicate CF entry");
+    }
+    let names = rows.keys().cloned().collect();
+    config_dump_info::validate_cf_inventory(
+        rows.get(service::VERSIONS)
+            .context("CF has no versions inventory")?,
+        &names,
+    )?;
+    let (_, descriptors) = config_check::descriptor_graph(&rows)?;
+    anyhow::ensure!(
+        rows.keys()
+            .filter(|name| uuid::Uuid::parse_str(name).is_ok())
+            .all(|name| descriptors.contains(name)),
+        "ordinary CF contains an unreferenced standalone descriptor row"
+    );
+    let mut service_rows = [service::ROOT, service::VERSION, service::VERSIONS]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if let Some(deleted) = rows.get(service::DELETED) {
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(deleted)?;
+        anyhow::ensure!(
+            ibcmd_module_blob::parse_deleted_plain(&plain)?.is_empty(),
+            "ordinary CF contains a nonempty deleted service list"
+        );
+        service_rows.insert(service::DELETED.to_owned());
+    }
+    let verified = VerifiedOrdinaryCf {
+        service_rows,
+        common_forms: config_check::declared_common_form_ids(&rows)?,
+    };
+    let entries = order
+        .into_iter()
+        .map(|name| {
+            let payload = rows
+                .remove(&name)
+                .context("verified CF entry disappeared")?;
+            Ok((name, payload))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let report = export_packed_entries_to_source_with_receipt(
+        source_profile,
+        entries,
+        output_dir,
+        false,
+        source_version,
+        None,
+        Some(&verified),
+    )?;
+    let paths = report.complete_source_paths()?.clone();
+    Ok((report, paths))
+}
+
 /// References into a configuration that is not part of the exported
 /// storage: an external data processor/report names configuration objects
 /// and types through its `copyinfo` (`crate::external`). Merged into the
@@ -3565,6 +3741,26 @@ pub fn export_packed_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
+) -> Result<StorageImageSourceExportReport> {
+    export_packed_entries_to_source_with_receipt(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        foreign,
+        None,
+    )
+}
+
+fn export_packed_entries_to_source_with_receipt(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    foreign: Option<&ForeignReferences>,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -3597,6 +3793,7 @@ pub fn export_packed_entries_to_source(
         source_version,
         foreign,
         true,
+        verified_cf,
     )
 }
 
@@ -3614,6 +3811,7 @@ fn export_direct_storage_rows_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
     prepare_output_dir(output_dir, overwrite)?;
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
@@ -3649,6 +3847,7 @@ fn export_direct_storage_rows_to_source(
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
         foreign,
+        verified_cf,
     )?;
     let successful = dumped
         .rows
@@ -3671,6 +3870,20 @@ fn export_direct_storage_rows_to_source(
                 record.part_count,
                 record.packed_bytes,
                 message.clone(),
+            ));
+            continue;
+        }
+        // Only the verified ordinary CF path has independently proved these
+        // complete non-source service rows. An invalid or unknown row keeps
+        // the normal writer's opaque/refusal classification.
+        if verified_cf.is_some_and(|verified| verified.service_rows.contains(&record.logical_name))
+        {
+            entries.push(StorageExportEntryReport::supported_packed(
+                record.logical_name.clone(),
+                record.logical_key.clone(),
+                record.part_count,
+                record.packed_bytes,
+                Vec::new(),
             ));
             continue;
         }
@@ -3713,11 +3926,36 @@ fn export_direct_storage_rows_to_source(
     }
 
     let files_written = count_output_files(output_dir)?;
+    let source_receipt = dumped
+        .written_source_paths
+        .map(|written| {
+            let paths = written
+                .into_iter()
+                .map(|path| {
+                    let path = path.strip_prefix(output_dir)?.to_path_buf();
+                    let normal_components = path
+                        .components()
+                        .all(|component| matches!(component, std::path::Component::Normal(_)));
+                    anyhow::ensure!(
+                        !path.as_os_str().is_empty() && normal_components,
+                        "unclassified extension writer output path"
+                    );
+                    Ok(path)
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
+            Ok::<_, anyhow::Error>(StorageImageSourceReceipt {
+                paths,
+                metadata: dumped.metadata_root_inventory,
+                assets: dumped.source_assets,
+            })
+        })
+        .transpose()?;
 
     Ok(StorageImageSourceExportReport {
         output_dir: output_dir.to_path_buf(),
         source_version: source_version.as_str().to_owned(),
         files_written,
+        source_receipt,
         storage: StorageExportReport::from_parts(
             source_profile,
             physical_entries,
@@ -3851,6 +4089,7 @@ fn dump_table_rows_eager(
         false,
         inventory_plan.config_dump_info_eligible(),
         None,
+        None,
     )
 }
 
@@ -3865,6 +4104,8 @@ struct DumpedTable {
     source_asset_rows: usize,
     source_assets: SourceAssetCompletenessReport,
     metadata_root_inventory: RootMetadataInventoryReport,
+    /// Actual successful writes from the held extension Source renderer.
+    written_source_paths: Option<Vec<PathBuf>>,
     timings: MssqlDumpTimingReport,
     /// What `--base`/`--sync` did, when the export was given them.
     incremental: Option<incremental::IncrementalExportSummary>,
@@ -4059,6 +4300,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         None,
+        None,
     )
 }
 
@@ -4084,6 +4326,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         true,
         false,
         None,
+        None,
     )
 }
 
@@ -4103,6 +4346,7 @@ fn dump_table_rows_with_options_mode(
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
     foreign: Option<&ForeignReferences>,
+    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<DumpedTable> {
     let table_dir = output_dir.join(table);
     if write_binary_rows {
@@ -4137,7 +4381,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let metadata_audit = if extract_metadata_xml
+    let mut metadata_audit = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -4146,6 +4390,14 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataTextRowsAudit::default()
     };
+    if let Some(verified) = verified_cf {
+        // These service rows are completely validated, not unrecognized
+        // metadata or assets. Keep every other discovery miss for the
+        // ordinary strict full-source completeness proof.
+        metadata_audit
+            .misses
+            .retain(|name, _| !verified.service_rows.contains(name));
+    }
     let metadata_texts = &metadata_audit.rows;
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
         validate_interface_descriptors(metadata_texts)?;
@@ -4497,13 +4749,15 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(metadata_texts);
+    let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
+        metadata_texts,
+        verified_cf.map(|verified| &verified.common_forms),
+    );
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let source_asset_discovery_misses = source_asset_discovery_misses(
+    let mut source_asset_discovery_misses = source_asset_discovery_misses(
         metadata_texts,
         &file_names_owned.iter().map(String::as_str).collect(),
         &rows_by_file_name,
@@ -4516,6 +4770,9 @@ fn dump_table_rows_with_options_mode(
         &form_refs,
         &template_refs,
     );
+    if let Some(verified) = verified_cf {
+        source_asset_discovery_misses.retain(|name, _| !verified.service_rows.contains(name));
+    }
     let standalone_refs = if needs_standalone_refs
         && source_assets
             .values()
@@ -4647,7 +4904,19 @@ fn dump_table_rows_with_options_mode(
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
+    // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
+    // extension source export still needs the same actual writer receipt.
+    // Recording the paths is independent of adding that database-only file.
+    let capture_source_receipt = (generate_config_dump_info && verified_cf.is_some())
+        || (extension::active().is_some()
+            && inventory_scope == RootMetadataInventoryScope::Full
+            && source_asset_scope == SourceAssetCompletenessScope::Full);
     let output = OutputWriter::inline().with_existing_folder(output_dir);
+    let output = if capture_source_receipt {
+        output.recording_written()
+    } else {
+        output
+    };
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: false,
@@ -4945,6 +5214,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         RootMetadataInventoryReport::default()
     };
+    let (_, written_paths) = output.finish_with_written()?;
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
@@ -4955,6 +5225,7 @@ fn dump_table_rows_with_options_mode(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        written_source_paths: capture_source_receipt.then_some(written_paths),
         timings: MssqlDumpTimingReport::default(),
         incremental: None,
     })
@@ -4988,6 +5259,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
         source_asset_rows: 0,
         source_assets: SourceAssetCompletenessReport::default(),
         metadata_root_inventory: RootMetadataInventoryReport::default(),
+        written_source_paths: None,
         timings,
         incremental: None,
     }
@@ -5144,6 +5416,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets,
             metadata_root_inventory,
+            written_source_paths: None,
             timings,
             incremental,
         });
@@ -6022,7 +6295,7 @@ fn dump_table_rows_streamed(
     );
     let detail_started = PartClock::start();
     let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(source_asset_metadata_texts);
+        build_form_owner_resolution_diagnostics_from_texts(source_asset_metadata_texts, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",
@@ -6411,6 +6684,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets: SourceAssetCompletenessReport::default(),
             metadata_root_inventory: RootMetadataInventoryReport::default(),
+            written_source_paths: None,
             timings,
             incremental: None,
         });
@@ -6881,6 +7155,7 @@ fn dump_table_rows_streamed(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        written_source_paths: None,
         timings,
         incremental,
     })
@@ -14356,14 +14631,16 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             .get(uuid)
             .map(|subsystem_ref| subsystem_ref.relative_path.clone())
             .unwrap_or_else(|| {
-                PathBuf::from(folder)
-                    .join(sanitize_source_path_segment(&header.name))
-                    .with_extension("xml")
+                PathBuf::from(folder).join(format!(
+                    "{}.xml",
+                    sanitize_source_path_segment(&header.name)
+                ))
             })
     } else {
-        PathBuf::from(folder)
-            .join(sanitize_source_path_segment(&header.name))
-            .with_extension("xml")
+        PathBuf::from(folder).join(format!(
+            "{}.xml",
+            sanitize_source_path_segment(&header.name)
+        ))
     };
     let mut nested_commands = if metadata_kind_can_own_commands(kind)
         && !matches!(
@@ -45917,6 +46194,31 @@ fn install_storage_overlay(
     Ok(headers)
 }
 
+/// Generation-id already proved both raw inventories against its held locks.
+/// Select the same effective view using those exact headers, rather than
+/// silently replacing the physical census with a second unbound read.
+fn install_storage_overlay_with_stage_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    headers: Vec<ConfigRowHeader>,
+    stage_headers: Vec<ConfigRowHeader>,
+) -> Result<Vec<ConfigRowHeader>> {
+    let (overlay, headers) = resolve_storage_overlay_with_stage_headers(
+        sql,
+        database,
+        table,
+        &BTreeSet::new(),
+        headers,
+        true,
+        Some(stage_headers),
+    )?;
+    if let Some(overlay) = overlay {
+        dynamic_generation::install_storage_generation_overlay(database, table, overlay);
+    }
+    Ok(headers)
+}
+
 /// The overlay [`install_storage_overlay`] installs, if there is one, and the
 /// row headers under their published names. Reads the table, installs nothing.
 fn resolve_storage_overlay(
@@ -45930,11 +46232,41 @@ fn resolve_storage_overlay(
     Option<std::sync::Arc<dynamic_generation::StorageGenerationOverlay>>,
     Vec<ConfigRowHeader>,
 )> {
-    let history = generation_history(sql, database, table, selected_file_names, &headers)?;
+    resolve_storage_overlay_with_stage_headers(
+        sql,
+        database,
+        table,
+        selected_file_names,
+        headers,
+        main_configuration,
+        None,
+    )
+}
+
+fn resolve_storage_overlay_with_stage_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    selected_file_names: &BTreeSet<String>,
+    headers: Vec<ConfigRowHeader>,
+    main_configuration: bool,
+    stage_headers: Option<Vec<ConfigRowHeader>>,
+) -> Result<(
+    Option<std::sync::Arc<dynamic_generation::StorageGenerationOverlay>>,
+    Vec<ConfigRowHeader>,
+)> {
+    let history = if stage_headers.is_some() {
+        // The generation-specific path has a complete, held physical
+        // census; a known history row cannot disappear from its payload
+        // query and be mistaken for a configuration without a history.
+        generation_history_from_census(sql, database, table, &headers)?
+    } else {
+        generation_history(sql, database, table, selected_file_names, &headers)?
+    };
     // Only a full run publishes the staged rows: a run that selected a few
     // rows by name reads them from the table, as it always did.
     let staged = if main_configuration && selected_file_names.is_empty() {
-        staged_configuration(sql, database, table)?
+        staged_configuration(sql, database, table, stage_headers)?
     } else {
         None
     };
@@ -46054,6 +46386,37 @@ fn generation_history(
         .ok_or_else(|| anyhow!("{table}.{DYNAMIC_UPDATE_MARKER_ROW} is not a generation history"))
 }
 
+/// The generation-only read binds a known history payload to the already
+/// verified raw header and refuses an omitted or inconsistent result.
+fn generation_history_from_census(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    headers: &[ConfigRowHeader],
+) -> Result<Option<Vec<String>>> {
+    let Some(header) = headers
+        .iter()
+        .find(|row| row.file_name == DYNAMIC_UPDATE_MARKER_ROW)
+    else {
+        return Ok(None);
+    };
+    let names = BTreeSet::from([DYNAMIC_UPDATE_MARKER_ROW.to_owned()]);
+    let rows = fetch_binary_rows(sql, database, table, &names, false)?;
+    let [row] = rows.as_slice() else {
+        bail!("known dynamic generation history payload was not confirmed");
+    };
+    if row.file_name != DYNAMIC_UPDATE_MARKER_ROW
+        || row.part_no != 0
+        || row.data_size != header.data_size
+        || i64::try_from(row.binary.len())? != header.data_size
+    {
+        bail!("dynamic generation history payload differs from its held physical header");
+    }
+    dynamic_generation::dynamic_generation_history(&row.binary)
+        .map(Some)
+        .ok_or_else(|| anyhow!("{table}.{DYNAMIC_UPDATE_MARKER_ROW} is not a generation history"))
+}
+
 /// The generation history of `database`'s `Config` table, oldest first; empty
 /// when no online generation is active. A marker this reader cannot read is an
 /// error, as it is for the export.
@@ -46109,13 +46472,17 @@ fn staged_configuration(
     sql: &crate::sql::SqlExec,
     database: &str,
     table: &str,
+    stage_headers: Option<Vec<ConfigRowHeader>>,
 ) -> Result<Option<StagedConfiguration>> {
     if table != MssqlConfigurationTableRole::Current.sql_name() || offline_rows::active().is_some()
     {
         return Ok(None);
     }
     let saved = MssqlConfigurationTableRole::Saved.sql_name();
-    let headers = fetch_row_headers(sql, database, saved, &BTreeSet::new())?;
+    let headers = match stage_headers {
+        Some(headers) => headers,
+        None => fetch_row_headers(sql, database, saved, &BTreeSet::new())?,
+    };
     if headers.is_empty() {
         return Ok(None);
     }

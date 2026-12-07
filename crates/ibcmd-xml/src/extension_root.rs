@@ -189,6 +189,28 @@ pub fn extension_root_edit(
     edited: &[u8],
     allowed: impl Fn(&str) -> bool,
 ) -> Result<ExtensionRootEdit, Vec<String>> {
+    extension_root_edit_with_version(active, edited, allowed, |old, new| {
+        valid_version(old) && valid_version(new) && old.split('.').count() == new.split('.').count()
+    })
+}
+
+/// Complete independently rendered source graph admission. The caller still
+/// owns the exact typed storage patch and roundtrip proof, rather than the old
+/// positional numeric-version patch contract.
+pub fn compiled_extension_root_edit(
+    active: &[u8],
+    edited: &[u8],
+    allowed: impl Fn(&str) -> bool,
+) -> Result<ExtensionRootEdit, Vec<String>> {
+    extension_root_edit_with_version(active, edited, allowed, |_, _| true)
+}
+
+fn extension_root_edit_with_version(
+    active: &[u8],
+    edited: &[u8],
+    allowed: impl Fn(&str) -> bool,
+    version_transition: impl Fn(&str, &str) -> bool,
+) -> Result<ExtensionRootEdit, Vec<String>> {
     let parse =
         |s| XmlReader::from_slice(s).map_err(|e| vec![format!("invalid Configuration.xml: {e}")]);
     let (a, b) = (parse(active)?, parse(edited)?);
@@ -203,10 +225,7 @@ pub fn extension_root_edit(
         let (Some(old), Some(new)) = (old, new) else {
             return Err(vec!["Properties/Version".into()]);
         };
-        if !valid_version(&old)
-            || !valid_version(&new)
-            || old.split('.').count() != new.split('.').count()
-        {
+        if !version_transition(&old, &new) {
             return Err(vec!["Properties/Version".into()]);
         }
         Some((old, new))
@@ -266,6 +285,27 @@ pub fn extension_root_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_verified_root_admits_only_the_scalar_version_edit() {
+        let original = r#"<MetaDataObject><Configuration uuid="root"><Properties><Name>Ext</Name><Version/><Unknown>keep</Unknown></Properties><ChildObjects/></Configuration></MetaDataObject>"#;
+        let updated = original.replace("<Version/>", "<Version>1.0.903</Version>");
+        assert!(extension_root_edit(original.as_bytes(), updated.as_bytes(), |_| false).is_err());
+        let edit = compiled_extension_root_edit(original.as_bytes(), updated.as_bytes(), |_| false)
+            .unwrap();
+        assert_eq!(edit.version, Some((String::new(), "1.0.903".into())));
+        for invalid in [
+            updated.replace("keep", "changed"),
+            updated.replace("<Version>", "<Version hidden=\"1\">"),
+            updated.replace("1.0.903", "<Nested/>"),
+            updated.replace("uuid=\"root\"", "uuid=\"other\""),
+        ] {
+            assert!(
+                compiled_extension_root_edit(original.as_bytes(), invalid.as_bytes(), |_| false)
+                    .is_err()
+            );
+        }
+    }
     #[test]
     fn formatted_version_and_child_collection_compose_without_masking_properties() {
         let a = "<Configuration uuid='root'><Properties><Comment> keep </Comment><Version>1.2.0.4</Version></Properties><ChildObjects/></Configuration>";

@@ -24,6 +24,11 @@ pub const CAPABILITY_MAIN_WRITE: &str = "mssql.main.write";
 /// The own exclusive `config apply` (`mssql-config-apply`): a stage that needs no
 /// restructuring moved from `ConfigSave` into `Config` in one transaction.
 pub const CAPABILITY_CONFIG_APPLY: &str = "mssql.config.apply";
+/// First publication into an explicitly uninitialized database only.
+pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
+/// Exact-profile own ordinary-module route, not a generic native-parity gate.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_MODULE_PORTABLE: &str =
+    "mssql.config.apply.existing-module.portable";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -47,6 +52,8 @@ pub enum MssqlNativePlatformProfile {
     Platform8_3_27_2214,
     #[value(name = "platform-8.5.1.1150")]
     Platform8_5_1_1150,
+    #[value(name = "platform-8.5.1.1529")]
+    Platform8_5_1_1529,
 }
 
 impl MssqlNativePlatformProfile {
@@ -55,6 +62,7 @@ impl MssqlNativePlatformProfile {
             Self::Platform8_3_27_1989 => "platform-8.3.27.1989",
             Self::Platform8_3_27_2214 => "platform-8.3.27.2214",
             Self::Platform8_5_1_1150 => "platform-8.5.1.1150",
+            Self::Platform8_5_1_1529 => "platform-8.5.1.1529",
         }
     }
 
@@ -98,6 +106,18 @@ impl MssqlNativePlatformProfile {
     /// the native apply on this build.
     pub fn require_config_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY)
+    }
+
+    /// An initial-only capability cannot authorize existing-generation writes.
+    pub fn require_initial_config_apply_supported(self) -> Result<()> {
+        self.require_config_apply_supported()
+            .or_else(|_| self.require_capability(CAPABILITY_CONFIG_APPLY_INITIAL))
+    }
+
+    /// The shared, complete portable module planner has a separate functional
+    /// admission. It never grants native-equivalent general or dynamic apply.
+    pub fn require_portable_existing_module_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_MODULE_PORTABLE)
     }
 
     /// The dynamic apply requires that its generation, its change registrations and
@@ -165,6 +185,7 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
+            Self::Platform8_5_1_1529 => false,
             _ => [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format),
         };
         if admitted {
@@ -1066,20 +1087,9 @@ fn require_declared_fingerprint(
     }
 }
 
-/// Compares a live storage probe with what the claimed profile declares:
-/// the exact five-table column layout, then the profile's `IBVersion` and
-/// schema fingerprints. Returns the schema fingerprint.
-fn check_probe_against_profile(
-    claimed: MssqlNativePlatformProfile,
-    probe: &NativeStorageProbe,
-) -> Result<String> {
-    let required_tables = [
-        "Config",
-        "ConfigCAS",
-        "ConfigCASSave",
-        "ConfigSave",
-        "Params",
-    ];
+/// The measured five-table column contract shared by read-only verification
+/// and the transactional precondition, so they cannot admit different shapes.
+fn expected_storage_columns_for(required_tables: &[&str]) -> Vec<String> {
     let expected_columns = [
         (1, "FileName", "nvarchar", 256, 0, 0, 0),
         (2, "Creation", "datetime2", 6, 19, 0, 0),
@@ -1089,7 +1099,7 @@ fn check_probe_against_profile(
         (6, "BinaryData", "varbinary", -1, 0, 0, 0),
         (7, "PartNo", "int", 4, 10, 0, 0),
     ];
-    let expected = required_tables
+    required_tables
         .iter()
         .flat_map(|table| {
             expected_columns.iter().map(move |column| {
@@ -1099,7 +1109,50 @@ fn check_probe_against_profile(
                 )
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn expected_storage_columns() -> Vec<String> {
+    expected_storage_columns_for(&[
+        "Config",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "ConfigSave",
+        "Params",
+    ])
+}
+
+/// Recheck the same measured column contract inside a caller's publication
+/// transaction. The caller must already hold its storage table locks.
+pub fn storage_column_precondition_sql() -> String {
+    // Files uses the same seven-column row contract. It is checked for
+    // publication without changing the historical five-table profile hash.
+    let expected = expected_storage_columns_for(&[
+        "Config",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "ConfigSave",
+        "Files",
+        "Params",
+    ]);
+    let values = expected
+        .iter()
+        .map(|line| format!("(N'{}')", line.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "IF @@TRANCOUNT=0 THROW 57304,'storage profile guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual SELECT CONCAT(N'COLUMN|',t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable)) FROM sys.tables t JOIN sys.columns c ON c.object_id=t.object_id WHERE t.name IN(N'Config',N'ConfigCAS',N'ConfigCASSave',N'ConfigSave',N'Files',N'Params');\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) THROW 57304,'storage columns differ from the evidenced platform profile',1;\n",
+        expected.len()
+    );
+    format!("EXEC sys.sp_executesql N'{}';\n", body.replace('\'', "''"))
+}
+
+/// Compare the exact column layout and the profile's identity fingerprints.
+fn check_probe_against_profile(
+    claimed: MssqlNativePlatformProfile,
+    probe: &NativeStorageProbe,
+) -> Result<String> {
+    let expected = expected_storage_columns();
     if probe.columns != expected {
         bail!("native storage schema does not exactly match the evidenced five-table fingerprint");
     }
@@ -1174,6 +1227,25 @@ pub fn verify_mssql_storage_profile(
     database: &str,
 ) -> Result<MssqlStorageVerification> {
     claimed.require_config_apply_supported()?;
+    verify_mssql_storage_fingerprints(claimed, client, database)
+}
+
+/// Verify storage for first-only or full exclusive apply. The caller must
+/// separately require an uninitialized active configuration before writing.
+pub fn verify_initial_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
+    claimed.require_initial_config_apply_supported()?;
+    verify_mssql_storage_fingerprints(claimed, client, database)
+}
+
+fn verify_mssql_storage_fingerprints(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
     let db = format!("[{}]", database.replace(']', "]]"));
     let sql_text = format!(
         "SET NOCOUNT ON;
@@ -1745,7 +1817,18 @@ esac
                 .require_config_apply_dynamic_supported()
                 .is_err()
         );
-        for unknown in ["platform-8.5.1.1529", "platform-8.5.1.1151", "platform-8.5"] {
+        let initial = MssqlNativePlatformProfile::Platform8_5_1_1529;
+        initial.require_initial_config_apply_supported().unwrap();
+        initial
+            .require_portable_existing_module_supported()
+            .unwrap();
+        assert_ne!(initial, exact);
+        assert!(initial.require_config_apply_supported().is_err());
+        assert!(initial.require_config_apply_dynamic_supported().is_err());
+        assert!(initial.require_main_write_supported().is_err());
+        assert!(initial.require_extension_write_supported().is_err());
+        assert!(initial.require_extension_storage_format(80_501).is_err());
+        for unknown in ["platform-8.5.1.1151", "platform-8.5"] {
             assert!(<MssqlNativePlatformProfile as ValueEnum>::from_str(unknown, false).is_err());
         }
         // The same schema never proves a different server executable build.

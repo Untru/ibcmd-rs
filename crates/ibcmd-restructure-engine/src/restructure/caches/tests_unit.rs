@@ -1,5 +1,7 @@
 //! Small synthetic checks of the cache decoders and writers (no lab needed).
 
+use ibcmd_restructure::descriptor::LineNumberLength;
+
 use crate::metadata_model::brace::Brace;
 use crate::restructure::caches::help_props::{Entry as HelpEntry, HelpProps};
 use crate::restructure::caches::names_tables::{
@@ -370,7 +372,8 @@ fn a_catalog_and_its_sections_take_their_places_in_the_xdto_model() {
         "T",
         &[primitive_property("Y", "xs:decimal", false)],
     );
-    let section_property = section_property_line(Family::Catalog, "B", "T");
+    let section_property =
+        section_property_line(Family::Catalog, "B", "T", LineNumberLength::LEGACY);
     model
         .add_catalog(
             "B",
@@ -442,6 +445,7 @@ fn a_tabular_section_goes_before_its_owner_and_into_its_properties() {
             "T2",
             Some("T1"),
             &[primitive_property("Y", "xs:decimal", false)],
+            LineNumberLength::LEGACY,
         )
         .unwrap();
     let old_row = position(
@@ -460,12 +464,14 @@ fn a_tabular_section_goes_before_its_owner_and_into_its_properties() {
     // the first section of an object that has some must say which one it follows
     assert!(
         self::model()
-            .add_tabular_section("C", "T0", None, &[])
+            .add_tabular_section("C", "T0", None, &[], LineNumberLength::LEGACY)
             .is_err()
     );
     // a section of an object without any: at the end of the properties
     let mut model = self::model();
-    model.add_tabular_section("A", "T", None, &[]).unwrap();
+    model
+        .add_tabular_section("A", "T", None, &[], LineNumberLength::LEGACY)
+        .unwrap();
     assert!(
         position(&model, "name=\"Code\"")
             < position(
@@ -508,6 +514,7 @@ fn a_document_takes_the_places_of_a_catalog_with_its_own_standard_properties() {
             "Товары",
             None,
             &[primitive_property("Количество", "xs:decimal", false)],
+            LineNumberLength::LEGACY,
         )
         .unwrap();
     assert!(

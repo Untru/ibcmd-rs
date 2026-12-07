@@ -29,14 +29,7 @@ use crate::restructure::caches::xdto_types::{
 
 /// The names of the cache rows (`Params` `FileName`).
 pub mod rows {
-    pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
-    pub const NAMES_TABLES: &str = "a07b62f0-1f01-484a-93d9-d42764cedac0.si";
-    pub const OWNER_MAP: &str = "42ed49cc-765d-4314-bc2d-af425af7bf13.si";
-    pub const SYNONYMS: &str = "facbfffe-feb2-4d30-8930-a557b185e5c4.si";
-    pub const TYPE_SETS: &str = "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si";
-    pub const HELP_PROPS: &str = "c4629235-4823-4320-b8b5-1d08f4c6d612.si";
-    pub const XDTO: &str = "ea13a2c9-0c2f-40fa-b855-710387e3271d.si";
-    pub const REGISTRY: &str = crate::restructure::caches::registry::REGISTRY_ROW;
+    pub use ibcmd_restructure::service_cache::rows::*;
 }
 
 /// One rewritten cache row.
@@ -72,6 +65,45 @@ pub fn reference_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
             })
         })
         .collect()
+}
+
+/// Native enumeration TypeIndex categories follow the schema-declared
+/// generated pair order: Ref, Manager, List (not reference-object slots).
+pub fn enum_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
+    anyhow::ensure!(
+        facts.kind == ibcmd_restructure::service_cache::ENUM_KIND,
+        "not an enum descriptor"
+    );
+    anyhow::ensure!(
+        facts.generated.len() == 3,
+        "unexpected enum generated type count"
+    );
+    let expected = ["Ref", "Manager", "List"];
+    let mut identities = std::collections::BTreeSet::new();
+    let mut slots = Vec::with_capacity(expected.len());
+    for (index, (generated, category)) in facts.generated.iter().zip(expected).enumerate() {
+        anyhow::ensure!(
+            generated.category == category,
+            "unexpected enum generated type order"
+        );
+        for value in [&generated.type_id, &generated.value_id] {
+            anyhow::ensure!(
+                crate::text::is_uuid_text(value),
+                "invalid enum generated type UUID spelling"
+            );
+            let id = uuid::Uuid::parse_str(value)?;
+            anyhow::ensure!(
+                !id.is_nil() && identities.insert(id),
+                "invalid or duplicate enum generated type identity"
+            );
+        }
+        slots.push(TypeSlot {
+            type_id: generated.type_id.clone(),
+            value_id: generated.value_id.clone(),
+            index: u32::try_from(index)?,
+        });
+    }
+    Ok(slots)
 }
 
 /// What a new catalog or document needs besides its own row.
@@ -301,7 +333,12 @@ pub fn new_object(input: &NewObject<'_>) -> Result<Vec<CacheRow>> {
     }
     let mut section_blocks = Vec::new();
     for section in &listed.sections {
-        attribute_lines.push(section_property_line(family, &facts.name, &section.name));
+        attribute_lines.push(section_property_line(
+            family,
+            &facts.name,
+            &section.name,
+            section.line_number_length,
+        ));
         section_blocks.push(section_row_block(
             family,
             &facts.name,
@@ -392,7 +429,7 @@ pub fn section_traversal(
 }
 
 /// The `2203278d` entry of a tabular section: its own type and the type of its row.
-fn section_entry(section: &SectionFacts) -> Entry {
+pub(crate) fn section_entry(section: &SectionFacts) -> Entry {
     let [(section_type, section_value), (row_type, row_value)] = section.types.clone();
     Entry {
         object: section.uuid.clone(),
@@ -490,9 +527,21 @@ pub fn new_tabular_sections(input: &NewSections<'_>) -> Result<Vec<CacheRow>> {
             registry::add_section(&registry_text, kind, owner_uuid, &listed.sections, position)?;
         let row_lines = section_lines(member, &refs)?;
         if kind == "Catalog" {
-            model.add_tabular_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_tabular_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         } else {
-            model.add_document_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_document_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         }
     }
     let mut index = TypeIndex::parse(&cached(input.cache, rows::TYPE_INDEX)?)?;

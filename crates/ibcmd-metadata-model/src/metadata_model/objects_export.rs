@@ -1298,12 +1298,8 @@ fn tabular_section(
     )? {
         properties.children.push(block);
     }
-    let (usage, length) = match wrapper {
-        TsWrapper::Bare(_) => (None, None),
-        TsWrapper::Use(_) => (Some(item(wrapped, 2)?), None),
-        TsWrapper::Length(_) => (None, Some(item(wrapped, 2)?)),
-        TsWrapper::UseAndLength(_) => (Some(item(wrapped, 2)?), Some(item(wrapped, 3)?)),
-    };
+    let usage = wrapper.usage_value(wrapped)?;
+    let length = wrapper.line_number_length(wrapped)?;
     for property in spec.section_tail {
         match *property {
             "Use" => {
@@ -1313,11 +1309,7 @@ fn tabular_section(
                     .push(leaf("Use", code_text(usage, ATTRIBUTE_USE)?));
             }
             "LineNumberLength" => {
-                let length = match length {
-                    Some(length) => atom(length)?.to_string(),
-                    // Rows before 8.3.27 do not store it; the XML writes the default.
-                    None => "5".to_string(),
-                };
+                let length = length.digits().to_string();
                 properties.children.push(leaf("LineNumberLength", length));
             }
             other => bail!("unknown tabular section property {other}"),

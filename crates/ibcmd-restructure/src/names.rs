@@ -8,15 +8,34 @@
 //! one -- the counter is shared. `Params.DBNamesVersion-DBNames` is `{0,<guid>}`, a new random guid at every
 //! change.
 
-use std::io::{Read, Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 
-use crate::brace::{Brace, parse_row, serialize_row};
+use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
+
+/// DBNames kind and logical-schema prefix for an allocated attribute field.
+pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+/// Allocated own tabular-section line number (distinct from an unnumbered
+/// standard register line number).
+pub const LINE_NUMBER_FIELD_KIND: &str = "LineNo";
+
+/// Read the whole physical attribute number before any storage suffix. This
+/// is used to refuse a proposed DBNames allocation occupied in real storage.
+pub fn physical_attribute_number(column: &str) -> Option<u64> {
+    let folded = column.to_ascii_lowercase();
+    let prefix = format!("_{}", ATTRIBUTE_FIELD_KIND.to_ascii_lowercase());
+    let suffix = folded.strip_prefix(&prefix)?;
+    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    suffix.get(..digits)?.parse().ok()
+}
 
 /// One `{<uuid>,"<kind>",<number>}` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +43,14 @@ pub struct NameEntry {
     pub uuid: String,
     pub kind: String,
     pub number: u64,
+}
+
+impl NameEntry {
+    /// These allocated field roles cannot designate physical table owners.
+    pub fn is_field_role(&self) -> bool {
+        self.kind.eq_ignore_ascii_case(ATTRIBUTE_FIELD_KIND)
+            || self.kind.eq_ignore_ascii_case(LINE_NUMBER_FIELD_KIND)
+    }
 }
 
 /// A parsed `DBNames` (main or an extension's).
@@ -38,6 +65,17 @@ impl DbNames {
     /// Parses the inflated text (BOM optional).
     pub fn parse(text: &[u8]) -> Result<Self> {
         let root = parse_row(text).context("DBNames is not brace text")?;
+        Self::from_parsed_row(&root)
+    }
+
+    /// Require the complete serialized grammar before using the shared
+    /// semantic model for a configuration publication plan.
+    pub fn parse_strict(text: &[u8]) -> Result<Self> {
+        let root = parse_row_strict(text).context("DBNames has invalid framing")?;
+        Self::from_parsed_row(&root)
+    }
+
+    fn from_parsed_row(root: &Brace) -> Result<Self> {
         let outer = root.as_list().context("DBNames is not a list")?;
         let [max, table] = outer else {
             bail!("DBNames has {} elements, expected 2", outer.len());
@@ -125,6 +163,33 @@ impl DbNames {
             .find(|entry| entry.kind == kind && entry.number == number)
     }
 
+    /// Validate a held main book before structural allocation, without
+    /// changing the read-only parser or other existing allocation routes.
+    /// All kinds share a number space; an unused historical owner remains
+    /// occupied. Different roles of one UUID are legitimate.
+    pub fn structural_allocation_ledger(&self) -> Result<BTreeMap<u64, &NameEntry>> {
+        ensure!(
+            self.max > 0 && self.max <= i64::MAX as u64,
+            "conflicting DBNames allocation ledger: invalid header"
+        );
+        let mut numbers = BTreeMap::new();
+        let mut owners = BTreeSet::new();
+        for entry in &self.entries {
+            let owner = uuid::Uuid::parse_str(&entry.uuid)
+                .context("invalid DBNames allocation identity")?;
+            ensure!(
+                owner.to_string().eq_ignore_ascii_case(&entry.uuid)
+                    && !entry.kind.is_empty()
+                    && entry.number > 0
+                    && entry.number <= self.max
+                    && numbers.insert(entry.number, entry).is_none()
+                    && owners.insert((owner, entry.kind.to_ascii_lowercase())),
+                "conflicting DBNames allocation ledger: duplicate or out-of-range name/owner"
+            );
+        }
+        Ok(numbers)
+    }
+
     /// Appends `{uuid,"kind",number}` and moves the header to `number`. The
     /// number must be above every number handed out.
     pub fn append(&mut self, uuid: &str, kind: &str, number: u64) -> Result<()> {
@@ -208,6 +273,17 @@ mod tests {
     }
 
     #[test]
+    fn strict_names_framing_shares_the_legacy_semantic_model() {
+        let names = DbNames::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(DbNames::parse_strict(SAMPLE.as_bytes()).unwrap(), names);
+        let empty = DbNames::parse(b"{52,{0}}").unwrap();
+        for text in [b"{52,,{0}}".as_slice(), b"{52,{0},}"] {
+            assert_eq!(DbNames::parse(text).unwrap(), empty);
+            assert!(DbNames::parse_strict(text).is_err());
+        }
+    }
+
+    #[test]
     fn the_row_form_is_raw_deflate_of_the_text() {
         let names = DbNames::parse(SAMPLE.as_bytes()).unwrap();
         let row = names.to_row().unwrap();
@@ -257,5 +333,13 @@ mod tests {
             "8312e710-0000-4000-8000-00000000abcd"
         );
         assert!(parse_version(b"{1,x}").is_err());
+    }
+
+    #[test]
+    fn physical_attribute_number_binds_the_entire_decimal_identity() {
+        assert_eq!(physical_attribute_number("_Fld55"), Some(55));
+        assert_eq!(physical_attribute_number("_FLD550_TYPE"), Some(550));
+        assert_eq!(physical_attribute_number("_Fld"), None);
+        assert_eq!(physical_attribute_number("_Reference55"), None);
     }
 }

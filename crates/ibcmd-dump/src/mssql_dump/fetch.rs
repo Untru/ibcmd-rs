@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
 use super::dynamic_generation::Selection;
@@ -806,9 +806,15 @@ fn bcp_queryout_row_parts(
 /// stored bytes instead of the database's. `mssql-audit-source-parity` writes
 /// the rows a load would stage there (`IBCMD_RS_WRITE_STAGED_ROWS_DIR`), so an
 /// export run this way reads exactly what a load followed by an export would.
+static ROW_OVERRIDE_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+pub(super) fn row_overrides_configured() -> bool {
+    ROW_OVERRIDE_DIR.get().is_some_and(Option::is_some)
+        || std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").is_some()
+}
+
 fn apply_row_overrides(table: &str, mut rows: Vec<BinaryConfigRow>) -> Vec<BinaryConfigRow> {
-    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let Some(dir) = DIR
+    let Some(dir) = ROW_OVERRIDE_DIR
         .get_or_init(|| std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").map(PathBuf::from))
         .as_ref()
     else {
@@ -1178,6 +1184,76 @@ pub(super) fn fetch_row_headers(
     let query = build_fetch_row_headers_sql(database, table, selected_file_names);
     fetch_row_headers_query(sql, &query)
         .with_context(|| format!("failed to fetch {table} row headers of {database}"))
+}
+
+/// Read the actual physical part lengths of one table through the held
+/// generation session. The count is the receipt from the caller's base
+/// table lock, not an allocation hint or a count of assembled names.
+pub(super) fn generation_raw_headers(
+    sql: &SqlExec,
+    database: &str,
+    table: &str,
+    expected_count: u64,
+) -> Result<(Vec<ConfigRowHeader>, BTreeMap<String, i64>)> {
+    let SqlBackend::Client(client) = sql.backend() else {
+        bail!("generation identity requires an own physical row census");
+    };
+    ensure!(
+        offline_rows::active().is_none(),
+        "generation MSSQL census cannot use an offline source"
+    );
+    // Read the base table, not the derived effective-view expression. The
+    // already-held shared table lock covers this exact physical inventory.
+    let query = format!(
+        "SET NOCOUNT ON;\nSELECT FileName, PartNo, DataSize, CONVERT(bigint, DATALENGTH(BinaryData))\nFROM {}.dbo.{}\nORDER BY FileName, PartNo\nOPTION (EXPAND VIEWS);",
+        super::quote_ident(database),
+        super::quote_ident(table)
+    );
+    journal_client_request(sql, &query, || {
+        let mut headers = Vec::new();
+        let mut lengths = BTreeMap::<String, i64>::new();
+        let mut count = 0u64;
+        client.read_rows(&query, &[], &mut |mut row| {
+            crate::cancel::check()?;
+            ensure!(
+                row.values.len() == 4,
+                "invalid {table} physical generation census row"
+            );
+            count = count
+                .checked_add(1)
+                .context("generation census row count overflow")?;
+            ensure!(
+                count <= expected_count,
+                "{table}: physical generation census exceeds locked row count"
+            );
+            let part_no = i32::try_from(row.i64(1)?).context("generation PartNo out of range")?;
+            let data_size = row.i64(2)?;
+            let actual_len = row
+                .i64(3)
+                .context("generation BinaryData length is not a non-null integer")?;
+            ensure!(actual_len >= 0, "negative generation BinaryData length");
+            let file_name = row.take_text(0)?;
+            let length = lengths.entry(file_name.clone()).or_default();
+            *length = length
+                .checked_add(actual_len)
+                .context("generation physical byte count overflow")?;
+            headers
+                .try_reserve(1)
+                .context("allocate generation physical headers")?;
+            headers.push(ConfigRowHeader {
+                file_name,
+                part_no,
+                data_size,
+            });
+            Ok(())
+        })?;
+        ensure!(
+            count == expected_count,
+            "{table}: physical generation census ({count}) differs from locked row count ({expected_count})"
+        );
+        crate::cancel::check()?;
+        Ok((headers, lengths))
+    })
 }
 
 /// `file_name, part_no, data_size` rows of one header query.

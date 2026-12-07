@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::storage::{StorageEntry, StorageImage};
 
@@ -614,7 +614,7 @@ fn metadata_descriptor(path: &str, bytes: &[u8]) -> bool {
 
 /// `diff_trees` for a tree an editor may have saved: `ConfigDumpInfo.xml` is
 /// derived and left out, and a module counts as changed only by its text.
-fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
+pub(crate) fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
     let (a, b) = (relative_files(base)?, relative_files(edited)?);
     let mut diff = TreeDiff::default();
     for path in a.intersection(&b) {
@@ -1050,6 +1050,35 @@ fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Ran
     }
     let version = properties[L::VERSION].clone();
     Ok((text, version))
+}
+
+/// Complete verified first-stage source patch. The chosen root slot must
+/// match the original rendered scalar; the caller must verify the complete
+/// proposed export. The historic positional update stays unchanged.
+pub(crate) fn patch_verified_root_scalar(
+    packed: &[u8],
+    key: &str,
+    old: &str,
+    new: &str,
+) -> Result<Vec<u8>> {
+    let valid = |value: &str| {
+        value.is_empty()
+            || (value.split('.').count() >= 2
+                && value
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    };
+    ensure!(
+        old != new && valid(old) && valid(new),
+        "unmeasured extension scalar Version"
+    );
+    let (mut text, range) = root_version_range(packed, key)?;
+    ensure!(
+        &text[range.clone()] == format!("\"{old}\""),
+        "captured root Version differs from complete source"
+    );
+    text.replace_range(range, &format!("\"{new}\""));
+    crate::module_blob::deflate_raw(text.as_bytes())
 }
 
 pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {

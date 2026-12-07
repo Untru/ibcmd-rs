@@ -91,6 +91,32 @@ pub struct Header {
     pub comment: String,
 }
 
+/// Check the textual domains used by metadata registry serialization. Display
+/// text remains unrestricted; object names and language tags are identifiers.
+pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> Result<()> {
+    let mut chars = name.chars();
+    anyhow::ensure!(
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|ch| ch.is_alphanumeric() || ch == '_'),
+        "metadata name is not a 1C identifier"
+    );
+    let mut languages = std::collections::BTreeSet::new();
+    anyhow::ensure!(
+        synonyms.iter().all(|(language, _)| {
+            let mut parts = language.split(['-', '_']);
+            parts.next().is_some_and(|first| {
+                !first.is_empty() && first.bytes().all(|ch| ch.is_ascii_alphabetic())
+            }) && parts
+                .all(|part| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_alphanumeric()))
+                && languages.insert(language.as_str())
+        }),
+        "metadata synonym language is malformed, empty or duplicated"
+    );
+    Ok(())
+}
+
 impl Header {
     pub fn from_properties(uuid: &str, properties: &Element) -> Self {
         Self {
@@ -279,7 +305,10 @@ fn child_objects<'a>(
 /// ([`tree_stores_layout_8_5_1`]).
 pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
     context.platform().form_layout() >= ibcmd_platform::FormLayout::V8_5_1
-        && tree_stores_layout_8_5_1(&context.root)
+        && context.source.bound_form_layout().map_or_else(
+            || tree_stores_layout_8_5_1(&context.root),
+            |layout| layout >= ibcmd_platform::FormLayout::V8_5_1,
+        )
 }
 
 /// Whether platform 8.5 stores the configuration of the XML 2.21 tree at
@@ -843,6 +872,15 @@ pub struct StyleItem {
     pub value: StyleItemValue,
 }
 
+/// A canonical StyleItem descriptor value using the measured 8.5 palette
+/// vocabulary. This fact is used by first publication's shape admission;
+/// source compilation and export behavior remain unchanged.
+pub fn style_item_uses_modern_palette(properties: &Element) -> bool {
+    properties.child("Value").is_some_and(|value| {
+        ibcmd_1c_vocab::palette::index_of_spelling(value.text.trim()).is_some()
+    })
+}
+
 impl StyleItem {
     pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
         let p = object.properties()?;
@@ -1111,9 +1149,6 @@ impl CommandGroup {
     }
 }
 
-/// The class a common command's `{2,<uuid>,<class>}` identity names.
-const COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
-
 #[doc(hidden)]
 pub const PARAMETER_USE_MODES: &[(&str, i64)] = &[("Single", 0), ("Multiple", 1)];
 
@@ -1199,7 +1234,7 @@ impl CommonCommand {
                     brace_list![
                         Brace::num(2),
                         Brace::uuid(&self.header.uuid),
-                        Brace::atom(COMMAND_CLASS)
+                        Brace::atom(ibcmd_schema::command_service_cache::COMMON_COMMAND_CLASS)
                     ],
                     details,
                 ],
@@ -1207,6 +1242,13 @@ impl CommonCommand {
             Brace::num(0),
         ]
     }
+}
+
+/// Native command group identities are reserved even in a closed configuration.
+pub fn is_native_command_group_identity(id: &str) -> bool {
+    ibcmd_1c_vocab::COMMON_COMMAND_GROUPS
+        .iter()
+        .any(|(uuid, _)| *uuid == id)
 }
 
 /// A `<Group>` reference: a platform group by name or `CommandGroup.<name>`.
@@ -1222,7 +1264,9 @@ fn command_group_uuid(reference: &str, context: &DescriptorContext) -> Result<St
         return resolve(context, reference);
     }
     // `0:<uuid>`: a group spelled by its uuid.
-    if let Some(uuid) = reference.strip_prefix("0:") {
+    if let Some(uuid) =
+        reference.strip_prefix(ibcmd_schema::command_service_cache::EXPLICIT_UUID_REFERENCE_PREFIX)
+    {
         return Ok(uuid.to_ascii_lowercase());
     }
     bail!("unsupported command group {reference:?}")

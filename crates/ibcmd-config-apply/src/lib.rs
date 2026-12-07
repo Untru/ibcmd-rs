@@ -6,8 +6,14 @@
 //! root re-exports each at its old path. The developer command,
 //! `run_command`, stays in the root.
 
+pub mod config_repair;
+pub mod config_reset;
+pub mod file_apply;
 pub mod mssql_config_apply;
+pub mod portable;
+pub mod postgres_apply;
 pub mod restructure;
+pub mod snapshot;
 
 // The crates behind the root facades the moved code names by their root
 // paths (`crate::sql::…`, `crate::metadata_model::…`, `crate::apply_check::…`,

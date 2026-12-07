@@ -14,6 +14,7 @@ pub struct ReadLimits {
 
 #[derive(Clone)]
 pub(crate) struct ReadBudget {
+    bounded: bool,
     state: std::sync::Arc<std::sync::Mutex<Counters>>,
     check: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
@@ -28,6 +29,7 @@ impl ReadBudget {
         check: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            bounded: true,
             state: std::sync::Arc::new(std::sync::Mutex::new(Counters {
                 records: limits.max_records,
                 binary_bytes: limits.max_binary_bytes,
@@ -35,6 +37,22 @@ impl ReadBudget {
             })),
             check: std::sync::Arc::new(check),
         }
+    }
+    pub(crate) fn source(check: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        let mut budget = Self::new(
+            ReadLimits {
+                max_records: usize::MAX,
+                max_binary_bytes: u64::MAX,
+                max_object_bytes: u64::MAX,
+            },
+            check,
+        );
+        budget.bounded = false;
+        budget
+    }
+
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.bounded
     }
     pub(crate) fn check(&self) -> Result<()> {
         (self.check)()

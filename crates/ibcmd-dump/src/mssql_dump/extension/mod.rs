@@ -35,6 +35,12 @@ use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
 use ibcmd_core::storage::StorageImage;
+
+pub(super) mod base_snapshot;
+pub use base_snapshot::{
+    file_active_extension_base_provider, file_active_extension_base_provider_for_write,
+    mssql_active_extension_base_provider,
+};
 use sha1::{Digest, Sha1};
 
 use super::{
@@ -47,8 +53,11 @@ use crate::sql::SqlExec;
 mod defined_types;
 mod form;
 mod project;
+mod standalone;
 #[doc(hidden)]
 pub use defined_types::{BaseDefinedType, read_base_defined_type};
+#[doc(hidden)]
+pub use standalone::standalone_local_cfe_paths;
 #[doc(hidden)]
 pub mod properties;
 pub(super) mod root;
@@ -1153,6 +1162,84 @@ pub fn export_extension_image_to_source(
     )
 }
 
+/// Database-style extension export from the exact assembled active CAS
+/// archive. Retain Source accounting rather than constructing a second,
+/// compatibility-bounded in-memory StorageImage of the same payloads.
+#[doc(hidden)]
+pub fn export_active_extension_rows_to_source(
+    mut rows: BTreeMap<String, Vec<u8>>,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    base: BaseIndexProvider,
+    source_profile: &'static str,
+) -> Result<StorageImageSourceExportReport> {
+    use super::cas::CasManifest;
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{
+        limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::StorageBuildError,
+    };
+    let packed_manifest = rows
+        .remove("configinfo")
+        .context("active CAS archive has no manifest")?;
+    let manifest = CasManifest::decode_source(&packed_manifest)?;
+    let identity = manifest.identity();
+    let observed = match identity.storage_format {
+        80_327 => InfobaseConfigSourceVersion::V2_20,
+        80_501 => InfobaseConfigSourceVersion::V2_21,
+        _ => bail!("unclassified active CAS archive profile"),
+    };
+    anyhow::ensure!(
+        observed == source_version && !identity.configuration_id.is_nil(),
+        "active CAS archive identity or profile differs"
+    );
+    let root = identity.configuration_id.hyphenated().to_string();
+    let mut decoder =
+        PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
+    let mut records = Vec::new();
+    records.try_reserve_exact(manifest.entries().len())?;
+    for entry in manifest.entries() {
+        crate::cancel::check()?;
+        let packed = rows
+            .remove(&entry.logical_name)
+            .context("active CAS archive is missing a manifest body")?;
+        entry.content_hash.verify_source_bytes(&packed)?;
+        decoder.verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        })?;
+        if entry.logical_name == root {
+            validate_cfe_root_descriptor(&packed, &root)?;
+        }
+        records.push((
+            DirectStorageExportRecord {
+                logical_name: entry.logical_name.clone(),
+                logical_key: entry.logical_name.clone(),
+                part_count: 1,
+                packed_bytes: packed.len(),
+            },
+            packed,
+        ));
+    }
+    anyhow::ensure!(
+        rows.is_empty()
+            && records
+                .iter()
+                .any(|(record, _)| record.logical_name == root),
+        "active CAS archive contains an incomplete or unclassified manifest inventory"
+    );
+    let physical_entries = records.len();
+    export_extension_records_to_source(
+        records,
+        Some(source_profile.to_owned()),
+        physical_entries,
+        output_dir,
+        false,
+        source_version,
+        Some(base),
+        true,
+    )
+}
+
 /// File and database extensions share the same adoption normalization and XML
 /// projection. A CFE's manifest is checked against the exact packed payloads
 /// before it is accepted; it is a container index, not an XML source asset.
@@ -1205,12 +1292,7 @@ pub fn export_extension_entries_with_base_to_source(
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
-        .context("CFE configuration root descriptor")?
-        .context("CFE configuration root has no adopted header")?;
-    if !root.is_root {
-        bail!("CFE manifest identity {root_name} does not name a configuration root");
-    }
+    validate_cfe_root_descriptor(root_payload, &root_name)?;
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
         let payload = names
@@ -1384,6 +1466,7 @@ fn export_extension_records_to_source(
         // foreign references.
         None,
         write_dump_info,
+        None,
     );
     let context = active();
     drop(guard);
@@ -1431,6 +1514,9 @@ fn export_extension_records_to_source(
         }
     }
     entries.extend(refused);
+    // Successful projection only rewrites paths already in the writer's
+    // receipt. Removal on a projection error is paired with a failed row;
+    // a strict source caller cannot authorize that incomplete receipt.
     report.storage = StorageExportReport::from_parts(
         report.storage.source_profile.clone(),
         report.storage.physical_entries,
@@ -1476,6 +1562,73 @@ pub fn base_index_provider(
     Arc::new(move || fetch_base_indexes(&sql, &database, source_version).ok())
 }
 
+#[doc(hidden)]
+pub struct BaseDescriptorSources {
+    pub references: BTreeMap<String, String>,
+    pub descriptors: BTreeMap<String, (PathBuf, Vec<u8>)>,
+}
+
+/// Read selected base descriptors using the same catalogue owner and type
+/// indexes as the main-configuration exporter.
+#[doc(hidden)]
+pub fn read_base_descriptor_sources(
+    sql: &SqlExec,
+    database: &str,
+    ids: &std::collections::BTreeSet<String>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<BaseDescriptorSources> {
+    let rows = super::fetch::fetch_metadata_rows(sql, database, "Config")?;
+    let texts = super::build_metadata_text_rows(&rows);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    if ids.is_empty() {
+        return Ok(BaseDescriptorSources {
+            references: objects.references,
+            descriptors: BTreeMap::new(),
+        });
+    }
+    let types = super::build_metadata_type_indexes_from_texts(&texts);
+    let forms = super::build_complete_form_source_reference_index(&texts);
+    let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
+    let type_leaves =
+        super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
+    let mut descriptors = BTreeMap::new();
+    for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
+        let source = super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
+            row,
+            &types.references,
+            &types.reference_collisions,
+            &objects.references,
+            &objects.resolutions,
+            &objects.references,
+            &objects.references,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &forms,
+            &templates,
+            &BTreeMap::new(),
+            version,
+            &type_leaves,
+        )
+        .with_context(|| format!("cannot export the active base descriptor {}", row.file_name))?;
+        anyhow::ensure!(
+            descriptors
+                .insert(row.file_name.clone(), (source.relative_path, source.xml))
+                .is_none(),
+            "active base descriptor {} is ambiguous",
+            row.file_name,
+        );
+    }
+    anyhow::ensure!(
+        ids.iter().all(|id| descriptors.contains_key(id)),
+        "an active base descriptor is absent"
+    );
+    Ok(BaseDescriptorSources {
+        references: objects.references,
+        descriptors,
+    })
+}
+
 /// The indexes of [`fetch_base_indexes`] over metadata rows already read.
 #[expect(private_interfaces, reason = "moved verbatim in #559; cleanup later")]
 pub(crate) fn base_indexes_from_rows(
@@ -1483,10 +1636,31 @@ pub(crate) fn base_indexes_from_rows(
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
     let texts = super::build_metadata_text_rows(rows);
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    base_indexes_from_texts(&texts, source_version)
+}
+
+/// A closed declared base graph cannot silently lose a descriptor while it
+/// is converted to the indexes used by the extension renderer.
+pub(super) fn base_indexes_from_rows_checked(
+    rows: &[super::ConfigRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<ResolvedIndexes> {
+    let audit = super::build_metadata_text_rows_audited(rows);
+    anyhow::ensure!(
+        audit.rows.len() == rows.len() && audit.misses.is_empty(),
+        "incomplete extension base metadata index"
+    );
+    Ok(base_indexes_from_texts(&audit.rows, source_version))
+}
+
+fn base_indexes_from_texts(
+    texts: &[super::MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> ResolvedIndexes {
+    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
-        &texts,
+        texts,
         &objects.references,
         &types.references,
     );
@@ -1529,7 +1703,7 @@ pub(crate) fn base_indexes_from_rows(
         catalog_fields,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
-            &texts,
+            texts,
             source_version,
         ),
         ..ResolvedIndexes::default()
@@ -1588,6 +1762,27 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+    /// The outer Configuration UUID rather than its inner module-group UUID.
+    root_identity: Option<String>,
+}
+
+/// Check the standalone CFE configuration root before using its manifest.
+pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
+    let root = normalize_row(packed)
+        .context("CFE configuration root descriptor")?
+        .context("CFE configuration root has no adopted header")?;
+    if !root.is_root {
+        bail!("CFE manifest identity {root_name} does not name a configuration root");
+    }
+    let identity = root
+        .root_identity
+        .context("CFE configuration root has no valid outer UUID")?;
+    if !identity.eq_ignore_ascii_case(root_name) {
+        bail!(
+            "CFE manifest identity {root_name} does not match the root descriptor UUID {identity}"
+        );
+    }
+    Ok(())
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
@@ -1606,11 +1801,22 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
+    let root_identity = if is_root {
+        let text = normalized.text.trim();
+        if scan_braced_end(text, 0) == Some(text.len()) {
+            super::refs::configuration_root_envelope_identity(text)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let packed = ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
         is_root,
+        root_identity,
     }))
 }
 
@@ -1953,6 +2159,36 @@ mod tests {
         assert!(normalize_descriptor(text).is_err());
     }
 
+    #[test]
+    fn cfe_root_descriptor_must_match_manifest_configuration_identity() {
+        let packed = include_bytes!(
+            "../../../../../tests/fixtures/native-evidence/extension-empty/rows/6a5f6dac-3040-4142-b853-482f745e1e4b.bin"
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_ok()
+        );
+        assert!(
+            validate_cfe_root_descriptor(packed, "6A5F6DAC-3040-4142-B853-482F745E1E4B").is_ok()
+        );
+        for wrong in [
+            "efc14f05-e4ab-4235-8c63-9082143c3ca9",
+            "3bb3cd0d-9a33-4347-a696-a171c77bee19",
+        ] {
+            assert!(
+                validate_cfe_root_descriptor(packed, wrong)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match the root descriptor UUID")
+            );
+        }
+        let mut trailing = ibcmd_module_blob::inflate_raw(packed).unwrap();
+        trailing.extend_from_slice(b"{}");
+        let packed = ibcmd_module_blob::deflate_raw(&trailing).unwrap();
+        assert!(
+            validate_cfe_root_descriptor(&packed, "6a5f6dac-3040-4142-b853-482f745e1e4b").is_err()
+        );
+    }
+
     /// The extension context is process-wide, and the ordinary converters read
     /// it: a test that runs an extension export beside the other tests of this
     /// process would turn some of them into extension conversions. Such a test
@@ -1987,6 +2223,7 @@ mod tests {
         ) {
             return;
         }
+        let _engine = ibcmd_cancel::engine();
         use crate::mssql_dump::MetadataSourceFailureClass;
         use crate::mssql_dump::configuration_interface_pair_tests::{fixture, physical, tuple_mut};
         use ibcmd_metadata_model::metadata_model::brace::Brace;
@@ -2035,11 +2272,8 @@ mod tests {
         use flate2::{Compression, write::DeflateEncoder};
         use std::io::Write as _;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        // The isolated child still uses the engine's shared global-state lock.
+        let _engine = ibcmd_cancel::engine();
 
         const ROOT: &str = "6a5f6dac-3040-4142-b853-482f745e1e4b";
         const LANGUAGE: &str = "efc14f05-e4ab-4235-8c63-9082143c3ca9";
@@ -2376,11 +2610,7 @@ mod tests {
         let dir = root.join(case);
         let image = upstream_image(&dir)?;
 
-        // One export at a time: the extension context is process-wide.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _guard = ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _engine = ibcmd_cancel::engine();
         let out = std::env::temp_dir().join(format!(
             "ibcmd-upstream-{}-{}",
             std::process::id(),

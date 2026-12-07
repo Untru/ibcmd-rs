@@ -12,13 +12,13 @@
 //! writes work (measured); a deleted row is rebuilt in memory by the platform.
 
 use anyhow::{Context, Result, bail};
+use ibcmd_1c_text::platform_base64;
 
-use crate::module_blob::{decode_base64_mime, encode_base64};
+use crate::module_blob::decode_base64_mime;
 use crate::restructure::schema::TypeEntry;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
 const SUFFIX: &str = "}\r\n}\r\n}";
-const LINE: usize = 64;
 const SEPARATOR: &str = "\r\r\n";
 const CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
 
@@ -70,25 +70,15 @@ fn join(parts: &Parts) -> Vec<u8> {
 }
 
 pub(super) fn render_xml_row(xml: &[u8], bom: bool) -> Vec<u8> {
-    let encoded = encode_base64(xml);
-    let mut text =
-        String::with_capacity(encoded.len() + encoded.len() / LINE * SEPARATOR.len() + 64);
-    text.push_str(PREFIX);
-    let mut lines = encoded.as_bytes().chunks(LINE).peekable();
-    while let Some(line) = lines.next() {
-        text.push_str(std::str::from_utf8(line).unwrap_or_default());
-        // Every full line ends with the separator, the last one too when it is full (case b2: the base64
-        // of the model was a multiple of 64 characters long and the platform wrote the separator before `}`).
-        if lines.peek().is_some() || line.len() == LINE {
-            text.push_str(SEPARATOR);
-        }
-    }
-    text.push_str(SUFFIX);
-    let mut out = Vec::with_capacity(text.len() + 3);
+    // The platform terminates every full base64 line, including the last one.
+    let encoded = platform_base64(xml);
+    let mut out = Vec::with_capacity(PREFIX.len() + encoded.len() + SUFFIX.len() + 3);
     if bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(PREFIX.as_bytes());
+    out.extend_from_slice(encoded.as_bytes());
+    out.extend_from_slice(SUFFIX.as_bytes());
     out
 }
 

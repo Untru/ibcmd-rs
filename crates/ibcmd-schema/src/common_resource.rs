@@ -1,0 +1,54 @@
+//! Native scalar-resource envelopes shared by the existing template codec.
+//!
+//! The BinaryData/AddIn writer emits UTF8 BOM + `{1,{#base64:...}}` with
+//! platform line wrapping. These are protocol fields, not source-tree slots.
+
+pub struct BinaryTemplateBody;
+
+impl BinaryTemplateBody {
+    pub const FIELD_COUNT: usize = 2;
+    pub const MARKER_SLOT: usize = 0;
+    pub const PAYLOAD_SLOT: usize = 1;
+    pub const MARKER: &'static str = "1";
+    /// Root, marker, wrapper, token. These are shape bounds, not byte quotas.
+    pub const MAX_DEPTH: usize = 2;
+    pub const MAX_NODES: usize = 4;
+}
+
+/// Exact nesting of the measured common picture body (root, marker,
+/// transparency list and its four fields, two payload lists, base64 token).
+pub struct CommonPictureBody;
+impl CommonPictureBody {
+    pub const MAX_DEPTH: usize = 3;
+    pub const MAX_NODES: usize = 10;
+}
+
+/// One native base64 wrapper, also used by HTML template pages/files.
+pub struct Base64Payload;
+
+impl Base64Payload {
+    pub const FIELD_COUNT: usize = 1;
+    pub const TOKEN_SLOT: usize = 0;
+    pub const PREFIX: &'static str = "#base64:";
+}
+
+/// Only the scalar common-template body kinds measured for first publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarTemplateKind {
+    Text,
+    Binary,
+}
+
+impl ScalarTemplateKind {
+    pub fn from_native_code(code: i64) -> Option<Self> {
+        let name = super::external_named::TEMPLATE_TYPES
+            .iter()
+            .find(|(_, value)| *value == code)?
+            .0;
+        match name {
+            "TextDocument" => Some(Self::Text),
+            "BinaryData" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}

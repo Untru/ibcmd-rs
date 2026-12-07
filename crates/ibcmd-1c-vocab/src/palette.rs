@@ -1,6 +1,6 @@
 //! The platform 8.5 colour palette, by the index a colour tuple stores.
 //!
-//! The first eight indices are sequential; `Gray` is `15`, not `8`, so the
+//! The first nine indices are sequential; `Gray` is `15`, not `9`, so the
 //! index is data and not a position in this table. The 8.5 writer stores
 //! `{4,4,{<index>},5}` for a `pal:` spelling.
 
@@ -14,6 +14,7 @@ pub const PALETTE_COLORS: &[(&str, u8)] = &[
     ("Green", 5),
     ("LightBlue", 6),
     ("Blue", 7),
+    ("Violet", 8),
     ("Gray", 15),
 ];
 
@@ -31,6 +32,13 @@ pub fn index_of(name: &str) -> Option<u8> {
         .find_map(|(candidate, index)| (candidate == &name).then_some(*index))
 }
 
+/// Recognize a canonical XML spelling of the measured modern palette, not
+/// a similarly named web or style colour.
+pub fn index_of_spelling(value: &str) -> Option<u8> {
+    const XML_PREFIX: &str = "pal:";
+    index_of(value.strip_prefix(XML_PREFIX)?)
+}
+
 /// The revision-four colour record shared by the form and spreadsheet writers.
 pub fn encode_native_record(name: &str) -> Option<String> {
     let index = index_of(name)?;
@@ -42,13 +50,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_violet_index_has_a_bidirectional_palette_identity() {
+        assert_eq!(index_of("Violet"), Some(8));
+        assert_eq!(index_of_spelling("pal:Violet"), Some(8));
+        assert_eq!(index_of_spelling("web:Violet"), None);
+        assert_eq!(by_index(8), Some("Violet"));
+        assert_eq!(
+            encode_native_record("Violet").as_deref(),
+            Some("{4,4,{8},5}")
+        );
+    }
+
+    #[test]
     fn every_row_answers_in_both_directions() {
         for (name, index) in PALETTE_COLORS {
             assert_eq!(by_index(*index), Some(*name));
             assert_eq!(index_of(name), Some(*index));
         }
         assert_eq!(index_of("Gray"), Some(15));
-        assert_eq!(by_index(8), None);
+        assert_eq!(by_index(9), None);
         assert_eq!(by_index(16), None);
         assert_eq!(
             encode_native_record("Gray").as_deref(),
