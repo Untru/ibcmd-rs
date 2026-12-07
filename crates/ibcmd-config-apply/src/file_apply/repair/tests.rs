@@ -225,9 +225,13 @@ fn populated_ordinary_enum_repair_preserves_stage_and_recreates_exact_donor_rows
         reordered.reverse();
         mutate_rows(&base, &seed_definition.name, &reordered);
         let mut held = open_for_write(&base).unwrap();
+        assert!(seed_definition.indexes.len() > 1);
         assert_eq!(
             held.verify_table_indexes(&seed_definition.name).unwrap(),
-            seed_rows.len()
+            seed_rows
+                .len()
+                .checked_mul(seed_definition.indexes.len())
+                .unwrap()
         );
         drop(held);
         let before_repair = fs::read(&base).unwrap();
@@ -273,7 +277,7 @@ fn populated_ordinary_enum_repair_preserves_stage_and_recreates_exact_donor_rows
             assert!(actual.iter().all(|row| expected_rows.contains(row)));
             assert_eq!(
                 session.verify_table_indexes(&actual_name).unwrap(),
-                actual.len()
+                actual.len().checked_mul(definition.indexes.len()).unwrap()
             );
         }
         drop(session);

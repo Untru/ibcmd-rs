@@ -350,11 +350,15 @@ fn validate_pending(
                         && enum_seed_keys(&rows)? == enum_seed_keys(&expected)?,
                     "pending File Enumeration generated records differ: {name}"
                 );
-                // The measured ordinary Enum has one unique reference
-                // index. Its definition alone does not prove that the live
-                // native B-tree contains the same keys as the held records.
+                // A complete index definition does not prove that each
+                // live B-tree contains the keys of the held records. The
+                // verifier returns the total key count across all indexes.
+                let expected_keys = rows
+                    .len()
+                    .checked_mul(definition.indexes.len())
+                    .context("pending File Enumeration index key count overflow")?;
                 ensure!(
-                    session.verify_table_indexes(&name)? == rows.len(),
+                    session.verify_table_indexes(&name)? == expected_keys,
                     "pending File Enumeration index key census differs: {name}"
                 );
             }

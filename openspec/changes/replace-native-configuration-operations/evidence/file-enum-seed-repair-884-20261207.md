@@ -42,9 +42,16 @@ record is normalized, invented or discarded as a seed.
 
 The additional defensive index guard also verifies the actual native
 index key content through the same held File write descriptor, and checks
-the returned key census against the number of exact generated rows (the
-measured Enum has a single unique reference index). The positive fixture
-asserts this independently before recovery and after resumed application.
+the returned total key census against the checked product of the exact
+generated row count and the full expected index-definition count. The
+positive multi-index fixture asserts this independently before recovery
+and after resumed application. The combined candidate `70242f80` exposed
+the initial mistaken single-index census assumption in the complete
+workspace test: 265 passed and one failed; the actual synthetic pending
+donor with three rows returned six verified keys, not three. The retained
+historical image's one visible reference index is not the full own donor
+definition. This correction preserves the full expected-index definition
+and per-index live-key comparison, without admitting partial definitions.
 Existing FileDB index verification tests exercise malformed index shapes
 and shared index pages; no additional raw corruption of a retained image
 is used. Combined local CI is required to verify this follow-up.
