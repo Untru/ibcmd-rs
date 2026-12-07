@@ -36,6 +36,19 @@ pub struct ObjectAdditions<'a> {
 /// The records for the added attributes, at their places; the count follows. Nothing else changes.
 pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Vec<u8>> {
     let main = si::parse(text).context("the object registry does not parse")?;
+    let missing = objects
+        .iter()
+        .filter(|object| !object.added.is_empty())
+        .map(|object| object.kind.attribute_class())
+        .filter(|class| main.kind_of_class(class).is_none())
+        .collect::<Vec<_>>();
+    let extended = if missing.is_empty() {
+        None
+    } else {
+        Some(crate::si::append_classes(text, &missing)?)
+    };
+    let text = extended.as_deref().unwrap_or(text);
+    let main = si::parse(text).context("the extended object registry does not parse")?;
     let mut insertions = Vec::new();
     for object in objects {
         let kind = main
@@ -87,7 +100,12 @@ pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Ve
         }
         flush(previous, None, &mut pending)?;
     }
-    si::insert_records(text, &main, &insertions)
+    let result = si::insert_records(text, &main, &insertions)?;
+    if extended.is_some() {
+        crate::si::canonical_classes(&result)
+    } else {
+        Ok(result)
+    }
 }
 
 /// The registry text without the records of the removed attributes; the count follows. Nothing else changes.
@@ -229,6 +247,132 @@ mod tests {
             .iter()
             .map(|record| record.name.clone())
             .collect()
+    }
+
+    fn scalar_attribute() -> AttributeFacts {
+        let pattern = "{\"Pattern\",{\"S\",20,0}}";
+        AttributeFacts {
+            uuid: attribute(1),
+            name: "FirstAttribute".into(),
+            pattern: pattern.into(),
+            indexing: Some(0),
+            usage: Some(2),
+            pattern_node: ibcmd_restructure::brace::parse_row(pattern.as_bytes()).unwrap(),
+            synonyms: vec![],
+        }
+    }
+
+    #[test]
+    fn the_first_attribute_class_remaps_later_families_without_changing_records() {
+        let document = "d2d2d2d2-0000-4000-8000-000000000001";
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let catalog_class = "cf4abea6-37b2-11d4-940f-008048da11f9";
+        let document_class = "061d872a-5787-460e-95ac-ed74ea3a3e84";
+        let before = format!(
+            "\u{feff}{{4,\r\n{{3,{configuration_class},{catalog_class},{document_class}}},\r\n{{3,{},{},{}}}\r\n}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Catalog"),
+            record(document, CONFIGURATION, 2, "Document"),
+        );
+        let attributes = [scalar_attribute()];
+        let output = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Catalog,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap();
+        let main = si::parse(&output).unwrap();
+        assert_eq!(
+            main.classes,
+            [
+                configuration_class,
+                catalog_class,
+                ObjectKind::Catalog.attribute_class(),
+                document_class
+            ]
+        );
+        assert_eq!(
+            main.records
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(main.records[3].uuid, document);
+        let expected_document = record(document, CONFIGURATION, 3, "Document");
+        assert_eq!(
+            &output[main.records[3].start..main.records[3].end],
+            expected_document.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_first_document_attribute_is_registered_without_changing_existing_classes() {
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let document_class = crate::restructure::caches::root::class_of_kind("Document").unwrap();
+        let before = format!(
+            "{{4,{{2,{configuration_class},{document_class}}},{{2,{},{}}}}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Document"),
+        );
+        let mut attributes = [scalar_attribute()];
+        attributes[0].usage = None;
+        let output = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Document,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap();
+        let main = si::parse(&output).unwrap();
+        assert_eq!(
+            main.classes,
+            [
+                configuration_class,
+                document_class,
+                ObjectKind::Document.attribute_class()
+            ]
+        );
+        assert_eq!(main.records[2].parent, CATALOG);
+        assert_eq!(main.records[2].kind, 2);
+        assert_eq!(
+            &output[main.records[1].start..main.records[1].end],
+            record(CATALOG, CONFIGURATION, 1, "Document").as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_new_class_does_not_guess_its_order_relative_to_other_child_groups() {
+        let section = "e0000000-0000-4000-8000-000000000001";
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let catalog_class = crate::restructure::caches::root::class_of_kind("Catalog").unwrap();
+        let section_class = crate::restructure::catalog::TABULAR_SECTIONS;
+        let before = format!(
+            "{{4,{{3,{configuration_class},{catalog_class},{section_class}}},{{3,{},{},{}}}}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Catalog"),
+            record(section, CATALOG, 2, "Section"),
+        );
+        let attributes = [scalar_attribute()];
+        let error = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Catalog,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("order"), "{error:#}");
+        assert_eq!(si::parse(before.as_bytes()).unwrap().records.len(), 3);
     }
 
     #[test]

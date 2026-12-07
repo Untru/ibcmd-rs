@@ -30,6 +30,9 @@ use std::collections::{BTreeSet, HashMap};
 use anyhow::{Result, anyhow, bail, ensure};
 use uuid::Uuid;
 
+mod classes;
+pub(crate) use classes::{append_classes, canonical_classes};
+
 /// One record of the object list, with the byte span it occupies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiRecord {
@@ -48,6 +51,8 @@ pub struct SiRecord {
 pub struct SiMain {
     /// The class ids, lower-cased; a record's kind indexes this list.
     pub classes: Vec<String>,
+    class_span: (usize, usize),
+    kind_spans: Vec<(usize, usize)>,
     pub records: Vec<SiRecord>,
     /// The span of the record count.
     count_span: (usize, usize),
@@ -196,11 +201,21 @@ pub fn parse(text: &[u8]) -> Result<SiMain> {
     );
     ensure!(scanner.separator()?, "the row has no class list");
     let class_members = scanner.list()?;
+    let class_span = (
+        class_members
+            .first()
+            .ok_or_else(|| anyhow!("empty class list"))?
+            .0,
+        class_members
+            .last()
+            .ok_or_else(|| anyhow!("empty class list"))?
+            .1,
+    );
     let declared = atom(text, class_members[0])?
         .parse::<usize>()
         .map_err(|_| anyhow!("the class list has no count"))?;
     ensure!(
-        class_members.len() == declared + 1,
+        declared.checked_add(1) == Some(class_members.len()),
         "the class list declares {declared} ids and holds {}",
         class_members.len() - 1
     );
@@ -220,15 +235,22 @@ pub fn parse(text: &[u8]) -> Result<SiMain> {
         "text after the row at byte {}",
         scanner.pos
     );
-    let count = atom(text, members[0])?
+    let count_span = *members
+        .first()
+        .ok_or_else(|| anyhow!("the record list has no count"))?;
+    let count = atom(text, count_span)?
         .parse::<usize>()
         .map_err(|_| anyhow!("the record list has no count"))?;
     ensure!(
-        members.len() == 1 + 7 * count,
+        count
+            .checked_mul(7)
+            .and_then(|members| members.checked_add(1))
+            == Some(members.len()),
         "the record list declares {count} records and holds {} members",
         members.len() - 1
     );
     let mut records = Vec::with_capacity(count);
+    let mut kind_spans = Vec::with_capacity(count);
     let mut by_uuid = HashMap::with_capacity(count);
     for group in members[1..].chunks(7) {
         let uuid = atom(text, group[0])?.to_ascii_lowercase();
@@ -239,9 +261,11 @@ pub fn parse(text: &[u8]) -> Result<SiMain> {
             "a record does not start with two ids at byte {}",
             group[0].0
         );
-        let kind = atom(text, group[2])?
+        let kind_span = group[2];
+        let kind = atom(text, kind_span)?
             .parse::<usize>()
-            .map_err(|_| anyhow!("a record's kind is not a number at byte {}", group[2].0))?;
+            .map_err(|_| anyhow!("a record's kind is not a number at byte {}", kind_span.0))?;
+        kind_spans.push(kind_span);
         ensure!(
             text[group[3].0] == b'"' && text[group[4].0] == b'{',
             "a record's name or synonyms are misplaced at byte {}",
@@ -286,8 +310,10 @@ pub fn parse(text: &[u8]) -> Result<SiMain> {
     };
     Ok(SiMain {
         classes,
+        class_span,
+        kind_spans,
         records,
-        count_span: members[0],
+        count_span,
         by_uuid,
         ends,
         eol,

@@ -231,6 +231,16 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   independent base-free graph validation on both dialects. Other CFE
   families and borrowed/unresolved main context remain separate.
   [Evidence](evidence/standalone-cfe-export-831-20261207.md).
+- [x] 7am (#831). Serve standalone authored local CFE `config import --out`
+  for the measured root/Language/own CommonModule source, with strict
+  base-free compilation, complete readback and guarded no-clobber
+  publication on both exact profiles. Context-dependent adoption and
+  unmeasured MobilePlatformApplication remain separate.
+  [Evidence](evidence/standalone-cfe-import-out-20261207.md).
+- [ ] 7an (#817). Consume the measured single existing populated Catalog
+  bounded string plan on exact 2214/1529 PostgreSQL, with full resident
+  generation custody, undo, finalization, repeat and refusal evidence.
+  [Design](design-existing-catalog-postgres.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

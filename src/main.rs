@@ -720,6 +720,12 @@ fn run() -> Result<()> {
         Commands::MssqlConfigApply(args) => {
             ibcmd_rs::mssql_config_apply::run_command(&args)?;
         }
+        Commands::PostgresConfigRecover(args) => {
+            ibcmd_rs::postgres_config_recover::run(&args, false)?;
+        }
+        Commands::PostgresConfigFinalize(args) => {
+            ibcmd_rs::postgres_config_recover::run(&args, true)?;
+        }
         Commands::MssqlApplySourceChange(mut args) => {
             ibcmd_rs::settings::commands::prepare_apply_source_change(&mut args, subcommand)?;
             if args.watch {

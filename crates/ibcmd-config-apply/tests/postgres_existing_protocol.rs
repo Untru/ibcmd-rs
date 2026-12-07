@@ -749,6 +749,16 @@ fn serve(
                 let binding = std::str::from_utf8(&params[0]).unwrap();
                 let table = table_name(binding);
                 (&[25], one(definition(table).to_string()))
+            } else if sql.contains("pg_catalog.starts_with(nspname::text") {
+                assert_eq!(state, b'T');
+                assert_eq!(
+                    params,
+                    vec![
+                        b"ibcmd_recovery_".to_vec(),
+                        b"ibcmd-postgres-retained-generation-v1:".to_vec()
+                    ]
+                );
+                (&[25], vec![])
             } else if sql.contains("FROM pg_catalog.pg_database") {
                 (
                     &[25, 20, 25, 23],
