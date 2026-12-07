@@ -33,6 +33,7 @@ use ibcmd_core::storage::StoragePatchOutcome;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -249,7 +250,15 @@ impl FileSink for MainSourceSink {
         if relative == Path::new("ConfigDumpInfo.xml") {
             return Ok(());
         }
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        // FileSink receives the raw editor/module bytes. The actual source
+        // folder writer projects BSL to BOM+CRLF; compare that representation
+        // to the sealed bytes without normalizing the supplied source.
+        let bytes = if relative.extension().is_some_and(|ext| ext == "bsl") {
+            Cow::Owned(crate::mssql_dump::native_module_file_bytes(bytes))
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        let digest: [u8; 32] = Sha256::digest(bytes.as_ref()).into();
         let expected = self
             .remaining
             .lock()
@@ -812,6 +821,30 @@ mod tests {
     }
 
     #[test]
+    fn main_source_sink_compares_native_module_files_not_raw_storage_bytes() {
+        let scratch = TestScratch::new("first-install-native-module-projection");
+        let root = scratch.join("source");
+        let path = Path::new("CommonModules/Example/Ext/Module.bsl");
+        fs::create_dir_all(root.join(path.parent().unwrap())).unwrap();
+        let raw = b"Procedure Example()\nEndProcedure\n";
+        let native = crate::mssql_dump::native_module_file_bytes(raw);
+        assert_ne!(native, raw);
+        fs::write(root.join(path), &native).unwrap();
+        let witness = seal_tree(&root, None, true).unwrap();
+        let output = PathBuf::from("main-source-module-projection");
+        let sink = MainSourceSink::new(output.clone(), &witness);
+        sink.accept(&output.join(path), raw).unwrap();
+        sink.finish().unwrap();
+
+        // Do not normalize the supplied source: its canonical filesystem
+        // bytes must match the native-format projection, not arbitrary text.
+        fs::write(root.join(path), raw).unwrap();
+        let witness = seal_tree(&root, None, true).unwrap();
+        let sink = MainSourceSink::new(output.clone(), &witness);
+        assert!(sink.accept(&output.join(path), raw).is_err());
+    }
+
+    #[test]
     fn actual_first_install_binds_main_reference_source_to_active_target() {
         use std::ffi::OsString;
         let _export = crate::test_scratch::extension_export_lock();
@@ -852,7 +885,15 @@ mod tests {
             };
             fs::create_dir_all(main_input.join(module).join("Ext")).unwrap();
             fs::write(main_input.join(&module_descriptor), descriptor).unwrap();
-            fs::copy(tiny.join(&module_body), main_input.join(&module_body)).unwrap();
+            let stored_example = fs::read(tiny.join(&module_body)).unwrap();
+            let raw_module = std::str::from_utf8(
+                stored_example
+                    .strip_prefix(b"\xef\xbb\xbf")
+                    .unwrap_or(&stored_example),
+            )
+            .unwrap()
+            .replace("\r\n", "\n");
+            fs::write(main_input.join(&module_body), raw_module.as_bytes()).unwrap();
             let configuration = main_input.join("Configuration.xml");
             let xml = fs::read_to_string(&configuration).unwrap();
             fs::write(
@@ -884,6 +925,10 @@ mod tests {
             run("import", main_input.into_os_string());
             run("apply", "--dynamic=disable".into());
             run("export", main.clone().into_os_string());
+            assert_eq!(
+                fs::read(main.join(&module_body)).unwrap(),
+                crate::mssql_dump::native_module_file_bytes(raw_module.as_bytes())
+            );
             let db_file = db.join("1Cv8.1CD");
             let backup = ibcmd_filedb::backup_file(&db);
             let before = fs::read(&db_file).unwrap();
