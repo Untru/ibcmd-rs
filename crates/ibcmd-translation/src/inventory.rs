@@ -817,6 +817,7 @@ pub(crate) fn form_member(
             "items" => "Item",
             "attributes" => "Attribute",
             "commands" => "Command",
+            "formCommands" if parent.name().local() == "Form" => "Command",
             _ => return Ok(None),
         },
         TranslationSourceFormat::DesignerXml => {
