@@ -37,3 +37,24 @@ Root Git control entries `.git`, `.gitignore`, `.gitattributes` are not copied,
 traversed or treated as configuration assets; their paths remain untouched.
 There is no implicit database operation; the optional File context is not
 accessed. External packages and server-bound routes retain separate contracts.
+
+## Standalone EPF and ERF output
+
+Historical `build-xml-221-external-packages/evidence/combined-external.md`
+records the native root-XML `import --out` spelling. Select exactly the
+external root file and its sibling named source directory; unrelated
+siblings are not authoring input. The root name, filename and package kind
+must agree. Bind an immutable selected tree witness before copying,
+compile the private copy through the existing platform-free external
+builder, then decode the generated archive and read it back independently
+with the existing external reader. Compare complete selected source paths
+and strict content; a scratch archive is never itself the committed output.
+Reuse guarded no-clobber file publication with an original-input and
+report precondition at the commit point. No need for a runtime infobase.
+
+The existing builder's dialect-specific seed provenance and its refusals
+remain unchanged. Own exact build selector roundtrips are distinct from
+the historical 8.5.1.1529 native read acceptance and unmeasured exact native
+write bytes. External archive export has a separate native sibling
+root/companion-directory destination and needs a complete external writer
+receipt and publication proof before that spelling is claimed.

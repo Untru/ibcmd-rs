@@ -215,8 +215,9 @@ pub fn infobase_help(program: &str) -> String {
                 config apply. Если в базе нет конфигурации дерева (пустая база),
                 каждая строка собирается из дерева, конфигурация базы не читается
 
-                --out=<file.cf> | -o <file.cf>
-                    Собрать обычный CF из полного XML-дерева без базы.
+                --out=<file.cf|file.epf|file.erf> | -o <file>
+                    Собрать обычный CF из полного XML-дерева или отдельный
+                    EPF/ERF из явно указанного корневого XML и его каталога.
                     Выход должен отсутствовать. Полная обратная проверка
                     исходников обязательна; --db-path и --data не используются.
 
@@ -496,7 +497,7 @@ pub fn infobase_help(program: &str) -> String {
 {unsupported}
         параметры export --file для CFE/EPF/ERF и несовместимых режимов,
         --archive; --base и --sync с --extension
-        import --out для CFE/EPF/ERF и несовместимых режимов;
+        import --out для CFE и несовместимых режимов;
         --extension у import files
         параметр apply --sqlcmd для основной конфигурации
         сохранение подготовленного или незавершённого расширения

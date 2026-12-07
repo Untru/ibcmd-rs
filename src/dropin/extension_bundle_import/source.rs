@@ -262,6 +262,24 @@ impl SourceArchive {
     ) -> Result<ibcmd_cf::archive::PackedCfArchive> {
         // Decode a bound byte snapshot; an input writer cannot supply a
         // transient different archive and restore the original preimage later.
+        let bytes = self.read_bound_bytes()?;
+        let archive = decode_packed_archive_with_policy(
+            std::io::Cursor::new(bytes),
+            ResourceLimits::for_input_bytes(self.len.max(budget_floor)),
+            profile,
+            policy,
+            &mut || {
+                crate::cancel::check()
+                    .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+            },
+        )?;
+        self.verify()?;
+        Ok(archive)
+    }
+
+    /// The exact bytes admitted at preflight. The standalone package writer
+    /// retains this verified archive, not a second unbound open of its path.
+    pub(in crate::dropin) fn read_bound_bytes(&mut self) -> Result<Vec<u8>> {
         self.verify()?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
@@ -291,17 +309,6 @@ impl SourceArchive {
                 && <[u8; 32]>::from(hasher.finalize()) == self.digest,
             "source archive read differs from preflight"
         );
-        let archive = decode_packed_archive_with_policy(
-            std::io::Cursor::new(bytes),
-            ResourceLimits::for_input_bytes(self.len.max(budget_floor)),
-            profile,
-            policy,
-            &mut || {
-                crate::cancel::check()
-                    .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
-            },
-        )?;
-        self.verify()?;
-        Ok(archive)
+        Ok(bytes)
     }
 }

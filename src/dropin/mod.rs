@@ -43,6 +43,7 @@ pub(crate) mod extension_output;
 mod extension_query;
 pub(crate) mod extension_save;
 mod extension_update;
+mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
@@ -150,6 +151,11 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
         Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
+        Ok(Invocation::ImportOut(request))
+            if external_package::is_external_output(&request.output) =>
+        {
+            external_package::run(request)
+        }
         Ok(Invocation::ImportOut(request)) => import_out::run(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {

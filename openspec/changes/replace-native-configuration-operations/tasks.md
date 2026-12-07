@@ -219,6 +219,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   route through the base-free compiler, complete source verification and
   guarded no-clobber CF publication. Prove both supported dialects and
   refusal without source or File-context changes.
+- [x] 7ak (#831). Serve standalone external EPF/ERF root XML
+  `config import --out` with selected-source custody, complete independent
+  reread and no-clobber publication on both supported dialects.
+  External `config export --file` remains separate: the projected writer
+  receipt and native sibling publication contract still need proof.
+  [Evidence](evidence/standalone-external-import-out-20261207.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
