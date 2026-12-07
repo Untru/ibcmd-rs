@@ -211,6 +211,15 @@ fn config_import_out_rebuilds_nonempty_cf_trees_on_both_profiles() {
         assert!(result.status.success(), "{}", text(&result.stderr));
         let source_files = file_export_tree(&source);
         assert_eq!(source_files.len(), 11);
+        if profile == "8.3.27.2214" {
+            fs::create_dir(source.join(".git")).unwrap();
+            fs::write(source.join(".git/HEAD"), b"ref: refs/heads/fixture\n").unwrap();
+        } else {
+            fs::write(source.join(".git"), b"gitdir: not-a-compiler-input\n").unwrap();
+        }
+        fs::write(source.join(".gitignore"), b"*.tmp\n").unwrap();
+        fs::write(source.join(".gitattributes"), b"*.bsl text\n").unwrap();
+        let worktree_files = file_export_tree(&source);
         let result = run(&[
             "infobase",
             "config",
@@ -238,7 +247,7 @@ fn config_import_out_rebuilds_nonempty_cf_trees_on_both_profiles() {
         let mut actual = file_export_tree(&export);
         assert!(actual.remove(Path::new("ConfigDumpInfo.xml")).is_some());
         assert_eq!(actual, expected);
-        assert_eq!(file_export_tree(&source), source_files);
+        assert_eq!(file_export_tree(&source), worktree_files);
         assert_eq!(fs::read(&input).unwrap(), original_cf);
     }
 }

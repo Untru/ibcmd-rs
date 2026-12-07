@@ -21,10 +21,19 @@ using a File context. The ordinary package can be assembled independently
 of the database by the existing base-free compiler. Bind the complete source
 tree, compile from its private checked copy, render the compiled rows with
 the strict ordinary CF writer and compare every source path and content.
+Use the structural XML source comparator (ordered nodes, namespace bindings,
+scalar whitespace, `xml:space`, comments and processing instructions) after
+only the measured native import normalizations. Text equivalence strictly
+decodes UTF-8 and allows BOM and CRLF spelling; binary bytes stay exact.
 The generation inventory is regenerated, as in the existing import route.
 Publish only the verified rows through the no-clobber CF writer with file
 custody, cancellation and a final recheck of the original input. Require
 separate output, report and source paths. Reject research substitutions and
 unsupported connection, extension or unchecked import options before work.
+Recheck report custody and absence before CF publication. After the CF link
+commits, an independent report-write failure is a warning naming the valid
+published CF; it cannot report an unperformed rollback of that artifact.
+Root Git control entries `.git`, `.gitignore`, `.gitattributes` are not copied,
+traversed or treated as configuration assets; their paths remain untouched.
 There is no implicit database operation; the optional File context is not
 accessed. External packages and server-bound routes retain separate contracts.

@@ -199,7 +199,7 @@ impl ProtectedReport {
         })
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         for source in &self.protected_sources {
             require_disjoint(source, &self.report)?;
         }

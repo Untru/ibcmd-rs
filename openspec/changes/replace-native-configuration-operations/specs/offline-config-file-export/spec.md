@@ -37,7 +37,16 @@ and original source unchanged and SHALL operate without a platform process.
 - **GIVEN** a complete ordinary XML source directory and a new CF destination
 - **WHEN** the user requests output for an admitted source dialect
 - **THEN** a valid CF SHALL be published after the strict source comparison;
-  its own offline export SHALL reproduce the source content and complete paths
+  its own offline export SHALL reproduce the source content and complete paths,
+  preserving ordered XML structure, namespace bindings and significant text
+
+#### Scenario: Ordinary source in a Git repository
+
+- **GIVEN** an ordinary source root with a `.git` control directory or file
+  and optional root `.gitignore` and `.gitattributes` files
+- **WHEN** the user requests CF output
+- **THEN** only the complete configuration source SHALL be compiled and those
+  Git control entries SHALL remain untouched
 
 #### Scenario: Failed compilation or unsafe destination
 
@@ -46,3 +55,11 @@ and original source unchanged and SHALL operate without a platform process.
 - **WHEN** the user requests CF output
 - **THEN** the command SHALL refuse without publishing a CF or changing the
   source or the context
+
+#### Scenario: Independent report failure after CF commitment
+
+- **GIVEN** the report destination passed its final prepublication check and
+  a valid CF has already been exclusively published
+- **WHEN** a late report-write collision or I/O failure occurs
+- **THEN** the command SHALL retain the committed CF, complete successfully
+  and explicitly warn that the supplemental report could not be written

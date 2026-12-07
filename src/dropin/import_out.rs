@@ -10,7 +10,7 @@ use crate::{
     compiler::artifact::{PackageIntent, discover_source_package, validate_output_intent},
     legacy_version::InfobaseConfigSourceVersion as Version,
     metadata_model::xml::MetadataXml,
-    mssql::{base_free_cf::base_free_entries, compare_content},
+    mssql::{base_free_cf::base_free_entries, strict_source_content_equal},
     mssql_dump::{
         config_save::write_rows_cf_guarded_with_policy,
         export_verified_ordinary_cf_entries_to_source,
@@ -45,6 +45,7 @@ struct BoundSourceOutput<'a> {
     source: &'a SourceTree,
     destination: &'a Path,
     request: &'a ImportOutRequest,
+    report: &'a OutputReport,
 }
 
 impl BootstrapPublicationCustody for BoundSourceOutput<'_> {
@@ -71,6 +72,9 @@ impl BootstrapPublicationCustody for BoundSourceOutput<'_> {
             {
                 require_disjoint(context, &self.request.output)?;
                 require_disjoint(context, self.destination)?;
+            }
+            if let OutputReport::Protected(report) = self.report {
+                report.verify()?;
             }
             Ok(())
         };
@@ -158,17 +162,19 @@ fn compare_complete_tree(
                 && actual.get(path) == Some(&digest(&rendered_bytes)),
             "source comparison bytes changed: {relative}"
         );
-        if let Some(difference) = compare_content(relative, &rendered_bytes, &source_bytes) {
-            anyhow::bail!(
-                "compiled CF differs at {relative}: {}",
-                difference.join("; ")
-            );
-        }
+        ensure!(
+            strict_source_content_equal(relative, &rendered_bytes, &source_bytes),
+            "compiled CF differs at {relative}"
+        );
     }
     Ok((expected.len(), identical))
 }
 
-fn build(request: &ImportOutRequest, source: &SourceTree) -> Result<ImportOutReport> {
+fn build(
+    request: &ImportOutRequest,
+    source: &SourceTree,
+    report: &OutputReport,
+) -> Result<ImportOutReport> {
     require_ordinary_environment()?;
     ensure!(
         request
@@ -229,6 +235,7 @@ fn build(request: &ImportOutRequest, source: &SourceTree) -> Result<ImportOutRep
         source,
         destination: &destination,
         request,
+        report,
     };
     let (receipt, cleanup_warning) = write_rows_cf_guarded_with_policy(
         rows,
@@ -251,6 +258,18 @@ fn build(request: &ImportOutRequest, source: &SourceTree) -> Result<ImportOutRep
         bytes_written: receipt.bytes_written,
         cleanup_warning,
     })
+}
+
+fn finish_success(report: &OutputReport, receipt: &ImportOutReport) -> i32 {
+    // The exclusive CF link is already committed. A late failure of the
+    // independent supplemental report cannot roll back that valid artifact.
+    if let Err(error) = report.write(receipt) {
+        eprintln!(
+            "[WARN] CF опубликован: {}; не удалось сохранить дополнительный отчёт: {error:#}",
+            receipt.output.display()
+        );
+    }
+    IMPORT.succeed(None, receipt)
 }
 
 pub(super) fn run(request: ImportOutRequest) -> i32 {
@@ -277,7 +296,7 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
             }
             require_scratch_outside(context, &scratch)?;
         }
-        let source = SourceTree::open(&root)?;
+        let source = SourceTree::open_ordinary(&root)?;
         let report = match request.common.report.as_deref() {
             None => OutputReport::None,
             Some(path) => {
@@ -301,8 +320,63 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
         Ok(prepared) => prepared,
         Err(error) => return IMPORT.fail_with(&format!("{error:#}"), None),
     };
-    match build(&request, &source) {
-        Ok(receipt) => report.succeed(IMPORT, &receipt),
+    match build(&request, &source, &report) {
+        Ok(receipt) => finish_success(&report, &receipt),
         Err(error) => report.fail(IMPORT, &format!("{error:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn report_collision_before_commit_refuses_and_late_failure_keeps_cf() {
+        let scratch = TestScratch::new("ordinary-import-out-report");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let source = SourceTree::open_ordinary(&root).unwrap();
+        let temp = scratch.join("temp");
+        fs::create_dir(&temp).unwrap();
+        let request = ImportOutRequest {
+            source: root.clone(),
+            output: scratch.join("out.cf"),
+            common: super::super::Common {
+                temp: Some(temp.clone()),
+                ..Default::default()
+            },
+        };
+        let report_path = scratch.join("occupied.json");
+        let make_report = |path: &Path| {
+            OutputReport::Protected(
+                ProtectedReport::prepare_with_sources(&request.output, path, vec![root.clone()])
+                    .unwrap(),
+            )
+        };
+        let report = make_report(&report_path);
+        fs::write(&report_path, b"foreign precommit").unwrap();
+        assert!(build(&request, &source, &report).is_err());
+        assert!(!request.output.exists());
+        assert_eq!(fs::read(&report_path).unwrap(), b"foreign precommit");
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert!(!fs::read_dir(&*scratch).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("ibcmd-cf-bootstrap")
+        }));
+
+        let late_path = scratch.join("late.json");
+        let late_report = make_report(&late_path);
+        let receipt = build(&request, &source, &late_report).unwrap();
+        let original_cf = fs::read(&request.output).unwrap();
+        fs::write(&late_path, b"foreign postcommit").unwrap();
+        assert_eq!(finish_success(&late_report, &receipt), 0);
+        assert_eq!(fs::read(&request.output).unwrap(), original_cf);
+        assert_eq!(fs::read(&late_path).unwrap(), b"foreign postcommit");
+        source.verify().unwrap();
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
     }
 }

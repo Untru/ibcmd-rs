@@ -30,15 +30,30 @@ pub(crate) struct TreeWitness {
 pub(in crate::dropin) struct SourceTree {
     pub(in crate::dropin) root: PathBuf,
     pub(in crate::dropin) witness: TreeWitness,
+    ignore_git: bool,
 }
 
 impl SourceTree {
     pub(in crate::dropin) fn open(path: &Path) -> Result<Self> {
+        Self::open_with_git_policy(path, false)
+    }
+
+    /// An ordinary configuration may be the root of a user's Git worktree.
+    /// Root Git control files are not configuration assets or compiler inputs.
+    pub(in crate::dropin) fn open_ordinary(path: &Path) -> Result<Self> {
+        Self::open_with_git_policy(path, true)
+    }
+
+    fn open_with_git_policy(path: &Path, ignore_git: bool) -> Result<Self> {
         let root = std::path::absolute(path)?;
         crate::infobase::export_commands::validate_unlinked_path(&root)?;
-        let witness = seal_tree(&root, None, true)?;
+        let witness = seal_tree_with_git_policy(&root, None, true, ignore_git)?;
         witness.require_complete_source_paths()?;
-        Ok(Self { root, witness })
+        Ok(Self {
+            root,
+            witness,
+            ignore_git,
+        })
     }
 
     pub(in crate::dropin) fn copy(&self, dest: &Path) -> Result<()> {
@@ -47,7 +62,10 @@ impl SourceTree {
     }
 
     pub(in crate::dropin) fn verify(&self) -> Result<()> {
-        verify_tree(&self.root, &self.witness, true)
+        let actual = seal_tree_with_git_policy(&self.root, None, true, self.ignore_git)
+            .map_err(|error| error.context(UnboundOutputTree))?;
+        ensure!(actual == self.witness, UnboundOutputTree);
+        Ok(())
     }
 }
 
@@ -217,6 +235,15 @@ pub(crate) fn seal_tree(
     expected: Option<&BTreeSet<PathBuf>>,
     cooperative: bool,
 ) -> Result<TreeWitness> {
+    seal_tree_with_git_policy(root, expected, cooperative, false)
+}
+
+fn seal_tree_with_git_policy(
+    root: &Path,
+    expected: Option<&BTreeSet<PathBuf>>,
+    cooperative: bool,
+    ignore_git: bool,
+) -> Result<TreeWitness> {
     let mut witness = TreeWitness {
         directories: BTreeMap::new(),
         files: BTreeMap::new(),
@@ -246,6 +273,14 @@ pub(crate) fn seal_tree(
             let path = entry.path();
             let kind = entry.file_type()?;
             crate::infobase::export_commands::validate_unlinked_path(&path)?;
+            if ignore_git && directory == root {
+                let name = entry.file_name();
+                if (name == ".git" && (kind.is_file() || kind.is_dir()))
+                    || (kind.is_file() && (name == ".gitignore" || name == ".gitattributes"))
+                {
+                    continue;
+                }
+            }
             if kind.is_dir() {
                 pending.try_reserve(1)?;
                 pending.push(path);
