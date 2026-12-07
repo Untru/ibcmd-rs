@@ -131,6 +131,12 @@ output has passed validation.
 - **WHEN** the user builds a localized CF/CFE through the translation workflow
 - **THEN** the artifact contains the translated values when re-exported through the supported platform route
 
+#### Scenario: Build an extension that references inherited metadata
+
+- **GIVEN** a translated extension needs references from the main configuration or generated type identities from a snapshot of the extension
+- **WHEN** the CLI builds the CFE with the corresponding `--build-base-source` or `--build-extension-source` XML context
+- **THEN** the build resolves the references through the existing CFE compiler while publishing the translated extension and leaving both reference inputs unchanged
+
 #### Scenario: Strict coverage failure
 
 - **GIVEN** strict coverage is requested and a required translation is missing

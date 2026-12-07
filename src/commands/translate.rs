@@ -162,6 +162,12 @@ pub struct TranslateArgs {
     /// Target platform when building the translated artifact.
     #[arg(long, requires = "build", value_parser = crate::platform::parse_flag)]
     pub platform: Option<PlatformSpec>,
+    /// Read-only Designer XML of the main configuration for adopted CFE references.
+    #[arg(long, requires = "build")]
+    pub build_base_source: Option<PathBuf>,
+    /// Read-only Designer XML of this extension for generated register type IDs.
+    #[arg(long, requires = "build")]
+    pub build_extension_source: Option<PathBuf>,
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
@@ -466,8 +472,8 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             output: destination,
             platform: Some(platform),
             source_version: profile.xml,
-            base_source: None,
-            extension_source: None,
+            base_source: args.build_base_source.clone(),
+            extension_source: args.build_extension_source.clone(),
             target_profile: String::new(),
             profile_dir: None,
             revision: CfRevision::Format16,
