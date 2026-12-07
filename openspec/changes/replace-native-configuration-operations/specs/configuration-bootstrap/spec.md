@@ -342,7 +342,8 @@ verified declared CommonCommand command module unchanged.
 
 ### Requirement: Publish ordinary empty external data source declarations
 
-On the measured first-generation profiles the planner SHALL accept a closed
+On the measured first-generation profiles, with configuration compatibility
+matching 8.3.27 and 8.5.1 respectively, the planner SHALL accept a closed
 ordinary ExternalDataSource root descriptor with exactly its three generated
 type pairs and no nested sources, assets or connection state. It SHALL derive
 the measured TypeIndex section, one empty shared parameter relation, and the
@@ -358,5 +359,5 @@ This admission excludes updating existing external data sources or connections.
 
 #### Scenario: Unknown or pre-existing external data source state
 
-- **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or the target has any pre-existing external data source service state
+- **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state

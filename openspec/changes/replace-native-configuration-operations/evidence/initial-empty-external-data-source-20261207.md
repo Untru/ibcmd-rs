@@ -41,6 +41,26 @@ The policy inventory adds exactly one empty record for the new module;
 all previous guarded occurrences are byte-identical. No dependencies or
 gate behavior changes.
 
+## Independent review: exact admission fences
+
+On `eeab0c171644b2c455597ea81b763dcab3500a55`, two additional regressions
+failed as expected (2 passed, 2 failed):
+
+- a sole case-variant empty parameter relation without a corresponding
+  DBNames allocation reached the later duplicate schema census rather
+  than the early EDS refusal;
+- a fully compiled lower-compatibility stage was admitted despite the
+  absence of matching measurements.
+
+The corrected planner uses the validated case-insensitive initial schema
+census to reject existing relation names at admission, and requires the
+configuration compatibility to match the measured platform profile,
+Version8_3_27 or Version8_5_1 respectively. The same integration command
+now passes **4/4** tests, including exact/case-variant relation controls
+and the lower compatible configuration shapes on each profile; the
+owner-vector unit command remains **1/1**. Physical policy, formatting,
+and strict OpenSpec validation pass without changing the baseline again.
+
 This evidence establishes the shared planner, not a new live File,
 PostgreSQL or MSSQL lifecycle and not interrupted-stage repair. Existing
 later-generation and repair refusal boundaries remain in force.

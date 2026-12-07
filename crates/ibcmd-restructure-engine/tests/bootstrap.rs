@@ -213,6 +213,7 @@ struct SourceAdditions {
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
     external_sources: usize,
+    compatibility_override: Option<&'static str>,
 }
 
 fn source_with_additions(
@@ -230,6 +231,19 @@ fn source_with_additions(
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
     };
     let mut configuration = std::fs::read(source.join("Configuration.xml")).unwrap();
+    if let Some(compatibility) = additions.compatibility_override {
+        let original = match profile {
+            BootstrapProfile::Platform83 => "Version8_3_27",
+            BootstrapProfile::Platform85 => "Version8_5_1",
+        };
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace(
+                &format!("<CompatibilityMode>{original}</CompatibilityMode>"),
+                &format!("<CompatibilityMode>{compatibility}</CompatibilityMode>"),
+            )
+            .into_bytes();
+    }
     if profile == BootstrapProfile::Platform83 {
         configuration = String::from_utf8(configuration)
             .unwrap()

@@ -319,3 +319,66 @@ fn existing_or_unrepresented_external_source_state_refused() {
         );
     }
 }
+
+#[test]
+fn existing_case_variant_external_parameter_relation_refused_at_admission() {
+    use ibcmd_restructure::{
+        brace::Brace,
+        schema::{DbSchema, external_data_source_parameters_entry},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for relation_name in ["ExtDataSrcPrms", "extdatasrcprms"] {
+            // Synthetic empty relation: intentionally no corresponding DBNames allocation.
+            let mut stage = source(profile, 1, false);
+            let mut schema = DbSchema::parse_strict(&stage.schema).unwrap();
+            let mut relation = external_data_source_parameters_entry(52).unwrap();
+            relation.as_list_mut().unwrap()[0] = Brace::str(relation_name);
+            schema.append_initial(relation).unwrap();
+            stage.schema = schema.to_text();
+            let error = plan(&stage, &options)
+                .err()
+                .expect("existing relation accepted");
+            assert!(
+                format!("{error:#}").contains("existing external parameter relation"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unmeasured_external_source_compatibility_refused_at_admission() {
+    for (profile, compatibility) in [
+        (BootstrapProfile::Platform83, "Version8_3_24"),
+        (BootstrapProfile::Platform85, "Version8_3_27"),
+    ] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let stage = source_with_additions(
+            profile,
+            false,
+            None,
+            false,
+            None,
+            SourceAdditions {
+                external_sources: 1,
+                compatibility_override: Some(compatibility),
+                ..Default::default()
+            },
+        )
+        .0;
+        let error = plan(&stage, &options)
+            .err()
+            .expect("unmeasured compatibility accepted");
+        assert!(
+            format!("{error:#}").contains("unmeasured external source compatibility"),
+            "{error:#}"
+        );
+    }
+}

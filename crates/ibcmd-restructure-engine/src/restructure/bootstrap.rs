@@ -60,11 +60,15 @@ pub enum BootstrapProfile {
 }
 
 impl BootstrapProfile {
-    fn context(self, compatibility: u32) -> Result<ExportContext> {
-        let (version, newest) = match self {
+    fn version_and_newest(self) -> (&'static str, u32) {
+        match self {
             Self::Platform83 => ("2.20", 80327),
             Self::Platform85 => ("2.21", 80501),
-        };
+        }
+    }
+
+    fn context(self, compatibility: u32) -> Result<ExportContext> {
+        let (version, newest) = self.version_and_newest();
         ensure!(
             compatibility <= newest,
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
@@ -201,7 +205,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let params = normalized("Params", &input.params)?;
     let files = normalized("Files", &input.files)?;
     let schema = DbSchema::parse_strict(&input.schema)?;
-    validate_schema_census(&schema)?;
+    let schema_names = validate_schema_census(&schema)?;
     let names = DbNames::parse_strict(
         &ibcmd_restructure::configuration_service::inflate_complete_row(
             params
@@ -302,6 +306,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         .iter()
         .any(|(kind, objects)| kind == external_layout::KIND && !objects.is_empty())
     {
+        let (_, measured_compatibility) = options.profile.version_and_newest();
+        ensure!(
+            root_facts.compatibility == measured_compatibility,
+            "unmeasured external source compatibility {} on {:?}",
+            root_facts.compatibility,
+            options.profile
+        );
         let measured_cohort = root_facts.children.iter().all(|(kind, objects)| {
             objects.is_empty()
                 || matches!(
@@ -321,9 +332,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             !names.entries.iter().any(|entry| entry
                 .kind
                 .eq_ignore_ascii_case(external_layout::PARAMETERS_TABLE_KIND))
-                && schema
-                    .position(external_layout::PARAMETERS_TABLE_KIND)
-                    .is_none(),
+                && !schema_names
+                    .contains(&external_layout::PARAMETERS_TABLE_KIND.to_ascii_lowercase()),
             "bootstrap found an existing external parameter relation"
         );
     }
@@ -875,7 +885,7 @@ fn wire_uuid(value: &str) -> Result<Uuid> {
     Ok(uuid)
 }
 
-fn validate_schema_census(schema: &DbSchema) -> Result<()> {
+fn validate_schema_census(schema: &DbSchema) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for position in 0..schema.len() {
         let view = schema.view(position)?;
@@ -884,7 +894,7 @@ fn validate_schema_census(schema: &DbSchema) -> Result<()> {
             "initial schema contains an empty or duplicate table name"
         );
     }
-    Ok(())
+    Ok(names)
 }
 
 /// Validate framing without interpreting, regenerating or altering payload bytes.

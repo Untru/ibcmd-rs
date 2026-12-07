@@ -1,10 +1,12 @@
 # Ordinary empty external-data-source first generation
 
-The initial root descriptor compiler already supports the ordinary empty
+The admitted compatibility exactly matches the measured platform profile
+(Version8_3_27 or Version8_5_1). The initial root descriptor compiler already supports the ordinary empty
 ExternalDataSource shape. This increment uses that existing closed typed
 descriptor roundtrip and the independent generated-pair index. The first
 planner must not promote an external root until it has proved the complete
-ordinary graph and the absent target owner state. It derives only declarative
+ordinary graph and the absent target owner state, including a case-insensitive
+target parameter-relation census. It derives only declarative
 metadata: the native type index, an empty shared parameter relation, and the
 measured initial owner/vector files. The vector is tied to the validated
 ConfigSave generation, not the unrelated mobile generation.
