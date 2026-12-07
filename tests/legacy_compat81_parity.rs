@@ -649,7 +649,7 @@ fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
     );
 
     // #934 fixed: Subsystem is admitted in first-apply scope; CovLegacyCompat81
-    // now advances past Subsystem to the next unimplemented scope gap (nested Form / ChartOfAccounts).
+    // now advances past Subsystem to Catalog.CovLegacyCatalog's owned ordinary form.
     let apply = ibcmd_rs()
         .args([
             "infobase",
@@ -675,8 +675,8 @@ fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
         "Subsystem should no longer be refused in config apply output, got:\n{apply_out}"
     );
     assert!(
-        apply_out.contains("nested metadata") || apply_out.contains("ChartOfAccounts"),
-        "expected next unimplemented scope refusal in config apply output, got:\n{apply_out}"
+        apply_out.contains("nested metadata outside declared inline first-application scope"),
+        "expected Catalog owned-form scope refusal in config apply output, got:\n{apply_out}"
     );
 }
 

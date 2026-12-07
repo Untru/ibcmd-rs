@@ -490,17 +490,23 @@ fn initial_subsystem_command_interface_asset_and_fail_closed_guards() {
         restage_versions(&mut bad_ci);
         assert!(plan(&bad_ci, &options).is_err());
 
-        // 3. Help `.0` is refused fail-closed for both top-level and nested subsystems.
+        // 3. Help `.0` (valid Help payload with marker `5`) is refused fail-closed
+        // for both top-level and nested subsystems by the auxiliary-asset guard.
         for owner in [
             initial_subsystems::FLAG_SUBSYSTEM_UUIDS[0],
             initial_subsystems::CHILD_1_UUID,
         ] {
             let mut with_help = baseline.clone();
-            with_help
-                .staged_rows
-                .insert(format!("{owner}.0"), deflate(b"\xef\xbb\xbf{0}").unwrap());
+            with_help.staged_rows.insert(
+                format!("{owner}.0"),
+                deflate(b"\xef\xbb\xbf{5,1,\"ru\",{#base64:PGgxPkhlbHA8L2gxPg==},0}").unwrap(),
+            );
             restage_versions(&mut with_help);
-            assert!(plan(&with_help, &options).is_err());
+            let err = plan(&with_help, &options).unwrap_err();
+            assert!(
+                err.to_string().contains("unmeasured auxiliary asset"),
+                "expected subsystem Help refusal, got: {err:#}"
+            );
         }
 
         // 4. Missing nested subsystem descriptor row is refused fail-closed.
