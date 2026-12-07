@@ -128,3 +128,33 @@ correction `a73c89ade` also passed the complete `ibcmd-restructure` and
 `ibcmd-restructure-engine` lib suites, the config-apply `portable::` and
 `file_apply::` regressions, and all-target Clippy for those three crates.
 No new dependencies, native executable or live SQL.
+
+## Integrated review follow-up (#917)
+
+On the previous exact tip `b5581c082498521440dd31d71c9d0cd6e672e4c4`,
+the existing `file_snapshot::existing_module_refuses_registration_and_incomplete_or_unclassified_stage`
+refused publication but failed the expected `metadata descriptor` diagnostic.
+Preserve that prior diagnostic while retaining the exact supported build
+requirement for structural publication; the existing test is unchanged.
+
+Three new RED controls independently added a real ordinary Catalog attribute
+with physically staged, unchanged sibling scalar CommonTemplates: an
+identical malformed body, an identical unknown body suffix with complete
+versions membership, and an identical body with nil version identity.
+Each previously published unexpectedly. Reuse the ordinary provider's
+declared-root template scan, retained descriptor and complete prior/new
+body codec validation, owner/body version admission and copy-owner binding
+for the structural route. The existing complete unrelated-row byte and
+storage-attribute equality check still forbids changing a template body in
+this structural transition, even if otherwise a valid scalar format.
+
+Final actual File compact fixtures on both explicit profiles: all 18/18
+`catalog_existing_file` controls, including the original 13, three RED→GREEN
+template refusals, valid unchanged text/binary/empty-template siblings, and
+a valid changed template refused. Every refusal compares the original whole
+file and prior backup. Valid sibling application confirms the unchanged
+template bytes, consumed stage and exact preimage backup. All 18/18
+`file_snapshot` controls passed, including the previously failing legacy
+diagnostic and the retained module-only/first-generation routes. No native
+platform executable, external SQL database, security state or user data
+was used; only the compact own-created File cases and pinned public XML.

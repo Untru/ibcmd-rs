@@ -17,6 +17,9 @@ use uuid::Uuid;
 #[path = "../../../tests/common/owner_members.rs"]
 #[allow(dead_code)]
 mod owner_members;
+#[path = "../../../tests/common/selected_scalar_templates.rs"]
+#[allow(dead_code)]
+mod selected_scalar_templates;
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -44,6 +47,10 @@ fn stage(path: &Path, profile: BootstrapProfile, extra: bool) {
 }
 
 fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: bool) {
+    stage_cohort(path, profile, extra, other, false);
+}
+
+fn stage_cohort(path: &Path, profile: BootstrapProfile, extra: bool, other: bool, templates: bool) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (base, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -59,7 +66,7 @@ fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: 
     };
     let base = fixtures.join("file-infobase").join(base);
     let source = path.join("source");
-    let config = fs::read_to_string(base.join("Configuration.xml"))
+    let mut config = fs::read_to_string(base.join("Configuration.xml"))
         .unwrap()
         .replace(
             "</ChildObjects>",
@@ -114,6 +121,17 @@ fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: 
             Arc::new(second.into_bytes()),
         ));
     }
+    if templates {
+        let mut bytes = config.into_bytes();
+        selected_scalar_templates::append(
+            &fixtures.join("file-infobase"),
+            &source,
+            profile == BootstrapProfile::Platform85,
+            &mut bytes,
+            &mut files,
+        );
+        config = String::from_utf8(bytes).unwrap();
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(config.as_bytes()).unwrap();
     let mut rows = BTreeMap::from([
@@ -129,6 +147,20 @@ fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: 
             entry.uuid.clone(),
             deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap()).unwrap(),
         );
+    }
+    if templates {
+        use ibcmd_compiler_families::compiler::families::template_payload;
+        for (ordinal, (_, _, extension, identity)) in
+            selected_scalar_templates::TEMPLATES.iter().enumerate()
+        {
+            let bytes = selected_scalar_templates::INITIAL[ordinal];
+            let body = if *extension == "txt" {
+                template_payload::encode_text_source(bytes).unwrap()
+            } else {
+                template_payload::encode_binary_source(bytes).unwrap()
+            };
+            rows.insert(format!("{}.0", Uuid::from_u128(*identity)), body);
+        }
     }
     let names = rows.keys().cloned().collect::<Vec<_>>();
     rows.insert(
@@ -333,6 +365,148 @@ fn assert_refusal(path: &Path, profile: BootstrapProfile, reason: &str) {
     );
     assert_eq!(fs::read(&image).unwrap(), before);
     assert_eq!(fs::read(&backup).unwrap(), prior);
+}
+
+fn catalog_with_retained_template(case: &str) {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage_cohort(&scratch.0, profile, false, false, true);
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        stage_cohort(&scratch.0, profile, true, false, true);
+        let owner = Uuid::from_u128(selected_scalar_templates::TEMPLATES[0].3).to_string();
+        let body = format!("{owner}.0");
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut active = db.config_rows("CONFIG").unwrap();
+        let mut pending = db.config_rows("CONFIGSAVE").unwrap();
+        drop(db);
+        let retained = active
+            .iter()
+            .find(|r| r.file_name == body)
+            .unwrap()
+            .binary
+            .clone();
+        assert_eq!(
+            pending.iter().find(|r| r.file_name == body).unwrap().binary,
+            retained
+        );
+        let reason = match case {
+            "valid" => None,
+            "invalid" => {
+                for row in active
+                    .iter_mut()
+                    .chain(&mut pending)
+                    .filter(|r| r.file_name == body)
+                {
+                    row.binary.push(0);
+                    row.data_size = row.binary.len() as u64;
+                }
+                Some("invalid retained CommonTemplate body")
+            }
+            "unknown-suffix" => {
+                let mut extra = active.iter().find(|r| r.file_name == body).unwrap().clone();
+                extra.file_name = format!("{owner}.99");
+                for rows in [&mut active, &mut pending] {
+                    rows.push(extra.clone());
+                    let version = rows.iter_mut().find(|r| r.file_name == "versions").unwrap();
+                    version.binary =
+                        ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+                            &version.binary,
+                            std::slice::from_ref(&extra.file_name),
+                            true,
+                        )
+                        .unwrap()
+                        .blob;
+                    version.data_size = version.binary.len() as u64;
+                }
+                Some("CommonTemplate body")
+            }
+            "nil-version" => {
+                use ibcmd_restructure::configuration_service::{
+                    inflate_complete_row, parse_native_database_versions_plain,
+                };
+                for rows in [&mut active, &mut pending] {
+                    let version = rows.iter_mut().find(|r| r.file_name == "versions").unwrap();
+                    let plain = inflate_complete_row(&version.binary).unwrap();
+                    let map = parse_native_database_versions_plain(&plain).unwrap();
+                    let stamp = &map.entries[&body];
+                    let plain = String::from_utf8(plain)
+                        .unwrap()
+                        .replace(stamp, &Uuid::nil().to_string());
+                    version.binary = deflate(plain.as_bytes()).unwrap();
+                    version.data_size = version.binary.len() as u64;
+                }
+                Some("scalar template owner/body version is nil")
+            }
+            "changed" => {
+                let row = pending.iter_mut().find(|r| r.file_name == body).unwrap();
+                row.binary = ibcmd_compiler_families::compiler::families::template_payload::encode_text_source(selected_scalar_templates::CHANGED[0]).unwrap();
+                row.data_size = row.binary.len() as u64;
+                Some("existing Catalog additive stage changes unrelated row")
+            }
+            _ => panic!("unknown test case"),
+        };
+        if let Some(reason) = reason {
+            open_for_write(&scratch.0)
+                .unwrap()
+                .mutate(&[
+                    Mutation::Config {
+                        table: "CONFIG",
+                        rows: &active,
+                    },
+                    Mutation::Config {
+                        table: "CONFIGSAVE",
+                        rows: &pending,
+                    },
+                ])
+                .unwrap();
+            assert_refusal(&scratch.0, profile, reason);
+        } else {
+            let image = scratch.0.join("1Cv8.1CD");
+            let before = fs::read(&image).unwrap();
+            let applied = apply_exact(&scratch.0, profile).unwrap();
+            assert_eq!(applied.restructured_tables, 1);
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            assert_eq!(
+                db.config_rows("CONFIG")
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.file_name == body)
+                    .unwrap()
+                    .binary,
+                retained
+            );
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                before
+            );
+        }
+    }
+}
+
+#[test]
+fn existing_catalog_keeps_valid_unchanged_template() {
+    catalog_with_retained_template("valid");
+}
+
+#[test]
+fn existing_catalog_refuses_identical_malformed_template() {
+    catalog_with_retained_template("invalid");
+}
+
+#[test]
+fn existing_catalog_refuses_identical_unknown_template_suffix() {
+    catalog_with_retained_template("unknown-suffix");
+}
+
+#[test]
+fn existing_catalog_refuses_identical_template_nil_version() {
+    catalog_with_retained_template("nil-version");
+}
+
+#[test]
+fn existing_catalog_refuses_changed_template_even_when_typed() {
+    catalog_with_retained_template("changed");
 }
 
 #[test]

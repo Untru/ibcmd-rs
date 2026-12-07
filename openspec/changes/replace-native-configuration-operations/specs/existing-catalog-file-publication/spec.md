@@ -23,3 +23,9 @@ without invoking a platform executable.
 - **GIVEN** the declared ordinary stage and explicit 8.3.27.2214 or 8.5.1.1529 build
 - **WHEN** the executor chooses a number for the new attribute
 - **THEN** it SHALL bind the entire DBNames ledger (unique global numbers and role/owner identities, in-range header) to all declared relations and allocated fields, reject field allocation roles as relation identities, verify the actual relation and application column inventory under the held file descriptor, and refuse an unbound inventory without changing the source or previous backup
+
+#### Scenario: Retained scalar template bodies share ordinary admission
+
+- **GIVEN** an otherwise admitted retained Catalog addition with a physically staged CommonTemplate body
+- **WHEN** the body and its descriptor are unchanged from the active configuration
+- **THEN** the executor SHALL nevertheless apply the same declared-owner, exact descriptor, supported body role, complete typed scalar format and nonnil owner/body version checks as ordinary template publication, and shall refuse a changed body or an unclassified template without changing the source or previous backup
