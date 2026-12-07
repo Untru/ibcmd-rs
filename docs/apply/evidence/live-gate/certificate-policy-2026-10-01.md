@@ -1,5 +1,30 @@
 # Direct activation certificate policy (F12, partial)
 
+## SQL Server 17.0.1155.3 control, 2026-12-01
+
+The local SQL Server instance presented a certificate outside the Windows
+trusted chain. With ODBC Driver 18, `sqlcmd -S tcp:localhost -E -N -l 4 -b`
+returned 1 with an untrusted-chain error before executing the query. Adding
+`-C` returned 0. The same connection reported product version 17.0.1155.3
+and `encrypt_option=TRUE` for `@@SPID`. This measures encryption and the
+effect of explicitly accepting the lab certificate. A successful connection
+to a CA-trusted server is a separate control.
+
+On a disposable native 8.3.27.2342 database, `mssql-dump-config` returned
+1 with certificate validation and 0 with `--trust-server-certificate` on
+each backend (built-in and external tools). The native fixture contained
+eight active rows and an empty stage.
+
+The diagnostic staging commands now expose the same option through shared
+CLI arguments. With an external tool the default leaves out the trust override.
+The observed refusal used ODBC Driver 18; older tools can have different
+encryption defaults. In a separate CommonModule fixture the external-tools
+`mssql-stage-common-module` command rejected the untrusted certificate
+and left nine active rows and an empty stage. Repeating the same command
+with explicit trust succeeded and produced five staged rows. The
+standalone source-object stage and dump already validated by default in
+`c948ca97`. The description below records the October implementation.
+
 `mssql-activate-staged-main` now propagates its existing
 `--sqlcmd-trust-cert` setting into the SQL handle used for actual row capture,
 preflights and execution. With the option absent, certificate validation stays

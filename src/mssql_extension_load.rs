@@ -17,15 +17,19 @@ use uuid::Uuid;
 
 use crate::cli::{
     MssqlActivateStagedExtensionArgs, MssqlExtensionListArgs, MssqlExtensionListFormat,
-    MssqlLoadExtensionArgs,
+    MssqlLoadExtensionArgs, MssqlMainActivationModeArg,
 };
 use crate::compiler::bootstrap::{BootstrapCompileError, compile_extension_module_overlay};
 use crate::mssql_dump::cas::{CasHash, MssqlStorageTable, fetch_cas_storage_image_with_manifest};
+use crate::mssql_extension_activation::ExtensionActivationMode;
 use crate::mssql_extension_stage::{
     ConfigInfoIdentity, ExtensionRegistrySnapshot, ExtensionStagePlan, ExtensionStageRow,
     extension_namespace_prefix, prepare_extension_stage,
 };
 use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
+use crate::mssql_platform_profile::{
+    MssqlNativePlatformProfile, verify_mssql_native_profile_for_extension_write,
+};
 use crate::profile_registry::load_bundled_profile_registry;
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions};
 
@@ -140,7 +144,7 @@ pub fn require_publishable_extension_registry(args: &MssqlLoadExtensionArgs) -> 
 
 pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLoadReport> {
     args.platform_profile.require_extension_write_supported()?;
-    let profile_verification = crate::mssql_platform_profile::verify_mssql_native_profile(
+    let profile_verification = verify_mssql_native_profile_for_extension_write(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -392,13 +396,13 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
 pub fn activate_staged_extension(
     args: &MssqlActivateStagedExtensionArgs,
 ) -> Result<MssqlExtensionActivationReport> {
-    args.platform_profile.require_extension_write_supported()?;
+    extension_activation_mode(args.platform_profile, args.mode)?;
     // An argument check costs nothing; the verification costs two rac calls
     // and a SQL probe (#409 F-6).
     if !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
     }
-    let profile_verification = crate::mssql_platform_profile::verify_mssql_native_profile(
+    let profile_verification = verify_mssql_native_profile_for_extension_write(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -419,18 +423,41 @@ pub fn activate_staged_extension(
     activate_staged_extension_verified(args, profile_verification)
 }
 
+pub(crate) fn extension_activation_mode(
+    profile: MssqlNativePlatformProfile,
+    mode: MssqlMainActivationModeArg,
+) -> Result<ExtensionActivationMode> {
+    profile.require_extension_write_supported()?;
+    match (profile, mode) {
+        (MssqlNativePlatformProfile::Platform8_3_27_2342, mode)
+            if mode != MssqlMainActivationModeArg::Online =>
+        {
+            bail!("8.3.27.2342 extension publication is measured only in online mode")
+        }
+        (MssqlNativePlatformProfile::Platform8_5_1_1150, mode)
+            if mode != MssqlMainActivationModeArg::Exclusive =>
+        {
+            bail!("8.5.1.1150 extension publication is measured only in exclusive mode")
+        }
+        (_, MssqlMainActivationModeArg::Exclusive) => Ok(ExtensionActivationMode::Exclusive),
+        (_, MssqlMainActivationModeArg::Online) => Ok(ExtensionActivationMode::Online),
+        (_, MssqlMainActivationModeArg::Live | MssqlMainActivationModeArg::Worker) => {
+            bail!("live/worker activation is not supported for extensions; use online or exclusive")
+        }
+    }
+}
+
 /// [`activate_staged_extension`] for a caller that has verified the platform
 /// profile of this same target already (`apply_source_change`, #409 F-6).
 pub(crate) fn activate_staged_extension_verified(
     args: &MssqlActivateStagedExtensionArgs,
     profile_verification: crate::mssql_platform_profile::MssqlNativeProfileVerification,
 ) -> Result<MssqlExtensionActivationReport> {
-    args.platform_profile.require_extension_write_supported()?;
-    if args.platform_profile
-        == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150
-        && args.mode != crate::cli::MssqlMainActivationModeArg::Exclusive
+    let mode = extension_activation_mode(args.platform_profile, args.mode)?;
+    if args.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2342
+        && !profile_verification.physical_database_binding_verified
     {
-        bail!("8.5.1.1150 extension publication is measured only in exclusive mode");
+        bail!("8.3.27.2342 extension publication requires physical registration verification");
     }
     if !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
@@ -477,20 +504,6 @@ pub(crate) fn activate_staged_extension_verified(
         .iter()
         .find(|item| item.name == args.extension)
         .ok_or_else(|| anyhow!("extension {:?} was not found", args.extension))?;
-    let mode = match args.mode {
-        crate::cli::MssqlMainActivationModeArg::Exclusive => {
-            crate::mssql_extension_activation::ExtensionActivationMode::Exclusive
-        }
-        crate::cli::MssqlMainActivationModeArg::Online => {
-            crate::mssql_extension_activation::ExtensionActivationMode::Online
-        }
-        crate::cli::MssqlMainActivationModeArg::Live => {
-            bail!("live activation is not supported for extensions; use online or exclusive")
-        }
-        crate::cli::MssqlMainActivationModeArg::Worker => {
-            bail!("worker activation is not supported for extensions; use online or exclusive")
-        }
-    };
     let namespace = extension_namespace_prefix(extension.physical_registry_id);
     let prefix = format!("{namespace}__");
     let selected_stage = crate::mssql_dump::fetch_extension_activation_rows(
@@ -592,6 +605,9 @@ pub(crate) fn activate_staged_extension_verified(
             MssqlStorageTable::ConfigCas,
             root,
         )?;
+        args.platform_profile
+            .require_extension_storage_format(active_manifest.identity().storage_format)
+            .context("active extension storage does not match the verified profile")?;
         let source_version =
             crate::platform::for_native_profile(args.platform_profile)?.xml_version();
         let schema = extension_transition_fallback(
@@ -1372,6 +1388,23 @@ fn resolve_password(args: &MssqlLoadExtensionArgs) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_2342_extension_publication_requires_online() {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        assert_eq!(
+            extension_activation_mode(profile, MssqlMainActivationModeArg::Online).unwrap(),
+            ExtensionActivationMode::Online,
+        );
+        for mode in [
+            MssqlMainActivationModeArg::Exclusive,
+            MssqlMainActivationModeArg::Live,
+            MssqlMainActivationModeArg::Worker,
+        ] {
+            let refusal = extension_activation_mode(profile, mode).unwrap_err();
+            assert!(refusal.to_string().contains("measured only in online mode"));
+        }
+    }
 
     #[test]
     fn final_admission_code_only_proof_never_queries_structural_capabilities() {

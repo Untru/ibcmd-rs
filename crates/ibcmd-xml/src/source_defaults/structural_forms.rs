@@ -365,7 +365,7 @@ pub fn project_form_structural_readback(expected: &[u8], actual: &[u8]) -> Optio
             if attr(left, "id")
                 .and_then(|id| id.parse::<u64>().ok())
                 .is_none_or(|id| id == 0)
-                || attr(left, "name").is_none_or(|name| name.is_empty())
+                || attr(left, "name").is_none_or(str::is_empty)
             {
                 return None;
             }

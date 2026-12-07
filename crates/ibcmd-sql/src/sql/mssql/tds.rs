@@ -394,6 +394,7 @@ pub struct TdsPool {
     target: SqlTarget,
     address: ServerAddress,
     capacity: usize,
+    retained: bool,
     state: Mutex<PoolState>,
     returned: Condvar,
 }
@@ -401,6 +402,7 @@ pub struct TdsPool {
 struct PoolState {
     idle: Vec<TdsConnection>,
     open: usize,
+    opened_retained: bool,
 }
 
 impl TdsPool {
@@ -411,12 +413,20 @@ impl TdsPool {
             target,
             address,
             capacity: capacity.max(1),
+            retained: false,
             state: Mutex::new(PoolState {
                 idle: Vec::new(),
                 open: 0,
+                opened_retained: false,
             }),
             returned: Condvar::new(),
         })
+    }
+
+    pub(super) fn retained(target: SqlTarget) -> Result<Self> {
+        let mut pool = Self::new(target, 1)?;
+        pool.retained = true;
+        Ok(pool)
     }
 
     pub fn target(&self) -> &SqlTarget {
@@ -451,7 +461,22 @@ impl TdsPool {
     /// pooled connection: a script's batches share `USE`, `SET` and temporary
     /// tables, exactly as they do in one sqlcmd run.
     pub fn dedicated(&self) -> Result<TdsConnection> {
+        anyhow::ensure!(
+            !self.retained,
+            "the original SQL session cannot be replaced"
+        );
         TdsConnection::open(&self.target, &self.address)
+    }
+
+    pub(super) fn with_script_connection<R>(
+        &self,
+        work: impl FnOnce(&mut TdsConnection) -> Result<R>,
+    ) -> Result<R> {
+        if self.retained {
+            self.with(work)
+        } else {
+            work(&mut self.dedicated()?)
+        }
     }
 
     /// Runs every row the query returns through `row`.
@@ -486,21 +511,22 @@ impl TdsPool {
         if batches.is_empty() {
             return Ok(());
         }
-        let mut connection = self.dedicated()?;
-        let count = batches.len();
-        for (index, ScriptBatch { first_line, text }) in batches.into_iter().enumerate() {
-            connection.run_batch(&text).with_context(|| {
-                if count == 1 {
-                    "the script failed".to_owned()
-                } else {
-                    format!(
-                        "batch {} of {count} (from script line {first_line}) failed",
-                        index + 1
-                    )
-                }
-            })?;
-        }
-        Ok(())
+        self.with_script_connection(|connection| {
+            let count = batches.len();
+            for (index, ScriptBatch { first_line, text }) in batches.into_iter().enumerate() {
+                connection.run_batch(&text).with_context(|| {
+                    if count == 1 {
+                        "the script failed".to_owned()
+                    } else {
+                        format!(
+                            "batch {} of {count} (from script line {first_line}) failed",
+                            index + 1
+                        )
+                    }
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn checkout(&self) -> Result<Lease<'_>> {
@@ -514,6 +540,13 @@ impl TdsPool {
                 });
             }
             if state.open < self.capacity {
+                if self.retained {
+                    anyhow::ensure!(
+                        !state.opened_retained,
+                        "the original SQL session is unavailable after a failed request"
+                    );
+                    state.opened_retained = true;
+                }
                 state.open += 1;
                 break;
             }
@@ -530,10 +563,18 @@ impl TdsPool {
                 keep: false,
             }),
             Err(error) => {
-                self.lock().open -= 1;
-                self.returned.notify_one();
+                self.connection_lost();
                 Err(error)
             }
+        }
+    }
+
+    fn connection_lost(&self) {
+        self.lock().open -= 1;
+        if self.retained {
+            self.returned.notify_all();
+        } else {
+            self.returned.notify_one();
         }
     }
 
@@ -557,12 +598,12 @@ impl Drop for Lease<'_> {
             && let Some(connection) = connection
         {
             self.pool.lock().idle.push(connection);
+            self.pool.returned.notify_one();
         } else {
             // Closed outside the lock: dropping a connection closes its socket.
             drop(connection);
-            self.pool.lock().open -= 1;
+            self.pool.connection_lost();
         }
-        self.pool.returned.notify_one();
     }
 }
 

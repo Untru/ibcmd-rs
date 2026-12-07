@@ -20,9 +20,8 @@
 //!
 //! - the stage is a delta: at most [`MAX_ROWS`] rows and [`MAX_PLAN_BYTES`] bytes, one part each;
 //! - `root`, `version` and `versions` are staged, `root` and `version` unchanged;
-//! - every other row is the descriptor or the `.0` body of a **common module or common form** that
-//!   already exists, and a descriptor is unchanged in text: the kinds a session was measured with
-//!   (other kinds are #345's), no new object, no removal, no change of an object's properties;
+//! - the remaining rows are existing, typed module, form and template bodies or unchanged
+//!   descriptors and help companions; additions, removals and property edits are refused;
 //! - the restructure check ([`ApplyCheckGate`]) finds no restructuring;
 //! - the schema is settled; a pending overlay has the exact measured removal/service inventory
 //!   (`dynamic_overlay`), otherwise no overlay in `Params`; the platform
@@ -36,11 +35,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_schema::metadata_kind as kind_name;
 use sha2::{Digest, Sha256};
 
 use crate::mssql_main_activation::{
-    MAX_PLAN_BYTES, MAX_ROW_BYTES, MAX_ROWS, MainActivationError, MainActivationMode,
-    MainActivationSnapshot, MainStorageRow, prepare_main_activation, render_main_activation_sql,
+    ActivationInputs, MAX_PLAN_BYTES, MAX_ROW_BYTES, MAX_ROWS, MainActivationError,
+    MainActivationMode, MainActivationSnapshot, MainStorageRow, prepare_main_activation,
+    render_main_activation_sql,
 };
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 use crate::sql::{ScriptVariables, SqlClient, SqlExec};
@@ -62,6 +63,7 @@ use super::{
 
 /// The number of generations past which the report warns that the overlay grows.
 pub const WARN_GENERATIONS: usize = 50;
+const GENERATION_SERVICE_ROWS: [&str; 3] = ["root", "version", "versions"];
 
 /// Original reference graph and selected bodies read BEFORE a source export.
 /// Private fields prevent callers from supplying SQL or manufacturing a newer
@@ -72,6 +74,10 @@ pub struct SourceOwnerPreimages {
     database: String,
     groups: Vec<SourcePreimageGroup>,
 }
+
+// The full source export reads the descriptor inventory, including objects
+// unrelated to the selected body. Its bound is independent of the owner graph.
+const MAX_SOURCE_PREIMAGE_ROWS: usize = 8192;
 
 #[derive(Debug, Clone)]
 struct SourcePreimageGroup {
@@ -142,7 +148,7 @@ impl SourceOwnerPreimages {
             ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
         ] {
             let rows = read_source_preimage_rows(client, &db, table, &filter)?;
-            budget.reserve(&rows)?;
+            budget.reserve_for(&rows, MAX_SOURCE_PREIMAGE_ROWS)?;
             let mut originals = Vec::new();
             for row in &rows {
                 originals.push(dynamic_overlay::read_bound_blob(client, &db, table, row)?);
@@ -254,11 +260,11 @@ fn read_source_preimage_rows(
         client,
         &format!(
             "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo",
-            dynamic_metadata::MAX_GRAPH_ROWS + 1
+            MAX_SOURCE_PREIMAGE_ROWS + 1
         ),
     )?;
     let mut budget = GraphBudget::default();
-    budget.reserve(&rows)?;
+    budget.reserve_for(&rows, MAX_SOURCE_PREIMAGE_ROWS)?;
     let mut seen = HashSet::new();
     for row in &rows {
         if row.part != 0
@@ -305,7 +311,7 @@ fn size_reasons(size: StageSize) -> Vec<String> {
     let mut reasons = Vec::new();
     if size.rows > MAX_ROWS as i64 {
         reasons.push(format!(
-            "the stage holds {} rows and a dynamic update takes at most {MAX_ROWS} (the rows of a few objects and the service rows); a whole-tree stage of `config import` is not one (#395)",
+            "the stage holds {} rows and a dynamic update takes at most {MAX_ROWS} (a bounded delta with service rows); a whole-tree stage of `config import` is not one (#395)",
             size.rows
         ));
     }
@@ -463,7 +469,7 @@ fn judge_rows(
             )),
         }
     }
-    for service in ["root", "version", "versions"] {
+    for service in GENERATION_SERVICE_ROWS {
         if !services.contains(service) {
             reasons.push(format!(
                 "{service}: the stage has no such row; a generation is made of root, version and versions"
@@ -696,42 +702,64 @@ fn object_kinds(
         .with_context(|| format!("the configuration row {configuration} does not parse"))?;
     metas.extend(descriptor);
     let mut owners = dynamic_metadata::root_owners(&tree)?;
+    if let Ok(group) =
+        crate::metadata_model::root::export::configuration_module_group(&tree, &configuration)
+        && requested.contains(&group)
+    {
+        for alias in overlay.iter().filter(|row| {
+            row.name
+                .to_ascii_lowercase()
+                .starts_with(&format!("{configuration}_dynupdate_"))
+        }) {
+            if dynamic_overlay::ordinary_alias_name(&alias.name, history)? == configuration {
+                budget.reserve(std::slice::from_ref(alias))?;
+                let alias_bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", alias)?;
+                if budget.inflate(&alias_bytes)? != plain {
+                    bail!(
+                        "pending configuration descriptor change is outside the body-only cohort"
+                    );
+                }
+            }
+        }
+        owners.bind_configuration_modules(&configuration, group)?;
+    }
     for id in owners.kinds.keys() {
         if uuid::Uuid::parse_str(id)?.hyphenated().to_string() != *id {
             bail!("noncanonical root owner UUID");
         }
     }
-    let nested: HashSet<_> = requested
-        .iter()
-        .filter(|id| !owners.kinds.contains_key(*id))
-        .cloned()
-        .collect();
-    if nested.is_empty() {
-        return Ok((owners, metas));
-    }
+    let needs_parents = requested.iter().any(|id| !owners.kinds.contains_key(id));
     let mut parents: Vec<_> = owners
         .kinds
         .iter()
-        .filter(|(_, kind)| Owners::may_own_bodies(kind))
+        .filter(|(_, kind)| needs_parents && Owners::may_own_bodies(kind))
         .map(|(id, kind)| (id.clone(), *kind))
         .collect();
     parents.sort();
-    ensure_graph_size(metas.len() + parents.len(), budget.compressed)?;
-    let filter = parents
-        .iter()
-        .map(|(id, _)| format!("N'{id}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if filter.is_empty() {
-        return Ok((owners, metas));
+    if metas.len() + parents.len() > dynamic_metadata::MAX_OWNER_PROOF_ROWS {
+        bail!("dynamic owner graph exceeds its independent row/byte budget");
     }
-    let parent_metas = read_row_metas(
-        client,
-        &format!(
-            "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName IN ({filter}) ORDER BY FileName, PartNo",
-            dynamic_metadata::MAX_GRAPH_ROWS + 1
-        ),
-    )?;
+    let mut parent_metas = Vec::with_capacity(parents.len());
+    // Keep individual IN expressions bounded even when the complete proof
+    // needs every measured parent family in an ERP configuration.
+    for parents in parents.chunks(512) {
+        let filter = parents
+            .iter()
+            .map(|(id, _)| format!("N'{id}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut batch = read_row_metas(
+            client,
+            &format!(
+                "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName IN ({filter}) ORDER BY FileName, PartNo",
+                parents.len() + 1
+            ),
+        )?;
+        if batch.len() != parents.len() {
+            bail!("the bounded owner graph has missing or multipart descriptors");
+        }
+        parent_metas.append(&mut batch);
+    }
     let parent_kinds: HashMap<_, _> = parents.into_iter().collect();
     if parent_metas.len() != parent_kinds.len() {
         bail!("the bounded owner graph has missing or multipart descriptors");
@@ -743,6 +771,7 @@ fn object_kinds(
             || meta.attributes != 0
             || meta.data_size != meta.byte_len
             || meta.byte_len > MAX_ROW_BYTES as i64
+            || !parent_kinds.contains_key(&id)
             || !seen.insert(id.clone())
         {
             bail!("unmeasured owner descriptor metadata");
@@ -754,7 +783,8 @@ fn object_kinds(
         let id = meta.name.to_ascii_lowercase();
         let bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", meta)?;
         let plain = budget.inflate(&bytes)?;
-        let tree = dynamic_metadata::descriptor_plain(&plain)?;
+        let tree = dynamic_metadata::descriptor_plain(&plain)
+            .with_context(|| format!("unreadable parent descriptor {id}"))?;
         // This route changes bodies only. A prior native generation with changed ownership
         // must not make the ordinary descriptor graph classify an orphaned/new child.
         for alias in overlay.iter().filter(|row| {
@@ -775,10 +805,22 @@ fn object_kinds(
     }
     metas.extend(parent_metas);
     let mut children = Vec::new();
-    for id in nested {
-        if !owners.kinds.contains_key(&id) {
-            continue;
-        }
+    let mut descriptor_ids: Vec<_> = requested
+        .iter()
+        .filter(|id| {
+            matches!(
+                owners.kinds.get(*id).copied(),
+                Some(
+                    kind_name::COMMON_TEMPLATE_KIND
+                        | kind_name::TEMPLATE_KIND
+                        | kind_name::FORM_KIND
+                        | kind_name::RECALCULATION_KIND
+                )
+            )
+        })
+        .collect();
+    descriptor_ids.sort_unstable();
+    for id in descriptor_ids {
         let child = read_row_metas(
             client,
             &format!("SELECT TOP (2) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName = N'{id}'"),
@@ -800,7 +842,8 @@ fn object_kinds(
         let id = meta.name.to_ascii_lowercase();
         let bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", meta)?;
         let plain = budget.inflate(&bytes)?;
-        let tree = dynamic_metadata::descriptor_plain(&plain)?;
+        let tree = dynamic_metadata::descriptor_plain(&plain)
+            .with_context(|| format!("unreadable owned descriptor {id}"))?;
         for alias in overlay.iter().filter(|row| {
             row.name
                 .to_ascii_lowercase()
@@ -811,11 +854,21 @@ fn object_kinds(
             }
             budget.reserve(std::slice::from_ref(alias))?;
             let alias_bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", alias)?;
-            if budget.inflate(&alias_bytes)? != plain {
+            let pending = budget.inflate(&alias_bytes)?;
+            if pending != plain
+                && (owners.kinds.get(&id).copied() != Some(kind_name::FORM_KIND)
+                    || !owners.measured_form_restamp(
+                        &id,
+                        &tree,
+                        &dynamic_metadata::descriptor_plain(&pending)?,
+                    )?)
+            {
                 bail!("pending owned descriptor/property change is outside the body-only cohort");
             }
         }
-        owners.bind_descriptor(&id, &tree)?;
+        owners
+            .bind_descriptor(&id, &tree)
+            .with_context(|| format!("unmeasured owned descriptor {id}"))?;
     }
     metas.extend(children);
     Ok((owners, metas))
@@ -830,6 +883,10 @@ struct GraphBudget {
 
 impl GraphBudget {
     fn reserve(&mut self, metas: &[RowMeta]) -> Result<()> {
+        self.reserve_for(metas, dynamic_metadata::MAX_OWNER_PROOF_ROWS)
+    }
+
+    fn reserve_for(&mut self, metas: &[RowMeta], row_limit: usize) -> Result<()> {
         let rows = self
             .rows
             .checked_add(metas.len())
@@ -841,14 +898,16 @@ impl GraphBudget {
                 .checked_add(size)
                 .ok_or_else(|| anyhow!("graph size overflow"))?;
         }
-        ensure_graph_size(rows, compressed)?;
+        if rows > row_limit || compressed > dynamic_metadata::MAX_GRAPH_BYTES {
+            bail!("dynamic owner graph exceeds its independent row/byte budget");
+        }
         self.rows = rows;
         self.compressed = compressed;
         Ok(())
     }
 
     fn inflate(&mut self, blob: &[u8]) -> Result<Vec<u8>> {
-        let remaining = dynamic_metadata::MAX_GRAPH_BYTES
+        let remaining = dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
             .checked_sub(self.decoded)
             .ok_or_else(|| anyhow!("decoded graph size overflow"))?;
         let plain = dynamic_metadata::inflate_limit(blob, remaining)?;
@@ -856,7 +915,6 @@ impl GraphBudget {
             .decoded
             .checked_add(plain.len())
             .ok_or_else(|| anyhow!("decoded graph size overflow"))?;
-        ensure_graph_size(self.rows, self.decoded)?;
         Ok(plain)
     }
 }
@@ -1054,6 +1112,26 @@ fn judged_stage_digest(staged: &[RowMeta], name: &str, bytes: &[u8]) -> bool {
         })
 }
 
+fn compatible_version_names(
+    old: &HashMap<String, &uuid::Uuid>,
+    new: &HashMap<String, &uuid::Uuid>,
+    initial_83: bool,
+) -> bool {
+    if !old.keys().all(|name| new.contains_key(name)) {
+        return false;
+    }
+    if old.len() == new.len() {
+        return true;
+    }
+    // Native 8.3 can first list these three service rows on the initial
+    // dynamic generation. Their stored rows are already verified by judge_rows.
+    initial_83
+        && new.len() == old.len() + GENERATION_SERVICE_ROWS.len()
+        && GENERATION_SERVICE_ROWS
+            .iter()
+            .all(|name| !old.contains_key(*name) && new.contains_key(*name))
+}
+
 /// Bind the rows judged above to the exact image the transaction will assert. A concurrent import
 /// must not replace an empty `deleted` list with a nonempty one between judgment and publication.
 fn require_judged_image(table: &str, judged: &[RowMeta], image: &[MainStorageRow]) -> Result<()> {
@@ -1069,7 +1147,8 @@ fn require_judged_image(table: &str, judged: &[RowMeta], image: &[MainStorageRow
     for row in image {
         let key = (row.file_name.to_lowercase(), row.part_no);
         let same = expected.get(&key).is_some_and(|meta| {
-            u64::try_from(meta.data_size).ok() == Some(row.data_size)
+            meta.name == row.file_name
+                && u64::try_from(meta.data_size).ok() == Some(row.data_size)
                 && i32::from(meta.attributes) == row.attributes
                 && meta.creation == row.creation
                 && meta.modified == row.modified
@@ -1130,53 +1209,32 @@ pub fn growth_warning(generations: usize) -> Option<String> {
 /// `Err` of [`NeedsNativeApply`] means the stage does not qualify (the reasons are its words), `Err` of
 /// [`DynamicUnsupported`] that the platform has no dynamic apply. An empty `ConfigSave` is a plan with
 /// `nothing_to_apply`.
-pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<DynamicPlan> {
-    let total = Instant::now();
+struct StageJudgment {
+    staged: Vec<RowMeta>,
+    replaced: Vec<RowMeta>,
+    active: HashMap<(String, i32), RowMeta>,
+    config_marker: Option<Vec<u8>>,
+    params_marker: Option<Vec<u8>>,
+    history_names: Vec<String>,
+    overlay: Vec<RowMeta>,
+    judged_effective: Vec<RowMeta>,
+    kind_metas: Vec<RowMeta>,
+    deleted_note: Option<String>,
+    pending_deleted: Vec<String>,
+    collection: Option<dynamic_overlay::Collection>,
+    gate: Option<GateVerdict>,
+}
+
+fn judge_dynamic_stage(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+    size: StageSize,
+    timings: &mut ApplyTimings,
+) -> Result<StageJudgment> {
     let client = require_client(sql)?;
-    let database = options.database.as_str();
     let db = quote_ident(database)?;
-    let mut timings = ApplyTimings::default();
-    if options.rehearse {
-        bail!("a rehearsal is not built for the dynamic apply; use --dry-run");
-    }
-    options
-        .platform_profile
-        .require_config_apply_dynamic_supported()
-        .map_err(|error| platform_unsupported(options, &error))?;
-
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-        options.platform_profile,
-        client,
-        database,
-    )?;
-    timings.storage_check_ms = ms(started);
-    let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
-
-    let started = Instant::now();
-    let size = stage_size(client, &db)?;
-    if size.rows == 0 {
-        report.nothing_to_apply = true;
-        timings.inventory_ms = ms(started);
-        timings.total_ms = ms(total);
-        report.timings = timings;
-        return Ok(DynamicPlan {
-            report,
-            script: None,
-            staged: Vec::new(),
-            replaced: Vec::new(),
-            mobile_versions_before: None,
-            registration: registrations::RegistrationPlan::default(),
-            reset_change_registrations: false,
-            params_rewrites: Vec::new(),
-            params_preimages: Vec::new(),
-            appended_existing_rows: Vec::new(),
-        });
-    }
-    let too_big = size_reasons(size);
-    if !too_big.is_empty() {
-        return Err(NeedsNativeApply::apply(refusal_reason(&too_big)).into());
-    }
     require_no_unfinished_operation(client, &db)?;
     require_schema_settled(client, &db)?;
 
@@ -1238,7 +1296,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     } else {
         (Owners::default(), Vec::new())
     };
-    let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
+    let initial_85 = profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
     if !initial_85 {
         validate_pending_metadata(
             client,
@@ -1276,7 +1334,21 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 "Config.{name} changed while its service row was judged; no publication was attempted"
             );
         }
-        same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)
+        if same_semantic_text(name, &active_bytes, &staged_bytes, profile)? {
+            return Ok(true);
+        }
+        let RowName::Descriptor(owner) = classify_name(name) else {
+            return Ok(false);
+        };
+        let owner = owner.to_ascii_lowercase();
+        if kinds.kinds.get(&owner).copied() != Some(kind_name::FORM_KIND) {
+            return Ok(false);
+        }
+        kinds.measured_form_restamp(
+            &owner,
+            &dynamic_metadata::descriptor(&active_bytes)?.0,
+            &dynamic_metadata::descriptor(&staged_bytes)?.0,
+        )
     };
     let mut reasons = judge_rows(&staged, &active, &kinds, &mut same_text)?;
     if initial_85 {
@@ -1322,7 +1394,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 },
                 Some("CommonForm") => {
                     if let Err(error) = super::dynamic_platform85::require_form_module_only_change(
-                        options.platform_profile,
+                        profile,
                         &active_bytes,
                         &staged_bytes,
                     ) {
@@ -1353,10 +1425,10 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 &judged_effective,
             )?
             .ok_or_else(|| anyhow!("effective body disappeared"))?;
-            for bytes in [&stage_bytes, &active_bytes] {
-                if let Err(error) = dynamic_metadata::validate_body(role, bytes) {
-                    reasons.push(format!("{}: unsupported body layout: {error:#}", row.name));
-                }
+            if let Err(error) =
+                dynamic_metadata::validate_body_change(role, &active_bytes, &stage_bytes)
+            {
+                reasons.push(format!("{}: {error:#}", row.name));
             }
         }
     }
@@ -1387,9 +1459,10 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         .iter()
         .map(|(name, version)| (name.to_ascii_lowercase(), version))
         .collect();
+    let initial_83 = !initial_85 && config_marker.is_none() && params_marker.is_none();
     if old.len() != old_versions.entries.len()
         || new.len() != new_versions.entries.len()
-        || old.keys().collect::<HashSet<_>>() != new.keys().collect::<HashSet<_>>()
+        || !compatible_version_names(&old, &new, initial_83)
         || new.iter().any(|(name, version)| {
             old.get(name) != Some(version)
                 && !staged.iter().any(|row| row.name.eq_ignore_ascii_case(name))
@@ -1458,8 +1531,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     };
 
     // The restructure check, only when nothing else rules the stage out.
-    if reasons.is_empty() {
-        let gate = ApplyCheckGate::new(sql, Some(xml_version_of(options.platform_profile)?));
+    let gate = if reasons.is_empty() {
+        let gate = ApplyCheckGate::new(sql, Some(xml_version_of(profile)?));
         let none_names: HashSet<String> = HashSet::new();
         let consumed_names: HashSet<String> =
             deleted_note.iter().map(|_| "deleted".to_owned()).collect();
@@ -1489,11 +1562,206 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 reasons.push("structure: the restructure check refuses the stage".to_owned());
             }
         }
-        report.gate = Some(verdict);
-    }
+        Some(verdict)
+    } else {
+        None
+    };
     if !reasons.is_empty() {
         return Err(NeedsNativeApply::apply(refusal_reason(&reasons)).into());
     }
+
+    Ok(StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        pending_deleted,
+        collection,
+        gate,
+    })
+}
+
+fn bind_judged_stage(
+    inputs: &ActivationInputs,
+    staged: &[RowMeta],
+    replaced: &[RowMeta],
+    config_marker: Option<&[u8]>,
+    params_marker: Option<&[u8]>,
+) -> Result<()> {
+    require_judged_image("ConfigSave", staged, &inputs.staged)?;
+    require_judged_image("Config", replaced, &inputs.active)?;
+    for (table, judged_marker, image_marker) in [
+        ("Config", config_marker, &inputs.config_marker),
+        ("Params", params_marker, &inputs.params_marker),
+    ] {
+        if judged_marker != image_marker.as_ref().map(|row| row.binary_data.as_slice()) {
+            bail!(
+                "{table}.DynamicallyUpdated changed after the dynamic gates judged it; no publication was attempted"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn dynamic_metadata_preconditions(
+    staged: &[RowMeta],
+    replaced: &[RowMeta],
+    overlay: &[RowMeta],
+    kind_metas: &[RowMeta],
+) -> String {
+    let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", staged);
+    precondition.push_str(&dynamic_overlay::guard(
+        "Config",
+        "FileName IN (SELECT FileName FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))",
+        replaced,
+    ));
+    precondition.push_str(&dynamic_overlay::guard(
+        "Config",
+        dynamic_overlay::CONFIG_FILTER,
+        overlay,
+    ));
+    if !kind_metas.is_empty() {
+        let names = kind_metas
+            .iter()
+            .map(|row| format!("N'{}'", super::model::quote_string(&row.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        precondition.push_str(&dynamic_overlay::guard(
+            "Config",
+            &format!("FileName IN ({names})"),
+            kind_metas,
+        ));
+    }
+    precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK, HOLDLOCK) WHERE Status <> 100) THROW 57316, 'SchemaStorage no longer settled', 1;\n");
+    precondition.push_str(&unfinished_guard());
+    precondition
+}
+
+/// Bind the typed body-only judgment to the public activation command's owned
+/// readback. The caller must attach these assertions to the publishing plan.
+#[doc(hidden)]
+pub fn prove_staged_metadata(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+    inputs: &ActivationInputs,
+) -> Result<String> {
+    let client = require_client(sql)?;
+    let db = quote_ident(database)?;
+    let size = stage_size(client, &db)?;
+    let reasons = size_reasons(size);
+    if !reasons.is_empty() {
+        return Err(NeedsNativeApply::apply(refusal_reason(&reasons)).into());
+    }
+    let StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        ..
+    } = judge_dynamic_stage(sql, database, profile, size, &mut ApplyTimings::default())?;
+    if deleted_note.is_some() {
+        bail!("standalone staged activation requires a body delta without a removal list");
+    }
+    bind_judged_stage(
+        inputs,
+        &staged,
+        &replaced,
+        config_marker.as_deref(),
+        params_marker.as_deref(),
+    )?;
+    if staged.iter().all(|row| {
+        active
+            .get(&row.key())
+            .is_some_and(|known| known.sha256 == row.sha256)
+    }) {
+        judge_effective_noop(&staged, &history_names, &overlay, &mut |name| {
+            effective_blob(client, database, name, &history_names, &judged_effective)?
+                .ok_or_else(|| anyhow!("effective Config.{name} vanished"))
+        })?;
+    }
+    let mut proof = dynamic_metadata_preconditions(&staged, &replaced, &overlay, &kind_metas);
+    proof.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured Params overlay appeared', 1;\n");
+    Ok(proof)
+}
+
+pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<DynamicPlan> {
+    let total = Instant::now();
+    let client = require_client(sql)?;
+    let database = options.database.as_str();
+    let db = quote_ident(database)?;
+    let mut timings = ApplyTimings::default();
+    if options.rehearse {
+        bail!("a rehearsal is not built for the dynamic apply; use --dry-run");
+    }
+    options
+        .platform_profile
+        .require_config_apply_dynamic_supported()
+        .map_err(|error| platform_unsupported(options, &error))?;
+
+    let started = Instant::now();
+    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+        options.platform_profile,
+        client,
+        database,
+    )?;
+    timings.storage_check_ms = ms(started);
+    let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
+
+    let started = Instant::now();
+    let size = stage_size(client, &db)?;
+    if size.rows == 0 {
+        report.nothing_to_apply = true;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        report.timings = timings;
+        return Ok(DynamicPlan {
+            report,
+            script: None,
+            staged: Vec::new(),
+            replaced: Vec::new(),
+            mobile_versions_before: None,
+            registration: registrations::RegistrationPlan::default(),
+            reset_change_registrations: false,
+            params_rewrites: Vec::new(),
+            params_preimages: Vec::new(),
+            appended_existing_rows: Vec::new(),
+        });
+    }
+    let too_big = size_reasons(size);
+    if !too_big.is_empty() {
+        return Err(NeedsNativeApply::apply(refusal_reason(&too_big)).into());
+    }
+    let StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        pending_deleted,
+        collection,
+        gate,
+    } = judge_dynamic_stage(sql, database, options.platform_profile, size, &mut timings)?;
+    report.gate = gate;
+    let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
 
     // The online engine's plan: the exact stage, the rows it replaces, the markers.
     let inputs = crate::mssql_main_activation::read_activation_inputs(
@@ -1501,18 +1769,13 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         sql,
         database,
     )?;
-    require_judged_image("ConfigSave", &staged, &inputs.staged)?;
-    require_judged_image("Config", &replaced, &inputs.active)?;
-    for (table, judged_marker, image_marker) in [
-        ("Config", &config_marker, &inputs.config_marker),
-        ("Params", &params_marker, &inputs.params_marker),
-    ] {
-        if judged_marker.as_deref() != image_marker.as_ref().map(|row| row.binary_data.as_slice()) {
-            bail!(
-                "{table}.DynamicallyUpdated changed after the dynamic gates judged it; no publication was attempted"
-            );
-        }
-    }
+    bind_judged_stage(
+        &inputs,
+        &staged,
+        &replaced,
+        config_marker.as_deref(),
+        params_marker.as_deref(),
+    )?;
 
     // the consumed list is asserted with the stage and emptied with it, and published nowhere
     let (consumed, published): (Vec<_>, Vec<_>) = inputs
@@ -1652,12 +1915,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     // the parity writes touch.
     // Core activation binds stage names and bytes; dynamic publication also copies row
     // headers, so bind the entire judged stage before either publication or no-op cleanup.
-    let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", &staged);
-    precondition.push_str(&dynamic_overlay::guard(
-        "Config",
-        dynamic_overlay::CONFIG_FILTER,
-        &overlay,
-    ));
+    let mut precondition =
+        dynamic_metadata_preconditions(&staged, &replaced, &overlay, &kind_metas);
     if initial_85 {
         precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured 8.5 Params overlay appeared', 1;\n");
     }
@@ -1670,20 +1929,6 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             })?,
         );
     }
-    if !kind_metas.is_empty() {
-        let names = kind_metas
-            .iter()
-            .map(|row| format!("N'{}'", super::model::quote_string(&row.name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        precondition.push_str(&dynamic_overlay::guard(
-            "Config",
-            &format!("FileName IN ({names})"),
-            &kind_metas,
-        ));
-    }
-    precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK, HOLDLOCK) WHERE Status <> 100) THROW 57316, 'SchemaStorage no longer settled', 1;\n");
-    precondition.push_str(&unfinished_guard());
     let mut parity_sql = sqlgen::render_parity_writes(&parity);
     let mut params_rewrites = Vec::new();
     let mut params_preimages = Vec::new();
@@ -1975,6 +2220,24 @@ mod activation_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn initial_83_accepts_only_the_native_service_entries() {
+        let version = uuid::Uuid::nil();
+        let old = HashMap::from([("existing".into(), &version)]);
+        let mut new = old.clone();
+        assert!(compatible_version_names(&old, &new, false));
+        new.extend(GENERATION_SERVICE_ROWS.map(|name| (name.into(), &version)));
+        assert!(compatible_version_names(&old, &new, true));
+        assert!(!compatible_version_names(&old, &new, false));
+        new.insert("new-metadata".into(), &version);
+        assert!(!compatible_version_names(&old, &new, true));
+        new.remove("version");
+        assert!(!compatible_version_names(&old, &new, true));
+        new.remove("new-metadata");
+        new.remove("existing");
+        assert!(!compatible_version_names(&old, &new, true));
+    }
+
     pub(super) struct SourceDependencyProbe {
         rows: std::sync::Mutex<Vec<(RowMeta, Vec<u8>)>>,
         corrupt_blob: std::sync::atomic::AtomicBool,
@@ -2063,6 +2326,15 @@ mod tests {
         ) -> Result<()> {
             use crate::sql::{SqlRow, SqlValue};
             let blob = query.starts_with("SELECT TOP (2) BinaryData");
+            let blob_name = blob.then(|| {
+                query
+                    .split_once("FileName = N'")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0
+            });
             let table = if query.contains("dbo.Params") {
                 "Params"
             } else {
@@ -2074,11 +2346,18 @@ mod tests {
             } else if query.contains("LIKE N'%!_dynupdate!_%'") {
                 self.pending.lock().unwrap().clone()
             } else {
-                let mut ordinary = self.rows.lock().unwrap().clone();
-                if blob {
-                    ordinary.extend(self.pending.lock().unwrap().clone());
+                let ordinary = self.rows.lock().unwrap();
+                if let Some(name) = blob_name {
+                    let pending = self.pending.lock().unwrap();
+                    ordinary
+                        .iter()
+                        .chain(pending.iter())
+                        .filter(|(row, _)| row.name == name)
+                        .cloned()
+                        .collect()
+                } else {
+                    ordinary.clone()
                 }
-                ordinary
             };
             candidates.sort_by(|(a, _), (b, _)| (&a.name, a.part).cmp(&(&b.name, b.part)));
             for (row, bytes) in candidates {
@@ -2444,10 +2723,7 @@ mod tests {
 
     #[test]
     fn source_dependency_full_capture_row_boundary_refuses_before_ordinary_blob() {
-        for total in [
-            dynamic_metadata::MAX_GRAPH_ROWS,
-            dynamic_metadata::MAX_GRAPH_ROWS + 1,
-        ] {
+        for total in [MAX_SOURCE_PREIMAGE_ROWS, MAX_SOURCE_PREIMAGE_ROWS + 1] {
             let client = source_dependency_fixture();
             let mut rows = client.rows.lock().unwrap();
             for index in rows.len()..total {
@@ -2457,7 +2733,7 @@ mod tests {
             drop(rows);
             let result =
                 SourceOwnerPreimages::capture_client(&client, "lab", &source_dependency_names());
-            if total == dynamic_metadata::MAX_GRAPH_ROWS {
+            if total == MAX_SOURCE_PREIMAGE_ROWS {
                 let proof = result.unwrap();
                 assert_eq!(proof.groups[0].rows.len(), total);
                 assert_eq!(
@@ -2633,7 +2909,11 @@ mod tests {
                 vec![row]
             } else {
                 assert!(query.contains("FileName IN ("));
-                self.parents.clone()
+                self.parents
+                    .iter()
+                    .filter(|row| query.contains(&format!("N'{}'", row.name)))
+                    .cloned()
+                    .collect()
             };
             for row in rows {
                 each(SqlRow {
@@ -2657,10 +2937,9 @@ mod tests {
     #[test]
     fn whole_graph_headers_refuse_before_any_large_parent_blob_read() {
         let config = "00000000-0000-4000-8000-000000000001";
-        let ids = [
-            "00000000-0000-4000-8000-000000000002",
-            "00000000-0000-4000-8000-000000000003",
-        ];
+        let ids: Vec<_> = (1..=513)
+            .map(|n| uuid::Uuid::from_u128(n).hyphenated().to_string())
+            .collect();
         let class = crate::metadata_model::export::names::root_class_kinds()
             .iter()
             .find(|(_, kind)| *kind == "Catalog")
@@ -2675,14 +2954,15 @@ mod tests {
                 ),
                 (
                     config.into(),
-                    deflate(format!("{{{class},2,{},{}}}", ids[0], ids[1]).as_bytes()).unwrap(),
+                    deflate(format!("{{{class},{},{}}}", ids.len(), ids.join(",")).as_bytes())
+                        .unwrap(),
                 ),
             ]),
             parents: ids
                 .iter()
                 .map(|id| {
                     let mut row = meta(id, "unused");
-                    row.byte_len = MAX_ROW_BYTES as i64;
+                    row.byte_len = (dynamic_metadata::MAX_GRAPH_BYTES / ids.len() + 1) as i64;
                     row.data_size = row.byte_len;
                     row
                 })
@@ -2827,23 +3107,29 @@ mod tests {
         let mut zero = meta("header", "unused");
         zero.byte_len = 0;
         row_budget
-            .reserve(&vec![zero.clone(); dynamic_metadata::MAX_GRAPH_ROWS])
+            .reserve(&vec![zero.clone(); dynamic_metadata::MAX_OWNER_PROOF_ROWS])
             .unwrap();
         assert!(row_budget.reserve(&[zero]).is_err());
         let mut negative = meta("negative", "unused");
         negative.byte_len = -1;
         assert!(GraphBudget::default().reserve(&[negative]).is_err());
         let payload = b"decoded-budget-boundary";
-        budget.decoded = dynamic_metadata::MAX_GRAPH_BYTES - payload.len();
+        budget.decoded = dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES - payload.len();
         let compressed = versions::deflate_row(payload).unwrap();
         assert_eq!(budget.inflate(&compressed).unwrap(), payload);
-        assert_eq!(budget.decoded, dynamic_metadata::MAX_GRAPH_BYTES);
+        assert_eq!(
+            budget.decoded,
+            dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
+        );
         assert!(
             budget
                 .inflate(&versions::deflate_row(b"x").unwrap())
                 .is_err()
         );
-        assert_eq!(budget.decoded, dynamic_metadata::MAX_GRAPH_BYTES);
+        assert_eq!(
+            budget.decoded,
+            dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
+        );
     }
 
     #[test]
@@ -3451,7 +3737,12 @@ mod tests {
         )
         .unwrap()
         .with_consumed_stage_rows(vec![consumed])
-        .with_precondition_sql(dynamic_overlay::guard("ConfigSave", "1=1", &stage));
+        .with_precondition_sql(dynamic_metadata_preconditions(
+            &stage,
+            &stage[..4],
+            &[],
+            &[],
+        ));
         assert!(plan.is_no_op());
         let sql = render_main_activation_sql("lab", &plan, None).unwrap().sql;
         let guard = sql.find("Pending ConfigSave row drifted").unwrap();
@@ -3459,6 +3750,13 @@ mod tests {
         assert!(sql.find("THROW 57204").unwrap() < guard);
         assert!(guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
         assert_eq!(sql.matches("Pending ConfigSave row drifted").count(), 5);
+        let ordinary = sql
+            .find("WHERE FileName IN (SELECT FileName FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))) <> 4")
+            .unwrap();
+        assert!(guard < ordinary && ordinary < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
+        assert!(sql.contains(&format!(
+            "FileName = N'{MODULE}' AND PartNo = 0 AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{MODULE}')"
+        )));
         assert!(sql.contains("FileName = N'deleted' AND PartNo = 0"));
         assert!(!sql.contains("INSERT dbo.Config"));
     }
@@ -3475,12 +3773,14 @@ mod tests {
         ];
         assert!(judged(&catalog, true).is_empty());
         let mut unsupported = kinds();
-        unsupported.kinds.insert(CATALOG.to_owned(), "HTTPService");
+        unsupported
+            .kinds
+            .insert(CATALOG.to_owned(), "WebSocketClient");
         let reasons = judge_rows(&catalog, &all_active(), &unsupported, &mut |_| Ok(true)).unwrap();
         // one reason for the object, though its descriptor and its body are staged
         assert_eq!(reasons.len(), 1, "{reasons:?}");
         assert!(
-            reasons[0].starts_with(&format!("{CATALOG}: the object is a HTTPService")),
+            reasons[0].starts_with(&format!("{CATALOG}: the object is a WebSocketClient")),
             "{reasons:?}"
         );
         // a new object: no row in Config
@@ -3679,16 +3979,19 @@ mod tests {
         let reasons = size_reasons(tree);
         assert_eq!(reasons.len(), 2, "{reasons:?}");
         assert!(reasons[0].contains("9521 rows"), "{reasons:?}");
-        assert!(reasons[0].contains("at most 128"), "{reasons:?}");
+        assert!(
+            reasons[0].contains(&format!("at most {MAX_ROWS}")),
+            "{reasons:?}"
+        );
         assert!(reasons[0].contains("#395"), "{reasons:?}");
         let edge = StageSize {
-            rows: 128,
+            rows: MAX_ROWS as i64,
             bytes: MAX_PLAN_BYTES as i64,
             largest: MAX_ROW_BYTES as i64,
         };
         assert!(size_reasons(edge).is_empty());
         let over = StageSize {
-            rows: 129,
+            rows: MAX_ROWS as i64 + 1,
             bytes: MAX_PLAN_BYTES as i64 + 1,
             largest: MAX_ROW_BYTES as i64 + 1,
         };
@@ -3696,18 +3999,19 @@ mod tests {
     }
 
     #[test]
-    fn a_small_complete_cohort_over_128_is_not_admitted_by_byte_budget_alone() {
+    fn a_small_complete_cohort_over_the_measured_limit_is_refused() {
+        let count = MAX_ROWS + 1;
         let reasons = size_reasons(StageSize {
-            rows: 129,
+            rows: count as i64,
             bytes: 4096,
             largest: 512,
         });
         assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("129 rows"));
-        assert!(reasons[0].contains("at most 128"));
+        assert!(reasons[0].contains(&format!("{count} rows")));
+        assert!(reasons[0].contains(&format!("at most {MAX_ROWS}")));
         assert!(
             size_reasons(StageSize {
-                rows: 128,
+                rows: MAX_ROWS as i64,
                 bytes: 4096,
                 largest: 512
             })
@@ -3764,12 +4068,13 @@ mod tests {
                     std::slice::from_ref(&row),
                 )
                 .unwrap();
-                for header in 0..3 {
+                for header in 0..4 {
                     let mut changed = row.clone();
                     match header {
                         0 => changed.attributes = 1,
                         1 => changed.creation = "2026-01-01 00:00:00.006".to_owned(),
                         2 => changed.modified = "2026-01-01 00:00:00.009".to_owned(),
+                        3 => changed.file_name.make_ascii_uppercase(),
                         _ => unreachable!(),
                     }
                     let error =

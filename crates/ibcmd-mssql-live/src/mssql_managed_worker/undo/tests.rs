@@ -71,6 +71,7 @@ fn fixture() -> (LiveArtifact, CapturedImage, CapturedImage) {
     };
     let mut before = CapturedImage {
         identity,
+        engine: LIVE_SQL_VERSION,
         schema: "a".repeat(64),
         ib_version: 1,
         platform_version_req: 2,
@@ -105,6 +106,85 @@ fn fixture() -> (LiveArtifact, CapturedImage, CapturedImage) {
     after.tables[1].clear();
     after.tables[2].remove(&("DynamicallyUpdated".into(), 0));
     (artifact, before, after)
+}
+
+#[test]
+fn guarded_initial_online_removes_only_published_aliases_and_restores_physical_preimages() {
+    use super::super::ProcessIdentity;
+    use crate::mssql_main_activation::{
+        MainActivationMode, MainActivationSnapshot, prepare_main_activation,
+    };
+
+    let (a, mut before, _) = fixture();
+    before.engine = ONLINE_SQL_CU_VERSION;
+    let marker_key = (DYNAMIC_MARKER_NAME.to_owned(), 0);
+    before.tables[2].remove(&marker_key);
+    let body = &a.recovery.staged_rows[3].file_name;
+    let activation = prepare_main_activation(
+        MainActivationMode::Online,
+        a.recovery.staged_rows.clone(),
+        MainActivationSnapshot {
+            config_rows: a.recovery.overwritten_config_rows.clone(),
+            config_dynamically_updated: None,
+            params_dynamically_updated: None,
+        },
+        std::slice::from_ref(body),
+        true,
+    )
+    .unwrap();
+    let process = ProcessIdentity {
+        pid: 1,
+        parent: 2,
+        birth_100ns: 3,
+        executable: std::env::temp_dir(),
+        command_sha256: "a".repeat(64),
+    };
+    let mut binding = LifetimeBinding {
+        nonce: Uuid::new_v4(),
+        root: std::env::temp_dir(),
+        cluster: Uuid::parse_str(&a.cluster_id).unwrap(),
+        infobase: Uuid::parse_str(&a.infobase_id).unwrap(),
+        database: a.identity.database.clone(),
+        agent: process.clone(),
+        ras: process,
+    };
+    let plan =
+        GuardedUndoPlan::from_online(&binding, before.clone(), &activation, "4026-10-03 00:01:02")
+            .unwrap();
+    assert!(plan.require_binding(&binding).is_ok());
+    binding.nonce = Uuid::new_v4();
+    assert!(plan.require_binding(&binding).is_err());
+    assert_eq!(plan.desired.tables[0], before.tables[0]);
+    assert_eq!(plan.desired.tables[2], before.tables[2]);
+    assert!(plan.desired.tables[1].is_empty());
+    assert!(plan.after.tables[0].contains_key(&marker_key));
+    assert!(plan.after.tables[2].contains_key(&marker_key));
+    let sql = plan.render(true).unwrap();
+    assert!(sql.contains(ONLINE_SQL_CU_VERSION));
+    assert!(!sql.contains(ONLINE_SQL_VERSION));
+    let deletes: Vec<_> = sql
+        .lines()
+        .filter(|line| line.starts_with("DELETE FROM dbo."))
+        .collect();
+    for alias in activation.alias_rows() {
+        assert!(deletes.iter().any(|line| line.contains(&alias)));
+    }
+    assert!(
+        !deletes
+            .iter()
+            .any(|line| line.contains(&format!("N'{body}'")))
+    );
+    assert!(
+        sql.find("Config full undo snapshot changed").unwrap()
+            < sql.find("DELETE FROM dbo.").unwrap()
+    );
+    assert!(!plan.render(false).unwrap().contains("DELETE FROM dbo."));
+    let mut changed = before;
+    changed.tables[2].insert(marker_key, row(DYNAMIC_MARKER_NAME, b"foreign marker"));
+    assert!(
+        GuardedUndoPlan::from_online(&binding, changed, &activation, "4026-10-03 00:01:02")
+            .is_err()
+    );
 }
 
 #[test]
@@ -413,7 +493,7 @@ impl OwnedRuntime for ColdHost {
         self.loaded = true;
         Ok(())
     }
-    fn turn_off(&mut self, _: Uuid, _: &super::super::ProcessIdentity) -> Result<()> {
+    fn turn_off(&mut self, _: &super::super::Observation) -> Result<()> {
         bail!("undo must not turn a live worker off")
     }
     fn stop_owned(&mut self, _: &mut super::super::Journal) -> Result<()> {
@@ -712,6 +792,113 @@ fn actual_builtin_capture_uses_one_locked_full_query_and_refuses_unknown_or_dupl
 }
 
 #[test]
+fn guarded_undo_capture_accepts_native_total_sizes_only_for_complete_part_groups() {
+    let mut first = row("multipart", b"first");
+    let mut second = row("multipart", b"second");
+    first.data_size = 11;
+    second.data_size = 11;
+    second.part_no = 1;
+    let first = parse_row(captured_row(0, &first)).unwrap();
+    let second = parse_row(captured_row(0, &second)).unwrap();
+    let capture = |second: MainStorageRow| {
+        Rows::from([
+            (("multipart".to_owned(), 0), first.clone()),
+            (("multipart".to_owned(), second.part_no), second),
+        ])
+    };
+    assert!(verify_capture_parts(&capture(second.clone())).is_ok());
+    assert!(verify_capture_parts(&Rows::from([(("multipart".into(), 0), first.clone())])).is_err());
+    for changed in [
+        MainStorageRow {
+            part_no: 2,
+            ..second.clone()
+        },
+        MainStorageRow {
+            data_size: 12,
+            ..second.clone()
+        },
+        MainStorageRow {
+            binary_data: b"short".to_vec(),
+            ..second
+        },
+    ] {
+        assert!(verify_capture_parts(&capture(changed)).is_err());
+    }
+}
+
+#[test]
+fn guarded_online_preflight_rejects_an_unmeasured_engine_before_the_session_guard() {
+    let calls = std::sync::Arc::new(Mutex::new(vec![]));
+    let sql = SqlExec::with_client(
+        crate::sql::SqlTarget {
+            server: "LOCAL".into(),
+            database: None,
+            login: crate::sql::SqlLogin::Integrated,
+            trust_server_certificate: false,
+        },
+        Box::new(CaptureBackend {
+            replies: Mutex::new(
+                [vec![SqlRow {
+                    result_set: 0,
+                    values: vec![SqlValue::Text("16.0.2000.0".into())],
+                }]]
+                .into(),
+            ),
+            calls: calls.clone(),
+        }),
+    );
+    let error = preflight_online_undo(&sql).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("guarded ONLINE undo requires SQL Server")
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("SERVERPROPERTY('ProductVersion')"));
+}
+
+#[test]
+fn guarded_online_capture_uses_the_measured_layout_without_config_apply_admission() {
+    let (artifact, before, _) = fixture();
+    let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+    assert!(profile.require_config_apply_supported().is_err());
+    let rows = before
+        .tables
+        .iter()
+        .enumerate()
+        .flat_map(|(index, table)| {
+            table
+                .values()
+                .map(move |row| captured_row(index as i64, row))
+        })
+        .collect::<Vec<_>>();
+    let calls = std::sync::Arc::new(Mutex::new(vec![]));
+    let sql = SqlExec::with_client(
+        crate::sql::SqlTarget {
+            server: "LOCAL".into(),
+            database: None,
+            login: crate::sql::SqlLogin::Integrated,
+            trust_server_certificate: false,
+        },
+        Box::new(CaptureBackend {
+            replies: Mutex::new([probe_rows(), rows].into()),
+            calls: calls.clone(),
+        }),
+    );
+    assert!(
+        CapturedImage::capture_for(&sql, &artifact.identity, profile, LIVE_SQL_VERSION).is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    let captured =
+        CapturedImage::capture_for(&sql, &artifact.identity, profile, ONLINE_SQL_VERSION).unwrap();
+    assert_eq!(captured.tables, before.tables);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains(ONLINE_SQL_VERSION));
+}
+
+#[test]
 fn effective_session_visibility_is_required_on_each_actual_transaction_census() {
     let (a, before, after) = fixture();
     let plan = GuardedUndoPlan::from_live(&a, before, after).unwrap();
@@ -767,7 +954,7 @@ fn capture_bounds_reserve_complete_rows_before_payload_clone_without_large_alloc
     // Actual row parsing still accepts the exact borrowed small binary and
     // refuses inconsistent metadata before cloning it into MainStorageRow.
     let mut sql_row = captured_row(0, &row("body", b"abc"));
-    sql_row.values[6] = SqlValue::Int(4);
+    sql_row.values[6] = SqlValue::Int(2);
     assert!(parse_row(sql_row).is_err());
 }
 

@@ -23,6 +23,7 @@ pub(crate) mod export;
 pub mod parts;
 
 use anyhow::{Result, anyhow};
+use ibcmd_schema::metadata_kind as kind_name;
 
 use self::parts::{Obj, restore_crlf};
 use super::brace::Brace;
@@ -49,12 +50,78 @@ pub fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)
                 .filter_map(|(class, role)| match role {
                     Coll::Forms => Some((*class, "Form")),
                     Coll::Templates => Some((*class, "Template")),
+                    Coll::Commands(_)
+                        if matches!(
+                            kind,
+                            kind_name::CATALOG_KIND
+                                | kind_name::DOCUMENT_KIND
+                                | kind_name::REPORT_KIND
+                                | kind_name::DATA_PROCESSOR_KIND
+                                | kind_name::TASK_KIND
+                        ) =>
+                    {
+                        Some((*class, ibcmd_schema::metadata_kind::COMMAND_KIND))
+                    }
                     _ => None,
                 })
                 .collect(),
         );
     }
     super::registers::owned_body_classes(kind).or_else(|| super::simple::owned_body_classes(kind))
+}
+
+/// A command's descriptor lives inside its typed parent's collection.
+#[doc(hidden)]
+pub fn owned_command_id<'a>(parent_kind: &str, class: &str, item: &'a Brace) -> Option<&'a str> {
+    let wrapper = if let Some(layout) = layout(parent_kind) {
+        let (_, Coll::Commands(wrapper)) =
+            layout.collections.iter().find(|(id, _)| *id == class)?
+        else {
+            return None;
+        };
+        *wrapper
+    } else if super::registers::owned_command_collection(parent_kind) == Some(class) {
+        CommandWrapper::Bare
+    } else {
+        return None;
+    };
+    let [inner, tail] = item.as_list()? else {
+        return None;
+    };
+    let [lead, payload] = inner.as_list()? else {
+        return None;
+    };
+    if lead.as_atom() != Some("0") || tail.as_atom() != Some("0") {
+        return None;
+    }
+    let body = match wrapper {
+        CommandWrapper::Bare => payload,
+        CommandWrapper::Owner => {
+            let [a, b, c, body] = payload.as_list()? else {
+                return None;
+            };
+            if [a, b, c].iter().any(|field| field.as_atom() != Some("0")) {
+                return None;
+            }
+            body
+        }
+    };
+    let [lead, identity, record] = body.as_list()? else {
+        return None;
+    };
+    let [identity_tag, id, value_class] = identity.as_list()? else {
+        return None;
+    };
+    let record = record.as_list()?;
+    let id = id.as_atom()?;
+    let header = super::export::values::header(record.get(9)?).ok()?;
+    (lead.as_atom() == Some("1")
+        && identity_tag.as_atom() == Some("2")
+        && parts::is_command_value_class(value_class)
+        && record.len() == 13
+        && record[0].as_atom() == Some("9")
+        && header.uuid == id)
+        .then_some(id)
 }
 
 #[cfg(test)]

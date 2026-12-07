@@ -42,6 +42,69 @@ EDT_SOURCE_IDS = (
     b".settings/org.eclipse.core.resources.prefs",
 )
 
+# This is an identity-only exception for the already-reviewed 8.3.27.2342
+# Windows managed observer, not a general permission to use the thin client.
+# Pin the source that consumes the observer identity: changes to those files
+# must be explicitly reviewed before this narrow release exception can recur.
+WINDOWS_OBSERVER_NATIVE_SOURCE = "crates/ibcmd-mssql-live/src/mssql_managed_worker/native.rs"
+WINDOWS_OBSERVER_PINNED_SOURCES = {
+    WINDOWS_OBSERVER_NATIVE_SOURCE: "81661e23ad5dfeee323f2dc9ddcb9874436adeeb3773a9e4dc932415c20ba3a8",
+    "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/observer.rs": "23d4bfbd9b7cf0f09606d1b2f44486ee3c2df671905f073227a206836225f831",
+    "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/quarantine.rs": "c6add454d2cc3a89950b90eb40c9f27ee1cad6443a82fae01dc0667e3b2f8449",
+    "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/listeners.rs": "c0ee3c3367406372f105ddd4caf7471196dec88f8f3c5ee48877dd28d038b0df",
+}
+WINDOWS_OBSERVER_SOURCE_FIXTURE_PATHS = (
+    *WINDOWS_OBSERVER_PINNED_SOURCES,
+    "Cargo.toml",
+    "src/lib.rs",
+    "src/probe.rs",
+    "crates/ibcmd-schema/src/lib.rs",
+)
+
+
+def require_windows_observer_source_boundary(root: pathlib.Path) -> None:
+    """Require the reviewed source identity and no other release reference."""
+    def refuse(reason: str) -> None:
+        raise SystemExit(f"Windows managed observer source boundary: {reason}")
+
+    def read(relative: str) -> str:
+        try:
+            return (root / relative).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            refuse(f"missing or unreadable {relative}")
+
+    for relative, digest in WINDOWS_OBSERVER_PINNED_SOURCES.items():
+        # read_text normalizes the platform's newline representation.
+        if hashlib.sha256(read(relative).encode("utf-8")).hexdigest() != digest:
+            refuse(f"reviewed identity consumer changed: {relative}")
+
+    # The older probe reference is available only in the nondefault research
+    # feature; the schema references are test-only marker refusal tests.
+    if "#[cfg(feature = \"platform-oracle\")]\npub mod probe;" not in read("src/lib.rs"):
+        refuse("research probe feature guard changed")
+    if not re.search(r"(?m)^default\s*=\s*\[\]$", read("Cargo.toml")):
+        refuse("default feature set changed")
+    schema = read("crates/ibcmd-schema/src/lib.rs")
+    schema_tests = schema.rfind("#[cfg(test)]\nmod tests {")
+    if schema_tests < 0 or "1cv8c.exe" in schema[:schema_tests].lower():
+        refuse("schema test marker escaped its test-only module")
+
+    expected = {
+        WINDOWS_OBSERVER_NATIVE_SOURCE: (1, 4),
+        "src/probe.rs": (1, 0),
+        "crates/ibcmd-schema/src/lib.rs": (2, 0),
+    }
+    actual = {}
+    for directory in (root / "src", *root.glob("crates/*/src")):
+        for path in directory.rglob("*.rs"):
+            relative = path.relative_to(root).as_posix()
+            contents = read(relative)
+            counts = (contents.lower().count("1cv8c.exe"), contents.count("THIN_OBSERVER_IMAGE"))
+            if any(counts):
+                actual[relative] = counts
+    if actual != expected:
+        refuse("the executable basename or identity constant gained an unreviewed reference")
+
 
 def elf_debug_info_ranges(data: bytes) -> list[tuple[int, int]]:
     """Exclude nonloaded .debug_info metadata; keep .debug_str and other bytes."""
@@ -120,7 +183,7 @@ def elf_debug_info_ranges(data: bytes) -> list[tuple[int, int]]:
     return debug
 
 
-def forbidden_binary_markers(data: bytes) -> list[bytes]:
+def forbidden_binary_markers(data: bytes, *, windows_observer: bool = False) -> list[bytes]:
     lowered = data.lower()
     declarative = bytearray(lowered)
     for start, end in elf_debug_info_ranges(data):
@@ -132,7 +195,16 @@ def forbidden_binary_markers(data: bytes) -> list[bytes]:
             if identifier.startswith(b".settings/") or lowered[end:end + 1] not in (b".", b"/", b"$"):
                 declarative[position:end] = b"\0" * len(identifier)
             position = end
-    return [marker for marker in FORBIDDEN_BINARY_MARKERS if marker in declarative]
+    # The Windows caller must first prove the reviewed source boundary. Even
+    # then, only one compiled basename is expected. A second occurrence is
+    # never masked; neither are any of the other platform markers.
+    return [
+        marker
+        for marker in FORBIDDEN_BINARY_MARKERS
+        if marker in declarative and not (
+            windows_observer and marker == b"1cv8c.exe" and declarative.count(marker) == 1
+        )
+    ]
 
 
 def arguments() -> argparse.Namespace:
@@ -145,7 +217,11 @@ def arguments() -> argparse.Namespace:
 
 
 def audit_binary(binary: pathlib.Path) -> None:
-    for marker in forbidden_binary_markers(binary.read_bytes()):
+    data = binary.read_bytes()
+    windows_observer = os.name == "nt" and b"1cv8c.exe" in data.lower()
+    if windows_observer:
+        require_windows_observer_source_boundary(pathlib.Path(__file__).resolve().parent.parent)
+    for marker in forbidden_binary_markers(data, windows_observer=windows_observer):
         raise SystemExit(
             f"release binary contains forbidden platform/EDT marker: {marker.decode('ascii')}"
         )

@@ -570,3 +570,118 @@ literals, count one each, in two files:
   `7a30a52c2d3f649386ff8058df5a1e4faad390fa40c22999dc33ae3a8aadb29c` (a
   `then(…).unwrap_or_default()` written as `if … else`).
 Every other record, the two stale ones included, is unchanged.
+
+### Managed RAC connection inventory (#409)
+
+The guarded inventory parser recognizes the exact quoted application values
+`"AgentStandardCall"` and `"RAS"` measured in the authenticated 8.3.27.2342
+[worker control](../docs/apply/evidence/issue409-worker-current.md). The parser
+requires zero connection and session numbers, a nonnil connection UUID, and a
+process UUID already bound to the owned worker or rotation cohort. It retains
+every nonnil infobase ID and rejects an unclassified nil infobase. These two
+application literals are RAC wire values. The earlier baseline proposed
+fingerprints `1f0651a69e10055175d8253418508253855dd14c4df2c00bb2ca634b5c68f6a3`
+and `5c21c719b776c682c8160f8607eee594aa5ab62919d4b0c5346d80828d2e5845`.
+The current inventory scanner no longer detects either occurrence; the
+integration registers the file with an empty inventory instead.
+
+### Managed thin-client observation (#409)
+
+The opt-in observer compares RAC's exact `1CV8C` value in the authenticated
+session and connection inventories. The native 8.3.27.2342 worker control
+records the two fields in its pre-handoff inventories. The baseline adds one
+wire-value comparison in `mssql_managed_worker/native/observer.rs` with
+fingerprint `0b336f436aaeaa84ffaefc30b919ea3e2f1210b6c0b9d59510334963fa203c32`.
+The accompanying test file has an empty record. Other baseline records stay
+intact.
+
+### Local RAS binding for configuration-module publication (#345)
+
+`mssql_platform_profile.rs` accepts the endpoint hosts `localhost`,
+`127.0.0.1` and `[::1]`. The listener inspection verifies that the local RAS
+and native agent processes match the selected platform and remain the same
+across authenticated registration lookup. The baseline records the four
+string fingerprints in the endpoint parse (three hosts and its error
+message) and the PowerShell listener inspection, which the scanner detects
+as XML policy because of its regex named capture. These literals describe
+network and process identity.
+
+The extension route on 8.3.27.2342 reuses this local binding. Its refactoring
+changed four fingerprints around the existing endpoint and registration
+literals in `mssql_platform_profile.rs`. The updated hashes are
+`4edf6c3058819b8a245cda09fe3990e2f3d8b3900f748faaa84c6330cdfb2edb`,
+`75bdf78fff531244f8c48fdb153fd17f86f462f10f2e316a550d3ceca52b11a0`,
+`a5eb85d9ca18c376f1dc4c200ff9d602babcc25d1dbc14a3edc297a2f423487a` and
+`f8cb17c0bf149edd5e8c7abf3c5bb17fd1ee9b1763c342cd247fcb4ab2c80a0d`.
+
+The guarded undo capture compares `DataSize<DATALENGTH(BinaryData)` in
+SQL because each native multipart row can carry the total object size.
+The scanner classifies the SQL operator as XML-like text. The added
+`xml-policy` fingerprint in `mssql_managed_worker/undo.rs` is
+`7369086b38a0f86817e9ca8e4b60f2f395829289d501997fadaa07534357b5d7`.
+
+### Exact managed-publication baseline reconciliation (#834, #345, #409)
+
+The integration of #851 (which contains #834) reconciles the baseline per
+file against its merge base; it preserves all unrelated master records,
+including the PostgreSQL structural applications and SI classes. It does
+not regenerate the baseline globally. Each retained new occurrence below
+was matched against the unchanged physical-adapter scanner on the merged
+source. These are infrastructure protocol values, not application object
+names, UUIDs, physical metadata slots or exceptions for specific forms.
+
+The following `name-special-case` fingerprints in
+`mssql_managed_worker/native.rs` are the executable basenames used by the
+exact-build image-fingerprint check (one each), not arbitrary command names:
+
+| Image identity | Fingerprint |
+| --- | --- |
+| RAC | `95c4ef69ffd64579e18426f1bf66bed6adf404c28088890fff5bebe2530aa5af` |
+| Agent | `e528d94886258ddd4d3e590aac34b69a60d0a7d69dd2384d6058693cb851f5cd` |
+| Administration server | `dd26c1c6d6bb8d3c560412306aba9b82de9c8625ca35636d37d9a8811f67eff5` |
+| Manager | `41ebd2e938d2dc229c9d3ff28e5d68ae1e56679882afefdf9d6e1e5cb871ee1f` |
+| Worker | `26bd18e322a8b0bdbc4c3166f77a51f7e71df7594b81e18a084627622951ef9d` |
+| Auxiliary DB process | `b97689ec632f532751687c99ae7cca7424bee9355c2077083669cb39e40fd31c` |
+| Registration connector | `31a9bbb9f79827eb3b5d1c858e26e785c474bf31c5061cad625ab6d88a7b1dd3` |
+
+The same file classifies only the structured census collector failure
+protocol. It admits the corresponding CIM/TCP query or incomplete
+observation labels, one occurrence each:
+
+| Collector status | Fingerprint |
+| --- | --- |
+| CIM query | `ee25f70648a893e28047324049298f4460d0811b59b39c371e7b8b1d7c6093ba` |
+| TCP query | `b5a9061ad0c451a5fa90583e5c41970ec36775010d3a20196697194b0adfec3c` |
+| Owned incomplete | `8b53c24465c8b90a23f9bf4cc5b29bc31372940703462ed452269de64b367eb4` |
+| Observer incomplete | `e8f1d4c1a719b782200e83e86435d648b5404e55c64fe3fba75e53de3dc48668` |
+
+Six ordinary guarded failure-status arms check both numeric wire fields
+against the exact string `"0"` (two occurrences per fingerprint):
+`b2e5419bb834d9ca96bacbda187a90cbeca46d9b351fe33cd286b55dc18dfb80`,
+`0250cf01079a058e287b0efd42c367b06934e6397d58c6184aac07814531b9ac`,
+`b5102b2a7f39da09d8919de1224c4f7ed2a5827ac61dc3b0d170ae4ac0d14a33`,
+`973baf4159374b876dd60faeb3ccbc5d54d451b05dacf1b01a3ebfb312faaff2`,
+`0015437bef074c17af6670df2a39f8ae42d194b745b1af6319fc4adb3ef2992b`,
+`35fce2e54ed16e6b40518306a6574a02d94973eb81c743fa0aa7e9b302e1afa5`.
+The final new native.rs occurrence is the known SHA-256 of an empty output
+in the measured denial receipt (`5c2d0290311badc9533152a95f9da8d490daab35b396d3d361bbbef60561b2cc`,
+count one).
+
+`mssql_live_continue.rs` now matches the authenticated RAC inventory's
+`session` and `infobase` field labels, respectively
+`cbc2f2cc41c88dc554ceff04fb6b83b775f0da617dfc15a8fecef0217074301b` and
+`ee1311dc8772be6f907899c749e96ec3e06a8017149ad81dda4ad57a335adfeb`
+(one each). The connector's unexpected registration-type diagnostic is
+`2b96390fab0fe72b7e59d8989bd452d769685f2fd800d7cfa8b206f097800d3e`
+(one). The local RAS listener script referenced above has one XML-policy
+occurrence, `60c53ebf1f9097da5be7ddd81aca791bc79fab0f488fce0ca6e8adcc2ca0d078`.
+Together with the four local endpoint fingerprints, observer wire value,
+and multipart undo occurrence described above, these are the 28 new
+fingerprint entries present in the current source.
+
+Two additional proposed entries are absent from the scanner output on
+the exact integrated source: `7b8fc711da0293ff03826a2e087f8570d6a2bd03a2b5fb6c1cc261f28628e8a2`
+in native.rs and `e44af924030fd82991b2ac48d9fb6d35e2d4a29eac39a70e417e53713077f080`
+in the platform profile. Like the two inventory entries above, these
+would be newly stale allowances and are not added. The four superseded
+merge-base entries actually removed by the PR remain removed.

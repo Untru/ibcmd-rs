@@ -344,7 +344,7 @@ fn is_xml(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
 }
 
-fn is_ignored(path: &Path) -> bool {
+pub(crate) fn is_ignored(path: &Path) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
         .is_some_and(|name| matches!(name, ".git" | "target" | ".idea" | ".vscode"))

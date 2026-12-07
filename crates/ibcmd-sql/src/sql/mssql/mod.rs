@@ -51,6 +51,12 @@ impl MssqlClient {
     pub fn pool(&self) -> &TdsPool {
         &self.pool
     }
+
+    pub(super) fn retained(target: SqlTarget) -> Result<Self> {
+        Ok(Self {
+            pool: TdsPool::retained(target)?,
+        })
+    }
 }
 
 impl SqlClient for MssqlClient {

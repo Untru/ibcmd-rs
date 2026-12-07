@@ -36,6 +36,8 @@ ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
 # Portable service-record validation shared by all backend planners.
 ibcmd-restructure = { path = "../ibcmd-restructure" }
+# Canonical metadata kind names and native graphical scheme layout.
+ibcmd-schema = { path = "../ibcmd-schema" }
 # The database clients.
 ibcmd-sql = { path = "../ibcmd-sql" }
 serde = { version = "1.0", features = ["derive"] }
