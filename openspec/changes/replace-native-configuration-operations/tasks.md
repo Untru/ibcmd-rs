@@ -237,10 +237,13 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   publication on both exact profiles. Context-dependent adoption and
   unmeasured MobilePlatformApplication remain separate.
   [Evidence](evidence/standalone-cfe-import-out-20261207.md).
-- [ ] 7an (#817). Consume the measured single existing populated Catalog
+- [x] 7an (#817). Consume the measured single existing populated Catalog
   bounded string plan on exact 2214/1529 PostgreSQL, with full resident
-  generation custody, undo, finalization, repeat and refusal evidence.
-  [Design](design-existing-catalog-postgres.md).
+  generation custody, process/transaction undo, finalization, repeat and
+  refusal evidence. [Design](design-existing-catalog-postgres.md),
+  [evidence](evidence/existing-catalog-postgres-817-20261207.md).
+  Other structural cohorts and universal host-crash recovery remain out
+  of scope; this does not complete #817.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

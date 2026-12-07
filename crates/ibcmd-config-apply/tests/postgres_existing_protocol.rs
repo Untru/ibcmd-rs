@@ -467,7 +467,8 @@ fn definition(table: &str) -> Value {
 }
 
 fn table_name(sql: &str) -> &str {
-    sql.split_once("public.\"")
+    sql.split_once("\"public\".\"")
+        .or_else(|| sql.split_once("public.\""))
         .unwrap()
         .1
         .split('"')
