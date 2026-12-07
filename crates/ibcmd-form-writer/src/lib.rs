@@ -3131,6 +3131,7 @@ pub(crate) struct RootPatchDefaults {
     empty_group_list: bool,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
+    stored_keys: Vec<String>,
 }
 
 impl RootPatchDefaults {
@@ -3177,29 +3178,29 @@ impl RootPatchDefaults {
                 return None;
             }
         }
-        let report_values = if values
-            .get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY)
-            .is_some_and(|value| is_form_property_bag_enum_value(value, FORM_REPORT_FORM_TYPE_UUID))
-        {
-            if values.keys().any(|key| {
-                !FormRootPropertyBagSchema::REPORT_SOURCE_KEYS.contains(key)
-                    && !FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS.contains(key)
-            }) {
-                return None;
-            }
-            FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
-                .into_iter()
-                .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let keys = values.keys().copied().collect::<Vec<_>>();
+        if !FormRootPropertyBagSchema::admits_stored_patch_keys(&keys) {
+            return None;
+        }
+        let report_values =
+            if let Some(form_type) = values.get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY) {
+                if !is_form_property_bag_enum_value(form_type, FORM_REPORT_FORM_TYPE_UUID) {
+                    return None;
+                }
+                FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+                    .into_iter()
+                    .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         Some(Self {
             empty_group_list: values.get(FormRootItemReferenceSchema::GROUP_LIST_KEY)
                 == Some(&EMPTY_GROUP_LIST),
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
             report_values,
+            stored_keys: keys.into_iter().map(str::to_owned).collect(),
             ..Self::default()
         })
     }
@@ -3208,8 +3209,14 @@ impl RootPatchDefaults {
 const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
 const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
     (FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY, "{\"B\",0}"),
-    ("25", "{\"U\"}"),
-    ("26", "{\"B\",1}"),
+    (
+        FormRootPropertyBagSchema::CATALOG_STORAGE_UNDEFINED_KEY,
+        "{\"U\"}",
+    ),
+    (
+        FormRootPropertyBagSchema::CATALOG_STORAGE_FLAG_KEY,
+        "{\"B\",1}",
+    ),
 ];
 
 fn native_root_property_bag(
@@ -3249,6 +3256,29 @@ fn native_root_property_bag(
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
+    let stored_keys = defaults
+        .stored_keys
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        FormRootPropertyBagSchema::admits_stored_keys_for_class(main_attribute_class, &stored_keys),
+        "the stored Form root property bag would be lost or misclassified after changing the form's main attribute class"
+    );
+    // A shared storage-only bag does not distinguish catalog forms from
+    // the fixed object cohorts. Catalogs retain the values verbatim; for
+    // any fixed cohort every retained value must equal the writer's default.
+    if !stored_keys.is_empty() && main_attribute_class != CATALOG_OBJECT {
+        anyhow::ensure!(
+            CATALOG_STORAGE_DEFAULTS
+                .iter()
+                .zip(&defaults.catalog_storage_values)
+                .all(|((_, constant), value)| value
+                    .as_deref()
+                    .is_none_or(|value| value == *constant)),
+            "the stored Form root storage defaults cannot be represented by the form's main attribute class"
+        );
+    }
     anyhow::ensure!(
         defaults.report_values.is_empty()
             || main_attribute_class == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE,
@@ -26474,6 +26504,176 @@ mod tests {
             let defaults = RootPatchDefaults::from_base(&packed.blob).unwrap();
             assert_eq!(defaults.catalog_storage_values, expected);
             assert!(!defaults.empty_group_list);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unclassified_root_bag_entries_on_ordinary_form_patch() -> anyhow::Result<()> {
+        use super::RootPatchDefaults;
+        use ibcmd_form_schema::FormRootPropertyBagSchema;
+
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect).replace(
+                "version=",
+                "xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" version=",
+            );
+            for members in [
+                "<UseForFoldersAndItems>Items</UseForFoldersAndItems>",
+                "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite>",
+                "<Attributes><Attribute name=\"Rows\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes>",
+            ] {
+                let xml = format!(
+                    "{head}{members}<AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+                );
+                let body = super::compile_native_form_body_ordinary_with_defaults(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    RootPatchDefaults {
+                        empty_group_list: true,
+                        catalog_storage_values: super::CATALOG_STORAGE_DEFAULTS
+                            .map(|(_, v)| Some(v.to_owned())),
+                        ..Default::default()
+                    },
+                )?;
+                let valid = super::deflate_raw(body.as_bytes())?;
+                super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&valid),
+                )?;
+                let container = super::FormBodyContainer::parse(&body)?;
+                let mut layout = body[container.layout_range.clone()].to_owned();
+                let fields = super::scan_braced_fields(&layout, 0)?;
+                let count_field = fields[FormRootPropertyBagSchema::COUNT_SLOT].clone();
+                let schema = FormRootPropertyBagSchema::from_raw_layout(
+                    Some(layout[count_field.clone()].trim()),
+                    fields.len(),
+                )
+                .unwrap();
+                assert!(
+                    schema.entry_count() > 0,
+                    "ordinary test form has no stored root bag"
+                );
+                let end = fields[schema.key_slot(schema.entry_count() - 1) + 1].end;
+                layout.insert_str(end, ",99,{\"B\",1}");
+                layout.replace_range(count_field, &(schema.entry_count() + 1).to_string());
+                let mut body = body;
+                body.replace_range(container.layout_range, &layout);
+                let stored = super::deflate_raw(body.as_bytes())?;
+                assert!(super::parse_form_body_blob(&stored).is_ok());
+                let error = super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )
+                .expect_err("unknown root bag key must be refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot read stored Form root defaults"),
+                    "unknown stored root bag key disappeared in {dialect}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_losing_catalog_and_list_storage_defaults_on_ordinary_class_change()
+    -> anyhow::Result<()> {
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect).replace(
+                "version=",
+                "xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" version=",
+            );
+            let tail = "<AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>";
+            let catalog =
+                format!("{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems>{tail}");
+            let list = format!(
+                "{head}<Attributes><Attribute name=\"Rows\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes>{tail}"
+            );
+            let plain = format!("{head}{tail}");
+            super::pack_native_form_body_blob_for_patch(plain.as_bytes(), None, None, None, None)?;
+            for xml in [catalog, list] {
+                let body = super::compile_native_form_body_ordinary_with_defaults(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    super::RootPatchDefaults {
+                        empty_group_list: true,
+                        catalog_storage_values: super::CATALOG_STORAGE_DEFAULTS
+                            .map(|(_, v)| Some(v.to_owned())),
+                        ..Default::default()
+                    },
+                )?;
+                let stored = super::deflate_raw(body.as_bytes())?;
+                super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )?;
+                // The preserved values are not represented by XML when
+                // their defaults are used.  A class change cannot erase them.
+                let error = super::pack_native_form_body_blob_for_patch(
+                    plain.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )
+                .expect_err("stored defaults must not disappear on a class change");
+                assert!(
+                    error.to_string().contains("stored Form root property bag"),
+                    "stored defaults disappeared in {dialect}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_root_bag_cohorts_do_not_admit_mixed_known_keys_or_overwrite_shared_defaults()
+    -> anyhow::Result<()> {
+        use ibcmd_form_schema::FormRootPropertyBagSchema as Schema;
+
+        assert!(Schema::admits_stored_patch_keys(&["0", "24"]));
+        assert!(Schema::admits_stored_patch_keys(&["1"]));
+        assert!(Schema::admits_stored_patch_keys(&Schema::DOCUMENT_KEYS));
+        assert!(!Schema::admits_stored_patch_keys(&["0", "1"]));
+        assert!(!Schema::admits_stored_patch_keys(&["2", "24"]));
+        assert!(!Schema::admits_stored_patch_keys(&["24", "24"]));
+        assert!(!Schema::admits_stored_keys_for_class(
+            "cfg:CatalogObject",
+            &["1"]
+        ));
+
+        // Key 24 alone cannot distinguish catalog storage from a fixed
+        // object default. It is never evidence that we may rewrite its value.
+        let xml = format!("{FORM_XML_HEAD}</Form>");
+        let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        for (value, expected) in [("{\"B\",0}", true), ("{\"B\",1}", false)] {
+            let result = super::native_root_property_bag(
+                &props,
+                &props.attributes,
+                &Default::default(),
+                "cfg:TaskObject",
+                super::RootPatchDefaults {
+                    stored_keys: vec!["24".to_owned()],
+                    catalog_storage_values: [Some(value.to_owned()), None, None],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.is_ok(), expected);
         }
         Ok(())
     }
