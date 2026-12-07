@@ -607,6 +607,27 @@ mod tests {
     }
 
     #[test]
+    fn spreadsheet_rejects_font_pool_rewrites_behind_scoped_attributes() {
+        let form = |format_attributes: &str, reference_attributes: &str, fonts: [&str; 2]| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><font faceName='{}'/><font faceName='{}'/><format{format_attributes}><font{reference_attributes}>0</font></format></document>",
+                fonts[0], fonts[1],
+            )
+        };
+        let attribute = " xmlns:unused='urn:example'";
+        let actual = form("", "", ["B", "A"]);
+        for input in [
+            form(attribute, "", ["A", "B"]),
+            form("", attribute, ["A", "B"]),
+        ] {
+            assert!(!super::spreadsheet_source_input_equal(
+                input.as_bytes(),
+                actual.as_bytes()
+            ));
+        }
+    }
+
+    #[test]
     fn spreadsheet_checks_every_print_header_and_footer_format_reference() {
         let input = include_str!("../tests/fixtures/spreadsheet-editor-format.xml");
         let output = include_str!("../tests/fixtures/spreadsheet-native-format.xml");

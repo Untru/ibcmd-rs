@@ -18,14 +18,20 @@ pub(super) fn equivalent(expected: &XmlDocument, actual: &XmlDocument) -> bool {
 
     let expected_formats = pool(expected_root, "format");
     let actual_formats = pool(actual_root, "format");
-    let mapped_expected = expected_formats
+    let Some(mapped_expected) = expected_formats
         .iter()
         .map(|format| normalize_format(format, Some(&font_indices)))
-        .collect::<Vec<_>>();
-    let mapped_actual = actual_formats
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some(mapped_actual) = actual_formats
         .iter()
         .map(|format| normalize_format(format, None))
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
     let Some(format_indices) = pool_indices(
         &mapped_expected.iter().collect::<Vec<_>>(),
         &mapped_actual.iter().collect::<Vec<_>>(),
@@ -100,9 +106,9 @@ fn replace_pool(
     )
 }
 
-fn normalize_format(format: &XmlElement, font_indices: Option<&[usize]>) -> XmlElement {
+fn normalize_format(format: &XmlElement, font_indices: Option<&[usize]>) -> Option<XmlElement> {
     if !format.attributes().is_empty() {
-        return format.clone();
+        return None;
     }
     let border = scalar(format, "border").filter(|line| {
         line.parse::<usize>().is_ok()
@@ -121,18 +127,16 @@ fn normalize_format(format: &XmlElement, font_indices: Option<&[usize]>) -> XmlE
                 }
             }
             XmlNode::Element(element) if element.name().raw() == "font" => {
-                let mapped = scalar(format, "font")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .and_then(|index| font_indices?.get(index));
-                children.push(mapped.map_or_else(
-                    || child.clone(),
-                    |index| scalar_node("font", &index.to_string()),
-                ));
+                let index = scalar(format, "font")?.parse::<usize>().ok()?;
+                children.push(match font_indices {
+                    Some(indices) => scalar_node("font", &indices.get(index)?.to_string()),
+                    None => child.clone(),
+                });
             }
             _ => children.push(child.clone()),
         }
     }
-    format.with_children(children)
+    Some(format.with_children(children))
 }
 
 fn scalar_node(name: &str, value: &str) -> XmlNode {
