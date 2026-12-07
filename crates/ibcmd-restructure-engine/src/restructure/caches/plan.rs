@@ -39,7 +39,8 @@ pub struct CacheRow {
     /// The inflated text (with the BOM the platform writes).
     pub text: Vec<u8>,
     /// Whether the text is what the platform writes byte for byte. The property cache can
-    /// fall back to approximate placement if the stored row cannot be reproduced.
+    /// fall back to approximate placement if the new entry has type bindings
+    /// or the registry, property classification, or aggregate memberships cannot be matched.
     pub exact: bool,
 }
 

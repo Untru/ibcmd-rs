@@ -1511,9 +1511,8 @@ pub fn plan_with_gate(
         params_rewrites = rewrites;
         search_info_removal = summary;
     }
-    // Every staged descriptor's synonyms must agree with the registry, on top of the edits above. Never
-    // filter by the physical Config digest: an effective dynamic alias can differ while the stage reverts to
-    // the physical base's exact bytes, and that reversion still needs the registry's synonym changed.
+    // Rewrite the registry only for synonyms the stage edits. A published dynamic alias can
+    // differ from the physical Config even when the stage restores that Config's exact bytes.
     let staged_descriptors: Vec<String> = staged
         .iter()
         .filter(|row| {
@@ -1534,8 +1533,13 @@ pub fn plan_with_gate(
                 "the object registry cannot be edited for the changed synonyms: {error:#}; run the native `ibcmd infobase config apply`"
             )))
         };
-        let changes =
-            synonyms::read_changes(client, database, &staged_descriptors).map_err(synonym_error)?;
+        let changes = synonyms::read_changes(
+            client,
+            database,
+            &staged_descriptors,
+            !history.generations.is_empty(),
+        )
+        .map_err(synonym_error)?;
         if !changes.is_empty() {
             let (rewrites, records) =
                 synonyms::plan_search_info(client, database, &changes, params_rewrites)

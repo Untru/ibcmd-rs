@@ -198,7 +198,13 @@ pub(super) fn compile_adopted_form_body_with_inherited(
         let (base_xml, base_call_types) = without_adoption(&base_xml)?;
         with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)
     } else {
-        crate::compile_native_form_body_through(base_xml.as_bytes(), None, source, items_root)?
+        crate::compile_native_form_body_with_defaults(
+            base_xml.as_bytes(),
+            None,
+            source,
+            items_root,
+            crate::RootPatchDefaults::for_adopted_form(),
+        )?
     };
     let trimmed = own.trim_end();
     let head = trimmed

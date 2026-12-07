@@ -40,10 +40,10 @@ use super::empty_stage::{
 use super::patch_refusal::ObjectFailure;
 use super::stage_guard::{in_scope, normalize_prefix};
 use super::{PreparedMetadataBodyStage, PreparedMetadataObjectStage, query_json, quote_ident};
-use crate::apply_check::{ObjectOp, check_tree_against_db};
+use crate::apply_check::{ObjectChange, ObjectOp, Verdict, check_tree_against_db};
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
-use crate::metadata_model::compile_descriptor;
+use crate::metadata_model::root::export::replace_child_roster;
 use crate::module_blob::{
     MetadataSource, deflate_raw, hex_sha256, inflate_raw, parse_simple_metadata_xml_properties,
 };
@@ -81,6 +81,8 @@ pub(super) struct Plan {
     /// Objects the target holds whose descriptor differs from the tree's:
     /// the object's id and its tree file.
     pub changed: Vec<(String, String)>,
+    /// The Configuration descriptor, if only its top-level child roster changes.
+    roster_change: Option<String>,
     /// Ids of objects the target holds and the tree lacks.
     pub removed: Vec<String>,
     /// Individual module rows of objects that stay in a full import.
@@ -125,6 +127,9 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
             ObjectOp::Changed if in_scope(&scope, &object.file_name) => {
                 plan.changed
                     .push((object.id.clone(), object.file_name.clone()));
+                if object.kind == "Configuration" && only_child_roster_changed(&verdict, object) {
+                    plan.roster_change = Some(object.id.clone());
+                }
             }
             ObjectOp::Removed if !partial => plan.removed.push(object.id.clone()),
             _ => {}
@@ -134,6 +139,20 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
     plan.changed.sort();
     plan.removed.sort();
     Ok(plan)
+}
+
+fn only_child_roster_changed(verdict: &Verdict, object: &ObjectChange) -> bool {
+    let child_reasons = verdict.reasons.iter().filter(|reason| {
+        reason.file_name == object.file_name
+            && reason
+                .path
+                .first()
+                .is_some_and(|segment| segment.name == "ChildObjects")
+    });
+    let child_notes = verdict.notes.iter().filter(|note| {
+        note.file_name == object.file_name && note.property.starts_with("ChildObjects/")
+    });
+    object.changes != 0 && child_reasons.count() + child_notes.count() == object.changes
 }
 
 /// A descriptor row compiled from the tree in place of the patched one.
@@ -201,7 +220,7 @@ pub(super) fn build(
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let version = tree.version;
-    let context = EmptyStageContext::for_objects(root, version, &files, walked.listing)?;
+    let context = EmptyStageContext::for_patch(root, version, &files, walked.listing)?;
     drop(files);
 
     // Descriptors of objects the target holds: the compiler's row is used when
@@ -214,27 +233,51 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
+        let patch_roster = plan.roster_change.as_ref() == Some(id);
         // A descriptor the compiler cannot write stays as it is: the guard
-        // compares the state with the tree either way.
-        let Ok((compiled_id, kind, mut plain)) = compiled else {
-            continue;
+        // compares the state with the tree. A roster patch must be explicit.
+        let (compiled_id, kind, mut plain) = match compiled {
+            Ok(descriptor) => descriptor,
+            Err(error) if patch_roster => {
+                return Err(error).with_context(|| {
+                    format!("cannot compile the Configuration child roster at {relative}")
+                });
+            }
+            Err(_) => continue,
         };
         if compiled_id != *id {
+            if patch_roster {
+                bail!("the compiled Configuration child roster at {relative} has a different ID");
+            }
             continue;
         }
         let staged = patched(id);
+        if patch_roster && staged.is_none() {
+            bail!("no prepared Configuration descriptor for the child roster at {relative}");
+        }
         let current = match &staged {
             Some(blob) => Some(blob.clone()),
             None => super::fetch_config_blob(sql, tree.database, id).ok(),
         };
-        let Some(current_plain) = current.and_then(|blob| inflate_raw(&blob).ok()) else {
-            continue;
+        let current_plain = match current.map(|blob| inflate_raw(&blob)) {
+            Some(Ok(plain)) => plain,
+            Some(Err(error)) if patch_roster => {
+                return Err(error).with_context(|| {
+                    format!("cannot read stored Configuration for child roster at {relative}")
+                });
+            }
+            _ => continue,
         };
         if kind == "Constant" {
             // The always-used flag is stored, not exported: keep the target's.
             if let Ok(grafted) = graft_constant_flag(&plain, &current_plain) {
                 plain = grafted;
             }
+        }
+        if patch_roster {
+            plain = replace_child_roster(&current_plain, &plain).with_context(|| {
+                format!("cannot update stored Configuration child roster at {relative}")
+            })?;
         }
         if plain == current_plain {
             continue;
@@ -308,7 +351,7 @@ fn compile_descriptor_row(
     let _listing = source_listing::install(context.listing.clone());
     let xml = context.descriptors.source.read_source(path)?;
     let properties = parse_simple_metadata_xml_properties(&xml)?;
-    let plain = catch(|| compile_descriptor(&properties.kind, path, &xml, &context.descriptors))?;
+    let plain = catch(|| context.compile_descriptor(&properties.kind, path, &xml))?;
     Ok((properties.uuid, properties.kind, plain))
 }
 
@@ -812,6 +855,33 @@ mod tests {
         assert!(!is_buildable(&anyhow!(
             "failed to resolve ExchangePlanContent Catalog.Old"
         )));
+    }
+
+    #[test]
+    fn a_rejected_roster_patch_does_not_replace_the_configuration() -> Result<()> {
+        let root = fixture();
+        let id = "1994fb56-f288-4fd9-9e7b-a58bc0c84bb2".to_owned();
+        let plan = Plan {
+            changed: vec![(id.clone(), "Configuration.xml".to_owned())],
+            roster_change: Some(id),
+            ..Plan::default()
+        };
+        let existing = deflate_raw(b"{0}")?;
+        let tree = Tree {
+            root: &root,
+            version: Some("2.20"),
+            database: "unused",
+        };
+        let sql = SqlExec::detached("the roster patch must use the prepared row");
+        let Err(error) = build(&tree, &sql, &plan, &[], &|_| Some(existing.clone())) else {
+            anyhow::bail!("a rejected roster patch was accepted")
+        };
+        assert!(format!("{error:#}").contains("cannot update stored Configuration child roster"));
+        let Err(error) = build(&tree, &sql, &plan, &[], &|_| None) else {
+            anyhow::bail!("a roster patch with no prepared descriptor was accepted")
+        };
+        assert!(format!("{error:#}").contains("no prepared Configuration descriptor"));
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The versions blob: the raw-deflated map from each stored file name to its
 //! generation UUID, patched with fresh UUIDs for the names a load changed (and
-//! appended for the names it adds, where the caller allows that).
+//! inserted for the names it adds, where the caller allows that).
 
 use anyhow::{Context, Result, anyhow};
 use ibcmd_1c_text::is_uuid_like_ascii;
@@ -77,9 +77,7 @@ fn patch_versions_blob_bytes_inner(
     for name in names {
         match replace_named_uuid_optional(&mut text, &name)? {
             Some(replacement) => replacements.push(replacement),
-            None if allow_missing_changes => {
-                replacements.push(append_named_uuid(&mut text, &name)?)
-            }
+            None if allow_missing_changes => replacements.push(add_named_uuid(&mut text, &name)?),
             None => return Err(anyhow!("versions entry not found: {name}")),
         }
     }
@@ -127,14 +125,15 @@ fn replace_named_uuid_optional(
     replace_uuid_at(text, uuid_start, name).map(Some)
 }
 
-fn append_named_uuid(text: &mut String, name: &str) -> Result<VersionReplacement> {
+fn add_named_uuid(text: &mut String, name: &str) -> Result<VersionReplacement> {
     if name.contains('"') || name.contains('\r') || name.contains('\n') {
         return Err(anyhow!("unsupported versions entry name: {name}"));
     }
     increment_versions_entry_count(text)?;
-    let insert_at = text
+    let end = text
         .rfind('}')
         .ok_or_else(|| anyhow!("versions list closing brace not found"))?;
+    let insert_at = ordered_insert_at(text, name, end).unwrap_or(end);
     let new_uuid = Uuid::new_v4().hyphenated().to_string();
     text.insert_str(insert_at, &format!(",\"{name}\",{new_uuid}"));
     Ok(VersionReplacement {
@@ -142,6 +141,29 @@ fn append_named_uuid(text: &mut String, name: &str) -> Result<VersionReplacement
         old_uuid: String::new(),
         new_uuid,
     })
+}
+
+/// Native maps list their file names in byte order. Leave existing
+/// noncanonical orders intact instead of rearranging their stored entries.
+fn ordered_insert_at(text: &str, name: &str, end: usize) -> Option<usize> {
+    let header_marker = ",\"\",";
+    let start = text.find(header_marker)? + header_marker.len() + 36;
+    let mut entries = text.get(start..end)?;
+    let mut previous = None;
+    let mut insert_at = None;
+    while !entries.is_empty() {
+        let (current, after_name) = entries.strip_prefix(",\"")?.split_once("\",")?;
+        let (uuid, rest) = after_name.split_at_checked(36)?;
+        if !is_uuid_like_ascii(uuid.as_bytes()) || previous.is_some_and(|last| last >= current) {
+            return None;
+        }
+        if insert_at.is_none() && name < current {
+            insert_at = Some(end - entries.len());
+        }
+        previous = Some(current);
+        entries = rest;
+    }
+    Some(insert_at.unwrap_or(end))
 }
 
 fn increment_versions_entry_count(text: &mut String) -> Result<()> {
@@ -262,6 +284,38 @@ mod tests {
         assert!(super::is_uuid_like_ascii(addition.new_uuid.as_bytes()));
         assert!(output.contains(&format!("\"file.5\",{}", addition.new_uuid)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn additions_to_an_ordered_versions_map_follow_the_native_file_order() -> anyhow::Result<()> {
+        let text = "\u{feff}{1,3,\"\",aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,\"file.0\",bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,\"root\",cccccccc-cccc-4ccc-cccc-cccccccccccc}";
+        let patched = super::patch_versions_blob_bytes_allowing_additions(
+            &super::deflate_raw(text.as_bytes())?,
+            &["file.1".into(), "000".into()],
+            false,
+        )?;
+        let output = String::from_utf8(super::inflate_raw(&patched.blob)?)?;
+        let file_order = ["000", "file.0", "file.1", "root"]
+            .map(|name| output.find(&format!("\"{name}\",")).unwrap());
+        assert!(file_order.is_sorted());
+        assert!(output.starts_with("\u{feff}{1,5,"));
+        assert!(output.contains("\"root\",cccccccc-cccc-4ccc-cccc-cccccccccccc"));
+        Ok(())
+    }
+
+    #[test]
+    fn additions_preserve_legacy_versions_rows_in_their_existing_order() -> anyhow::Result<()> {
+        let text = "{1,3,\"\",aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,\"root\",bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,\"file.0\",cccccccc-cccc-4ccc-cccc-cccccccccccc}";
+        let patched = super::patch_versions_blob_bytes_allowing_additions(
+            &super::deflate_raw(text.as_bytes())?,
+            &["file.1".into()],
+            false,
+        )?;
+        let output = String::from_utf8(super::inflate_raw(&patched.blob)?)?;
+        let file_order =
+            ["root", "file.0", "file.1"].map(|name| output.find(&format!("\"{name}\",")).unwrap());
+        assert!(file_order.is_sorted());
         Ok(())
     }
 

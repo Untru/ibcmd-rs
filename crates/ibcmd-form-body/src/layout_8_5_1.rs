@@ -212,7 +212,12 @@ pub fn is_form_body_8_5_1(body: &ParsedFormBodyBlob) -> bool {
 /// The low-level fragment reader also supports legacy root-59 fragments.
 /// This predicate proves a modern trailer; it is not a publication gate.
 pub fn has_valid_form_body_8_5_1_trailer(body: &ParsedFormBodyBlob) -> bool {
-    root_trailer_schema(&body.layout).is_some()
+    has_valid_form_root_8_5_1_trailer(&body.layout)
+}
+
+/// The same predicate for a raw root layout, before a legacy patch rewrites it.
+pub fn has_valid_form_root_8_5_1_trailer(layout: &str) -> bool {
+    root_trailer_schema(layout).is_some()
 }
 
 fn classify_root_member(fields: &[&str], index: usize) -> FormRootV85TrailerMember {
