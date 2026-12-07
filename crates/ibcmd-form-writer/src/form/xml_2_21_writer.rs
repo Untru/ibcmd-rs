@@ -11,7 +11,10 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
+use ibcmd_form_schema::{
+    FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
+    FormTableMarkRequiredCompleteSchema,
+};
 
 use ibcmd_form_body::layout_8_5_1::{
     FormFactsV8_5_1, FormItemFactsV8_5_1, Node, group_event_name_8_5_1,
@@ -289,7 +292,11 @@ impl<'a> XmlEdits<'a> {
             None => bail!("no 2.21 child order is known for <{parent_tag}>"),
         };
         let order =
-            FormTableHierarchyPanelLocationSchema::complete_xml_child_order(&parent_tag, order);
+            FormRootChildItemsTitleLocationSchema::complete_xml_child_order(&parent_tag, order);
+        let order =
+            FormTableHierarchyPanelLocationSchema::complete_xml_child_order(&parent_tag, &order);
+        let order =
+            FormTableMarkRequiredCompleteSchema::complete_xml_child_order(&parent_tag, &order);
         let rank = |name: &str| order.iter().position(|known| *known == name);
         let mut before = None;
         let mut new_rank = usize::MAX - 1;
@@ -627,6 +634,13 @@ const FACT_RULES: &[FactRule] = &[
         values: GROUPING,
     },
     FactRule {
+        tags: &[FormRootChildItemsTitleLocationSchema::FORM_XML_NAME],
+        source: FactSource::Root(FormRootChildItemsTitleLocationSchema::tail_slot()),
+        element: FormRootChildItemsTitleLocationSchema::XML_NAME,
+        replaces: &[],
+        values: FormRootChildItemsTitleLocationSchema::VALUES,
+    },
+    FactRule {
         tags: &["Form"],
         source: FactSource::Root(10),
         element: "ShowTitle",
@@ -754,6 +768,16 @@ const FACT_RULES: &[FactRule] = &[
         element: FormTableHierarchyPanelLocationSchema::XML_NAME,
         replaces: &[],
         values: FormTableHierarchyPanelLocationSchema::VALUES,
+    },
+    FactRule {
+        tags: &[FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME],
+        source: FactSource::Item(
+            FormTableMarkRequiredCompleteSchema::REVISION,
+            FormTableMarkRequiredCompleteSchema::tail_slot(),
+        ),
+        element: FormTableMarkRequiredCompleteSchema::XML_NAME,
+        replaces: &[],
+        values: FormTableMarkRequiredCompleteSchema::VALUES,
     },
     // Tables: members the `73` record appends. The line and alternation
     // flags moved: 2.21 names them `...BWA` and reads them here, while the
@@ -1248,17 +1272,27 @@ fn apply_rules(
             edits.insert_child(element, rule.element, &body)?;
         }
     }
+    if tag == FormRootChildItemsTitleLocationSchema::FORM_XML_NAME && !facts.root_tail.is_empty() {
+        let schema = FormRootChildItemsTitleLocationSchema::from_raw_layout(facts.root_tail.len());
+        if schema.is_none() {
+            bail!("Form has an unsupported root tail shape");
+        }
+    }
     if let Some(item) = item {
         match tag.as_str() {
             tag if tag == FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME
                 && item.revision == FormTableHierarchyPanelLocationSchema::REVISION =>
             {
-                let schema = FormTableHierarchyPanelLocationSchema::from_raw_layout(
+                let hierarchy_schema = FormTableHierarchyPanelLocationSchema::from_raw_layout(
                     &item.revision,
                     item.tail.len(),
                 );
-                if schema.is_none() {
-                    bail!("Table has an unsupported hierarchy-panel tail shape");
+                let mark_required_schema = FormTableMarkRequiredCompleteSchema::from_raw_layout(
+                    &item.revision,
+                    item.tail.len(),
+                );
+                if hierarchy_schema.is_none() || mark_required_schema.is_none() {
+                    bail!("Table has an unsupported hierarchy-panel or mark-required tail shape");
                 }
                 apply_complex_settings_view_mode(edits, element, item)?
             }
@@ -1993,5 +2027,163 @@ mod tests {
             malformed.tail.resize(length, Node::Leaf("0".to_owned()));
             assert!(write(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn child_items_title_location_preserves_codes_order_and_refuses_unknown_shapes() {
+        let xml = |property: &str| {
+            format!(
+                "<Form>\r\n\t<ChildItemsWidth>Equal</ChildItemsWidth>\r\n\t<HorizontalAlign>Left</HorizontalAlign>\r\n\t<VerticalAlign>Top</VerticalAlign>\r\n{property}\t<AutoFillCheck>false</AutoFillCheck>\r\n\t<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/>\r\n</Form>"
+            )
+        };
+        let root_tail = |code: Node| {
+            let mut tail = [
+                "{1,0}",
+                "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
+                "0",
+                "0",
+                "3",
+                "0",
+                "2",
+                "4",
+                "0",
+                "0",
+                "2",
+                "0",
+            ]
+            .into_iter()
+            .map(|value| Node::Leaf(value.to_owned()))
+            .collect::<Vec<_>>();
+            tail[8] = code;
+            tail
+        };
+        let write = |tail: Vec<Node>| {
+            let facts = FormFactsV8_5_1 {
+                root_tail: tail,
+                ..FormFactsV8_5_1::default()
+            };
+            apply_form_facts_8_5_1(xml(""), &facts, &BTreeMap::new(), None, false)
+        };
+        for (code, property) in [
+            ("0", ""),
+            (
+                "1",
+                "\t<ChildItemsTitleLocation>Left</ChildItemsTitleLocation>\r\n",
+            ),
+            (
+                "2",
+                "\t<ChildItemsTitleLocation>LeftIfPossible</ChildItemsTitleLocation>\r\n",
+            ),
+            (
+                "3",
+                "\t<ChildItemsTitleLocation>Top</ChildItemsTitleLocation>\r\n",
+            ),
+        ] {
+            let (actual, assets) = write(root_tail(Node::Leaf(code.to_owned()))).unwrap();
+            assert_eq!(actual, xml(property), "code={code}");
+            assert!(assets.is_empty());
+        }
+        for code in [
+            Node::Leaf("4".to_owned()),
+            Node::Leaf("999".to_owned()),
+            Node::List(Vec::new()),
+        ] {
+            assert!(write(root_tail(code)).is_err());
+        }
+        for length in [1, 11, 13] {
+            let mut malformed = root_tail(Node::Leaf("3".to_owned()));
+            malformed.resize(length, Node::Leaf("0".to_owned()));
+            assert!(write(malformed).is_err(), "length={length}");
+        }
+    }
+
+    #[test]
+    fn table_mark_required_complete_preserves_codes_order_and_refuses_unknown_shapes() {
+        let xml = |property: &str| {
+            format!(
+                "<Form>\r\n\t<Table name=\"Rows\" id=\"1\">\r\n\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n{property}\t\t<SearchOnInput>Use</SearchOnInput>\r\n\t</Table>\r\n</Form>"
+            )
+        };
+        let item = |code: Node| {
+            let mut tail = [
+                "2", "2", "0", "0", "\"\"", "\"\"", "0", "1", "0", "0", "2", "0", "2", "1", "0",
+                "2", "0", "2", "1", "0", "0", "0", "0", "0", "1", "0", "1", "0",
+            ]
+            .into_iter()
+            .map(|value| Node::Leaf(value.to_owned()))
+            .collect::<Vec<_>>();
+            tail[15] = code;
+            FormItemFactsV8_5_1 {
+                revision: "73".to_owned(),
+                tail,
+                ..FormItemFactsV8_5_1::default()
+            }
+        };
+        let write = |item| {
+            let facts = FormFactsV8_5_1 {
+                items: BTreeMap::from([("1".to_owned(), item)]),
+                ..FormFactsV8_5_1::default()
+            };
+            apply_form_facts_8_5_1(xml(""), &facts, &BTreeMap::new(), None, false)
+        };
+        for (code, property) in [
+            (
+                "0",
+                "\t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n",
+            ),
+            (
+                "1",
+                "\t\t<MarkRequiredComplete>true</MarkRequiredComplete>\r\n",
+            ),
+            ("2", ""),
+        ] {
+            let (actual, assets) = write(item(Node::Leaf(code.to_owned()))).unwrap();
+            assert_eq!(actual, xml(property), "code={code}");
+            assert!(assets.is_empty());
+        }
+        for code in [
+            Node::Leaf("3".to_owned()),
+            Node::Leaf("999".to_owned()),
+            Node::List(Vec::new()),
+        ] {
+            assert!(write(item(code)).is_err());
+        }
+        for length in [0, 27, 29] {
+            let mut malformed = item(Node::Leaf("0".to_owned()));
+            malformed.tail.resize(length, Node::Leaf("0".to_owned()));
+            assert!(write(malformed).is_err(), "length={length}");
+        }
+    }
+
+    #[test]
+    fn upgrade_table_does_not_synthesize_mark_required_complete_from_auto_mark_incomplete() {
+        let input = concat!(
+            "<Form>\r\n",
+            "\t<ChildItems>\r\n",
+            "\t\t<Table name=\"Rows\" id=\"1\">\r\n",
+            "\t\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n",
+            "\t\t\t<DataPath>Rows</DataPath>\r\n",
+            "\t\t</Table>\r\n",
+            "\t\t<InputField name=\"Field\" id=\"2\">\r\n",
+            "\t\t\t<DataPath>Field</DataPath>\r\n",
+            "\t\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n",
+            "\t\t</InputField>\r\n",
+            "\t</ChildItems>\r\n",
+            "</Form>"
+        );
+        let upgraded = apply_xml_2_21_upgrade_defaults(input.to_owned()).unwrap();
+        let table_start = upgraded.find("<Table").unwrap();
+        let table_end = upgraded.find("</Table>").unwrap();
+        assert!(
+            !upgraded[table_start..table_end].contains("MarkRequiredComplete"),
+            "{upgraded}"
+        );
+        let input_start = upgraded.find("<InputField").unwrap();
+        let input_end = upgraded.find("</InputField>").unwrap();
+        assert!(
+            upgraded[input_start..input_end]
+                .contains("<MarkRequiredComplete>true</MarkRequiredComplete>"),
+            "{upgraded}"
+        );
     }
 }
