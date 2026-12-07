@@ -339,3 +339,25 @@ verified declared CommonCommand command module unchanged.
 - **THEN** the plan refuses before publication and preserves all original state
 - **AND** measured explicit opaque picture and parameter UUIDs are preserved as identities, not treated as missing named metadata or guessed owners
 - **AND** command help bodies, command interfaces, owned physical commands and later-generation recovery remain outside this contract
+
+### Requirement: Publish ordinary empty external data source declarations
+
+On the measured first-generation profiles, with configuration compatibility
+matching 8.3.27 and 8.5.1 respectively, the planner SHALL accept a closed
+ordinary ExternalDataSource root descriptor with exactly its three generated
+type pairs and no nested sources, assets or connection state. It SHALL derive
+the measured TypeIndex section, one empty shared parameter relation, and the
+initial owner service inventory bound to the held ConfigSave generation.
+This admission excludes updating existing external data sources or connections.
+
+#### Scenario: First publication of ordinary empty roots
+
+- **GIVEN** an empty target, a complete ordinary first stage, and one or multiple verified empty ExternalDataSource descriptors in a measured cohort
+- **WHEN** the first-publication plan is generated
+- **THEN** each owner contributes its complete type index and initial empty owner-state file, the shared relation is empty, and the owner vector is bound to the staged generation
+- **AND** unrelated application and service data are preserved
+
+#### Scenario: Unknown or pre-existing external data source state
+
+- **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
+- **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state

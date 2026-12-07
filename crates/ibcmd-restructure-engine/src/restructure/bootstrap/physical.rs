@@ -38,7 +38,7 @@ use ibcmd_restructure::service_cache::{
 use std::collections::BTreeMap;
 
 use super::{
-    accumulation_registers, constants, generated_types, information_registers,
+    accumulation_registers, constants, external_sources, generated_types, information_registers,
     type_dependencies::Dependencies,
 };
 
@@ -77,6 +77,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub command_group_help: &'a [HelpEntry],
+    pub external_owners: &'a [external_sources::Owner],
 }
 
 pub(super) fn build(
@@ -97,7 +98,9 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         command_group_help,
+        external_owners,
     } = input;
+    let has_external_parameters = !external_owners.is_empty();
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -150,18 +153,21 @@ pub(super) fn build(
             functional_options.is_empty(),
             "functional option location has no represented physical store"
         );
-        if !generated_owners.is_empty() {
+        if !generated_owners.is_empty() || has_external_parameters {
             let next = names
                 .max
                 .checked_add(1)
                 .context("DBNames counter exhausted")?;
-            next.checked_add(1)
+            next.checked_add(1 + u64::from(has_external_parameters))
                 .filter(|end| *end <= i64::MAX as u64)
                 .context("initial DBNames counter overflow")?;
             let mut running = Running {
                 next,
                 names_after: names,
             };
+            if has_external_parameters {
+                external_sources::allocate_parameters(&mut running)?;
+            }
             allocate_constants_name(&mut running)?;
             names = running.names_after;
             for owner in &generated_owners {
@@ -170,6 +176,7 @@ pub(super) fn build(
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            external_sources::append_index(external_owners, &all, &mut sections)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
@@ -185,10 +192,14 @@ pub(super) fn build(
             help.push(global);
             service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
         }
+        let mut tables = Vec::new();
+        if has_external_parameters {
+            external_sources::append_parameters(&names, &mut schema, &mut tables)?;
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
-            tables: vec![],
+            tables,
             initial_rows: vec![],
         });
     }
@@ -289,6 +300,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
         .and_then(|count| count.checked_add(common_allocations))
+        .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -312,7 +324,14 @@ pub(super) fn build(
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
     }
+    // Measured initial global relation allocation occurs between catalog
+    // and document member allocations.
+    let mut pending_external_parameters = has_external_parameters;
     for item in &created {
+        if pending_external_parameters && item.kind == ObjectKind::Document {
+            external_sources::allocate_parameters(&mut running)?;
+            pending_external_parameters = false;
+        }
         for attribute in &item.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
         }
@@ -339,6 +358,9 @@ pub(super) fn build(
                 }
             }
         }
+    }
+    if pending_external_parameters {
+        external_sources::allocate_parameters(&mut running)?;
     }
     for item in constants {
         running.allocate(&item.uuid, CONSTANT_TABLE_KIND)?;
@@ -438,10 +460,18 @@ pub(super) fn build(
         );
     }
     let mut tables = vec![];
+    let mut pending_external_parameters = has_external_parameters;
     for item in &created {
+        if pending_external_parameters && item.kind == ObjectKind::Document {
+            external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
+            pending_external_parameters = false;
+        }
         let (object, entry) = create::plan_initial_created(&running, &schema, &context, item)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
+    }
+    if pending_external_parameters {
+        external_sources::append_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
     let mut initial_rows = Vec::new();
     for enumeration in enumerations {
@@ -770,6 +800,7 @@ pub(super) fn build(
     help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    external_sources::append_index(external_owners, &all, &mut sections)?;
     let index = ordered_type_index(sections)?;
     // Native inserts the declared-use dependency tail after the metadata walk.
     let [global] = <[_; 1]>::try_from(global_help)
