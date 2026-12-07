@@ -10,7 +10,7 @@ status 200, provide independent `ru_RU` index measurements:
 
 On the pre-change own CLI (`b3e568e3177cc60f29ab0ce2767273bea47c9b96`,
 production-identical to `a91955a36383cdea03cd1a7a711b126bde68d265`),
-the 27 copy refused `config repair --rollback` before writing because
+both 27 and 1529 copies refused `config repair --rollback` before writing because
 the opening brace in a FILES index name was outside the measured weights.
 The input and disposable image remained byte-identical; exit -1.
 
@@ -36,3 +36,20 @@ passed. All temporary measurement and test directories were verified absent.
 No native executable, proprietary identity/payload fixture, or platform
 state mutation was used. This removes a concrete File index admission
 blocker, not the complete recovery of unclassified first-publication states.
+
+The exact fix commit `2887f77db259ae4a2f5201bd7ab391e7e3c6e96e` was
+built with `cargo build --locked --offline --profile iter --no-default-features
+-p ibcmd-rs --bin ibcmd-rs`, executable SHA-256
+`a7c3634820792235fcfb44f8c790132dbae9897d4add99293605f37d64315826`.
+`--version` returned 0.9.0; this build has no `build-info` subcommand.
+Each profile was rerun against a fresh private hash-verified 1CD copy
+with empty PATH and isolated settings. Both reached the separate
+`unrepresented pending Files service EDB_...NEW` refusal (exit -1), no
+longer the index-key refusal. Both copied and original image SHA-256 values
+were unchanged, with no new backup/work image. All four CLI copy roots
+and all measurement/test temporary roots were removed and verified absent.
+The genuine captures hold 341/358 pending relations, of which 13/16 are
+nonempty; the latter include Node and ScheduledJob cohorts and one Enum
+on 1529. The EDS prospective service and remaining generated-row recovery
+need separate typed complete ownership and physical proof; they were not
+admitted or changed by this increment.
