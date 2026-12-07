@@ -40,6 +40,15 @@ duplicates, unsupported cells, wrong or missing/extra generated records.
 No other populated family is admitted, and no tenant/application/opaque
 record is normalized, invented or discarded as a seed.
 
+The additional defensive index guard also verifies the actual native
+index key content through the same held File write descriptor, and checks
+the returned key census against the number of exact generated rows (the
+measured Enum has a single unique reference index). The positive fixture
+asserts this independently before recovery and after resumed application.
+Existing FileDB index verification tests exercise malformed index shapes
+and shared index pages; no additional raw corruption of a retained image
+is used. Combined local CI is required to verify this follow-up.
+
 The real File control on each profile uses a copy of the small measured empty core
 template, synthetic descriptors authored via the same pinned enum
 fixture helper as existing first-publication tests, an independent full
