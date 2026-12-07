@@ -308,7 +308,7 @@ fn paired_formats_preview_then_publish_in_the_original_format_offline() {
         assert!(
             fs::read_to_string(dest.join(&module))
                 .unwrap()
-                .contains("ro = 'Comandă %1'")
+                .contains("en = 'Order %1';\n\t\t|ro = 'Comandă %1'")
         );
         assert_eq!(fs::read_to_string(input.join(module)).unwrap(), BSL);
     }

@@ -228,7 +228,8 @@ fn plan_nstr(
                 let mut variants = parse_variants(value).map_err(|reason| at(line, reason))?;
                 let Some(source) = variants
                     .iter()
-                    .find_map(|(lang, text)| (*lang == source_language).then(|| text.clone()))
+                    .find(|variant| variant.language == source_language)
+                    .map(|variant| variant.text.clone())
                 else {
                     let mut finding = unsupported(line, &format!("no {source_language} variant"));
                     finding.status = NstrStatus::MissingSource;
@@ -248,14 +249,16 @@ fn plan_nstr(
                         context: Some((options.resource, &key)),
                         source: &source,
                     };
-                    let mut previous = variants.iter_mut().find(|(lang, _)| lang == target);
+                    let mut previous = variants
+                        .iter_mut()
+                        .find(|variant| &variant.language == target);
                     let mut finding = NstrFinding {
                         line,
                         status: NstrStatus::Missing,
                         key: Some(key.clone()),
                         target_language: Some(target.clone()),
                         source: Some(source.clone()),
-                        previous: previous.as_ref().map(|(_, text)| text.clone()),
+                        previous: previous.as_ref().map(|variant| variant.text.clone()),
                         value: None,
                         origins: Vec::new(),
                         description: None,
@@ -319,10 +322,15 @@ fn plan_nstr(
                             } else {
                                 finding.status = NstrStatus::Translated;
                                 if apply {
-                                    if let Some((_, previous)) = previous.take() {
-                                        *previous = value.into_owned();
+                                    if let Some(previous) = previous.take() {
+                                        previous.text = value.into_owned();
                                     } else {
-                                        variants.push((target.clone(), value.into_owned()));
+                                        variants.push(NstrVariant {
+                                            language: target.clone(),
+                                            text: value.into_owned(),
+                                            prefix_lines: 0..0,
+                                            text_lines: 0..0,
+                                        });
                                     }
                                     changed = true;
                                 }
@@ -333,6 +341,7 @@ fn plan_nstr(
                 }
                 if changed {
                     let raw = &module[literal.span.clone()];
+                    order_like_language_tool(&mut variants);
                     let encoded = encode_literal(&variants, raw, module, &literal.string_comments);
                     edits.push((literal.span.clone(), encoded));
                 }
@@ -553,11 +562,20 @@ fn is_extension_directive_line(input: &str) -> bool {
     )
 }
 
-fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
+struct NstrVariant {
+    language: String,
+    text: String,
+    prefix_lines: Range<usize>,
+    text_lines: Range<usize>,
+}
+
+fn parse_variants(input: &str) -> Result<Vec<NstrVariant>, &'static str> {
     let mut chars = input.chars().peekable();
-    let mut result = Vec::new();
+    let mut result: Vec<NstrVariant> = Vec::new();
+    let mut line = 0;
+    let mut previous_end = 0;
     loop {
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.peek().is_none() {
             break;
         }
@@ -571,21 +589,28 @@ fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
         if !language_code(&code) {
             return Err("invalid NStr language code");
         }
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.next() != Some('=') {
             return Err("expected = after NStr language code");
         }
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.next() != Some('\'') {
             return Err("expected a quoted NStr value");
         }
-        let value = variant_text(&mut chars)?;
-        let code = code.to_ascii_lowercase();
-        if result.iter().any(|(lang, _)| *lang == code) {
+        let text = variant_text(&mut chars)?;
+        let language = code.to_ascii_lowercase();
+        if result.iter().any(|variant| variant.language == language) {
             return Err("repeated NStr language code");
         }
-        result.push((code, value));
-        skip_space(&mut chars);
+        let text_end = line + text.bytes().filter(|&b| b == b'\n').count();
+        result.push(NstrVariant {
+            language,
+            text,
+            prefix_lines: previous_end..line,
+            text_lines: line..text_end,
+        });
+        previous_end = text_end;
+        line = text_end + skip_space(&mut chars);
         match chars.next() {
             None => break,
             Some(';') => (),
@@ -599,10 +624,12 @@ fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
     }
 }
 
-fn skip_space(chars: &mut Peekable<Chars<'_>>) {
+fn skip_space(chars: &mut Peekable<Chars<'_>>) -> usize {
+    let mut lines = 0;
     while chars.peek().is_some_and(|c| c.is_whitespace()) {
-        chars.next();
+        lines += usize::from(chars.next() == Some('\n'));
     }
+    lines
 }
 
 fn variant_text(chars: &mut Peekable<Chars<'_>>) -> Result<String, &'static str> {
@@ -629,8 +656,20 @@ fn normalized_line_breaks(text: &str) -> Cow<'_, str> {
     }
 }
 
+fn order_like_language_tool(variants: &mut [NstrVariant]) {
+    // V8ParametersStringParser uses Java HashMap by default. Its bucket order
+    // gives ru/en/ro, while entries in the same bucket keep insertion order.
+    let capacity = (variants.len() * 4).div_ceil(3).max(16).next_power_of_two();
+    variants.sort_by_key(|variant| {
+        let hash = variant.language.bytes().fold(0_u32, |hash, byte| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+        });
+        (hash ^ (hash >> 16)) as usize & (capacity - 1)
+    });
+}
+
 fn encode_literal(
-    variants: &[(String, String)],
+    variants: &[NstrVariant],
     original: &str,
     module: &str,
     comments: &[(usize, &str)],
@@ -652,30 +691,32 @@ fn encode_literal(
                 .all(|c| matches!(c, ' ' | '\t'))
                 .then_some(indent)
         })
-        .unwrap_or("\t");
+        .unwrap_or("\t\t");
+    let continuation_prefix = format!("{line_break}{indent}");
     let mut encoded = String::from("\"");
-    let mut comments = comments.iter().peekable();
-    let mut continuation = 0;
-    for (index, (lang, text)) in variants.iter().enumerate() {
+    let mut comments: BTreeMap<_, _> = comments.iter().copied().collect();
+    for (index, variant) in variants.iter().enumerate() {
         if index > 0 {
-            encoded.push_str("; ");
+            encoded.push(';');
+            let comment_at = comments
+                .range(variant.prefix_lines.clone())
+                .next()
+                .map(|(&line, _)| line);
+            let prefix = comment_at.and_then(|line| comments.remove(&line));
+            encoded.push_str(prefix.unwrap_or(&continuation_prefix));
+            encoded.push('|');
         }
-        encoded.push_str(lang);
+        encoded.push_str(&variant.language);
         encoded.push_str(" = '");
-        for c in text.chars() {
+        let mut text_lines = variant.text_lines.clone();
+        for c in variant.text.chars() {
             match c {
                 '\'' => encoded.push_str("''"),
                 '"' => encoded.push_str("\"\""),
                 '\n' => {
-                    if let Some((_, prefix)) = comments.next_if(|(index, _)| *index == continuation)
-                    {
-                        encoded.push_str(prefix);
-                    } else {
-                        encoded.push_str(line_break);
-                        encoded.push_str(indent);
-                    }
+                    let prefix = text_lines.next().and_then(|line| comments.remove(&line));
+                    encoded.push_str(prefix.unwrap_or(&continuation_prefix));
                     encoded.push('|');
-                    continuation += 1;
                 }
                 _ => encoded.push(c),
             }
@@ -683,7 +724,7 @@ fn encode_literal(
         encoded.push('\'');
     }
     encoded.push('"');
-    if comments.peek().is_none() {
+    if comments.is_empty() {
         return encoded;
     }
 
