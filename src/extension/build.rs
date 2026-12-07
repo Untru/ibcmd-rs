@@ -450,16 +450,39 @@ fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> R
     Ok(())
 }
 
+pub(crate) fn is_adopted(object: &Element) -> bool {
+    object
+        .path(&["Properties", "ObjectBelonging"])
+        .is_some_and(|property| property.text.trim() == "Adopted")
+}
+
 /// The absent fields of an adopted object are not checks on its base object.
 /// Fill those private encoder inputs from the kind's typed slot definitions;
 /// only the original XML determines which properties the header controls.
 fn fill_uncontrolled(e: &mut Element) {
-    if e.path(&["Properties", "ObjectBelonging"])
-        .map(|p| p.text.as_str())
-        == Some("Adopted")
-    {
+    if is_adopted(e) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
+            // The native XML importer writes initial numbering values for
+            // these unchecked slots. They are independent of the values in
+            // the main configuration and must stay out of the adoption header.
             let defaults: &[(&str, &str)] = match e.name.as_str() {
+                "Catalog" => &[
+                    ("CodeLength", "9"),
+                    ("DescriptionLength", "25"),
+                    ("CodeType", "String"),
+                    ("CodeAllowedLength", "Variable"),
+                ],
+                "Document" => &[
+                    ("NumberType", "String"),
+                    ("NumberLength", "9"),
+                    ("NumberAllowedLength", "Variable"),
+                    ("CheckUnique", "true"),
+                ],
+                "ExchangePlan" => &[
+                    ("CodeLength", "9"),
+                    ("DescriptionLength", "25"),
+                    ("CodeAllowedLength", "Variable"),
+                ],
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
                 "CommandGroup" => &[("Representation", "Auto")],
                 "CommonAttribute" => &[
