@@ -42,3 +42,30 @@ tree unchanged. Every test scratch directory was checked empty and removed
 after its cycle. The ordinary CF file command does not establish a server,
 CFE, EPF/ERF, EDT or complete arbitrary metadata-family lifecycle. #831
 remains open for those routes.
+
+## Final correction after independent review
+
+Code/evidence checkpoint `a127f40adace6d99c2af83f9422b9ddd9d7f36d6`, tree
+`f32840a0f1ff0bf6daecf406669b3141615b109b`; the tested iter CLI hash is
+`9C9EDC28760FDA533D830CA953D2D01D8020346C44015E29959F3A6F9933B24D`.
+The nonempty retained-CF controls now also include unmodified root Git
+control entries (directory on 27, worktree marker file on 85). Using the
+previous strict source admission reproduced RED `hidden source path is not
+ordinary metadata`; the explicit Git-only classification passes both cases.
+
+- Complete `dropin_cli::` integration rerun — 29/29 PASS, including all four
+  profile/source cells and their unchanged source/output negatives.
+- Root library `dropin::import_out::tests`,
+  `mssql::stage_guard::tests::strict_source_proof`, and
+  `dropin::extension_first_install::tests` — 9/9 PASS. Four XML pairs and one
+  invalid UTF-8 text pair that the diagnostic comparator considers equal
+  are rejected by the strict source comparator; formatting-only XML and
+  strict UTF-8 BOM/line-end controls pass. A real prepared report collision
+  before the CF link refuses with no destination or temporary CF; a report
+  collision after commitment leaves the valid CF and foreign report exactly
+  unchanged and reports a successful CF with an explicit warning.
+
+All test temporary directories were checked empty and removed after every
+cycle. The repository's previous scoped issue closures were reconciled in
+`tasks.md` using their corresponding accepted live evidence; no new broad
+issue closure is claimed by the checklist reconciliation.
