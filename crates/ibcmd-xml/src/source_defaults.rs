@@ -591,6 +591,53 @@ mod tests {
     }
 
     #[test]
+    fn spreadsheet_rejects_pool_rewrites_behind_scoped_attributes() {
+        let form = |attributes: &str, widths: [u8; 2]| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><rowsItem{attributes}><row><c><c><f>1</f></c></c></row></rowsItem><format><width>{}</width></format><format><width>{}</width></format></document>",
+                widths[0], widths[1],
+            )
+        };
+        let input = form(" xmlns:unused='urn:example'", [10, 20]);
+        let actual = form("", [20, 10]);
+        assert!(!super::spreadsheet_source_input_equal(
+            input.as_bytes(),
+            actual.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn spreadsheet_checks_every_print_header_and_footer_format_reference() {
+        let input = include_str!("../tests/fixtures/spreadsheet-editor-format.xml");
+        let output = include_str!("../tests/fixtures/spreadsheet-native-format.xml");
+        let equivalent = super::spreadsheet_source_input_equal;
+        for tag in [
+            "leftHeader",
+            "leftFooter",
+            "centerHeader",
+            "centerFooter",
+            "rightHeader",
+            "rightFooter",
+        ] {
+            let with_format = |source: &str, index: usize| {
+                source.replace(
+                    "</document>",
+                    &format!("<{tag}><f>{index}</f></{tag}></document>"),
+                )
+            };
+            let expected = with_format(input, 1);
+            assert!(
+                !equivalent(expected.as_bytes(), with_format(output, 1).as_bytes()),
+                "{tag} points to a different format"
+            );
+            assert!(
+                equivalent(expected.as_bytes(), with_format(output, 2).as_bytes()),
+                "{tag} points to the same format"
+            );
+        }
+    }
+
+    #[test]
     fn spreadsheet_collapses_only_exact_full_column_merges() {
         use super::spreadsheet_source_input_equal as equivalent;
         let wrap = |regions: &str| {

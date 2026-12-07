@@ -147,7 +147,7 @@ fn plan_nstr(
     targets.sort();
     targets.dedup();
     let line_starts = line_starts(module);
-    let tokens = tokenize(module, &line_starts)?;
+    let tokens = tokenize_for_domain(module, &line_starts, Domain::Interface)?;
     let shadows_nstr = tokens.windows(2).any(|pair| {
         matches!((&pair[0].kind, &pair[1].kind),
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
@@ -412,6 +412,14 @@ struct BslString<'a> {
 }
 
 pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
+    tokenize_for_domain(module, lines, Domain::Model)
+}
+
+fn tokenize_for_domain<'a>(
+    module: &'a str,
+    lines: &[usize],
+    domain: Domain,
+) -> Result<Vec<Token<'a>>, NstrError> {
     let mut tokens = Vec::new();
     let mut offset = 0;
     while offset < module.len() {
@@ -433,6 +441,12 @@ pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token
             offset += len;
             string_comments = string.comments;
             if string.patched {
+                if domain == Domain::Model {
+                    return Err(at(
+                        line_at(lines, start),
+                        "model translation cannot resolve references in patched BSL strings",
+                    ));
+                }
                 // The text of the effective literal depends on extension edits.
                 TokenKind::PatchedString
             } else {

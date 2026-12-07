@@ -173,16 +173,21 @@ fn normalize_tree<'a>(
         && scalar(node, "w") == Some("0");
     let format_reference = match path_here {
         [] => Some("defaultFormatIndex"),
-        ["rowsItem", "row", "c", "c"] => Some("f"),
+        ["rowsItem", "row", "c", "c"]
+        | [
+            "leftHeader" | "leftFooter" | "centerHeader" | "centerFooter" | "rightHeader"
+            | "rightFooter",
+        ] => Some("f"),
         ["rowsItem", "row"]
         | ["rowsItem", "row", "c", "c", "note"]
         | ["columns"]
         | ["columns", "columnsItem", "column"]
         | ["drawing"] => Some("formatIndex"),
-        _ => None,
+        ["rowsItem"] | ["rowsItem", "row", "c"] | ["columns", "columnsItem"] | ["merge"] => None,
+        _ => return Some(node.clone()),
     };
     if !path_here.is_empty() && !node.attributes().is_empty() {
-        return Some(node.clone());
+        return None;
     }
     let mut next_column = 0usize;
     let mut children = Vec::new();
