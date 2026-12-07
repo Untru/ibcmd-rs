@@ -15,7 +15,7 @@ use ibcmd_config_apply::{
 use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
 use ibcmd_mssql_live::{
     mssql_main_activation::{MainActivationRowSource, MainStorageRow},
-    mssql_platform_profile::MssqlNativePlatformProfile,
+    mssql_platform_profile::{MssqlNativePlatformProfile, session_visibility_gate},
 };
 use ibcmd_restructure::{
     initial::reference_storage_bytes,
@@ -68,6 +68,19 @@ fn database_id(client: &dyn SqlClient, name: &str) -> Result<Option<SqlValue>> {
     )
 }
 
+fn require_unlinked_directory(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "expected an absolute owned directory");
+    for directory in path.ancestors() {
+        let meta = fs::symlink_metadata(directory)?;
+        ensure!(
+            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "unexpected linked or non-directory scratch ancestor: {}",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
 fn remove_owned_tree(root: &Path) -> Result<u64> {
     // No recursive deletion across a junction, symlink or unknown special
     // entry. Called only for the exact freshly created, unique test root.
@@ -103,7 +116,12 @@ impl Fixture<'_> {
     }
 
     fn provision(&self) -> Result<()> {
+        require_unlinked_directory(&self.scratch)?;
         let [data, log] = self.paths();
+        ensure!(
+            [&data, &log].into_iter().all(|path| matches!(fs::symlink_metadata(path), Err(error) if error.kind()==std::io::ErrorKind::NotFound)),
+            "fixture database file already exists"
+        );
         let path = |file: &Path| quote_string(&file.display().to_string());
         self.admin.execute(
             &format!(
@@ -116,6 +134,7 @@ impl Fixture<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        require_unlinked_directory(&self.scratch)?;
         if matches!(
             database_id(self.admin, &self.database)?,
             Some(SqlValue::Int(_))
@@ -132,9 +151,16 @@ impl Fixture<'_> {
                 paths == self.paths().into_iter().collect(),
                 "refusing unexpected database file ownership"
             );
+            for path in self.paths() {
+                let meta = fs::symlink_metadata(path)?;
+                ensure!(
+                    meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "refusing linked or non-regular database file"
+                );
+            }
             ensure!(
                 self.admin.query_scalar(
-                    "SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE database_id=DB_ID(@P1) AND is_user_process=1",
+                    &format!("{}SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE database_id=DB_ID(@P1) AND is_user_process=1",session_visibility_gate(57989)),
                     &[SqlParam::Text(&self.database)]
                 )? == Some(SqlValue::Int(0)),
                 "owned database still has active sessions"
@@ -404,32 +430,84 @@ fn enum_rows(client: &dyn SqlClient, database: &str, table: &str) -> Result<Vec<
         .collect()
 }
 
-fn require_recovery_artifact(fixture: &Fixture<'_>) -> Result<(PathBuf, [u8; 32])> {
+fn require_recovery_artifact(
+    fixture: &Fixture<'_>,
+) -> Result<(PathBuf, BTreeMap<String, [u8; 32]>)> {
     let root = fixture
         .scratch
         .join("ibcmd-rs")
         .join("config-apply-recovery");
+    require_unlinked_directory(&root)?;
     let entries = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
     ensure!(
         entries.len() == 1,
         "expected one committed recovery artifact"
     );
     let artifact = entries[0].path();
+    let meta = fs::symlink_metadata(&artifact)?;
     ensure!(
-        artifact.is_dir()
+        meta.is_dir()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && entries[0]
                 .file_name()
                 .to_string_lossy()
                 .starts_with(&format!("{}-", fixture.database))
     );
-    for name in ["manifest.json", "changed-preimages.json", "README.txt"] {
+    let mut roster = BTreeMap::<String, [u8; 32]>::new();
+    let mut manifest = None;
+    for entry in fs::read_dir(&artifact)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 recovery file name"))?;
+        let meta = fs::symlink_metadata(entry.path())?;
         ensure!(
-            fs::metadata(artifact.join(name))?.len() > 0,
-            "missing committed recovery file"
+            meta.is_file()
+                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && meta.len() > 0,
+            "unclassified recovery file"
         );
+        let bytes = fs::read(entry.path())?;
+        ensure!(
+            bytes.len() as u64 == meta.len(),
+            "recovery file size changed"
+        );
+        ensure!(
+            roster
+                .insert(name.clone(), Sha256::digest(&bytes).into())
+                .is_none(),
+            "duplicate recovery file"
+        );
+        if name == "manifest.json" {
+            manifest = Some(serde_json::from_slice::<serde_json::Value>(&bytes)?);
+        }
     }
-    let manifest = Sha256::digest(fs::read(artifact.join("manifest.json"))?).into();
-    Ok((artifact, manifest))
+    ensure!(
+        roster.keys().map(String::as_str).eq([
+            "README.txt",
+            "changed-preimages.json",
+            "manifest.json"
+        ]),
+        "unexpected committed recovery file roster"
+    );
+    let manifest = manifest.context("missing recovery manifest")?;
+    let expected = manifest["preimages_sha256"]
+        .as_str()
+        .context("missing recovery preimages hash")?;
+    let actual = roster["changed-preimages.json"]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    ensure!(
+        actual.eq_ignore_ascii_case(expected)
+            && manifest["database"] == fixture.database
+            && manifest["kind"] == "sqlserver_first_publication_preimage"
+            && manifest["includes_preimage_bytes"] == true
+            && manifest["rehearsal"] == false,
+        "recovery manifest does not bind exact committed preimages"
+    );
+    Ok((artifact, roster))
 }
 
 fn verify_enum_indexes(
@@ -580,6 +658,7 @@ fn first_publication_aborted_after_postconditions_can_repair_and_resume() -> Res
     let database = format!("ibcmd_rs_05_884_{}", Uuid::new_v4().simple());
     let scratch = std::env::temp_dir().join(&database);
     ensure!(scratch.is_absolute() && !scratch.exists());
+    require_unlinked_directory(scratch.parent().context("fixture scratch parent")?)?;
     ensure!(!matches!(
         database_id(admin, &database)?,
         Some(SqlValue::Int(_))
@@ -729,6 +808,10 @@ fn first_publication_aborted_after_postconditions_can_repair_and_resume() -> Res
         }
         drop(sql);
         cli(&exe, &fixture, platform, &apply, None)?;
+        ensure!(
+            require_recovery_artifact(&fixture)? == artifact,
+            "repeated apply changed committed recovery artifact"
+        );
         cli(
             &exe,
             &fixture,

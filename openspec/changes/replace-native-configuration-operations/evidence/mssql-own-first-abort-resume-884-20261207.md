@@ -169,3 +169,47 @@ The temporary sealed own CLI copy was verified with the same SHA before
 and after these runs, then deleted (132,605,952 bytes, absence checked).
 Only the compact committed evidence and test source are intended to remain,
 apart from the specifically recorded policy-blocked 102,997-byte output.
+
+## Independent review follow-up
+
+The initial acceptance hashed only the recovery manifest after both
+repeated commands. The test now requires the exact regular-file roster
+(`README.txt`, `changed-preimages.json`, `manifest.json`) and each complete
+file SHA-256, verifies the manifest's `preimages_sha256` against the
+actual preimage bytes, and binds its committed first-publication kind and
+database. It compares the entirety of that receipt after repeated apply
+and again after repeated repair. Before provisioning and cleanup the
+complete scratch ancestor path must remain ordinary and unlinked; before
+the non-forced DROP both database file paths are required to be ordinary
+files and the existing SQL session-visibility gate must authorize an
+actual zero-session census. There is no permission change.
+
+The amended **exact** harness SHA-256 is
+`0c56671baf39530c0484be881aa52d59055e413ff59d81e1ebe75e1635b802a8`.
+The same separately held master CLI retained SHA
+`bf48ccd81b5a89f88177f86d08c9107010797ac2f7e7557a934dd0701c36a160`
+before and after. Both exact live cases passed again with the strengthened
+proof and unchanged original canonical source hashes:
+
+| Exact profile | Exit / elapsed | Owned DB suffix after `ibcmd_rs_05_884_` | Cleaned scratch |
+|---|---|---|---:|
+| 8.3.27.2214 | 0 / 6.35 s | `0bec13ccd7b94ce89db4d518c4d81298` | 113,892 B |
+| 8.5.1.1529 | 0 / 5.58 s | `3a752c3f045b4285b5101f86c61dc0dd` | 113,926 B |
+
+Both 16,777,216-byte databases and their exact MDF/LDF were deleted and
+checked absent. Each nested fixture directory is absent; the empty
+27 runner directory `F:\ibcmd-884-artifact-review-live27-20261207` contains
+zero bytes and its removal was policy-blocked (ordinary, no matching active
+process), without any bypass. The 85 run reused the still-needed empty
+compile temporary parent and removed its complete nested fixture.
+Free bytes before/after each cycle (C, E, F):
+
+| Profile | Before | After |
+|---|---|---|
+| 27 | 34,619,748,352 / 270,521,839,616 / 258,418,552,832 | 34,617,036,800 / 270,521,835,520 / 258,418,552,832 |
+| 85 | 34,617,028,608 / 270,521,835,520 / 258,418,585,600 | 34,615,320,576 / 270,521,835,520 / 258,418,585,600 |
+
+The amended exact harness also passed compilation, narrow strict Clippy,
+workspace formatting, the unchanged staged physical-adapter policy guard
+and strict OpenSpec 1.6.0 validation. The original user source and legacy
+recovery admission boundary are unchanged.
