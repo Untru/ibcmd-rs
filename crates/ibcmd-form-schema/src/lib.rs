@@ -6568,8 +6568,28 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
-    pub const CATALOG_KEYS: [&'static str; 4] = ["0", "24", "25", "26"];
-    pub const DOCUMENT_KEYS: [&'static str; 6] = ["2", "3", "4", "24", "25", "26"];
+    pub const CATALOG_USE_FOR_FOLDERS_KEY: &'static str = "0";
+    pub const DOCUMENT_AUTO_TIME_KEY: &'static str = "2";
+    pub const DOCUMENT_POSTING_MODE_KEY: &'static str = "3";
+    pub const DOCUMENT_REPOST_ON_WRITE_KEY: &'static str = "4";
+    pub const CATALOG_KEYS: [&'static str; 4] = [
+        Self::CATALOG_USE_FOR_FOLDERS_KEY,
+        Self::AUTO_FILL_CHECK_KEY,
+        Self::CATALOG_STORAGE_UNDEFINED_KEY,
+        Self::CATALOG_STORAGE_FLAG_KEY,
+    ];
+    pub const DOCUMENT_KEYS: [&'static str; 6] = [
+        Self::DOCUMENT_AUTO_TIME_KEY,
+        Self::DOCUMENT_POSTING_MODE_KEY,
+        Self::DOCUMENT_REPOST_ON_WRITE_KEY,
+        Self::AUTO_FILL_CHECK_KEY,
+        Self::CATALOG_STORAGE_UNDEFINED_KEY,
+        Self::CATALOG_STORAGE_FLAG_KEY,
+    ];
+    pub const DOCUMENT_AUTO_TIME_VALUES: [(&'static str, &'static str); 2] =
+        [("DontUse", "0"), ("CurrentOrLast", "3")];
+    pub const DOCUMENT_POSTING_MODE_VALUES: [(&'static str, &'static str); 2] =
+        [("Regular", "0"), ("Auto", "3")];
     pub const SETTINGS_COMPOSER_TYPE: &'static str = "dcsset:SettingsComposer";
     /// On the measured settings-composer forms these storage-only fields
     /// are fixed. They share key numbers with report fields, but not their
@@ -6579,12 +6599,37 @@ impl FormRootPropertyBagSchema {
         ("16", "{\"B\",0}"),
         ("28", "{\"B\",0}"),
     ];
-    pub const SETTINGS_COMPOSER_KEYS: [&'static str; 4] = ["12", "16", "23", "28"];
+    pub const SETTINGS_COMPOSER_KEYS: [&'static str; 4] = [
+        "12",
+        "16",
+        FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
+        "28",
+    ];
     pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
+    pub const REPORT_RESULT_KEY: &'static str = "5";
+    pub const REPORT_DETAILS_DATA_KEY: &'static str = "6";
     pub const REPORT_FORM_TYPE_KEY: &'static str = "7";
+    pub const REPORT_AUTO_SHOW_STATE_KEY: &'static str = "21";
+    pub const REPORT_RESULT_VIEW_MODE_KEY: &'static str = "27";
+    pub const REPORT_RESULT_APPLICATION_MODE_KEY: &'static str = "29";
     pub const REPORT_FORM_TYPE_VALUES: [(&'static str, &'static str); 3] =
         [("Main", "0"), ("Settings", "1"), ("Variant", "2")];
-    pub const REPORT_SOURCE_KEYS: [&'static str; 8] = ["5", "6", "7", "20", "21", "23", "27", "29"];
+    pub const REPORT_AUTO_SHOW_STATE_VALUES: [(&'static str, &'static str); 3] =
+        [("Auto", "0"), ("DontShow", "1"), ("ShowOnComposition", "3")];
+    pub const REPORT_RESULT_VIEW_MODE_VALUES: [(&'static str, &'static str); 3] =
+        [("Auto", "0"), ("Default", "1"), ("Compact", "2")];
+    pub const REPORT_RESULT_APPLICATION_MODE_VALUES: [(&'static str, &'static str); 1] =
+        [("Auto", "0")];
+    pub const REPORT_SOURCE_KEYS: [&'static str; 8] = [
+        Self::REPORT_RESULT_KEY,
+        Self::REPORT_DETAILS_DATA_KEY,
+        Self::REPORT_FORM_TYPE_KEY,
+        FormRootVariantAppearanceSchema::PROPERTY_BAG_KEY,
+        Self::REPORT_AUTO_SHOW_STATE_KEY,
+        FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
+        Self::REPORT_RESULT_VIEW_MODE_KEY,
+        Self::REPORT_RESULT_APPLICATION_MODE_KEY,
+    ];
     /// Report defaults and variant state that Form.xml does not express.
     pub const REPORT_STORED_STATE_KEYS: [&'static str; 13] = [
         "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "22",

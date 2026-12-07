@@ -3129,6 +3129,7 @@ pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
     native_8_5_layout: bool,
     empty_group_list: bool,
+    empty_custom_settings_folder: bool,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
     stored_keys: Vec<String>,
@@ -3179,7 +3180,11 @@ impl RootPatchDefaults {
             }
         }
         let keys = values.keys().copied().collect::<Vec<_>>();
-        if !FormRootPropertyBagSchema::admits_stored_patch_keys(&keys) {
+        if !FormRootPropertyBagSchema::admits_stored_patch_keys(&keys)
+            || values
+                .iter()
+                .any(|(key, value)| !is_measured_stored_root_value(key, value))
+        {
             return None;
         }
         if !keys.is_empty()
@@ -3193,21 +3198,24 @@ impl RootPatchDefaults {
         {
             return None;
         }
-        let report_values =
-            if let Some(form_type) = values.get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY) {
-                if !is_measured_stored_report_form_type(form_type) {
-                    return None;
-                }
-                FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
-                    .into_iter()
-                    .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let report_values = if values.contains_key(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY)
+        {
+            FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+                .into_iter()
+                .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
-            empty_group_list: values.get(FormRootItemReferenceSchema::GROUP_LIST_KEY)
-                == Some(&EMPTY_GROUP_LIST),
+            empty_group_list: values
+                .get(FormRootItemReferenceSchema::GROUP_LIST_KEY)
+                .and_then(|value| measured_root_item_id(value))
+                == Some(0),
+            empty_custom_settings_folder: values
+                .get(FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY)
+                .and_then(|value| measured_root_item_id(value))
+                == Some(0),
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
             report_values,
@@ -3451,27 +3459,43 @@ fn native_root_property_bag(
             }
             if let Some(value) = enumerated(
                 "AutoShowState",
-                "f26c3706-a6ca-45cb-869a-e6ad38cd5f78",
-                &[("Auto", "0"), ("DontShow", "1"), ("ShowOnComposition", "3")],
+                FORM_CONVERSATIONS_REPRESENTATION_UUID,
+                &FormRootPropertyBagSchema::REPORT_AUTO_SHOW_STATE_VALUES,
             )? {
-                bag.push(("21", value));
+                bag.push((FormRootPropertyBagSchema::REPORT_AUTO_SHOW_STATE_KEY, value));
             }
             if let Some(name) = scalar("CustomSettingsFolder") {
-                bag.push(("23", format!("{{\"N\",{}}}", item_id(Some(name))?)));
+                bag.push((
+                    FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
+                    format!("{{\"N\",{}}}", item_id(Some(name))?),
+                ));
+            } else if defaults.empty_custom_settings_folder {
+                // The native source omits the property's measured zero item
+                // reference; a no-op patch must not drop it from the bag.
+                bag.push((
+                    FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
+                    EMPTY_GROUP_LIST.to_owned(),
+                ));
             }
             if let Some(value) = enumerated(
                 "ReportResultViewMode",
-                "b9311bea-b26b-4ae0-8b5d-7b64048fd2df",
-                &[("Auto", "0"), ("Default", "1"), ("Compact", "2")],
+                FORM_REPORT_RESULT_VIEW_MODE_UUID,
+                &FormRootPropertyBagSchema::REPORT_RESULT_VIEW_MODE_VALUES,
             )? {
-                bag.push(("27", value));
+                bag.push((
+                    FormRootPropertyBagSchema::REPORT_RESULT_VIEW_MODE_KEY,
+                    value,
+                ));
             }
             if let Some(value) = enumerated(
                 "ViewModeApplicationOnSetReportResult",
-                "874260df-7e23-4f02-9e10-5794914b5adf",
-                &[("Auto", "0")],
+                FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                &FormRootPropertyBagSchema::REPORT_RESULT_APPLICATION_MODE_VALUES,
             )? {
-                bag.push(("29", value));
+                bag.push((
+                    FormRootPropertyBagSchema::REPORT_RESULT_APPLICATION_MODE_KEY,
+                    value,
+                ));
             }
             if !defaults.report_values.is_empty() {
                 anyhow::ensure!(
@@ -16865,23 +16889,123 @@ fn format_form_table_period_value(period: &FormXmlTablePeriod) -> Option<String>
     }
 }
 
-/// Patch admission is stronger than the older field recognizer: do not
-/// classify a stored report type unless its entire value is a measured enum.
-fn is_measured_stored_report_form_type(value: &str) -> bool {
+/// The entire tuple, including its closing brace, must have been read.
+fn complete_root_value_fields(value: &str) -> Option<Vec<&str>> {
     let value = value.trim();
     if scan_balanced_braces(value, 0).ok() != Some(value.len()) {
+        return None;
+    }
+    Some(
+        scan_braced_fields(value, 0)
+            .ok()?
+            .into_iter()
+            .map(|range| value[range].trim())
+            .collect(),
+    )
+}
+
+fn canonical_root_id(text: &str) -> Option<u64> {
+    let id = text.parse::<u64>().ok()?;
+    (id.to_string() == text).then_some(id)
+}
+
+fn measured_root_item_id(value: &str) -> Option<u64> {
+    let fields = complete_root_value_fields(value)?;
+    let [r#""N""#, id] = fields.as_slice() else {
+        return None;
+    };
+    canonical_root_id(id)
+}
+
+fn is_complete_measured_root_enum(value: &str, uuid: &str, variants: &[(&str, &str)]) -> bool {
+    let Some(fields) = complete_root_value_fields(value) else {
+        return false;
+    };
+    let [r##""#""##, stored_uuid, code] = fields.as_slice() else {
+        return false;
+    };
+    *stored_uuid == uuid && variants.iter().any(|(_, measured)| code == measured)
+}
+
+fn is_complete_measured_report_ref(value: &str) -> bool {
+    let Some(fields) = complete_root_value_fields(value) else {
+        return false;
+    };
+    let [r##""#""##, uuid, payload] = fields.as_slice() else {
+        return false;
+    };
+    if *uuid != FORM_REPORT_ATTRIBUTE_REF_UUID {
         return false;
     }
-    let Ok(fields) = scan_braced_fields(value, 0) else {
+    let Some(payload) = complete_root_value_fields(payload) else {
         return false;
     };
-    let [_, _, code] = fields.as_slice() else {
+    let ["1", ids, r#""""#] = payload.as_slice() else {
         return false;
     };
-    is_form_property_bag_enum_value(value, FORM_REPORT_FORM_TYPE_UUID)
-        && FormRootPropertyBagSchema::REPORT_FORM_TYPE_VALUES
-            .iter()
-            .any(|(_, measured)| value[code.clone()].trim() == *measured)
+    let Some(ids) = complete_root_value_fields(ids) else {
+        return false;
+    };
+    matches!(ids.as_slice(), [id] if canonical_root_id(id).is_some())
+}
+
+/// Source-visible values are rebuilt from XML. Before that can happen the
+/// complete stored representation must be one the writer accounts for;
+/// an optional exporter that omits an unknown value is not admission.
+fn is_measured_stored_root_value(key: &str, value: &str) -> bool {
+    use ibcmd_form_schema::{FormRootPropertyBagSchema as Bag, FormRootVariantAppearanceSchema};
+    match key {
+        Bag::CATALOG_USE_FOR_FOLDERS_KEY => is_form_use_for_folders_and_items_value(value),
+        FormRootItemReferenceSchema::GROUP_LIST_KEY
+        | FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY => {
+            measured_root_item_id(value).is_some()
+        }
+        Bag::DOCUMENT_AUTO_TIME_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_AUTO_TIME_UUID,
+            &Bag::DOCUMENT_AUTO_TIME_VALUES,
+        ),
+        Bag::DOCUMENT_POSTING_MODE_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_USE_POSTING_MODE_UUID,
+            &Bag::DOCUMENT_POSTING_MODE_VALUES,
+        ),
+        Bag::DOCUMENT_REPOST_ON_WRITE_KEY => is_complete_stored_form_property_bag_bool(value),
+        Bag::REPORT_RESULT_KEY
+        | Bag::REPORT_DETAILS_DATA_KEY
+        | FormRootVariantAppearanceSchema::PROPERTY_BAG_KEY => {
+            is_complete_measured_report_ref(value)
+        }
+        Bag::REPORT_FORM_TYPE_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_REPORT_FORM_TYPE_UUID,
+            &Bag::REPORT_FORM_TYPE_VALUES,
+        ),
+        Bag::REPORT_AUTO_SHOW_STATE_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_CONVERSATIONS_REPRESENTATION_UUID,
+            &Bag::REPORT_AUTO_SHOW_STATE_VALUES,
+        ),
+        Bag::REPORT_RESULT_VIEW_MODE_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_REPORT_RESULT_VIEW_MODE_UUID,
+            &Bag::REPORT_RESULT_VIEW_MODE_VALUES,
+        ),
+        Bag::REPORT_RESULT_APPLICATION_MODE_KEY => is_complete_measured_root_enum(
+            value,
+            FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+            &Bag::REPORT_RESULT_APPLICATION_MODE_VALUES,
+        ),
+        // Only stored-only keys can bypass source-value admission. They are
+        // retained verbatim or checked against complete measured defaults.
+        _ => {
+            Bag::CATALOG_STORAGE_KEYS.contains(&key)
+                || Bag::REPORT_STORED_STATE_KEYS.contains(&key)
+                || Bag::SETTINGS_COMPOSER_STORED_DEFAULTS
+                    .iter()
+                    .any(|(stored, _)| *stored == key)
+        }
+    }
 }
 
 /// An explicit XML edit may replace a stored Boolean only when no extra
@@ -26737,14 +26861,250 @@ mod tests {
         let container = super::FormBodyContainer::parse(body)?;
         let layout = &body[container.layout_range.clone()];
         let fields = super::scan_braced_fields(layout, 0)?;
-        let range = super::form_root_property_bag_value_range(layout, &fields, key)
-            .expect("generated control has the tested key");
+        let schema = ibcmd_form_schema::FormRootPropertyBagSchema::from_raw_layout(
+            fields
+                .get(ibcmd_form_schema::FormRootPropertyBagSchema::COUNT_SLOT)
+                .map(|range| &layout[range.clone()]),
+            fields.len(),
+        )
+        .expect("generated control has a complete root bag");
+        let slot = (0..schema.entry_count())
+            .map(|entry| schema.key_slot(entry))
+            .find(|slot| layout[fields[*slot].clone()].trim() == key)
+            .ok_or_else(|| anyhow::anyhow!("generated control has no tested root bag key {key}"))?;
+        let range = fields[slot + 1].clone();
         let mut altered = body.to_owned();
         let start = container.layout_range.start;
         altered.replace_range(start + range.start..start + range.end, value);
         let stored = super::deflate_raw(altered.as_bytes())?;
         super::parse_form_body_blob(&stored)?;
         Ok(stored)
+    }
+
+    #[test]
+    fn ordinary_patch_replaces_only_measured_source_visible_root_values() -> anyhow::Result<()> {
+        let table = |uuid: &str, code: &str| format!(r##"{{"#",{uuid},{code}}}"##);
+        let report_ref = |id: &str, suffix: &str| {
+            format!(
+                r##"{{"#",{},{{1,{{{id}}},{suffix}}}}}"##,
+                super::FORM_REPORT_ATTRIBUTE_REF_UUID
+            )
+        };
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect).replace(
+                "version=",
+                "xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" version=",
+            );
+            let bar = r#"<AutoCommandBar name="FormCommandBar" id="-1"/>"#;
+            let catalog =
+                format!("{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems>{bar}</Form>");
+            let list = format!(
+                "{head}<GroupList>17:02023637-7868-4a5f-8576-835a76e0c9ba</GroupList>{bar}{ROOT_PATCH_LIST_ATTRIBUTE}</Form>"
+            );
+            let document = format!(
+                "{head}<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite>{bar}</Form>"
+            );
+            let composer = format!(
+                "{head}<CustomSettingsFolder>SettingsGroup</CustomSettingsFolder>{bar}\
+                 <ChildItems><UsualGroup name=\"SettingsGroup\" id=\"2\"></UsualGroup></ChildItems>\
+                 <Attributes><Attribute name=\"Composer\" id=\"1\"><Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type>\
+                 <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let report = format!(
+                "{head}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>\
+                 <DetailsData>19</DetailsData><VariantAppearance>27</VariantAppearance>\
+                 <AutoShowState>Auto</AutoShowState><CustomSettingsFolder>17:02023637-7868-4a5f-8576-835a76e0c9ba</CustomSettingsFolder>\
+                 <ReportResultViewMode>Auto</ReportResultViewMode><ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>{bar}</Form>"
+            );
+            for (xml, cases) in [
+                (
+                    catalog,
+                    vec![(
+                        "0",
+                        table(super::FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID, "1"),
+                        table(super::FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID, "99"),
+                    )],
+                ),
+                (
+                    list,
+                    vec![(
+                        "1",
+                        r#"{"N",18}"#.to_string(),
+                        r#"{"N",18,"unknown"}"#.to_string(),
+                    )],
+                ),
+                (
+                    document,
+                    vec![
+                        (
+                            "2",
+                            table(super::FORM_AUTO_TIME_UUID, "0"),
+                            table(super::FORM_AUTO_TIME_UUID, "99"),
+                        ),
+                        (
+                            "3",
+                            table(super::FORM_USE_POSTING_MODE_UUID, "0"),
+                            table(super::FORM_USE_POSTING_MODE_UUID, "99"),
+                        ),
+                        (
+                            "4",
+                            r#"{"B",0}"#.to_string(),
+                            r#"{"B",0,"unknown"}"#.to_string(),
+                        ),
+                    ],
+                ),
+                (
+                    composer,
+                    vec![(
+                        "23",
+                        r#"{"N",0}"#.to_string(),
+                        r#"{"N",2,"unknown"}"#.to_string(),
+                    )],
+                ),
+                (
+                    report,
+                    vec![
+                        (
+                            "5",
+                            report_ref("14", r#""""#),
+                            report_ref("14", r#""unknown""#),
+                        ),
+                        ("6", report_ref("20", r#""""#), report_ref("-1", r#""""#)),
+                        (
+                            "20",
+                            report_ref("28", r#""""#),
+                            report_ref("28,29", r#""""#),
+                        ),
+                        (
+                            "21",
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "1"),
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "2"),
+                        ),
+                        (
+                            "23",
+                            r#"{"N",0}"#.to_string(),
+                            r#"{"N",17,"unknown"}"#.to_string(),
+                        ),
+                        (
+                            "27",
+                            table(super::FORM_REPORT_RESULT_VIEW_MODE_UUID, "2"),
+                            table(super::FORM_REPORT_RESULT_VIEW_MODE_UUID, "99"),
+                        ),
+                        (
+                            "29",
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "0",
+                            ),
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "1",
+                            ),
+                        ),
+                    ],
+                ),
+            ] {
+                let body = super::compile_native_form_body_ordinary_with_defaults(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                )?;
+                let valid = super::deflate_raw(body.as_bytes())?;
+                let expected = super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&valid),
+                )?;
+                for (key, measured, unmeasured) in cases {
+                    let stored = with_test_root_bag_value(&body, key, &measured)?;
+                    let changed = super::pack_native_form_body_blob_for_patch(
+                        xml.as_bytes(),
+                        None,
+                        None,
+                        None,
+                        Some(&stored),
+                    )?;
+                    assert_eq!(
+                        super::inflate_raw(&changed.blob)?,
+                        super::inflate_raw(&expected.blob)?,
+                        "{dialect} key {key} measured edit"
+                    );
+                    let stored = with_test_root_bag_value(&body, key, &unmeasured)?;
+                    let error = super::pack_native_form_body_blob_for_patch(
+                        xml.as_bytes(),
+                        None,
+                        None,
+                        None,
+                        Some(&stored),
+                    )
+                    .expect_err("unmeasured source-visible stored state must not be overwritten");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("cannot read stored Form root defaults"),
+                        "{dialect} key {key}: {error}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_patch_preserves_source_invisible_zero_folder_reference() -> anyhow::Result<()> {
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let source = format!(
+                "{head}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+                 <ReportResultViewMode>Auto</ReportResultViewMode>\
+                 <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+                 <CustomSettingsFolder>17:02023637-7868-4a5f-8576-835a76e0c9ba</CustomSettingsFolder>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            let stored = with_test_root_bag_value(&body, "23", super::EMPTY_GROUP_LIST)?;
+            let omitted = source.replace("<CustomSettingsFolder>17:02023637-7868-4a5f-8576-835a76e0c9ba</CustomSettingsFolder>", "");
+            let patched = super::pack_native_form_body_blob_for_patch(
+                omitted.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            // Packing adds native record line breaks, and 8.5 also carries
+            // the source document. Compare every ordered root-bag key and
+            // complete value rather than these unrelated framing bytes.
+            let bag_entries = |blob: &[u8]| -> anyhow::Result<Vec<(String, String)>> {
+                use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+                let parsed = super::parse_form_body_blob(blob)?;
+                let fields = super::scan_braced_fields(&parsed.layout, 0)?;
+                let at = |slot: usize| parsed.layout[fields[slot].clone()].trim().to_owned();
+                let count = at(Bag::COUNT_SLOT);
+                let schema = Bag::from_raw_layout(Some(&count), fields.len()).unwrap();
+                Ok((0..schema.entry_count())
+                    .map(|entry| {
+                        let slot = schema.key_slot(entry);
+                        (at(slot), at(slot + 1))
+                    })
+                    .collect())
+            };
+            let original_entries = bag_entries(&stored)?;
+            assert!(
+                original_entries.contains(&("23".to_owned(), super::EMPTY_GROUP_LIST.to_owned()))
+            );
+            assert_eq!(bag_entries(&patched.blob)?, original_entries, "{dialect}");
+        }
+        Ok(())
     }
 
     #[test]
