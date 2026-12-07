@@ -88,6 +88,23 @@ The compact tests use generated native-shaped fixtures and the synthetic
 wire owner for command receipts and rollback. They do not constitute fresh
 SQL catalog execution or the frozen full native-equivalent acceptance.
 
+## Captured PostgreSQL enumeration transition
+
+The separately retained clean-room enumeration interruption backups contain
+both early data-processing cuts (two empty NG relations) and late commit cuts
+(one empty NG relation and three descriptor-generated rows in the other), on
+both exact profiles. Reuse the ordinary enumeration schema definition and the
+first planner's typed initial-record group. Recovery admits no non-enumeration
+generated records after this increment. Pending populated rows require the
+complete prospective name/SI proof and an exact full typed multiset under the
+original held table and catalog locks; an early or partial record set cannot
+authorize a populated rollback. The independently measured 8.5.1 populated
+reference storage differs from the otherwise identical empty witness only in
+the storage discriminator. Bind that variation to the proved populated
+ordinary Enum model, profile and column identity; preserve every other
+catalog property and compare the entire typed record multiset before dropping
+anything. The same projected and raw preimages continue into own apply.
+
 ## Historical prerequisites for the broader scope
 
 The base `e205825527fbbe22e74d1a92a1b53fe5d7938e05` deliberately lacks

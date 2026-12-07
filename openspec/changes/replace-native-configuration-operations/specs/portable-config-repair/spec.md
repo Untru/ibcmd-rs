@@ -45,7 +45,15 @@ refuse before any write.
 - **THEN** a single held transaction SHALL remove only the independently proven pending relations and reset the idle schema markers, retaining every other physical row and relation
 - **AND** own first apply SHALL prove the retained stage and core under the same publication locks before resuming, and repair after completion SHALL be a no-op.
 
+#### Scenario: Captured first PostgreSQL enumeration preparation
+
+- **GIVEN** the same exact first-generation proof and a planned ordinary Enumeration relation with descriptor-derived generated records
+- **WHEN** recovery encounters the measured early empty relation, or the late relation containing its complete exact generated record multiset and verified prospective DBNames/SI
+- **THEN** repair SHALL discard only the verified pending generation and preserve the complete stage for resumption
+- **AND** an unexpected row, incomplete generated set, unsupported seed cohort, unmeasured column or catalog property SHALL refuse before the persistent generation is changed.
+- **AND** only the measured populated 8.5.1 Enumeration reference-storage variation SHALL be admitted.
+
 Settled SQL no-op support SHALL certify the held complete core storage and
 transaction completion. The bounded PostgreSQL first-publication extension
-does not claim interrupted SQL Server recovery, populated native seed or
+does not claim interrupted SQL Server recovery, other populated seed cohorts,
 EDS handling, later File/SQL phases or full #884 acceptance.
