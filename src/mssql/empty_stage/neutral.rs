@@ -1,11 +1,12 @@
 //! A live full-tree import may retain the target's representation of the same
 //! root or business-process flowchart. Compilation itself still uses only XML.
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use super::{EmptyStage, EmptyStageRow, SqlExec, inflate_raw};
-use crate::mssql::{fetch_effective_candidates, quote_string};
+use crate::mssql::{ensure_online, quote_ident, quote_string};
 use crate::mssql_effective_row::alias_pattern;
+use crate::sql::SqlParam;
 
 fn counter(plain: &[u8]) -> Option<(&[u8], u32)> {
     let body = plain.strip_suffix(b"}")?;
@@ -46,8 +47,37 @@ fn retain_row(
     row: &mut EmptyStageRow,
     flowchart: bool,
 ) -> Result<bool> {
-    let mut candidates = fetch_effective_candidates(sql, database, &row.file_name)?;
-    let Some((name, size, blob)) = candidates.pop() else {
+    // This route always has the direct prepared SQL client. Read the row's
+    // actual attribute header, rather than inferring it from its payload.
+    ensure_online("run a query")?;
+    let client = sql
+        .client()
+        .context("neutral retention requires the prepared SQL client")?;
+    let query = format!(
+        "SELECT FileName, DataSize, BinaryData, Attributes FROM {}.dbo.Config \
+         WHERE PartNo = 0 AND (FileName = @P1 OR FileName LIKE @P2 ESCAPE N'\\')",
+        quote_ident(database),
+    );
+    let pattern = alias_pattern(&row.file_name);
+    let mut candidates = Vec::new();
+    client.read_rows(
+        &query,
+        &[SqlParam::Text(&row.file_name), SqlParam::Text(&pattern)],
+        &mut |mut result| {
+            ensure!(
+                result.result_set == 0 && result.values.len() == 4,
+                "invalid retained header projection"
+            );
+            candidates.push((
+                result.take_text(0)?,
+                result.i64(1)?,
+                result.take_binary(2)?,
+                result.i64(3)?,
+            ));
+            Ok(())
+        },
+    )?;
+    let Some((name, size, blob, attributes)) = candidates.pop() else {
         return Ok(false);
     };
     // An alias or multipart body needs its generation/assembly context.
@@ -72,6 +102,13 @@ fn retain_row(
     if !equivalent {
         return Ok(false);
     }
+    // The measured ordinary base-free header and its StageIdentity carry
+    // zero attributes and the exact canonical file name. Do not retain a
+    // byte-equivalent payload under an unsupported header or spelling.
+    ensure!(
+        name == row.file_name && attributes == 0,
+        "unsupported retained root or flowchart name/attributes: the prepared stage requires an exact name and zero attributes"
+    );
     row.blob = blob;
     row.plain = Some(active);
     Ok(true)
@@ -129,6 +166,9 @@ pub(super) fn guard_sql(names: &[String], stage: &str) -> String {
         LEFT JOIN {stage} s ON s.FileName = n.name COLLATE DATABASE_DEFAULT AND s.PartNo = 0
         LEFT JOIN dbo.Config c WITH (UPDLOCK,HOLDLOCK) ON c.FileName = n.name COLLATE DATABASE_DEFAULT AND c.PartNo = 0
         WHERE c.FileName IS NULL OR s.FileName IS NULL OR c.BinaryData IS NULL
+           OR c.Attributes IS NULL OR c.Attributes <> 0
+           OR DATALENGTH(c.FileName) <> DATALENGTH(s.FileName)
+           OR CONVERT(varbinary(max), c.FileName) <> CONVERT(varbinary(max), s.FileName)
            OR c.DataSize IS NULL OR c.DataSize <> s.DataSize
            OR DATALENGTH(c.BinaryData) <> s.DataSize OR c.BinaryData <> s.BinaryData
            OR EXISTS (SELECT 1 FROM dbo.Config a WITH (UPDLOCK,HOLDLOCK)
@@ -138,9 +178,165 @@ pub(super) fn guard_sql(names: &[String], stage: &str) -> String {
     )
 }
 
+/// Check every column of the borrowed rows before completing the inner
+/// staging transaction. The protected outer transaction additionally binds
+/// the whole prepared payload roster and the unchanged source snapshot.
+pub(super) fn postimage_sql(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let projection = |table: &str, alias: &str| {
+        format!(
+            "SELECT CONVERT(varbinary(max), {alias}.FileName), DATALENGTH({alias}.FileName), \
+        {alias}.PartNo, {alias}.Creation, {alias}.Modified, {alias}.Attributes, {alias}.DataSize, \
+        CONVERT(varbinary(max), {alias}.BinaryData), DATALENGTH({alias}.BinaryData) \
+        FROM dbo.{table} {alias} JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = {alias}.FileName \
+        WHERE {alias}.PartNo = 0"
+        )
+    };
+    let source = projection("Config", "c");
+    let staged = projection("ConfigSave", "s");
+    format!(
+        "IF EXISTS ({source} EXCEPT {staged}) OR EXISTS ({staged} EXCEPT {source}) \
+        THROW 55007, 'A retained root or flowchart header or payload changed in ConfigSave', 1;\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::{
+        Dbms, ScriptVariables, SqlClient, SqlLogin, SqlParam, SqlRow, SqlTarget, SqlValue,
+    };
+    use anyhow::bail;
+
+    struct RetentionProbe {
+        name: String,
+        attributes: SqlValue,
+        blob: Vec<u8>,
+    }
+
+    impl SqlClient for RetentionProbe {
+        fn dbms(&self) -> Dbms {
+            Dbms::SqlServer
+        }
+        fn max_connections(&self) -> usize {
+            1
+        }
+        fn run_script(&self, _: &str, _: ScriptVariables) -> Result<()> {
+            bail!("unexpected write")
+        }
+        fn execute(&self, _: &str, _: &[SqlParam<'_>]) -> Result<u64> {
+            bail!("unexpected write")
+        }
+        fn write_rows(&self, _: &str, _: &[&str], _: &[Vec<SqlParam<'_>>]) -> Result<u64> {
+            bail!("unexpected write")
+        }
+        fn query_json(&self, _: &str) -> Result<Option<String>> {
+            bail!("unexpected server JSON")
+        }
+        fn read_rows(
+            &self,
+            query: &str,
+            _: &[SqlParam<'_>],
+            each: &mut dyn FnMut(SqlRow) -> Result<()>,
+        ) -> Result<()> {
+            assert!(query.contains("SELECT FileName, DataSize, BinaryData"));
+            let mut values = vec![
+                SqlValue::Text(self.name.clone()),
+                SqlValue::Int(self.blob.len() as i64),
+                SqlValue::Binary(self.blob.clone()),
+            ];
+            if query.contains("Attributes") {
+                values.push(self.attributes.clone());
+            }
+            each(SqlRow {
+                result_set: 0,
+                values,
+            })
+        }
+    }
+
+    #[test]
+    fn retention_binds_exact_name_and_zero_attribute_header_to_prepared_receipt() -> Result<()> {
+        let blob = crate::module_blob::deflate_raw(b"native root")?;
+        for (name, attributes, admitted) in [
+            ("root", SqlValue::Int(0), true),
+            ("root", SqlValue::Int(1), false),
+            ("root", SqlValue::Null, false),
+            ("ROOT", SqlValue::Int(0), false),
+        ] {
+            let sql = SqlExec::with_client(
+                SqlTarget {
+                    server: "must-not-connect".into(),
+                    database: None,
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                },
+                Box::new(RetentionProbe {
+                    name: name.into(),
+                    attributes,
+                    blob: blob.clone(),
+                }),
+            );
+            let mut row = EmptyStageRow {
+                file_name: "root".into(),
+                family: "service".into(),
+                source: "Configuration.xml".into(),
+                blob: blob.clone(),
+                plain: None,
+            };
+            let retained = retain_row(&sql, "db", &mut row, false);
+            if admitted {
+                assert!(retained?);
+                let expected =
+                    crate::mssql::base_free_stage_identity(&[crate::mssql::BulkStageRow {
+                        file_name: &row.file_name,
+                        requires_config_row: false,
+                        blob: &row.blob,
+                    }])?;
+                let actual = ibcmd_config_apply::snapshot::StageIdentity::from_parts([(
+                    "root",
+                    0,
+                    0,
+                    blob.len() as u64,
+                    blob.as_slice(),
+                )])?;
+                assert_eq!(expected, actual);
+            } else {
+                assert!(
+                    retained.is_err(),
+                    "unsupported retained name/header was admitted: {name}"
+                );
+                assert_eq!(row.blob, blob);
+                assert!(row.plain.is_none());
+            }
+        }
+        let guard = guard_sql(&["root".into()], "#stage");
+        assert!(guard.contains("c.Attributes IS NULL") && guard.contains("c.Attributes <> 0"));
+        assert!(
+            guard.contains("CONVERT(varbinary(max), c.FileName)")
+                && guard.contains("DATALENGTH(c.FileName)")
+        );
+        let postimage = postimage_sql(&["root".into()]);
+        assert_eq!(postimage.matches(" EXCEPT ").count(), 2);
+        for field in [
+            "FileName",
+            "PartNo",
+            "Creation",
+            "Modified",
+            "Attributes",
+            "DataSize",
+            "BinaryData",
+        ] {
+            assert!(
+                postimage.contains(&format!("c.{field}"))
+                    && postimage.contains(&format!("s.{field}"))
+            );
+        }
+        assert!(postimage_sql(&[]).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn reuse_requires_a_complete_bounded_stream() {

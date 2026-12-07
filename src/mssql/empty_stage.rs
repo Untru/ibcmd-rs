@@ -1943,6 +1943,7 @@ fn base_free_bulk_stage_sql(
 ) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
     let guard = neutral::guard_sql(retained, &stage);
+    let retained_postimage = neutral::postimage_sql(retained);
     let retained_rows = if retained.is_empty() {
         ""
     } else {
@@ -1970,7 +1971,7 @@ fn base_free_bulk_stage_sql(
          FROM {stage} s{retained_rows};\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {staged_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after base-free staging', 1;\n\
-         COMMIT;\n\
+         {retained_postimage}COMMIT;\n\
          DROP TABLE {stage};\n",
         db = quote_ident(database),
     )
@@ -2291,6 +2292,7 @@ mod tests {
             "THROW 55192",
             "THROW 55006",
             "DELETE FROM dbo.ConfigSave",
+            "THROW 55007",
             "THROW 55193",
         ];
         let positions = expected.map(|statement| sql.find(statement).unwrap());
