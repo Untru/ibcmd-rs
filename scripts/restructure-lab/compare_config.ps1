@@ -39,6 +39,7 @@ if ($ExactSummary) {
 }
 $lines = @()
 $different = $false
+$totals = @()
 try {
     foreach ($pair in @(@($A, $B, 'only in A'), @($B, $A, 'only in B'))) {
         $left = '[' + $pair[0].Replace(']', ']]') + ']'
@@ -46,11 +47,21 @@ try {
         $tab = '[' + $Table.Replace(']', ']]') + ']'
         $diff = "SELECT $cols FROM $left.dbo.$tab EXCEPT SELECT $cols FROM $right.dbo.$tab"
         if ($ExactSummary) {
+            # EXCEPT discards duplicates: each physical key must be unique in
+            # both twins, using exact bytes and length rather than collation.
+            $key = 'CONVERT(varbinary(max), FileName), DATALENGTH(FileName), PartNo'
             $query = "IF DB_ID(@peer) IS NULL OR DB_ID(@peer) = DB_ID() THROW 50001, 'Expected distinct twins', 1;
+                      IF EXISTS (SELECT 1 FROM $left.dbo.$tab WHERE FileName IS NULL OR PartNo IS NULL)
+                         OR EXISTS (SELECT 1 FROM $right.dbo.$tab WHERE FileName IS NULL OR PartNo IS NULL)
+                         OR EXISTS (SELECT $key FROM $left.dbo.$tab GROUP BY $key HAVING COUNT_BIG(*) > 1)
+                         OR EXISTS (SELECT $key FROM $right.dbo.$tab GROUP BY $key HAVING COUNT_BIG(*) > 1)
+                         THROW 50001, 'Invalid or duplicate exact physical key', 1;
                       SELECT COUNT_BIG(*), (SELECT COUNT_BIG(*) FROM $left.dbo.$tab) FROM ($diff) d"
             $result = @(Invoke-Rows $pair[0] $query $pair[1])
+            if ($result.Count -ne 1 -or $result[0].Count -ne 2) { throw 'Incomplete comparison receipt' }
             $count, $total = $result[0]
-            if ($total -eq 0) { throw 'Empty table' }
+            if ($total -le 0 -or $count -lt 0 -or $count -gt $total) { throw 'Invalid comparison counts' }
+            $totals += $total
             $lines += "$($pair[2]): $count of $total rows"
             $different = $different -or $count -ne 0
         } else {
@@ -58,6 +69,10 @@ try {
             $lines += "== $($pair[2]) ($($rows.Count) rows)"
             foreach ($r in $rows) { $lines += "  $($r[0]) [$($r[1])]" }
         }
+    }
+    if ($ExactSummary) {
+        if ($totals.Count -ne 2) { throw 'Incomplete twin counts' }
+        $different = $different -or $totals[0] -ne $totals[1]
     }
     if ($Out) { $lines | Set-Content -LiteralPath $Out -Encoding UTF8 }
 } catch {
