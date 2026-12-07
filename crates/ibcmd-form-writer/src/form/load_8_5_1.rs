@@ -2243,11 +2243,14 @@ pub fn compile_native_form_body_8_5_1(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
-    let (xml20, facts) = down_convert_xml_2_21_form(xml, source, items_root)?;
-    let body =
-        crate::compile_native_form_body_8_3(xml20.as_bytes(), module_text, source, items_root)?;
-    up_convert_form_body_8_5_1(&body, &facts)
+    compile_xml_2_21_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        FormLayout::V8_5_1,
+        Default::default(),
+    )
 }
 
 /// A 2.21 Form.xml stored in the 8.3.27 layout: its 8.3.27 reading through
@@ -2260,9 +2263,39 @@ pub fn compile_xml_2_21_form_body_in_layout_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_xml_2_21_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        FormLayout::V8_3,
+        Default::default(),
+    )
+}
+
+pub(crate) fn compile_xml_2_21_form_body_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    layout: FormLayout,
+    mut defaults: crate::RootPatchDefaults,
+) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
-    let (xml20, _) = down_convert_xml_2_21_form_as(xml, source, items_root, FormLayout::V8_3)?;
-    crate::compile_native_form_body_8_3(xml20.as_bytes(), module_text, source, items_root)
+    let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
+    let body = crate::compile_native_form_body_8_3_inner(
+        xml20.as_bytes(),
+        module_text,
+        source,
+        items_root,
+        None,
+        defaults,
+    )?;
+    match layout {
+        FormLayout::V8_3 => Ok(body),
+        FormLayout::V8_5_1 => up_convert_form_body_8_5_1(&body, &facts),
+    }
 }
 
 #[cfg(test)]

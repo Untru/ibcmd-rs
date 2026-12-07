@@ -6557,6 +6557,15 @@ pub struct FormRootPropertyBagSchema {
 impl FormRootPropertyBagSchema {
     pub const COUNT_SLOT: usize = 18;
     pub const FIRST_ENTRY_SLOT: usize = 19;
+    /// Root revision 59 reads AutoFillCheck from the property bag.
+    pub const AUTO_FILL_CHECK_KEY: &'static str = "24";
+    pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
+    pub const REPORT_FORM_TYPE_KEY: &'static str = "7";
+    pub const REPORT_SOURCE_KEYS: [&'static str; 8] = ["5", "6", "7", "20", "21", "23", "27", "29"];
+    /// Report defaults and variant state that Form.xml does not express.
+    pub const REPORT_STORED_STATE_KEYS: [&'static str; 13] = [
+        "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "22",
+    ];
 
     pub fn from_raw_layout(count_field: Option<&str>, field_count: usize) -> Option<Self> {
         let entry_count = count_field?.trim().parse::<usize>().ok()?;

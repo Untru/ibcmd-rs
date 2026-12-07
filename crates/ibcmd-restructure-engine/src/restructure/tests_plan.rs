@@ -44,6 +44,22 @@ fn a_present_names_tables_cache_must_be_readable() {
 }
 
 #[test]
+fn plans_with_a_plain_names_tables_cache() {
+    let name = super::caches::plan::rows::NAMES_TABLES;
+    let cache = b"{0,{0}}";
+    let mut baseline = inputs(OLD_ROW, NEW_ROW);
+    baseline
+        .cache_rows
+        .push((name.to_owned(), deflate(cache).unwrap()));
+    let mut plain = inputs(OLD_ROW, NEW_ROW);
+    plain.cache_rows.push((name.to_owned(), cache.to_vec()));
+    let expected = plan(&baseline, &options()).unwrap();
+    let actual = plan(&plain, &options()).unwrap();
+    assert_eq!(actual.new_schema, expected.new_schema);
+    assert_eq!(actual.new_names_row, expected.new_names_row);
+}
+
+#[test]
 fn the_fixtures_are_where_the_tests_expect_them() {
     assert!(
         std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))

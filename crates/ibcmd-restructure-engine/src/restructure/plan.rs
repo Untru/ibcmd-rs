@@ -1189,8 +1189,12 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         .iter()
         .find(|(name, _)| name == cache_rows::NAMES_TABLES)
         .map(|(_, row)| {
-            let row = inflate(row).context("inflate the stored NamesTables cache")?;
-            NamesTables::parse(&row).context("parse the stored NamesTables cache")
+            inflate(row)
+                .context("inflate the stored NamesTables cache")
+                .and_then(|text| {
+                    NamesTables::parse(&text).context("parse the stored NamesTables cache")
+                })
+                .or_else(|error| NamesTables::parse(row).map_err(|_| error))
         })
         .transpose()?;
     let stored = Stored {

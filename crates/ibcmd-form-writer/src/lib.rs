@@ -3122,21 +3122,15 @@ fn format_native_table_record(
 /// and the twenty-four keys below rebuild from the source with **no misses**
 /// over every record that carries them.
 ///
-/// A report form is refused. Its bag holds eleven more keys -- the
-/// configuration's four default report forms, the default variant name, a
-/// whole composition-settings value and the name of the report the form was
-/// developed from -- and nothing in `Form.xml` decides any of them. The name
-/// alone disagrees with the main attribute in 26 of 207 forms, so it cannot
-/// be derived.
-///
-/// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
-/// and no property says which. They are omitted, which is what the majority
-/// of the corpus does and what the export reads back either way.
+/// A report's default forms, variant state and source report name come from
+/// the stored bag. A catalog's optional storage keys are recovered separately.
 #[derive(Default)]
-struct RootPatchDefaults {
+pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
+    native_8_5_layout: bool,
     empty_group_list: bool,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
+    report_values: Vec<(&'static str, String)>,
 }
 
 impl RootPatchDefaults {
@@ -3146,6 +3140,7 @@ impl RootPatchDefaults {
             empty_group_list: true,
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(_, value)| Some(value.to_owned())),
+            ..Self::default()
         }
     }
 
@@ -3160,10 +3155,15 @@ impl RootPatchDefaults {
         let discriminator = fields
             .first()
             .map(|range| body.layout[range.clone()].trim());
-        let group = FormRootItemReferenceSchema::from_raw_layout(
+        if FormRootItemReferenceSchema::from_raw_layout(
             discriminator,
             FormRootItemReferenceSchema::GROUP_LIST_KEY,
-        )?;
+        )
+        .is_none()
+            && !ibcmd_form_body::layout_8_5_1::has_valid_form_body_8_5_1_trailer(&body)
+        {
+            return None;
+        }
         let bag = FormRootPropertyBagSchema::from_raw_layout(
             at(FormRootPropertyBagSchema::COUNT_SLOT),
             fields.len(),
@@ -3177,18 +3177,40 @@ impl RootPatchDefaults {
                 return None;
             }
         }
+        let report_values = if values
+            .get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY)
+            .is_some_and(|value| is_form_property_bag_enum_value(value, FORM_REPORT_FORM_TYPE_UUID))
+        {
+            if values.keys().any(|key| {
+                !FormRootPropertyBagSchema::REPORT_SOURCE_KEYS.contains(key)
+                    && !FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS.contains(key)
+            }) {
+                return None;
+            }
+            FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+                .into_iter()
+                .filter_map(|key| values.get(key).map(|value| (key, (*value).to_owned())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
-            adopted_form: false,
-            empty_group_list: values.get(group.property_bag_key()) == Some(&EMPTY_GROUP_LIST),
+            empty_group_list: values.get(FormRootItemReferenceSchema::GROUP_LIST_KEY)
+                == Some(&EMPTY_GROUP_LIST),
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
+            report_values,
+            ..Self::default()
         })
     }
 }
 
 const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
-const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] =
-    [("24", "{\"B\",0}"), ("25", "{\"U\"}"), ("26", "{\"B\",1}")];
+const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
+    (FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY, "{\"B\",0}"),
+    ("25", "{\"U\"}"),
+    ("26", "{\"B\",1}"),
+];
 
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
@@ -3227,6 +3249,11 @@ fn native_root_property_bag(
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
+    anyhow::ensure!(
+        defaults.report_values.is_empty()
+            || main_attribute_class == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE,
+        "the stored report state would be lost after changing the form's main attribute class"
+    );
     match main_attribute_class {
         "cfg:DynamicList" => {
             if let Some(group) = properties.group_list.as_deref() {
@@ -3288,12 +3315,24 @@ fn native_root_property_bag(
                         .map(|(key, value)| (key, value.to_owned())),
                 );
             } else {
-                bag.extend(
-                    CATALOG_STORAGE_DEFAULTS
-                        .into_iter()
-                        .zip(defaults.catalog_storage_values)
-                        .filter_map(|((key, _), value)| value.map(|value| (key, value))),
-                );
+                for ((key, _), value) in CATALOG_STORAGE_DEFAULTS
+                    .into_iter()
+                    .zip(defaults.catalog_storage_values)
+                {
+                    if let Some(mut value) = value {
+                        if defaults.native_8_5_layout
+                            && key == FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY
+                            && let Some(explicit) = properties.auto_fill_check
+                        {
+                            anyhow::ensure!(
+                                is_form_property_bag_bool_value(&value),
+                                "stored AutoFillCheck is not a Boolean"
+                            );
+                            value = format!("{{\"B\",{}}}", u8::from(explicit));
+                        }
+                        bag.push((key, value));
+                    }
+                }
             }
         }
         "cfg:TaskObject"
@@ -3303,7 +3342,7 @@ fn native_root_property_bag(
         | "cfg:ChartOfCalculationTypesObject" => {
             bag.push(("24", "{\"B\",0}".to_string()));
         }
-        // A report form's bag carries eleven keys nothing in Form.xml decides
+        // A report form's bag carries stored keys nothing in Form.xml decides
         // -- the default forms, the variant name, a settings value, the
         // report's name -- and the export reads none of them back. The eight
         // it does read are written from the root's own elements:
@@ -3392,6 +3431,14 @@ fn native_root_property_bag(
                 &[("Auto", "0")],
             )? {
                 bag.push(("29", value));
+            }
+            if !defaults.report_values.is_empty() {
+                anyhow::ensure!(
+                    properties.report_form_type.is_some(),
+                    "the source does not identify the type of the stored report form"
+                );
+                bag.extend(defaults.report_values);
+                bag.sort_by_key(|(key, _)| key.parse::<u8>().expect("numeric root bag key"));
             }
         }
         // Both forms of both corpora whose main attribute is a settings
@@ -24919,22 +24966,20 @@ fn compile_native_form_body_ordinary_with_defaults(
     // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
     // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
     // for a configuration kept in an 8.3 compatibility mode.
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml)
-        && XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return crate::form::load_8_5_1::compile_xml_2_21_form_body_in_layout_8_3(
-            form_xml,
-            module_text,
-            source,
-            items_root,
-        );
-    }
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        return crate::form::load_8_5_1::compile_native_form_body_8_5_1(
+        use ibcmd_form_body::FormLayout;
+        let layout = if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) {
+            FormLayout::V8_3
+        } else {
+            FormLayout::V8_5_1
+        };
+        return crate::form::load_8_5_1::compile_xml_2_21_form_body_with_defaults(
             form_xml,
             module_text,
             source,
             items_root,
+            layout,
+            defaults,
         );
     }
     compile_native_form_body_8_3_inner(form_xml, module_text, source, items_root, None, defaults)
@@ -24965,7 +25010,7 @@ pub fn pack_native_form_body_blob_for_patch(
     }
     let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
     let defaults = match base {
-        Some(base) if !xml_2_21 => {
+        Some(base) => {
             RootPatchDefaults::from_base(base).context("cannot read stored Form root defaults")?
         }
         _ => RootPatchDefaults::default(),
@@ -26435,20 +26480,141 @@ mod tests {
 
     #[test]
     fn refuses_an_unreadable_existing_form_instead_of_using_defaults() {
-        let xml = format!("{FORM_XML_HEAD}</Form>");
-        let error = super::pack_native_form_body_blob_for_patch(
-            xml.as_bytes(),
-            None,
-            None,
-            None,
-            Some(b"not a stored form"),
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot read stored Form root defaults")
+        for dialect in ["2.20", "2.21"] {
+            let xml = format!("{}</Form>", FORM_XML_HEAD.replace("2.20", dialect));
+            let error = super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(b"not a stored form"),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot read stored Form root defaults")
+            );
+        }
+    }
+
+    #[test]
+    fn two_twenty_one_keeps_defaults_in_both_storage_layouts() -> anyhow::Result<()> {
+        use super::{
+            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
+        };
+        use ibcmd_form_body::FormLayout;
+
+        let head = FORM_XML_HEAD.replace("2.20", "2.21");
+        let xml = format!(
+            "{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
+        let patched = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
+        let compile = |xml: &str, layout, defaults| {
+            compile_xml_2_21_form_body_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                layout,
+                defaults,
+            )
+        };
+        let values = |body: &str| {
+            Ok::<_, anyhow::Error>(
+                RootPatchDefaults::from_base(&super::deflate_raw(body.as_bytes())?)
+                    .unwrap()
+                    .catalog_storage_values,
+            )
+        };
+        for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
+            let ordinary = compile(&xml, layout, RootPatchDefaults::default())?;
+            assert_eq!(values(&ordinary)?, [None, None, None]);
+            let adopted = compile(&xml, layout, RootPatchDefaults::for_adopted_form())?;
+            assert_eq!(
+                values(&adopted)?,
+                super::CATALOG_STORAGE_DEFAULTS.map(|(_, value)| Some(value.to_owned()))
+            );
+            let only_auto_fill = [Some("{\"B\",1}".to_owned()), None, None];
+            let base = compile(
+                &xml,
+                layout,
+                RootPatchDefaults {
+                    catalog_storage_values: only_auto_fill.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let base = super::deflate_raw(base.as_bytes())?;
+            let recompile =
+                |xml| compile(xml, layout, RootPatchDefaults::from_base(&base).unwrap());
+            assert_eq!(values(&recompile(&xml)?)?, only_auto_fill);
+            let expected = if layout == FormLayout::V8_5_1 {
+                "{\"B\",0}"
+            } else {
+                "{\"B\",1}"
+            };
+            assert_eq!(
+                values(&recompile(&patched)?)?,
+                [Some(expected.to_owned()), None, None]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_patch_keeps_stored_state_beside_changed_xml_properties() -> anyhow::Result<()> {
+        use super::RootPatchDefaults;
+
+        let stored_values = vec![
+            ("8", r#"{"S","urn:form:example"}"#.to_owned()),
+            ("12", r#"{"S","DifferentReport"}"#.to_owned()),
+            ("18", r#"{"S","SavedVariant"}"#.to_owned()),
+        ];
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let xml = format!(
+                "{head}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+                 <ReportResultViewMode>Auto</ReportResultViewMode>\
+                 <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                RootPatchDefaults {
+                    report_values: stored_values.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let source = xml.replace(
+                "<AutoShowState>Auto</AutoShowState>",
+                "<AutoShowState>DontShow</AutoShowState>",
+            );
+            let packed = super::pack_native_form_body_blob_for_patch(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&super::deflate_raw(body.as_bytes())?),
+            )?;
+            let result = super::parse_form_body_blob(&packed.blob)?;
+            let layout = &result.layout;
+            let fields = super::scan_braced_fields(layout, 0)?;
+            let range = super::form_root_property_bag_value_range(layout, &fields, "21").unwrap();
+            assert_eq!(
+                layout[range].trim(),
+                r##"{"#",f26c3706-a6ca-45cb-869a-e6ad38cd5f78,1}"##
+            );
+            assert_eq!(
+                RootPatchDefaults::from_base(&packed.blob)
+                    .unwrap()
+                    .report_values,
+                stored_values
+            );
+        }
+        Ok(())
     }
 
     #[test]

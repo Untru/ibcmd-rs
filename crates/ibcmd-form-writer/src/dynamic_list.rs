@@ -1102,14 +1102,14 @@ fn manual_query_fields(children: &XmlChildren) -> Option<BTreeSet<String>> {
             .iter()
             .filter(|(reference, _)| reference.as_deref() == Some(main_table.as_str()));
         let (_, source_alias) = sources.next()?;
-        let source_alias = source_alias.as_deref()?;
+        let source_alias = source_alias.as_deref()?.to_lowercase();
         if sources.next().is_some() {
             return None;
         }
         let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
         let mut projects_deletion_mark = false;
         for (alias, name, result) in query.plain_path_occurrences() {
-            if !alias.eq_ignore_ascii_case(source_alias) {
+            if alias.to_lowercase() != source_alias {
                 continue;
             }
             let Some((_, canonical)) = pairs.iter().find(|(local, canonical)| {
@@ -1718,6 +1718,25 @@ fn format_settings_bag(pairs: Vec<(String, String)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_mark_projection_matches_cyrillic_aliases_across_case() {
+        let query = "SELECT л.ПометкаУдаления AS Flag FROM Catalog.Sample AS Л";
+        let children = [
+            (
+                "MainTable".to_owned(),
+                "<MainTable>Catalog.Sample</MainTable>".to_owned(),
+            ),
+            (
+                "QueryText".to_owned(),
+                format!("<QueryText>{query}</QueryText>"),
+            ),
+        ];
+        assert_eq!(
+            manual_query_fields(&children).unwrap(),
+            BTreeSet::from(["Flag".to_owned()])
+        );
+    }
 
     #[test]
     fn empty_server_state_matches_native_storage() -> Result<()> {
