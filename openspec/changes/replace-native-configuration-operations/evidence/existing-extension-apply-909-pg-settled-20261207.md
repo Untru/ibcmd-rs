@@ -111,3 +111,35 @@ transition was found in the audited registry, property or bundle-stage
 history. The prepared route continues to refuse without modification.
 No native executable, database, registry seed, external runtime or security
 change was used by this increment.
+
+## Preconnection refusal follow-up
+
+The named PostgreSQL route must retain the main route's refusal of a session
+termination message (even with `--session-terminate=disable`) and a file
+recovery backup. An independent review found that the early branch bypassed
+both checks. The shared option guard now runs before dispatch and also before
+accessing the actual resolved PostgreSQL extension backend.
+
+RED on the initial candidate, with the new test only:
+
+```text
+cargo test --locked -p ibcmd-rs --lib postgres_apply_refuses_unsupported_session_message_and_backup_before_connecting --no-default-features -- --nocapture
+```
+
+0/1, `opened database for named=true --session-terminate-message=x`.
+The old route reached the synthetic wire and failed on an unrelated held
+Version mismatch, not the unsupported option. After the fix, both main
+and named commands refuse both options with the original diagnostic and no
+connection. The wire harness also records an accepted connection even if it
+issued no SQL. The complete targeted command above passed 16/16 (including
+the new four-coordinate option regression).
+
+Each run used an independently checked absent owned scratch directory;
+both were empty on completion and removed immediately. No database or SQL
+backup was created. The dedicated build cache was retained solely for the
+immediate second run, then 2,500 files (1,527,288,245 bytes) were removed
+with `cargo clean --target-dir`; no reparse point or process used the
+target, and absence was verified. F-disk free space was 259,454,955,520
+bytes before the RED build, 257,843,388,416 bytes after RED, 257,843,212,288
+bytes before final cache cleanup, and 259,303,272,448 bytes afterwards
+(other agents were running concurrently).

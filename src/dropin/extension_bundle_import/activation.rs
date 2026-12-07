@@ -130,6 +130,7 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
     }
     if let Some(target) = config.postgres()? {
         require_direct_postgres(common)?;
+        super::super::postgres_apply::require_supported_options(request)?;
         return super::postgres::apply_existing(&target, name, version);
     }
     crate::infobase::ensure_mssql(&config.dbms)?;

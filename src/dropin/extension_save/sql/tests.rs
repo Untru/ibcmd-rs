@@ -640,6 +640,11 @@ fn with_pg_wire_wait<T>(
             message(&mut stream, b'C', format!("{tag}\0").as_bytes());
             message(&mut stream, b'Z', if tx { b"T" } else { b"I" });
         }
+        if log.is_empty() {
+            // An accepted connection that issued no SQL is not a
+            // preconnection refusal.
+            log.push("CONNECTED WITHOUT SQL".to_owned());
+        }
         log
     });
     let result = read(&target);
@@ -849,6 +854,57 @@ fn postgres_named_apply_refuses_unmeasured_or_managed_requests_before_connecting
         );
         assert_ne!(code, 0, "accepted {platform} {option}");
         assert!(log.is_empty(), "opened database for {platform} {option}");
+    }
+}
+
+#[test]
+fn postgres_apply_refuses_unsupported_session_message_and_backup_before_connecting() {
+    for named in [true, false] {
+        for (option, diagnostic) in [
+            (
+                "--session-terminate-message=x",
+                "завершение чужих сеансов не поддерживается",
+            ),
+            ("--recovery-backup=file", "PostgreSQL --recovery-backup"),
+        ] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-ordinary-apply-options");
+            let settings = scratch.join("settings.json");
+            let report = scratch.join("report.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let (code, log) = with_pg_wire_wait(
+                named_export_fixture(80327, Fault::None),
+                std::time::Duration::from_secs(60),
+                |target| {
+                    let mut args = vec![
+                        "config".into(),
+                        "apply".into(),
+                        "--dbms=PostgreSQL".into(),
+                        format!("--db-server={}:{}", target.host, target.port),
+                        "--db-name=synthetic_cfe".into(),
+                        "--platform=8.3.27.2214".into(),
+                        format!("--settings={}", settings.display()),
+                        format!("--report={}", report.display()),
+                        "--session-terminate=disable".into(),
+                        option.to_owned(),
+                    ];
+                    if named {
+                        args.push("--extension=E".into());
+                    }
+                    crate::dropin::run_infobase(
+                        &args
+                            .into_iter()
+                            .map(std::ffi::OsString::from)
+                            .collect::<Vec<_>>(),
+                    )
+                },
+            );
+            assert_ne!(code, 0, "accepted named={named} {option}");
+            assert!(log.is_empty(), "opened database for named={named} {option}");
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(value["ok"], false);
+            assert!(value["error"].as_str().unwrap().contains(diagnostic));
+        }
     }
 }
 
