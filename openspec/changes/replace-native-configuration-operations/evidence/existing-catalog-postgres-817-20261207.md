@@ -247,3 +247,20 @@ the 3938-file, 2828844782 B owned target were deleted and verified absent
 free 32097927168 / 270630526976 / 253789405184 became
 32097976320 / 270630526976 / 256330035200. No own cargo/rustc processes
 were active; no reparse descendants existed in either target or fixture copy.
+
+## Integrated legacy selected-import protocol regression
+
+The initial combined #918 gate at `ab42dfaa1` passed 46/47 steps.
+The two failures in root integration were the existing
+`own_portable_import_files_stages_only_existing_module_on_both_profiles`
+and `own_selected_scalar_templates_stage_and_apply_on_both_profiles`.
+Both used the same detached PostgreSQL test responder, which expected
+`public."name"` in the bound definition query. The now shared typed
+`RelationName::public(...).quoted()` correctly uses `"public"."name"`.
+Only the test responder's expected parameter spelling changed; its exact
+binding/order check, production implementation and previous assertions
+remain unchanged. Independent review confirmed the exact mismatch.
+
+The two focused tests then passed 2/2 (9.80s) using the integrated binary.
+The owned test scratch was empty and removed. The shared owned build target
+was retained solely for the immediate exact full-gate recheck.
