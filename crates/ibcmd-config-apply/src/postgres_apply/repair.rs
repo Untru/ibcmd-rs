@@ -372,6 +372,19 @@ fn prepare(
     }
     ensure!(!models.is_empty(), "empty PostgreSQL pending declaration");
     let late = names(raw, PENDING_NAMES)?.is_some();
+    if late {
+        // The exact prospective book/SI marks the measured completed
+        // creation phase. Every planned Enum group must still be declared,
+        // including an intentionally empty Enum; an absent model cannot
+        // stand in for its required records.
+        for group in plan.initial_rows() {
+            let pending_name = format!("{}ng", group.table().to_ascii_lowercase());
+            ensure!(
+                seeds.get(&pending_name) == Some(group),
+                "late PostgreSQL generation is missing a planned seed relation"
+            );
+        }
+    }
     Ok(Prepared {
         idle,
         models,
@@ -627,17 +640,20 @@ fn verify_pending(
     for (name, model) in &prepared.models {
         crate::cancel::check()?;
         let populated = physical::row_count(connection, name)? != 0;
-        if populated {
-            ensure!(
-                prepared.late,
-                "early PostgreSQL generation contains pending records"
-            );
-            let group = prepared
-                .seeds
-                .get(name)
-                .context("unrepresented PostgreSQL pending data")?;
+        if prepared.late
+            && let Some(group) = prepared.seeds.get(name)
+        {
             physical::verify_pending_seed(connection, model, renderer, group)?;
         } else {
+            ensure!(
+                !populated,
+                "{}",
+                if prepared.late {
+                    "unrepresented PostgreSQL pending data"
+                } else {
+                    "early PostgreSQL generation contains pending records"
+                }
+            );
             physical::verify_pending_empty(connection, model, renderer)?;
         }
         for object in require_disposable(connection, name)? {
@@ -1037,9 +1053,37 @@ mod tests {
                 record.attributes = 0;
                 late.params.push(record);
             }
-            let late = prepare(&late, &options, &clock).unwrap();
-            assert!(late.late);
-            assert_eq!(late.seeds, prepared.seeds);
+            let late_prepared = prepare(&late, &options, &clock).unwrap();
+            assert!(late_prepared.late);
+            assert_eq!(late_prepared.seeds, prepared.seeds);
+
+            let seeded_table = late_prepared
+                .seeds
+                .values()
+                .find(|group| !group.rows().is_empty())
+                .unwrap()
+                .table();
+            let declared =
+                DbSchema::parse_strict(&late.schema_storage[0].new_generation_created).unwrap();
+            let retained = (0..declared.len())
+                .filter(|&position| {
+                    physical_tables(&declared.view(position).unwrap())
+                        .unwrap()
+                        .iter()
+                        .all(|model| model.name != seeded_table)
+                })
+                .map(|position| declared.tables()[position].clone())
+                .collect::<Vec<_>>();
+            assert!(!retained.is_empty() && retained.len() < declared.len());
+            late.schema_storage[0].new_generation_created =
+                DbSchema::from_tables(retained).to_text();
+            let missing = prepare(&late, &options, &clock)
+                .err()
+                .expect("late missing seeded declaration must refuse");
+            assert!(
+                format!("{missing:#}")
+                    .contains("late PostgreSQL generation is missing a planned seed relation")
+            );
 
             let (raw, options, clock) = interrupted_from(
                 constant_stage_profile(profile == BootstrapProfile::Platform85),

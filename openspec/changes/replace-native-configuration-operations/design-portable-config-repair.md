@@ -95,10 +95,12 @@ both early data-processing cuts (two empty NG relations) and late commit cuts
 (one empty NG relation and three descriptor-generated rows in the other), on
 both exact profiles. Reuse the ordinary enumeration schema definition and the
 first planner's typed initial-record group. Recovery admits no non-enumeration
-generated records after this increment. Pending populated rows require the
-complete prospective name/SI proof and an exact full typed multiset under the
-original held table and catalog locks; an early or partial record set cannot
-authorize a populated rollback. The independently measured 8.5.1 populated
+generated records after this increment. The late prospective name/SI proof
+requires every planned Enum group to be declared and its exact full typed
+multiset under the original held table and catalog locks, even when the
+observed relation is empty. The early phase admits only empty pending tables;
+a partially or wholly missing generated set cannot substitute for the
+measured late state. The independently measured 8.5.1 populated
 reference storage differs from the otherwise identical empty witness only in
 the storage discriminator. Bind that variation to the proved populated
 ordinary Enum model, profile and column identity; preserve every other

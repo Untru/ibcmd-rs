@@ -50,7 +50,7 @@ refuse before any write.
 - **GIVEN** the same exact first-generation proof and a planned ordinary Enumeration relation with descriptor-derived generated records
 - **WHEN** recovery encounters the measured early empty relation, or the late relation containing its complete exact generated record multiset and verified prospective DBNames/SI
 - **THEN** repair SHALL discard only the verified pending generation and preserve the complete stage for resumption
-- **AND** an unexpected row, incomplete generated set, unsupported seed cohort, unmeasured column or catalog property SHALL refuse before the persistent generation is changed.
+- **AND** an unexpected row, partially or wholly missing generated set, absent planned seed relation, unsupported seed cohort, unmeasured column or catalog property SHALL refuse before the persistent generation is changed.
 - **AND** only the measured populated 8.5.1 Enumeration reference-storage variation SHALL be admitted.
 
 Settled SQL no-op support SHALL certify the held complete core storage and

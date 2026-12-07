@@ -204,11 +204,18 @@ fn first_repair_refuses_changed_captured_enums() -> Result<()> {
     captured_enum_control(EnumControl::Changed)
 }
 
+#[test]
+#[ignore = "requires a restored populated clean-room Enum first-interruption PostgreSQL capture on loopback"]
+fn first_repair_refuses_all_missing_captured_enums() -> Result<()> {
+    captured_enum_control(EnumControl::Missing)
+}
+
 #[derive(PartialEq, Eq)]
 enum EnumControl {
     Recover,
     Partial,
     Changed,
+    Missing,
 }
 
 fn captured_enum_control(control: EnumControl) -> Result<()> {
@@ -306,14 +313,19 @@ fn captured_enum_control(control: EnumControl) -> Result<()> {
             // The clone is proof-owned; change only its ordinary generated
             // Enum record. The independent original and restored template
             // remain untouched by this single negative-test mutation.
-            let mutation = match control {
-                EnumControl::Partial => "DELETE FROM public._enum54ng WHERE _enumorder=2",
-                EnumControl::Changed => {
-                    "UPDATE public._enum54ng SET _enumorder=3 WHERE _enumorder=2"
-                }
+            let (mutation, count) = match control {
+                EnumControl::Partial => ("DELETE FROM public._enum54ng WHERE _enumorder=2", 1),
+                EnumControl::Changed => (
+                    "UPDATE public._enum54ng SET _enumorder=3 WHERE _enumorder=2",
+                    1,
+                ),
+                EnumControl::Missing => (
+                    "DELETE FROM public._enum54ng WHERE _enumorder IN (0,1,2)",
+                    3,
+                ),
                 EnumControl::Recover => unreachable!(),
             };
-            ensure!(client.execute(mutation, &[])? == 1);
+            ensure!(client.execute(mutation, &[])? == count);
             let changed = read_values(true)?;
             ensure!(changed != pending_values);
             let refusal = config_repair::postgres_with_profile(&client, Some(profile))

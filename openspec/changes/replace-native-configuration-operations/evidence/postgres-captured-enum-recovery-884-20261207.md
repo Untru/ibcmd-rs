@@ -149,6 +149,60 @@ verified against Git pin `e059932b527bc6e7e3f33916a30c225039076588` and
 removed immediately: 10 files (31,195 B), 12 files (33,684 B), 4 files
 (18,454 B). All corresponding temporary roots were absent after cleanup.
 
+## Independent review corrections
+
+Review of `90d923893bbd31e094e6582b723622999e494a28` found two completeness
+gaps in the newly admitted late cohort. A live late 27 negative control with
+all three expected records missing returned a successful rollback rather
+than refusal (RED, exit 101 from the test assertion). A typed synthetic
+late-schema control omitting the nonempty Enum relation likewise reached the
+new `late missing seeded declaration must refuse` assertion (RED, exit 101).
+The exact prospective book/SI now requires every planned initial Enum group
+in the pending declaration, and every late group is checked for its exact
+multiset independent of the actual count. Early generations still require
+empty pending relations.
+
+The final test executable SHA-256
+`711f68946e73f0d483c7a771942227a4d50c46be797736a71542d006bd858729`
+was run with empty `PATH`. The complete four-cell recovery matrix passed
+again. The late capture on each profile additionally passed all three
+negative controls (changed order, one missing value, all missing values),
+preserving both pending tables, every retained service row and the actual
+pending rows as they were at refusal. Results: **10/10** real controls
+(four positive and six negative), **6/6** targeted repair unit/protocol
+tests, including the independently omitted late declaration refusal on
+both profiles. OpenSpec strict validation, unchanged physical policy,
+format and `cargo clippy --locked --offline -p ibcmd-config-apply
+--all-targets -- -D warnings` all passed on the review correction.
+
+All additional owned template and clone identities were checked absent
+after each cycle. The templates were approximately 10 MB each; the exact
+admission size and clone cleanup receipts follow.
+
+| Template suffix after `ibcmd_884_parallel_review_` | Clone suffix(es) after `ibcmd_884_` | Template bytes |
+|---|---|---:|
+| `red_83` | `b25285efab8a4901b90bca1a485de1c8` (RED; size not recovered after panic cleanup) | 10,835,647 |
+| `green_83` | `6724050b5e30433684fc2a41c45abf5f`, `8c4b885eaac0447e886fb6c56cc539af`, `d377d53ba65a4066a92404e53ea979de` (each 10,835,647 B); `d85a3e19284b462fb8a8d5afdfca90fc` (10,892,991 B) | 10,835,647 |
+| `green_85` | `589b260ea66148ce85f6bf34ccdc365b`, `814fa5be0df74b02a3c3e319c30496f2`, `3d679513aba94e58ac235aa2dedf1800` (each 10,835,647 B); `66aeaa3f9f6d45a181028f2870830111` (10,892,991 B) | 10,835,647 |
+| `data_83` | `a1fc7fb3dec045d2b33028ae04ff6563` (10,892,991 B) | 10,811,071 |
+| `data_85` | `fc4c9fe294744e62889f89a6f7bd112c` (10,892,991 B) | 10,650,127 |
+
+Every test scratch was checked empty after its Drop guard then removed.
+Two temporary copies of 12 pinned descriptors (33,684 B per cycle) were
+removed after the RED and GREEN unit cycles, each with absence checked.
+The first worktree/target were already retired before the independent
+review's correction: 106,767,411 B and 1,185,923,798 B respectively;
+both exact paths were absent (including the earlier empty compile root).
+Free bytes C/E/F across the additional live cycles:
+
+| Cycle | Before | After cleanup |
+|---|---|---|
+| 27 all missing RED | 20,142,092,288 / 270,763,102,208 / 259,468,148,736 | 20,137,697,280 / 270,762,512,384 / 259,366,723,584 |
+| 27 late 4 controls | 20,080,324,608 / 270,762,393,600 / 257,843,286,016 | 20,078,432,256 / 270,793,588,736 / 257,843,212,288 |
+| 85 late 4 controls | 20,075,483,136 / 270,793,588,736 / 259,303,272,448 | 20,077,645,824 / 270,490,644,480 / 259,185,999,872 |
+| 27 early | 20,087,443,456 / 270,491,422,720 / 259,198,054,400 | 20,072,087,552 / 270,507,675,648 / 259,122,425,856 |
+| 85 early | 20,083,720,192 / 270,507,675,648 / 259,106,799,616 | 20,080,893,952 / 270,523,928,576 / 259,049,254,912 |
+
 ## Scope remaining
 
 The four genuine captured Enum cycles extend the previously accepted empty
