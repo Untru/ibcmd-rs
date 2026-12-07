@@ -23,6 +23,9 @@ use crate::brace_list;
 
 /// DBNames kind and logical-schema prefix for an allocated attribute field.
 pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+/// Allocated own tabular-section line number (distinct from an unnumbered
+/// standard register line number).
+pub const LINE_NUMBER_FIELD_KIND: &str = "LineNo";
 
 /// Read the whole physical attribute number before any storage suffix. This
 /// is used to refuse a proposed DBNames allocation occupied in real storage.
@@ -40,6 +43,14 @@ pub struct NameEntry {
     pub uuid: String,
     pub kind: String,
     pub number: u64,
+}
+
+impl NameEntry {
+    /// These allocated field roles cannot designate physical table owners.
+    pub fn is_field_role(&self) -> bool {
+        self.kind.eq_ignore_ascii_case(ATTRIBUTE_FIELD_KIND)
+            || self.kind.eq_ignore_ascii_case(LINE_NUMBER_FIELD_KIND)
+    }
 }
 
 /// A parsed `DBNames` (main or an extension's).

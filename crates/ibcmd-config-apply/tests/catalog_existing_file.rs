@@ -649,6 +649,116 @@ fn existing_catalog_refuses_wrong_declared_ledger_role() {
     );
 }
 
+fn field_role_as_declared_relation(role: &str) {
+    use ibcmd_restructure::schema::{DbSchema, enumeration_entry, physical_tables};
+    let profile = BootstrapProfile::Platform83;
+    let scratch = fixture();
+    stage(&scratch.0, profile, false);
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut ledger = names(&mut db);
+    ledger.max += 1;
+    let number = ledger.max;
+    ledger.entries.push(ibcmd_restructure::names::NameEntry {
+        uuid: Uuid::from_u128(0x817004).to_string(),
+        kind: role.into(),
+        number,
+    });
+    let mut params = db.config_rows("PARAMS").unwrap();
+    let row = params
+        .iter_mut()
+        .find(|r| r.file_name == "DBNames")
+        .unwrap();
+    row.binary = ledger.to_row().unwrap();
+    row.data_size = row.binary.len() as u64;
+    // A synthetic ordinary table declaration with internally matching
+    // columns/number but a non-table allocation role is inconsistent.
+    let mut published = db.rows("DBSCHEMA").unwrap();
+    let Cell::Binary(old) = &published[0][0] else {
+        panic!("unexpected schema row")
+    };
+    let mut entries = DbSchema::parse_strict(old).unwrap().tables().to_vec();
+    let example = DbSchema::from_tables(vec![enumeration_entry(number)]);
+    let invalid = String::from_utf8(example.to_text())
+        .unwrap()
+        .replace(&format!("Enum{number}"), &format!("{role}{number}"));
+    let invalid = DbSchema::parse_strict(invalid.as_bytes()).unwrap();
+    let projected = physical_tables(&invalid.view(0).unwrap()).unwrap();
+    let definition = ibcmd_filedb::TableDefinition {
+        name: projected[0].name.to_ascii_uppercase(),
+        fields: projected[0]
+            .columns
+            .iter()
+            .map(|c| {
+                let (kind, length) = match c.sql_type {
+                    ibcmd_restructure::schema::SqlType::Reference => (FieldKind::Binary, 16),
+                    ibcmd_restructure::schema::SqlType::Numeric(10, 0) => (FieldKind::Numeric, 10),
+                    _ => panic!("unexpected synthetic column {:?}", c.sql_type),
+                };
+                ibcmd_filedb::Field {
+                    name: c.name.to_ascii_uppercase(),
+                    kind,
+                    length,
+                    nullable: false,
+                    precision: 0,
+                    case_insensitive: false,
+                }
+            })
+            .collect(),
+        indexes: vec![],
+    };
+    entries.extend(invalid.tables().iter().cloned());
+    let new = DbSchema::from_tables(entries).to_text();
+    published[0][0] = Cell::Binary(new.clone());
+    let mut storage = db.rows("SCHEMASTORAGE").unwrap();
+    let current = db
+        .table("SCHEMASTORAGE")
+        .unwrap()
+        .fields
+        .iter()
+        .position(|f| f.name == "CURRENTSCHEMA")
+        .unwrap();
+    storage[0][current] = Cell::Binary(new);
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "PARAMS",
+                rows: &params,
+            },
+            Mutation::Rows {
+                table: "DBSCHEMA",
+                rows: &published,
+            },
+            Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &storage,
+            },
+            Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            },
+        ])
+        .unwrap();
+    stage(&scratch.0, profile, true);
+    assert_refusal(
+        &scratch.0,
+        profile,
+        "DBSchema relation uses a field allocation role",
+    );
+}
+
+#[test]
+fn existing_catalog_refuses_attribute_role_as_declared_relation() {
+    field_role_as_declared_relation("Fld");
+}
+
+#[test]
+fn existing_catalog_refuses_line_number_role_as_declared_relation() {
+    field_role_as_declared_relation("LineNo");
+}
+
 #[test]
 fn existing_catalog_plan_binds_complete_service_postimage_and_physical_source() {
     use ibcmd_config_apply::{portable::plan_change, snapshot::StoredTimestamp};

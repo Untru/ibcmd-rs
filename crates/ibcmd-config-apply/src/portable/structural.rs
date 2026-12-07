@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    names::{ATTRIBUTE_FIELD_KIND, DbNames, NameEntry},
+    names::{ATTRIBUTE_FIELD_KIND, DbNames, LINE_NUMBER_FIELD_KIND, NameEntry},
     schema::{DbSchema, SqlType, TableView, sql_type},
     service_cache::{
         CACHE_ORDER, DB_NAMES, DB_NAMES_EXTENSION_PREFIX, DB_NAMES_EXTENSION_VERSION_PREFIX,
@@ -104,6 +104,13 @@ fn validate_declared_allocations(schema: &DbSchema, names: &DbNames) -> Result<(
             .get(view.name())
             .copied()
             .context("DBSchema relation has no matching DBNames identity")?;
+        let owner = ledger
+            .get(&name_number)
+            .context("DBSchema relation allocation identity missing")?;
+        ensure!(
+            !owner.is_field_role(),
+            "DBSchema relation uses a field allocation role"
+        );
         let declared = view.number()?;
         ensure!(
             (declared == name_number || view.is_subtable() && declared == 0)
@@ -111,15 +118,23 @@ fn validate_declared_allocations(schema: &DbSchema, names: &DbNames) -> Result<(
             "DBSchema relation has a conflicting DBNames identity"
         );
         for field in view.fields()? {
-            if let Some(suffix) = field.name.strip_prefix(ATTRIBUTE_FIELD_KIND) {
+            for kind in [ATTRIBUTE_FIELD_KIND, LINE_NUMBER_FIELD_KIND] {
+                let Some(suffix) = field.name.strip_prefix(kind) else {
+                    continue;
+                };
+                // The standard register LineNo does not allocate a number;
+                // a tabular-section's numbered LineNo belongs to that section.
+                if kind == LINE_NUMBER_FIELD_KIND && suffix.is_empty() {
+                    continue;
+                }
                 let n = suffix
                     .parse::<u64>()
                     .context("invalid DBSchema attribute allocation")?;
                 ensure!(
-                    ledger
-                        .get(&n)
-                        .is_some_and(|entry| entry.kind == ATTRIBUTE_FIELD_KIND
-                            && Uuid::parse_str(&entry.uuid).is_ok_and(|owner| !owner.is_nil())),
+                    ledger.get(&n).is_some_and(|entry| entry.kind == kind
+                        && Uuid::parse_str(&entry.uuid).is_ok_and(|id| !id.is_nil())
+                        && (kind != LINE_NUMBER_FIELD_KIND
+                            || view.is_subtable() && entry.uuid.eq_ignore_ascii_case(&owner.uuid))),
                     "DBSchema attribute has no matching DBNames identity"
                 );
             }
