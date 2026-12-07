@@ -144,7 +144,9 @@ pub fn infobase_help(program: &str) -> String {
                 Экспорт конфигурации в XML
 
                 --file=<path> | -f <path>
-                    Полная выгрузка обычного CF без доступа к базе. Каталог
+                    Полная выгрузка обычного CF или допущенного локального CFE
+                    (корень, языки, собственные общие модули) без доступа к базе.
+                    CFE выгружается без ConfigDumpInfo.xml. Каталог
                     должен отсутствовать или быть пустым. --platform задаёт
                     XML-версию, параметры --db-path и --data принимаются для
                     совместимости файлового контекста.
@@ -495,7 +497,8 @@ pub fn infobase_help(program: &str) -> String {
 Не поддерживаются в этой версии ibcmd-rs (планируются в следующих):
 
 {unsupported}
-        параметры export --file для CFE/EPF/ERF и несовместимых режимов,
+        параметры export --file для CFE вне допущенной локальной области,
+        EPF/ERF и несовместимых режимов,
         --archive; --base и --sync с --extension
         import --out для CFE и несовместимых режимов;
         --extension у import files
