@@ -17,6 +17,13 @@ and peer preparations without changing security or tenant state.
 - **AND** an exact repeat without another selected stage is a no-op.
 - **AND** SQL Server 8.3.27.2214 consumes the measured selected empty final marker lifecycle, while exact 8.5.1.1529 publishes only the independently measured marker-free state.
 
+#### Scenario: PostgreSQL already settled named apply
+
+- **GIVEN** an exact 8.3.27.2214 or 8.5.1.1529 PostgreSQL ordinary local extension registry with the entire prepared stage empty
+- **WHEN** a named own apply validates the complete held active graphs, registry epochs and root Versions, CAS census and base under one read-only snapshot
+- **THEN** confirmed snapshot completion reports a no-op with zero consumed stage and new CAS rows
+- **AND** any qualified nonempty preparation, unclassified CAS, inconsistent registry or unconfirmed snapshot completion fails without a database write.
+
 #### Scenario: Unrepresented or stale transition
 
 - **WHEN** the selected stage/active graph, identity, envelope epoch, lifecycle effect or physical preimage is incomplete, unmeasured or changed

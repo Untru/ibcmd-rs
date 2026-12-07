@@ -112,7 +112,9 @@ pub(in crate::dropin) fn require_postimage(
     Ok(())
 }
 
-fn pg_rows(connection: &mut PostgresMetadataReader<'_>) -> Result<RegistryRows> {
+pub(in crate::dropin) fn pg_rows(
+    connection: &mut PostgresMetadataReader<'_>,
+) -> Result<RegistryRows> {
     let mut census = None;
     connection.select("SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo",&mut|r|{ensure!(r.len()==4 && census.is_none(),"invalid registry census");census=Some((pg_number(&r,0)?,pg_number(&r,1)?,pg_number(&r,2)?,pg_number(&r,3)?));Ok(())})?;
     let (count, a, b, c) = census.context("missing registry census")?;

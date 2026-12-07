@@ -2,19 +2,26 @@
 use super::*;
 use crate::{
     dropin::{
-        extension_query::{pg_binary, pg_number, pg_text, postgres_inventory},
+        extension_query::{pg_binary, pg_number, pg_text, postgres_inventory, postgres_layout},
         extension_save::{
             read_archive,
             sql::{pg_layout, pg_parts, pg_settled},
         },
+        extension_update::sql::pg_rows,
     },
-    mssql_dump::{PostgresExtensionStageScope, PostgresMetadataReader},
-    mssql_extensions::inventory::local_stage_members,
+    mssql_dump::{
+        PostgresExtensionStageScope, PostgresMetadataReader, read_postgres_active_extension,
+    },
+    mssql_extensions::{
+        inventory::{NativeRegistryEntry, local_stage_members},
+        update::{require_existing_content_preimage, require_registry_epoch},
+    },
     sql::{
         SqlParam,
         postgres::{PgClient, PgConnection, PgTarget, TransactionStatus, query_on_with_tag},
     },
 };
+use ibcmd_schema::extension_registry::ExtensionRegistryLayout as RegistryLayout;
 use sha2::Sha256;
 
 #[cfg(test)]
@@ -48,6 +55,92 @@ fn one_text(reader: &mut PostgresMetadataReader<'_>, sql: &str) -> Result<String
         Ok(())
     })?;
     value.context("missing PostgreSQL stage scalar receipt")
+}
+
+/// No PostgreSQL content-publication witness is available. Only the entirely
+/// settled, marker-free ordinary state may be certified, using the same held
+/// read-only snapshot as active extension capture.
+pub(super) fn apply_existing(
+    target: &PgTarget,
+    name: &str,
+    version: Version,
+) -> Result<activation::Report> {
+    read_postgres_active_extension(target, |reader| {
+        pg_layout(reader)?;
+        ensure!(
+            one_text(reader, "SELECT count(*) FROM ONLY public.configcassave")? == "0",
+            "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
+        );
+        pg_settled(reader)?;
+        postgres_layout(reader)?;
+        let registry = pg_rows(reader)?;
+        let entries = registry
+            .values()
+            .map(|row| {
+                crate::cancel::check()?;
+                ensure!(
+                    row.master == RegistryLayout::EMPTY_FILE_MASTER_NODE,
+                    "unclassified extension master node"
+                );
+                require_registry_epoch(&row.blob, row.epoch.stamp()?)?;
+                Ok(NativeRegistryEntry::from_fields(
+                    row.id,
+                    row.name.clone(),
+                    row.order,
+                    row.purpose,
+                    row.scope,
+                    row.distributed,
+                    &row.blob,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inventory = local_stage_members(&entries)?;
+        ensure!(
+            inventory.iter().any(|(member, _, _)| member == name),
+            "named existing extension missing from held registry"
+        );
+        cas_census(reader)?;
+        for (member, id, root) in inventory {
+            validate_name(&member)?;
+            let active =
+                Archive::from_active(read_archive(cas_digest(root)?, Some(version), |hashes| {
+                    hashes
+                        .iter()
+                        .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
+                        .collect()
+                })?)?;
+            let row = registry
+                .get(&id)
+                .context("selected registry preimage missing")?;
+            require_existing_content_preimage(
+                &row.blob,
+                row.epoch.stamp()?,
+                sha1::Sha1::digest(&active.rows["configinfo"]).into(),
+                &activation::identity_version(&active)?,
+            )?;
+        }
+        reader.extension_base_provider()?;
+        Ok(())
+    })?;
+    Ok(activation::Report::no_op(name))
+}
+
+fn cas_census(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+    let expected =
+        one_text(reader, "SELECT count(*) FROM ONLY public.configcas")?.parse::<u64>()?;
+    let mut seen = 0u64;
+    let mut census = super::physical_census::Census::default();
+    reader.select("SELECT filename::text,partno::bigint,datasize::bigint,attributes::bigint,octet_length(binarydata)::bigint FROM ONLY public.configcas", &mut |row| {
+        ensure!(row.len() == 5 && seen < expected, "incomplete physical PostgreSQL CAS census");
+        census.add(true, pg_text(&row, 0)?, u32::try_from(pg_number(&row, 1)?)?, u64::try_from(pg_number(&row, 2)?)?, u32::try_from(pg_number(&row, 3)?)?, Some(u64::try_from(pg_number(&row, 4)?)?))?;
+        seen += 1;
+        Ok(())
+    })?;
+    ensure!(
+        seen == expected,
+        "incomplete physical PostgreSQL CAS census"
+    );
+    census.finish()
 }
 
 fn layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
