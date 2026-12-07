@@ -62,6 +62,37 @@ impl Sha256Digest {
         check()?;
         Ok(digest_from_hasher(hasher))
     }
+
+    /// Hashes exactly the declared number of bytes from a reader,
+    /// with bounded scratch and cooperative checks. A short or extended
+    /// stream is an error; the caller maps I/O and cancellation into its
+    /// own typed operation error without losing their distinction.
+    pub fn for_exact_reader_checked<E>(
+        reader: &mut dyn std::io::Read,
+        byte_len: u64,
+        check: &mut dyn FnMut() -> Result<(), E>,
+        map_io: impl Fn(std::io::Error) -> E,
+    ) -> Result<Self, E> {
+        let mut hasher = Sha256::new();
+        let mut remaining = byte_len;
+        let mut block = [0u8; 65536];
+        while remaining != 0 {
+            check()?;
+            let length = remaining.min(block.len() as u64) as usize;
+            reader.read_exact(&mut block[..length]).map_err(&map_io)?;
+            hasher.update(&block[..length]);
+            remaining -= length as u64;
+        }
+        check()?;
+        if reader.read(&mut block[..1]).map_err(&map_io)? != 0 {
+            return Err(map_io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "reader exceeds its declared byte length",
+            )));
+        }
+        check()?;
+        Ok(digest_from_hasher(hasher))
+    }
 }
 
 impl StoragePayload {
@@ -176,6 +207,47 @@ impl StorageEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_reader_digest_binds_length_bytes_and_cancellation() {
+        use std::io::{Cursor, Error, ErrorKind};
+        let bytes = vec![42; 150_000];
+        let read = |length, input: &[u8]| {
+            Sha256Digest::for_exact_reader_checked(
+                &mut Cursor::new(input),
+                length,
+                &mut || Ok(()),
+                |error| error,
+            )
+        };
+        assert_eq!(
+            read(bytes.len() as u64, &bytes).unwrap(),
+            Sha256Digest::for_bytes(&bytes)
+        );
+        assert_eq!(
+            read(bytes.len() as u64 + 1, &bytes).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read(bytes.len() as u64 - 1, &bytes).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        let mut checks = 0;
+        let cancelled = Sha256Digest::for_exact_reader_checked(
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+            &mut || {
+                checks += 1;
+                if checks == 2 {
+                    Err(Error::other("fixture cancelled"))
+                } else {
+                    Ok(())
+                }
+            },
+            |error| error,
+        );
+        assert_eq!(cancelled.unwrap_err().to_string(), "fixture cancelled");
+    }
 
     #[test]
     fn review_empty_checked_patch_operations_honor_initial_and_final_cancellation() {

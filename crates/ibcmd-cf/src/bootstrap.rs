@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -19,9 +19,10 @@ use ibcmd_core::{
     limits::ResourceLimits,
     source_policy::SourceOperationPolicy,
     storage::{
-        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
-        StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch, StoragePatchBuildError,
-        StoragePatchOperationError, StoragePatchPreflightError, StoragePayloads, StorageProvenance,
+        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, Sha256Digest, StorageBuildError,
+        StorageEntry, StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch,
+        StoragePatchBuildError, StoragePatchOperationError, StoragePatchPreflightError,
+        StoragePayloads, StorageProvenance,
     },
 };
 use ibcmd_v8::{
@@ -851,37 +852,48 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
+    let (temporary_path, temporary) = create_temporary(parent, filename)?;
     let mut guard = TemporaryGuard::new(temporary_path.clone(), custody);
-    guard.bind(&temporary).map_err(BootstrapError::Storage)?;
-
-    let write = write_bootstrap_artifact_with_policy(&mut temporary, &artifact, policy, check)?;
-    check().map_err(BootstrapError::Storage)?;
-    temporary
-        .flush()
-        .map_err(|error| atomic_io("flush temporary output", error))?;
-    temporary
-        .sync_all()
-        .map_err(|error| atomic_io("synchronize temporary output", error))?;
-    let published_bytes = temporary
-        .metadata()
-        .map_err(|error| atomic_io("inspect temporary output", error))?
-        .len();
-    drop(temporary);
-
-    guard.verify(None).map_err(BootstrapError::Storage)?;
-    let reopened =
-        File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
-    guard
-        .verify(Some(&reopened))
-        .map_err(BootstrapError::Storage)?;
-    let validation =
-        validate_bootstrap_artifact_with_policy(reopened, &artifact, limits, policy, check)?;
+    // Consume the writer in its own scope: an early error or unwind must
+    // release its no-delete-share handle before the cleanup guard runs.
+    let (write, published_bytes) = (|mut temporary: File| {
+        guard.bind(&temporary).map_err(BootstrapError::Storage)?;
+        let write = write_bootstrap_artifact_with_policy(&mut temporary, &artifact, policy, check)?;
+        check().map_err(BootstrapError::Storage)?;
+        temporary
+            .flush()
+            .map_err(|error| atomic_io("flush temporary output", error))?;
+        temporary
+            .sync_all()
+            .map_err(|error| atomic_io("synchronize temporary output", error))?;
+        let published_bytes = temporary
+            .metadata()
+            .map_err(|error| atomic_io("inspect temporary output", error))?
+            .len();
+        Ok::<_, BootstrapError>((write, published_bytes))
+    })(temporary)?;
     if write.bytes_written != published_bytes {
         return Err(BootstrapError::LayoutMismatch {
             field: "reported_output_length",
         });
     }
+
+    let mut reopened = guard.open_read()?;
+    let validated_digest = exact_file_digest(&mut reopened, published_bytes, check)?;
+    reopened
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| atomic_io("seek temporary output", error))?;
+    let validation =
+        validate_bootstrap_artifact_with_policy(&mut reopened, &artifact, limits, policy, check)?;
+    if exact_file_digest(&mut reopened, published_bytes, check)? != validated_digest {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "validated_output_digest",
+        });
+    }
+    guard
+        .verify(Some(&reopened))
+        .map_err(BootstrapError::Storage)?;
+    drop(reopened);
 
     // Publication is the commit point. No cancellation error is emitted
     // after this irreversible, no-clobber link has succeeded.
@@ -890,7 +902,18 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
         .custody
         .before_publish()
         .map_err(BootstrapError::Storage)?;
-    guard.verify(None).map_err(BootstrapError::Storage)?;
+    // The input/report callback may take arbitrarily long. Re-read the
+    // entire staged byte stream, not only its identity or logical records,
+    // and keep its regular read handle through the final exclusive link.
+    check().map_err(BootstrapError::Storage)?;
+    let mut held = guard.open_read()?;
+    if exact_file_digest(&mut held, published_bytes, check)? != validated_digest {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "validated_output_digest",
+        });
+    }
+    guard.verify(Some(&held)).map_err(BootstrapError::Storage)?;
+    check().map_err(BootstrapError::Storage)?;
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -899,18 +922,34 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
         Err(error) => return Err(atomic_io("publish temporary output", error)),
     }
     guard.published = true;
-    guard
-        .custody
-        .check_published(destination)
-        .map_err(|error| {
-            BootstrapError::PublishedUnverified(format!("{}: {error}", destination.display()))
-        })?;
-    let cleanup_warning = match guard.verify(None) {
-        Ok(()) => fs::remove_file(&temporary_path)
-            .err()
-            .map(|error| format!("{}: {error}", temporary_path.display())),
-        Err(error) => Some(format!("{}: {error}", temporary_path.display())),
-    };
+    // Commit already happened; check the actual destination's identity and
+    // exact bytes without returning a misleading cancellation/rollback.
+    (|| -> Result<(), BootstrapError> {
+        guard
+            .custody
+            .check_published(destination)
+            .map_err(BootstrapError::Storage)?;
+        let mut published = open_regular_read(destination)?;
+        if exact_file_digest(&mut published, published_bytes, &mut || Ok(()))? != validated_digest {
+            return Err(BootstrapError::LayoutMismatch {
+                field: "published_output_digest",
+            });
+        }
+        guard
+            .custody
+            .check_published(destination)
+            .map_err(BootstrapError::Storage)?;
+        Ok(())
+    })()
+    .map_err(|error| {
+        BootstrapError::PublishedUnverified(format!(
+            "{}: {error}; temporary retained at {}",
+            destination.display(),
+            temporary_path.display()
+        ))
+    })?;
+    drop(held);
+    let cleanup_warning = guard.remove_owned().err();
     Ok(GuardedBootstrapReport {
         receipt: AtomicBootstrapReport {
             write,
@@ -941,17 +980,105 @@ fn create_temporary(
             std::process::id()
         ));
         let candidate = parent.join(candidate_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(atomic_io("create temporary output", error)),
         }
     }
     Err(BootstrapError::TemporaryNameExhausted)
+}
+
+fn regular_file(path: &Path) -> Result<(), BootstrapError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| atomic_io("inspect output file kind", error))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(BootstrapError::LayoutMismatch {
+                field: "output_file_kind",
+            });
+        }
+    }
+    if !metadata.file_type().is_file() {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "output_file_kind",
+        });
+    }
+    Ok(())
+}
+
+fn open_regular_read(path: &Path) -> Result<File, BootstrapError> {
+    regular_file(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| atomic_io("reopen temporary output", error))?;
+    if !file
+        .metadata()
+        .map_err(|error| atomic_io("inspect opened output", error))?
+        .is_file()
+    {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "output_file_kind",
+        });
+    }
+    Ok(file)
+}
+
+fn exact_file_digest(
+    file: &mut File,
+    byte_len: u64,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Sha256Digest, BootstrapError> {
+    if file
+        .metadata()
+        .map_err(|error| atomic_io("inspect output length", error))?
+        .len()
+        != byte_len
+    {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "reported_output_length",
+        });
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| atomic_io("seek output digest", error))?;
+    let digest = Sha256Digest::for_exact_reader_checked(
+        file,
+        byte_len,
+        &mut || check().map_err(BootstrapError::Storage),
+        |error| atomic_io("read exact output digest", error),
+    )?;
+    if file
+        .metadata()
+        .map_err(|error| atomic_io("inspect output length", error))?
+        .len()
+        != byte_len
+    {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "reported_output_length",
+        });
+    }
+    Ok(digest)
 }
 
 struct TemporaryGuard<'a> {
@@ -979,12 +1106,36 @@ impl<'a> TemporaryGuard<'a> {
         self.custody.check_parent()?;
         self.custody.check_temporary(&self.path, opened)
     }
+    fn open_read(&self) -> Result<File, BootstrapError> {
+        self.verify(None).map_err(BootstrapError::Storage)?;
+        let file = open_regular_read(&self.path)?;
+        self.verify(Some(&file)).map_err(BootstrapError::Storage)?;
+        Ok(file)
+    }
+    fn remove_owned(&self) -> Result<(), String> {
+        let remove = || -> Result<(), BootstrapError> {
+            self.verify(None).map_err(BootstrapError::Storage)?;
+            regular_file(&self.path)?;
+            fs::remove_file(&self.path)
+                .map_err(|error| atomic_io("remove temporary output", error))?;
+            destination_absent(&self.path)?;
+            Ok(())
+        };
+        remove().map_err(|error| format!("{}: {error}", self.path.display()))
+    }
 }
 
 impl Drop for TemporaryGuard<'_> {
     fn drop(&mut self) {
-        if !self.published && self.bound && self.verify(None).is_ok() {
-            let _ = fs::remove_file(&self.path);
+        if !self.published {
+            if !self.bound {
+                eprintln!(
+                    "[WARN] unbound temporary output retained: {}",
+                    self.path.display()
+                );
+            } else if let Err(error) = self.remove_owned() {
+                eprintln!("[WARN] temporary output cleanup requires verification: {error}");
+            }
         }
     }
 }
@@ -1502,6 +1653,98 @@ mod tests {
             );
             assert!(!output.exists());
             assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+        }
+    }
+
+    enum CommitFault {
+        Contents,
+        Cancel,
+    }
+
+    struct PrecommitFault<'a> {
+        fault: CommitFault,
+        cancelled: &'a std::cell::Cell<bool>,
+        temporary: Option<PathBuf>,
+    }
+
+    impl BootstrapPublicationCustody for PrecommitFault<'_> {
+        fn check_parent(&self) -> Result<(), StorageBuildError> {
+            Ok(())
+        }
+        fn bind_temporary(&mut self, path: &Path, _: &File) -> Result<(), StorageBuildError> {
+            self.temporary = Some(path.to_owned());
+            Ok(())
+        }
+        fn check_temporary(&self, path: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
+            assert_eq!(self.temporary.as_deref(), Some(path));
+            Ok(())
+        }
+        fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
+            Ok(())
+        }
+        fn before_publish(&self) -> Result<(), StorageBuildError> {
+            match self.fault {
+                CommitFault::Contents => {
+                    // Fault simulation on the exclusively owned test file:
+                    // its length and filesystem identity do not change.
+                    let path = self.temporary.as_ref().unwrap();
+                    let mut bytes = fs::read(path).unwrap();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    fs::write(path, bytes).unwrap();
+                }
+                CommitFault::Cancel => self.cancelled.set(true),
+            }
+            Ok(())
+        }
+    }
+
+    fn precommit_fault(revision: Revision, fault: CommitFault) -> BootstrapError {
+        let scratch = TempDirectory::new("source-commit-fault");
+        let output = scratch.0.join("output.cf");
+        let cancelled = std::cell::Cell::new(false);
+        let mut custody = PrecommitFault {
+            fault,
+            cancelled: &cancelled,
+            temporary: None,
+        };
+        let error = publish_bootstrap_patch_new_guarded_with_policy(
+            compiled_patch(),
+            profile(revision),
+            &output,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || {
+                if cancelled.get() {
+                    Err(StorageBuildError::Interrupted(
+                        "commit boundary cancellation".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut custody,
+        )
+        .unwrap_err();
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+        error
+    }
+
+    #[test]
+    fn guarded_bootstrap_refuses_changed_contents_after_callback() {
+        for revision in [Revision::Format15, Revision::Format16] {
+            let error = precommit_fault(revision, CommitFault::Contents);
+            assert!(matches!(error, BootstrapError::LayoutMismatch { .. }));
+        }
+    }
+
+    #[test]
+    fn guarded_bootstrap_refuses_cancelled_commit_boundary() {
+        for revision in [Revision::Format15, Revision::Format16] {
+            let error = precommit_fault(revision, CommitFault::Cancel);
+            assert!(
+                matches!(error, BootstrapError::Storage(StorageBuildError::Interrupted(reason)) if reason == "commit boundary cancellation")
+            );
         }
     }
 
