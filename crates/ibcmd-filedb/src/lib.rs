@@ -197,6 +197,9 @@ impl FileDb {
         let mut pager = Pager::new(file)?;
         pager.set_read_budget(budget);
         let (locale, tables) = descr::read_tables(&mut pager)?;
+        for name in CONFIG_TABLES {
+            find_table(&tables, name)?;
+        }
         Ok(FileDb {
             pager,
             locale,

@@ -253,7 +253,8 @@ fn parse_versions_with_count_contract(
             "native database versions count does not cover a complete generation prefix"
         ),
     }
-    let (generation, entries) = versions_entries_checked(raw_pairs, contract, &mut || Ok(()))?;
+    let (generation, entries) =
+        versions_entries_checked(raw_pairs, count, contract, &mut || Ok(()))?;
     Ok(ConfigurationVersions {
         generation,
         entries,
@@ -284,12 +285,13 @@ fn versions_layout(tree: &Brace) -> Result<(usize, &[Brace])> {
 
 fn versions_entries_checked(
     raw_pairs: &[Brace],
+    counted_pairs: usize,
     contract: VersionsCountContract,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(String, BTreeMap<String, String>)> {
     let mut generation = None;
     let mut entries = BTreeMap::new();
-    for pair in raw_pairs.chunks_exact(2) {
+    for (pair_index, pair) in raw_pairs.chunks_exact(2).enumerate() {
         check()?;
         let [name, value] = pair else {
             unreachable!("exact pairs")
@@ -298,6 +300,10 @@ fn versions_entries_checked(
             .as_str()
             .context("configuration versions name is not a string")?;
         if name.is_empty() {
+            ensure!(
+                pair_index < counted_pairs,
+                "configuration versions generation header is outside the counted prefix"
+            );
             ensure!(
                 generation.is_none(),
                 "configuration versions contains a second generation header"
@@ -352,7 +358,7 @@ pub fn convert_cf_versions_for_database_with_check(
     let tree = parse_row_strict(bytes).context("CF versions")?;
     let (count, raw_pairs) = versions_layout(&tree)?;
     let (generation, entries) =
-        versions_entries_checked(raw_pairs, VersionsCountContract::Exact, check)?;
+        versions_entries_checked(raw_pairs, count, VersionsCountContract::Exact, check)?;
     let mut map = ConfigurationVersions {
         generation,
         entries,
@@ -576,6 +582,8 @@ mod tests {
         assert_eq!(parsed_nonfirst.entries["b"], ID);
         let dup_nonfirst = format!(r#"{{1,4,"a",{ID},"",{GEN},"b",{ID},"",{GEN}}}"#);
         assert!(parse_versions_plain(dup_nonfirst.as_bytes()).is_err());
+        let uncounted_gen = format!(r#"{{1,1,"a",{ID},"",{GEN},"b",{ID}}}"#);
+        assert!(parse_native_database_versions_plain(uncounted_gen.as_bytes()).is_err());
     }
     #[test]
     fn native_initial_maps_omit_only_embedded_service_versions() {

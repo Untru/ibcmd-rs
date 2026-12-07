@@ -149,15 +149,17 @@ fn legacy_compat81_file_infobase_mixed_case_config_table_parity() {
         "mixed-case single-part Config table regression: {stderr}"
     );
     let exported_mxl = out_xml.join("CommonTemplates/CovLegacyMxl/Ext/Template.xml");
-    if exported_mxl.is_file() {
-        let native_mxl = file_ib_fixtures_root()
-            .join("compat81-mixed-case-xml/CommonTemplates/CovLegacyMxl/Ext/Template.xml");
-        assert_eq!(
-            fs::read(&exported_mxl).unwrap(),
-            fs::read(&native_mxl).unwrap(),
-            "CovLegacyMxl/Ext/Template.xml must match native 8.3.27 byte-for-byte"
-        );
-    }
+    assert!(
+        exported_mxl.is_file(),
+        "expected exported CovLegacyMxl/Ext/Template.xml from mixed-case 1CD, stderr:\n{stderr}"
+    );
+    let native_mxl = file_ib_fixtures_root()
+        .join("compat81-mixed-case-xml/CommonTemplates/CovLegacyMxl/Ext/Template.xml");
+    assert_eq!(
+        fs::read(&exported_mxl).unwrap(),
+        fs::read(&native_mxl).unwrap(),
+        "CovLegacyMxl/Ext/Template.xml must match native 8.3.27 byte-for-byte"
+    );
 }
 
 #[test]
@@ -395,6 +397,15 @@ fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
     assert!(
         !apply.status.success(),
         "if config apply now succeeds on CovLegacyCompat81, flip to native parity check!"
+    );
+    let apply_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&apply.stdout),
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(
+        apply_out.contains("Subsystem"),
+        "expected Subsystem refusal in config apply output, got:\n{apply_out}"
     );
 }
 

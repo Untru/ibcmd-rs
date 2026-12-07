@@ -557,6 +557,9 @@ fn parse_main_versions(
             if generation.is_some() {
                 bail!("Config versions row contains duplicate generation entry");
             }
+            if pair_index >= count {
+                bail!("Config versions generation entry is outside the counted prefix");
+            }
             generation = Some(version);
             continue;
         }
@@ -1768,5 +1771,8 @@ mod versions_parsing_tests {
 
         let missing = format!(r#"{{1,2,"obj-a",{a},"obj-b",{b}}}"#);
         assert!(parse_main_versions(&missing, true).is_err());
+
+        let uncounted_gen = format!(r#"{{1,1,"obj-a",{a},"",{generation_id},"obj-b",{b}}}"#);
+        assert!(parse_main_versions(&uncounted_gen, false).is_err());
     }
 }

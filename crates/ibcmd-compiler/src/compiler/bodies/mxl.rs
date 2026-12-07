@@ -173,9 +173,10 @@ fn decode_plain(
     let fields = &native.head;
     exact_token(&fields[0], "8", "MOXCEL root marker")?;
     exact_token(&fields[1], "1", "MOXCEL root version")?;
-    let declared_columns = required_token(&fields[2], "MOXCEL column count")?
+    let root_revision = required_token(&fields[2], "MOXCEL column count")?
         .parse::<usize>()
-        .map_err(|_| MxlCodecError::InvalidShape("invalid MOXCEL column count".to_string()))?
+        .map_err(|_| MxlCodecError::InvalidShape("invalid MOXCEL column count".to_string()))?;
+    let declared_columns = root_revision
         .checked_add(1)
         .ok_or_else(|| MxlCodecError::InvalidShape("MOXCEL column count overflow".to_string()))?;
     if declared_columns > MAX_COLUMNS {
@@ -198,7 +199,7 @@ fn decode_plain(
     // Revision `1` (`{8,1,1,…}` from 8.1/8.2-era templates, proven on native
     // 8.3.27.2214) stores the same shortened language record without closing `0`.
     let language = required_list(&fields[3], "MOXCEL language descriptor")?;
-    let short_language_record = matches!(fields[2].as_token(), Some("1" | "6" | "8" | "9"));
+    let short_language_record = matches!(root_revision, 1 | 6 | 8 | 9);
     let language_shape_ok = language.len() >= 5
         && required_token(&language[3], "MOXCEL language count")
             .ok()
