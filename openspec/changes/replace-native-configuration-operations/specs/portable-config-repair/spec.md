@@ -11,11 +11,12 @@ the admitted settled and pre-removal first-publication states.
 
 For File, a status-200 first publication with complete physical `.new`
 copies, the original schema and exactly the declared, intended empty NG
-relations SHALL remove only those relations and restore idle schema markers
+relations or the complete exact generated records of a declared ordinary
+Enumeration SHALL remove only those relations and restore idle schema markers
 atomically, retaining the preparation and all unrelated rows. Subsequent
 own apply SHALL resume from the complete verified first stage, not treat
 the prepublication copies as a published configuration. Unknown service
-markers, malformed protocols, dynamic state, populated pending relations,
+markers, malformed protocols, dynamic state, other populated pending relations,
 unrepresented prospective services and later generation statuses SHALL
 refuse before any write.
 
@@ -32,9 +33,17 @@ refuse before any write.
 - **THEN** repair SHALL atomically remove only the proved pending tables and restore the original idle schema state
 - **AND** the retained preparation SHALL be publishable by the own first executor, and repeated repair SHALL be a no-op.
 
+#### Scenario: Interrupted ordinary first File Enumeration preparation
+
+- **GIVEN** the same complete first-generation proof, including the exact planned ordinary Enumeration logical and physical definition and its complete descriptor-derived generated records
+- **WHEN** status-200 recovery observes a populated pending Enumeration relation
+- **THEN** repair SHALL require the full measured index definition and a complete exact typed multiset of generated reference and ordinal cells independently derived from the retained preparation
+- **AND** it SHALL discard only that proved pending generation, preserving the retained preparation and all unrelated state, so subsequent own first apply recreates the same complete generated records
+- **AND** extra, missing (within a populated relation), changed, duplicated or unclassified record cells, differing indexes or non-Enumeration populated relations SHALL refuse without modifying the preimage or its existing backup.
+
 #### Scenario: Recovery cannot be proved
 
-- **GIVEN** inconsistent copies, unknown or populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope
+- **GIVEN** inconsistent copies, unknown or unrepresented populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope
 - **WHEN** repair is requested
 - **THEN** repair SHALL refuse without changing the preimage or its prior backup.
 
