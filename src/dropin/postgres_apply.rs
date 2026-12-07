@@ -64,10 +64,11 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
         return APPLY.fail_with(&message, report.as_deref());
     }
     if request.common.extension.is_some() {
-        return APPLY.refuse_with(
-            "PostgreSQL apply расширения ещё не реализован",
-            report.as_deref(),
-        );
+        use super::extension_bundle_import::activation;
+        if let Err(error) = activation::require_direct_postgres(&request.common) {
+            return APPLY.refuse_with(&format!("{error:#}"), report.as_deref());
+        }
+        return activation::run_cli(&request, true);
     }
     if let Err(error) = require_unmanaged_main(&request.common) {
         return APPLY.refuse_with(&format!("{error:#}"), report.as_deref());

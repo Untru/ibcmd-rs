@@ -34,12 +34,38 @@ impl Report {
     }
 }
 
-pub(in crate::dropin) fn run_cli(request: &super::super::parse::ApplyRequest) -> i32 {
+pub(in crate::dropin) fn require_direct_postgres(common: &Common) -> Result<()> {
+    ensure!(
+        common.db_path.is_none()
+            && common.user.is_none()
+            && common.password.is_none()
+            && common.rac.is_none()
+            && common.ras_endpoint.is_none()
+            && common.cluster_id.is_none()
+            && common.infobase_id.is_none()
+            && common.sqlcmd.is_none(),
+        "PostgreSQL apply расширения поддерживает только прямое разрешённое подключение к СУБД для проверки пустой подготовки"
+    );
+    Ok(())
+}
+
+pub(in crate::dropin) fn run_cli(
+    request: &super::super::parse::ApplyRequest,
+    postgres_only: bool,
+) -> i32 {
     use super::super::{APPLY, OutputReport};
     let config = match resolve(&request.common) {
         Ok(config) => config,
         Err(error) => return APPLY.fail_with(&format!("{error:#}"), None),
     };
+    if postgres_only
+        && (config.file_infobase.is_some() || !crate::infobase::is_postgres(&config.dbms))
+    {
+        return APPLY.fail_with(
+            "PostgreSQL extension apply resolved another storage backend",
+            request.common.report.as_deref(),
+        );
+    }
     let report = if let Some(path) = &config.file_infobase {
         let data = ibcmd_filedb::data_file(path);
         OutputReport::prepare(
@@ -102,10 +128,9 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
     if let Some(path) = &config.file_infobase {
         return super::file::apply_existing(path, name, version, common.temp.as_deref());
     }
-    if config.postgres()?.is_some() {
-        anyhow::bail!(
-            "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
-        );
+    if let Some(target) = config.postgres()? {
+        require_direct_postgres(common)?;
+        return super::postgres::apply_existing(&target, name, version);
     }
     crate::infobase::ensure_mssql(&config.dbms)?;
     super::mssql::apply_existing(common, config, name, version, common.temp.as_deref())
