@@ -28,14 +28,18 @@ use crate::{
     },
 };
 
-fn core_catalog(session: &WriteSession) -> Result<BTreeSet<String>> {
+pub(super) fn measured_core_catalog() -> Result<Vec<ibcmd_filedb::TableDefinition>> {
     let mut image = Vec::new();
     flate2::read::GzDecoder::new(
         &include_bytes!("../../../../tests/fixtures/file-infobase/ru-empty.1CD.gz")[..],
     )
     .read_to_end(&mut image)?;
+    Ok(ibcmd_filedb::catalog_from_image(image)?)
+}
+
+fn core_catalog(session: &WriteSession) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for expected in ibcmd_filedb::catalog_from_image(image)? {
+    for expected in measured_core_catalog()? {
         crate::cancel::check()?;
         let actual = session
             .table(&expected.name)
@@ -53,7 +57,7 @@ fn core_catalog(session: &WriteSession) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn physical_names(schema: &DbSchema) -> Result<BTreeSet<String>> {
+pub(super) fn physical_names(schema: &DbSchema) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for i in 0..schema.len() {
         let owner = schema.view(i)?;

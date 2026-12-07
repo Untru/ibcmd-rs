@@ -57,19 +57,14 @@ impl ReusableNames {
             measured_scope,
             "1529 reusable-name allocation requires an observed existing plain Catalog own variable-string attribute addition"
         );
-        let mut occupied = BTreeSet::new();
-        let mut identities = BTreeSet::new();
+        let occupied = names
+            .structural_allocation_ledger()?
+            .into_keys()
+            .collect::<BTreeSet<_>>();
         let mut fields = BTreeSet::new();
         let mut catalog_numbers = BTreeSet::new();
         let mut first_catalog = names.max;
         for entry in &names.entries {
-            ensure!(
-                entry.number > 0
-                    && entry.number <= names.max
-                    && occupied.insert(entry.number)
-                    && identities.insert((entry.uuid.to_ascii_lowercase(), entry.kind.as_str())),
-                "1529 DBNames contains a conflicting allocation"
-            );
             if entry.uuid != NIL_UUID {
                 ensure!(
                     entry.kind == catalog_kind || entry.kind == ATTRIBUTE_FIELD_KIND,

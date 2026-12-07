@@ -43,12 +43,82 @@ fn predefined_role(name: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The measured File core has tables outside the DBMS-facing DBSchema.
+/// Require those exact names plus every relation declared by the held schema,
+/// not just the columns whose numbers resemble the proposed allocation.
+fn require_relation_inventory(session: &WriteSession, schema: &DbSchema) -> Result<()> {
+    let declared = super::repair::physical_names(schema)?;
+    let core = super::repair::measured_core_catalog()?
+        .into_iter()
+        .map(|table| table.name.to_uppercase())
+        .collect::<BTreeSet<_>>();
+    let expected = declared.union(&core).cloned().collect::<BTreeSet<_>>();
+    let application = declared.difference(&core).cloned().collect::<BTreeSet<_>>();
+    let mut actual = BTreeMap::new();
+    for table in session.tables() {
+        ensure!(
+            actual.insert(table.name.to_uppercase(), table).is_none(),
+            "ambiguous File relation inventory"
+        );
+    }
+    let names = actual.keys().cloned().collect::<BTreeSet<_>>();
+    ensure!(
+        names == expected,
+        "unclassified File relation inventory (missing {:?}, unexpected {:?})",
+        expected.difference(&names).collect::<Vec<_>>(),
+        names.difference(&expected).collect::<Vec<_>>()
+    );
+    // Use the same physical-column projection as the shared migration and
+    // File materializer. An undeclared field in a different application
+    // relation can consume a number just as an undeclared relation can.
+    // No physical name-prefix heuristic can establish that census.
+    let mut projected = BTreeSet::new();
+    for entry in schema.tables() {
+        let owner = TableView::new(entry)?;
+        let main = format!("_{}", owner.name()).to_uppercase();
+        if !application.contains(&main)
+            && !owner.subtables()?.iter().any(|child| {
+                application.contains(&format!("_{}_{}", owner.name(), child.name()).to_uppercase())
+            })
+        {
+            continue;
+        }
+        for table in physical_tables(&owner)? {
+            let name = table.name.to_uppercase();
+            if !application.contains(&name) {
+                continue;
+            }
+            let current = actual
+                .get(&name)
+                .context("declared File application relation missing")?;
+            ensure!(
+                projected.insert(name.clone())
+                    && current
+                        .fields
+                        .iter()
+                        .map(|field| field.name.to_uppercase())
+                        .eq(table
+                            .columns
+                            .iter()
+                            .map(|column| column.name.to_uppercase())),
+                "unclassified File application column inventory in {name}"
+            );
+        }
+    }
+    ensure!(
+        projected == application,
+        "unclassified File application column inventory"
+    );
+    Ok(())
+}
+
 /// The already checked environment has an empty extension registry, CAS and
 /// non-main schema. Read actual ordinary predefined companion relations;
 /// absence cannot be inferred from the declared metadata.
 pub(super) fn facts(session: &mut WriteSession, source: &FileSnapshot) -> Result<StructuralFacts> {
     source.require_current(session)?;
     let schema = DbSchema::parse_strict(&source.configuration.published_schema)?;
+    require_relation_inventory(session, &schema)?;
     let mut definitions = BTreeMap::new();
     for entry in schema.tables() {
         let owner = TableView::new(entry)?;
@@ -178,6 +248,7 @@ pub(super) fn prepare(
         );
     }
     let old = DbSchema::parse_strict(old_schema)?;
+    require_relation_inventory(session, &old)?;
     let new = DbSchema::parse_strict(&plan.new_schema)?;
     ensure!(
         old.len() == new.len(),

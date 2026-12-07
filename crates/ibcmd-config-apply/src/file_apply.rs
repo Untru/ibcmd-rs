@@ -11,9 +11,10 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use serde::Serialize;
 
-use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
+use crate::portable::{
+    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first,
+};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
-use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{
     ConfigurationSnapshot, PortableConfigurationState, StageIdentity, StoredRow, StoredTimestamp,
     file::{self, FileSnapshot},
@@ -64,15 +65,16 @@ pub fn apply_with_expected_stage(
     profile: Option<BootstrapProfile>,
     expected_stage: Option<StageIdentity>,
 ) -> Result<FileApplyReport> {
-    apply_with_name_allocation(path, profile, expected_stage, NameAllocation::default())
+    apply_with_structural_build(path, profile, expected_stage, None)
 }
 
-/// Preserve the explicit build's measured existing name-allocation policy.
-pub fn apply_with_name_allocation(
+/// Preserve the explicit build's measured existing structural policy. An
+/// unnamed build can still use first, module-only and empty-stage routes.
+pub fn apply_with_structural_build(
     path: &Path,
     profile: Option<BootstrapProfile>,
     expected_stage: Option<StageIdentity>,
-    name_allocation: NameAllocation,
+    structural_build: Option<ExistingStructuralBuild>,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
     let raw = file::read_physical(&mut session)?;
@@ -101,8 +103,8 @@ pub fn apply_with_name_allocation(
     let plan = if state.is_first_application() {
         plan_first(&source.configuration, &options, &now)?
     } else {
-        let context = read_change_context(&mut session, &source, profile)?
-            .with_name_allocation(name_allocation)?;
+        let context =
+            read_change_context_with_build(&mut session, &source, profile, structural_build)?;
         plan_change(&source.configuration, &context, &now)?
     };
     if let Some(mobile) = pending_mobile {
@@ -124,6 +126,16 @@ pub fn read_change_context(
     session: &mut WriteSession,
     source: &FileSnapshot,
     profile: BootstrapProfile,
+) -> Result<ChangeContext> {
+    read_change_context_with_build(session, source, profile, None)
+}
+
+/// Bind an explicitly identified target build to the held physical source.
+pub fn read_change_context_with_build(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    profile: BootstrapProfile,
+    structural_build: Option<ExistingStructuralBuild>,
 ) -> Result<ChangeContext> {
     source.require_current(session)?;
     // Existing active/pending extension publication is a separate transition.
@@ -148,7 +160,8 @@ pub fn read_change_context(
         source.source_identity().to_owned(),
         profile,
         work,
-    )?;
+    )?
+    .with_structural_build(structural_build);
     if crate::portable::has_descriptor_changes(&source.configuration)? {
         Ok(context.with_structural_facts(structural::facts(session, source)?))
     } else {
