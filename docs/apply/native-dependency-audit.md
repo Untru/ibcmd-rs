@@ -37,6 +37,9 @@ no-op исходного 1CD после повторного apply и settled re
 [MSSQL, живая активация 27/1529](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-apply-909-integrated-live-20261206.md),
 [PG, выбранные тела шаблонов и healthy repair](../../openspec/changes/replace-native-configuration-operations/evidence/live-pg-selected-templates-repair-20261206.md),
 [обычный CF, собственный import --out и export --file](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-config-import-out-20261207.md),
+[standalone EPF/ERF, собственный import --out](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-external-import-out-20261207.md),
+[standalone локальный CFE, собственный export --file](../../openspec/changes/replace-native-configuration-operations/evidence/standalone-cfe-export-831-20261207.md),
+[CF/CFE, проверка целостности при публикации](../../openspec/changes/replace-native-configuration-operations/evidence/guarded-bootstrap-commit-integrity-20261207.md),
 [File, добавление реквизита существующего справочника](../../openspec/changes/replace-native-configuration-operations/evidence/existing-catalog-file-817-20261207.md),
 [PG, контроль полного исходного реестра расширений](../../openspec/changes/replace-native-configuration-operations/evidence/existing-extension-stage-903-pg-preimage-20261207.md),
 [MSSQL, отказ собственной транзакции и resume](../../openspec/changes/replace-native-configuration-operations/evidence/mssql-own-first-abort-resume-884-20261207.md),
@@ -64,7 +67,7 @@ no-op исходного 1CD после повторного apply и settled re
 | `config export` | свой код | свой клиент | свой клиент | сохранить точную классификацию неизвестных форматов и расширений, включая #816 |
 | `config export info/status/objects` | свой маршрут | свой маршрут | свой маршрут | измерены обычные локальные операции; дополнительные варианты и расширения отдельно |
 | `config import`, `config load` | свой CONFIGSAVE | свой configsave | свой ConfigSave | собственное последующее применение и реструктуризация |
-| `config import --out`, `config export --file` | автономно, обычный CF | автономно, обычный CF | автономно, обычный CF | база не открывается; CFE/EPF/ERF, архивы и другие параметры остаются в #831 |
+| `config import --out`, `config export --file` | автономно, без базы | автономно, без базы | автономно, без базы | обычный CF в обе стороны; EPF/ERF import, локальный CFE export в измеренной области; CFE import, остальные CFE, EPF/ERF export, архивы и другие параметры остаются в #831 |
 | `config import files` | собственная подготовка существующих модулей и обычных scalar template bodies | собственная подготовка существующих модулей и обычных scalar template bodies | свой код с ограничениями, включая collation #904 и подтвержденный на 27/1529 цикл выбранных обычных scalar CommonTemplate bodies #913 | остальные виды файлов/удаление, смешанные неподтвержденные роли |
 | `config save` | свой код | свой код | свой код | произвольные CFE/необычные стадии отдельно |
 | `config apply` | первое применение допущенных типов, обычные существующие модули и измеренное добавление строкового реквизита существующего справочника с данными на 27.2214/1529 | свой первый и обычный существующий модульный маршрут | собственное первое применение и допущенные существующие изменения, обычный модуль на 8.5.1.1529 | остальные семейства, существующая SQL-структура, сложные структурные переходы и режимы dynamic/online |
@@ -98,7 +101,8 @@ no-op исходного 1CD после повторного apply и settled re
 протокол редактора, не реализация native-режима `server`.
 
 Опции, которые также требуют замены/доработки: `--pid`, `--remote`,
-`--file`/`--out` для CFE/EPF/ERF, `--archive`, некоторые сочетания `--extension`,
+`--file` для EPF/ERF и CFE вне измеренной области, `--out` для CFE,
+`--archive`, некоторые сочетания `--extension`,
 `--base`/`--sync`, EDT-расширения и режимы завершения сеансов.
 Разбор каждой опции находится в `src/dropin/parse.rs`; отказ нельзя
 заменять успехом без её реализации.
