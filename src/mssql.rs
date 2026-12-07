@@ -7675,7 +7675,11 @@ pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>
             Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
                 let local = xml_local_name_for_stage(event.local_name().as_ref());
                 if local == "MetaDataObject" {
-                    return Ok(xml_attr_value_for_stage(&event, "version"));
+                    let version = xml_attr_value_for_stage(&event, "version");
+                    if let Some(version @ ("2.17" | "2.18" | "2.19")) = version.as_deref() {
+                        bail!("SQL staging does not support XML dialect {version}");
+                    }
+                    return Ok(version);
                 }
                 return Ok(None);
             }
@@ -12029,6 +12033,18 @@ mod tests {
             source_xml_version_from_bytes(xml).unwrap(),
             Some("2.21".to_string())
         );
+    }
+
+    #[test]
+    fn staging_rejects_observed_legacy_xml_dialects() {
+        for version in ["2.17", "2.18", "2.19"] {
+            let xml = format!(r#"<MetaDataObject version="{version}"/>"#);
+            let error = super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("SQL staging does not support XML dialect {version}")
+            );
+        }
     }
 
     #[test]
