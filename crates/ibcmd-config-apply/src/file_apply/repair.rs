@@ -1,13 +1,14 @@
 //! Measured first-generation rollback and continuation on a locked File
-//! descriptor. This executor admits only empty pending table generations.
+//! descriptor. Only empty pending relations or exact generated ordinary
+//! Enumeration records are admitted.
 
 use std::{collections::BTreeSet, io::Read, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_filedb::{Mutation, Timestamp, WriteSession, open_for_write};
+use ibcmd_filedb::{Cell, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use ibcmd_restructure::{
     brace::parse_row_strict,
-    schema::{DbSchema, physical_tables},
+    schema::{DbSchema, TableView, enum_main_entry, physical_tables},
     service_cache::{
         EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, MOBILE_VERSIONS, PROSPECTIVE_SERVICE_SUFFIX,
     },
@@ -27,6 +28,9 @@ use crate::{
         repair::{Disposition, classify, has_clones, logical_stored_row, project_idle},
     },
 };
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn measured_core_catalog() -> Result<Vec<ibcmd_filedb::TableDefinition>> {
     let mut image = Vec::new();
@@ -236,6 +240,34 @@ pub(super) fn resume(
     Ok((source, Some(mobile)))
 }
 
+/// The independently measured ordinary Enum has exactly a reference and
+/// ordinal. It is the only populated File recovery cohort admitted here.
+/// Physical traversal order is not the descriptor's semantic value order;
+/// compare the complete key/ordinal multiset without dropping duplicates.
+fn enum_seed_keys(rows: &[Row]) -> Result<BTreeSet<([u8; 16], u64)>> {
+    let mut keys = BTreeSet::new();
+    for row in rows {
+        crate::cancel::check()?;
+        let [Cell::Binary(reference), Cell::Number(ordinal)] = row.as_slice() else {
+            anyhow::bail!("unclassified pending File Enumeration record shape");
+        };
+        let reference: [u8; 16] = reference
+            .as_slice()
+            .try_into()
+            .context("unclassified pending File Enumeration reference")?;
+        let order: u64 = ordinal
+            .parse()
+            .context("invalid pending File Enumeration ordinal")?;
+        ensure!(
+            reference != [0; 16]
+                && order.to_string() == *ordinal
+                && keys.insert((reference, order)),
+            "duplicate or unclassified pending File Enumeration record"
+        );
+    }
+    Ok(keys)
+}
+
 fn validate_pending(
     session: &mut WriteSession,
     old: &DbSchema,
@@ -293,10 +325,32 @@ fn validate_pending(
                     && definition.indexes.starts_with(&actual.indexes),
                 "pending File relation {name} differs from its declared definition"
             );
-            ensure!(
-                session.rows(&name)?.is_empty(),
-                "pending File relation {name} contains unrepresented initial/application rows"
-            );
+            let complete_indexes = actual.indexes == definition.indexes;
+            let rows = session.rows(&name)?;
+            if !rows.is_empty() {
+                let unrepresented = || {
+                    format!(
+                        "pending File relation {name} contains unrepresented initial/application rows"
+                    )
+                };
+                let expected_enum = enum_main_entry(view.number()?)?;
+                ensure!(
+                    complete_indexes
+                        && view.same_definition_except_number(&TableView::new(&expected_enum)?),
+                    "{}",
+                    unrepresented()
+                );
+                let group = plan
+                    .initial_rows_for(&definition.name)
+                    .with_context(unrepresented)?;
+                group.validate(&table)?;
+                let expected = super::tables::initial_records(&definition, Some(group))?;
+                ensure!(
+                    rows.len() == expected.len()
+                        && enum_seed_keys(&rows)? == enum_seed_keys(&expected)?,
+                    "pending File Enumeration generated records differ: {name}"
+                );
+            }
         }
     }
     let live: BTreeSet<_> = session.tables().map(|table| table.name.clone()).collect();
