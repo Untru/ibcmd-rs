@@ -37,7 +37,8 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
         Vec::new(),
         config.legacy_source_version()?,
     );
-    crate::mssql_dump::read_config_dump_info(&dump)
+    // Inventory-only reads still install the shared offline storage view.
+    ibcmd_cancel::exclusive(|| crate::mssql_dump::read_config_dump_info(&dump))
 }
 
 /// Version comparison intentionally differs from editor byte-diff status.
@@ -239,17 +240,19 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
     );
     dump.objects = names.to_vec();
     let sink = Arc::new(ObjectSink::new(root)?);
-    let report = dump_config_with(
-        &dump,
-        DumpHooks {
-            rows_snapshot: None,
-            sql: None,
-            sink: Some(sink.clone()),
-            object_recursion: Some(recursive),
-            select_objects: Some(crate::stored_objects::stored_rows_selected),
-            native_versions: false,
-        },
-    )?;
+    let report = ibcmd_cancel::exclusive(|| {
+        dump_config_with(
+            &dump,
+            DumpHooks {
+                rows_snapshot: None,
+                sql: None,
+                sink: Some(sink.clone()),
+                object_recursion: Some(recursive),
+                select_objects: Some(crate::stored_objects::stored_rows_selected),
+                native_versions: false,
+            },
+        )
+    })?;
     report.ensure_selected_complete()?;
     sink.publish()
 }
