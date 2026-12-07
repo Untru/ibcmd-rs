@@ -3182,9 +3182,20 @@ impl RootPatchDefaults {
         if !FormRootPropertyBagSchema::admits_stored_patch_keys(&keys) {
             return None;
         }
+        if !keys.is_empty()
+            && FormRootPropertyBagSchema::admits_stored_keys_for_class(
+                FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE,
+                &keys,
+            )
+            && FormRootPropertyBagSchema::SETTINGS_COMPOSER_STORED_DEFAULTS
+                .iter()
+                .any(|(key, value)| values.get(*key).copied() != Some(*value))
+        {
+            return None;
+        }
         let report_values =
             if let Some(form_type) = values.get(FormRootPropertyBagSchema::REPORT_FORM_TYPE_KEY) {
-                if !is_form_property_bag_enum_value(form_type, FORM_REPORT_FORM_TYPE_UUID) {
+                if !is_measured_stored_report_form_type(form_type) {
                     return None;
                 }
                 FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
@@ -3355,8 +3366,8 @@ fn native_root_property_bag(
                             && let Some(explicit) = properties.auto_fill_check
                         {
                             anyhow::ensure!(
-                                is_form_property_bag_bool_value(&value),
-                                "stored AutoFillCheck is not a Boolean"
+                                is_complete_stored_form_property_bag_bool(&value),
+                                "stored AutoFillCheck is not a complete measured Boolean"
                             );
                             value = format!("{{\"B\",{}}}", u8::from(explicit));
                         }
@@ -3430,8 +3441,8 @@ fn native_root_property_bag(
             }
             if let Some(value) = enumerated(
                 "ReportFormType",
-                "acbc2eeb-2efb-48e4-b78a-661fd09fcf80",
-                &[("Main", "0"), ("Settings", "1"), ("Variant", "2")],
+                FORM_REPORT_FORM_TYPE_UUID,
+                &FormRootPropertyBagSchema::REPORT_FORM_TYPE_VALUES,
             )? {
                 bag.push(("7", value));
             }
@@ -3474,26 +3485,30 @@ fn native_root_property_bag(
         // Both forms of both corpora whose main attribute is a settings
         // composer store keys 12, 16 and 28 as constants and key 23 as the
         // `<CustomSettingsFolder>` item's id, the report's own key 23.
-        "dcsset:SettingsComposer"
-            if properties.root_scalars.contains_key("CustomSettingsFolder") =>
+        FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE
+            if properties
+                .root_scalars
+                .contains_key(FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_XML_NAME) =>
         {
-            bag.push(("12", "{\"S\",\"\"}".to_string()));
-            bag.push(("16", "{\"B\",0}".to_string()));
+            bag.extend(
+                FormRootPropertyBagSchema::SETTINGS_COMPOSER_STORED_DEFAULTS
+                    .map(|(key, value)| (key, value.to_owned())),
+            );
             bag.push((
-                "23",
+                FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
                 format!(
                     "{{\"N\",{}}}",
                     item_id(
                         properties
                             .root_scalars
-                            .get("CustomSettingsFolder")
+                            .get(FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_XML_NAME)
                             .map(|value| value.trim())
                     )?
                 ),
             ));
-            bag.push(("28", "{\"B\",0}".to_string()));
+            bag.sort_by_key(|(key, _)| key.parse::<u8>().expect("numeric root bag key"));
         }
-        "dcsset:SettingsComposer" => {
+        FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE => {
             return Err(anyhow!(
                 "a settings-composer form's property bag is not measured"
             ));
@@ -16850,6 +16865,38 @@ fn format_form_table_period_value(period: &FormXmlTablePeriod) -> Option<String>
     }
 }
 
+/// Patch admission is stronger than the older field recognizer: do not
+/// classify a stored report type unless its entire value is a measured enum.
+fn is_measured_stored_report_form_type(value: &str) -> bool {
+    let value = value.trim();
+    if scan_balanced_braces(value, 0).ok() != Some(value.len()) {
+        return false;
+    }
+    let Ok(fields) = scan_braced_fields(value, 0) else {
+        return false;
+    };
+    let [_, _, code] = fields.as_slice() else {
+        return false;
+    };
+    is_form_property_bag_enum_value(value, FORM_REPORT_FORM_TYPE_UUID)
+        && FormRootPropertyBagSchema::REPORT_FORM_TYPE_VALUES
+            .iter()
+            .any(|(_, measured)| value[code.clone()].trim() == *measured)
+}
+
+/// An explicit XML edit may replace a stored Boolean only when no extra
+/// physical fields or trailing data would be lost by the replacement.
+fn is_complete_stored_form_property_bag_bool(value: &str) -> bool {
+    let value = value.trim();
+    if scan_balanced_braces(value, 0).ok() != Some(value.len()) {
+        return false;
+    }
+    let Ok(fields) = scan_braced_fields(value, 0) else {
+        return false;
+    };
+    fields.len() == 2 && is_form_property_bag_bool_value(value)
+}
+
 fn is_form_property_bag_enum_value(value: &str, uuid: &str) -> bool {
     let value = value.trim();
     let Ok(fields) = scan_braced_fields(value, 0) else {
@@ -26674,6 +26721,194 @@ mod tests {
                 },
             );
             assert_eq!(result.is_ok(), expected);
+        }
+        Ok(())
+    }
+
+    // Only test-owned generated form bodies are changed; the complete body
+    // must remain parseable before we ask the ordinary patch path to load it.
+    fn with_test_root_bag_value(body: &str, key: &str, value: &str) -> anyhow::Result<Vec<u8>> {
+        let container = super::FormBodyContainer::parse(body)?;
+        let layout = &body[container.layout_range.clone()];
+        let fields = super::scan_braced_fields(layout, 0)?;
+        let range = super::form_root_property_bag_value_range(layout, &fields, key)
+            .expect("generated control has the tested key");
+        let mut altered = body.to_owned();
+        let start = container.layout_range.start;
+        altered.replace_range(start + range.start..start + range.end, value);
+        let stored = super::deflate_raw(altered.as_bytes())?;
+        super::parse_form_body_blob(&stored)?;
+        Ok(stored)
+    }
+
+    #[test]
+    fn refuses_unmeasured_settings_composer_constants_on_same_class_patch() -> anyhow::Result<()> {
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect).replace(
+                "version=",
+                "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" version=",
+            );
+            let xml = format!(
+                "{head}<CustomSettingsFolder>SettingsGroup</CustomSettingsFolder>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/>\
+                 <ChildItems><UsualGroup name=\"SettingsGroup\" id=\"2\"></UsualGroup></ChildItems>\
+                 <Attributes><Attribute name=\"Composer\" id=\"1\"><Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type>\
+                 <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            let valid = super::deflate_raw(body.as_bytes())?;
+            super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&valid),
+            )?;
+            for (key, value) in [
+                ("12", r#"{"S","NonDefault"}"#),
+                ("16", r#"{"B",1}"#),
+                ("28", r#"{"B",1}"#),
+            ] {
+                let stored = with_test_root_bag_value(&body, key, value)?;
+                let error = super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )
+                .expect_err("nondefault stored SettingsComposer state must not be overwritten");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot read stored Form root defaults"),
+                    "{dialect} key {key}: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unmeasured_report_form_type_on_same_class_patch() -> anyhow::Result<()> {
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let xml = format!(
+                "{head}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+                 <ReportResultViewMode>Auto</ReportResultViewMode>\
+                 <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+                 <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            let valid = super::deflate_raw(body.as_bytes())?;
+            super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&valid),
+            )?;
+            let uuid = super::FORM_REPORT_FORM_TYPE_UUID;
+            for value in [
+                format!(r##"{{"#",{uuid}}}"##),
+                format!(r##"{{"#",{uuid},99}}"##),
+                format!(r##"{{"#",{uuid},0,"Extra"}}"##),
+            ] {
+                let stored = with_test_root_bag_value(&body, "7", &value)?;
+                let error = super::pack_native_form_body_blob_for_patch(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    Some(&stored),
+                )
+                .expect_err("an unmeasured stored ReportFormType must not be reclassified");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot read stored Form root defaults"),
+                    "{dialect}: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_auto_fill_check_is_never_overwritten_when_editing_catalog() -> anyhow::Result<()>
+    {
+        use super::{
+            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
+        };
+        use ibcmd_form_body::FormLayout;
+
+        let head = FORM_XML_HEAD.replace("2.20", "2.21");
+        let xml = format!(
+            "{head}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let edited = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
+        for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
+            let compile = |xml: &str, defaults| {
+                compile_xml_2_21_form_body_with_defaults(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    layout,
+                    defaults,
+                )
+            };
+            let body = compile(
+                &xml,
+                RootPatchDefaults {
+                    catalog_storage_values: [Some(r#"{"B",1}"#.to_owned()), None, None],
+                    ..Default::default()
+                },
+            )?;
+            let unmeasured = r#"{"B",1,"Extra"}"#;
+            let stored = with_test_root_bag_value(&body, "24", unmeasured)?;
+            let defaults = || {
+                RootPatchDefaults::from_base(&stored)
+                    .expect("the base preserves the original value")
+            };
+            let unchanged = compile(&xml, defaults())?;
+            let check_preserved = |body: &str| -> anyhow::Result<()> {
+                let blob = super::deflate_raw(body.as_bytes())?;
+                assert_eq!(
+                    RootPatchDefaults::from_base(&blob)
+                        .unwrap()
+                        .catalog_storage_values[0]
+                        .as_deref(),
+                    Some(unmeasured)
+                );
+                Ok(())
+            };
+            check_preserved(&unchanged)?;
+            let patched = compile(&edited, defaults());
+            if layout == FormLayout::V8_5_1 {
+                let error = patched.expect_err(
+                    "8.5 explicit overwrite requires complete measured Boolean storage",
+                );
+                assert!(
+                    error.to_string().contains("stored AutoFillCheck"),
+                    "{error}"
+                );
+            } else {
+                // The 8.3 storage path never overwrites this stored value.
+                check_preserved(&patched?)?;
+            }
         }
         Ok(())
     }

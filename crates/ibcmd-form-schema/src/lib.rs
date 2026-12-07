@@ -6570,9 +6570,20 @@ impl FormRootPropertyBagSchema {
     ];
     pub const CATALOG_KEYS: [&'static str; 4] = ["0", "24", "25", "26"];
     pub const DOCUMENT_KEYS: [&'static str; 6] = ["2", "3", "4", "24", "25", "26"];
+    pub const SETTINGS_COMPOSER_TYPE: &'static str = "dcsset:SettingsComposer";
+    /// On the measured settings-composer forms these storage-only fields
+    /// are fixed. They share key numbers with report fields, but not their
+    /// semantics: enforce these constants only for the complete composer bag.
+    pub const SETTINGS_COMPOSER_STORED_DEFAULTS: [(&'static str, &'static str); 3] = [
+        ("12", "{\"S\",\"\"}"),
+        ("16", "{\"B\",0}"),
+        ("28", "{\"B\",0}"),
+    ];
     pub const SETTINGS_COMPOSER_KEYS: [&'static str; 4] = ["12", "16", "23", "28"];
     pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
     pub const REPORT_FORM_TYPE_KEY: &'static str = "7";
+    pub const REPORT_FORM_TYPE_VALUES: [(&'static str, &'static str); 3] =
+        [("Main", "0"), ("Settings", "1"), ("Variant", "2")];
     pub const REPORT_SOURCE_KEYS: [&'static str; 8] = ["5", "6", "7", "20", "21", "23", "27", "29"];
     /// Report defaults and variant state that Form.xml does not express.
     pub const REPORT_STORED_STATE_KEYS: [&'static str; 13] = [
@@ -6589,7 +6600,7 @@ impl FormRootPropertyBagSchema {
             "cfg:DynamicList",
             "cfg:DocumentObject",
             Self::REPORT_OBJECT_TYPE,
-            "dcsset:SettingsComposer",
+            Self::SETTINGS_COMPOSER_TYPE,
         ]
         .into_iter()
         .any(|class| Self::admits_stored_keys_for_class(class, keys))
@@ -6634,7 +6645,7 @@ impl FormRootPropertyBagSchema {
                             || Self::REPORT_STORED_STATE_KEYS.contains(key)
                     })
             }
-            "dcsset:SettingsComposer" => exact(&Self::SETTINGS_COMPOSER_KEYS),
+            Self::SETTINGS_COMPOSER_TYPE => exact(&Self::SETTINGS_COMPOSER_KEYS),
             _ => false,
         }
     }
@@ -6824,6 +6835,7 @@ pub struct FormRootItemReferenceSchema {
 }
 
 impl FormRootItemReferenceSchema {
+    pub const CUSTOM_SETTINGS_FOLDER_XML_NAME: &'static str = "CustomSettingsFolder";
     pub const CUSTOM_SETTINGS_FOLDER_KEY: &'static str = "23";
     pub const GROUP_LIST_KEY: &'static str = "1";
 
