@@ -17,8 +17,8 @@ use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, InterfacePart, InterfaceSelection, Inventory,
     KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
     PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
-    apply_xml_translations, preview_interface, resolve, translate_model_trees, translate_nstr,
-    validate_interface_languages,
+    apply_edt_languages, apply_xml_translations, is_edt_language_manifest, preview_interface,
+    resolve, translate_model_trees, translate_nstr, validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -410,15 +410,34 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     };
     let translated = match input.mode {
         TranslationMode::Interface => {
-            let inventory = preview_interface(&tree, &projects, &options, &input.selection)
+            let (source, base) = if input.source_format == SourceFormat::Edt {
+                let source =
+                    apply_edt_languages(&tree, &projects, &owner).map_err(anyhow::Error::msg)?;
+                let base = base
+                    .as_ref()
+                    .zip(base_owner.as_deref())
+                    .map(|(tree, owner)| apply_edt_languages(tree, &projects, owner))
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?;
+                (source, base)
+            } else {
+                (Cow::Borrowed(&tree), base.as_ref().map(Cow::Borrowed))
+            };
+            let inventory = preview_interface(&source, &projects, &options, &input.selection)
                 .map_err(anyhow::Error::msg)?;
             check_inventory(args, report, inventory, None)?;
-            validate_interface_languages(&tree, base.as_ref(), &options)
+            validate_interface_languages(&source, base.as_deref(), &options)
                 .map_err(anyhow::Error::msg)?;
             if args.dry_run {
                 return Ok(None);
             }
-            translate_interface(&tree, base.as_ref(), &projects, &options, &input.selection)?
+            translate_interface(
+                &source,
+                base.as_deref(),
+                &projects,
+                &options,
+                &input.selection,
+            )?
         }
         TranslationMode::Model => {
             let translated = translate_model(
@@ -454,6 +473,26 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     );
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
+    let translated = if input.source_format == SourceFormat::Edt
+        && input.mode == TranslationMode::Interface
+        && translated
+            .entries()
+            .iter()
+            .any(|file| is_edt_language_manifest(file.path().as_str()))
+    {
+        // The compiler consumes the registered Language objects. The copied
+        // .tlx resources are inputs to the translation step only.
+        SourceTree::new(
+            translated
+                .entries()
+                .iter()
+                .filter(|file| !is_edt_language_manifest(file.path().as_str()))
+                .cloned()
+                .collect(),
+        )?
+    } else {
+        translated
+    };
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
     let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
