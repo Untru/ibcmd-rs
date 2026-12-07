@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     dropin::{
-        extension_query::{pg_binary, pg_number, pg_text, postgres_inventory, postgres_layout},
+        extension_query::{pg_binary, pg_number, pg_text, postgres_layout},
         extension_save::{
             read_archive,
             sql::{pg_layout, pg_parts, pg_settled},
@@ -72,57 +72,90 @@ pub(super) fn apply_existing(
             "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
         );
         pg_settled(reader)?;
-        postgres_layout(reader)?;
-        let registry = pg_rows(reader)?;
-        let entries = registry
-            .values()
-            .map(|row| {
-                crate::cancel::check()?;
+        visit_held_members(
+            reader,
+            Some(version),
+            |inventory| {
                 ensure!(
-                    row.master == RegistryLayout::EMPTY_FILE_MASTER_NODE,
-                    "unclassified extension master node"
+                    inventory.iter().any(|(member, _, _)| member == name),
+                    "named existing extension missing from held registry"
                 );
-                require_registry_epoch(&row.blob, row.epoch.stamp()?)?;
-                Ok(NativeRegistryEntry::from_fields(
-                    row.id,
-                    row.name.clone(),
-                    row.order,
-                    row.purpose,
-                    row.scope,
-                    row.distributed,
-                    &row.blob,
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let inventory = local_stage_members(&entries)?;
-        ensure!(
-            inventory.iter().any(|(member, _, _)| member == name),
-            "named existing extension missing from held registry"
-        );
-        cas_census(reader)?;
-        for (member, id, root) in inventory {
-            validate_name(&member)?;
-            let active =
-                Archive::from_active(read_archive(cas_digest(root)?, Some(version), |hashes| {
-                    hashes
-                        .iter()
-                        .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
-                        .collect()
-                })?)?;
-            let row = registry
-                .get(&id)
-                .context("selected registry preimage missing")?;
-            require_existing_content_preimage(
-                &row.blob,
-                row.epoch.stamp()?,
-                sha1::Sha1::digest(&active.rows["configinfo"]).into(),
-                &activation::identity_version(&active)?,
-            )?;
-        }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
         reader.extension_base_provider()?;
         Ok(())
     })?;
     Ok(activation::Report::no_op(name))
+}
+
+type MemberIdentity = (String, [u8; 16], [u8; RegistryLayout::DIGEST_BYTES]);
+
+/// Stage admission must establish the same ordinary content preimage as
+/// settled apply, including every unselected registry peer. A preserved
+/// byte-for-byte registry is not sufficient if its physical epoch or root
+/// Version is already inconsistent. Visit after complete identity admission
+/// so no-op apply need not retain all decoded extension archives in memory.
+fn visit_held_members(
+    reader: &mut PostgresMetadataReader<'_>,
+    version: Option<Version>,
+    admit: impl FnOnce(&[MemberIdentity]) -> Result<()>,
+    mut visit: impl FnMut(Member) -> Result<()>,
+) -> Result<()> {
+    postgres_layout(reader)?;
+    let registry = pg_rows(reader)?;
+    let entries = registry
+        .values()
+        .map(|row| {
+            crate::cancel::check()?;
+            ensure!(
+                row.master == RegistryLayout::EMPTY_FILE_MASTER_NODE,
+                "unclassified extension master node"
+            );
+            require_registry_epoch(&row.blob, row.epoch.stamp()?)?;
+            Ok(NativeRegistryEntry::from_fields(
+                row.id,
+                row.name.clone(),
+                row.order,
+                row.purpose,
+                row.scope,
+                row.distributed,
+                &row.blob,
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inventory = local_stage_members(&entries)?;
+    admit(&inventory)?;
+    cas_census(reader)?;
+    for (name, physical_id, root) in inventory {
+        validate_name(&name)?;
+        let active = Archive::from_active(read_archive(cas_digest(root)?, version, |hashes| {
+            hashes
+                .iter()
+                .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
+                .collect()
+        })?)?;
+        ensure!(
+            version == Some(active.version),
+            "captured PostgreSQL extension profile differs from source"
+        );
+        let row = registry
+            .get(&physical_id)
+            .context("selected registry preimage missing")?;
+        require_existing_content_preimage(
+            &row.blob,
+            row.epoch.stamp()?,
+            sha1::Sha1::digest(&active.rows["configinfo"]).into(),
+            &activation::identity_version(&active)?,
+        )?;
+        visit(Member {
+            name,
+            physical_id,
+            active,
+        })?;
+    }
+    Ok(())
 }
 
 fn cas_census(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
@@ -236,30 +269,20 @@ fn plan(
     input: &mut Input,
     temporary: Option<&Path>,
 ) -> Result<StagePlan> {
-    let inventory = local_stage_members(&postgres_inventory(reader)?)?;
-    input.require_inventory(&inventory)?;
     let mut plan = StagePlan::default();
-    if inventory.is_empty() {
-        return Ok(plan);
-    }
     let mut members = Vec::new();
-    members.try_reserve_exact(inventory.len())?;
-    for (name, physical_id, root) in inventory {
-        let active = Archive::from_active(read_archive(cas_digest(root)?, None, |hashes| {
-            hashes
-                .iter()
-                .map(|&hash| Ok((hash, pg_parts(reader, hash)?)))
-                .collect()
-        })?)?;
-        ensure!(
-            input.version() == Some(active.version),
-            "captured PostgreSQL extension profile differs from source"
-        );
-        members.push(Member {
-            name,
-            physical_id,
-            active,
-        });
+    visit_held_members(
+        reader,
+        input.version(),
+        |inventory| input.require_inventory(inventory),
+        |member| {
+            members.try_reserve(1)?;
+            members.push(member);
+            Ok(())
+        },
+    )?;
+    if members.is_empty() {
+        return Ok(plan);
     }
     let base = reader.extension_base_provider()?;
     for member in members {

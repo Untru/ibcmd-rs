@@ -20,6 +20,8 @@ enum Fault {
     MissingPeer,
     BadEpoch,
     BadVersion,
+    BadSelectedEpoch,
+    BadSelectedVersion,
     UnknownCas,
     MissingSelected,
     WrongDialect,
@@ -386,6 +388,8 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
                 ]);
             }
         }
+    } else if query.starts_with("SELECT CASE WHEN\n EXISTS(SELECT 1 FROM pg_catalog.pg_class WHERE oid='public.configcassave'") {
+        result.push(vec!["1".into()]);
     } else if query == "SELECT count(*) FROM ONLY public.config" {
         result.push(vec![(fixture.base.len() * 2).to_string()]);
     } else if query == "SELECT count(*) FROM ONLY public.configcas" {
@@ -393,7 +397,7 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             (fixture.packed.len() * 2 + usize::from(fixture.fault == Fault::UnknownCas))
                 .to_string(),
         ]);
-    } else if query.starts_with("SELECT count(*) FROM ONLY public.") && !query.contains("WHERE") {
+    } else if (query.starts_with("SELECT count(*) FROM ONLY public.") || query.starts_with("SELECT count(*)::bigint FROM ONLY public.")) && !query.contains("WHERE") {
         result.push(vec![
             usize::from(fixture.fault == Fault::Prepared && query.ends_with(".configcassave"))
                 .to_string(),
@@ -416,8 +420,22 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             })
             .to_string(),
         ]);
+    } else if query.starts_with("SELECT encode(_idrref") && query.ends_with("FROM ONLY public._extensionsinfongs") {
+        // Empty next-generation registry.
     } else if query.starts_with("SELECT encode(_idrref") {
         for (i, (name, blob)) in fixture.registry().into_iter().enumerate() {
+            let epoch = if (fixture.fault == Fault::BadEpoch && i == 1)
+                || (fixture.fault == Fault::BadSelectedEpoch && i == 0)
+            {
+                "0"
+            } else {
+                "12"
+            };
+            if query.contains("_extensionorder::bigint,_extname::text") {
+                // Complete retained postimage census for the stage writer.
+                result.push(vec![hex(&[(i + 1) as u8; 16]), (i+1).to_string(), name.into(), "2026-12-06 12:00:00".into(), "1".into(), "1".into(), hex(blob), Registry::EMPTY_FILE_MASTER_NODE.into(), "f".into(), epoch.into()]);
+                continue;
+            }
             let mut fields = vec![
                 hex(&[(i + 1) as u8; 16]),
                 name.into(),
@@ -430,11 +448,7 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             ];
             if query.contains("_version::bigint") {
                 fields.push("2026-12-06 12:00:00".into());
-                fields.push(if fixture.fault == Fault::BadEpoch && i == 1 {
-                    "0".into()
-                } else {
-                    "12".into()
-                });
+                fields.push(epoch.into());
             }
             result.push(fields);
         }
@@ -454,6 +468,28 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             hex(EMPTY_GENERATION),
             hex(EMPTY_GENERATION),
         ]);
+    } else if query.starts_with("SELECT filename::text,partno::bigint,creation::text,modified::text") {
+        let mut add = |name: &str, part: usize, total: usize, payload: &[u8]| {
+            result.push(vec![name.into(),part.to_string(),"2026-12-06 12:00:00".into(),"2026-12-06 12:00:00".into(),"0".into(),total.to_string(),hex(payload),payload.len().to_string()]);
+        };
+        if query.ends_with("FROM ONLY public.config") {
+            for (name, bytes) in &fixture.base {
+                let split = bytes.len() / 2;
+                for (part, payload) in [&bytes[..split], &bytes[split..]].into_iter().enumerate() {
+                    add(name, part, bytes.len(), payload);
+                }
+            }
+        } else if query.ends_with("FROM ONLY public.configcas") {
+            for (hash, bytes) in &fixture.packed {
+                let name = hash.to_hex();
+                let split = bytes.len() / 2;
+                for (part, payload) in [&bytes[..split], &bytes[split..]].into_iter().enumerate() {
+                    add(&name, part, bytes.len(), payload);
+                }
+            }
+        } else {
+            ensure!(query.ends_with("FROM ONLY public.configsave") || query.ends_with("FROM ONLY public.configcassave") || query.ends_with("FROM ONLY public.params"), "unexpected full stage census");
+        }
     } else if query.contains("FROM ONLY public.config WHERE position(") {
         result = fixture.base_parts(true);
     } else if query.starts_with("SELECT filename::text,partno::bigint")
@@ -695,6 +731,138 @@ fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
     named_export_fixture_with(format, fault, |_, _| {})
 }
 
+fn ordinary_registry_fixture(format: u32, fault: Fault) -> Fixture {
+    // Align the synthetic counted registry Version with the existing clean
+    // CFE's empty root Version. This affects only the loopback fixture.
+    let mut fixture = named_export_fixture(format, fault);
+    let version_end = fixture.blob.len() - Registry::TRAILER_BYTES;
+    assert_eq!(
+        &fixture.blob[version_end - 5..version_end],
+        &[Registry::UTF8_MARKER, 3, b'1', b'.', b'0']
+    );
+    fixture.blob.splice(
+        version_end - 5..version_end,
+        [Registry::EMPTY_STRING_MARKER],
+    );
+    let mut fixture = fixture.with_peer();
+    if fault == Fault::BadVersion {
+        let peer = fixture.peer.as_mut().unwrap();
+        let index = peer.len() - Registry::TRAILER_BYTES - 1;
+        peer.splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
+    }
+    if fault == Fault::BadSelectedVersion {
+        let index = fixture.blob.len() - Registry::TRAILER_BYTES - 1;
+        fixture
+            .blob
+            .splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
+    }
+    fixture
+}
+
+#[test]
+fn postgres_bundle_and_named_stage_require_complete_registry_preimage() {
+    for (format, platform, expected) in [
+        (80327, "8.3.27.2214", "external/test_extension/expected"),
+        (80501, "8.5.1.1529", "external/v85_extension/test_extension"),
+    ] {
+        for named in [true, false] {
+            for fault in [
+                Fault::BadEpoch,
+                Fault::BadVersion,
+                Fault::BadSelectedEpoch,
+                Fault::BadSelectedVersion,
+                Fault::None,
+            ] {
+                let scratch = crate::test_scratch::TestScratch::new("pg-stage-held-registry");
+                let settings = scratch.join("settings.json");
+                std::fs::write(&settings, "{}").unwrap();
+                let fixture = ordinary_registry_fixture(format, fault);
+                let file = if named {
+                    let root = CasHash::parse_hex(&hex(
+                        &fixture.blob[Registry::MAGIC.len()..Registry::PREFIX_BYTES]
+                    ))
+                    .unwrap();
+                    let source = super::super::read_archive(root, None, |hashes| {
+                        hashes
+                            .iter()
+                            .map(|&hash| Ok((hash, fixture.parts(&hash.to_hex())?)))
+                            .collect()
+                    })
+                    .unwrap();
+                    let file = scratch.join("source.cfe");
+                    super::super::write_test_cfe(source.rows, &file).unwrap();
+                    file
+                } else {
+                    let tree = scratch.join("source");
+                    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures")
+                        .join(expected);
+                    let files = exact_source_tree(&source);
+                    for name in ["E", "F"] {
+                        for (path, bytes) in &files {
+                            let dest = tree.join(name).join(path);
+                            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                            std::fs::write(dest, bytes).unwrap();
+                        }
+                    }
+                    if fault != Fault::None {
+                        // Attempt a real ordinary root Version change. An
+                        // invalid held peer must refuse before any write even
+                        // when the input is not an exact replay.
+                        let path = tree.join("E/Configuration.xml");
+                        let old = std::fs::read_to_string(&path).unwrap();
+                        let new = old.replacen("<Version/>", "<Version>1.0.1</Version>", 1);
+                        assert_ne!(old, new);
+                        std::fs::write(path, new).unwrap();
+                    }
+                    tree
+                };
+                let (code, log) =
+                    with_pg_wire_wait(fixture, std::time::Duration::from_secs(60), |target| {
+                        let mut args = vec!["config".into()];
+                        if named {
+                            args.extend(["load".into(), "--extension=E".into()]);
+                        } else {
+                            args.extend(["import".into(), "all-extensions".into()]);
+                        }
+                        args.extend([
+                            "--dbms=PostgreSQL".into(),
+                            format!("--db-server={}:{}", target.host, target.port),
+                            "--db-name=synthetic_cfe".into(),
+                            format!("--platform={platform}"),
+                            format!("--settings={}", settings.display()),
+                            file.display().to_string(),
+                        ]);
+                        crate::dropin::run_infobase(
+                            &args
+                                .into_iter()
+                                .map(std::ffi::OsString::from)
+                                .collect::<Vec<_>>(),
+                        )
+                    });
+                if fault == Fault::None {
+                    assert_eq!(code, 0, "{platform} named={named}");
+                    assert_eq!(log.last().map(String::as_str), Some("COMMIT"));
+                } else {
+                    assert_ne!(code, 0, "accepted stale {platform} named={named} {fault:?}");
+                    assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+                    assert!(
+                        log.iter().any(
+                            |q| q.contains("_version::bigint FROM ONLY public._extensionsinfo")
+                        )
+                    );
+                    assert!(log.iter().all(|q| !q.starts_with(
+                        "SELECT filename::text,partno::bigint,creation::text,modified::text"
+                    )));
+                }
+                assert!(log.iter().all(|q| !q.starts_with("INSERT")
+                    && !q.starts_with("UPDATE")
+                    && !q.starts_with("DELETE")));
+            }
+        }
+    }
+}
+
 #[test]
 fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
     for (format, platform) in [(80327, "8.3.27.2214"), (80501, "8.5.1.1529")] {
@@ -712,25 +880,7 @@ fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
             Fault::ChangedOid,
             Fault::Commit,
         ] {
-            // The existing synthetic CFE root Version is empty; the wire
-            // fixture has a counted "1.0" Version field. Align only the fixture
-            // Version for the complete held registry check, not platform data.
-            let mut fixture = named_export_fixture(format, fault);
-            let version_end = fixture.blob.len() - Registry::TRAILER_BYTES;
-            assert_eq!(
-                &fixture.blob[version_end - 5..version_end],
-                &[Registry::UTF8_MARKER, 3, b'1', b'.', b'0']
-            );
-            fixture.blob.splice(
-                version_end - 5..version_end,
-                [Registry::EMPTY_STRING_MARKER],
-            );
-            let mut fixture = fixture.with_peer();
-            if fault == Fault::BadVersion {
-                let peer = fixture.peer.as_mut().unwrap();
-                let index = peer.len() - Registry::TRAILER_BYTES - 1;
-                peer.splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
-            }
+            let mut fixture = ordinary_registry_fixture(format, fault);
             if fault == Fault::MissingSelected {
                 fixture.blob.clear();
             }
