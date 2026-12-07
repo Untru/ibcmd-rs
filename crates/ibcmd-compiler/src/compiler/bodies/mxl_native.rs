@@ -1209,7 +1209,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                         .map(str::trim);
                     ensure!(
                         fill_type == Some("Parameter"),
-                        "a cell spells both <tl> and <parameter> without Parameter fill"
+                        "a cell with both localized text and a parameter requires Parameter fill"
                     );
                     // The parameter format publishes only its parameter reference.
                     // EDT can also retain the localized text used in the editor.
