@@ -278,7 +278,76 @@ fn ordinary_module(blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
-impl Provider<'_, '_> {
+impl<'a, 'r> Provider<'a, 'r> {
+    fn new(old: &'r Rows<'a>, staged: &'r Rows<'a>, profile: BootstrapProfile) -> Result<Self> {
+        Ok(Self {
+            old,
+            staged,
+            changed: RefCell::default(),
+            template_owners: RefCell::default(),
+            profile,
+            compatibility: parse_version_plain(
+                &old.plain(service::VERSION)?
+                    .context("missing active version")?,
+            )?
+            .compatibility,
+        })
+    }
+
+    /// Classify every physically staged body of a declared CommonTemplate
+    /// even when its bytes are identical. Both ordinary publication routes
+    /// must bind the root owner, exact retained descriptor, suffix and codec.
+    fn validate_staged_templates(&self, inputs: &Inputs) -> Result<()> {
+        let root_owner =
+            parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
+                .configuration_uuid;
+        let root = ibcmd_restructure::brace::parse_row_strict(
+            inputs
+                .old_descriptors
+                .get(&root_owner)
+                .context("missing active root descriptor")?,
+        )?;
+        let templates: BTreeSet<_> = configuration_service_facts(&root)?
+            .children
+            .into_iter()
+            .find_map(|(kind, ids)| (kind == COMMON_TEMPLATE_KIND).then_some(ids))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        for name in self.staged.names() {
+            if let RowName::Body { owner, suffix } = parse_row_name(name)
+                && templates.contains(owner)
+            {
+                self.validate_template_body(name, owner, suffix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_template_versions(&self, inputs: &Inputs) -> Result<()> {
+        let changed = self.changed.borrow();
+        for (owner, body) in self.template_owners.borrow().iter() {
+            for name in [owner, body] {
+                let before = inputs
+                    .old_versions
+                    .get(name)
+                    .context("scalar template has no active version entry")?;
+                let after = inputs
+                    .new_versions
+                    .get(name)
+                    .context("scalar template has no staged version entry")?;
+                ensure!(
+                    !uuid::Uuid::parse_str(before)?.is_nil()
+                        && !uuid::Uuid::parse_str(after)?.is_nil()
+                        && (!changed.contains(body) || before != after),
+                    "selected scalar template owner/body version is nil or did not advance: {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn validate_template_body(&self, name: &str, owner: &str, suffix: &str) -> Result<()> {
         // The caller binds the declared root owner; the shared apply
         // checker independently resolves it in its complete graph. Never
@@ -440,44 +509,8 @@ pub(super) fn check_change(
             .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
         "metadata descriptor changes require a typed service transition"
     );
-    let provider = Provider {
-        old: &old,
-        staged: &staged,
-        changed: RefCell::default(),
-        template_owners: RefCell::default(),
-        profile,
-        compatibility: parse_version_plain(
-            &old.plain(service::VERSION)?
-                .context("missing active version")?,
-        )?
-        .compatibility,
-    };
-    // Classify every physically staged body of a declared CommonTemplate
-    // before the generic comparator can regard identical unknown roles as
-    // harmless. This also refuses an otherwise unclassified extra suffix.
-    let root_owner = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?
-        .configuration_uuid;
-    let root = ibcmd_restructure::brace::parse_row_strict(
-        inputs
-            .old_descriptors
-            .get(&root_owner)
-            .context("missing active root descriptor")?,
-    )?;
-    let templates: BTreeSet<_> = configuration_service_facts(&root)?
-        .children
-        .into_iter()
-        .find_map(|(kind, ids)| (kind == COMMON_TEMPLATE_KIND).then_some(ids))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
-    for name in staged.names() {
-        if let RowName::Body { owner, suffix } = parse_row_name(name)
-            && templates.contains(owner)
-        {
-            provider.validate_template_body(name, owner, suffix)?;
-        }
-    }
+    let provider = Provider::new(&old, &staged, profile)?;
+    provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
         !verdict.needs_restructuring
@@ -486,8 +519,7 @@ pub(super) fn check_change(
         "shared apply check requires a typed transition: {:?}",
         verdict.reasons
     );
-    let changed = provider.changed.into_inner();
-    let template_owners = provider.template_owners.into_inner();
+    let changed = provider.changed.borrow();
     // Even a body considered semantically safe by the general checker is
     // not admitted here unless its changed bytes were classified as a
     // measured ordinary module or scalar Template.
@@ -503,7 +535,7 @@ pub(super) fn check_change(
         !changed.is_empty(),
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
-    for name in &changed {
+    for name in changed.iter() {
         let before = inputs
             .old_versions
             .get(name)
@@ -517,25 +549,7 @@ pub(super) fn check_change(
             "changed module {name} has no new version identity"
         );
     }
-    for (owner, body) in &template_owners {
-        for name in [owner, body] {
-            let before = inputs
-                .old_versions
-                .get(name)
-                .context("scalar template has no active version entry")?;
-            let after = inputs
-                .new_versions
-                .get(name)
-                .context("scalar template has no staged version entry")?;
-            ensure!(
-                !uuid::Uuid::parse_str(before)?.is_nil()
-                    && !uuid::Uuid::parse_str(after)?.is_nil()
-                    && (!changed.contains(body) || before != after),
-                "selected scalar template owner/body version is nil or did not advance: {name}"
-            );
-        }
-    }
-    Ok(())
+    provider.validate_template_versions(&inputs)
 }
 
 /// The narrow structural route first accounts for every byte of the retained
@@ -646,32 +660,17 @@ pub(super) fn catalog_addition(
             && !uuid::Uuid::parse_str(after)?.is_nil(),
         "changed Catalog has no new nonnil version identity"
     );
-    struct UnchangedBodies<'a, 'r> {
-        old: &'r Rows<'a>,
-        staged: &'r Rows<'a>,
-    }
-    impl RowProvider for UnchangedBodies<'_, '_> {
-        fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
-            Ok(self.old.selected(names))
-        }
-        fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
-            Ok(self.staged.selected(names))
-        }
-        fn validate_copy_body(&self, name: &str, _owner_kind: &str, _suffix: &str) -> Result<()> {
-            ensure!(
-                self.old.same_bytes(self.staged, name),
-                "existing Catalog additive stage changes a body"
-            );
-            Ok(())
-        }
-    }
-    let verdict = ibcmd_apply_check::apply_check::check(
-        &inputs,
-        &UnchangedBodies {
-            old: &old,
-            staged: &staged,
-        },
+    // The complete unrelated stage equality check above remains the rule:
+    // no changed body is admitted in this structural transition. Equality
+    // alone, however, is not the typed admission of a staged template.
+    let provider = Provider::new(&old, &staged, profile)?;
+    provider.validate_staged_templates(&inputs)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    ensure!(
+        provider.changed.borrow().is_empty(),
+        "existing Catalog additive stage changes a body"
     );
+    provider.validate_template_versions(&inputs)?;
     ensure!(
         verdict.needs_restructuring && !verdict.incomplete,
         "shared check did not prove a structural Catalog transition: {:?}",

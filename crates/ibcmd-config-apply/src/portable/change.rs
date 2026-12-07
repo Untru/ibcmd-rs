@@ -157,7 +157,7 @@ pub fn plan_change(
             &context.publication_binding,
             context.profile,
             facts,
-            context.structural_build.context("existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
+            context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
         check_change(source, context.profile)?;
