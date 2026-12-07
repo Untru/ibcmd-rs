@@ -193,33 +193,31 @@ pub(super) fn for_existing(
         .transpose()
 }
 
-/// Resolve the declared target once; retain exact 1529 numbering separately
+/// Resolve the declared target once; retain exact structural build separately
 /// from its coarse XML/physical family, including explicit settings bindings.
 pub(super) fn for_existing_file(
     common: &Common,
     config: &ConnectionConfig,
 ) -> Result<(
     Option<BootstrapProfile>,
-    ibcmd_config_apply::restructure::plan::NameAllocation,
+    Option<ibcmd_config_apply::portable::ExistingStructuralBuild>,
 )> {
     let target = existing_platform(common, config)?;
     Ok((
         target.map(as_profile).transpose()?,
-        name_allocation_for(target),
+        structural_build_for(target),
     ))
 }
 
-fn name_allocation_for(
+fn structural_build_for(
     target: Option<PlatformSpec>,
-) -> ibcmd_config_apply::restructure::plan::NameAllocation {
-    use ibcmd_config_apply::restructure::plan::NameAllocation;
-    if target.is_some_and(|spec| {
-        spec.native_profile()
-            == Some(crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529)
-    }) {
-        NameAllocation::Platform85_1529
-    } else {
-        NameAllocation::AppendOnly
+) -> Option<ibcmd_config_apply::portable::ExistingStructuralBuild> {
+    use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+    use ibcmd_config_apply::portable::ExistingStructuralBuild as Build;
+    match target?.native_profile()? {
+        Native::Platform8_3_27_2214 => Some(Build::Platform83_2214),
+        Native::Platform8_5_1_1529 => Some(Build::Platform85_1529),
+        _ => None,
     }
 }
 
@@ -280,18 +278,22 @@ mod tests {
 
     #[test]
     fn file_structural_name_policy_preserves_exact_build_selection() {
-        use ibcmd_config_apply::restructure::plan::NameAllocation;
+        use ibcmd_config_apply::portable::ExistingStructuralBuild as Build;
         assert_eq!(
-            name_allocation_for(Some(crate::platform::parse("8.5.1.1529").unwrap())),
-            NameAllocation::Platform85_1529
+            structural_build_for(Some(crate::platform::parse("8.5.1.1529").unwrap())),
+            Some(Build::Platform85_1529)
         );
-        for value in ["8.3.27.2214", "8.5.1.1150", "8.5.1"] {
+        assert_eq!(
+            structural_build_for(Some(crate::platform::parse("8.3.27.2214").unwrap())),
+            Some(Build::Platform83_2214)
+        );
+        for value in ["8.3.27", "8.5.1.1150", "8.5.1"] {
             assert_eq!(
-                name_allocation_for(Some(crate::platform::parse(value).unwrap())),
-                NameAllocation::AppendOnly
+                structural_build_for(Some(crate::platform::parse(value).unwrap())),
+                None
             );
         }
-        assert_eq!(name_allocation_for(None), NameAllocation::AppendOnly);
+        assert_eq!(structural_build_for(None), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@ mod change;
 mod check;
 mod structural;
 pub(crate) use change::registration_work;
-pub use change::{ChangeContext, plan_change};
+pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
 pub(crate) use check::has_descriptor_changes;
 pub(crate) use check::validate_native_inventory_bindings;
 pub(crate) use structural::StructuralFacts;

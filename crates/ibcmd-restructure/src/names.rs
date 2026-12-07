@@ -8,9 +8,12 @@
 //! one -- the counter is shared. `Params.DBNamesVersion-DBNames` is `{0,<guid>}`, a new random guid at every
 //! change.
 
-use std::io::{Read, Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -20,6 +23,9 @@ use crate::brace_list;
 
 /// DBNames kind and logical-schema prefix for an allocated attribute field.
 pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+/// Allocated own tabular-section line number (distinct from an unnumbered
+/// standard register line number).
+pub const LINE_NUMBER_FIELD_KIND: &str = "LineNo";
 
 /// Read the whole physical attribute number before any storage suffix. This
 /// is used to refuse a proposed DBNames allocation occupied in real storage.
@@ -37,6 +43,14 @@ pub struct NameEntry {
     pub uuid: String,
     pub kind: String,
     pub number: u64,
+}
+
+impl NameEntry {
+    /// These allocated field roles cannot designate physical table owners.
+    pub fn is_field_role(&self) -> bool {
+        self.kind.eq_ignore_ascii_case(ATTRIBUTE_FIELD_KIND)
+            || self.kind.eq_ignore_ascii_case(LINE_NUMBER_FIELD_KIND)
+    }
 }
 
 /// A parsed `DBNames` (main or an extension's).
@@ -147,6 +161,33 @@ impl DbNames {
         self.entries
             .iter()
             .find(|entry| entry.kind == kind && entry.number == number)
+    }
+
+    /// Validate a held main book before structural allocation, without
+    /// changing the read-only parser or other existing allocation routes.
+    /// All kinds share a number space; an unused historical owner remains
+    /// occupied. Different roles of one UUID are legitimate.
+    pub fn structural_allocation_ledger(&self) -> Result<BTreeMap<u64, &NameEntry>> {
+        ensure!(
+            self.max > 0 && self.max <= i64::MAX as u64,
+            "conflicting DBNames allocation ledger: invalid header"
+        );
+        let mut numbers = BTreeMap::new();
+        let mut owners = BTreeSet::new();
+        for entry in &self.entries {
+            let owner = uuid::Uuid::parse_str(&entry.uuid)
+                .context("invalid DBNames allocation identity")?;
+            ensure!(
+                owner.to_string().eq_ignore_ascii_case(&entry.uuid)
+                    && !entry.kind.is_empty()
+                    && entry.number > 0
+                    && entry.number <= self.max
+                    && numbers.insert(entry.number, entry).is_none()
+                    && owners.insert((owner, entry.kind.to_ascii_lowercase())),
+                "conflicting DBNames allocation ledger: duplicate or out-of-range name/owner"
+            );
+        }
+        Ok(numbers)
     }
 
     /// Appends `{uuid,"kind",number}` and moves the header to `number`. The

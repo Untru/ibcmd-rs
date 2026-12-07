@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    names::DbNames,
-    schema::{DbSchema, SqlType, sql_type},
+    names::{ATTRIBUTE_FIELD_KIND, DbNames, LINE_NUMBER_FIELD_KIND, NameEntry},
+    schema::{DbSchema, SqlType, TableView, sql_type},
     service_cache::{
         CACHE_ORDER, DB_NAMES, DB_NAMES_EXTENSION_PREFIX, DB_NAMES_EXTENSION_VERSION_PREFIX,
         DB_NAMES_VERSION, SI_SUFFIX, SI_VERSIONS, configuration_rows as service,
@@ -71,6 +71,86 @@ fn compressed_descriptors(rows: &Rows<'_>) -> Result<BTreeMap<String, Vec<u8>>> 
         .collect()
 }
 
+/// Bind the complete declared relation/attribute census to the typed main
+/// ledger. A retained historical allocation may be absent from DBSchema, but
+/// a declared physical allocation may not be absent from its ledger or owned
+/// by a different naming role. System names and nested unnumbered table
+/// entries use the ledger's explicit name, not an inferred numeric suffix.
+fn validate_declared_allocations(schema: &DbSchema, names: &DbNames) -> Result<()> {
+    let ledger = names.structural_allocation_ledger()?;
+    ensure!(
+        names.max < i64::MAX as u64,
+        "conflicting DBNames allocation ledger: no representable append allocation"
+    );
+    let mut by_name = BTreeMap::new();
+    for (&number, entry) in &ledger {
+        let name = if Uuid::parse_str(&entry.uuid)?.is_nil() {
+            entry.kind.clone()
+        } else {
+            format!("{}{number}", entry.kind)
+        };
+        ensure!(
+            by_name.insert(name, number).is_none(),
+            "conflicting DBNames allocation ledger: ambiguous physical identity"
+        );
+    }
+    fn require_table(
+        view: TableView<'_>,
+        by_name: &BTreeMap<String, u64>,
+        ledger: &BTreeMap<u64, &NameEntry>,
+        used: &mut BTreeSet<u64>,
+    ) -> Result<()> {
+        let name_number = by_name
+            .get(view.name())
+            .copied()
+            .context("DBSchema relation has no matching DBNames identity")?;
+        let owner = ledger
+            .get(&name_number)
+            .context("DBSchema relation allocation identity missing")?;
+        ensure!(
+            !owner.is_field_role(),
+            "DBSchema relation uses a field allocation role"
+        );
+        let declared = view.number()?;
+        ensure!(
+            (declared == name_number || view.is_subtable() && declared == 0)
+                && used.insert(name_number),
+            "DBSchema relation has a conflicting DBNames identity"
+        );
+        for field in view.fields()? {
+            for kind in [ATTRIBUTE_FIELD_KIND, LINE_NUMBER_FIELD_KIND] {
+                let Some(suffix) = field.name.strip_prefix(kind) else {
+                    continue;
+                };
+                // The standard register LineNo does not allocate a number;
+                // a tabular-section's numbered LineNo belongs to that section.
+                if kind == LINE_NUMBER_FIELD_KIND && suffix.is_empty() {
+                    continue;
+                }
+                let n = suffix
+                    .parse::<u64>()
+                    .context("invalid DBSchema attribute allocation")?;
+                ensure!(
+                    ledger.get(&n).is_some_and(|entry| entry.kind == kind
+                        && Uuid::parse_str(&entry.uuid).is_ok_and(|id| !id.is_nil())
+                        && (kind != LINE_NUMBER_FIELD_KIND
+                            || view.is_subtable() && entry.uuid.eq_ignore_ascii_case(&owner.uuid))),
+                    "DBSchema attribute has no matching DBNames identity"
+                );
+            }
+        }
+        for child in view.subtables()? {
+            require_table(child, by_name, ledger, used)?;
+        }
+        Ok(())
+    }
+    let mut used = BTreeSet::new();
+    for entry in schema.tables() {
+        require_table(TableView::new(entry)?, &by_name, &ledger, &mut used)?;
+    }
+    Ok(())
+}
+
 pub(super) fn decide(
     source: &ConfigurationSnapshot,
     binding: &str,
@@ -87,8 +167,9 @@ pub(super) fn decide(
     let staged = Rows::new(&source.staged)?;
     let params = Rows::new(&source.params)?;
     let main_names = params.stored(DB_NAMES).context("missing DBNames")?;
-    DbNames::parse_strict(&inflate_complete_row(&main_names)?)?;
-    DbSchema::parse_strict(&source.published_schema)?;
+    let names = DbNames::parse_strict(&inflate_complete_row(&main_names)?)?;
+    let schema = DbSchema::parse_strict(&source.published_schema)?;
+    validate_declared_allocations(&schema, &names)?;
     ensure!(
         !params.names().any(|name| name
             .starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase())

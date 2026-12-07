@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use ibcmd_config_apply::restructure::plan::NameAllocation;
+use ibcmd_config_apply::portable::ExistingStructuralBuild;
 use ibcmd_config_apply::{file_apply, restructure::bootstrap::BootstrapProfile, snapshot::file};
 use ibcmd_filedb::{Cell, ConfigRow, FieldKind, FileDb, Mutation, Timestamp, open_for_write};
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
@@ -40,6 +40,10 @@ fn fixture() -> Scratch {
 }
 
 fn stage(path: &Path, profile: BootstrapProfile, extra: bool) {
+    stage_with_other(path, profile, extra, false);
+}
+
+fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: bool) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (base, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -59,7 +63,11 @@ fn stage(path: &Path, profile: BootstrapProfile, extra: bool) {
         .unwrap()
         .replace(
             "</ChildObjects>",
-            "<Catalog>CovTemplate</Catalog></ChildObjects>",
+            if other {
+                "<Catalog>CovTemplate</Catalog><Catalog>OtherCatalog</Catalog></ChildObjects>"
+            } else {
+                "<Catalog>CovTemplate</Catalog></ChildObjects>"
+            },
         );
     let mut files = vec![(
         source.join("Configuration.xml"),
@@ -83,14 +91,29 @@ fn stage(path: &Path, profile: BootstrapProfile, extra: bool) {
             true,
         ));
     }
-    let catalog = owner_members::append_children(
-        &fs::read_to_string(fixtures.join(catalog)).unwrap(),
-        &children,
-    );
+    let template = fs::read_to_string(fixtures.join(catalog)).unwrap();
+    let catalog = owner_members::append_children(&template, &children);
     files.push((
         source.join("Catalogs/CovTemplate.xml"),
         Arc::new(catalog.into_bytes()),
     ));
+    if other {
+        let identities = template
+            .split(|ch: char| !(ch.is_ascii_hexdigit() || ch == '-'))
+            .filter(|part| part.len() == 36 && Uuid::parse_str(part).is_ok())
+            .collect::<Vec<_>>();
+        let mut second = template.replace("CovTemplate", "OtherCatalog");
+        for (ordinal, identity) in identities.iter().enumerate() {
+            second = second.replace(
+                identity,
+                &Uuid::from_u128(0x817100 + ordinal as u128).to_string(),
+            );
+        }
+        files.push((
+            source.join("Catalogs/OtherCatalog.xml"),
+            Arc::new(second.into_bytes()),
+        ));
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(config.as_bytes()).unwrap();
     let mut rows = BTreeMap::from([
@@ -131,15 +154,18 @@ fn stage(path: &Path, profile: BootstrapProfile, extra: bool) {
         .unwrap();
 }
 
+fn exact_build(profile: BootstrapProfile) -> ExistingStructuralBuild {
+    match profile {
+        BootstrapProfile::Platform83 => ExistingStructuralBuild::Platform83_2214,
+        BootstrapProfile::Platform85 => ExistingStructuralBuild::Platform85_1529,
+    }
+}
+
 fn apply_exact(
     path: &Path,
     profile: BootstrapProfile,
 ) -> anyhow::Result<file_apply::FileApplyReport> {
-    let policy = match profile {
-        BootstrapProfile::Platform83 => NameAllocation::AppendOnly,
-        BootstrapProfile::Platform85 => NameAllocation::Platform85_1529,
-    };
-    file_apply::apply_with_name_allocation(path, Some(profile), None, policy)
+    file_apply::apply_with_structural_build(path, Some(profile), None, Some(exact_build(profile)))
 }
 
 fn names(db: &mut FileDb) -> DbNames {
@@ -285,6 +311,11 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         drop(session);
         let published = fs::read(&image).unwrap();
         assert!(apply_exact(&scratch.0, profile).unwrap().nothing_to_apply);
+        assert!(
+            file_apply::apply(&scratch.0, Some(profile))
+                .unwrap()
+                .nothing_to_apply
+        );
         assert_eq!(fs::read(&image).unwrap(), published);
         assert_eq!(fs::read(&backup).unwrap(), before);
     }
@@ -412,8 +443,320 @@ fn exact_1529_allocation_refuses_already_occupied_physical_slot() {
     assert_refusal(
         &scratch.0,
         profile,
-        "proposed DBNames allocation is occupied by an actual File field",
+        "unclassified File application column inventory",
     );
+}
+
+#[test]
+fn exact_1529_refuses_unclassified_application_relation() {
+    let profile = BootstrapProfile::Platform85;
+    let scratch = fixture();
+    stage(&scratch.0, profile, false);
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let ledger = names(&mut db);
+    let catalog = ledger
+        .entries
+        .iter()
+        .find(|e| e.kind == "Reference")
+        .unwrap();
+    let occupied = ledger
+        .entries
+        .iter()
+        .map(|e| e.number)
+        .collect::<std::collections::BTreeSet<_>>();
+    let next = (catalog.number..=ledger.max)
+        .find(|n| !occupied.contains(n))
+        .unwrap();
+    let table = db.table(&format!("_Reference{}", catalog.number)).unwrap();
+    let orphan = ibcmd_filedb::TableDefinition {
+        name: format!("_REFERENCE{next}"),
+        fields: table.fields.clone(),
+        indexes: table.indexes.clone(),
+    };
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &orphan,
+            rows: &[],
+        }])
+        .unwrap();
+    stage(&scratch.0, profile, true);
+    assert_refusal(&scratch.0, profile, "unclassified File relation inventory");
+}
+
+#[test]
+fn existing_catalog_refuses_unclassified_other_application_column() {
+    let profile = BootstrapProfile::Platform83;
+    let scratch = fixture();
+    stage_with_other(&scratch.0, profile, false, true);
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let ledger = names(&mut db);
+    let other = ledger
+        .number_of(&Uuid::from_u128(0x817100).to_string(), "Reference")
+        .unwrap();
+    let table = db.table(&format!("_Reference{other}")).unwrap();
+    let mut unexpected = ibcmd_filedb::TableDefinition {
+        name: table.name.clone(),
+        fields: table.fields.clone(),
+        indexes: table.indexes.clone(),
+    };
+    unexpected.fields.push(ibcmd_filedb::Field {
+        name: format!("_LINENO{}", ledger.max + 1),
+        kind: FieldKind::Numeric,
+        nullable: false,
+        length: 5,
+        precision: 0,
+        case_insensitive: false,
+    });
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &unexpected,
+            rows: &[],
+        }])
+        .unwrap();
+    stage_with_other(&scratch.0, profile, true, true);
+    assert_refusal(
+        &scratch.0,
+        profile,
+        "unclassified File application column inventory",
+    );
+}
+
+#[test]
+fn ambiguous_catalog_build_refuses_additive_transition() {
+    for profile in [BootstrapProfile::Platform85, BootstrapProfile::Platform83] {
+        let scratch = fixture();
+        stage(&scratch.0, profile, false);
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        stage(&scratch.0, profile, true);
+        let image = scratch.0.join("1Cv8.1CD");
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        let before = fs::read(&image).unwrap();
+        let prior = fs::read(&backup).unwrap();
+        let mismatched = match profile {
+            BootstrapProfile::Platform83 => ExistingStructuralBuild::Platform85_1529,
+            BootstrapProfile::Platform85 => ExistingStructuralBuild::Platform83_2214,
+        };
+        for (build, reason) in [
+            (None, "requires an explicit exact supported build"),
+            (
+                Some(mismatched),
+                "exact structural build does not match target profile",
+            ),
+        ] {
+            let error =
+                file_apply::apply_with_structural_build(&scratch.0, Some(profile), None, build)
+                    .unwrap_err();
+            assert!(format!("{error:#}").contains(reason));
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), prior);
+        }
+        assert!(file_apply::apply_with_expected_stage(&scratch.0, Some(profile), None).is_err());
+        assert_eq!(fs::read(&image).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), prior);
+    }
+}
+
+fn corrupt_ledger(change: impl Fn(&mut DbNames), reason: &str) {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage(&scratch.0, profile, false);
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut ledger = names(&mut db);
+        let mut params = db.config_rows("PARAMS").unwrap();
+        change(&mut ledger);
+        let row = params
+            .iter_mut()
+            .find(|r| r.file_name == "DBNames")
+            .unwrap();
+        row.binary = ledger.to_row().unwrap();
+        row.data_size = row.binary.len() as u64;
+        drop(db);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        stage(&scratch.0, profile, true);
+        assert_refusal(&scratch.0, profile, reason);
+    }
+}
+
+#[test]
+fn existing_catalog_refuses_duplicate_ledger_number() {
+    corrupt_ledger(
+        |ledger| {
+            ledger.entries.push(ibcmd_restructure::names::NameEntry {
+                uuid: Uuid::from_u128(0x817003).to_string(),
+                kind: "Fld".into(),
+                number: ledger.max,
+            })
+        },
+        "conflicting DBNames allocation ledger",
+    );
+}
+
+#[test]
+fn existing_catalog_refuses_entry_above_ledger_header() {
+    corrupt_ledger(
+        |ledger| {
+            ledger.entries.push(ibcmd_restructure::names::NameEntry {
+                uuid: Uuid::from_u128(0x817003).to_string(),
+                kind: "Fld".into(),
+                number: ledger.max + 1,
+            })
+        },
+        "conflicting DBNames allocation ledger",
+    );
+}
+
+#[test]
+fn existing_catalog_refuses_duplicate_ledger_owner() {
+    corrupt_ledger(
+        |ledger| {
+            let mut field = ledger
+                .entries
+                .iter()
+                .find(|e| e.kind == "Fld")
+                .unwrap()
+                .clone();
+            field.kind = field.kind.to_ascii_uppercase();
+            ledger.max += 1;
+            field.number = ledger.max;
+            ledger.entries.push(field);
+        },
+        "conflicting DBNames allocation ledger",
+    );
+}
+
+#[test]
+fn existing_catalog_refuses_wrong_declared_ledger_role() {
+    corrupt_ledger(
+        |ledger| {
+            ledger
+                .entries
+                .iter_mut()
+                .find(|e| e.kind == "Reference")
+                .unwrap()
+                .kind = "Document".into();
+        },
+        "DBSchema relation has no matching DBNames identity",
+    );
+}
+
+fn field_role_as_declared_relation(role: &str) {
+    use ibcmd_restructure::schema::{DbSchema, enumeration_entry, physical_tables};
+    let profile = BootstrapProfile::Platform83;
+    let scratch = fixture();
+    stage(&scratch.0, profile, false);
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut ledger = names(&mut db);
+    ledger.max += 1;
+    let number = ledger.max;
+    ledger.entries.push(ibcmd_restructure::names::NameEntry {
+        uuid: Uuid::from_u128(0x817004).to_string(),
+        kind: role.into(),
+        number,
+    });
+    let mut params = db.config_rows("PARAMS").unwrap();
+    let row = params
+        .iter_mut()
+        .find(|r| r.file_name == "DBNames")
+        .unwrap();
+    row.binary = ledger.to_row().unwrap();
+    row.data_size = row.binary.len() as u64;
+    // A synthetic ordinary table declaration with internally matching
+    // columns/number but a non-table allocation role is inconsistent.
+    let mut published = db.rows("DBSCHEMA").unwrap();
+    let Cell::Binary(old) = &published[0][0] else {
+        panic!("unexpected schema row")
+    };
+    let mut entries = DbSchema::parse_strict(old).unwrap().tables().to_vec();
+    let example = DbSchema::from_tables(vec![enumeration_entry(number)]);
+    let invalid = String::from_utf8(example.to_text())
+        .unwrap()
+        .replace(&format!("Enum{number}"), &format!("{role}{number}"));
+    let invalid = DbSchema::parse_strict(invalid.as_bytes()).unwrap();
+    let projected = physical_tables(&invalid.view(0).unwrap()).unwrap();
+    let definition = ibcmd_filedb::TableDefinition {
+        name: projected[0].name.to_ascii_uppercase(),
+        fields: projected[0]
+            .columns
+            .iter()
+            .map(|c| {
+                let (kind, length) = match c.sql_type {
+                    ibcmd_restructure::schema::SqlType::Reference => (FieldKind::Binary, 16),
+                    ibcmd_restructure::schema::SqlType::Numeric(10, 0) => (FieldKind::Numeric, 10),
+                    _ => panic!("unexpected synthetic column {:?}", c.sql_type),
+                };
+                ibcmd_filedb::Field {
+                    name: c.name.to_ascii_uppercase(),
+                    kind,
+                    length,
+                    nullable: false,
+                    precision: 0,
+                    case_insensitive: false,
+                }
+            })
+            .collect(),
+        indexes: vec![],
+    };
+    entries.extend(invalid.tables().iter().cloned());
+    let new = DbSchema::from_tables(entries).to_text();
+    published[0][0] = Cell::Binary(new.clone());
+    let mut storage = db.rows("SCHEMASTORAGE").unwrap();
+    let current = db
+        .table("SCHEMASTORAGE")
+        .unwrap()
+        .fields
+        .iter()
+        .position(|f| f.name == "CURRENTSCHEMA")
+        .unwrap();
+    storage[0][current] = Cell::Binary(new);
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "PARAMS",
+                rows: &params,
+            },
+            Mutation::Rows {
+                table: "DBSCHEMA",
+                rows: &published,
+            },
+            Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &storage,
+            },
+            Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            },
+        ])
+        .unwrap();
+    stage(&scratch.0, profile, true);
+    assert_refusal(
+        &scratch.0,
+        profile,
+        "DBSchema relation uses a field allocation role",
+    );
+}
+
+#[test]
+fn existing_catalog_refuses_attribute_role_as_declared_relation() {
+    field_role_as_declared_relation("Fld");
+}
+
+#[test]
+fn existing_catalog_refuses_line_number_role_as_declared_relation() {
+    field_role_as_declared_relation("LineNo");
 }
 
 #[test]
@@ -427,7 +770,13 @@ fn existing_catalog_plan_binds_complete_service_postimage_and_physical_source() 
     stage(&scratch.0, profile, true);
     let mut session = open_for_write(&scratch.0).unwrap();
     let source = file::read(&mut session).unwrap();
-    let context = file_apply::read_change_context(&mut session, &source, profile).unwrap();
+    let context = file_apply::read_change_context_with_build(
+        &mut session,
+        &source,
+        profile,
+        Some(exact_build(profile)),
+    )
+    .unwrap();
     let plan = plan_change(
         &source.configuration,
         &context,
@@ -512,7 +861,13 @@ fn existing_catalog_plan_binds_complete_service_postimage_and_physical_source() 
     // A new held plan on the real stage can publish its exact postimage.
     let mut session = open_for_write(&scratch.0).unwrap();
     let source = file::read(&mut session).unwrap();
-    let context = file_apply::read_change_context(&mut session, &source, profile).unwrap();
+    let context = file_apply::read_change_context_with_build(
+        &mut session,
+        &source,
+        profile,
+        Some(exact_build(profile)),
+    )
+    .unwrap();
     let plan = plan_change(
         &source.configuration,
         &context,
