@@ -139,6 +139,16 @@ mod tests {
     }
 
     #[test]
+    fn observed_legacy_xml_is_not_a_codec_selector() {
+        for version in ["2.17", "2.18", "2.19"] {
+            assert!(InfobaseConfigSourceVersion::from_str(version, true).is_err());
+            let axes =
+                LegacyVersionAxes::new(XmlDialect::parse(version).unwrap(), None, None, None, None);
+            assert_eq!(axes.legacy_selector(), None, "{version}");
+        }
+    }
+
+    #[test]
     fn independently_supplied_platform_build_does_not_change_xml() {
         let axes = LegacyVersionAxes::new(
             XmlDialect::parse("2.20").unwrap(),

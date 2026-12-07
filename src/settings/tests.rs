@@ -609,25 +609,30 @@ fn the_platform_folder_of_the_executable_names_the_platform() {
 }
 
 #[test]
-fn a_tree_in_an_unknown_xml_format_is_refused() {
+fn a_tree_in_an_unsupported_xml_format_is_refused() {
     let scratch = Scratch::new("tree");
-    scratch.write(
-        "Configuration.xml",
-        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.17\"><Configuration uuid=\"66193438-abc5-410b-a1f1-a204102d1a62\"><Properties/></Configuration></MetaDataObject>",
-    );
-    let error = format!(
-        "{:#}",
-        resolve_platform_with_source(
+    for version in ["2.17", "2.18", "2.19", "2.99"] {
+        scratch.write(
+            "Configuration.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}"><Configuration uuid="66193438-abc5-410b-a1f1-a204102d1a62"><Properties/></Configuration></MetaDataObject>"#
+            ),
+        );
+        let error = resolve_platform_with_source(
             None,
             &Settings::default(),
             None,
             PlatformHint::Import {
-                source_root: scratch.path()
-            }
+                source_root: scratch.path(),
+            },
         )
-        .unwrap_err()
-    );
-    assert!(error.contains("declares XML 2.17"), "{error}");
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("declares XML {version}"))
+        );
+    }
 }
 
 #[test]

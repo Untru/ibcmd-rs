@@ -1,8 +1,23 @@
 use ibcmd_xml::config_dump_info::{ConfigDumpInfo, Entry, NativeVersion, Part};
 
 #[test]
-fn native_empty_inventory_bytes_match_both_measured_platform_dialects() {
+fn native_empty_inventory_bytes_match_measured_platform_dialects() {
     for (version, expected) in [
+        (
+            NativeVersion::V2_17,
+            include_bytes!("../../../tests/fixtures/native-export-commands/empty-info-2.17.xml")
+                .as_slice(),
+        ),
+        (
+            NativeVersion::V2_18,
+            include_bytes!("../../../tests/fixtures/native-export-commands/empty-info-2.18.xml")
+                .as_slice(),
+        ),
+        (
+            NativeVersion::V2_19,
+            include_bytes!("../../../tests/fixtures/native-export-commands/empty-info-2.19.xml")
+                .as_slice(),
+        ),
         (
             NativeVersion::V2_20,
             include_bytes!("../../../tests/fixtures/native-export-commands/empty-info-2.20.xml")
