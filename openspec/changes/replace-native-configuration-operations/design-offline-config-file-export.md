@@ -10,9 +10,29 @@ verified private payload through the existing atomic output custody code.
 The File context flags can occur in native scripts and do not select the
 source; this route does not open those directories or connect to SQL.
 Database selectors, named extension, partial/incremental and archive output
-remain separate routes. CFE/EPF/ERF compatibility is separate because their
-context and output contracts differ. Report custody uses a new separate path.
+remain separate routes. CFE, EPF and ERF have distinct context and output
+contracts. Report custody uses a new separate path.
 Retain the existing ordinary offline CF exporter and its compatibility flags.
+
+## Standalone CFE source export
+
+For the measured self-contained extension cohort (Configuration root, Language,
+own CommonModule), retain the CFE manifest and exact packed archive graph from
+the held source descriptor. The root and retained language may carry their
+stored adoption identities; a borrowed module, other family or unresolved
+base dependency is not admitted. Use the existing typed descriptor and source
+asset readers to establish the complete portable path census before writing.
+The established CFE source writer emits exactly that census without
+`ConfigDumpInfo.xml`, as the native file-CFE contract requires. Decouple its
+full writer path receipt from the database-only inventory file. Require complete
+metadata/asset audits, exact path and digest tree custody, and a detached
+base-free compiler's complete retained logical row roster. The latter checks
+that no external base is required to interpret the exported ordinary source;
+it does not perform database registration, persistence or activation. Refuse
+unsupported root values, unclassified/borrowed descriptors and other families,
+and never guess a missing external context. The source file stays held and is
+rechecked before exclusive output publication. Source, output and protected
+report paths are separate.
 
 ## Ordinary XML to CF output
 

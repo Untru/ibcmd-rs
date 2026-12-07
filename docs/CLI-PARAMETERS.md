@@ -38,7 +38,7 @@
 |---|---|
 | `infobase` | `--pid`, `-p` · `--remote`, `-r` |
 | `infobase create` | `--restore`, `--apply` |
-| `infobase config export` | `--file`, `-f` для CFE/EPF/ERF и сочетаний с SQL/поименованным расширением · `--archive`, `-A` · `--base` и `--sync` одновременно или любой из них вместе с `--extension` |
+| `infobase config export` | `--file`, `-f` для CFE вне допущенной локальной области, EPF/ERF и сочетаний с SQL/поименованным расширением · `--archive`, `-A` · `--base` и `--sync` одновременно или любой из них вместе с `--extension` |
 | `infobase config export info`, `status`, `objects` | `--extension`, `-e` · `--archive`, `-A` и `--ignore-unresolved-refs` для `objects` |
 | `infobase config import` | `--out`, `-o` для CFE/EPF/ERF, SQL-контекста, расширения и EDT · `--threads`, `-T` |
 | `infobase config import files` | `--extension`, `-e` · `--archive` |

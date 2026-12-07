@@ -4904,8 +4904,13 @@ fn dump_table_rows_with_options_mode(
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
-    let capture_source_receipt =
-        generate_config_dump_info && (verified_cf.is_some() || extension::active().is_some());
+    // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
+    // extension source export still needs the same actual writer receipt.
+    // Recording the paths is independent of adding that database-only file.
+    let capture_source_receipt = (generate_config_dump_info && verified_cf.is_some())
+        || (extension::active().is_some()
+            && inventory_scope == RootMetadataInventoryScope::Full
+            && source_asset_scope == SourceAssetCompletenessScope::Full);
     let output = OutputWriter::inline().with_existing_folder(output_dir);
     let output = if capture_source_receipt {
         output.recording_written()

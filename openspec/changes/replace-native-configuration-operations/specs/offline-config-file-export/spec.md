@@ -24,6 +24,25 @@ include `--db-path` and `--data` without accessing the context.
 - **THEN** the command SHALL refuse before publishing a source tree and SHALL
   preserve the input and any existing destination
 
+### Requirement: Offline self-contained CFE file export
+
+`infobase config export --file=<extension.cfe> <directory>` and `-f` SHALL
+export the admitted ordinary standalone extension source using the held CFE
+manifest and complete source writer receipt. It SHALL not access a database,
+resolve an unavailable external base by guessing, or invoke a platform tool.
+
+#### Scenario: Complete standalone extension archive
+
+- **GIVEN** an admitted complete self-contained CFE and a separate new or empty destination
+- **WHEN** the user selects the corresponding XML platform profile and requests file export
+- **THEN** the complete source tree SHALL be atomically published, with no ConfigDumpInfo.xml for a standalone CFE; the immutable input SHALL remain unchanged
+
+#### Scenario: Incomplete graph or external reference context
+
+- **GIVEN** invalid manifest custody, unclassified metadata or body, unresolved borrowed/base context, or overlapping source, report and destination paths
+- **WHEN** standalone CFE export validates the private candidate
+- **THEN** it SHALL refuse before publishing the output and SHALL preserve the existing source and destination
+
 ### Requirement: Ordinary configuration output from XML
 
 `infobase config import --out=<configuration.cf> <directory>` (including
