@@ -1143,6 +1143,20 @@ pub fn pack_form_body_blob_from_form_xml_through(
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
         let properties = parse_form_xml_body_properties(form_xml)?;
+        // The legacy path modifies the stored layout directly. An unmeasured
+        // value must not become writable merely because the native writer
+        // returned a refusal. Raw older layouts keep their measured path.
+        let container = FormBodyContainer::parse(&plain)?;
+        let layout = plain[container.layout_range].trim();
+        if let Some(defaults) = RootPatchDefaults::read_known_layout(layout)? {
+            let declared = form_main_attribute_class(&properties);
+            let class = effective_form_attribute_class(&properties, &declared);
+            if !class.is_empty() || properties.attributes_present {
+                defaults.validate_destination(class)?;
+            }
+            // This writer can replace the field directly on either dialect.
+            defaults.validate_explicit_autofill(&properties)?;
+        }
         let form_command_uuids = form_command_uuids_for_pack(&plain, &properties.commands)?;
         if properties.window_opening_mode.is_some()
             || properties.enter_key_behavior.is_some()
@@ -3135,6 +3149,19 @@ pub(crate) struct RootPatchDefaults {
     stored_keys: Vec<String>,
 }
 
+/// A known stored root cannot be safely changed. Callers may keep the
+/// original bytes after proving a no-op, but must not try a lossy writer.
+#[derive(Debug)]
+pub struct StoredFormRootAdmissionError(&'static str);
+
+impl std::fmt::Display for StoredFormRootAdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StoredFormRootAdmissionError {}
+
 impl RootPatchDefaults {
     fn for_adopted_form() -> Self {
         Self {
@@ -3146,26 +3173,40 @@ impl RootPatchDefaults {
         }
     }
 
+    #[cfg(test)]
     fn from_base(blob: &[u8]) -> Option<Self> {
-        let body = parse_form_body_blob(blob).ok()?;
-        let fields = scan_braced_fields(&body.layout, 0).ok()?;
-        let at = |index: usize| {
-            fields
-                .get(index)
-                .map(|range| body.layout[range.clone()].trim())
-        };
-        let discriminator = fields
-            .first()
-            .map(|range| body.layout[range.clone()].trim());
+        Self::read_base(blob).ok().flatten()
+    }
+
+    fn read_base(blob: &[u8]) -> Result<Option<Self>> {
+        let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
+        Self::read_known_layout(&body.layout)
+    }
+
+    fn read_known_layout(layout: &str) -> Result<Option<Self>> {
+        let fields = scan_braced_fields(layout, 0)?;
+        let at = |index: usize| fields.get(index).map(|range| layout[range.clone()].trim());
+        let discriminator = fields.first().map(|range| layout[range.clone()].trim());
         if FormRootItemReferenceSchema::from_raw_layout(
             discriminator,
             FormRootItemReferenceSchema::GROUP_LIST_KEY,
         )
         .is_none()
-            && !ibcmd_form_body::layout_8_5_1::has_valid_form_body_8_5_1_trailer(&body)
+            && !ibcmd_form_body::layout_8_5_1::has_valid_form_root_8_5_1_trailer(layout)
         {
-            return None;
+            // Older root revisions have their own measured patch path.
+            return Ok(None);
         }
+        let defaults = Self::read_admitted_values(&fields, at).ok_or(
+            StoredFormRootAdmissionError("cannot read stored Form root defaults"),
+        )?;
+        Ok(Some(defaults))
+    }
+
+    fn read_admitted_values<'a>(
+        fields: &[Range<usize>],
+        at: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<Self> {
         let bag = FormRootPropertyBagSchema::from_raw_layout(
             at(FormRootPropertyBagSchema::COUNT_SLOT),
             fields.len(),
@@ -3223,6 +3264,77 @@ impl RootPatchDefaults {
             ..Self::default()
         })
     }
+
+    fn validate_destination(&self, class: &str) -> Result<()> {
+        let stored_keys = self
+            .stored_keys
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            FormRootPropertyBagSchema::admits_stored_keys_for_class(class, &stored_keys),
+            StoredFormRootAdmissionError(
+                "the stored Form root property bag would be lost or misclassified after changing the form's main attribute class"
+            )
+        );
+        // A shared storage-only bag does not distinguish catalog forms from
+        // fixed object cohorts. The latter must match the writer's defaults.
+        if !stored_keys.is_empty() && class != "cfg:CatalogObject" {
+            anyhow::ensure!(
+                CATALOG_STORAGE_DEFAULTS
+                    .iter()
+                    .zip(&self.catalog_storage_values)
+                    .all(|((_, constant), value)| value
+                        .as_deref()
+                        .is_none_or(|value| value == *constant)),
+                StoredFormRootAdmissionError(
+                    "the stored Form root storage defaults cannot be represented by the form's main attribute class"
+                )
+            );
+        }
+        anyhow::ensure!(
+            self.report_values.is_empty() || class == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE,
+            StoredFormRootAdmissionError(
+                "the stored report state would be lost after changing the form's main attribute class"
+            )
+        );
+        Ok(())
+    }
+
+    fn validate_explicit_autofill(&self, properties: &FormXmlBodyProperties) -> Result<()> {
+        let value = CATALOG_STORAGE_DEFAULTS
+            .iter()
+            .zip(&self.catalog_storage_values)
+            .find_map(|((key, _), value)| {
+                (*key == FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY)
+                    .then_some(value.as_deref())
+                    .flatten()
+            });
+        anyhow::ensure!(
+            properties.auto_fill_check.is_none()
+                || value.is_none_or(is_complete_stored_form_property_bag_bool),
+            StoredFormRootAdmissionError("stored AutoFillCheck is not a complete measured Boolean")
+        );
+        Ok(())
+    }
+
+    fn validate_native_destination(
+        &self,
+        properties: &FormXmlBodyProperties,
+        class: &str,
+    ) -> Result<()> {
+        self.validate_destination(class)?;
+        if self.native_8_5_layout && class == "cfg:CatalogObject" {
+            self.validate_explicit_autofill(properties)?;
+        }
+        anyhow::ensure!(
+            self.report_values.is_empty() || properties.report_form_type.is_some(),
+            StoredFormRootAdmissionError(
+                "the source does not identify the type of the stored report form"
+            )
+        );
+        Ok(())
+    }
 }
 
 const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
@@ -3275,34 +3387,7 @@ fn native_root_property_bag(
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
-    let stored_keys = defaults
-        .stored_keys
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        FormRootPropertyBagSchema::admits_stored_keys_for_class(main_attribute_class, &stored_keys),
-        "the stored Form root property bag would be lost or misclassified after changing the form's main attribute class"
-    );
-    // A shared storage-only bag does not distinguish catalog forms from
-    // the fixed object cohorts. Catalogs retain the values verbatim; for
-    // any fixed cohort every retained value must equal the writer's default.
-    if !stored_keys.is_empty() && main_attribute_class != CATALOG_OBJECT {
-        anyhow::ensure!(
-            CATALOG_STORAGE_DEFAULTS
-                .iter()
-                .zip(&defaults.catalog_storage_values)
-                .all(|((_, constant), value)| value
-                    .as_deref()
-                    .is_none_or(|value| value == *constant)),
-            "the stored Form root storage defaults cannot be represented by the form's main attribute class"
-        );
-    }
-    anyhow::ensure!(
-        defaults.report_values.is_empty()
-            || main_attribute_class == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE,
-        "the stored report state would be lost after changing the form's main attribute class"
-    );
+    defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
         "cfg:DynamicList" => {
             if let Some(group) = properties.group_list.as_deref() {
@@ -3373,10 +3458,6 @@ fn native_root_property_bag(
                             && key == FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY
                             && let Some(explicit) = properties.auto_fill_check
                         {
-                            anyhow::ensure!(
-                                is_complete_stored_form_property_bag_bool(&value),
-                                "stored AutoFillCheck is not a complete measured Boolean"
-                            );
                             value = format!("{{\"B\",{}}}", u8::from(explicit));
                         }
                         bag.push((key, value));
@@ -3498,10 +3579,6 @@ fn native_root_property_bag(
                 ));
             }
             if !defaults.report_values.is_empty() {
-                anyhow::ensure!(
-                    properties.report_form_type.is_some(),
-                    "the source does not identify the type of the stored report form"
-                );
                 bag.extend(defaults.report_values);
                 bag.sort_by_key(|(key, _)| key.parse::<u8>().expect("numeric root bag key"));
             }
@@ -25210,12 +25287,21 @@ pub fn pack_native_form_body_blob_for_patch(
         return pack_native_compiled_form_body(&body);
     }
     let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
-    let defaults = match base {
+    let mut defaults = match base {
         Some(base) => {
-            RootPatchDefaults::from_base(base).context("cannot read stored Form root defaults")?
+            RootPatchDefaults::read_base(base)?.context("cannot read stored Form root defaults")?
         }
         _ => RootPatchDefaults::default(),
     };
+    // Admit the destination before any unrelated compilation error could
+    // choose a legacy path. The writer repeats this check with its bindings.
+    if !defaults.stored_keys.is_empty() {
+        defaults.native_8_5_layout = xml_2_21;
+        let properties = parse_form_xml_body_properties(form_xml)?;
+        let declared = form_main_attribute_class(&properties);
+        let class = effective_form_attribute_class(&properties, &declared);
+        defaults.validate_native_destination(&properties, class)?;
+    }
     let body = compile_native_form_body_ordinary_with_defaults(
         form_xml,
         module_text,
@@ -26810,6 +26896,11 @@ mod tests {
                 )
                 .expect_err("stored defaults must not disappear on a class change");
                 assert!(
+                    error
+                        .downcast_ref::<super::StoredFormRootAdmissionError>()
+                        .is_some()
+                );
+                assert!(
                     error.to_string().contains("stored Form root property bag"),
                     "stored defaults disappeared in {dialect}"
                 );
@@ -27103,6 +27194,76 @@ mod tests {
                 original_entries.contains(&("23".to_owned(), super::EMPTY_GROUP_LIST.to_owned()))
             );
             assert_eq!(bag_entries(&patched.blob)?, original_entries, "{dialect}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_form_patch_rejects_unmeasured_root_values_before_replacing_them() -> anyhow::Result<()>
+    {
+        for dialect in ["2.20", "2.21"] {
+            let head = FORM_XML_HEAD.replace("2.20", dialect);
+            let source = format!(
+                "{head}<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+                 <RepostOnWrite>true</RepostOnWrite><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            );
+            let body = super::compile_native_form_body_ordinary_with_defaults(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            let changed = source.replace(
+                "<AutoTime>CurrentOrLast</AutoTime>",
+                "<AutoTime>DontUse</AutoTime>",
+            );
+            let valid = super::deflate_raw(body.as_bytes())?;
+            super::pack_form_body_blob_from_form_xml_through(
+                &valid,
+                changed.as_bytes(),
+                None,
+                None,
+                None,
+            )?;
+            let unmeasured_value = format!(r##"{{"#",{},99}}"##, super::FORM_AUTO_TIME_UUID);
+            let stored = with_test_root_bag_value(&body, "2", &unmeasured_value)?;
+            let Err(error) = super::pack_form_body_blob_from_form_xml_through(
+                &stored,
+                changed.as_bytes(),
+                None,
+                None,
+                None,
+            ) else {
+                anyhow::bail!("legacy fallback overwrote unmeasured stored AutoTime on {dialect}");
+            };
+            assert!(
+                error
+                    .downcast_ref::<super::StoredFormRootAdmissionError>()
+                    .is_some()
+            );
+            assert!(
+                format!("{error:#}").contains("cannot read stored Form root defaults"),
+                "{dialect}: {error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_legacy_layout_is_distinct_from_malformed_known_root() -> anyhow::Result<()> {
+        for fragment in ["{38,0}", "{42,0}", "{59,0}"] {
+            assert!(super::RootPatchDefaults::read_known_layout(fragment)?.is_none());
+        }
+        for fragment in ["{49,0}", "{50,0}"] {
+            let Err(error) = super::RootPatchDefaults::read_known_layout(fragment) else {
+                anyhow::bail!("malformed known root was classified as legacy");
+            };
+            assert!(
+                error
+                    .downcast_ref::<super::StoredFormRootAdmissionError>()
+                    .is_some()
+            );
         }
         Ok(())
     }

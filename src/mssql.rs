@@ -6865,21 +6865,32 @@ fn prepare_form_body_row(
             )
         }
     };
-    let native = || {
-        (!form_xml.is_empty())
-            .then(|| {
-                pack_from_source()
-                    .inspect_err(|error| {
-                        if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                            eprintln!(
-                                "native form writer refused {}: {error:#}",
-                                form_path.display()
-                            );
-                        }
-                    })
-                    .ok()
-            })
-            .flatten()
+    let mut admission_refusal = None;
+    let mut native = || {
+        if form_xml.is_empty() || admission_refusal.is_some() {
+            return None;
+        }
+        match pack_from_source() {
+            Ok(packed) => Some(packed),
+            Err(error) => {
+                if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                    eprintln!(
+                        "native form writer refused {}: {error:#}",
+                        form_path.display()
+                    );
+                }
+                if error
+                    .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
+                    .is_some()
+                {
+                    // A known stored root cannot be rewritten by another
+                    // writer. The exact unchanged-row proof below may still
+                    // retain its original bytes.
+                    admission_refusal = Some(error);
+                }
+                None
+            }
+        }
     };
     let force_native =
         std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
@@ -6992,6 +7003,14 @@ fn prepare_form_body_row(
             blob: packed.blob,
             blob_sha256: packed.output_sha256,
         }]);
+    }
+    if let Some(error) = admission_refusal {
+        return Err(error).with_context(|| {
+            format!(
+                "cannot safely patch stored Form body {}",
+                form_path.display()
+            )
+        });
     }
     let packed = pack_form_body_blob_from_form_xml_with_source_and_assets(
         &base_body,
