@@ -203,7 +203,9 @@ impl DictionaryProject {
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
-                    for property in properties::parse(&path, &text)? {
+                    // Language Tool .lstr files treat \u as a literal u.
+                    let decode_unicode_escapes = extension != "lstr";
+                    for property in properties::parse(&path, &text, decode_unicode_escapes)? {
                         let key = IndexKey {
                             domain: format.domain,
                             storage: format.storage,
