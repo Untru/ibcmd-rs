@@ -691,6 +691,14 @@ pub struct ExportRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileExportRequest {
+    pub common: Common,
+    pub threads: Option<usize>,
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportAllExtensionsRequest {
     pub common: Common,
     pub threads: Option<usize>,
@@ -885,6 +893,7 @@ pub enum Invocation {
     Version,
     Create(CreateRequest),
     Export(ExportRequest),
+    ExportFile(FileExportRequest),
     ExportAllExtensions(ExportAllExtensionsRequest),
     ImportAllExtensions(ImportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
@@ -1044,6 +1053,81 @@ fn scan(args: &[OsString]) -> Scan {
         scan.arguments.push(raw.clone());
     }
     scan
+}
+
+fn parse_file_export(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = &scan.error {
+        return Err(error.clone());
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    // A standalone archive is the input. A local File context in the
+    // historically measured spelling is harmless, but DB selectors and
+    // authentication options do not describe this route.
+    if [Opt::Dbms, Opt::DbServer, Opt::DbName]
+        .iter()
+        .any(|opt| scan.has(*opt))
+    {
+        return Err(Refusal::UnsupportedOption {
+            option: scan.spelled(Opt::File).unwrap_or("--file").into(),
+            command: scan.command(),
+        });
+    }
+    for (opt, spelled, _) in &scan.options {
+        if !matches!(
+            opt,
+            Opt::File
+                | Opt::DbPath
+                | Opt::Data
+                | Opt::Platform
+                | Opt::SourceVersion
+                | Opt::Threads
+                | Opt::Report
+                | Opt::Force
+        ) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.clone(),
+                command: scan.command(),
+            });
+        }
+    }
+    let common = common(scan)?;
+    let input = scan
+        .value(Opt::File)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| Refusal::MissingValue("file".into()))?;
+    let output = match scan.arguments.as_slice() {
+        [] => {
+            return Err(Refusal::MissingValue(
+                "путь к каталогу файлов конфигурации".into(),
+            ));
+        }
+        [path] => PathBuf::from(path),
+        [_, extra, ..] => return Err(Refusal::Parse(extra.to_string_lossy().into_owned())),
+    };
+    let threads = scan
+        .value(Opt::Threads)
+        .map(|value| {
+            value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|threads| *threads > 0)
+                .ok_or_else(|| Refusal::InvalidValue {
+                    option: "--threads".into(),
+                    value: value.into(),
+                })
+        })
+        .transpose()?;
+    Ok(Invocation::ExportFile(FileExportRequest {
+        common,
+        threads,
+        input: PathBuf::from(input),
+        output,
+    }))
 }
 
 fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
@@ -1260,6 +1344,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::ExtensionUpdate {
         return parse_extension_update(&scan);
+    }
+    if node.kind == NodeKind::Export && scan.has(Opt::File) {
+        return parse_file_export(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)

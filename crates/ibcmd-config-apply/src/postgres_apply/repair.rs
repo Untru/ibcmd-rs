@@ -1,5 +1,6 @@
-//! The bounded first-generation recovery owns only empty, fully classified
-//! pending relations. The projected stage is never the physical preimage.
+//! The bounded first-generation recovery owns fully classified empty pending
+//! relations and exact generated Enumeration records. The projected stage is
+//! never the physical preimage.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,15 +8,19 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::inflate_complete_row,
+    initial::InitialTableRows,
     names::{DbNames, parse_version},
     postgres::Renderer,
-    schema::{DbSchema, PhysicalTable, physical_tables},
+    schema::{DbSchema, PhysicalTable, SqlType, TableView, enum_main_entry, physical_tables},
     service_cache::{
         DB_NAMES, DB_NAMES_VERSION, EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, MOBILE_VERSIONS,
         PROSPECTIVE_SERVICE_SUFFIX, SI_SUFFIX,
     },
 };
-use ibcmd_restructure_engine::restructure::{bootstrap::BootstrapOptions, storage};
+use ibcmd_restructure_engine::restructure::{
+    bootstrap::{BootstrapOptions, BootstrapProfile},
+    storage,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -47,6 +52,9 @@ const PENDING_SI: &str = ".sinew";
 // pg_constraint.contype wire discriminants, not application metadata names.
 const PRIMARY_CONSTRAINT: &str = "p";
 const NOT_NULL_CONSTRAINT: &str = "n";
+// pg_attribute.attstorage wire discriminants.
+const PLAIN_STORAGE: &str = "p";
+const EXTENDED_STORAGE: &str = "x";
 
 pub(super) fn catalog_lockset() -> Vec<&'static str> {
     catalog::PERSISTENT
@@ -130,8 +138,8 @@ fn names(source: &ConfigurationSnapshot, name: &str) -> Result<Option<DbNames>> 
 
 /// Exact preparation projection. Late prospective DBNames/SI must describe
 /// the same deterministic allocation and all planned per-object SI bytes.
-/// Native reserved EDS names, owner vectors and seed-bearing cohorts remain
-/// outside this write boundary.
+/// Native reserved EDS names, owner vectors and unmeasured seed-bearing
+/// cohorts remain outside this write boundary.
 pub(super) fn project_plan(
     raw: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -240,10 +248,7 @@ pub(super) fn project_plan(
     let previous_mobile = mobile_identity(&mobile.bytes)?;
     projected.files.retain(|row| row.name != pending_name);
     let plan = plan_first(&projected, options, clock)?;
-    ensure!(
-        plan.initial_rows().is_empty(),
-        "unrepresented PostgreSQL recovery seed cohort"
-    );
+    require_enumeration_seed_cohort(&plan)?;
     ensure!(
         plan.output().files.iter().all(|row| !row
             .name
@@ -289,6 +294,36 @@ pub(super) fn project_plan(
 struct Prepared {
     idle: ConfigurationSnapshot,
     models: BTreeMap<String, PhysicalTable>,
+    seeds: BTreeMap<String, InitialTableRows>,
+    late: bool,
+}
+
+/// Only the real native Enumeration schema can authorize dropping generated
+/// records. An initial record group from another family is still outside
+/// measured recovery, even when its pending physical relation is empty.
+fn require_enumeration_seed_cohort(plan: &PublicationPlan) -> Result<()> {
+    if plan.initial_rows().is_empty() {
+        return Ok(());
+    }
+    let schema = DbSchema::parse_strict(&plan.output().published_schema)?;
+    let mut admitted = BTreeSet::new();
+    for position in 0..schema.len() {
+        let declaration = schema.view(position)?;
+        if let Ok(enumeration) = enum_main_entry(declaration.number()?)
+            && declaration.same_definition_except_number(&TableView::new(&enumeration)?)
+        {
+            for table in physical_tables(&declaration)? {
+                admitted.insert(table.name);
+            }
+        }
+    }
+    ensure!(
+        plan.initial_rows()
+            .iter()
+            .all(|group| admitted.contains(group.table())),
+        "unrepresented PostgreSQL recovery seed cohort"
+    );
+    Ok(())
 }
 
 fn prepare(
@@ -305,6 +340,7 @@ fn prepare(
     let (_, plan) = project_plan(&idle, options, clock)?;
     let intended = DbSchema::parse_strict(&plan.output().published_schema)?;
     let mut models = BTreeMap::new();
+    let mut seeds = BTreeMap::new();
     for (position, declaration) in pending.tables().iter().enumerate() {
         let view = pending.view(position)?;
         let index = intended
@@ -321,6 +357,13 @@ fn prepare(
                 .find(|model| model.name == expected.name)
                 .context("pending PostgreSQL relation is not a newly planned table")?;
             let name = format!("{}ng", model.name.to_ascii_lowercase());
+            if let Some(group) = plan.initial_rows_for(&model.name) {
+                group.validate(model)?;
+                ensure!(
+                    seeds.insert(name.clone(), group.clone()).is_none(),
+                    "duplicate PostgreSQL pending seed group"
+                );
+            }
             ensure!(
                 models.insert(name, model.clone()).is_none(),
                 "duplicate PostgreSQL pending relation"
@@ -328,7 +371,26 @@ fn prepare(
         }
     }
     ensure!(!models.is_empty(), "empty PostgreSQL pending declaration");
-    Ok(Prepared { idle, models })
+    let late = names(raw, PENDING_NAMES)?.is_some();
+    if late {
+        // The exact prospective book/SI marks the measured completed
+        // creation phase. Every planned Enum group must still be declared,
+        // including an intentionally empty Enum; an absent model cannot
+        // stand in for its required records.
+        for group in plan.initial_rows() {
+            let pending_name = format!("{}ng", group.table().to_ascii_lowercase());
+            ensure!(
+                seeds.get(&pending_name) == Some(group),
+                "late PostgreSQL generation is missing a planned seed relation"
+            );
+        }
+    }
+    Ok(Prepared {
+        idle,
+        models,
+        seeds,
+        late,
+    })
 }
 
 /// Retain the physical index role and key semantics while comparing a
@@ -426,6 +488,66 @@ fn normalized_definition(raw: &str, table: &PhysicalTable) -> Result<serde_json:
     Ok(facts)
 }
 
+/// On the measured 8.5.1 late Enum interruption, the populated reference
+/// column and its index key have `plain` storage whereas the empty renderer
+/// witness uses `extended`. Every other property still compares exactly.
+fn normalize_populated_enum_storage(
+    observed: &mut serde_json::Value,
+    witness: &serde_json::Value,
+    model: &PhysicalTable,
+) -> Result<()> {
+    let references = model
+        .columns
+        .iter()
+        .filter(|column| column.sql_type == SqlType::Reference)
+        .collect::<Vec<_>>();
+    let [reference] = references.as_slice() else {
+        anyhow::bail!("invalid recovered Enumeration reference schema")
+    };
+    let reference = reference.name.to_ascii_lowercase();
+    let normalize = |observed: &mut serde_json::Value, witness: &serde_json::Value| -> Result<()> {
+        let actual = observed
+            .as_array_mut()
+            .context("missing pending column catalog")?;
+        let expected = witness
+            .as_array()
+            .context("missing witness column catalog")?;
+        ensure!(
+            actual.len() == expected.len(),
+            "pending column census differs"
+        );
+        for (actual, expected) in actual.iter_mut().zip(expected) {
+            if actual["name"] == reference
+                && expected["name"] == reference
+                && actual["storage"] == PLAIN_STORAGE
+                && expected["storage"] == EXTENDED_STORAGE
+            {
+                actual["storage"] = expected["storage"].clone();
+            }
+        }
+        Ok(())
+    };
+    normalize(&mut observed["columns"], &witness["columns"])?;
+    let actual = observed["indexes"]
+        .as_array_mut()
+        .context("missing pending index catalog")?;
+    let expected = witness["indexes"]
+        .as_array()
+        .context("missing witness index catalog")?;
+    ensure!(
+        actual.len() == expected.len(),
+        "pending index census differs"
+    );
+    for (actual, expected) in actual.iter_mut().zip(expected) {
+        ensure!(
+            actual["name"] == expected["name"],
+            "pending index role differs"
+        );
+        normalize(&mut actual["columns"], &expected["columns"])?;
+    }
+    Ok(())
+}
+
 // The core catalog digest proves portable structural properties. In addition
 // a discarded relation may not own arbitrary side effects (grants, comments,
 // labels, extension membership, sequences or unrelated dependent objects).
@@ -509,21 +631,38 @@ fn require_disposable(connection: &mut PgConnection, name: &str) -> Result<BTree
 
 fn verify_pending(
     connection: &mut PgConnection,
-    models: &BTreeMap<String, PhysicalTable>,
+    prepared: &Prepared,
     renderer: &Renderer,
+    profile: BootstrapProfile,
 ) -> Result<BTreeSet<ObjectId>> {
     let catalog = catalog_facts(connection)?;
     let mut disposable = BTreeSet::new();
-    for (name, model) in models {
+    for (name, model) in &prepared.models {
         crate::cancel::check()?;
-        physical::verify_pending_empty(connection, model, renderer)?;
+        let populated = physical::row_count(connection, name)? != 0;
+        if prepared.late
+            && let Some(group) = prepared.seeds.get(name)
+        {
+            physical::verify_pending_seed(connection, model, renderer, group)?;
+        } else {
+            ensure!(
+                !populated,
+                "{}",
+                if prepared.late {
+                    "unrepresented PostgreSQL pending data"
+                } else {
+                    "early PostgreSQL generation contains pending records"
+                }
+            );
+            physical::verify_pending_empty(connection, model, renderer)?;
+        }
         for object in require_disposable(connection, name)? {
             ensure!(
                 disposable.insert(object),
                 "pending relations share a disposable catalog identity"
             );
         }
-        let expected = normalized_definition(
+        let mut observed = normalized_definition(
             catalog
                 .get(name)
                 .context("missing pending catalog definition")?,
@@ -546,13 +685,17 @@ fn verify_pending(
         physical::verify_pending_empty(connection, &witness, renderer)?;
         let _ = require_disposable(connection, &probe)?;
         let actual = catalog_facts(connection)?;
+        let expected = normalized_definition(
+            actual
+                .get(&probe)
+                .context("missing pending witness catalog")?,
+            &witness,
+        )?;
+        if populated && profile == BootstrapProfile::Platform85 {
+            normalize_populated_enum_storage(&mut observed, &expected, model)?;
+        }
         ensure!(
-            normalized_definition(
-                actual
-                    .get(&probe)
-                    .context("missing pending witness catalog")?,
-                &witness
-            )? == expected,
+            observed == expected,
             "pending PostgreSQL physical definition differs from typed witness: {name}"
         );
         physical::command(
@@ -622,7 +765,7 @@ pub(super) fn rollback_created(
     let old_definitions = physical::require_core_layout(tx.connection())?;
     let renderer = Renderer::new(physical::identifier_bound(tx.connection())?)?;
     let objects = public_objects(tx.connection())?;
-    let disposable = verify_pending(tx.connection(), &prepared.models, &renderer)?;
+    let disposable = verify_pending(tx.connection(), &prepared, &renderer, options.profile)?;
     ensure!(
         public_objects(tx.connection())? == objects,
         "PostgreSQL pending witness changed retained identities"
@@ -707,7 +850,9 @@ fn commit_pending(
 mod tests {
     use super::*;
     use crate::{
-        mssql_config_apply::first_route_tests::{enum_stage_profile, repair_stage},
+        mssql_config_apply::first_route_tests::{
+            constant_stage_profile, enum_stage_profile, repair_stage,
+        },
         portable::plan_first,
         snapshot::StoredRow,
     };
@@ -876,16 +1021,112 @@ mod tests {
     }
 
     #[test]
-    fn represented_seed_cohort_is_not_admitted_by_empty_sql_repair() {
+    fn generated_enum_seed_cohort_is_admitted_but_constant_seed_refuses() {
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             let (raw, options, clock) = interrupted_from(
                 enum_stage_profile(profile == BootstrapProfile::Platform85),
                 profile,
                 true,
             );
+            let prepared = prepare(&raw, &options, &clock).unwrap();
+            assert_eq!(
+                prepared
+                    .seeds
+                    .values()
+                    .map(|group| group.rows().len())
+                    .sum::<usize>(),
+                3
+            );
+            assert!(!prepared.late);
+            let (_, planned) = project_plan(&prepared.idle, &options, &clock).unwrap();
+            let mut late = raw.clone();
+            for record in &planned.output().params {
+                let name = if record.name == DB_NAMES {
+                    PENDING_NAMES.to_owned()
+                } else if record.name.ends_with(SI_SUFFIX) {
+                    format!("{}new", record.name)
+                } else {
+                    continue;
+                };
+                let mut record = record.clone();
+                record.name = name;
+                record.attributes = 0;
+                late.params.push(record);
+            }
+            let late_prepared = prepare(&late, &options, &clock).unwrap();
+            assert!(late_prepared.late);
+            assert_eq!(late_prepared.seeds, prepared.seeds);
+
+            let seeded_table = late_prepared
+                .seeds
+                .values()
+                .find(|group| !group.rows().is_empty())
+                .unwrap()
+                .table();
+            let declared =
+                DbSchema::parse_strict(&late.schema_storage[0].new_generation_created).unwrap();
+            let retained = (0..declared.len())
+                .filter(|&position| {
+                    physical_tables(&declared.view(position).unwrap())
+                        .unwrap()
+                        .iter()
+                        .all(|model| model.name != seeded_table)
+                })
+                .map(|position| declared.tables()[position].clone())
+                .collect::<Vec<_>>();
+            assert!(!retained.is_empty() && retained.len() < declared.len());
+            late.schema_storage[0].new_generation_created =
+                DbSchema::from_tables(retained).to_text();
+            let missing = prepare(&late, &options, &clock)
+                .err()
+                .expect("late missing seeded declaration must refuse");
+            assert!(
+                format!("{missing:#}")
+                    .contains("late PostgreSQL generation is missing a planned seed relation")
+            );
+
+            let (raw, options, clock) = interrupted_from(
+                constant_stage_profile(profile == BootstrapProfile::Platform85),
+                profile,
+                true,
+            );
             let error = prepare(&raw, &options, &clock).err().unwrap();
             assert!(format!("{error:#}").contains("unrepresented PostgreSQL recovery seed cohort"));
         }
+    }
+
+    #[test]
+    fn populated_enum_storage_accepts_only_measured_reference_discriminator() {
+        use serde_json::json;
+        let entry = enum_main_entry(53).unwrap();
+        let table = physical_tables(&TableView::new(&entry).unwrap())
+            .unwrap()
+            .remove(0);
+        let id = table
+            .columns
+            .iter()
+            .find(|col| col.sql_type == SqlType::Reference)
+            .unwrap()
+            .name
+            .to_ascii_lowercase();
+        let order = table
+            .columns
+            .iter()
+            .find(|col| col.sql_type != SqlType::Reference)
+            .unwrap()
+            .name
+            .to_ascii_lowercase();
+        let expected = json!({"columns": [{"name":id,"storage":"x","not_null":true},{"name":order,"storage":"m"}], "indexes":[{"name":"index-0","columns":[{"name":order,"storage":"m"},{"name":id,"storage":"x"}]}]});
+        let mut observed = expected.clone();
+        observed["columns"][0]["storage"] = json!("p");
+        observed["indexes"][0]["columns"][1]["storage"] = json!("p");
+        normalize_populated_enum_storage(&mut observed, &expected, &table).unwrap();
+        assert_eq!(observed, expected);
+        let mut wrong = observed.clone();
+        wrong["columns"][1]["storage"] = json!("p");
+        wrong["columns"][0]["not_null"] = json!(false);
+        normalize_populated_enum_storage(&mut wrong, &expected, &table).unwrap();
+        assert_ne!(wrong, expected);
     }
 
     #[test]

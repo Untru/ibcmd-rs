@@ -190,12 +190,12 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7ae (#910). Establish physical system-schema/service lifecycle for
   declared independent/simultaneous separators. Strict declaration preflight
   is not actual publication. [Design](design-declared-separation-preflight-910.md).
-- [ ] 7af (#913). Own existing selected ordinary scalar CommonTemplate body
+- [x] 7af (#913). Own existing selected ordinary scalar CommonTemplate body
   staging and apply on all three backends and both profiles with complete
   descriptor, body, version, physical-preimage and source custody. File,
   live PostgreSQL and live MSSQL exact 27/1529 lifecycle confirmed for this
   bounded cohort, including held-offset correction with actual 0 and default
-  offset controls; final combined CI and merge remain.
+  offset controls; merged via #915 with 47/47 full local CI.
   [Design](design-selected-scalar-templates-913.md),
   [MSSQL evidence](evidence/live-mssql-selected-templates-913-20261206.md),
   [held clock evidence](evidence/mssql-stage-clock-913-20261207.md).
@@ -205,6 +205,10 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7ah (#914). Replace existing extension deletion with complete selected
   registry/CAS ownership, shared-digest, peer/application and repeat/rollback
   proof; do not infer deletion or garbage collection from unrelated snapshots.
+- [ ] 7ai (#831). Serve the standalone ordinary CF `config export --file`
+  route through the existing verified ordinary source writer and atomic
+  directory custody. CFE/EPF/ERF and other CLI route combinations remain
+  separate. [Design](design-offline-config-file-export.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

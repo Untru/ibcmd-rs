@@ -39,5 +39,12 @@ marker only when it belongs to a real held registry row.
 PostgreSQL's ordinary registry property epoch and stage storage profiles are
 known, but its independent existing-extension content-publication lifecycle
 witness (including whether/when the final marker exists) is not retained.
-The direct apply route therefore still refuses PostgreSQL; the SQL Server
-marker rule is not projected onto an unmeasured backend.
+For an entirely empty extension stage, direct named apply can certify a
+settled no-op through the existing held read-only active extension snapshot.
+Require the exact platform profile, ordinary complete registry identities,
+their held physical epochs and matching root Versions, every active graph,
+the full ordinary CAS multipart census, and the same held base graph.
+Report success only after confirmed snapshot completion. No stage row is
+consumed and no marker or registry/content transition is generated. Any
+prepared state still refuses before publication; the SQL Server marker
+rule is not projected onto an unmeasured backend.

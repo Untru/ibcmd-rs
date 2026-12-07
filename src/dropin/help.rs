@@ -143,6 +143,12 @@ pub fn infobase_help(program: &str) -> String {
             export
                 Экспорт конфигурации в XML
 
+                --file=<path> | -f <path>
+                    Полная выгрузка обычного CF без доступа к базе. Каталог
+                    должен отсутствовать или быть пустым. --platform задаёт
+                    XML-версию, параметры --db-path и --data принимаются для
+                    совместимости файлового контекста.
+
                 --extension=<name> | -e <name>
                     Экспортировать расширение конфигурации с этим именем, а не
                     конфигурацию. Выгружается то состояние расширения, которое
@@ -483,7 +489,8 @@ pub fn infobase_help(program: &str) -> String {
 Не поддерживаются в этой версии ibcmd-rs (планируются в следующих):
 
 {unsupported}
-        параметры export --file, --archive; --base и --sync с --extension
+        параметры export --file для CFE/EPF/ERF и несовместимых режимов,
+        --archive; --base и --sync с --extension
         параметр import --out; --extension у import files
         параметр apply --sqlcmd для основной конфигурации
         сохранение подготовленного или незавершённого расширения

@@ -141,7 +141,9 @@ impl SourceBundle {
     }
 }
 
-pub(in crate::dropin) struct SourceCfe {
+/// Held byte identity for an ordinary packed archive, independent of its
+/// configuration or extension kind.
+pub(in crate::dropin) struct SourceArchive {
     pub(super) path: PathBuf,
     _parent: File,
     identity: FileIdentity,
@@ -150,11 +152,13 @@ pub(in crate::dropin) struct SourceCfe {
     len: u64,
 }
 
-fn open_cfe(path: &Path) -> Result<File> {
+pub(in crate::dropin) type SourceCfe = SourceArchive;
+
+fn open_archive(path: &Path) -> Result<File> {
     validate_unlinked_path(path)?;
     ensure!(
         fs::symlink_metadata(path)?.is_file(),
-        "CFE source is not an ordinary file"
+        "archive source is not an ordinary file"
     );
     let mut options = OpenOptions::new();
     options.read(true);
@@ -164,7 +168,7 @@ fn open_cfe(path: &Path) -> Result<File> {
         options.share_mode(1);
     }
     let file = options.open(path)?;
-    ensure!(file.metadata()?.is_file(), "CFE source changed kind");
+    ensure!(file.metadata()?.is_file(), "archive source changed kind");
     Ok(file)
 }
 
@@ -181,21 +185,21 @@ fn digest(file: &mut File) -> Result<([u8; 32], u64)> {
         }
         len = len
             .checked_add(u64::try_from(n)?)
-            .context("CFE length overflow")?;
+            .context("source archive length overflow")?;
         hasher.update(&bytes[..n]);
     }
     file.seek(SeekFrom::Start(0))?;
     Ok((hasher.finalize().into(), len))
 }
 
-impl SourceCfe {
+impl SourceArchive {
     pub(in crate::dropin) fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let parent = open_parent_guard(path.parent().context("CFE source parent absent")?)?;
-        let mut file = open_cfe(&path)?;
+        let parent = open_parent_guard(path.parent().context("archive source parent absent")?)?;
+        let mut file = open_archive(&path)?;
         let identity = file_identity(&file)?;
         let (digest, len) = digest(&mut file)?;
-        let mut source = Self {
+        let source = Self {
             path,
             _parent: parent,
             identity,
@@ -207,21 +211,21 @@ impl SourceCfe {
         Ok(source)
     }
 
-    pub(in crate::dropin) fn verify(&mut self) -> Result<()> {
+    pub(in crate::dropin) fn verify(&self) -> Result<()> {
         ensure!(
             file_identity(&open_parent_guard(
-                self.path.parent().context("CFE source parent absent")?
+                self.path.parent().context("archive source parent absent")?
             )?)? == file_identity(&self._parent)?,
-            "CFE source parent changed"
+            "archive source parent changed"
         );
         ensure!(
-            file_identity(&open_cfe(&self.path)?)? == self.identity
+            file_identity(&open_archive(&self.path)?)? == self.identity
                 && file_identity(&self.file)? == self.identity,
-            "CFE source identity changed"
+            "archive source identity changed"
         );
         ensure!(
-            digest(&mut self.file)? == (self.digest, self.len),
-            "CFE source bytes changed"
+            digest(&mut self.file.try_clone()?)? == (self.digest, self.len),
+            "archive source bytes changed"
         );
         Ok(())
     }
@@ -234,9 +238,32 @@ impl SourceCfe {
         &mut self,
         requested: Option<Version>,
     ) -> Result<Archive> {
+        let archive = self.decode_packed_profile(
+            StorageProfileId::parse("storage:cfe-bundle-stage")?,
+            0,
+            SourceOperationPolicy::Source,
+        )?;
+        ensure!(
+            crate::extension::is_extension(&archive),
+            "source is not an extension CFE"
+        );
+        let (_, _, entries) = archive.into_parts();
+        Archive::admit_requested(
+            entries.into_iter().map(|entry| entry.into_parts()),
+            requested,
+        )
+    }
+
+    pub(in crate::dropin) fn decode_packed_profile(
+        &mut self,
+        profile: StorageProfileId,
+        budget_floor: u64,
+        policy: SourceOperationPolicy,
+    ) -> Result<ibcmd_cf::archive::PackedCfArchive> {
         // Decode a bound byte snapshot; an input writer cannot supply a
         // transient different archive and restore the original preimage later.
         self.verify()?;
+        self.file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(self.len)?)?;
         let mut hasher = Sha256::new();
@@ -247,6 +274,14 @@ impl SourceCfe {
             if count == 0 {
                 break;
             }
+            let completed = bytes
+                .len()
+                .checked_add(count)
+                .context("source archive length overflow")?;
+            ensure!(
+                u64::try_from(completed)? <= self.len,
+                "source archive grew after preflight"
+            );
             bytes.try_reserve(count)?;
             bytes.extend_from_slice(&block[..count]);
             hasher.update(&block[..count]);
@@ -254,27 +289,19 @@ impl SourceCfe {
         ensure!(
             u64::try_from(bytes.len())? == self.len
                 && <[u8; 32]>::from(hasher.finalize()) == self.digest,
-            "CFE read differs from preflight"
+            "source archive read differs from preflight"
         );
         let archive = decode_packed_archive_with_policy(
             std::io::Cursor::new(bytes),
-            ResourceLimits::for_input_bytes(self.len),
-            StorageProfileId::parse("storage:cfe-bundle-stage")?,
-            SourceOperationPolicy::Source,
+            ResourceLimits::for_input_bytes(self.len.max(budget_floor)),
+            profile,
+            policy,
             &mut || {
                 crate::cancel::check()
                     .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
             },
         )?;
-        ensure!(
-            crate::extension::is_extension(&archive),
-            "source is not an extension CFE"
-        );
-        let (_, _, entries) = archive.into_parts();
         self.verify()?;
-        Archive::admit_requested(
-            entries.into_iter().map(|entry| entry.into_parts()),
-            requested,
-        )
+        Ok(archive)
     }
 }

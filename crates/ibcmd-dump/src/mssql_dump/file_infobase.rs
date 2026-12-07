@@ -162,6 +162,12 @@ pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet
 pub(super) fn load_checked_main_tables(db_path: &Path) -> Result<super::config_check::MainTables> {
     crate::cancel::check()?;
     let mut db = open(db_path)?;
+    load_checked_main_tables_on(&mut db)
+}
+
+pub(super) fn load_checked_main_tables_on(
+    db: &mut FileDb,
+) -> Result<super::config_check::MainTables> {
     Ok((
         assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?,
         assemble_checked(db.config_rows("CONFIGSAVE")?, "CONFIGSAVE")?,

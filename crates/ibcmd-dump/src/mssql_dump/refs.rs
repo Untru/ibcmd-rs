@@ -2965,6 +2965,7 @@ pub(super) fn build_form_source_reference_index_from_texts(
 
 pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
     rows: &[MetadataTextRow],
+    declared_common_forms: Option<&BTreeSet<String>>,
 ) -> BTreeMap<String, String> {
     let mut forms = Vec::<MetadataHeader>::new();
     let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
@@ -3009,7 +3010,13 @@ pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
     for form in forms {
         let owner_paths = owner_paths_by_ref.get(&form.uuid);
         let owner_count = owner_paths.map_or(0, BTreeSet::len);
-        if owner_count == 1 {
+        let expected_owners =
+            if declared_common_forms.is_some_and(|forms| forms.contains(&form.uuid)) {
+                0
+            } else {
+                1
+            };
+        if owner_count == expected_owners {
             continue;
         }
 
@@ -3026,10 +3033,15 @@ pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
         } else {
             candidates.join(", ")
         };
+        let owner_label = if expected_owners == 1 {
+            "owner"
+        } else {
+            "owners"
+        };
         diagnostics.insert(
             format!("{}.0", form.uuid),
             format!(
-                "form \"{}\" ({}) owner resolution expected exactly 1 owner, found {}; candidates: {}; fallback path: CommonForms/{}.xml",
+                "form \"{}\" ({}) owner resolution expected exactly {expected_owners} {owner_label}, found {}; candidates: {}; fallback path: CommonForms/{}.xml",
                 form.name,
                 form.uuid,
                 owner_count,

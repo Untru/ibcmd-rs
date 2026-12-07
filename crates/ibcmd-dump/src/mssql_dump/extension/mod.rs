@@ -1463,6 +1463,7 @@ fn export_extension_records_to_source(
         // foreign references.
         None,
         write_dump_info,
+        None,
     );
     let context = active();
     drop(guard);

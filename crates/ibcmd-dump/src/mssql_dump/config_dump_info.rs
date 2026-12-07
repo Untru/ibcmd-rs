@@ -751,6 +751,19 @@ pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Res
     validate_effective_inventory(blob, names)
 }
 
+/// A standalone CF carries the complete archive inventory, including service
+/// rows under the CF-specific manifest rules. Validate its own framing and
+/// all entry identities before an atomic source export recognizes them.
+pub(super) fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)?;
+    ibcmd_restructure::brace::parse_row_strict(&plain).context("CF versions framing")?;
+    let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
+    let (_, versions) = parse_main_versions(text, true)?;
+    let origin = VersionsBlobOrigin::CfStorageImage;
+    let versions = without_unstored_nil_versions(versions, names);
+    validate_versions_inventory(&versions, names, origin)
+}
+
 fn validate_versions_inventory(
     versions: &[ConfigVersionEntry],
     file_names: &BTreeSet<String>,
