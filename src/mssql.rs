@@ -3997,7 +3997,7 @@ pub(crate) fn stage_prepared_source_import(
     prepared: PreparedImport,
 ) -> Result<StageSourceObjectsReport> {
     let PreparedImport { sql, snapshot } = prepared;
-    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot), false)
+    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot), None)
 }
 
 #[cfg(test)]
@@ -4032,13 +4032,14 @@ pub(crate) fn stage_source_objects_with_source(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
 ) -> Result<StageSourceObjectsReport> {
-    stage_source_objects_prepared(args, sql_override, original, None, false)
+    stage_source_objects_prepared(args, sql_override, original, None, None)
 }
 
 pub(crate) fn stage_exact_configuration_module_source(
     args: &MssqlStageSourceObjectsArgs,
     sql: SqlExec,
     original: &MetadataSourceContext,
+    preimages: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
 ) -> Result<StageSourceObjectsReport> {
     if args.files.len() != 1
         || !crate::mssql_source_change::is_measured_configuration_module_source(&args.files[0])
@@ -4047,7 +4048,8 @@ pub(crate) fn stage_exact_configuration_module_source(
     {
         bail!("an exact configuration module source stage requires one existing module");
     }
-    stage_source_objects_prepared(args, Some(sql), Some(original), None, true)
+    let guard = preimages.precondition_sql(&args.database)?;
+    stage_source_objects_prepared(args, Some(sql), Some(original), None, Some(&guard))
 }
 
 fn stage_source_objects_prepared(
@@ -4055,15 +4057,15 @@ fn stage_source_objects_prepared(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    capture_exact_stage: bool,
+    exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     if !args.files.is_empty() {
-        return stage_source_files(args, sql_override, original, snapshot, capture_exact_stage);
+        return stage_source_files(args, sql_override, original, snapshot, exact_stage_guard);
     }
     if args.base_free {
         return empty_stage::stage_source_objects_base_free(args, sql_override, snapshot);
     }
-    stage_source_objects_patch(args, None, sql_override, original, snapshot, false)
+    stage_source_objects_patch(args, None, sql_override, original, snapshot, None)
 }
 
 /// `--file` (`infobase config import files`, #363): the objects the listed
@@ -4074,7 +4076,7 @@ fn stage_source_files(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    capture_exact_stage: bool,
+    exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     if args.base_free {
         bail!(
@@ -4110,7 +4112,7 @@ fn stage_source_files(
         sql_override,
         original,
         snapshot,
-        capture_exact_stage,
+        exact_stage_guard,
     )
 }
 
@@ -4159,9 +4161,10 @@ fn stage_source_objects_patch(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    capture_exact_stage: bool,
+    exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
+    let capture_exact_stage = exact_stage_guard.is_some();
     if !args.replace_config_save {
         return Err(anyhow!(
             "staging deletes existing ConfigSave rows; pass --replace-config-save"
@@ -4653,10 +4656,10 @@ fn stage_source_objects_patch(
         let batch_report = &batch_reports[index];
         running_rows += batch.row_count;
         debug_assert_eq!(running_rows, batch_report.running_staged_rows);
-        let stable_rows = match (capture_exact_stage, batch_report.include_stable_rows) {
-            (true, _) => StableStageRows::CopyAndCapture,
-            (false, true) => StableStageRows::Copy,
-            (false, false) => StableStageRows::Skip,
+        let stable_rows = match (exact_stage_guard, batch_report.include_stable_rows) {
+            (Some(guard), _) => StableStageRows::CopyAndCapture(guard),
+            (None, true) => StableStageRows::Copy,
+            (None, false) => StableStageRows::Skip,
         };
         let statements = build_stage_source_objects_sql(
             &args.database,
@@ -9942,10 +9945,10 @@ fn push_insert_metadata_body_row_sql(
 }
 
 #[derive(Clone, Copy)]
-enum StableStageRows {
+enum StableStageRows<'a> {
     Skip,
     Copy,
-    CopyAndCapture,
+    CopyAndCapture(&'a str),
 }
 
 fn build_stage_source_objects_sql(
@@ -9953,18 +9956,18 @@ fn build_stage_source_objects_sql(
     metadata_objects: &[PreparedMetadataObjectStage],
     common_modules: &[PreparedCommonModuleObjectStage],
     versions_blob: &[u8],
-    stable_rows: StableStageRows,
+    stable_rows: StableStageRows<'_>,
     include_versions_row: bool,
     expected_total_rows: usize,
 ) -> String {
-    let capture_exact_stage = matches!(stable_rows, StableStageRows::CopyAndCapture);
+    let capture_exact_stage = matches!(stable_rows, StableStageRows::CopyAndCapture(_));
     let versions_blob_hex = sql_hex(versions_blob);
     let mut sql = format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
          USE {db};\n\
          BEGIN TRAN;\n\
-         {require_empty}\
+         {require_empty}{owner_guard}\
          DELETE FROM ConfigSave;\n\
          INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
@@ -9976,6 +9979,10 @@ fn build_stage_source_objects_sql(
             "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (TABLOCKX, HOLDLOCK)) THROW 56996, 'Configuration module source requires empty ConfigSave', 1;\n"
         } else {
             ""
+        },
+        owner_guard = match stable_rows {
+            StableStageRows::CopyAndCapture(guard) => guard,
+            _ => "",
         },
     );
     if matches!(stable_rows, StableStageRows::Skip) {
@@ -14785,7 +14792,7 @@ mod tests {
             &[],
             &[],
             b"versions",
-            super::StableStageRows::CopyAndCapture,
+            super::StableStageRows::CopyAndCapture("-- initial source dependency preimages\n"),
             true,
             4,
         );
@@ -14796,7 +14803,16 @@ mod tests {
         let result = script
             .find("FROM #ibcmd_exact_source_stage ORDER BY")
             .unwrap();
-        assert!(lock < delete && delete < snapshot && snapshot < commit && commit < result);
+        let owner = script
+            .find("-- initial source dependency preimages")
+            .unwrap();
+        assert!(
+            lock < owner
+                && owner < delete
+                && delete < snapshot
+                && snapshot < commit
+                && commit < result
+        );
     }
 
     #[test]

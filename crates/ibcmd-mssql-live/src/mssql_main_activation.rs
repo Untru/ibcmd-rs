@@ -23,6 +23,9 @@ pub const MAX_PLAN_BYTES: usize = 32 * 1024 * 1024;
 // Native 8.3.27.2342 published 253 existing module bodies, their 253 unchanged
 // descriptors, and three service rows in one online generation (#345).
 pub const MAX_ROWS: usize = 509;
+#[doc(hidden)]
+pub const DYNAMIC_CONFIG_FILTER: &str =
+    "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
 const MAX_INFLATED_VERSIONS_BYTES: usize = 16 * 1024 * 1024;
 const ROOT_ROW: &str = "root";
 const VERSION_ROW: &str = "version";
@@ -1105,6 +1108,14 @@ fn render_main_activation_sql_internal(
         writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.Config WITH (HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57208, 'WORKER initial generation has unbound aliases', 1;").unwrap();
     }
 
+    if !plan.no_op && plan.mode == MainActivationMode::Worker {
+        let added_rows = plan.alias_rows().len() + usize::from(plan.config_marker.is_none());
+        writeln!(
+            sql,
+            "IF (SELECT COUNT_BIG(*) FROM dbo.Config WITH (UPDLOCK,HOLDLOCK) WHERE {DYNAMIC_CONFIG_FILTER}) + {added_rows} > {MAX_ROWS} THROW 57255, 'WORKER dynamic Config inventory would exceed its read limit', 1;"
+        )
+        .unwrap();
+    }
     if plan.no_op {
         writeln!(sql, "DELETE FROM dbo.ConfigSave;").unwrap();
         writeln!(
@@ -1317,19 +1328,36 @@ fn render_retained_expected_table(
     writeln!(sql, "INSERT @{variable} SELECT FileName,PartNo,Creation,Modified,Attributes,DataSize,DATALENGTH(BinaryData),HASHBYTES('SHA2_256',BinaryData) FROM {PUBLICATION_ROWS} WHERE Relation={relation}; IF @@ROWCOUNT <> {count} THROW {code}, 'retained {variable} count differs', 1;").unwrap();
 }
 
+const EXACT_NAME: &str = "CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName)),DATALENGTH(CONVERT(nvarchar(max),FileName))";
+
 fn render_exact_set_assertion(sql: &mut String, table: &str, expected: &str, code: u32) {
-    const EXACT_NAME: &str = "CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName)),DATALENGTH(CONVERT(nvarchar(max),FileName))";
+    render_row_set_assertion(sql, table, expected, code, "");
+}
+
+fn render_row_set_assertion(
+    sql: &mut String,
+    table: &str,
+    expected: &str,
+    code: u32,
+    filter: &str,
+) {
+    let scope = if filter.is_empty() {
+        "exact"
+    } else {
+        "selected"
+    };
     let actual = format!(
-        "SELECT {EXACT_NAME},PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} WITH (UPDLOCK,HOLDLOCK)"
+        "SELECT {EXACT_NAME},PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} T WITH (UPDLOCK,HOLDLOCK){filter}"
     );
     let wanted = format!(
         "SELECT {EXACT_NAME},PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest FROM @{expected}"
     );
-    writeln!(sql, "IF EXISTS ({actual} EXCEPT {wanted}) OR EXISTS ({wanted} EXCEPT {actual}) THROW {code}, '{table} exact snapshot drifted', 1;").unwrap();
+    writeln!(sql, "IF EXISTS ({actual} EXCEPT {wanted}) OR EXISTS ({wanted} EXCEPT {actual}) THROW {code}, '{table} {scope} snapshot drifted', 1;").unwrap();
 }
 
 fn render_selected_assertion(sql: &mut String, table: &str, expected: &str, code: u32) {
-    writeln!(sql, "IF EXISTS (SELECT E.FileName,E.PartNo FROM @{expected} E LEFT JOIN dbo.{table} T WITH (UPDLOCK,HOLDLOCK) ON T.FileName=E.FileName AND T.PartNo=E.PartNo AND CONVERT(varchar(27),T.Creation,121)=E.Creation AND CONVERT(varchar(27),T.Modified,121)=E.Modified AND CONVERT(int,T.Attributes)=E.Attributes AND CONVERT(bigint,T.DataSize)=E.DataSize AND CONVERT(bigint,DATALENGTH(T.BinaryData))=E.ByteLength AND HASHBYTES('SHA2_256',T.BinaryData)=E.Digest WHERE T.FileName IS NULL) THROW {code}, '{table} selected snapshot drifted', 1;").unwrap();
+    let filter = format!(" WHERE EXISTS (SELECT 1 FROM @{expected} E WHERE E.FileName=T.FileName)");
+    render_row_set_assertion(sql, table, expected, code, &filter);
 }
 
 fn render_marker_assertion(
@@ -2728,9 +2756,14 @@ mod tests {
         let guard = script.sql.find("SHA2_256").unwrap();
         let mutation = script.sql.find("DELETE FROM dbo.Config WHERE").unwrap();
         assert!(guard < mutation);
-        assert!(script.sql.contains(
-            "EXCEPT SELECT FileName,PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest"
-        ));
+        let bytes = "CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName))";
+        let length = "DATALENGTH(CONVERT(nvarchar(max),FileName))";
+        assert!(script.sql.contains(&format!(
+            "EXCEPT SELECT {bytes},{length},PartNo,Creation,Modified,Attributes,DataSize,ByteLength,Digest"
+        )));
+        assert!(script.sql.contains(&format!(
+            "EXCEPT SELECT {bytes},{length},PartNo,CONVERT(varchar(27),Creation,121)"
+        )));
         assert!(script.sql.contains("ConfigSave exact snapshot drifted"));
     }
 
@@ -2977,10 +3010,19 @@ mod tests {
             let cas = sql.find("Config selected snapshot drifted").unwrap();
             let write = sql.find("DELETE FROM dbo.Config WHERE").unwrap();
             assert!(cas < write);
-            assert!(sql[..cas].contains("CONVERT(varchar(27),T.Creation,121)=E.Creation"));
-            assert!(sql[..cas].contains("CONVERT(varchar(27),T.Modified,121)=E.Modified"));
-            assert!(sql[..cas].contains("CONVERT(int,T.Attributes)=E.Attributes"));
-            assert!(sql[..cas].contains("DATALENGTH(T.BinaryData)"));
+            let selected = &sql[sql[..cas].rfind("IF EXISTS").unwrap()..cas];
+            assert_eq!(
+                selected
+                    .matches(
+                        "WHERE EXISTS (SELECT 1 FROM @ExpectedActive E WHERE E.FileName=T.FileName)"
+                    )
+                    .count(),
+                2
+            );
+            assert!(selected.contains("CONVERT(varchar(27),Creation,121)"));
+            assert!(selected.contains("CONVERT(varchar(27),Modified,121)"));
+            assert!(selected.contains("CONVERT(int,Attributes)"));
+            assert!(selected.contains("DATALENGTH(BinaryData)"));
         }
     }
 

@@ -371,10 +371,11 @@ fn verify_local_physical_registration(
     }
     registration_args.push(options.ras_endpoint.to_owned());
     let verified = (|| -> Result<_> {
-        let local = read_local_configuration_source_ras(options.rac, local_port)?;
-        let build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
+        let rac = resolve_local_configuration_source_rac(options.rac)?;
+        let local = read_local_configuration_source_ras(&rac, local_port)?;
+        let build = read_rac_agent_build(&rac, options.ras_endpoint)?;
         let servers = run_rac_bounded(
-            options.rac,
+            &rac,
             [
                 "server".to_owned(),
                 "list".to_owned(),
@@ -394,7 +395,7 @@ fn verify_local_physical_registration(
         {
             bail!("physical registration verification found a different cluster agent");
         }
-        let registration = run_rac_bounded(options.rac, registration_args)?;
+        let registration = run_rac_bounded(&rac, registration_args)?;
         require_infobase_summary(&registration, infobase_id)?;
         let records = parse_rac_blocks(&registration);
         let [record] = records.as_slice() else {
@@ -411,7 +412,7 @@ fn verify_local_physical_registration(
         {
             bail!("infobase registration does not name the exact physical SQL target");
         }
-        if read_local_configuration_source_ras(options.rac, local_port)? != local {
+        if read_local_configuration_source_ras(&rac, local_port)? != local {
             bail!("the local RAS registration changed during verification");
         }
         verify_probe(
@@ -450,6 +451,42 @@ struct LocalConfigurationSourceRas {
     agent_birth: u64,
     ras_path: std::path::PathBuf,
     agent_path: std::path::PathBuf,
+}
+
+#[cfg(not(windows))]
+fn resolve_local_configuration_source_rac(_: &Path) -> Result<std::path::PathBuf> {
+    bail!("configuration module source publication requires local Windows RAS and ragent")
+}
+
+#[cfg(windows)]
+fn resolve_local_configuration_source_rac(rac: &Path) -> Result<std::path::PathBuf> {
+    let candidate = if rac.extension().is_none() {
+        rac.with_extension("exe")
+    } else {
+        rac.to_owned()
+    };
+    let resolved = if candidate.file_name() == Some(candidate.as_os_str()) {
+        let exe = std::env::current_exe()?;
+        let windows = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        exe.parent()
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(windows.iter().map(|directory| directory.join("System32")))
+            .chain(windows.iter().cloned())
+            .chain(
+                std::env::split_paths(&path).filter(|directory| !directory.as_os_str().is_empty()),
+            )
+            .map(|directory| directory.join(&candidate))
+            .find(|path| path.is_file())
+            .context("local native RAC path is unavailable")?
+    } else {
+        candidate
+    };
+    anyhow::ensure!(resolved.is_file(), "local native RAC path is unavailable");
+    resolved
+        .canonicalize()
+        .context("local native RAC path is unavailable")
 }
 
 #[cfg(not(windows))]
@@ -501,9 +538,6 @@ $agent=Listener $agentPort 'ragent.exe'
     }
     let local: LocalConfigurationSourceRas =
         serde_json::from_str(&output.stdout).context("invalid local native RAS observation")?;
-    let rac = rac
-        .canonicalize()
-        .context("local native RAC path is unavailable")?;
     let directory = rac
         .parent()
         .context("local native RAC directory is unavailable")?;
@@ -563,7 +597,7 @@ impl ManagedPhysicalRegistration {
         if !self.scheduled_jobs_denied
             || self.name != database
             || self.dbms != "MSSQLServer"
-            || !self.database.eq_ignore_ascii_case(database)
+            || self.database != database
             || normalized_sql_server(&self.server) != normalized_sql_server(server)
         {
             bail!("owned worker did not report the exact physical MSSQL infobase mapping");
@@ -582,6 +616,12 @@ fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
         database: "managedib".into(),
         scheduled_jobs_denied: true,
     };
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+    registration.database = "ManagedIB".into();
     assert!(
         registration
             .require_target("127.0.0.1,14409", "ManagedIB")

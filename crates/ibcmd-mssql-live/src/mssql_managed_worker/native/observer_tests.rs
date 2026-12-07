@@ -5,13 +5,13 @@ fn only_distinct_complete_marker_rows_after_the_phase_boundary_count() {
     let first = b"\xEF\xBB\xBF02.12.2026 0:11:41 OK sentinel=1\r\n";
     let stale_tail = b"02.12.2026 0:11:42 OK sentinel=2";
     let floor = [first.as_slice(), stale_tail].concat();
-    let delta = b"\r\n02.12.2026 0:11:43 OK sentinel=2\r\n02.12.2026 0:11:43 OK sentinel=2\r\n2026-12-02 00:11:44 OK sentinel=2\r\n2026-12-02 00:11:45 OK sentinel=2";
+    let delta = b"\r\n02.12.2026 0:11:43 OK sentinel=2\r\n02.12.2026 0:11:44 HANDOFF OK sentinel=2\r\n02.12.2026 0:11:44 HANDOFF OK sentinel=2\r\n2026-12-02 00:11:45 HANDOFF OK sentinel=2\r\n2026-12-02 00:11:46 HANDOFF OK sentinel=2";
     let bytes = [floor.as_slice(), delta].concat();
-    assert_eq!(verified_polls(b"", first, b'1').unwrap(), 1);
-    assert_eq!(verified_polls(&floor, &bytes, b'2').unwrap(), 2);
-    assert!(verified_polls(&floor, first, b'2').is_err());
+    assert_eq!(verified_polls(b"", first, b'1', false).unwrap(), 1);
+    assert_eq!(verified_polls(&floor, &bytes, b'2', true).unwrap(), 2);
+    assert!(verified_polls(&floor, first, b'2', true).is_err());
     assert_eq!(
-        verified_polls(b"", b"bad timestamp OK sentinel=2\n", b'2').unwrap(),
+        verified_polls(b"", b"bad timestamp OK sentinel=2\n", b'2', false).unwrap(),
         0
     );
 }
@@ -24,6 +24,7 @@ fn original_client_rejects_mixed_and_new_generation_reads_even_before_handoff() 
         b"2026-12-05 09:00:01 ERR Mixed markers AAAAAB\r\n".as_slice(),
         b"2026-12-05 09:00:01 ERR platform call failed\r\n".as_slice(),
         b"2026-12-05 09:00:01 OK sentinel=2\r\n".as_slice(),
+        b"2026-12-05 09:00:01 HANDOFF OK sentinel=2\r\n".as_slice(),
     ] {
         let bytes = [old.as_slice(), wrong, old].concat();
         assert!(require_retained_generation(&bytes).is_err());

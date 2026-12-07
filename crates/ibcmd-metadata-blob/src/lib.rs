@@ -1485,6 +1485,9 @@ pub fn pack_simple_metadata_blob_from_xml_with_source(
             patch_command_group_metadata_text(text, &command_group)?
         }
         "Configuration" => patch_configuration_source_metadata(text, &properties, xml)?,
+        ibcmd_schema::metadata_kind::RECALCULATION_KIND => {
+            patch_recalculation_metadata_text(text, &properties, xml)?
+        }
         _ => patch_simple_metadata_header_text(text, &properties)?,
     };
     let plain = patched.into_bytes();
@@ -3045,7 +3048,7 @@ fn native_flowchart_fields(plain: &str) -> Result<Vec<Range<usize>>> {
 }
 
 fn flowchart_grid_ranges(plain: &str, scheme: Range<usize>) -> Result<Vec<Range<usize>>> {
-    let fields = scan_wrapped_braced_fields(plain, scheme)?;
+    let fields = scan_flowchart_wrapped_fields(plain, scheme)?;
     ensure!(
         fields.len() > graphical_scheme::VERTICAL_GRID_STEP
             && plain[fields[0].clone()].trim() == graphical_scheme::SCHEME_MARKER,
@@ -3105,7 +3108,7 @@ pub fn validate_native_flowchart(plain: &[u8]) -> Result<()> {
                 .is_ok_and(|n| n <= graphical_scheme::LAST_ITEM_TYPE && n.to_string() == code),
             "unknown native flowchart item code"
         );
-        let body = scan_wrapped_braced_fields(plain, pair[1].clone())?;
+        let body = scan_flowchart_wrapped_fields(plain, pair[1].clone())?;
         let (id, _, _) = flowchart_base_ranges(
             plain,
             code,
@@ -4784,6 +4787,22 @@ fn scan_wrapped_braced_fields(plain: &str, range: Range<usize>) -> Result<Vec<Ra
         fields = scan_braced_fields(plain, range.start)?;
     }
     Ok(fields)
+}
+
+fn scan_flowchart_wrapped_fields(plain: &str, range: Range<usize>) -> Result<Vec<Range<usize>>> {
+    // Measured records need only a few wrappers. Bound rescans of large records.
+    let mut fields = scan_braced_fields(plain, trim_ascii_ws_range(plain, range).start)?;
+    for depth in 0..=8 {
+        if fields.len() != 1 || !range_starts_with_brace(plain, &fields[0]) {
+            return Ok(fields);
+        }
+        ensure!(
+            depth < 8,
+            "native flowchart wrapper depth exceeds the supported layout"
+        );
+        fields = scan_braced_fields(plain, trim_ascii_ws_range(plain, fields[0].clone()).start)?;
+    }
+    unreachable!()
 }
 
 fn range_starts_with_brace(plain: &str, range: &Range<usize>) -> bool {
@@ -6877,6 +6896,48 @@ fn patch_simple_metadata_header_text(
     let _ = replace_1c_quoted_string(&mut text, comment_start, &properties.comment)?;
 
     Ok(text)
+}
+
+fn patch_recalculation_metadata_text(
+    mut text: String,
+    properties: &SimpleMetadataXmlProperties,
+    xml: &[u8],
+) -> Result<String> {
+    let document = xml::MetadataXml::parse(xml)?;
+    if let Some(lock) = document
+        .object()?
+        .path(&["Properties", "DataLockControlMode"])
+    {
+        let code = ["0", "1"]
+            .into_iter()
+            .find(|code| {
+                ibcmd_schema::external_data_source::data_lock_name(code) == Some(lock.text.trim())
+            })
+            .context("unsupported selected Recalculation DataLockControlMode")?;
+        let text_start = text
+            .strip_prefix('\u{feff}')
+            .map_or(0, |_| '\u{feff}'.len_utf8());
+        let root = scan_braced_fields(&text, skip_ascii_ws(&text, text_start))?;
+        let value = |range: &Range<usize>| text[range.clone()].trim();
+        ensure!(
+            root.len() == 4 && value(&root[0]) == "1" && matches!(value(&root[2]), "0" | "1"),
+            "unsupported selected Recalculation root layout"
+        );
+        let owner = scan_braced_fields(&text, root[1].start)?;
+        let dimensions = scan_braced_fields(&text, root[3].start)?;
+        ensure!(
+            owner.len() == 9
+                && value(&owner[0]) == "4"
+                && value(&owner[8]) == "1"
+                && value(&owner[7]).contains(&format!("{{1,0,{}}},", properties.uuid))
+                && dimensions.first().map(value)
+                    == Some(ibcmd_schema::metadata_kind::RECALCULATION_DIMENSIONS),
+            "unsupported selected Recalculation owner layout"
+        );
+        // Existing MSSQL rows use the mode in the outer record, after the owner.
+        text.replace_range(trim_ascii_ws_range(&text, root[2].clone()), code);
+    }
+    patch_simple_metadata_header_text(text, properties)
 }
 
 /// The root header's UUID is the application module group, while Version

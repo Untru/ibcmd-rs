@@ -550,6 +550,9 @@ fn apply_source_change_inner(
                     &stage_args,
                     sql,
                     &compiler_source,
+                    source_preimages
+                        .as_ref()
+                        .context("missing initial configuration module owner proof")?,
                 )?
             } else {
                 crate::mssql::stage_source_objects_with_source(

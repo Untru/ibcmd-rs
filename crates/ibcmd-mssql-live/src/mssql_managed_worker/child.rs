@@ -282,11 +282,16 @@ impl OriginalChild {
     }
 
     #[cfg(windows)]
-    pub(super) fn start_in_job(&mut self, job: &super::quarantine::BootstrapJob) -> Result<()> {
+    pub(super) fn start_in_job(
+        &mut self,
+        job: &super::quarantine::BootstrapJob,
+        deadline: Instant,
+    ) -> Result<()> {
         job.assign(&self.child)?;
         if self.outcome_unproved {
             bail!("original suspended child custody was not proved");
         }
+        require_deadline(deadline)?;
         super::quarantine::resume_assigned(&mut self.child)
     }
 

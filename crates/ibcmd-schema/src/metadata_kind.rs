@@ -22,6 +22,8 @@ pub const DOCUMENT_JOURNAL_KIND: &str = "DocumentJournal";
 pub const ENUM_KIND: &str = "Enum";
 pub const FILTER_CRITERION_KIND: &str = "FilterCriterion";
 pub const RECALCULATION_KIND: &str = "Recalculation";
+/// The child collection marker in a native Recalculation descriptor.
+pub const RECALCULATION_DIMENSIONS: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
 pub const HTTP_SERVICE_KIND: &str = "HTTPService";
 pub const WEB_SERVICE_KIND: &str = "WebService";
 pub const BOT_KIND: &str = "Bot";

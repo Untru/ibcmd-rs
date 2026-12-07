@@ -53,10 +53,14 @@ impl OwnedRuntime for Host {
     fn observe_thin_client_after_handoff(
         &mut self,
         _: &(Uuid, ProcessIdentity),
-        _: &mut Journal,
+        journal: &mut Journal,
     ) -> Result<()> {
         if self.observer_refusal == Some("after") {
             bail!("original live client unproved after committed handoff");
+        }
+        if self.observer_refusal == Some("journal") {
+            journal.failed = true;
+            journal.append("observer_after_handoff", ())?;
         }
         Ok(())
     }
@@ -478,7 +482,7 @@ fn actual_orchestration_records_intents_before_native_effect_and_replacement() {
 
 #[test]
 fn thin_observer_refusal_preserves_the_true_publication_boundary() {
-    for refusal in ["before", "after"] {
+    for refusal in ["before", "after", "journal"] {
         let (_scratch, mut session, effects) = setup(|b| {
             vec![
                 observation(b, true, true, Some(43)), // initial plan worker
@@ -498,18 +502,22 @@ fn thin_observer_refusal_preserves_the_true_publication_boundary() {
                 },
             )
             .unwrap();
-        assert_eq!(committed.get(), refusal == "after");
-        assert_eq!(effects.borrow().contains(&"turn_off"), refusal == "after");
+        let after_commit = refusal != "before";
+        assert_eq!(committed.get(), after_commit);
+        assert_eq!(effects.borrow().contains(&"turn_off"), after_commit);
         assert_eq!(
             outcome.publication,
-            if refusal == "after" {
+            if after_commit {
                 PublicationState::Committed
             } else {
                 PublicationState::Staged
             }
         );
         assert!(!outcome.handoff_proved);
-        assert!(outcome.diagnostic.is_some());
+        let diagnostic = outcome.diagnostic.unwrap();
+        if refusal == "journal" {
+            assert!(diagnostic.contains("could not record the outcome"));
+        }
         assert!(session.shutdown().is_err());
     }
 }

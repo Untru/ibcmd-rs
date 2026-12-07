@@ -460,6 +460,11 @@ impl GuardedUndoPlan {
             let expected = self.before.identity_guard()?;
             sql.push_str(&expected)?;
             sql.push_str(session_visibility_guard())?;
+            sql.push_str(
+                &crate::mssql_live_continue::guard_pending_live_in_transaction(
+                    &self.before.identity.database,
+                ),
+            )?;
             for (index, table) in TABLES.iter().enumerate() {
                 writeln!(
                     sql,

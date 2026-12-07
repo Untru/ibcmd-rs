@@ -133,6 +133,19 @@ fn serialize_artifact_with_limit(artifact: &LiveArtifact, limit: usize) -> Resul
     Ok(bytes)
 }
 
+pub(crate) fn guard_pending_live_in_transaction(database: &str) -> String {
+    let db = quote_string(database);
+    let pending = pending_operation_query(database);
+    format!(
+        "DECLARE @LiveUndoResource nvarchar(255), @LiveUndoLock int;\n\
+         SELECT @LiveUndoResource=N'ibcmd-rs:live:'+LOWER(CONVERT(nvarchar(36),database_guid)) FROM sys.database_recovery_status WHERE database_id=DB_ID(N'{db}');\n\
+         IF @LiveUndoResource IS NULL THROW 57262,'live guard database identity is unavailable',1;\n\
+         EXEC [master].sys.sp_executesql N'EXEC @result=sys.sp_getapplock @Resource=@resource,@LockMode=\'\'Exclusive\'\',@LockOwner=\'\'Transaction\'\',@LockTimeout=0;',N'@resource nvarchar(255),@result int OUTPUT',@resource=@LiveUndoResource,@result=@LiveUndoLock OUTPUT;\n\
+         IF @LiveUndoLock<0 THROW 57260,'live switch is already running',1;\n\
+         IF EXISTS ({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; publication refused before any target write',1;\n"
+    )
+}
+
 pub fn pending_operation_query(database: &str) -> String {
     format!(
         "SELECT TOP (1) a.name FROM msdb.dbo.backupset a JOIN sys.database_recovery_status r ON a.database_guid=r.database_guid WHERE r.database_id=DB_ID(N'{}') AND a.type='L' AND a.name LIKE N'ibcmd-rs:live:%:1' AND NOT EXISTS (SELECT 1 FROM msdb.dbo.backupset b WHERE b.database_guid=a.database_guid AND b.type='L' AND b.name=LEFT(a.name,LEN(a.name)-1)+N'2') ORDER BY a.backup_set_id DESC",

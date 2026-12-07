@@ -594,7 +594,11 @@ fn is_retained_shutdown_helper_refusal(
     else {
         return false;
     };
-    (*selection == 1 || (protected && root_marked_shutdown_helper(failure).is_some()))
+    let root_marked = matches!(
+        failure,
+        CensusCollectorFailure::Incomplete { fields: 1, .. }
+    ) && matches!(*selection, 5 | 6);
+    (*selection == 1 || (protected && root_marked))
         && *parent == agent
         && handles.get(pid).is_some_and(|handle| {
             let identity = &handle.identity;
@@ -3194,6 +3198,10 @@ impl NativeRuntime {
     }
 
     fn spawn_anchor(&mut self, agent: bool, path: &Path, args: &[String]) -> Result<()> {
+        #[cfg(windows)]
+        let deadline = self
+            .startup_deadline
+            .context("managed startup deadline missing")?;
         let child = if agent {
             &mut self.agent
         } else {
@@ -3209,7 +3217,7 @@ impl NativeRuntime {
             return child
                 .as_mut()
                 .context("missing original anchor")?
-                .start_in_job(&protected.job);
+                .start_in_job(&protected.job, deadline);
         }
         *child = Some(OriginalChild::spawn(path, args)?);
         Ok(())

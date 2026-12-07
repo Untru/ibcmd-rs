@@ -563,10 +563,18 @@ impl TdsPool {
                 keep: false,
             }),
             Err(error) => {
-                self.lock().open -= 1;
-                self.returned.notify_one();
+                self.connection_lost();
                 Err(error)
             }
+        }
+    }
+
+    fn connection_lost(&self) {
+        self.lock().open -= 1;
+        if self.retained {
+            self.returned.notify_all();
+        } else {
+            self.returned.notify_one();
         }
     }
 
@@ -590,12 +598,12 @@ impl Drop for Lease<'_> {
             && let Some(connection) = connection
         {
             self.pool.lock().idle.push(connection);
+            self.pool.returned.notify_one();
         } else {
             // Closed outside the lock: dropping a connection closes its socket.
             drop(connection);
-            self.pool.lock().open -= 1;
+            self.pool.connection_lost();
         }
-        self.pool.returned.notify_one();
     }
 }
 

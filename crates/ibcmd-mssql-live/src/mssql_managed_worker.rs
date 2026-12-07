@@ -552,13 +552,19 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
         })();
         if let Err(error) = result {
             self.tainted = true;
-            let outcome = ManagedOutcome {
+            let mut outcome = ManagedOutcome {
                 publication: state,
                 handoff_proved: false,
                 diagnostic: Some(error.to_string()),
             };
-            self.journal
-                .append("publication_retained_unproved", &outcome)?;
+            if let Err(journal_error) = self
+                .journal
+                .append("publication_retained_unproved", &outcome)
+            {
+                outcome.diagnostic = Some(format!(
+                    "{error}; could not record the outcome: {journal_error}"
+                ));
+            }
             return Ok(outcome);
         }
         Ok(ManagedOutcome {

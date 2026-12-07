@@ -38,8 +38,7 @@ const SERVICE_CLASSES: [&str; 16] = [
     "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb",
 ];
 
-pub(super) const CONFIG_FILTER: &str =
-    "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
+pub(super) use crate::mssql_main_activation::DYNAMIC_CONFIG_FILTER as CONFIG_FILTER;
 const PARAMS_FILTER: &str = "FileName = N'siVersions' OR FileName LIKE N'%.si' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
 // The measured larger Config stage does not change the supported service or
 // node-table inventories.

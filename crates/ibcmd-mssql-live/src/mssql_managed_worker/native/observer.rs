@@ -6,6 +6,7 @@ const READY: &str = "observer-ready.json";
 const COMPLETE: &str = "observer-complete.json";
 const FAILED_POLL: &[u8] = b" ERR ";
 const NEW_GENERATION: &[u8] = b" OK sentinel=2";
+const HANDOFF_POLL: &[u8] = b" HANDOFF";
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 struct Client {
@@ -258,10 +259,15 @@ impl NativeRuntime {
         if after != observer.before.is_some() {
             bail!("managed thin observer phase mismatch");
         }
-        // Three polls must be appended after replacement proof, not merely
-        // after SQL commit while the old worker is still serving requests.
         let floor = if after {
-            observer.read_current_log()?
+            let floor = observer.read_current_log()?;
+            // The client labels polls when it samples them. A buffered poll
+            // taken before this signal keeps its original phase on retry.
+            let mut phase = observer.log.clone().into_os_string();
+            phase.push(".handoff");
+            super::super::child::require_deadline(deadline)?;
+            create_signal(Path::new(&phase), b"handoff\n")?;
+            floor
         } else {
             Vec::new()
         };
@@ -276,7 +282,7 @@ impl NativeRuntime {
                 continue;
             };
             require_retained_generation(&bytes)?;
-            let count = verified_polls(&floor, &bytes, b'1')?;
+            let count = verified_polls(&floor, &bytes, b'1', after)?;
             if count >= needed
                 && let Some((session, calls)) = self.thin_rac_session(worker.0, retiring_worker)?
                 && let Some(client) = self.thin_client_socket(worker.1.pid, &observer.log)?
@@ -497,7 +503,7 @@ fn file_id(file: &fs::File) -> Result<SystemTime> {
     Ok(file.metadata()?.created()?)
 }
 
-fn verified_polls(floor: &[u8], bytes: &[u8], target: u8) -> Result<usize> {
+fn verified_polls(floor: &[u8], bytes: &[u8], target: u8, after: bool) -> Result<usize> {
     let delta = bytes
         .strip_prefix(floor)
         .context("managed thin poll history was replaced")?;
@@ -514,10 +520,15 @@ fn verified_polls(floor: &[u8], bytes: &[u8], target: u8) -> Result<usize> {
         let row = row.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(row);
         let mut marker = *b" OK sentinel=0";
         *marker.last_mut().expect("nonempty marker") = target;
-        if let Some(timestamp) = row.strip_suffix(marker.as_slice())
-            && valid_poll_timestamp(timestamp)
-        {
-            steps.insert(timestamp);
+        if let Some(prefix) = row.strip_suffix(marker.as_slice()) {
+            let timestamp = if after {
+                prefix.strip_suffix(HANDOFF_POLL)
+            } else {
+                Some(prefix)
+            };
+            if let Some(timestamp) = timestamp.filter(|value| valid_poll_timestamp(value)) {
+                steps.insert(timestamp);
+            }
         }
     }
     Ok(steps.len())
@@ -533,9 +544,9 @@ fn require_retained_generation(bytes: &[u8]) -> Result<()> {
         if row
             .windows(FAILED_POLL.len())
             .any(|part| part == FAILED_POLL)
-            || row
-                .strip_suffix(NEW_GENERATION)
-                .is_some_and(valid_poll_timestamp)
+            || row.strip_suffix(NEW_GENERATION).is_some_and(|prefix| {
+                valid_poll_timestamp(prefix.strip_suffix(HANDOFF_POLL).unwrap_or(prefix))
+            })
         {
             bail!("original thin client failed a poll or read a different generation");
         }
