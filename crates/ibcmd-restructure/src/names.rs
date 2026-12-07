@@ -18,6 +18,19 @@ use flate2::write::DeflateEncoder;
 use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
 
+/// DBNames kind and logical-schema prefix for an allocated attribute field.
+pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+
+/// Read the whole physical attribute number before any storage suffix. This
+/// is used to refuse a proposed DBNames allocation occupied in real storage.
+pub fn physical_attribute_number(column: &str) -> Option<u64> {
+    let folded = column.to_ascii_lowercase();
+    let prefix = format!("_{}", ATTRIBUTE_FIELD_KIND.to_ascii_lowercase());
+    let suffix = folded.strip_prefix(&prefix)?;
+    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    suffix.get(..digits)?.parse().ok()
+}
+
 /// One `{<uuid>,"<kind>",<number>}` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameEntry {
@@ -279,5 +292,13 @@ mod tests {
             "8312e710-0000-4000-8000-00000000abcd"
         );
         assert!(parse_version(b"{1,x}").is_err());
+    }
+
+    #[test]
+    fn physical_attribute_number_binds_the_entire_decimal_identity() {
+        assert_eq!(physical_attribute_number("_Fld55"), Some(55));
+        assert_eq!(physical_attribute_number("_FLD550_TYPE"), Some(550));
+        assert_eq!(physical_attribute_number("_Fld"), None);
+        assert_eq!(physical_attribute_number("_Reference55"), None);
     }
 }

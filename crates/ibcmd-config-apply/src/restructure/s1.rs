@@ -157,11 +157,33 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
 /// The decision, from what the database said: the conservative verdict, the check's verdict, the plan's
 /// input. Pure, so that the refusals are testable without a database.
 pub fn decide(
-    mut verdict: GateVerdict,
+    verdict: GateVerdict,
     check: &Verdict,
     inputs: &Inputs,
     options: &PlanOptions,
 ) -> (GateVerdict, Option<StructurePhase>) {
+    let (mut verdict, plan) = decide_plan(verdict, check, inputs, options);
+    let Some(plan) = plan else {
+        return (verdict, None);
+    };
+    match phase_of(&plan, inputs) {
+        Ok(phase) => (verdict, Some(phase)),
+        Err(error) => {
+            verdict.block("", format!("S1: {error:#}"));
+            (verdict, None)
+        }
+    }
+}
+
+/// The same complete admission decision, before backend rendering. Callers
+/// supply genuine locked backend facts in Inputs; a typed result does not
+/// authorize publishing a subset of its data, schema or cache mutations.
+pub fn decide_plan(
+    mut verdict: GateVerdict,
+    check: &Verdict,
+    inputs: &Inputs,
+    options: &PlanOptions,
+) -> (GateVerdict, Option<Plan>) {
     verdict.gate = format!("{GATE_NAME} (the conservative rule and the S1 restructurings)");
     if !verdict.restructuring_required {
         // Nothing the conservative gate refuses: a plain apply.
@@ -388,10 +410,7 @@ pub fn decide(
     if verdict.restructuring_required {
         return (verdict, None);
     }
-    match phase_of(&plan, inputs) {
-        Ok(phase) => (verdict, Some(phase)),
-        Err(error) => refuse(verdict, "", format!("{error:#}")),
-    }
+    (verdict, Some(plan))
 }
 
 /// A refusal of this gate before it decides anything: its own reason, without the conservative rule's lines

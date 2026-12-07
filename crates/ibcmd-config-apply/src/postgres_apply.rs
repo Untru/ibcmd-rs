@@ -206,6 +206,7 @@ pub fn apply_with_expected_stage(
         } else {
             (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };
+        ensure!(plan.structural_plan().is_none(), "PostgreSQL has no executor for this existing File structural plan");
         plan.require_source(resumed_source.as_ref().map_or(transaction.snapshot(), |(_,projected,_)| projected))?;
         // Structural publication must observe the persistent catalogs under
         // locks before its first SELECT. This preliminary transaction has

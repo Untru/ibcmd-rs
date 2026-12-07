@@ -41,18 +41,24 @@ impl Object {
         self.counter
     }
 
-    /// Allocates an object exclusively at the end of the private file generation.
-    pub(crate) fn create(pager: &mut Pager<'_>, content: &[u8]) -> Result<Self> {
+    const INITIAL_COUNTER: u32 = 0;
+
+    pub(crate) const fn first_written_counter() -> u32 {
+        Self::INITIAL_COUNTER.wrapping_add(1)
+    }
+
+    /// A fresh object's first content write, not allocation, owns its generation.
+    pub(crate) fn allocate(pager: &mut Pager<'_>) -> Result<Self> {
         let mut object = Self {
             header_page: pager.append_page()?,
             fat: 0,
-            counter: 0,
+            counter: Self::INITIAL_COUNTER,
             length_counter: 0,
             len: 0,
             pages: Vec::new(),
             tables: Vec::new(),
         };
-        object.rewrite(pager, content)?;
+        object.write_header(pager)?;
         Ok(object)
     }
     pub(crate) fn open(pager: &mut Pager<'_>, header_page: u32) -> Result<Object> {

@@ -1,0 +1,68 @@
+# Existing ordinary Catalog addition — File #817 (2026-12-07)
+
+Exact starting master `16b1fdeebbb026742bbf2de1cb6ca5bfefa877f7`.
+Recover the measured history selectively: typed values `f60d44892`, typed S1
+admission `0d8226654`, File record generation `9ea2fda70`/`9a5bddc7c`, bound
+publication `b34ecfdc4`/`ff046366f`, complete SI epoch `d0e4a630d`/`d853917d4`
+and the narrow exact 1529 allocation `24ad63dc9`/`e49331ecc`. Preserve the
+current S1-G composite discriminator and existing SQL rendering semantics.
+The physical slot check also retains the safety lesson of `be8ccecbb`.
+
+The earlier native comparison in `file-structural-consumer.md` established
+the 27 populated File rebuild value protocol; the exact 1529 allocation
+comparison is documented in the historical
+`portable-existing-1529-name-allocation-20261203.md` (`9389235ca`). It is not
+replaced by an own-generated expected result. No current native tool was run.
+
+## Failing-first and own File receipts
+
+`cargo test --locked -p ibcmd-config-apply --test catalog_existing_file`
+was RED on unchanged master: the own initial publication succeeded, two
+synthetic application rows existed, and the ordinary next stage refused
+`metadata descriptor changes require a typed service transition`. The exact
+prior whole-file and backup bytes remained intact.
+
+The corrected suite is GREEN 4/4. The ordinary Catalog starts with an own
+bounded variable string; two populated records retain their identities,
+all original scalar values, and native indexes. Add a second unindexed
+bounded variable string, using the typed default and measured regenerated
+row version. The test records the exact ledger policy:
+
+| Target | Old DBNames max | New attribute number | Preserved application records |
+|---|---:|---:|---:|
+| 8.3.27.2214 (append policy) | 56 | 57 | 2 |
+| 8.5.1.1529 (exact reusable ledger policy) | 56 | 55 | 2 |
+
+The previously allocated attribute number is unchanged. The new attribute
+has an empty string; the two fresh row-version halves agree with the
+first native object content generation and physical live-record ordinal.
+Actual indexes are verified. The stage is consumed. The whole-file backup
+equals the preimage. Repeated empty-stage apply leaves both published file
+and backup byte-identical.
+
+The independent plan test checks all 16 cache payloads plus the SI version
+map, non-cache Params preservation, and exact planned postimage fingerprint.
+A real application record is changed after plan capture while the complete
+configuration snapshot remains identical; the stale physical plan refuses,
+preserving source and its prior backup. A fresh held plan then publishes its
+complete expected configuration fingerprint. Removal, unexpected actual
+field layout, and an occupied exact 1529 physical allocation are separately
+refused without changing either the file or backup.
+
+## Affected regression and gates
+
+- `cargo test --locked -p ibcmd-config-apply --test catalog_existing_file -- --nocapture`: 4/4 (both target profiles, actual compact File databases).
+- `cargo test --locked -p ibcmd-filedb -p ibcmd-restructure -p ibcmd-restructure-engine -p ibcmd-config-apply --lib`: 560 passed, zero failed, three existing ignored oracle-dependent tests. In particular the fresh File record-object test proves generation zero for empty allocation and one for first populated write. The earlier suite run lacked 12 pinned public XML inputs and failed on `NotFound`; copying just those exact blobs from the already verified submodule pin resolved all six fixture-only failures.
+- `cargo clippy --locked -p ibcmd-filedb -p ibcmd-restructure -p ibcmd-restructure-engine -p ibcmd-config-apply --all-targets -- -D warnings`: passed; the final File dispatch/physical-binding delta repeated the targeted 4/4 and config-apply all-target Clippy successfully.
+- `cargo test --locked -p ibcmd-rs --lib dropin::first_profile::tests::file_structural_name_policy_preserves_exact_build_selection --no-default-features`: 1/1. Exact declared 1529 selects reusable names; old exact release, legacy family selector and absent selector retain append behavior. The normal settings resolution supplies that exact target.
+- Strict OpenSpec valid, physical-adapter guard/self-tests passed. Four new guarded production paths are registered with empty occurrence lists; every prior allowance remains unchanged. No new dependency or vendor change.
+
+This is an ordinary, unsigned, additive bounded File case. Unmeasured
+Role-coupled, separation, extension, registration, populated companion-table,
+removal, other field type/shape, mixed body/state changes and unclassified
+allocation are not admitted. The SQL executors refuse any unconsumed File
+structural plan; the measured PostgreSQL populated-table executor/recovery
+chain remains a separate #817 integration. There is no claim of full native
+stdout or populated current SQL parity. No real SQL database, runtime access,
+tenant data, security policy, licensing state, native executable or opaque
+state was created or changed for this increment.

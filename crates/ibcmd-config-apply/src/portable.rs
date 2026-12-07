@@ -6,9 +6,12 @@
 
 mod change;
 mod check;
+mod structural;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, plan_change};
+pub(crate) use check::has_descriptor_changes;
 pub(crate) use check::validate_native_inventory_bindings;
+pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;
 
@@ -38,6 +41,7 @@ pub struct PublicationPlan {
     output: ConfigurationSnapshot,
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
+    structural: Option<crate::restructure::plan::Plan>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
     context: Option<String>,
@@ -56,6 +60,9 @@ impl PublicationPlan {
     }
     pub fn initial_rows(&self) -> &[InitialTableRows] {
         &self.initial_rows
+    }
+    pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
+        self.structural.as_ref()
     }
     /// Exact record group for a created relation; absence means it starts empty.
     pub fn initial_rows_for(&self, table: &str) -> Option<&InitialTableRows> {
@@ -183,6 +190,7 @@ pub fn plan_first(
         output,
         created_tables: bootstrap.created_tables,
         initial_rows: bootstrap.initial_rows,
+        structural: None,
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
         context: None,

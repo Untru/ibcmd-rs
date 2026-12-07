@@ -51,7 +51,7 @@ pub use error::{Error, Result};
 pub use extensions::{
     ExtensionRegistryRow, ExtensionRegistryWriteEntry, ExtensionRegistryWriteSnapshot,
 };
-pub use general::{Cell, Row};
+pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
@@ -662,6 +662,15 @@ impl WriteSession {
             .get(table)
             .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
         general::read(&mut self.pager(&self.file)?, table)
+    }
+
+    /// Verify the native indexes while holding the same descriptor as publication.
+    pub fn verify_table_indexes(&mut self, table: &str) -> Result<usize> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
+        general::verify(&mut self.pager(&self.file)?, table, self.collation)
     }
 
     /// Row headers of a configuration table, without the binary data.

@@ -18,7 +18,9 @@ use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
     check::{Rows, check_change},
     same_backend,
+    structural::{self, StructuralFacts},
 };
+use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
 /// Only a held backend reader in this crate can construct these facts.
@@ -31,6 +33,8 @@ pub struct ChangeContext {
     profile: BootstrapProfile,
     registration_work: bool,
     mobile_generation: Uuid,
+    structural: Option<StructuralFacts>,
+    name_allocation: NameAllocation,
 }
 
 impl ChangeContext {
@@ -46,7 +50,22 @@ impl ChangeContext {
             profile,
             registration_work,
             mobile_generation: Uuid::new_v4(),
+            structural: None,
+            name_allocation: NameAllocation::default(),
         })
+    }
+
+    pub(crate) fn with_structural_facts(mut self, facts: StructuralFacts) -> Self {
+        self.structural = Some(facts);
+        self
+    }
+    pub(crate) fn with_name_allocation(mut self, policy: NameAllocation) -> Result<Self> {
+        ensure!(
+            policy == NameAllocation::AppendOnly || self.profile == BootstrapProfile::Platform85,
+            "1529 name policy requires the 8.5 target profile"
+        );
+        self.name_allocation = policy;
+        Ok(self)
     }
 }
 
@@ -111,7 +130,18 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
-    check_change(source, context.profile)?;
+    let mut structural = if let Some(facts) = &context.structural {
+        Some(structural::decide(
+            source,
+            &context.publication_binding,
+            context.profile,
+            facts,
+            context.name_allocation,
+        )?)
+    } else {
+        check_change(source, context.profile)?;
+        None
+    };
     for row in source
         .active
         .iter()
@@ -138,6 +168,9 @@ pub fn plan_change(
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
     let mut warnings = Vec::new();
+    if let Some(plan) = &mut structural {
+        structural::publish(source, &mut output, plan, now)?;
+    }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
             &mobile,
@@ -155,6 +188,7 @@ pub fn plan_change(
         output,
         created_tables: Vec::new(),
         initial_rows: Vec::new(),
+        structural,
         preserved_platform_state: vec!["application and extension records"],
         generation: staged,
         context: Some(context.publication_binding.clone()),
