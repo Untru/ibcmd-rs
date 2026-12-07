@@ -93,7 +93,8 @@
     "Witnessed current EDT ConditionalAppearance.dcssca LF framing uses an explicit framed API and a source-only FormBody facet; legacy CRLF API/defaults, complete ordered typed accounting and empty-sidecar omission remain unchanged",
     "Source-bound pure-LF empty Russian form-module region scaffolds use native CRLF framing only after complete current syntax revalidation; generic BSL text, current raw semantic identity, same-format bytes, provenance and unknown/executable text remain unchanged",
     "Witnessed current EDT DCS element-only structural LF becomes canonical CRLF with a source-only owner facet restoring same-EDT output; mixed content, CDATA, xml:space scopes and leaf values remain exact and mixed eligible source separators fail closed",
-    "Milestone 0.8 1c-fixtures and authentic EDT 2025.2.3+30 parity: orphan Catalog.Characteristics optional types/values, InformationRegister.Resource.BinaryDataStorageLocationUse (8.3.26+), BinaryData primitive and BinaryDataQualifiers/binaryQualifiers, Configuration.usedMobileApplicationFunctionalities/permissionMessage, ClientApplicationInterface panel height, Interfaces Configuration roster and sidecar pairing, PlannerField/ChartField/HTMLDocumentField/GraphicalSchemaField/Table form controls, empty Role/XDTOPackage optional sidecars, and BusinessProcess flowchart item pictures"
+    "Milestone 0.8 1c-fixtures and authentic EDT 2025.2.3+30 parity: orphan Catalog.Characteristics optional types/values, InformationRegister.Resource.BinaryDataStorageLocationUse (8.3.26+), BinaryData primitive and BinaryDataQualifiers/binaryQualifiers, Configuration.usedMobileApplicationFunctionalities/permissionMessage, ClientApplicationInterface panel height, Interfaces Configuration roster and sidecar pairing, PlannerField/ChartField/HTMLDocumentField/GraphicalSchemaField/Table form controls, empty Role/XDTOPackage optional sidecars, and BusinessProcess flowchart item pictures",
+    "Configuration Content uses ValueKind::List and RefList codecs (DesignerItem and EDT content), with authentic EDT implicit defaults Automatic for dataLockControlMode and AutoFree for objectAutonumerationMode"
   ],
   "files": [
     {
@@ -1130,7 +1131,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/configuration.rs",
-      "sha256": "2741922a917188c964a79c148a801d8288ce11f6e941d812fc211bae9a7a2c5f"
+      "sha256": "978004578b8b7886108b79350f2448ab730c66da607f643d9a8ae297c9c65e16"
     },
     {
       "path": "crates/core/src/spec/metadata/constant.rs",
@@ -2258,7 +2259,7 @@
     },
     {
       "path": "crates/formats/designer/src/metadata/configuration.rs",
-      "sha256": "6671241fd63868f39f6a858d291aaf45a554fca63e7c30aff8370aedc55168af"
+      "sha256": "8f660c47c47da90dcc215f217edb4d5e6d3564e5a83d569a275bad21760e35db"
     },
     {
       "path": "crates/formats/designer/src/metadata/constant.rs",
@@ -2474,7 +2475,7 @@
     },
     {
       "path": "crates/formats/edt/src/metadata/configuration.rs",
-      "sha256": "9171a8f8c6ec102682476232ff7ec5301670d17907c09f28e453cc9909d0c356"
+      "sha256": "edb215eea199e0997b309c965d4f6f822844ba2544d1fac7c8c3ad8e59fdd53b"
     },
     {
       "path": "crates/formats/edt/src/metadata/constant.rs",
