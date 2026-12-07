@@ -147,6 +147,14 @@ or hidden runtime can be added without making `scripts/audit_release.py` fail.
 The audit also rejects platform-oracle markers and commands in the default
 binary and verifies that the archived binary and SBOM exactly equal the audited
 files.
+The only Windows basename exception is the measured managed WORKER observer
+identity: the default binary can contain one `1cv8c.exe` marker only when the
+release audit confirms the exact independently reviewed observer identity
+consumers and their sole source reference set. This permits identifying an
+already-running external observer, not launching a platform oracle or using
+the platform for source I/O. A changed reviewed consumer, an additional
+reference or repeated binary marker fails closed; all other prohibited
+markers and oracle commands remain rejected.
 The audit requires MIT in the SBOM's `ibcmd-rs` root component and checks the
 archived `LICENSE` against the repository file after text line ending
 normalization. The archived SBOM is validated even when no separate SBOM is

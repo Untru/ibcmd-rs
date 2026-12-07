@@ -3,21 +3,29 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::names::own_header;
 use ibcmd_compiler::compiler::bodies::template::{TemplateKind, decode_compatible_template};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_compiler_families::compiler::families::native::{NativeValue, parse_optional_bom};
+use ibcmd_schema::metadata_record_upgrades::FormDescriptorRecordLayout as FormLayout;
+use ibcmd_schema::{graphical_scheme, metadata_kind as kind_name};
 
 /// Independent decoding bounds: a small compressed row must not inflate without limit.
 pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
 pub(super) const MAX_GRAPH_ROWS: usize = 2048;
 pub(super) const MAX_GRAPH_BYTES: usize = 32 * 1024 * 1024;
+// ERP УХ 3.3.5.1 has 9,031 body-owning parent rows. Their 26.3 MB of
+// compressed descriptors inflate to 157.2 MB. Bound this scan separately
+// from publication, overlay and per-row limits.
+pub(super) const MAX_OWNER_PROOF_ROWS: usize = 10240;
+pub(super) const MAX_OWNER_PROOF_PLAIN_BYTES: usize = 160 * 1024 * 1024;
+const MAX_OWNER_PROOF_CHILDREN: usize = 32768;
 
-/// Object/Manager roles actually present in the native matrix. Registry membership by
-/// itself is not admission: RecordSet, ValueManager and structural assets remain out.
+/// Object and manager roles measured in the native matrix. Other module roles
+/// are admitted below with their own owner class requirements.
 const MODULE_KINDS: &[&str] = &[
     "CommonModule",
     "Catalog",
@@ -36,6 +44,23 @@ const MODULE_KINDS: &[&str] = &[
     "DocumentJournal",
     "InformationRegister",
     "AccumulationRegister",
+    kind_name::ACCOUNTING_REGISTER_KIND,
+    kind_name::CALCULATION_REGISTER_KIND,
+];
+
+const RECORD_SET_MODULE_KINDS: &[&str] = &[
+    "InformationRegister",
+    "AccumulationRegister",
+    "AccountingRegister",
+    "CalculationRegister",
+    kind_name::SEQUENCE_KIND,
+];
+
+const SERVICE_MODULE_KINDS: &[&str] = &[
+    kind_name::HTTP_SERVICE_KIND,
+    kind_name::WEB_SERVICE_KIND,
+    kind_name::BOT_KIND,
+    kind_name::INTEGRATION_SERVICE_KIND,
 ];
 
 const FORM_PARENTS: &[&str] = &[
@@ -55,11 +80,9 @@ const FORM_PARENTS: &[&str] = &[
     "AccumulationRegister",
     "AccountingRegister",
     "CalculationRegister",
+    kind_name::ENUM_KIND,
+    kind_name::FILTER_CRITERION_KIND,
 ];
-
-// Functional old/new native-client controls are required independently of
-// offline descriptor/codec fixtures before a nested Form family is published.
-const MEASURED_FORM_PARENTS: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BodyRole {
@@ -82,18 +105,40 @@ struct Owned {
 pub(super) struct Owners {
     pub(super) kinds: HashMap<String, &'static str>,
     owned: HashMap<String, Owned>,
+    common_templates: HashMap<String, TemplateKind>,
+    configuration_module_group: Option<String>,
 }
 
 impl From<HashMap<String, &'static str>> for Owners {
     fn from(kinds: HashMap<String, &'static str>) -> Self {
         Self {
             kinds,
-            owned: HashMap::new(),
+            ..Self::default()
         }
     }
 }
 
 impl Owners {
+    pub(super) fn bind_configuration_modules(
+        &mut self,
+        configuration: &str,
+        group: String,
+    ) -> Result<()> {
+        ensure!(
+            configuration != group
+                && !self.kinds.contains_key(configuration)
+                && !self.kinds.contains_key(&group)
+                && uuid::Uuid::parse_str(&group)?.hyphenated().to_string() == group,
+            "duplicate or invalid configuration module group"
+        );
+        self.kinds
+            .insert(configuration.to_owned(), kind_name::CONFIGURATION_KIND);
+        self.kinds
+            .insert(group.clone(), kind_name::CONFIGURATION_KIND);
+        self.configuration_module_group = Some(group);
+        Ok(())
+    }
+
     pub(super) fn may_own_bodies(kind: &str) -> bool {
         FORM_PARENTS.contains(&kind)
     }
@@ -115,7 +160,14 @@ impl Owners {
         let expected: HashMap<_, _> = classes.into_iter().collect();
         let mut groups = std::collections::HashSet::new();
         let mut children = Vec::new();
-        collect_children(row, &expected, &all_classes, &mut groups, &mut children)?;
+        collect_children(
+            row,
+            kind,
+            &expected,
+            &all_classes,
+            &mut groups,
+            &mut children,
+        )?;
         ensure!(
             groups.len() == expected.len(),
             "missing owned-body collection"
@@ -137,7 +189,7 @@ impl Owners {
             self.owned
                 .len()
                 .checked_add(children.len())
-                .is_some_and(|n| n <= MAX_GRAPH_ROWS),
+                .is_some_and(|n| n <= MAX_OWNER_PROOF_CHILDREN),
             "owned-body graph exceeds row budget"
         );
         // Publish bindings only after the complete descriptor passes validation.
@@ -148,7 +200,7 @@ impl Owners {
                     parent: parent.to_owned(),
                     kind: child_kind,
                     template: None,
-                    validated: false,
+                    validated: child_kind == kind_name::COMMAND_KIND,
                 },
             );
             self.kinds.insert(uuid, child_kind);
@@ -157,69 +209,59 @@ impl Owners {
     }
 
     pub(super) fn bind_descriptor(&mut self, uuid: &str, row: &Brace) -> Result<()> {
-        let owned = self
-            .owned
-            .get_mut(uuid)
-            .ok_or_else(|| anyhow!("no proven parent for {uuid}"))?;
         ensure!(
             own_header(row).is_some_and(|(id, _)| id == uuid),
             "owned descriptor identity mismatch"
         );
-        let outer = exact_list(row, 3)?;
-        ensure!(
-            outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
-            "unknown owned descriptor root"
-        );
+        if let Some(owned) = self.owned.get_mut(uuid)
+            && owned.kind == kind_name::RECALCULATION_KIND
+        {
+            ensure!(
+                self.kinds.get(&owned.parent).copied()
+                    == Some(kind_name::CALCULATION_REGISTER_KIND),
+                "unmeasured recalculation parent"
+            );
+            let outer = exact_list(row, 4)?;
+            let record = exact_list(&outer[1], 9)?;
+            ensure!(
+                outer[0].as_atom() == Some("1")
+                    && outer[2].as_atom() == Some("1")
+                    && record[0].as_atom() == Some("4"),
+                "unknown recalculation descriptor shape"
+            );
+            owned.validated = true;
+            return Ok(());
+        }
+        let payload = owned_descriptor_payload(row)?;
+        if self.kinds.get(uuid).copied() == Some(kind_name::COMMON_TEMPLATE_KIND) {
+            let fields = exact_list(payload, 3)?;
+            ensure!(
+                fields[0].as_atom() == Some("4"),
+                "unknown common template descriptor"
+            );
+            let kind = template_kind(&fields[2])?;
+            self.common_templates.insert(uuid.to_owned(), kind);
+            return Ok(());
+        }
+        let owned = self
+            .owned
+            .get_mut(uuid)
+            .ok_or_else(|| anyhow!("no proven parent for {uuid}"))?;
         let parent_kind = self
             .kinds
             .get(&owned.parent)
             .ok_or_else(|| anyhow!("parent kind missing"))?;
         match owned.kind {
-            "Form" => {
-                let payload = &outer[1];
-                let record = match *parent_kind {
-                    "Task"
-                    | "BusinessProcess"
-                    | "ChartOfAccounts"
-                    | "ChartOfCharacteristicTypes"
-                    | "AccountingRegister" => payload,
-                    "Report" | "DataProcessor" => {
-                        let wrapper = exact_list(payload, 2)?;
-                        ensure!(
-                            wrapper[0].as_atom() == Some("1"),
-                            "unknown presentation form wrapper"
-                        );
-                        let inner = exact_list(&wrapper[1], 3)?;
-                        ensure!(inner[0].as_atom() == Some("0"), "unknown form wrapper");
-                        &inner[1]
-                    }
-                    _ => {
-                        let wrapper = exact_list(payload, 2)?;
-                        ensure!(
-                            wrapper[0].as_atom() == Some("0"),
-                            "unknown versioned form wrapper"
-                        );
-                        &wrapper[1]
-                    }
-                };
-                let fields = exact_list(record, 5)?;
-                ensure!(
-                    fields[0].as_atom() == Some("13") && fields[3].as_atom() == Some("1"),
-                    "only measured managed form record 13 is dynamic"
-                );
+            kind_name::FORM_KIND => {
+                managed_form_record(parent_kind, payload)?;
             }
-            "Template" => {
-                let fields = exact_list(&outer[1], 3)?;
+            kind_name::TEMPLATE_KIND => {
+                let fields = exact_list(payload, 3)?;
                 ensure!(
                     fields[0].as_atom() == Some("2"),
                     "unknown template descriptor"
                 );
-                owned.template = Some(match (*parent_kind, fields[1].as_atom()) {
-                    ("Report", Some("0")) => TemplateKind::SpreadsheetDocument,
-                    ("DataProcessor", Some("3")) => TemplateKind::HtmlDocument,
-                    ("ExchangePlan", Some("4")) => TemplateKind::TextDocument,
-                    _ => return Err(anyhow!("unmeasured template type")),
-                });
+                owned.template = Some(template_kind(&fields[1])?);
             }
             _ => return Err(anyhow!("unknown owned kind")),
         }
@@ -227,21 +269,53 @@ impl Owners {
         Ok(())
     }
 
+    /// A native 8.3 partial import can remove the default interface mode from
+    /// an existing 8.5 form descriptor. All other fields must be identical.
+    pub(super) fn measured_form_restamp(
+        &self,
+        uuid: &str,
+        baseline: &Brace,
+        staged: &Brace,
+    ) -> Result<bool> {
+        let Some(form) = self
+            .owned
+            .get(uuid)
+            .filter(|item| item.kind == kind_name::FORM_KIND)
+        else {
+            return Ok(false);
+        };
+        let parent = self
+            .kinds
+            .get(&form.parent)
+            .ok_or_else(|| anyhow!("parent kind missing"))?;
+        let (old, old_presentation) =
+            managed_form_record(parent, owned_descriptor_payload(baseline)?)?;
+        let (new, new_presentation) =
+            managed_form_record(parent, owned_descriptor_payload(staged)?)?;
+        Ok(old.len() == FormLayout::LEGACY_MEMBERS + 1
+            && new.len() == FormLayout::LEGACY_MEMBERS
+            && old[1..FormLayout::LEGACY_MEMBERS] == new[1..]
+            && old_presentation == new_presentation)
+    }
+
     pub(super) fn admits(&self, uuid: &str) -> bool {
         match self.kinds.get(uuid).copied() {
             Some("CommonForm") => true,
-            Some("Form") => self.owned.get(uuid).is_some_and(|o| {
-                o.validated
-                    && self
-                        .kinds
-                        .get(&o.parent)
-                        .is_some_and(|kind| MEASURED_FORM_PARENTS.contains(kind))
-            }),
+            Some(kind_name::COMMON_TEMPLATE_KIND) => self.common_templates.contains_key(uuid),
+            Some(
+                kind_name::FORM_KIND | kind_name::COMMAND_KIND | kind_name::RECALCULATION_KIND,
+            ) => self.owned.get(uuid).is_some_and(|o| o.validated),
             Some("Template") => self
                 .owned
                 .get(uuid)
                 .is_some_and(|o| o.validated && o.template.is_some()),
-            Some(kind) => MODULE_KINDS.contains(&kind),
+            Some(kind) => {
+                MODULE_KINDS.contains(&kind)
+                    || SERVICE_MODULE_KINDS.contains(&kind)
+                    || kind == kind_name::SEQUENCE_KIND
+                    || kind == kind_name::CONFIGURATION_KIND
+                    || kind == kind_name::COMMON_COMMAND_KIND
+            }
             None => false,
         }
     }
@@ -255,21 +329,69 @@ impl Owners {
                 _ => None,
             };
         }
-        if kind == "Template" && suffix == "0" {
-            return self.owned.get(uuid)?.template.map(BodyRole::Template);
-        }
-        if !MODULE_KINDS.contains(&kind) {
-            return None;
+        if suffix == kind_name::TEMPLATE_BODY_SUFFIX {
+            match kind {
+                kind_name::COMMON_TEMPLATE_KIND => {
+                    return self
+                        .common_templates
+                        .get(uuid)
+                        .copied()
+                        .map(BodyRole::Template);
+                }
+                kind_name::TEMPLATE_KIND => {
+                    return self.owned.get(uuid)?.template.map(BodyRole::Template);
+                }
+                _ => {}
+            }
         }
         let route = SourceAssetRegistry.route_by_suffix(kind, suffix)?;
         match route.role() {
+            SourceAssetRole::OrdinaryApplicationModule
+            | SourceAssetRole::ManagedApplicationModule
+            | SourceAssetRole::ExternalConnectionModule
+            | SourceAssetRole::SessionModule
+                if self.configuration_module_group.as_deref() == Some(uuid) =>
+            {
+                Some(BodyRole::Module)
+            }
             SourceAssetRole::Module if kind == "CommonModule" => Some(BodyRole::CommonModule),
-            SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule => {
+            SourceAssetRole::Module if SERVICE_MODULE_KINDS.contains(&kind) => {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule
+                if MODULE_KINDS.contains(&kind) =>
+            {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::RecordSetModule
+                if RECORD_SET_MODULE_KINDS.contains(&kind)
+                    || (kind == kind_name::RECALCULATION_KIND && self.admits(uuid)) =>
+            {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::Help if RECORD_SET_MODULE_KINDS.contains(&kind) => {
+                Some(BodyRole::UnchangedHelp)
+            }
+            SourceAssetRole::ValueManagerModule if kind == kind_name::CONSTANT_KIND => {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::CommandModule
+                if kind == kind_name::COMMON_COMMAND_KIND
+                    || (kind == kind_name::COMMAND_KIND && self.admits(uuid)) =>
+            {
                 Some(BodyRole::Module)
             }
             _ => None,
         }
     }
+}
+
+fn template_kind(tag: &Brace) -> Result<TemplateKind> {
+    let code = tag
+        .as_atom()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| anyhow!("unmeasured template type"))?;
+    Ok(TemplateKind::from_metadata_code(code)?)
 }
 
 /// Unlike the export name index, admission must not collapse ambiguous identities
@@ -333,6 +455,7 @@ pub(super) fn root_owners(row: &Brace) -> Result<Owners> {
 
 fn collect_children(
     row: &Brace,
+    parent_kind: &str,
     expected: &HashMap<&str, &'static str>,
     known: &HashMap<&str, &'static str>,
     groups: &mut std::collections::HashSet<String>,
@@ -361,18 +484,20 @@ fn collect_children(
             "inconsistent owned-body collection count"
         );
         for child in &items[2..] {
-            children.push((
-                kind,
+            let uuid = if kind == kind_name::COMMAND_KIND {
+                crate::metadata_model::objects::owned_command_id(parent_kind, class, child)
+                    .ok_or_else(|| anyhow!("unmeasured embedded command identity"))?
+            } else {
                 child
                     .as_atom()
                     .ok_or_else(|| anyhow!("owned UUID is not an atom"))?
-                    .to_owned(),
-            ));
+            };
+            children.push((kind, uuid.to_owned()));
         }
         return Ok(());
     }
     for item in items {
-        collect_children(item, expected, known, groups, children)?;
+        collect_children(item, parent_kind, expected, known, groups, children)?;
     }
     Ok(())
 }
@@ -381,6 +506,63 @@ fn exact_list(row: &Brace, size: usize) -> Result<&[Brace]> {
     row.as_list()
         .filter(|items| items.len() == size)
         .ok_or_else(|| anyhow!("unknown descriptor shape"))
+}
+
+fn owned_descriptor_payload(row: &Brace) -> Result<&Brace> {
+    let outer = exact_list(row, 3)?;
+    ensure!(
+        outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
+        "unknown owned descriptor root"
+    );
+    Ok(&outer[1])
+}
+
+fn managed_form_record<'a>(
+    parent: &str,
+    payload: &'a Brace,
+) -> Result<(&'a [Brace], Option<&'a Brace>)> {
+    let (record, presentation) = match parent {
+        kind_name::TASK_KIND
+        | kind_name::BUSINESS_PROCESS_KIND
+        | kind_name::CHART_OF_ACCOUNTS_KIND
+        | kind_name::CHART_OF_CHARACTERISTIC_TYPES_KIND
+        | kind_name::ACCOUNTING_REGISTER_KIND => (payload, None),
+        kind_name::REPORT_KIND | kind_name::DATA_PROCESSOR_KIND => {
+            let wrapper = exact_list(payload, 2)?;
+            ensure!(
+                wrapper[0].as_atom() == Some("1"),
+                "unknown presentation form wrapper"
+            );
+            let inner = exact_list(&wrapper[1], 3)?;
+            ensure!(inner[0].as_atom() == Some("0"), "unknown form wrapper");
+            (&inner[1], Some(&inner[2]))
+        }
+        _ => {
+            let wrapper = exact_list(payload, 2)?;
+            ensure!(
+                wrapper[0].as_atom() == Some("0"),
+                "unknown versioned form wrapper"
+            );
+            (&wrapper[1], None)
+        }
+    };
+    let fields = record
+        .as_list()
+        .filter(|fields| match fields.first().and_then(Brace::as_atom) {
+            Some(FormLayout::LEGACY_REVISION) => fields.len() == FormLayout::LEGACY_MEMBERS,
+            Some(FormLayout::EXTENDED_REVISION) => {
+                fields.len() == FormLayout::LEGACY_MEMBERS + 1
+                    && fields[FormLayout::INTERFACE_MODE_SLOT].as_atom()
+                        == Some(FormLayout::DEFAULT_INTERFACE_MODE)
+            }
+            _ => false,
+        })
+        .ok_or_else(|| anyhow!("unknown managed form descriptor revision or interface mode"))?;
+    ensure!(
+        fields[FormLayout::FORM_TYPE_SLOT].as_atom() == Some(FormLayout::MANAGED_TYPE),
+        "only a managed form record is dynamic"
+    );
+    Ok((fields, presentation))
 }
 
 pub(super) fn inflate(blob: &[u8]) -> Result<Vec<u8>> {
@@ -443,6 +625,14 @@ pub(super) fn descriptor_plain(plain: &[u8]) -> Result<Brace> {
 }
 
 pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
+    validate_body_layout(role, blob, false)
+}
+
+pub(super) fn validate_existing_body(role: BodyRole, blob: &[u8]) -> Result<()> {
+    validate_body_layout(role, blob, true)
+}
+
+fn validate_body_layout(role: BodyRole, blob: &[u8], existing: bool) -> Result<()> {
     let plain = inflate(blob)?;
     match role {
         BodyRole::CommonModule if plain.starts_with(b"\xef\xbb\xbf") => {
@@ -484,14 +674,17 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
             let body =
                 ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form(blob)?;
             let parsed = body.parsed();
+            let current = parsed
+                .layout
+                .trim()
+                .strip_prefix('{')
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                == Some("50");
+            let inherited = existing
+                && ibcmd_form_body::layout_8_5_1::has_valid_form_body_8_5_1_trailer(parsed);
             ensure!(
-                parsed
-                    .layout
-                    .trim()
-                    .strip_prefix('{')
-                    .and_then(|s| s.split(',').next())
-                    .map(str::trim)
-                    == Some("50")
+                (current || inherited)
                     && parsed.revision == ibcmd_form_body::FormBodyRevision::V4
                     && parsed.trailing_fields == 7
                     && parsed.trailing.len() == 7,
@@ -531,10 +724,30 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
                 }
             }
         }
+        BodyRole::Template(TemplateKind::GraphicalSchema)
+            if graphical_scheme::has_native_body_start(&plain) =>
+        {
+            ibcmd_metadata_blob::validate_native_flowchart(&plain)?;
+        }
         BodyRole::Template(kind) => {
             decode_compatible_template(kind, blob)?;
         }
         BodyRole::UnchangedHelp => {}
+    }
+    Ok(())
+}
+
+pub(super) fn validate_body_change(role: BodyRole, active: &[u8], staged: &[u8]) -> Result<()> {
+    validate_existing_body(role, active).context("unsupported active body layout")?;
+    validate_body(role, staged).context("unsupported staged body layout")?;
+    if role == BodyRole::Template(TemplateKind::GraphicalSchema) {
+        let active = inflate(active)?;
+        let staged = inflate(staged)?;
+        if graphical_scheme::has_native_body_start(&active)
+            || graphical_scheme::has_native_body_start(&staged)
+        {
+            ibcmd_metadata_blob::require_native_flowchart_grid_only_change(&active, &staged)?;
+        }
     }
     Ok(())
 }
@@ -552,7 +765,10 @@ pub(super) fn validate_retained_alias(
             ensure!(owners.admits(owner), "unmeasured retained descriptor owner");
             let (base, _) = descriptor(baseline)?;
             let (pending, _) = descriptor(alias)?;
-            ensure!(base == pending, "retained descriptor/property change");
+            ensure!(
+                base == pending || owners.measured_form_restamp(owner, &base, &pending)?,
+                "retained descriptor/property change"
+            );
         }
         super::model::RowName::Body { owner, suffix } => {
             ensure!(owners.admits(owner), "unmeasured retained body owner");
@@ -565,8 +781,7 @@ pub(super) fn validate_retained_alias(
                     "retained help changed outside the body-only cohort"
                 );
             } else {
-                validate_body(role, baseline)?;
-                validate_body(role, alias)?;
+                validate_body_change(role, baseline, alias)?;
             }
         }
         _ => return Err(anyhow!("unmeasured retained metadata alias")),
@@ -601,6 +816,28 @@ mod tests {
     }
 
     #[test]
+    fn a_common_template_uses_its_bound_storage_type() {
+        let owner = "33f66222-3f4e-4535-8ce6-43eae5bed791";
+        let (mut row, _) = descriptor(&raw(owner)).unwrap();
+        let fields = row.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        fields[0] = Brace::num(4);
+        fields.swap(1, 2);
+
+        let mut owners: Owners = HashMap::from([(owner.to_owned(), "CommonTemplate")]).into();
+        assert!(!owners.admits(owner));
+        owners.bind_descriptor(owner, &row).unwrap();
+        let role = owners.role(owner, "0").unwrap();
+        assert_eq!(role, BodyRole::Template(TemplateKind::TextDocument));
+        validate_body(role, &raw(&format!("{owner}.0"))).unwrap();
+        assert!(owners.role(owner, "1").is_none());
+
+        row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] = Brace::num(2);
+        let mut unsupported: Owners = HashMap::from([(owner.to_owned(), "CommonTemplate")]).into();
+        assert!(unsupported.bind_descriptor(owner, &row).is_err());
+        assert!(!unsupported.admits(owner));
+    }
+
+    #[test]
     fn native_matrix_binds_exact_owners_and_decodes_all_measured_body_families() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/dynamic-metadata-native/manifest.json"
@@ -625,36 +862,15 @@ mod tests {
                     .bind_descriptor(owner, &descriptor(&raw(owner)).unwrap().0)
                     .unwrap();
             }
-            if case["family"] == "forms" {
-                assert!(owners.owned.get(owner).is_some_and(|o| o.validated));
-                assert_eq!(
-                    owners.admits(owner),
-                    MEASURED_FORM_PARENTS.contains(kind),
-                    "functional admission separate from fixture codec proof"
-                );
-            } else {
-                assert!(owners.admits(owner), "{case}");
-            }
+            assert!(owners.admits(owner), "{case}");
             let row = case["row"].as_str().unwrap();
             let suffix = row.rsplit_once('.').unwrap().1;
-            let role = if case["family"] == "forms" {
-                if owners.admits(owner) {
-                    assert_eq!(owners.role(owner, suffix), Some(BodyRole::Form));
-                } else {
-                    assert!(owners.role(owner, suffix).is_none());
-                }
-                BodyRole::Form
-            } else {
-                owners.role(owner, suffix).unwrap()
-            };
+            let role = owners.role(owner, suffix).unwrap();
             match case["family"].as_str().unwrap() {
                 "modules" => assert_eq!(role, BodyRole::Module),
                 "forms" => {
                     assert_eq!(role, BodyRole::Form);
-                    assert_eq!(
-                        owners.role(owner, "1"),
-                        owners.admits(owner).then_some(BodyRole::UnchangedHelp)
-                    );
+                    assert_eq!(owners.role(owner, "1"), Some(BodyRole::UnchangedHelp));
                 }
                 "templates" => assert!(matches!(role, BodyRole::Template(_))),
                 _ => unreachable!(),
@@ -707,6 +923,226 @@ mod tests {
             })
             .collect()
     }
+
+    #[test]
+    fn existing_managed_form_accepts_a_revision_14_descriptor() {
+        let row = |help, form_type, mode: Option<i64>| {
+            let mut record = vec![
+                Brace::num(if mode.is_some() { 14 } else { 13 }),
+                header(CHILD),
+                Brace::num(help),
+                Brace::num(form_type),
+                crate::brace_list![Brace::num(0)],
+            ];
+            if let Some(mode) = mode {
+                record.push(Brace::num(mode));
+            }
+            crate::brace_list![
+                Brace::num(1),
+                crate::brace_list![Brace::num(0), Brace::List(record)],
+                Brace::num(0)
+            ]
+        };
+        let mut owners: Owners = HashMap::from([(PARENT.to_owned(), "Catalog")]).into();
+        owners
+            .bind_children(PARENT, "Catalog", &parent(catalog_groups()))
+            .unwrap();
+        assert!(owners.bind_descriptor(CHILD, &row(0, 0, Some(0))).is_err());
+        assert!(owners.bind_descriptor(CHILD, &row(0, 1, Some(1))).is_err());
+        assert!(!owners.admits(CHILD));
+        let active = row(0, 1, Some(0));
+        let staged = row(0, 1, None);
+        owners.bind_descriptor(CHILD, &active).unwrap();
+        assert_eq!(owners.role(CHILD, "0"), Some(BodyRole::Form));
+        assert!(
+            owners
+                .measured_form_restamp(CHILD, &active, &staged)
+                .unwrap()
+        );
+        assert!(
+            !owners
+                .measured_form_restamp(CHILD, &staged, &active)
+                .unwrap()
+        );
+        assert!(
+            !owners
+                .measured_form_restamp(CHILD, &active, &row(1, 1, None))
+                .unwrap()
+        );
+        assert!(
+            owners
+                .measured_form_restamp(CHILD, &row(0, 1, Some(1)), &staged)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn enum_and_filter_criterion_bind_only_their_typed_forms() {
+        let body = crate::brace_list![
+            Brace::num(1),
+            crate::brace_list![
+                Brace::num(0),
+                crate::brace_list![
+                    Brace::num(13),
+                    header(CHILD),
+                    Brace::num(0),
+                    Brace::num(1),
+                    crate::brace_list![Brace::num(0)]
+                ]
+            ],
+            Brace::num(0)
+        ];
+        for kind in [kind_name::ENUM_KIND, kind_name::FILTER_CRITERION_KIND] {
+            assert!(Owners::may_own_bodies(kind));
+            let classes = crate::metadata_model::objects::owned_body_classes(kind).unwrap();
+            let groups = classes
+                .iter()
+                .map(|(class, role)| {
+                    if *role == kind_name::FORM_KIND {
+                        collection(class, "1", &[CHILD])
+                    } else {
+                        collection(class, "0", &[])
+                    }
+                })
+                .collect();
+            let mut owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            owners.bind_children(PARENT, kind, &parent(groups)).unwrap();
+            assert!(!owners.admits(CHILD));
+            assert!(owners.bind_descriptor(OTHER, &body).is_err());
+            owners.bind_descriptor(CHILD, &body).unwrap();
+            assert_eq!(owners.role(CHILD, "0"), Some(BodyRole::Form));
+        }
+    }
+
+    #[test]
+    fn inherited_85_form_body_is_valid_only_as_an_existing_body() {
+        let body = |layout, scalars| {
+            deflate(
+                format!(
+                    "\u{feff}{{4,{layout},\"\",{{4,0,0,0,{{0}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{scalars}}}"
+                )
+                .as_bytes(),
+            )
+        };
+        let imported = "{59,{59,0},0,0,0,0,0,0,0,0,0,0,0,0,0}";
+        let form = body(imported, "0,0");
+        validate_existing_body(BodyRole::Form, &form).unwrap();
+        assert!(validate_body(BodyRole::Form, &form).is_err());
+        assert!(validate_existing_body(BodyRole::Form, &body(imported, "0,1")).is_err());
+        let unknown = "{59,{58,0},0,0,0,0,0,0,0,0,0,0,0,0,0}";
+        assert!(validate_existing_body(BodyRole::Form, &body(unknown, "0,0")).is_err());
+    }
+
+    #[test]
+    fn an_embedded_catalog_command_requires_matching_record_and_header_identities() {
+        use crate::brace_list;
+
+        let mut groups = catalog_groups();
+        let classes = crate::metadata_model::objects::owned_body_classes("Catalog").unwrap();
+        let index = classes
+            .iter()
+            .position(|(_, kind)| *kind == "Command")
+            .unwrap();
+        let class = classes[index].0;
+        let command = |header_id| {
+            let mut record = vec![Brace::num(0); 13];
+            record[0] = Brace::num(9);
+            record[9] = header(header_id);
+            let body = brace_list![
+                Brace::num(1),
+                brace_list![
+                    Brace::num(2),
+                    Brace::atom(OTHER),
+                    Brace::atom("078a6af8-d22c-4248-9c33-7e90075a3d2c")
+                ],
+                Brace::List(record)
+            ];
+            brace_list![
+                Brace::atom(class),
+                Brace::num(1),
+                brace_list![
+                    brace_list![
+                        Brace::num(0),
+                        brace_list![Brace::num(0), Brace::num(0), Brace::num(0), body]
+                    ],
+                    Brace::num(0)
+                ]
+            ]
+        };
+        let mut owners: Owners = HashMap::from([(PARENT.to_owned(), "Catalog")]).into();
+        groups[index] = command(CHILD);
+        assert!(
+            owners
+                .bind_children(PARENT, "Catalog", &parent(groups.clone()))
+                .is_err()
+        );
+        assert!(!owners.admits(OTHER));
+        groups[index] = command(OTHER);
+        owners
+            .bind_children(PARENT, "Catalog", &parent(groups))
+            .unwrap();
+        assert!(owners.admits(OTHER));
+        assert_eq!(owners.role(OTHER, "2"), Some(BodyRole::Module));
+        assert_eq!(owners.role(OTHER, "0"), None);
+    }
+
+    #[test]
+    fn new_module_roles_require_the_measured_owner_and_exact_suffix() {
+        for (kind, body, rejected) in [
+            ("Constant", "0", "2"),
+            ("InformationRegister", "1", "99"),
+            ("AccumulationRegister", "1", "99"),
+            ("AccountingRegister", "6", "99"),
+            ("AccountingRegister", "7", "99"),
+            ("CalculationRegister", "1", "99"),
+            ("CalculationRegister", "2", "99"),
+            ("CommonCommand", "2", "0"),
+            ("HTTPService", "0", "1"),
+            ("WebService", "0", "1"),
+            ("Bot", "1", "0"),
+            ("IntegrationService", "0", "1"),
+            ("Sequence", "0", "1"),
+        ] {
+            let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            assert!(owners.admits(PARENT), "{kind}");
+            assert_eq!(owners.role(PARENT, body), Some(BodyRole::Module), "{kind}");
+            assert_eq!(owners.role(PARENT, rejected), None, "{kind}");
+        }
+        for (kind, help) in [
+            ("InformationRegister", "0"),
+            ("AccumulationRegister", "0"),
+            ("AccountingRegister", "5"),
+            ("CalculationRegister", "0"),
+        ] {
+            let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            assert_eq!(owners.role(PARENT, help), Some(BodyRole::UnchangedHelp));
+        }
+
+        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "WebSocketClient")]).into();
+        assert!(!unmeasured.admits(PARENT));
+        assert_eq!(unmeasured.role(PARENT, "0"), None);
+    }
+
+    #[test]
+    fn configuration_modules_only_use_the_bound_group_and_measured_roles() {
+        let mut owners: Owners = HashMap::from([(CHILD.to_owned(), "CommonModule")]).into();
+        assert!(
+            owners
+                .bind_configuration_modules(PARENT, CHILD.to_owned())
+                .is_err()
+        );
+        owners
+            .bind_configuration_modules(PARENT, OTHER.to_owned())
+            .unwrap();
+        assert!(owners.admits(PARENT));
+        assert!(owners.admits(OTHER));
+        for suffix in ["0", "5", "6", "7"] {
+            assert_eq!(owners.role(OTHER, suffix), Some(BodyRole::Module));
+            assert_eq!(owners.role(PARENT, suffix), None);
+        }
+        assert_eq!(owners.role(OTHER, "3"), None);
+    }
+
     #[test]
     fn ownership_refuses_foreign_unknown_count_duplicate_and_reparented_collections_atomically() {
         let groups = catalog_groups();

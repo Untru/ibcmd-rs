@@ -1895,6 +1895,7 @@ pub(super) fn stage_source_objects_base_free(
         version_replacements: Vec::new(),
         verification,
         overrides: None,
+        exact_stage: None,
     })
 }
 
