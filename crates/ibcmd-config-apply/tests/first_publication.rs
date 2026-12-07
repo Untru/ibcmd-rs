@@ -19,6 +19,8 @@ mod defined_type_source;
 mod information_register_source;
 #[path = "../../../tests/common/initial_commands.rs"]
 mod initial_commands;
+#[path = "../../../tests/common/initial_subsystems.rs"]
+mod initial_subsystems;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -1205,4 +1207,211 @@ fn first_publication_refuses_unresolved_schema_and_preserves_schema_framing() {
         ..source.schema_storage[0].clone()
     });
     assert!(plan_first(&source, &options, &clock).is_err());
+}
+
+fn staged_subsystems(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+) -> ConfigurationSnapshot {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let modern = profile == BootstrapProfile::Platform85;
+    let (source, version) = if modern {
+        (fixtures.join("tiny-source"), "2.21")
+    } else {
+        (fixtures.join("empty-xml-8.3.27"), "2.20")
+    };
+    let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    if !modern {
+        config = String::from_utf8(config)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+            )
+            .into_bytes();
+    }
+    if physical {
+        config = String::from_utf8(config)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
+            )
+            .into_bytes();
+    }
+    let mut files = vec![(source.join("Configuration.xml"), Arc::new(config.clone()))];
+    for item in std::fs::read_dir(source.join("Languages")).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "xml") {
+            files.push((path.clone(), Arc::new(std::fs::read(&path).unwrap())));
+        }
+    }
+    let module_xml = std::fs::read_to_string(
+        fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка.xml"),
+    )
+    .unwrap()
+    .replace("version=\"2.21\"", &format!("version=\"{version}\""));
+    files.push((
+        source.join("CommonModules/ФайловаяБазаПроверка.xml"),
+        Arc::new(module_xml.into_bytes()),
+    ));
+    if physical {
+        let coverage = fixtures.join("../1c-fixtures/coverage");
+        for (family, folder) in [("Catalogs", "catalogs"), ("Documents", "documents")] {
+            let native = if modern {
+                coverage.join("8.5.1.1529/combined")
+            } else {
+                coverage.join("8.3.27.2342").join(folder)
+            };
+            let relative = format!("{family}/CovTemplate.xml");
+            let xml = std::fs::read(native.join("native").join(&relative)).unwrap();
+            files.push((source.join(&relative), Arc::new(xml)));
+        }
+    }
+    initial_subsystems::append(
+        &fixtures,
+        &source,
+        modern,
+        physical,
+        &mut config,
+        &mut files,
+    );
+    let context = DescriptorContext::with_files(&source, version, &files).unwrap();
+    let facts = root::configuration_facts(&config).unwrap();
+    let mut staged = vec![
+        row("root", deflate(&root::root_row(&facts)).unwrap(), clock),
+        row(
+            "version",
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            clock,
+        ),
+    ];
+    for entry in context.index.objects.values() {
+        let xml = &files.iter().find(|(p, _)| p == &entry.path).unwrap().1;
+        let plain = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        staged.push(row(&entry.uuid, deflate(&plain).unwrap(), clock));
+        if entry.kind == "CommonModule" {
+            let module = std::fs::read(
+                fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
+            )
+            .unwrap();
+            let packed =
+                ibcmd_module_blob::pack_module_blob_bytes_base_free(&module, None).unwrap();
+            staged.push(row(&format!("{}.0", entry.uuid), packed.blob, clock));
+        }
+    }
+    staged.push(row(
+        &format!("{}.0", Uuid::from_u128(initial_subsystems::PICTURE_ID)),
+        deflate(
+            format!(
+                "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                initial_commands::PNG_BASE64
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+        clock,
+    ));
+    staged.push(row(
+        &format!("{}.1", initial_subsystems::FLAG_SUBSYSTEM_UUIDS[7]),
+        deflate(initial_subsystems::COMMAND_INTERFACE_PAYLOAD).unwrap(),
+        clock,
+    ));
+    let names = staged.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    staged.push(row(
+        "versions",
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        clock,
+    ));
+    let schema = if physical {
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt").to_vec()
+    } else {
+        storage::EMPTY_GENERATION.to_vec()
+    };
+    let db_names = if physical {
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt").as_slice()
+    } else {
+        b"{52,{0}}"
+    };
+    ConfigurationSnapshot {
+        active: vec![],
+        staged,
+        params: vec![
+            row("DBNames", deflate(db_names).unwrap(), clock),
+            row("unrelated-params", vec![7, 8, 9], clock),
+        ],
+        files: vec![row("unrelated-file", vec![4, 5, 6], clock)],
+        published_schema: schema.clone(),
+        schema_storage: vec![SchemaState {
+            id: 0,
+            status: storage::STATUS_IDLE,
+            current_schema: schema,
+            new_generation_created: storage::EMPTY_GENERATION.to_vec(),
+            new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn first_publication_supports_subsystems_across_all_backends_and_profiles() {
+    use ibcmd_restructure::service_cache::{CACHE_C40AAFD6, rows};
+    use ibcmd_restructure_engine::restructure::names::inflate;
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for physical in [false, true] {
+            for clock in [
+                StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+                StoredTimestamp::PostgreSql("2026-12-07T21:00:00".into()),
+                StoredTimestamp::SqlServer("2026-12-07T21:00:00".into()),
+            ] {
+                let source = staged_subsystems(profile, &clock, physical);
+                let preimage = source.clone();
+                let options = BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                };
+                let plan = plan_first(&source, &options, &clock).unwrap();
+                plan.require_source(&source).unwrap();
+                assert!(plan.output().staged.is_empty());
+                assert_eq!(plan.output().active, preimage.staged);
+                assert_eq!(plan.created_tables().len(), if physical { 2 } else { 0 });
+                let si_count = plan
+                    .output()
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si"))
+                    .count();
+                assert_eq!(si_count, 16);
+                let c40 = inflate(
+                    &plan
+                        .output()
+                        .params
+                        .iter()
+                        .find(|r| r.name == CACHE_C40AAFD6)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap();
+                let c40_text = String::from_utf8(c40).unwrap();
+                assert!(c40_text.contains(initial_subsystems::GRANDCHILD_UUID));
+                assert!(c40_text.contains(initial_subsystems::EXTRA_9_UUID));
+                let reg = inflate(
+                    &plan
+                        .output()
+                        .params
+                        .iter()
+                        .find(|r| r.name == rows::REGISTRY)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap();
+                let reg_text = String::from_utf8(reg).unwrap();
+                assert!(reg_text.contains(initial_subsystems::CHILD_1_UUID));
+                assert!(reg_text.contains(initial_subsystems::SHARED_LEAF_A_UUID));
+                assert!(reg_text.contains(initial_subsystems::SHARED_LEAF_B_UUID));
+            }
+        }
+    }
 }

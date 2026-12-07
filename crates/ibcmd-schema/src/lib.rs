@@ -27,6 +27,7 @@ pub mod form_source_defaults;
 pub mod interface;
 pub mod role_rights;
 pub mod spreadsheet_value_list;
+pub mod subsystem_service_cache;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
