@@ -150,9 +150,16 @@ def audit_binary(binary: pathlib.Path) -> None:
             f"release binary contains forbidden platform/EDT marker: {marker.decode('ascii')}"
         )
 
-    with tempfile.TemporaryDirectory(prefix="ibcmd-rs-empty-path-") as empty_path:
+    with tempfile.TemporaryDirectory(prefix="ibcmd-rs-empty-path-") as scratch:
+        empty_path = pathlib.Path(scratch) / "path"
+        empty_path.mkdir()
+        # Do not inherit machine-specific database/platform bindings or allow
+        # the audit's dummy target to use the operator's configured credentials.
+        settings = pathlib.Path(scratch) / "ibcmd-rs.toml"
+        settings.write_text("", encoding="utf-8")
         environment = os.environ.copy()
-        environment["PATH"] = empty_path
+        environment["PATH"] = str(empty_path)
+        environment["IBCMD_RS_CONFIG"] = str(settings)
         for variable in (
             "IBCMD_PATH",
             "JAVA_HOME",
@@ -160,6 +167,11 @@ def audit_binary(binary: pathlib.Path) -> None:
             "ECLIPSE_HOME",
             "ONEC_HOME",
             "1C_HOME",
+            "IBCMD_RS_PLATFORM",
+            "IBCMD_RS_DB_SERVER",
+            "IBCMD_RS_DB_USER",
+            "IBCMD_DB_PSW",
+            "IBCMD_RS_ROW_OVERRIDE_DIR",
         ):
             environment.pop(variable, None)
         result = subprocess.run(
@@ -211,7 +223,7 @@ def audit_infobase_mode(binary: pathlib.Path, environment: dict) -> None:
         if command in help_run.stdout:
             raise SystemExit(f"release `infobase --help` names the platform-oracle command {command}")
         # an unknown command: exit 2, as the platform's ibcmd
-        refused = run("config", command, "--db-name=audit")
+        refused = run("config", command, "--db-server=release-audit.invalid", "--db-name=audit")
         if refused.returncode != 2 or "Указана неполная команда" not in refused.stdout:
             raise SystemExit(f"release `infobase config {command}` is not refused as unknown")
     # What only the platform does is refused by name with exit code 1.
@@ -219,22 +231,36 @@ def audit_infobase_mode(binary: pathlib.Path, environment: dict) -> None:
     # explicit dynamic force since 0.5; `infobase create` is served on File,
     # MSSQLServer and PostgreSQL. Extension writes have a target guard.
     for args in (
-        ("dump", "--dbms=MSSQLServer", "--db-name=audit"),
+        ("dump", "--dbms=MSSQLServer", "--db-server=release-audit.invalid", "--db-name=audit"),
     ):
         refused = run(*args)
         if refused.returncode != 1 or "не поддерживается в этой версии ibcmd-rs" not in refused.stderr:
             raise SystemExit(f"release `infobase {' '.join(args[:2])}` is not refused by name with exit code 1")
 
-    # A supported extension route must reach its pre-I/O binding guard even
+    # Each supported extension route must reach its own pre-I/O guard even
     # when neither SQL tooling nor the native platform is available on PATH.
+    # Managed writes require a complete binding; ordinary apply requires an
+    # explicitly identified, measured platform build instead.
     failed_operation = 0xFFFFFFFF if os.name == "nt" else 255
-    for command in ("import", "apply"):
-        args = ["config", command, "--dbms=MSSQLServer", "--db-name=audit", "--extension=E"]
-        if command == "import":
-            args.append("audit-nonexistent-extension-source")
+    target = ("--dbms=MSSQLServer", "--db-server=release-audit.invalid", "--db-name=audit", "--extension=E")
+    cases = (
+        ("managed import", ("config", "import", *target, "audit-nonexistent-extension-source"),
+         "extension writes require --cluster-id"),
+        ("direct apply", ("config", "apply", *target),
+         "ordinary extension apply requires the exact measured platform build"),
+        ("managed apply missing cluster-id",
+         ("config", "apply", *target, "--infobase-id=00000000-0000-0000-0000-000000000002"),
+         "extension writes require --cluster-id"),
+        ("managed apply missing infobase-id",
+         ("config", "apply", *target, "--cluster-id=00000000-0000-0000-0000-000000000001"),
+         "extension writes require --infobase-id"),
+        ("direct apply unmeasured build", ("config", "apply", *target, "--platform=8.5.1.1150"),
+         "unmeasured ordinary extension apply build 8.5.1.1150"),
+    )
+    for route, args, diagnostic in cases:
         refused = run(*args)
-        if refused.returncode != failed_operation or "extension writes require --cluster-id" not in refused.stderr:
-            raise SystemExit(f"release extension `config {command}` did not enforce its pre-I/O target guard")
+        if refused.returncode != failed_operation or diagnostic not in refused.stderr:
+            raise SystemExit(f"release extension {route} did not enforce its pre-I/O target guard")
 
 
 def audit_sbom(sbom_path: pathlib.Path) -> dict:

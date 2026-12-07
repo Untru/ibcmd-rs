@@ -17,6 +17,20 @@ spec.loader.exec_module(audit)
 
 
 class ExtensionCommandBoundary(unittest.TestCase):
+    target = ("--dbms=MSSQLServer", "--db-server=release-audit.invalid", "--db-name=audit", "--extension=E")
+    cases = {
+        ("config", "import", *target, "audit-nonexistent-extension-source"):
+            "extension writes require --cluster-id",
+        ("config", "apply", *target):
+            "ordinary extension apply requires the exact measured platform build",
+        ("config", "apply", *target, "--infobase-id=00000000-0000-0000-0000-000000000002"):
+            "extension writes require --cluster-id",
+        ("config", "apply", *target, "--cluster-id=00000000-0000-0000-0000-000000000001"):
+            "extension writes require --infobase-id",
+        ("config", "apply", *target, "--platform=8.5.1.1150"):
+            "unmeasured ordinary extension apply build 8.5.1.1150",
+    }
+
     def exercise(self, changed=None):
         failed = 0xFFFFFFFF if audit.os.name == "nt" else 255
         calls = []
@@ -34,9 +48,14 @@ class ExtensionCommandBoundary(unittest.TestCase):
             elif command[:2] in [("config", "roundtrip"), ("config", "sweep")]:
                 result = (2, "Указана неполная команда", "")
             elif command[:2] in [("config", "import"), ("config", "apply")]:
-                self.assertIn("--extension=E", command)
-                result = (failed, "", "extension writes require --cluster-id")
-                if changed and command[1] == changed[0]:
+                # Identify the route independently of the safe dummy hostname so
+                # that an old audit fails on the changed direct-apply contract.
+                route = tuple(arg for arg in command if not arg.startswith("--db-server="))
+                expected = {tuple(arg for arg in case if not arg.startswith("--db-server=")): message
+                            for case, message in self.cases.items()}
+                self.assertIn(route, expected)
+                result = (failed, "", expected[route])
+                if changed and command == changed[0]:
                     result = changed[1:]
             else:
                 self.fail(f"unexpected audit command: {command}")
@@ -48,18 +67,58 @@ class ExtensionCommandBoundary(unittest.TestCase):
 
     def test_extension_commands_require_target_binding_in_an_empty_path(self):
         calls = self.exercise()
-        for command in ["import", "apply"]:
-            self.assertTrue(any(args[:2] == ("config", command) for args in calls))
+        self.assertCountEqual([args for args in calls
+                               if args[:2] in [("config", "import"), ("config", "apply")]], self.cases)
 
     def test_extension_audit_rejects_success_old_refusal_and_wrong_failure(self):
         failed = 0xFFFFFFFF if audit.os.name == "nt" else 255
-        for command in ["import", "apply"]:
+        for command, message in self.cases.items():
+            wrong_route = next(guard for guard in self.cases.values() if guard != message)
             for result in [(0, "", ""), (1, "", "не поддерживается в этой версии ibcmd-rs"),
-                           (-9, "", "extension writes require --cluster-id"),
-                           (failed, "", "cannot launch external program")]:
+                           (-9, "", message), (failed, message, ""),
+                           (failed, "", "cannot launch external program"),
+                           (failed, "", wrong_route)]:
                 with self.subTest(command=command, result=result):
                     with self.assertRaises(SystemExit):
                         self.exercise((command, *result))
+
+    def test_binary_audit_does_not_inherit_target_configuration(self):
+        inherited = {
+            "IBCMD_RS_CONFIG": "operator.toml",
+            "IBCMD_RS_PLATFORM": "8.3.27.2214",
+            "IBCMD_RS_DB_SERVER": "operator-server",
+            "IBCMD_RS_DB_USER": "operator-user",
+            "IBCMD_DB_PSW": "dummy-password",
+            "IBCMD_RS_ROW_OVERRIDE_DIR": "research-rows",
+            "IBCMD_PATH": "platform-bin",
+        }
+        seen_scratch = []
+
+        def boundary(binary, environment):
+            settings = Path(environment["IBCMD_RS_CONFIG"])
+            empty_path = Path(environment["PATH"])
+            self.assertEqual(settings.read_bytes(), b"")
+            self.assertEqual(list(empty_path.iterdir()), [])
+            self.assertEqual(settings.parent, empty_path.parent)
+            for variable in inherited.keys() - {"IBCMD_RS_CONFIG"}:
+                self.assertNotIn(variable, environment)
+            seen_scratch.append(settings.parent)
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "ibcmd-rs.exe"
+            binary.write_bytes(b"test fixture")
+            help_text = "Commands:\n  convert\n  cf\n  compatibility\n  infobase\nOptions:\n"
+            # Patch the audit's OS facade rather than clearing/restoring the
+            # process environment (Windows cannot restore empty values).
+            fake_os = mock.Mock(wraps=audit.os, environ={**audit.os.environ, **inherited})
+            with mock.patch.object(audit, "os", fake_os), \
+                 mock.patch.object(audit.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, help_text, "")), \
+                 mock.patch.object(audit, "audit_infobase_mode", side_effect=boundary):
+                audit.audit_binary(binary)
+                for variable, value in inherited.items():
+                    self.assertEqual(audit.os.environ[variable], value)
+        self.assertEqual(len(seen_scratch), 1)
+        self.assertFalse(seen_scratch[0].exists())
 
 
 class MarkerBoundary(unittest.TestCase):
