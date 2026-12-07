@@ -1,5 +1,6 @@
 use ibcmd_translation::{
-    DictionaryProject, KeyCase, NstrOptions, NstrStatus, Storage, preview_nstr, translate_nstr,
+    DictionaryProject, KeyCase, NstrOptions, NstrPlaceholderPolicy, NstrStatus, Storage,
+    preview_nstr, translate_nstr,
 };
 use std::fs;
 
@@ -18,7 +19,55 @@ fn options() -> NstrOptions<'static> {
         target_languages: &["ro"],
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
+        placeholder_policy: NstrPlaceholderPolicy::Validate,
     }
+}
+
+#[test]
+fn query_extension_directives_do_not_block_neighboring_nstr() {
+    let source = include_str!("fixtures/extension_query_edits.bsl");
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Caption.NStr.Order\\ %1.Lines=Comandă %1\n",
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(
+        result.text,
+        source.replace("en = 'Order %1'", "en = 'Order %1'; ro = 'Comandă %1'")
+    );
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
+}
+
+#[test]
+fn language_tool_policy_uses_dictionary_text_and_reports_placeholder_mismatch() {
+    let source = "Function Caption()\n    Return NStr(\"en = 'Item %1'\");\nEndFunction\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Caption.NStr.Item\\ %1.Lines=Articol %2\n",
+    )];
+    let mut compatibility = options();
+    compatibility.placeholder_policy = NstrPlaceholderPolicy::LanguageTool;
+    let preview = preview_nstr(source, &dictionaries, &compatibility).unwrap();
+    assert_eq!(preview[0].status, NstrStatus::Translated);
+    assert_eq!(preview[0].value.as_deref(), Some("Articol %2"));
+    assert!(
+        preview[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("changed placeholders")
+    );
+    assert_eq!(preview[0].origins[0].line, 1);
+    let applied = translate_nstr(source, &dictionaries, &compatibility).unwrap();
+    assert_eq!(
+        applied.text,
+        "Function Caption()\n    Return NStr(\"en = 'Item %1'; ro = 'Articol %2'\");\nEndFunction\n"
+    );
+    assert_eq!(applied.findings[0].description, preview[0].description);
+    assert!(translate_nstr(source, &dictionaries, &options()).is_err());
 }
 
 #[test]
@@ -277,6 +326,8 @@ fn malformed_numeric_placeholders_cannot_be_introduced() {
     );
     let temp = tempfile::tempdir().unwrap();
     let key = "Method.Heading.NStr.Order\\ %1.Lines";
+    let mut compatibility = options();
+    compatibility.placeholder_policy = NstrPlaceholderPolicy::LanguageTool;
     for malformed in ["%(3", "%(3x)", "%(0)"] {
         let value = format!("Comanda %1 {malformed}");
         let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
@@ -285,6 +336,7 @@ fn malformed_numeric_placeholders_cannot_be_introduced() {
         let error = translate_nstr(source, &dictionaries, &options())
             .expect_err("a malformed placeholder must block apply");
         assert!(error.message.contains("malformed placeholder"), "{error}");
+        assert!(translate_nstr(source, &dictionaries, &compatibility).is_err());
     }
 
     let value = "%1 at 95%(before tax); escaped %%(3";

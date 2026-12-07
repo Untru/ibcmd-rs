@@ -238,6 +238,7 @@ impl Profile {
         let scopes = self.scopes.iter().map(String::as_str).collect::<Vec<_>>();
         let options = PreviewOptions {
             format: self.source_format.engine(),
+            placeholder_policy: Default::default(),
             owners: &owners,
             domain,
             source_language: &self.source_language,

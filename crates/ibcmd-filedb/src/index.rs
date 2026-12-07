@@ -83,8 +83,10 @@ impl Collation {
     ///
     /// `ru_RU`: a digit is `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
     /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`.
+    /// Braced names in actual ru_RU FILES indexes use `{` `0A B7` and
+    /// `}` `0A B9` on both measured builds.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
-        if !verified_char(c) {
+        if !(verified_char(c) || self == Collation::Russian && matches!(c, '{' | '}')) {
             return false;
         }
         let code = c as u32;
@@ -107,6 +109,8 @@ impl Collation {
                 '_' => key.extend_from_slice(&[0x06, 0x0C]),
                 '.' => key.push(0x09),
                 '/' => key.extend_from_slice(&[0x0B, 0x67]),
+                '{' => key.extend_from_slice(&[0x0A, 0xB7]),
+                '}' => key.extend_from_slice(&[0x0A, 0xB9]),
                 _ => return false,
             },
         }
@@ -114,9 +118,9 @@ impl Collation {
     }
 }
 
-/// Characters whose weights were checked byte for byte against native
-/// indexes: digits, Latin letters, `-`, `.`, `/` and `_`. Other characters
-/// are refused instead of guessed.
+/// Characters whose weights were checked byte for byte in both measured
+/// native collations: digits, Latin letters, `-`, `.`, `/` and `_`.
+/// Additional weights require locale-specific evidence.
 fn verified_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')
 }
@@ -634,6 +638,31 @@ fn leaf_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn russian_braces_preserve_complete_index_key() {
+        // Both retained exact-build status-200 File captures contain a
+        // braced GUID name in FILES. The independently measured leading and
+        // trailing weights are 0A B7 and 0A B9, at secondary strength.
+        // Use a synthetic identity; no captured application identity enters
+        // the fixture. The remaining key bytes follow the existing measured
+        // Latin/digit/hyphen and common-secondary encodings.
+        let name = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        let mut expected = vec![
+            0x0a, 0xb7, 0x12, 0x14, 0x16, 0x18, 0x1a, 0x1c, 0x1e, 0x20, 0x06, 0x10, 0x22, 0x24,
+            0x27, 0x29, 0x06, 0x10, 0x2b, 0x2d, 0x2f, 0x31, 0x06, 0x10, 0x12, 0x14, 0x16, 0x18,
+            0x06, 0x10, 0x1a, 0x1c, 0x1e, 0x20, 0x22, 0x24, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31,
+            0x0a, 0xb9, 0x01, 0x2a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        expected.resize(CONFIG_KEY_LEN, 0);
+        assert_eq!(config_key(Collation::Russian, name, 0).unwrap(), expected);
+        assert_eq!(
+            config_key(Collation::Russian, &name.to_ascii_lowercase(), 0).unwrap(),
+            expected
+        );
+        assert!(config_key(Collation::Posix, name, 0).is_err());
+        assert!(config_key(Collation::Russian, "unrepresented@", 0).is_err());
+    }
 
     #[test]
     fn complete_keys_of_native_extension_images_match() {

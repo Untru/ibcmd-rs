@@ -266,6 +266,12 @@ fn lstr_escapes_match_language_tool() {
         };
         assert_eq!(entry.value, expected, "{key}");
     }
+    lookup.context = Some(("CommonForms/Example/Form", "Item.Empty.Title"));
+    let Outcome::Empty(entries) = resolve(&projects, &lookup) else {
+        panic!("a final continuation is an empty value in a Language Tool .lstr file");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].value.is_empty());
 }
 
 #[test]
@@ -340,9 +346,13 @@ fn physical_continuations_preserve_paired_backslashes_and_explicit_empty_lines()
     lookup.context = Some(("CommonModules/OrderLabels/Module", "Empty"));
     assert!(matches!(resolve(&projects, &lookup), Outcome::Empty(_)));
 
-    write(root, path, "Unfinished=\\\n");
+    write(
+        root,
+        "src/CommonModules/OrderLabels/Module_ro.properties",
+        "#Translations for: interface\nUnfinished=\\\n",
+    );
     let error = DictionaryProject::read(root, "Main").err().unwrap();
-    assert_eq!(error.line, Some(1));
+    assert_eq!(error.line, Some(2));
     assert!(error.to_string().contains("unterminated line continuation"));
 }
 

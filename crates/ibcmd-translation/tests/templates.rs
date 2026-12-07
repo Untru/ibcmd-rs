@@ -113,6 +113,7 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         target_languages: &["ro"],
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
+        placeholder_policy: Default::default(),
         scopes: &[],
     }
 }
