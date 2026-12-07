@@ -47,6 +47,7 @@ mod cf_websocket_client;
 mod cfe_source_roundtrip;
 mod choice_list_dates;
 mod closed_modules;
+mod coa_predefined_parity;
 mod compatibility_matrix;
 mod configuration_properties;
 mod conversion_cli;

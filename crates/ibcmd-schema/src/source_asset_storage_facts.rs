@@ -26,9 +26,34 @@ impl PredefinedTextCodePolicy {
     }
 }
 
+/// How column 6 of a chart of accounts predefined-item row stores extra
+/// dimension types: `{"U"}` when the chart declares no `<ExtDimensionTypes>`,
+/// or `{"#",<value-table-type>,<table-payload>}` when it declares one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PredefinedExtDimensionStorage {
+    Undefined,
+    TypedValue,
+}
+
+impl PredefinedExtDimensionStorage {
+    pub fn parse_tag(token: &str) -> Option<Self> {
+        match token.trim() {
+            r#""U""# => Some(Self::Undefined),
+            r##""#""## => Some(Self::TypedValue),
+            _ => None,
+        }
+    }
+}
+
+/// Formats one self-closed empty XML element line at `indent` tab stops.
+pub fn empty_xml_element_line(indent: usize, element_name: &str) -> String {
+    let tab = "\t".repeat(indent);
+    format!("{tab}<{element_name}/>\r\n")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PredefinedTextCodePolicy;
+    use super::{PredefinedExtDimensionStorage, PredefinedTextCodePolicy, empty_xml_element_line};
 
     #[test]
     fn only_positive_catalog_string_code_length_admits_truncation() {
@@ -40,5 +65,28 @@ mod tests {
             let policy = PredefinedTextCodePolicy::for_source_type(source_type);
             assert_eq!(policy.maximum_text_code_length(Some(5)), None);
         }
+    }
+
+    #[test]
+    fn predefined_ext_dimension_storage_tag_parses_undefined_and_typed_value() {
+        assert_eq!(
+            PredefinedExtDimensionStorage::parse_tag(r#""U""#),
+            Some(PredefinedExtDimensionStorage::Undefined)
+        );
+        assert_eq!(
+            PredefinedExtDimensionStorage::parse_tag(r##" "#" "##),
+            Some(PredefinedExtDimensionStorage::TypedValue)
+        );
+        assert_eq!(PredefinedExtDimensionStorage::parse_tag(r#""S""#), None);
+        assert_eq!(PredefinedExtDimensionStorage::parse_tag(""), None);
+    }
+
+    #[test]
+    fn empty_xml_element_line_formats_tab_indented_self_closed_tag() {
+        assert_eq!(
+            empty_xml_element_line(2, "AccountingFlags"),
+            "\t\t<AccountingFlags/>\r\n"
+        );
+        assert_eq!(empty_xml_element_line(0, "Order"), "<Order/>\r\n");
     }
 }
