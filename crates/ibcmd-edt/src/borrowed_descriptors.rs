@@ -441,9 +441,10 @@ impl BorrowedDescriptors {
         &self,
         root: &Path,
         version: FormatVersion,
+        base_source: Option<&Path>,
     ) -> Result<(), EdtError> {
         for (directory, entry) in self.compounds.values() {
-            entry.write_designer(root, directory, version)?;
+            entry.write_designer(root, directory, version, base_source)?;
         }
         for (source, entry) in &self.descriptors {
             let owner = Path::new(source)
@@ -465,6 +466,16 @@ impl BorrowedDescriptors {
                         block.designer
                     )));
                 }
+                if entry.shape.kind == "Role"
+                    && block.designer == "Rights"
+                    && version == FormatVersion::new(2, 20)
+                    && file.is_file()
+                {
+                    let rights = fs::read(&file).map_err(EdtError::source)?;
+                    if let Some(projected) = adopted_role_rights(&rights)? {
+                        fs::write(file, projected).map_err(EdtError::source)?;
+                    }
+                }
             }
             if entry.shape.kind == "CommonForm" {
                 let base = format!("CommonForms/{}/BaseForm/Form.form", entry.name);
@@ -484,6 +495,42 @@ impl BorrowedDescriptors {
         }
         Ok(())
     }
+}
+
+fn adopted_role_rights(xml: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
+    let document = XmlReader::from_slice(xml).map_err(EdtError::source)?;
+    let root = document.root();
+    if root.name().raw() != "Rights"
+        || namespace(&[root], None) != Some("http://v8.1c.ru/8.2/roles")
+    {
+        return Ok(None);
+    }
+    let flag = "setForAttributesByDefault";
+    if child(root, flag)?.map(leaf_text).transpose()?.as_deref() != Some("true") {
+        return Ok(None);
+    }
+    // The EDT editor only exposes this property for roles owned by the
+    // extension. The native writer uses its unset value for adopted roles.
+    serialize(&document.with_root(replace_child(root, value(flag, "false")?))).map(Some)
+}
+
+#[cfg(test)]
+#[test]
+fn adopted_edt_role_replaces_only_the_hidden_attribute_default() {
+    let xml = br#"<Rights xmlns="http://v8.1c.ru/8.2/roles">
+      <setForNewObjects>true</setForNewObjects>
+      <setForAttributesByDefault>true</setForAttributesByDefault>
+      <object><name>Catalog.A</name><right><name>Read</name><value>true</value></right></object>
+    </Rights>"#;
+    let projected = adopted_role_rights(xml).unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8(projected.clone()).unwrap(),
+        String::from_utf8_lossy(xml).replace(
+            "<setForAttributesByDefault>true",
+            "<setForAttributesByDefault>false",
+        ),
+    );
+    assert!(adopted_role_rights(&projected).unwrap().is_none());
 }
 
 fn validate_ide_document_suppression(name: &str, bytes: &[u8]) -> Result<(), EdtError> {

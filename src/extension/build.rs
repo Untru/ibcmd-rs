@@ -90,16 +90,17 @@ pub(crate) fn patch_with_context_in(
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
-    let prepared = extension_source
-        .map(|witness| adopted_type_witness::prepare(root, witness, version))
-        .transpose()?
-        .unwrap_or_default();
+    let prepared = adopted_type_witness::prepare(root, extension_source, base.as_ref(), version)?;
     let overrides = prepared.overrides;
     let mut issues = prepared
         .failures
         .iter()
         .map(|(path, error)| BuildIssue {
-            code: "extension_reference_invalid",
+            code: if extension_source.is_some() {
+                "extension_reference_invalid"
+            } else {
+                "extension_register_types_invalid"
+            },
             element: path.clone(),
             message: error.clone(),
         })
@@ -129,7 +130,7 @@ pub(crate) fn patch_with_context_in(
         bail!("CFE compilation requires an extension source package");
     }
     issues.extend(stage.failures().filter_map(|failure| {
-        // A rejected witness already explains a descriptor's missing types.
+        // Preparation already diagnosed the cause of the missing types.
         if prepared.failures.contains_key(&failure.source)
             && failure.family == "descriptor"
             && failure.error.contains("has no generated type ")

@@ -12,7 +12,10 @@ use ibcmd_apply_check::apply_check::{
     Inputs, RowProvider,
     roles::{RowName, parse_row_name},
 };
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry};
+use ibcmd_compiler::compiler::bodies::rights::decode_compatible_role_rights;
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, validate_help_plaintext,
+};
 use ibcmd_metadata_model::metadata_model::root::{
     export::configuration_service_facts, validate_service_version_plain,
 };
@@ -21,10 +24,10 @@ use ibcmd_restructure::{
         ConfigurationVersions, inflate_complete_row, parse_native_database_versions_plain,
         parse_root_plain, parse_version_plain,
     },
-    service_cache::{COMMON_TEMPLATE_KIND, configuration_rows as service},
+    service_cache::{COMMON_TEMPLATE_KIND, ROLE_KIND, configuration_rows as service},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, retained_scalar_template_kind, validate_module_payload,
+    BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
     validate_retained_scalar_template_body,
 };
 
@@ -135,8 +138,10 @@ impl<'a> Rows<'a> {
     }
 }
 
-fn is_service(name: &str) -> bool {
-    [service::ROOT, service::VERSION, service::VERSIONS].contains(&name)
+pub(super) fn is_service(name: &str) -> bool {
+    [service::ROOT, service::VERSION, service::VERSIONS]
+        .iter()
+        .any(|service| name.eq_ignore_ascii_case(service))
 }
 
 fn inventory(
@@ -263,9 +268,12 @@ struct Provider<'a, 'r> {
     old: &'r Rows<'a>,
     staged: &'r Rows<'a>,
     changed: RefCell<BTreeSet<String>>,
+    file_help: bool,
+    changed_help: RefCell<BTreeSet<String>>,
     template_owners: RefCell<BTreeMap<String, String>>,
     profile: BootstrapProfile,
     compatibility: u32,
+    file_role_rights: Option<&'r str>,
 }
 
 fn ordinary_module(blob: &[u8]) -> Result<()> {
@@ -279,13 +287,22 @@ fn ordinary_module(blob: &[u8]) -> Result<()> {
 }
 
 impl<'a, 'r> Provider<'a, 'r> {
-    fn new(old: &'r Rows<'a>, staged: &'r Rows<'a>, profile: BootstrapProfile) -> Result<Self> {
+    fn new(
+        old: &'r Rows<'a>,
+        staged: &'r Rows<'a>,
+        profile: BootstrapProfile,
+        file_help: bool,
+        file_role_rights: Option<&'r str>,
+    ) -> Result<Self> {
         Ok(Self {
             old,
             staged,
             changed: RefCell::default(),
+            file_help,
+            changed_help: RefCell::default(),
             template_owners: RefCell::default(),
             profile,
+            file_role_rights,
             compatibility: parse_version_plain(
                 &old.plain(service::VERSION)?
                     .context("missing active version")?,
@@ -412,22 +429,65 @@ impl RowProvider for Provider<'_, '_> {
         if self.old.same_bytes(self.staged, name) {
             return Ok(());
         }
-        ensure!(
-            SourceAssetRegistry
-                .route_by_suffix(owner_kind, suffix)
-                .is_some_and(|route| route.codec() == SourceAssetCodec::Module),
-            "non-module body requires a typed lifecycle/service transition"
-        );
+        if self.file_role_rights == Some(name) {
+            ensure!(
+                owner_kind == ROLE_KIND
+                    && SourceAssetRegistry
+                        .route_by_suffix(owner_kind, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::Rights)
+                    && self.old.same_attributes(self.staged, name),
+                "retained Role Rights differ in ownership or storage attributes"
+            );
+            let before = self
+                .old
+                .stored(name)
+                .context("active Role Rights vanished")?;
+            let after = self
+                .staged
+                .stored(name)
+                .context("staged Role Rights vanished")?;
+            let before = *decode_compatible_role_rights(&before, false)
+                .context("invalid active Role Rights")?
+                .summary();
+            let after = *decode_compatible_role_rights(&after, false)
+                .context("invalid staged Role Rights")?
+                .summary();
+            ensure!(
+                before.set_for_new_objects == after.set_for_new_objects
+                    && before.set_for_attributes_by_default == after.set_for_attributes_by_default
+                    && before.independent_rights_of_child_objects
+                        == after.independent_rights_of_child_objects,
+                "retained Role Rights default policy changed"
+            );
+            self.changed.borrow_mut().insert(name.to_owned());
+            return Ok(());
+        }
         let old = self
             .old
             .stored(name)
-            .context("existing module route has no prior body")?;
+            .context("existing body route has no prior body")?;
         let pending = self
             .staged
             .stored(name)
             .context("classified body vanished")?;
-        ordinary_module(&old).context("active module is not ordinary copy-ready source")?;
-        ordinary_module(&pending).context("staged module is not ordinary copy-ready source")?;
+        match SourceAssetRegistry
+            .route_by_suffix(owner_kind, suffix)
+            .map(|route| route.codec())
+        {
+            Some(SourceAssetCodec::Module) => {
+                ordinary_module(&old).context("active module is not ordinary copy-ready source")?;
+                ordinary_module(&pending)
+                    .context("staged module is not ordinary copy-ready source")?;
+            }
+            Some(SourceAssetCodec::Help) if self.file_help => {
+                validate_help_plaintext(&inflate_complete_row(&old)?)
+                    .context("invalid existing File Help body")?;
+                validate_help_plaintext(&inflate_complete_row(&pending)?)
+                    .context("invalid staged File Help body")?;
+                self.changed_help.borrow_mut().insert(name.to_owned());
+            }
+            _ => anyhow::bail!("non-module body requires a typed lifecycle/service transition"),
+        }
         self.changed.borrow_mut().insert(name.to_owned());
         Ok(())
     }
@@ -493,6 +553,50 @@ pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<b
         }
     }
     Ok(false)
+}
+
+/// Select the locked File census only for a changed, retained body of a Role
+/// declared by the active root. The copy provider checks the complete typed
+/// ownership graph again before planning a write.
+pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Option<String>> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let rights = SourceAssetRegistry
+        .route(ROLE_KIND, SourceAssetRole::Rights)
+        .context("missing Role Rights storage route")?;
+    let candidates = staged
+        .names()
+        .filter_map(|name| match parse_row_name(name) {
+            RowName::Body { owner, suffix }
+                if rights.suffix().strip_prefix('.') == Some(suffix)
+                    && old.contains(name)
+                    && !old.same_bytes(&staged, name) =>
+            {
+                Some((name, owner))
+            }
+            _ => None,
+        });
+    let mut candidates = candidates.peekable();
+    if candidates.peek().is_none() {
+        return Ok(None);
+    }
+    let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+    let descriptor = old
+        .plain(&root.configuration_uuid)?
+        .context("missing active root descriptor")?;
+    let descriptor = ibcmd_restructure::brace::parse_row_strict(&descriptor)?;
+    let facts = configuration_service_facts(&descriptor)?;
+    let Some((_, roles)) = facts.children.iter().find(|(kind, _)| kind == ROLE_KIND) else {
+        return Ok(None);
+    };
+    let roles: BTreeSet<_> = roles.iter().map(|role| role.to_ascii_lowercase()).collect();
+    let mut selected = candidates.filter(|(_, owner)| roles.contains(*owner));
+    let body = selected.next().map(|(name, _)| name.clone());
+    ensure!(
+        selected.next().is_none(),
+        "existing File Role publication requires one retained Rights body edit"
+    );
+    Ok(body)
 }
 
 pub(super) fn enum_order(
@@ -579,7 +683,7 @@ pub(super) fn enum_order(
             );
         }
     }
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
@@ -640,7 +744,9 @@ pub(super) fn enum_order(
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
-) -> Result<()> {
+    file_help: bool,
+    file_role_rights: Option<&str>,
+) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
     let inputs = checked_inputs(&old, &staged, profile)?;
@@ -651,7 +757,7 @@ pub(super) fn check_change(
             .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
         "metadata descriptor changes require a typed service transition"
     );
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, file_help, file_role_rights)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
@@ -677,21 +783,67 @@ pub(super) fn check_change(
         !changed.is_empty(),
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
+    if let Some(body) = file_role_rights {
+        let root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
+        ensure!(
+            root.is_unsigned() && changed.iter().map(String::as_str).eq([body]),
+            "retained Role Rights require one isolated unsigned File body edit"
+        );
+        let RowName::Body { owner, .. } = parse_row_name(body) else {
+            anyhow::bail!("invalid retained Role Rights identity");
+        };
+        for name in [owner, body] {
+            let before = inputs
+                .old_versions
+                .get(name)
+                .context("retained Role descriptor or Rights body has no active version")?;
+            ensure!(
+                !uuid::Uuid::parse_str(before)?.is_nil(),
+                "retained Role descriptor or Rights body has a nil active version"
+            );
+        }
+        ensure!(
+            old.same_attributes(&staged, service::VERSIONS)
+                && inputs.old_versions.keys().eq(inputs.new_versions.keys())
+                && inputs.old_versions.iter().all(|(name, before)| {
+                    name == body
+                        || is_service(name)
+                        || inputs.new_versions.get(name) == Some(before)
+                }),
+            "retained Role Rights stage changes unrelated versions or version storage attributes"
+        );
+    }
     for name in changed.iter() {
         let before = inputs
             .old_versions
             .get(name)
-            .context("module has no active version entry")?;
+            .context("changed body has no active version entry")?;
         let after = inputs
             .new_versions
             .get(name)
-            .context("module has no staged version entry")?;
+            .context("changed body has no staged version entry")?;
         ensure!(
             before != after && !uuid::Uuid::parse_str(after)?.is_nil(),
-            "changed module {name} has no new version identity"
+            "changed body {name} has no new version identity"
         );
     }
-    provider.validate_template_versions(&inputs)
+    provider.validate_template_versions(&inputs)?;
+    let changed_help = provider.changed_help.borrow();
+    if changed_help.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        *changed_help == *changed,
+        "mixed File Help and other body updates require a separate measured transition"
+    );
+    super::help_search::plan_master_invalidation(
+        &source.files,
+        &old,
+        &staged,
+        &inputs.old_versions,
+        &inputs.new_versions,
+        profile,
+    )
 }
 
 /// The narrow structural route first accounts for every byte of the retained
@@ -805,7 +957,7 @@ pub(super) fn catalog_addition(
     // The complete unrelated stage equality check above remains the rule:
     // no changed body is admitted in this structural transition. Equality
     // alone, however, is not the typed admission of a staged template.
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(

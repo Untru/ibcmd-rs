@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="b1000000-0000-4000-8000-0000000000e1">
+  <producedTypes>
+    <selectionType typeId="b1000000-0000-4000-8000-000000000101" valueTypeId="b1000000-0000-4000-8000-000000000102"/>
+    <listType typeId="b1000000-0000-4000-8000-000000000103" valueTypeId="b1000000-0000-4000-8000-000000000104"/>
+    <managerType typeId="b1000000-0000-4000-8000-000000000105" valueTypeId="b1000000-0000-4000-8000-000000000106"/>
+    <recordSetType typeId="b1000000-0000-4000-8000-000000000107" valueTypeId="b1000000-0000-4000-8000-000000000108"/>
+    <recordKeyType typeId="b1000000-0000-4000-8000-000000000109" valueTypeId="b1000000-0000-4000-8000-00000000010a"/>
+    <recordType typeId="b1000000-0000-4000-8000-00000000010b" valueTypeId="b1000000-0000-4000-8000-00000000010c"/>
+    <recordManagerType typeId="b1000000-0000-4000-8000-00000000010d" valueTypeId="b1000000-0000-4000-8000-00000000010e"/>
+  </producedTypes>
+  <name>ProbeSparseHistory</name>
+  <useStandardCommands>true</useStandardCommands>
+  <dataLockControlMode>Managed</dataLockControlMode>
+  <dimensions uuid="b1000000-0000-4000-8000-0000000000e2">
+    <name>Key</name>
+    <type><types>String</types><stringQualifiers><length>50</length></stringQualifiers></type>
+  </dimensions>
+</mdclass:InformationRegister>

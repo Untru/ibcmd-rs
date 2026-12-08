@@ -3,34 +3,34 @@ use super::*;
 
 #[test]
 fn unresolved_configuration_child_refuses_root_instead_of_omitting_inventory() {
+    use ibcmd_metadata_model::metadata_model::{
+        brace::serialize_row,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+
     let (row, context) = super::configuration_interface_pair_tests::fixture("2.21", "Taxi", true);
-    let text = ibcmd_metadata_model::metadata_model::brace::serialize(&row);
-    let configuration = context
-        .index
-        .objects
-        .values()
-        .find(|entry| entry.kind == "Configuration")
-        .unwrap();
-    let mut names = context
-        .index
-        .objects
-        .iter()
-        .map(|(name, entry)| (entry.uuid.clone(), name.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let version = InfobaseConfigSourceVersion::V2_21;
-    let complete =
-        extract_configuration_source_xml(&text, &configuration.uuid, &names, version).unwrap();
+    let raw = serialize_row(&row);
+    let full_ctx = ExportContext {
+        names: NameIndex::from_config_index(&context.index),
+        version: "2.21".to_owned(),
+        compat: compatibility(&context),
+    };
+    let complete = export_descriptor("Configuration", &raw, &full_ctx).unwrap();
     assert!(complete.contains("<CommonForm>LayoutWitness</CommonForm>"));
-    let child = context
-        .index
-        .objects
-        .values()
-        .find(|entry| entry.kind == "CommonForm")
-        .unwrap();
-    names.remove(&child.uuid);
-    assert!(
-        extract_configuration_source_xml(&text, &configuration.uuid, &names, version).is_none()
-    );
+
+    let mut incomplete_names = NameIndex::default();
+    for (name, entry) in &context.index.objects {
+        if entry.kind != "CommonForm" {
+            incomplete_names.insert_name(&entry.uuid, name);
+        }
+    }
+    let incomplete_ctx = ExportContext {
+        names: incomplete_names,
+        version: "2.21".to_owned(),
+        compat: compatibility(&context),
+    };
+    assert!(export_descriptor("Configuration", &raw, &incomplete_ctx).is_err());
 }
 
 #[test]

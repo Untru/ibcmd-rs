@@ -1,5 +1,8 @@
-use crate::{DictionaryError, Domain, Storage, dictionary_text, read_text};
+use crate::{DictionaryError, Domain, Storage, dictionary_text, properties, read_text};
+use ibcmd_edt::TranslationSourceFormat;
+use ibcmd_xml::source_tree::SourceTree;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -9,11 +12,49 @@ use std::path::Path;
 pub struct StoragePreferences {
     interface: Vec<Storage>,
     model: Vec<Storage>,
+    interface_context_case_sensitive: bool,
 }
 
 #[derive(Deserialize)]
 struct SettingsFile {
     read: Option<Vec<String>>,
+    context: Option<HashMap<String, ContextStorageFile>>,
+}
+
+#[derive(Deserialize)]
+struct ContextStorageFile {
+    settings: Option<HashMap<String, String>>,
+}
+
+pub(crate) fn fills_empty_interface_translations(tree: &SourceTree) -> Result<bool, String> {
+    const PREFS: &str = ".settings/com.e1c.langtool.v8.dt.prefs";
+    const FILL_FROM_SOURCE: &str = "translationProperties/fillEmptyInterfaceTranslationFromSource";
+    let Ok(index) = tree
+        .entries()
+        .binary_search_by(|entry| entry.path().as_str().cmp(PREFS))
+    else {
+        return Ok(false);
+    };
+    let path = Path::new(PREFS);
+    let text =
+        dictionary_text(path, tree.entries()[index].bytes()).map_err(|err| err.to_string())?;
+    let values = properties::parse(path, &text, false).map_err(|err| err.to_string())?;
+    Ok(values
+        .iter()
+        .rfind(|property| property.key == FILL_FROM_SOURCE)
+        .is_some_and(|property| property.value.trim().eq_ignore_ascii_case("true")))
+}
+
+/// Whether this EDT interface project fills missing NStr variants from source.
+pub fn fills_empty_nstr_translations(
+    tree: &SourceTree,
+    format: TranslationSourceFormat,
+    storages: &[Storage],
+) -> Result<bool, String> {
+    if format != TranslationSourceFormat::Edt || !storages.contains(&Storage::Context) {
+        return Ok(false);
+    }
+    fills_empty_interface_translations(tree)
 }
 
 impl StoragePreferences {
@@ -42,12 +83,22 @@ impl StoragePreferences {
     fn parse(settings: &Path, text: &str) -> Result<Option<Self>, DictionaryError> {
         let config: Option<SettingsFile> = yaml_serde::from_str(text)
             .map_err(|err| DictionaryError::file(settings, err.to_string()))?;
-        let Some(read) = config.and_then(|config| config.read) else {
+        let Some(SettingsFile {
+            read: Some(read),
+            context,
+        }) = config
+        else {
             return Ok(None);
         };
         let mut preferences = Self {
             interface: Vec::new(),
             model: Vec::new(),
+            interface_context_case_sensitive: context
+                .as_ref()
+                .and_then(|context| context.get("interface"))
+                .and_then(|interface| interface.settings.as_ref())
+                .and_then(|settings| settings.get("key_case_sensitve"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         };
         for id in read {
             let (storage, order) = match id.as_str() {
@@ -80,5 +131,9 @@ impl StoragePreferences {
             Domain::Interface => &self.interface,
             Domain::Model => &self.model,
         }
+    }
+
+    pub fn interface_context_case_sensitive(&self) -> bool {
+        self.interface_context_case_sensitive
     }
 }

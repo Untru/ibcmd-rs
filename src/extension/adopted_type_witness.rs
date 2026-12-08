@@ -1,8 +1,8 @@
 //! Identities omitted by EDT for an adopted information register.
 //!
-//! Existing CFE output uses the extension's own generated TypeId/ValueId
-//! pairs. The matching main configuration's pairs do not identify those
-//! types. A prior export of the same extension is an explicit witness.
+//! Adopted registers have their own TypeId/ValueId pairs. A previous export
+//! can supply exact identities. On a fresh build the EDT adopted-object
+//! initializer independently allocates a v4 UUID for each member of a pair.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::metadata_model::registers::INFORMATION_REGISTER_GENERATED_TYPES;
+use crate::metadata_model::xml::MetadataXml;
+use crate::mssql_dump::extension::ResolvedIndexes;
 
 const METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
 const READABLE_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/readable";
@@ -32,45 +34,37 @@ pub(crate) struct PreparedDescriptors {
 
 pub(crate) fn prepare(
     source: &Path,
-    witness: &Path,
+    witness: Option<&Path>,
+    base: Option<&ResolvedIndexes>,
     version: InfobaseConfigSourceVersion,
 ) -> Result<PreparedDescriptors> {
-    let witness = witness.canonicalize()?;
-    let original = XmlReader::from_slice(&fs::read(source.join("Configuration.xml"))?)?;
-    let reference =
-        XmlReader::from_slice(&read_witness(&witness, Path::new("Configuration.xml"))?)?;
-    ensure!(
-        configuration_identity(&original, version)? == configuration_identity(&reference, version)?,
-        "--extension-source identifies a different extension"
-    );
-    let registers = source.join("InformationRegisters");
-    let Some(entries) = fs::read_dir(&registers).map(Some).or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Ok(None)
-        } else {
-            Err(error)
-        }
-    })?
-    else {
+    if witness.is_none() && base.is_none() {
         return Ok(PreparedDescriptors::default());
-    };
+    }
+    let witness = witness.map(Path::canonicalize).transpose()?;
+    if let Some(witness) = &witness {
+        let original = XmlReader::from_slice(&fs::read(source.join("Configuration.xml"))?)?;
+        let reference =
+            XmlReader::from_slice(&read_witness(witness, Path::new("Configuration.xml"))?)?;
+        ensure!(
+            configuration_identity(&original, version)?
+                == configuration_identity(&reference, version)?,
+            "--extension-source identifies a different extension"
+        );
+    }
+    let registers = source.join("InformationRegisters");
     let mut prepared = PreparedDescriptors::default();
     let mut ids = BTreeSet::new();
-    let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let path = entry.path();
-        if path.extension().and_then(|name| name.to_str()) != Some("xml") {
-            continue;
-        }
+    let mut descriptors = crate::source_listing::walk(source).files;
+    descriptors.retain(|path| {
+        path.parent() == Some(registers.as_path())
+            && path.extension().and_then(|name| name.to_str()) == Some("xml")
+    });
+    descriptors.sort();
+    for path in descriptors {
         let relative = path.strip_prefix(source)?;
-        let restored = (|| {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "register descriptor is not a regular file"
-            );
-            restore_descriptor(&path, &witness, relative, version, &mut ids)
-        })();
+        let restored =
+            restore_descriptor(&path, witness.as_deref(), base, relative, version, &mut ids);
         match restored {
             Ok(Some(bytes)) => {
                 prepared.overrides.insert(path, Arc::new(bytes));
@@ -89,12 +83,25 @@ pub(crate) fn prepare(
 
 fn restore_descriptor(
     path: &Path,
-    witness: &Path,
+    witness: Option<&Path>,
+    base: Option<&ResolvedIndexes>,
     relative: &Path,
     version: InfobaseConfigSourceVersion,
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<Option<Vec<u8>>> {
-    let original = XmlReader::from_slice(&fs::read(path)?)?;
+    let bytes = fs::read(path)?;
+    if witness.is_none() {
+        let metadata = MetadataXml::parse(&bytes)?;
+        let register = metadata.object()?;
+        if register
+            .path(&["Properties", "ObjectBelonging"])
+            .is_none_or(|property| property.text != "Adopted")
+            || register.path(&["InternalInfo", "GeneratedType"]).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let original = XmlReader::from_slice(&bytes)?;
     let object = metadata_object(&original, version, "InformationRegister")?;
     let properties = required_child(object, "Properties")?;
     validate_scope(properties)?;
@@ -103,8 +110,25 @@ fn restore_descriptor(
     {
         return Ok(None);
     }
-    let reference = XmlReader::from_slice(&read_witness(witness, relative)?)?;
-    let (bytes, generated_ids) = complete(&original, &reference, version)?;
+    let (bytes, generated_ids) = if let Some(witness) = witness {
+        let reference = XmlReader::from_slice(&read_witness(witness, relative)?)?;
+        complete(&original, &reference, version)?
+    } else {
+        let identity = adopted_register(object)?;
+        let register = base
+            .and_then(|base| base.object_refs.get(&identity.base_uuid.to_string()))
+            .and_then(|name| name.strip_prefix("InformationRegister."));
+        ensure!(
+            register.is_some_and(|name| !name.is_empty() && !name.contains('.')),
+            "main configuration has no information register with adopted UUID {}",
+            identity.base_uuid
+        );
+        materialize_types(&original, object, &identity, |_, _| {
+            // AdoptedBasicMdObjectInitializer.initProducedTypes calls
+            // UUID.randomUUID separately for TypeId and ValueTypeId.
+            Ok([Uuid::new_v4(), Uuid::new_v4()])
+        })?
+    };
     if let Some(id) = ids.intersection(&generated_ids).next() {
         bail!("duplicate generated type UUID {id}");
     }
@@ -180,16 +204,8 @@ fn complete(
         identity == adopted_register(reference)?,
         "extension reference has a different adopted information register identity"
     );
-    let old_info = child(object, "InternalInfo")?;
-    ensure!(
-        !old_info.is_some_and(contains_generated_types),
-        "generated types are already present"
-    );
     let reference_info = required_child(reference, "InternalInfo")?;
     validate_scope(reference_info)?;
-    if let Some(info) = old_info {
-        validate_scope(info)?;
-    }
     let references = elements(reference_info)
         .filter(|element| element.name().local() == "GeneratedType")
         .collect::<Vec<_>>();
@@ -197,14 +213,11 @@ fn complete(
         references.len() == INFORMATION_REGISTER_GENERATED_TYPES.len(),
         "extension reference lacks a complete set of generated register types"
     );
-    let mut ids = BTreeSet::new();
-    let mut generated = Vec::new();
-    for &category in INFORMATION_REGISTER_GENERATED_TYPES {
-        let name = format!("InformationRegister{category}.{}", identity.name);
+    materialize_types(source, object, &identity, |category, name| {
         let mut candidates = references.iter().filter(|element| {
             element.name().raw() == "xr:GeneratedType"
                 && attribute(element, "category") == Some(category)
-                && attribute(element, "name") == Some(name.as_str())
+                && attribute(element, "name") == Some(name)
         });
         let candidate = candidates
             .next()
@@ -213,10 +226,32 @@ fn complete(
             candidates.next().is_none(),
             "duplicate generated type {name}"
         );
+        witnessed_pair(candidate)
+    })
+}
+
+fn materialize_types(
+    source: &XmlDocument,
+    object: &XmlElement,
+    identity: &AdoptedRegister,
+    mut ids_for: impl FnMut(&str, &str) -> Result<[Uuid; 2]>,
+) -> Result<(Vec<u8>, BTreeSet<Uuid>)> {
+    let old_info = child(object, "InternalInfo")?;
+    ensure!(
+        !old_info.is_some_and(contains_generated_types),
+        "generated types are already present"
+    );
+    if let Some(info) = old_info {
+        validate_scope(info)?;
+    }
+    let mut ids = BTreeSet::new();
+    let mut generated = Vec::new();
+    for &category in INFORMATION_REGISTER_GENERATED_TYPES {
+        let name = format!("InformationRegister{category}.{}", identity.name);
         let mut pair = Vec::new();
         for (key, id) in ["xr:TypeId", "xr:ValueId"]
             .into_iter()
-            .zip(witnessed_pair(candidate)?)
+            .zip(ids_for(category, &name)?)
         {
             ensure!(
                 id != identity.uuid && id != identity.base_uuid && ids.insert(id),

@@ -1,27 +1,22 @@
 use super::{
     BTreeMap, BTreeSet, CATALOG_OWNER_FIELD_CODE_LENGTH, CATALOG_OWNER_FIELD_DESCRIPTION_LENGTH,
     CATALOG_OWNER_FIELD_HIERARCHICAL, CATALOG_OWNER_FIELD_HIERARCHY_TYPE,
-    CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationAllowedIncomingShareRequestType,
-    ConfigurationContainedObject, ConfigurationLocalizedProperties,
-    ConfigurationMobileApplicationFunctionality, ConfigurationMobileApplicationPermissionMessage,
-    ConfigurationProperties, ConfigurationRootChildObject, ConfigurationRootLayout,
-    ConfigurationRootReference, ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
+    CATALOG_OWNER_FIELD_OWNERS, ConfigRow, ConfigurationContainedObject, ConfigurationProperties,
+    ConfigurationRootChildObject, ConfigurationRootLayout, ConfigurationRootReference,
+    ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
     DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, FormSourceReference,
     INFORMATION_REGISTER_OWNER_FIELD_PERIODICITY, InfobaseConfigSourceVersion,
     InformationRegisterFieldReference, InformationRegisterFieldReferenceIndex,
-    InformationRegisterMasterDimensionIndex, METADATA_OBJECT_REF_TYPE_UUID,
-    MetadataCommandReference, MetadataHeader, MetadataObjectReferenceIndexes, MetadataTextRow,
-    MetadataTypeSetLeafIndex, Path, PathBuf, Result, SourceAsset, SourceAssetKind,
-    StandaloneContentReferences, SubsystemSourceReference, TemplateSourceReference,
-    WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows, builtin_type_reference,
-    catalog_hierarchy_type_xml, chart_of_characteristic_types_declared_value_types,
-    contains_metadata_header_name_between, contains_metadata_header_uuid_between,
-    decode_owner_graph_for_family_parser, enclosing_metadata_header_for_code,
-    form_source_reference_name, format_configuration_source_xml, inflate_raw_deflate,
-    information_register_decimal_is_valid, information_register_periodicity_xml,
-    information_register_uuid_is_zero, information_register_write_mode_xml,
-    insert_configuration_internal_info_xml, insert_configuration_root_child_objects_xml,
-    insert_metadata_child_objects_xml, is_defined_type_metadata_text, is_form_metadata_text,
+    InformationRegisterMasterDimensionIndex, MetadataCommandReference, MetadataHeader,
+    MetadataObjectReferenceIndexes, MetadataTextRow, MetadataTypeSetLeafIndex, Path, PathBuf,
+    Result, SourceAsset, SourceAssetKind, StandaloneContentReferences, SubsystemSourceReference,
+    TemplateSourceReference, WEB_SERVICE_PARAMETER_COLLECTION_UUID, build_metadata_text_rows,
+    builtin_type_reference, catalog_hierarchy_type_xml,
+    chart_of_characteristic_types_declared_value_types, contains_metadata_header_name_between,
+    contains_metadata_header_uuid_between, decode_owner_graph_for_family_parser,
+    enclosing_metadata_header_for_code, form_source_reference_name, inflate_raw_deflate,
+    information_register_periodicity_xml, information_register_uuid_is_zero,
+    information_register_write_mode_xml, is_defined_type_metadata_text, is_form_metadata_text,
     is_metadata_header_marker, is_offset_inside_metadata_object_code, is_template_metadata_text,
     is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_header_field_index,
     metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
@@ -30,7 +25,7 @@ use super::{
     nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
     nested_metadata_headers_from_text, nested_web_service_operation_headers_from_text,
     owned_form_uuid_values_matching, owner_graph, parallel, parse_1c_bool_field,
-    parse_1c_bool_flag, parse_1c_quoted_string, parse_1c_quoted_string_with_len, parse_1c_synonyms,
+    parse_1c_bool_flag, parse_1c_quoted_string, parse_1c_synonyms,
     parse_chart_direct_object_reference, parse_common_attribute_content,
     parse_common_attribute_declared_auto_use, parse_defined_type_properties_from_text,
     parse_design_time_reference, parse_document_journal_registered_documents,
@@ -42,13 +37,10 @@ use super::{
     parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
     parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
     preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
-    push_localized_property, push_metadata_header_child_object_xml, push_optional_text_element,
     register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
     scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
-    uuid_like_values, uuid_like_values_in_text_order,
+    uuid_like_values,
 };
-use ibcmd_schema::configuration_mobile::FUNCTIONALITIES as CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES;
-use ibcmd_schema::configuration_v85_projection as configuration_v85_defaults;
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[allow(dead_code)]
@@ -1509,76 +1501,6 @@ pub(super) fn build_help_reference_index(
     refs
 }
 
-pub(super) fn build_functional_option_reference_index_from_texts(
-    rows: &[MetadataTextRow],
-    object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
-    template_refs: &BTreeMap<String, TemplateSourceReference>,
-    subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
-) -> BTreeMap<String, String> {
-    let mut refs = object_refs.clone();
-    for (uuid, subsystem_ref) in subsystem_refs {
-        if let Some(reference) = subsystem_source_reference_name(subsystem_ref) {
-            refs.insert(uuid.clone(), reference);
-        }
-    }
-    let required_refs = functional_option_reference_uuids_from_texts(rows);
-    if required_refs.is_empty() {
-        return refs;
-    }
-    for row in rows {
-        let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
-            continue;
-        };
-        let mut seen = BTreeSet::new();
-        for (child, marker_start) in
-            nested_headers_with_offsets_matching_uuids(&row.text, &row.file_name, &required_refs)
-        {
-            if refs.contains_key(&child.uuid) || seen.contains(&child.uuid) {
-                continue;
-            }
-            if let Some(reference) = standalone_child_reference(
-                kind,
-                &header.name,
-                &header.uuid,
-                &row.text,
-                marker_start,
-                &child,
-                form_refs,
-                template_refs,
-            ) {
-                seen.insert(child.uuid.clone());
-                refs.insert(child.uuid, reference);
-            }
-        }
-    }
-    refs
-}
-
-pub(super) fn functional_option_reference_uuids_from_texts(
-    rows: &[MetadataTextRow],
-) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-    for row in rows {
-        if row.kind.as_deref() != Some("FunctionalOption") {
-            continue;
-        }
-        let Some(fields) = metadata_object_fields(&row.text) else {
-            continue;
-        };
-        if let Some(uuid) = fields
-            .get(2)
-            .and_then(|field| parse_non_zero_uuid(field.trim()))
-        {
-            refs.insert(uuid);
-        }
-        if let Some(content) = fields.get(3) {
-            refs.extend(uuid_like_values_in_text_order(content));
-        }
-    }
-    refs
-}
-
 pub(super) fn nested_headers_with_offsets_matching_uuids(
     text: &str,
     owner_uuid: &str,
@@ -2258,20 +2180,6 @@ pub(super) fn is_offset_inside_tabular_section_attribute_list(text: &str, offset
     )
 }
 
-pub(super) fn is_offset_inside_data_processor_legacy_attribute_list(
-    text: &str,
-    offset: usize,
-) -> bool {
-    const DATA_PROCESSOR_LEGACY_ATTRIBUTE_LIST_MARKER: &str =
-        "{ec6bb5e5-b7a8-4d75-bec9-658107a699cf,";
-    let Some(start) = text[..offset].rfind(DATA_PROCESSOR_LEGACY_ATTRIBUTE_LIST_MARKER) else {
-        return false;
-    };
-    scan_1c_braced_value(text, start)
-        .map(|end| offset < end)
-        .unwrap_or(false)
-}
-
 pub(super) fn template_source_reference_name(
     template_ref: &TemplateSourceReference,
 ) -> Option<String> {
@@ -2318,22 +2226,6 @@ pub(super) fn subsystem_source_reference_name(
         reference.push_str(&name);
     }
     Some(reference)
-}
-
-/// `ChildObjects` in a subsystem source document lists child object *names*,
-/// exactly like every other metadata family, rather than the qualified
-/// `Subsystem.Owner.Subsystem.Child` reference that cross-object properties
-/// use. Native 1C:УТ 11.5.27.75 writes the bare leaf name here.
-pub(super) fn subsystem_source_reference_child_name(
-    subsystem_ref: &SubsystemSourceReference,
-) -> Option<String> {
-    Some(
-        subsystem_ref
-            .relative_path
-            .file_stem()?
-            .to_str()?
-            .to_string(),
-    )
 }
 
 #[allow(dead_code)]
@@ -2777,58 +2669,6 @@ fn type_set_leaf_entry(
         .next()
 }
 
-/// Whether the declared leaves of a type list provably exclude the `String`
-/// type.
-///
-/// A leaf that names a type set is resolved through the index and its own
-/// leaves are read in its place; a name the index cannot answer, or a cycle,
-/// leaves the whole list undecided, and so does an empty list. Only a decided
-/// list answers `true`.
-pub(super) fn metadata_declared_leaves_exclude_string(
-    value_types: &[ConstantValueType],
-    type_set_leaves: &MetadataTypeSetLeafIndex,
-) -> bool {
-    fn walk(
-        value_types: &[ConstantValueType],
-        type_set_leaves: &MetadataTypeSetLeafIndex,
-        visiting: &mut BTreeSet<String>,
-    ) -> Option<bool> {
-        if value_types.is_empty() {
-            return None;
-        }
-        let mut excludes = true;
-        for value_type in value_types {
-            match value_type {
-                ConstantValueType::Boolean
-                | ConstantValueType::Number { .. }
-                | ConstantValueType::DateTime { .. }
-                | ConstantValueType::BinaryData { .. }
-                | ConstantValueType::Reference { .. } => {}
-                ConstantValueType::String { .. } => excludes = false,
-                // An unresolved form type can itself be string-like; without
-                // its definition this predicate has no safe answer. An
-                // extension names the types of the configuration it extends
-                // by id only, and the platform reads them as references there.
-                ConstantValueType::TypeId { .. } => {
-                    super::extension::active()?;
-                }
-                ConstantValueType::ReferenceTypeSet { reference } => {
-                    let leaves = type_set_leaves.get(reference)?;
-                    if !visiting.insert(reference.clone()) {
-                        return None;
-                    }
-                    let nested = walk(leaves, type_set_leaves, visiting);
-                    visiting.remove(reference);
-                    excludes &= nested?;
-                }
-            }
-        }
-        Some(excludes)
-    }
-
-    walk(value_types, type_set_leaves, &mut BTreeSet::new()).unwrap_or(false)
-}
-
 pub(super) fn information_register_value_owner_references(
     value_types: &[ConstantValueType],
     type_set_leaves: &MetadataTypeSetLeafIndex,
@@ -3167,11 +3007,6 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
                 .join(sanitize_source_path_segment(&template.name))
                 .with_extension("xml")
         };
-        let kind = if relative_path.starts_with("CommonTemplates") {
-            "CommonTemplate"
-        } else {
-            "Template"
-        };
         let body_id = format!("{}.0", template.uuid);
         let template_type = template_template_type_from_metadata(&template)
             .or_else(|| {
@@ -3185,7 +3020,6 @@ pub(super) fn build_template_source_reference_index_from_texts<'a>(
             template.uuid,
             TemplateSourceReference {
                 relative_path,
-                kind,
                 template_type,
                 orphaned,
             },
@@ -3448,158 +3282,12 @@ fn parse_configuration_reference_text_with_identity(text: &str) -> Option<(Strin
     Some((envelope.identity, header.name))
 }
 
-/// What 8.5 writes for the properties it adds to a configuration: read from
-/// the members an 8.5 `{76,...}` tuple appends, or the platform's defaults for
-/// a configuration still in the 8.3.27 `{68,...}` tuple.
-struct ConfigurationPropertiesV8_5_1 {
-    auxiliary_forms: Vec<Option<String>>,
-    interface_variant: &'static str,
-    theme: &'static str,
-    windows_open_variant: &'static str,
-    caption: Vec<(String, String)>,
-    short_caption: Vec<(String, String)>,
-    migration_mode: &'static str,
-}
-
-fn configuration_properties_8_5_1(
-    text: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<ConfigurationPropertiesV8_5_1> {
-    let tuple_8_5_1 = !text.contains("{68,") && !text.contains("{67,") && text.contains("{76,");
-    if !tuple_8_5_1 {
-        // 8.5.1.1150 ERP УХ, whose configuration is still in the 8.3.27
-        // tuple: every added form empty, the navigation-left main window, the
-        // automatic theme, data opened in dialogs, no captions, no 8.5
-        // interface migration.
-        return Some(ConfigurationPropertiesV8_5_1 {
-            auxiliary_forms: vec![None; configuration_v85_defaults::AUXILIARY_FORM_NAMES.len()],
-            interface_variant: configuration_v85_defaults::INTERFACE_VARIANT,
-            theme: configuration_v85_defaults::THEME,
-            windows_open_variant: configuration_v85_defaults::WINDOWS_OPEN_VARIANT,
-            caption: Vec::new(),
-            short_caption: Vec::new(),
-            migration_mode: configuration_v85_defaults::MIGRATION_MODE,
-        });
-    }
-    let start = text.find("{76,")?;
-    let fields = split_1c_braced_fields(text, start)?;
-    if fields.len() != 77 {
-        return None;
-    }
-    // Members 61, 63 and 66-68 carry the four enumerations; 62 is the 8.5
-    // code of `InterfaceCompatibilityMode`, paired with member 38 by the
-    // shared schema policy (Taxi 3/3, Version8_5EnableTaxi 3/6,
-    // TaxiEnableVersion8_2 2/2). Interface mode is decoded separately from
-    // the owner-validated stored tuple, before normalization loses member 62.
-    // Two combinations are on record, so only they are read; any other
-    // refuses rather than attributing codes to properties on a guess:
-    // - BSP 3.2.1.356 under 8.5.1.1150: tabs, the 8.5 interface migration;
-    // - the configuration 8.5.1.1529 saved from an XML 2.20 tree at
-    //   compatibility 8.3.27 (`home_page/one_column_v85/input.cf`): the tree
-    //   names none of these properties, so the platform stored the values it
-    //   gives a configuration without them, the ones it prints for a
-    //   `{68,...}` tuple (above). Which of 67 and 68 is which is not known.
-    let codes = [61, 63, 66, 67, 68].map(|index| fields[index].trim());
-    let (interface_variant, theme, windows_open_variant, migration_mode) = match codes {
-        ["0", "0", "0", "0", "0"] => ("NavigationLeft", "Auto", "OpenDataInTabs", "Use"),
-        ["0", "0", "0", "1", "1"] => ("NavigationLeft", "Auto", "OpenDataInDialogs", "DontUse"),
-        _ => return None,
-    };
-    let mut auxiliary_forms = Vec::with_capacity(8);
-    for field in &fields[69..77] {
-        let uuid = parse_uuid_field(field.trim())?;
-        if information_register_uuid_is_zero(&uuid) {
-            auxiliary_forms.push(None);
-        } else {
-            auxiliary_forms.push(Some(object_refs.get(&uuid)?.clone()));
-        }
-    }
-    Some(ConfigurationPropertiesV8_5_1 {
-        auxiliary_forms,
-        interface_variant,
-        theme,
-        windows_open_variant,
-        caption: parse_1c_synonyms(fields[64].trim()),
-        short_caption: parse_1c_synonyms(fields[65].trim()),
-        migration_mode,
-    })
-}
-
 /// The configuration row `text` is an extension's root: its header, the one
 /// under `header_uuid`, records an adoption.
 fn extension_root_row(text: &str, header_uuid: &str) -> bool {
     ibcmd_dump_readers::extension::adoption::header_of(text, header_uuid)
         .and_then(ibcmd_dump_readers::extension::adoption::parse)
         .is_some_and(|adoption| adoption.adopted)
-}
-
-/// Inserts the 8.5 properties after the elements they follow in 2.21. A
-/// neighbour the record did not let the writer spell (a partial record) takes
-/// its 8.5 followers with it; a complete configuration record writes all five.
-fn insert_configuration_properties_8_5_1_xml(
-    xml: &mut String,
-    properties: &ConfigurationPropertiesV8_5_1,
-) -> Option<()> {
-    fn after_element(xml: &str, name: &str) -> Option<usize> {
-        let empty = format!("\t\t\t<{name}/>\r\n");
-        if let Some(at) = xml.find(&empty) {
-            return Some(at + empty.len());
-        }
-        let close = format!("</{name}>\r\n");
-        let open = xml.find(&format!("\t\t\t<{name}>"))?;
-        Some(xml[open..].find(&close)? + open + close.len())
-    }
-    let mut inserts = Vec::new();
-    let mut forms = String::new();
-    for (name, value) in configuration_v85_defaults::AUXILIARY_FORM_NAMES
-        .iter()
-        .zip(&properties.auxiliary_forms)
-    {
-        push_optional_text_element(&mut forms, "\t\t\t", name, value.as_deref());
-    }
-    let mut captions = String::new();
-    push_localized_property(&mut captions, "\t\t\t", "Caption", &properties.caption);
-    push_localized_property(
-        &mut captions,
-        "\t\t\t",
-        "ShortCaption",
-        &properties.short_caption,
-    );
-    let candidates = [
-        ("DefaultCollaborationSystemUsersChoiceForm", forms),
-        (
-            "AllowedIncomingShareRequestTypes",
-            format!(
-                "\t\t\t<MainClientApplicationWindowInterfaceVariant>{}</MainClientApplicationWindowInterfaceVariant>\r\n\t\t\t<ClientApplicationTheme>{}</ClientApplicationTheme>\r\n",
-                properties.interface_variant, properties.theme
-            ),
-        ),
-        (
-            "MainClientApplicationWindowMode",
-            format!(
-                "\t\t\t<ClientApplicationWindowsOpenVariant>{}</ClientApplicationWindowsOpenVariant>\r\n",
-                properties.windows_open_variant
-            ),
-        ),
-        ("DefaultInterface", captions),
-        (
-            "InterfaceCompatibilityMode",
-            format!(
-                "\t\t\t<Version85InterfaceMigrationMode>{}</Version85InterfaceMigrationMode>\r\n",
-                properties.migration_mode
-            ),
-        ),
-    ];
-    for (anchor, text) in candidates {
-        if let Some(at) = after_element(xml, anchor) {
-            inserts.push((at, text));
-        }
-    }
-    inserts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (at, text) in inserts {
-        xml.insert_str(at, &text);
-    }
-    Some(())
 }
 
 /// The parts of a configuration extension's root row that the extension export
@@ -3641,203 +3329,6 @@ pub(super) fn extension_root_parts(
         contained_objects: layout.contained_objects,
         child_objects,
     })
-}
-
-pub(super) fn extract_configuration_source_xml(
-    text: &str,
-    uuid: &str,
-    object_refs: &BTreeMap<String, String>,
-    source_version: InfobaseConfigSourceVersion,
-) -> Option<String> {
-    if !text.trim_start().starts_with("{2,") {
-        return None;
-    }
-    if let Some(extension) = super::extension::active() {
-        // A configuration extension prints its root object its own way.
-        return super::extension::root::extension_root_xml(
-            &extension,
-            text,
-            uuid,
-            object_refs,
-            source_version,
-        );
-    }
-    let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "2" {
-        return None;
-    }
-    let uuid_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
-    if uuid_fields.first()?.trim() != uuid {
-        return None;
-    }
-    // Capture both coordinates from the SAME owner before normalization.
-    // Shared mode vocabulary does not prove the whole V76 root representable
-    // in XML 2.20: keep canonical profile admission and refuse partial output.
-    let interface = configuration_v76_interface_mode(text, uuid).ok()?;
-    if interface.is_some() && source_version != InfobaseConfigSourceVersion::V2_21 {
-        return None;
-    }
-    let header_uuid = parse_configuration_header_uuid(text)?;
-    let mut header = parse_metadata_header_from_text(text, &header_uuid)?;
-    header.uuid = uuid.to_string();
-    let mut properties =
-        parse_configuration_properties_from_text(text, object_refs, source_version)
-            .unwrap_or_default();
-    properties.use_purposes = parse_configuration_use_purposes(text, uuid).unwrap_or_default();
-    let evidenced_property_fields = configuration_root_property_fields(text, uuid);
-    if let Some(property_fields) = evidenced_property_fields.as_deref() {
-        match super::configuration_properties_evidence::parse_configuration_properties_evidenced_default_block_on(
-            property_fields,
-            interface,
-        ) {
-            Ok(fields) => properties.configuration_properties_evidenced_default_block = Some(fields),
-            Err(
-                super::configuration_properties_evidence::ConfigurationPropertiesEvidenceError::UnexpectedTupleArity { .. }
-                | super::configuration_properties_evidence::ConfigurationPropertiesEvidenceError::UnexpectedFieldShape { .. }
-                | super::configuration_properties_evidence::ConfigurationPropertiesEvidenceError::UnexpectedFieldClass { .. },
-            ) => {
-                // This tuple doesn't have the shape the proven field indices
-                // were established against at all (e.g. a synthetic/SQL-sourced
-                // text a non-CF caller constructed) -- never proven to be the
-                // evidenced family, so fall back to today's existing per-field
-                // behavior rather than fail closed on a coordinate we have no
-                // evidence about either way.
-            }
-            Err(
-                super::configuration_properties_evidence::ConfigurationPropertiesEvidenceError::UnrecognizedDigit { .. }
-                | super::configuration_properties_evidence::ConfigurationPropertiesEvidenceError::UnprovenFieldMismatch { .. },
-            ) => {
-                // The tuple DOES have the evidenced family's shape, but a
-                // field we cannot yet decode diverges from the proven
-                // all-default reference -- fail closed (no XML for this
-                // Configuration object at all) rather than silently repeat
-                // the incomplete-but-quiet omission of ~30 Properties fields.
-                return None;
-            }
-        }
-    }
-    if configuration_root_property_fields(text, uuid).is_some() {
-        properties.default_roles =
-            parse_configuration_default_roles_from_root(text, uuid, object_refs)
-                .unwrap_or_default();
-        properties.brief_information.clear();
-        properties.detailed_information.clear();
-        properties.copyright.clear();
-        properties.vendor_information_address.clear();
-        properties.configuration_information_address.clear();
-        properties.localized_properties =
-            parse_configuration_localized_properties_from_root(text, uuid);
-    }
-    let (functionalities, permission_messages) =
-        parse_configuration_used_mobile_application_functionalities(
-            text,
-            uuid,
-            source_version.as_str(),
-        )
-        .unwrap_or_default();
-    properties.used_mobile_application_functionalities = functionalities;
-    properties.used_mobile_application_permission_messages = permission_messages;
-    if properties
-        .configuration_properties_evidenced_default_block
-        .is_some()
-    {
-        // The same gate the writer uses for this span. Inside it, fail closed
-        // on a list this reader cannot decode rather than print the evidenced
-        // empty element over a record that declares members.
-        properties.allowed_incoming_share_request_types =
-            parse_configuration_allowed_incoming_share_request_types(text, uuid)?;
-        properties.content = parse_configuration_content_from_root(text, uuid, object_refs)?;
-        // A complete Properties projection distinguishes an empty list from
-        // an undecodable one; the legacy partial route above stays unchanged.
-        properties.use_purposes = parse_configuration_use_purposes(text, uuid)?;
-        let fields = evidenced_property_fields.as_deref()?;
-        if properties.default_language.is_none() {
-            let stored = fields.get(10)?.trim();
-            let language = parse_uuid_field(stored)?;
-            if !information_register_uuid_is_zero(&language) {
-                return None;
-            }
-        }
-    }
-    if let Some(property_fields) = evidenced_property_fields.as_deref() {
-        // A default style naming no style of the container cannot be spelled.
-        let stored_style = property_fields.get(9).map(|field| field.trim());
-        if properties.default_style.is_none()
-            && stored_style.and_then(parse_non_zero_uuid).is_some()
-        {
-            return None;
-        }
-        let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-        for (slot, target) in [
-            (
-                policy.default_report_form_tuple_field(),
-                &mut properties.default_report_form,
-            ),
-            (
-                policy.default_report_variant_form_tuple_field(),
-                &mut properties.default_report_variant_form,
-            ),
-            (
-                policy.default_report_settings_form_tuple_field(),
-                &mut properties.default_report_settings_form,
-            ),
-            (
-                policy.default_search_form_tuple_field(),
-                &mut properties.default_search_form,
-            ),
-        ] {
-            *target = parse_configuration_root_reference_slot(
-                property_fields,
-                slot,
-                object_refs,
-                "CommonForm.",
-            );
-            // A slot naming no common form of the container cannot be
-            // spelled; printing it empty would say the configuration has
-            // none. Fail closed, and the export report names the file.
-            let stored = property_fields.get(slot).map(|field| field.trim());
-            if target.is_none() && stored.and_then(parse_non_zero_uuid).is_some() {
-                return None;
-            }
-        }
-    }
-    let root_layout = parse_configuration_root_layout(text, uuid);
-    let child_objects = if root_layout.is_none() {
-        parse_configuration_child_objects(text, uuid, &header_uuid)
-    } else {
-        Default::default()
-    };
-    let mut xml = format_configuration_source_xml(&header, &properties, source_version);
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
-        match configuration_properties_8_5_1(text, object_refs) {
-            Some(properties_8_5_1) => {
-                insert_configuration_properties_8_5_1_xml(&mut xml, &properties_8_5_1)?
-            }
-            // An extension's root properties are rewritten whole by the
-            // extension writer (`crate::extension::root`), which spells the
-            // members 8.5 adds to an extension; only this file's frame counts.
-            None if extension_root_row(text, &header_uuid) => {}
-            None => return None,
-        }
-    }
-    if let Some(root_layout) = &root_layout {
-        insert_configuration_internal_info_xml(&mut xml, &root_layout.contained_objects).ok()?;
-        // An unresolved family is not an empty inventory: refuse the root
-        // instead of publishing Properties alone and dropping all children.
-        let child_objects = resolve_configuration_root_child_objects(root_layout, object_refs)?;
-        insert_configuration_root_child_objects_xml(&mut xml, &child_objects);
-    } else if !child_objects.is_empty() {
-        let mut child_xml = String::new();
-        for child_object in &child_objects {
-            push_metadata_header_child_object_xml(
-                &mut child_xml,
-                child_object.tag,
-                &child_object.header,
-            );
-        }
-        insert_metadata_child_objects_xml(&mut xml, "Configuration", &child_xml);
-    }
-    Some(xml)
 }
 
 pub(super) fn parse_configuration_properties_from_text(
@@ -4054,128 +3545,6 @@ pub(super) fn parse_configuration_default_roles(
         .collect()
 }
 
-fn parse_configuration_design_time_refs_from_root(
-    text: &str,
-    uuid: &str,
-    tuple_field: usize,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<Vec<String>> {
-    let fields = configuration_root_property_fields(text, uuid)?;
-    let raw_fields = split_1c_braced_fields(fields.get(tuple_field)?.trim(), 0)?;
-    if raw_fields.first()?.trim() != "0" {
-        return None;
-    }
-    let count = raw_fields.get(1)?.trim().parse::<usize>().ok()?;
-    if raw_fields.len() != count.checked_add(2)? {
-        return None;
-    }
-
-    let mut seen_uuids = BTreeSet::new();
-    let mut seen_references = BTreeSet::new();
-    let mut references = Vec::with_capacity(count);
-    for raw_ref in raw_fields.iter().skip(2) {
-        let ref_fields = split_1c_braced_fields(raw_ref.trim(), 0)?;
-        if ref_fields.len() != 3
-            || parse_1c_quoted_string(ref_fields.first()?.trim()).as_deref() != Some("#")
-            || ref_fields.get(1)?.trim() != METADATA_OBJECT_REF_TYPE_UUID
-        {
-            return None;
-        }
-        let target_fields = split_1c_braced_fields(ref_fields.get(2)?.trim(), 0)?;
-        if target_fields.len() != 2 || target_fields.first()?.trim() != "1" {
-            return None;
-        }
-        let target_uuid = parse_non_zero_uuid(target_fields.get(1)?.trim())?;
-        if !seen_uuids.insert(target_uuid.clone()) {
-            return None;
-        }
-        let reference = object_refs.get(&target_uuid)?;
-        if reference.is_empty() || !seen_references.insert(reference.clone()) {
-            return None;
-        }
-        references.push(reference.clone());
-    }
-    Some(references)
-}
-
-pub(super) fn parse_configuration_default_roles_from_root(
-    text: &str,
-    uuid: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<Vec<String>> {
-    let references = parse_configuration_design_time_refs_from_root(text, uuid, 39, object_refs)?;
-    for reference in &references {
-        let (kind, name) = reference.split_once('.')?;
-        if kind != "Role" || name.is_empty() || name.contains('.') {
-            return None;
-        }
-    }
-    Some(references)
-}
-
-pub(super) fn parse_configuration_content_from_root(
-    text: &str,
-    uuid: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<Vec<String>> {
-    let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-    parse_configuration_design_time_refs_from_root(
-        text,
-        uuid,
-        policy.content_tuple_field(),
-        object_refs,
-    )
-}
-
-pub(super) fn parse_configuration_localized_properties_from_root(
-    text: &str,
-    uuid: &str,
-) -> Option<ConfigurationLocalizedProperties> {
-    let fields = configuration_root_property_fields(text, uuid)?;
-    Some(ConfigurationLocalizedProperties {
-        // WMS5's `МодульWebОбмена_ERP25.cf` proves the pairing: field 4
-        // carries the longer, multi-line "for these configurations: - ..."
-        // text, and native `Configuration.xml` renders that one under
-        // `<DetailedInformation>`, not `<BriefInformation>` -- the two were
-        // swapped here (field 5 is the short one-line text, matching
-        // `<BriefInformation>`'s native content byte for byte).
-        detailed_information: parse_configuration_localized_property_field(fields.get(4)?)?,
-        brief_information: parse_configuration_localized_property_field(fields.get(5)?)?,
-        copyright: parse_configuration_localized_property_field(fields.get(6)?)?,
-        vendor_information_address: parse_configuration_localized_property_field(fields.get(7)?)?,
-        configuration_information_address: parse_configuration_localized_property_field(
-            fields.get(8)?,
-        )?,
-    })
-}
-
-fn parse_configuration_localized_property_field(field: &str) -> Option<Vec<(String, String)>> {
-    let raw_fields = split_1c_braced_fields(field.trim(), 0)?;
-    let count = raw_fields.first()?.trim().parse::<usize>().ok()?;
-    let expected_len = count.checked_mul(2)?.checked_add(1)?;
-    if raw_fields.len() != expected_len {
-        return None;
-    }
-
-    let mut seen_languages = BTreeSet::new();
-    let mut values = Vec::with_capacity(count);
-    for pair in raw_fields[1..].chunks_exact(2) {
-        let language = parse_exact_1c_quoted_string(pair.first()?.trim())?;
-        if !seen_languages.insert(language.clone()) {
-            return None;
-        }
-        let content = parse_exact_1c_quoted_string(pair.get(1)?.trim())?;
-        values.push((language, content));
-    }
-    Some(values)
-}
-
-fn parse_exact_1c_quoted_string(field: &str) -> Option<String> {
-    let field = field.trim();
-    let (value, consumed) = parse_1c_quoted_string_with_len(field)?;
-    (consumed == field.len()).then_some(value)
-}
-
 /// The Configuration root's own `<Properties>` tuple, normalized to the
 /// canonical `{68,...}` (61-field) shape `parse_configuration_properties_from_text`
 /// addresses by fixed index, plus whether the record was genuinely that
@@ -4316,306 +3685,6 @@ fn configuration_root_tuple_in_envelope(text: &str) -> Option<Vec<&str>> {
     split_1c_braced_fields(payload_fields.get(1)?.trim(), 0)
 }
 
-const CONFIGURATION_USE_PURPOSE_TYPE_UUID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
-
-pub(super) fn parse_configuration_use_purposes(
-    text: &str,
-    uuid: &str,
-) -> Option<Vec<&'static str>> {
-    let fields = configuration_root_property_fields(text, uuid)?;
-    let raw_fields = split_1c_braced_fields(fields.get(33)?.trim(), 0)?;
-    let count_token = raw_fields.first()?.trim();
-    let count = count_token.parse::<usize>().ok()?;
-    // Declared collection counts use canonical unsigned decimal spelling.
-    if count_token != count.to_string() {
-        return None;
-    }
-    if count == 0 {
-        // Only the validated native Properties owner admits the compiler's
-        // empty collection, never a partial SQL tuple or a nested decoy.
-        let layout = parse_configuration_root_layout(text, uuid)?;
-        return (raw_fields.len() == 1
-            && layout.contained_objects.first().is_some_and(|owner| {
-                owner.class_id.eq_ignore_ascii_case(
-                    ibcmd_metadata_model::metadata_model::root::MODULE_GROUP_CLASS_ID,
-                )
-            }))
-        .then(Vec::new);
-    }
-    if raw_fields.len() != 2 || raw_fields.first()?.trim() != "1" {
-        return None;
-    }
-    let purpose_fields = split_1c_braced_fields(raw_fields.get(1)?.trim(), 0)?;
-    if purpose_fields.len() != 3
-        || parse_1c_quoted_string(purpose_fields.first()?.trim()).as_deref() != Some("#")
-        || purpose_fields.get(1)?.trim() != CONFIGURATION_USE_PURPOSE_TYPE_UUID
-        || purpose_fields.get(2)?.trim() != "1"
-    {
-        return None;
-    }
-    Some(vec!["PlatformApplication"])
-}
-
-/// The OS permissions a `<app:permissionMessage>` can explain.
-///
-/// A separate vocabulary from the functionality table above -- the same name
-/// carries a different id in each (`Camera` is functionality 18 and
-/// permission 12) -- so nothing here is inferred from that one. These seven
-/// are read straight off Документооборот КОРП 3.0.21.3, the only
-/// configuration on the stand whose block carries messages at all: its
-/// record's seven ids line up one-to-one, in order, with the seven
-/// `<app:permission>` names its native `Configuration.xml` prints. Any other
-/// id fails closed.
-use ibcmd_schema::configuration_mobile::PERMISSIONS as CONFIGURATION_MOBILE_APPLICATION_PERMISSIONS;
-
-fn configuration_mobile_application_permission_name(id: u32) -> Option<&'static str> {
-    CONFIGURATION_MOBILE_APPLICATION_PERMISSIONS
-        .iter()
-        .find_map(|(candidate, name)| (*candidate == id).then_some(*name))
-}
-
-pub(super) fn parse_configuration_used_mobile_application_functionalities(
-    text: &str,
-    uuid: &str,
-    source_version: &str,
-) -> Option<(
-    Vec<ConfigurationMobileApplicationFunctionality>,
-    Vec<ConfigurationMobileApplicationPermissionMessage>,
-)> {
-    let fields = configuration_root_property_fields(text, uuid)?;
-    let raw_fields = split_1c_braced_fields(fields.get(53)?.trim(), 0)?;
-    let table_version = raw_fields.first()?.trim();
-    // Version `0` is the table of the oldest roots (ISL 2.8, `{63,...}`), the
-    // same pair run as version `1`.
-    if !matches!(table_version, "0" | "1" | "2") {
-        return None;
-    }
-    let count = raw_fields.get(1)?.trim().parse::<usize>().ok()?;
-    // The pair table is followed by one scalar, and that scalar can in turn
-    // be followed by a counted list of permission messages -- Документооборот
-    // КОРП 3.0.21.3 writes seven, every other configuration on the stand
-    // writes the scalar `0` and stops. Demanding the table end right after
-    // the scalar dropped the whole block for the one that does not.
-    let tail = raw_fields.get(count.checked_add(2)?..)?;
-    let trailing_field = *tail.first()?;
-    let permission_messages = if tail.len() == 1 {
-        Vec::new()
-    } else {
-        parse_configuration_mobile_application_permission_messages(tail)?
-    };
-    // An older table may skip ids: ERP WE 2.5 declares 29 pairs, ids `0..=27`
-    // and then `33`, and the platform prints every functionality of the full
-    // table, the ones the record does not carry as unused.
-    if matches!(table_version, "0" | "1")
-        && matches!(source_version, "2.20" | "2.21")
-        && tail.len() == 1
-        && trailing_field.trim() == "0"
-    {
-        let mut flags = BTreeMap::new();
-        for field in raw_fields.iter().skip(2).take(count) {
-            let pair = split_1c_braced_fields(field.trim(), 0)?;
-            if pair.len() != 2 {
-                return None;
-            }
-            let id = pair.first()?.trim().parse::<u32>().ok()?;
-            let flag = parse_1c_bool_flag(pair.get(1)?.trim())?;
-            if flags.insert(id, flag).is_some() {
-                return None;
-            }
-        }
-        let sequential = flags.keys().copied().eq(0..count as u32);
-        if !sequential {
-            if flags.keys().any(|id| {
-                !CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES
-                    .iter()
-                    .any(|(known, _)| known == id)
-            }) {
-                return None;
-            }
-            let functionalities = CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES
-                .iter()
-                .map(|(id, name)| ConfigurationMobileApplicationFunctionality {
-                    name,
-                    use_functionality: flags.get(id).copied().unwrap_or(false),
-                })
-                .collect();
-            return Some((functionalities, permission_messages));
-        }
-    }
-    let mut functionalities = Vec::with_capacity(38);
-    for ((expected_id, name), field) in CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES
-        .iter()
-        .take(count)
-        .zip(raw_fields.iter().skip(2).take(count))
-    {
-        let pair = split_1c_braced_fields(field.trim(), 0)?;
-        if pair.len() != 2 || pair.first()?.trim().parse::<u32>().ok()? != *expected_id {
-            return None;
-        }
-        functionalities.push(ConfigurationMobileApplicationFunctionality {
-            name,
-            use_functionality: parse_1c_bool_flag(pair.get(1)?.trim())?,
-        });
-    }
-
-    // The record's own declared count decides how the table's last entry is
-    // spelled; the dialect only decides whether that entry is printed. A
-    // record that spells all `full` entries as pairs is complete as it
-    // stands, and the shorter one carries its last entry in the trailing
-    // scalar instead.
-    //
-    // The `2.20`+`full` arm is the one this table was missing: every
-    // 8.3.27.2214 configuration retained here -- all nine bundled evidence
-    // corpora and «1С:Управление торговлей 11.5.27.75» -- declares 38, spells
-    // the 38 ids of the table above in order, and its flags decode to that
-    // configuration's own `<UsedMobileApplicationFunctionalities>` block
-    // value for value; every one of them is exported at `2.20`, where the old
-    // table demanded 37 and so dropped the block outright.
-    let full = CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES.len();
-    match (source_version, count) {
-        // The 2.17 dialect prints no `TextToSpeech` at all, so the shorter
-        // record's trailing scalar is read for its shape and dropped. No
-        // corpus shows how a full-length record maps onto that dialect.
-        ("2.17", n) if n + 1 == full => {
-            parse_1c_bool_flag(trailing_field.trim())?;
-        }
-        // Both current XML editions print TextToSpeech. Its stored flag is
-        // the shorter record's tail, independently of the reading edition.
-        (dialect, n)
-            if n + 1 == full
-                && ibcmd_schema::configuration_mobile::source_functionalities(Some(dialect))
-                    .is_some_and(|roster| roster.len() == full) =>
-        {
-            functionalities.push(ConfigurationMobileApplicationFunctionality {
-                name: CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES[full - 1].1,
-                use_functionality: parse_1c_bool_flag(trailing_field.trim())?,
-            })
-        }
-        ("2.20" | "2.21", n) if n == full => {}
-        // The version-1 table of an older root stops earlier and ends in a
-        // `0` (Src/1Cv8.cf, `{66,…}`: 33 pairs); the platform prints the
-        // functionalities it lacks as unused -- the same Configuration.xml as
-        // the same configuration saved by 8.5 with all 38 pairs.
-        ("2.20" | "2.21", n)
-            if matches!(table_version, "0" | "1")
-                && n + 1 < full
-                && tail.len() == 1
-                && trailing_field.trim() == "0" =>
-        {
-            functionalities.extend(
-                CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES[n..]
-                    .iter()
-                    .map(|(_, name)| ConfigurationMobileApplicationFunctionality {
-                        name,
-                        use_functionality: false,
-                    }),
-            );
-        }
-        _ => return None,
-    }
-    // The shorter record spends its trailing scalar on the last
-    // functionality's flag, so it has nowhere left to declare messages. Only
-    // the full-length shape is observed carrying them.
-    if !permission_messages.is_empty() && count != full {
-        return None;
-    }
-    Some((functionalities, permission_messages))
-}
-
-/// Platform serialization id of `app:AllowedIncomingShareRequestType`, the
-/// only member type the list holds. It is a platform type id, not an identity
-/// of any object of the information base being decoded.
-const CONFIGURATION_ALLOWED_INCOMING_SHARE_REQUEST_TYPE_UUID: &str =
-    "f251d17e-94e0-4f9b-974e-d642cf9cb6e4";
-
-/// `<AllowedIncomingShareRequestTypes>`, read from the tuple field the schema
-/// policy names: a declared count followed by that many typed members, each
-/// `{"#",<type uuid>,{0,<mime>,<uti>,<ext>,<processing variant>,<is custom>}}`.
-///
-/// Evidence, «1С:ERP. Управление холдингом 3.2.12.6» -- the one configuration
-/// of the stand whose element is not self-closed: the field declares 4 members
-/// spelling, in order, `ext="txt"`, `uti="public.plain-text"`,
-/// `mime="application/txt"` and `mime="text/plain"`, which is exactly the
-/// order and content of the four `<v8:Value>` elements the platform writes.
-/// The other seven configurations hold the empty list `{0}` and print
-/// `<AllowedIncomingShareRequestTypes/>`.
-///
-/// The member payload's leading `0` is a shape discriminator; no corpus shows
-/// another value, so anything else fails closed rather than being read as if
-/// it meant the same layout.
-pub(super) fn parse_configuration_allowed_incoming_share_request_types(
-    text: &str,
-    uuid: &str,
-) -> Option<Vec<ConfigurationAllowedIncomingShareRequestType>> {
-    let fields = configuration_root_property_fields(text, uuid)?;
-    let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-    let raw = fields
-        .get(policy.allowed_incoming_share_request_types_tuple_field())?
-        .trim();
-    let members = split_1c_braced_fields(raw, 0)?;
-    let count = members.first()?.trim().parse::<usize>().ok()?;
-    if members.len() != count.checked_add(1)? {
-        return None;
-    }
-    let mut types = Vec::with_capacity(count);
-    for member in members.iter().skip(1) {
-        let typed = split_1c_braced_fields(member.trim(), 0)?;
-        if typed.len() != 3
-            || typed.first()?.trim() != r##""#""##
-            || !typed
-                .get(1)?
-                .trim()
-                .eq_ignore_ascii_case(CONFIGURATION_ALLOWED_INCOMING_SHARE_REQUEST_TYPE_UUID)
-        {
-            return None;
-        }
-        let payload = split_1c_braced_fields(typed.get(2)?.trim(), 0)?;
-        if payload.len() != 6 || payload.first()?.trim() != "0" {
-            return None;
-        }
-        let processing_variant = payload.get(4)?.trim();
-        if !information_register_decimal_is_valid(processing_variant) {
-            return None;
-        }
-        types.push(ConfigurationAllowedIncomingShareRequestType {
-            mime: parse_1c_quoted_string(payload.get(1)?.trim())?,
-            uti: parse_1c_quoted_string(payload.get(2)?.trim())?,
-            ext: parse_1c_quoted_string(payload.get(3)?.trim())?,
-            processing_variant: processing_variant.to_string(),
-            is_custom: parse_1c_bool_field(Some(payload.get(5)?))?,
-        });
-    }
-    Some(types)
-}
-
-/// `<count>, {<permission id>, <localized description>} …`, the tail of a
-/// full-length mobile-functionalities table.
-fn parse_configuration_mobile_application_permission_messages(
-    tail: &[&str],
-) -> Option<Vec<ConfigurationMobileApplicationPermissionMessage>> {
-    let count = tail.first()?.trim().parse::<usize>().ok()?;
-    if tail.len() != count.checked_add(1)? {
-        return None;
-    }
-    let mut messages = Vec::with_capacity(count);
-    let mut seen = BTreeSet::new();
-    for field in tail.iter().skip(1) {
-        let entry = split_1c_braced_fields(field.trim(), 0)?;
-        if entry.len() != 2 {
-            return None;
-        }
-        let id = entry.first()?.trim().parse::<u32>().ok()?;
-        if !seen.insert(id) {
-            return None;
-        }
-        messages.push(ConfigurationMobileApplicationPermissionMessage {
-            permission: configuration_mobile_application_permission_name(id)?,
-            description: parse_1c_synonyms(entry.get(1)?.trim()),
-        });
-    }
-    Some(messages)
-}
-
 fn configuration_root_stored_property_fields<'a>(
     text: &'a str,
     uuid: &str,
@@ -4696,23 +3765,6 @@ pub(super) fn configuration_v76_interface_mode(
     ibcmd_schema::configuration_root::V76InterfaceCompatibility::from_stored_codes(first, second)
         .map(Some)
         .ok_or("unknown_v76_interface_pair")
-}
-
-fn configuration_root_property_fields<'a>(text: &'a str, uuid: &str) -> Option<Vec<&'a str>> {
-    let fields = configuration_root_stored_property_fields(text, uuid)?;
-    // Normalize the older and the 8.5 shapes to the canonical `{68,...}` one
-    // (see `normalize_short_configuration_root_property_fields` for the
-    // evidence) so `parse_configuration_properties_evidenced_default_block`'s
-    // exact-arity check against the 61-field evidenced reference sees this
-    // corpus's real shape instead of always refusing it as
-    // `UnexpectedTupleArity`.
-    // A genuine 68 tuple is still required to end in `1`, as before.
-    let genuine_68 = fields.first()?.trim() == "68";
-    let normalized = normalize_short_configuration_root_property_fields(fields)?;
-    (normalized.len() == 61
-        && normalized.first()?.trim() == "68"
-        && (!genuine_68 || normalized.get(60)?.trim() == "1"))
-        .then_some(normalized)
 }
 
 fn is_configuration_root_property_header(field: &str, object_id: &str) -> bool {
@@ -5373,7 +4425,6 @@ pub(super) fn form_compatibility_from_texts(
 }
 
 struct ConfigurationChildObject {
-    tag: &'static str,
     header: MetadataHeader,
 }
 
@@ -5389,7 +4440,7 @@ fn parse_configuration_child_objects(
                 return None;
             }
             configuration_child_object_tag(text, marker_start, &header.uuid)
-                .map(|tag| ConfigurationChildObject { tag, header })
+                .map(|_| ConfigurationChildObject { header })
         })
         .collect()
 }
@@ -5513,16 +4564,15 @@ mod mobile_short_table_tests {
     use super::*;
     use ibcmd_metadata_model::metadata_model::{
         DescriptorContext,
-        brace::{Brace, parse_row, serialize},
+        brace::{Brace, parse_row, serialize_row},
         compile_descriptor,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::Compat,
     };
 
     const ROOT_UUID: &str = "10000000-0000-4000-8000-000000000435";
 
-    fn compiled_root(enabled: &[u32]) -> Brace {
-        // Same complete cleanroom section envelope as the public package
-        // tests. The actual production compiler, not a hand-written tuple,
-        // selects compatibility 8.3.24's V67/37-pair physical representation.
+    fn compiled_root(enabled: &[u32]) -> (Brace, DescriptorContext) {
         let info = [
             "9cd510cd-abfc-11d4-9434-004095e12fc7",
             "9fcd25a0-4822-11d4-9414-008048da11f9",
@@ -5534,9 +4584,15 @@ mod mobile_short_table_tests {
         ].iter().enumerate().map(|(index, class)| format!(
             "<xr:ContainedObject><xr:ClassId>{class}</xr:ClassId><xr:ObjectId>20000000-0000-4000-8000-{:012}</xr:ObjectId></xr:ContainedObject>", index+1
         )).collect::<String>();
-        let flags = CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES.iter().map(|(id,name)| format!(
-            "<app:functionality><app:functionality>{name}</app:functionality><app:use>{}</app:use></app:functionality>", enabled.contains(id)
-        )).collect::<String>();
+        let flags = ibcmd_schema::configuration_mobile::FUNCTIONALITIES
+            .iter()
+            .map(|(id, name)| {
+                format!(
+                    "<app:functionality><app:functionality>{name}</app:functionality><app:use>{}</app:use></app:functionality>",
+                    enabled.contains(id)
+                )
+            })
+            .collect::<String>();
         let source = format!(
             "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" version=\"2.20\"><Configuration uuid=\"{ROOT_UUID}\"><InternalInfo>{info}</InternalInfo><Properties><Name>OwnShortMobile</Name><Synonym/><Comment/><DefaultRunMode>ManagedApplication</DefaultRunMode><ScriptVariant>Russian</ScriptVariant><CompatibilityMode>Version8_3_24</CompatibilityMode><UsedMobileApplicationFunctionalities>{flags}</UsedMobileApplicationFunctionalities></Properties><ChildObjects/></Configuration></MetaDataObject>"
         );
@@ -5547,8 +4603,11 @@ mod mobile_short_table_tests {
             std::sync::Arc::new(source.as_bytes().to_vec()),
         )];
         let context = DescriptorContext::with_files(root, "2.20", &files).unwrap();
-        parse_row(&compile_descriptor("Configuration", &path, source.as_bytes(), &context).unwrap())
-            .unwrap()
+        let row = parse_row(
+            &compile_descriptor("Configuration", &path, source.as_bytes(), &context).unwrap(),
+        )
+        .unwrap();
+        (row, context)
     }
 
     fn table(row: &mut Brace) -> &mut Vec<Brace> {
@@ -5561,14 +4620,26 @@ mod mobile_short_table_tests {
             .unwrap()
     }
 
+    fn export_root(row: &Brace, context: &DescriptorContext, dialect: &str) -> Result<String> {
+        export_descriptor(
+            "Configuration",
+            &serialize_row(row),
+            &ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: dialect.to_owned(),
+                compat: Compat(8, 3, 24),
+            },
+        )
+    }
+
     #[test]
     fn compiled_short_mobile_root_keeps_tail_flag_and_full_roster_both_xml_editions() {
-        let all = CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES
+        let all = ibcmd_schema::configuration_mobile::FUNCTIONALITIES
             .iter()
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         for enabled in [vec![], vec![1, 18, 35, 41], all] {
-            let mut row = compiled_root(&enabled);
+            let (mut row, context) = compiled_root(&enabled);
             let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
             assert_eq!(tuple[0].as_atom(), Some("67"));
             assert_eq!(tuple.len(), 60);
@@ -5580,51 +4651,23 @@ mod mobile_short_table_tests {
                 own[39].as_atom(),
                 Some(if enabled.contains(&41) { "1" } else { "0" })
             );
-            let text = serialize(&row);
-            for (dialect, version) in [
-                ("2.20", InfobaseConfigSourceVersion::V2_20),
-                ("2.21", InfobaseConfigSourceVersion::V2_21),
-            ] {
-                let (actual, messages) =
-                    parse_configuration_used_mobile_application_functionalities(
-                        &text, ROOT_UUID, dialect,
-                    )
-                    .unwrap();
-                assert!(messages.is_empty());
-                let expected = CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES
-                    .iter()
-                    .map(|(id, name)| (*name, enabled.contains(id)))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual
-                        .iter()
-                        .map(|item| (item.name, item.use_functionality))
-                        .collect::<Vec<_>>(),
-                    expected
-                );
-                let xml =
-                    extract_configuration_source_xml(&text, ROOT_UUID, &BTreeMap::new(), version)
-                        .unwrap();
+            let expected: Vec<u32> = enabled.clone();
+            for dialect in ["2.20", "2.21"] {
+                let xml = export_root(&row, &context, dialect).unwrap();
                 let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes()).unwrap();
                 assert_eq!(
                     ibcmd_xml::metadata::parse_configuration_mobile_functionalities(&document)
                         .unwrap(),
-                    Some(enabled.clone())
+                    Some(expected.clone())
                 );
                 assert_eq!(xml.matches("<app:functionality>").count(), 76);
             }
-            let (older, _) = parse_configuration_used_mobile_application_functionalities(
-                &text, ROOT_UUID, "2.17",
-            )
-            .unwrap();
-            assert_eq!(older.len(), 37);
-            assert!(older.iter().all(|item| item.name != "TextToSpeech"));
         }
     }
 
     #[test]
     fn compiled_short_mobile_root_rejects_malformed_counts_ids_flags_and_messages() {
-        let original = compiled_root(&[41]);
+        let (original, context) = compiled_root(&[41]);
         for case in 0..10 {
             let mut row = original.clone();
             let own = table(&mut row);
@@ -5650,12 +4693,7 @@ mod mobile_short_table_tests {
             }
             for dialect in ["2.20", "2.21"] {
                 assert!(
-                    parse_configuration_used_mobile_application_functionalities(
-                        &serialize(&row),
-                        ROOT_UUID,
-                        dialect
-                    )
-                    .is_none(),
+                    export_root(&row, &context, dialect).is_err(),
                     "{dialect}: malformed case{case}"
                 );
             }

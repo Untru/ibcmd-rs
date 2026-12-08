@@ -84,35 +84,6 @@ fn collect_counted_uuid_block_refs(
 
     found_block
 }
-pub(super) fn simple_metadata_form_template_child_objects_xml(
-    kind: &str,
-    owner_folder: &str,
-    owner_name: &str,
-    text: &str,
-    form_refs: &BTreeMap<String, FormSourceReference>,
-    template_refs: &BTreeMap<String, TemplateSourceReference>,
-) -> String {
-    if !metadata_kind_uses_simple_form_template_child_objects(kind) {
-        return String::new();
-    }
-
-    let mut xml = String::new();
-    for form in owned_metadata_form_names_in_text_order(text, owner_folder, owner_name, form_refs) {
-        xml.push_str(&format!(
-            "\t\t\t<Form>{}</Form>\r\n",
-            escape_xml_element_text(&form)
-        ));
-    }
-    for template in
-        owned_metadata_template_names_in_text_order(text, owner_folder, owner_name, template_refs)
-    {
-        xml.push_str(&format!(
-            "\t\t\t<Template>{}</Template>\r\n",
-            escape_xml_element_text(&template)
-        ));
-    }
-    xml
-}
 pub(super) fn metadata_kind_uses_simple_form_template_child_objects(kind: &str) -> bool {
     matches!(
         kind,
@@ -126,65 +97,6 @@ pub(super) fn metadata_kind_uses_simple_form_template_child_objects(kind: &str) 
             | "SettingsStorage"
             | "Task"
     )
-}
-pub(super) fn owned_metadata_form_names_in_text_order(
-    text: &str,
-    owner_folder: &str,
-    owner_name: &str,
-    form_refs: &BTreeMap<String, FormSourceReference>,
-) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut seen = BTreeSet::new();
-    let known_form_uuids = form_refs.keys().cloned().collect::<BTreeSet<_>>();
-    if let Some(form_uuids) = owned_form_uuid_values_matching_in_text_order(text, &known_form_uuids)
-    {
-        for uuid in form_uuids {
-            let Some(form_ref) = form_refs.get(&uuid) else {
-                continue;
-            };
-            if form_ref.kind != "Form"
-                || !is_owned_metadata_child_path(
-                    &form_ref.relative_path,
-                    owner_folder,
-                    owner_name,
-                    "Forms",
-                )
-            {
-                continue;
-            }
-            let Some(name) = source_path_file_stem(&form_ref.relative_path) else {
-                continue;
-            };
-            if seen.insert(name.clone()) {
-                names.push(name);
-            }
-        }
-    }
-
-    let mut path_names = form_refs
-        .values()
-        .filter(|form_ref| {
-            form_ref.kind == "Form"
-                && is_owned_metadata_child_path(
-                    &form_ref.relative_path,
-                    owner_folder,
-                    owner_name,
-                    "Forms",
-                )
-        })
-        .filter_map(|form_ref| {
-            source_path_file_stem(&form_ref.relative_path)
-                .map(|name| (form_ref.relative_path.clone(), name))
-        })
-        .collect::<Vec<_>>();
-    path_names.sort_by(|(left_path, _), (right_path, _)| left_path.cmp(right_path));
-    for (_, name) in path_names {
-        if seen.insert(name.clone()) {
-            names.push(name);
-        }
-    }
-
-    names
 }
 pub(super) fn form_source_reference_name(form_ref: &FormSourceReference) -> Option<String> {
     let parts = form_ref
@@ -244,31 +156,6 @@ pub(super) fn metadata_kind_for_source_folder(folder: &str) -> Option<&'static s
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(super) struct FormMetadataProperties {
-    pub(super) interface_mode: &'static str,
-    pub(super) include_help_in_contents: bool,
-    pub(super) use_purposes: Vec<&'static str>,
-    pub(super) use_standard_commands: bool,
-    pub(super) extended_presentation_present: bool,
-    pub(super) extended_presentation: Vec<(String, String)>,
-    pub(super) explanation: Vec<(String, String)>,
-}
-
-impl Default for FormMetadataProperties {
-    fn default() -> Self {
-        Self {
-            interface_mode: ibcmd_schema::external_named::FORM_INTERFACE_COMPATIBILITY_DEFAULT,
-            include_help_in_contents: false,
-            use_purposes: default_form_use_purposes(),
-            use_standard_commands: false,
-            extended_presentation_present: false,
-            extended_presentation: Vec::new(),
-            explanation: Vec::new(),
-        }
-    }
-}
-
 /// The form's own declared form-type discriminator.
 ///
 /// Slot 3 of a form's `{13,<header>,<includeHelp>,<formType>,<usePurposes>}`
@@ -283,15 +170,6 @@ impl Default for FormMetadataProperties {
 pub enum DeclaredFormType {
     Managed,
     Ordinary,
-}
-
-impl DeclaredFormType {
-    pub(super) const fn xml_name(self) -> &'static str {
-        match self {
-            Self::Managed => "Managed",
-            Self::Ordinary => "Ordinary",
-        }
-    }
 }
 
 /// Reads slot 3 of the form's own metadata block. `None` means the record
@@ -321,46 +199,6 @@ pub fn declared_form_type_for_dependency_scan(
         }
         None => Ok(None),
     }
-}
-
-pub(super) fn parse_form_metadata_properties_from_text(
-    text: &str,
-    kind: &str,
-    uuid: &str,
-) -> Option<FormMetadataProperties> {
-    let mut properties = FormMetadataProperties::default();
-    if let Some((form_fields, form_extended_presentation)) =
-        form_metadata_fields_and_extended_presentation_from_text(text, uuid)
-    {
-        properties.interface_mode =
-            ibcmd_schema::metadata_child_storage_facts::FormMetadataRecordLayout::interface_mode(
-                &form_fields,
-            )?;
-        properties.include_help_in_contents =
-            parse_1c_bool_field(form_fields.get(2).copied()).unwrap_or(false);
-        properties.use_purposes = parse_form_use_purposes(form_fields.get(4).copied())
-            .unwrap_or_else(default_form_use_purposes);
-        if kind == "Form"
-            && let Some(extended_presentation) = form_extended_presentation
-        {
-            properties.extended_presentation_present = true;
-            properties.extended_presentation = parse_1c_synonyms(extended_presentation);
-        }
-    }
-
-    if kind == "CommonForm"
-        && let Some(common_form_fields) = metadata_object_fields(text)
-        && common_form_fields.first().map(|field| field.trim()) == Some("4")
-    {
-        properties.extended_presentation =
-            parse_1c_synonyms(common_form_fields.get(2).copied().unwrap_or("{0}"));
-        properties.explanation =
-            parse_1c_synonyms(common_form_fields.get(3).copied().unwrap_or("{0}"));
-        properties.use_standard_commands =
-            parse_1c_bool_field(common_form_fields.get(4).copied()).unwrap_or(false);
-    }
-
-    Some(properties)
 }
 
 fn form_metadata_fields_and_extended_presentation_from_text<'a>(
@@ -419,123 +257,4 @@ fn form_metadata_fields_and_extended_presentation_in_block<'a>(
         }
     }
     None
-}
-
-fn parse_form_use_purposes(value: Option<&str>) -> Option<Vec<&'static str>> {
-    let fields = split_1c_braced_fields(value?, 0)?;
-    let mut purposes = Vec::new();
-    for field in fields.iter().skip(1) {
-        let item_fields = split_1c_braced_fields(field, 0)?;
-        let purpose = match parse_1c_u32_field(item_fields.last().copied())? {
-            1 => "PlatformApplication",
-            2 => "MobilePlatformApplication",
-            _ => continue,
-        };
-        purposes.push(purpose);
-    }
-    (!purposes.is_empty()).then_some(purposes)
-}
-
-fn default_form_use_purposes() -> Vec<&'static str> {
-    vec!["PlatformApplication", "MobilePlatformApplication"]
-}
-
-pub(super) fn format_form_source_xml(
-    kind: &str,
-    header: &MetadataHeader,
-    properties: &FormMetadataProperties,
-    form_type: DeclaredFormType,
-    source_version: InfobaseConfigSourceVersion,
-) -> String {
-    let palette_namespace = if source_version == InfobaseConfigSourceVersion::V2_21 {
-        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\""
-    } else {
-        ""
-    };
-    let mut xml = format!(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
-<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\"{palette_namespace} xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xen=\"http://v8.1c.ru/8.3/xcf/enums\" xmlns:xpr=\"http://v8.1c.ru/8.3/xcf/predef\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"{version}\">\r\n\
-\t<{kind} uuid=\"{uuid}\">\r\n\
-\t\t<Properties>\r\n\
-\t\t\t<Name>{name}</Name>\r\n",
-        palette_namespace = palette_namespace,
-        version = source_version.as_str(),
-        uuid = escape_xml_text(&header.uuid),
-        name = escape_xml_text(&header.name),
-    );
-    if header.synonyms.is_empty() {
-        xml.push_str("\t\t\t<Synonym/>\r\n");
-    } else {
-        xml.push_str("\t\t\t<Synonym>\r\n");
-        for (lang, content) in &header.synonyms {
-            xml.push_str("\t\t\t\t<v8:item>\r\n");
-            xml.push_str(&format!(
-                "\t\t\t\t\t<v8:lang>{}</v8:lang>\r\n",
-                escape_xml_element_text(lang)
-            ));
-            xml.push_str(&format!(
-                "\t\t\t\t\t<v8:content>{}</v8:content>\r\n",
-                escape_xml_element_text(content)
-            ));
-            xml.push_str("\t\t\t\t</v8:item>\r\n");
-        }
-        xml.push_str("\t\t\t</Synonym>\r\n");
-    }
-    if header.comment.is_empty() {
-        xml.push_str("\t\t\t<Comment/>\r\n");
-    } else {
-        xml.push_str(&format!(
-            "\t\t\t<Comment>{}</Comment>\r\n",
-            escape_xml_element_text(&header.comment)
-        ));
-    }
-    xml.push_str(&format!(
-        "\t\t\t<FormType>{}</FormType>\r\n\
-\t\t\t<IncludeHelpInContents>{}</IncludeHelpInContents>\r\n\
-\t\t\t<UsePurposes>\r\n",
-        form_type.xml_name(),
-        xml_bool(properties.include_help_in_contents)
-    ));
-    for purpose in &properties.use_purposes {
-        xml.push_str(&format!(
-            "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">{}</v8:Value>\r\n",
-            escape_xml_element_text(purpose)
-        ));
-    }
-    xml.push_str("\t\t\t</UsePurposes>\r\n");
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
-        xml.push_str(&format!(
-            "\t\t\t<UseInInterfaceCompatibilityMode>{}</UseInInterfaceCompatibilityMode>\r\n",
-            properties.interface_mode
-        ));
-    }
-    if kind == "CommonForm" {
-        xml.push_str(&format!(
-            "\t\t\t<UseStandardCommands>{}</UseStandardCommands>\r\n",
-            xml_bool(properties.use_standard_commands)
-        ));
-        push_localized_property(
-            &mut xml,
-            "\t\t\t",
-            "ExtendedPresentation",
-            &properties.extended_presentation,
-        );
-        push_localized_property(&mut xml, "\t\t\t", "Explanation", &properties.explanation);
-    } else if kind == "Form"
-        && (properties.extended_presentation_present
-            || !properties.extended_presentation.is_empty())
-    {
-        push_localized_property(
-            &mut xml,
-            "\t\t\t",
-            "ExtendedPresentation",
-            &properties.extended_presentation,
-        );
-    }
-    xml.push_str(&format!(
-        "\t\t</Properties>\r\n\
-\t</{kind}>\r\n\
-</MetaDataObject>"
-    ));
-    xml
 }
