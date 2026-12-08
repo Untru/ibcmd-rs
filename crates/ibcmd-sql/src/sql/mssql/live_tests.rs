@@ -23,6 +23,122 @@ fn scratch_table(name: &str) -> String {
 }
 
 #[test]
+fn retained_session_stages_observes_and_commits_on_the_original_spid() {
+    let server = server();
+    let sql =
+        SqlExec::from_options_retaining_session(SqlOptions::integrated(&server, None)).unwrap();
+    let client = sql.client().unwrap();
+    let original = client.query_rows("SELECT @@SPID", &[]).unwrap()[0]
+        .i64(0)
+        .unwrap();
+    client
+        .run_script(
+            "CREATE TABLE #OriginalControl (Value int NOT NULL);",
+            ScriptVariables::Refuse,
+        )
+        .unwrap();
+    let values = [vec![SqlParam::I32(42)]];
+    let stage = crate::sql::LocalStage {
+        create: "CREATE TABLE #ExpectedControl (Value int NOT NULL);",
+        table: "#ExpectedControl",
+        columns: &["Value"],
+        rows: &values,
+    };
+    let receipt = client
+        .run_local_stage_with_precommit(
+            &stage,
+            "BEGIN TRANSACTION; INSERT #OriginalControl SELECT Value FROM #ExpectedControl;",
+            ScriptVariables::Refuse,
+            &mut || Ok(()),
+            &mut |session| {
+                let rows = session.query_rows("SELECT @@SPID, Value FROM #OriginalControl", &[])?;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].i64(0)?, original);
+                assert_eq!(rows[0].i64(1)?, 42);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.session_id, original);
+    let committed = client
+        .query_rows("SELECT @@SPID, Value FROM #OriginalControl", &[])
+        .unwrap();
+    assert_eq!(committed[0].i64(0).unwrap(), original);
+    assert_eq!(committed[0].i64(1).unwrap(), 42);
+
+    assert!(
+        client
+            .run_script(
+                "THROW 57304, 'retained session failure', 1;",
+                ScriptVariables::Refuse
+            )
+            .is_err()
+    );
+    let error = client.query_rows("SELECT @@SPID", &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("the original SQL session is unavailable"));
+}
+
+#[test]
+fn retained_session_refuses_replay_after_unconfirmed_completion() -> anyhow::Result<()> {
+    let server = server();
+    let observer = integrated();
+    let observer = observer.client().unwrap();
+    let table = scratch_table("retained_completion");
+    observer.run_script(
+        &format!("CREATE TABLE {table} (Value int NOT NULL);"),
+        ScriptVariables::Refuse,
+    )?;
+    let result = (|| -> anyhow::Result<()> {
+        let execute = |work: &str, reject_postimage: bool| -> anyhow::Result<()> {
+            let sql =
+                SqlExec::from_options_retaining_session(SqlOptions::integrated(&server, None))?;
+            let client = sql.client().unwrap();
+            let error = client
+                .run_script_with_precommit(work, ScriptVariables::Refuse, &mut |_| {
+                    assert!(reject_postimage);
+                    anyhow::bail!("postimage rejected")
+                })
+                .unwrap_err();
+            if reject_postimage {
+                assert!(format!("{error:#}").contains("transaction rolled back before COMMIT"));
+            } else {
+                assert!(
+                    error
+                        .downcast_ref::<crate::sql::CommitOutcomeUnknown>()
+                        .is_some()
+                );
+            }
+            let refusal = client
+                .run_script(work, ScriptVariables::Refuse)
+                .unwrap_err();
+            assert!(format!("{refusal:#}").contains("the original SQL session is unavailable"));
+            Ok(())
+        };
+        execute(
+            &format!("BEGIN TRANSACTION; INSERT {table} VALUES (1);"),
+            true,
+        )?;
+        assert!(
+            observer
+                .query_rows(&format!("SELECT Value FROM {table}"), &[])?
+                .is_empty()
+        );
+        execute(
+            &format!(
+                "BEGIN TRANSACTION; INSERT {table} VALUES (2); COMMIT; THROW 57304, 'terminal response failed', 1;"
+            ),
+            false,
+        )?;
+        let rows = observer.query_rows(&format!("SELECT Value FROM {table}"), &[])?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].i64(0)?, 2);
+        Ok(())
+    })();
+    observer.run_script(&format!("DROP TABLE {table};"), ScriptVariables::Refuse)?;
+    result
+}
+
+#[test]
 fn integrated_login_reaches_the_server_over_encrypted_tcp() {
     let sql = integrated();
     let client = sql.client().unwrap();

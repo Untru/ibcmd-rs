@@ -35,6 +35,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{InfobaseConfigSourceVersion, MssqlStageSourceObjectsArgs};
+use crate::module_blob::MetadataSourceContext;
 use crate::mssql_dump::{FileSink, StagedRow, StateBase, export_staged_state};
 use crate::plan::{
     SourceDiffLeafDifference, SourceDiffLeafDifferenceKind, diff_indexed_xml_values,
@@ -156,6 +157,7 @@ pub(crate) struct GuardRequest<'a> {
     pub kind: StageKind,
     pub source_root: &'a Path,
     pub tree: TreeFiles<'a>,
+    pub original: Option<&'a MetadataSourceContext>,
     /// The rows of the target the stage deletes (its `deleted` row): not in
     /// the state the apply leaves.
     pub removed: &'a [String],
@@ -207,6 +209,7 @@ pub(super) fn verify_patch_stage(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
     removed: &[String],
 ) -> Result<StageVerification> {
@@ -216,6 +219,7 @@ pub(super) fn verify_patch_stage(
             kind,
             source_root: &args.source_root,
             tree: TreeFiles::Scanned(manifest),
+            original,
             removed,
             // A partial import of files (#363) is checked on those files:
             // the directory need not hold the rest of the objects' files.
@@ -251,6 +255,7 @@ pub(super) fn verify_base_free_stage(
             kind: StageKind::BaseFree,
             source_root: &args.source_root,
             tree: TreeFiles::Listed(tree_files),
+            original: None,
             removed: &[],
             path_prefix: &args.path_prefix,
             source_version: args.source_version,
@@ -343,6 +348,7 @@ pub(super) fn compare_tree_with_target(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    original: Option<&MetadataSourceContext>,
 ) -> Result<TargetComparison> {
     let _engine = ibcmd_cancel::engine();
     let started = Instant::now();
@@ -351,6 +357,7 @@ pub(super) fn compare_tree_with_target(
         kind: StageKind::Patch,
         source_root: &args.source_root,
         tree: TreeFiles::Scanned(manifest),
+        original,
         removed: &[],
         path_prefix: &args.path_prefix,
         source_version: args.source_version,
@@ -381,7 +388,7 @@ fn compare_state(
     staged: &[StagedRow<'_>],
 ) -> Result<(Compared, crate::mssql_dump::StateExportReport)> {
     let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
-    let comparer = Arc::new(match &request.tree {
+    let mut comparer = match &request.tree {
         TreeFiles::Scanned(manifest) => TreeComparer::new(
             &output_root,
             request.source_root,
@@ -410,14 +417,32 @@ fn compare_state(
             source_listing::walk(request.source_root).files,
             request.path_prefix,
         ),
-    });
-    let version = request.source_version.unwrap_or_else(|| {
-        crate::metadata_model::export::tree_version(request.source_root)
-            .and_then(|text| {
-                <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(text.trim(), true).ok()
-            })
-            .unwrap_or(InfobaseConfigSourceVersion::V2_20)
-    });
+    };
+    if let Some(original) = request.original {
+        original.require_original_unchanged()?;
+        comparer.bind_original(original)?;
+    }
+    let comparer = Arc::new(comparer);
+    let version = match request.source_version {
+        Some(version) => version,
+        None => {
+            let version = match request.original {
+                Some(original) => {
+                    let path = request.source_root.join("Configuration.xml");
+                    let bytes = super::read_stage_source(Some(original), &path)
+                        .with_context(|| format!("failed to read {}", path.display()))?;
+                    super::source_xml_version_from_bytes(&bytes)?
+                }
+                None => crate::metadata_model::export::tree_version(request.source_root),
+            };
+            version
+                .and_then(|text| {
+                    <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(text.trim(), true)
+                        .ok()
+                })
+                .unwrap_or(InfobaseConfigSourceVersion::V2_20)
+        }
+    };
     let export = export_staged_state(
         base,
         staged,
@@ -427,6 +452,9 @@ fn compare_state(
         comparer.clone(),
     )?;
     let outcome = comparer.finish()?;
+    if let Some(original) = request.original {
+        original.require_original_unchanged()?;
+    }
     Ok((outcome, export))
 }
 
@@ -505,6 +533,7 @@ struct TreeComparer {
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
+    original: Option<MetadataSourceContext>,
     /// The tree's files: known at once, or read by a thread that was started
     /// with the export (`pending`) and is waited for by the first file that
     /// needs it.
@@ -549,6 +578,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            original: None,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             outcome: Mutex::new(Outcome::default()),
@@ -603,6 +633,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            original: None,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
             outcome: Mutex::new(Outcome::default()),
@@ -641,6 +672,51 @@ impl TreeComparer {
         )
     }
 
+    fn read_tree_file(&self, relative: &str) -> Result<crate::module_blob::SourceBytes> {
+        let path = relative
+            .split('/')
+            .fold(self.tree_root.clone(), |path, part| path.join(part));
+        super::read_stage_source(self.original.as_ref(), &path)
+            .with_context(|| format!("failed to read {}", path.display()))
+    }
+
+    fn bind_original(&mut self, original: &MetadataSourceContext) -> Result<()> {
+        let held = original
+            .original_source()
+            .context("missing held source census")?;
+        if !crate::mssql_source_change::held_root_paths_equal(
+            &fs::canonicalize(&self.tree_root)?,
+            held.canonical_root(),
+        ) {
+            anyhow::bail!("stage verification root differs from the held original");
+        }
+        let tree = self.tree()?;
+        let in_comparison = |path: &str| is_configuration_file(path) && in_scope(&self.scope, path);
+        let mut matched = 0;
+        for (relative, digest) in held
+            .original_digests()
+            .context("stage verification requires an original filesystem census")?
+            .filter(|(path, _)| in_comparison(path))
+        {
+            // A direct prefix can reach a file below a directory skipped by
+            // the recursive walk. Every scanned file must match its original.
+            if !tree.contains_key(relative) && !path_is_scanned(&self.scope, relative) {
+                continue;
+            }
+            let scanned_digest = tree.get(relative).and_then(|file| file.sha256.as_deref());
+            let held_digest = super::encode_hex(digest);
+            if !scanned_digest.is_some_and(|scanned| scanned.eq_ignore_ascii_case(&held_digest)) {
+                anyhow::bail!("scanned source differs from the held original: {relative}");
+            }
+            matched += 1;
+        }
+        if matched != tree.keys().filter(|path| in_comparison(path)).count() {
+            anyhow::bail!("stage verification found extra files outside the held census");
+        }
+        self.original = Some(original.clone());
+        Ok(())
+    }
+
     /// The differences, sorted by path, once the export is over: what the
     /// export produced and compared, and what the tree holds that it did not
     /// produce.
@@ -672,6 +748,25 @@ impl TreeComparer {
     }
 }
 
+fn path_is_scanned(scope: &[String], relative: &str) -> bool {
+    let walks_path = |path: &str| {
+        !Path::new(path)
+            .components()
+            .any(|part| crate::source::is_ignored(Path::new(part.as_os_str())))
+    };
+    if scope.is_empty() {
+        return walks_path(relative);
+    }
+    let lower = relative.to_ascii_lowercase();
+    scope.iter().any(|prefix| {
+        let prefix = prefix.to_ascii_lowercase();
+        lower == prefix
+            || lower == format!("{prefix}.xml")
+            || (lower.starts_with(&format!("{prefix}/"))
+                && walks_path(&relative[prefix.rfind('/').map_or(0, |index| index + 1)..]))
+    })
+}
+
 impl FileSink for TreeComparer {
     fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let Some(relative) = self.relative(path) else {
@@ -692,11 +787,7 @@ impl FileSink for TreeComparer {
             }) => compare_content(&relative, bytes, original)
                 .map(|leaves| Difference::Changed { leaves }),
             Some(_) => {
-                let tree_path = relative
-                    .split('/')
-                    .fold(self.tree_root.clone(), |path, part| path.join(part));
-                let tree_bytes = fs::read(&tree_path)
-                    .with_context(|| format!("failed to read {}", tree_path.display()))?;
+                let tree_bytes = self.read_tree_file(&relative)?;
                 compare_content(&relative, bytes, &tree_bytes)
                     .map(|leaves| Difference::Changed { leaves })
             }
@@ -1567,6 +1658,125 @@ mod tests {
     }
 
     #[test]
+    fn stage_guard_checks_scanned_hashes_and_semantic_xml_against_the_held_original() {
+        const FILE: &str = "Catalogs/A.xml";
+        let contents = xml("<Root><Title>A</Title></Root>");
+        let (mut comparer, _root) = comparer(&[(FILE, &contents)], &[]);
+        let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
+            &comparer.tree_root,
+        )
+        .unwrap();
+        let original = MetadataSourceContext::with_original_source(Arc::new(held));
+        let mut wrong_hash = TreeComparer::new(
+            &comparer.output_root,
+            &comparer.tree_root,
+            vec![(FILE.to_string(), Some(sha256_hex(b"different file")))],
+            &[],
+        );
+        let error = wrong_hash.bind_original(&original).unwrap_err();
+        assert!(error.to_string().contains(FILE));
+
+        let mut missing =
+            TreeComparer::new(&comparer.output_root, &comparer.tree_root, vec![], &[]);
+        assert!(
+            missing
+                .bind_original(&original)
+                .unwrap_err()
+                .to_string()
+                .contains(FILE)
+        );
+
+        let mut extra = TreeComparer::new(
+            &comparer.output_root,
+            &comparer.tree_root,
+            vec![
+                (FILE.to_string(), Some(sha256_hex(&contents))),
+                ("Catalogs/B.xml".to_string(), Some(sha256_hex(&contents))),
+            ],
+            &[],
+        );
+        assert!(
+            extra
+                .bind_original(&original)
+                .unwrap_err()
+                .to_string()
+                .contains("extra files")
+        );
+
+        comparer.bind_original(&original).unwrap();
+        produce(&comparer, FILE, &xml("<Root>\n  <Title>A</Title>\n</Root>"));
+        let result = comparer.finish().unwrap();
+        assert_eq!(result.identical, 1);
+        assert!(result.differences.is_empty());
+        original.require_original_unchanged().unwrap();
+    }
+
+    #[test]
+    fn stage_guard_keeps_matching_files_digest_only() {
+        #[derive(Debug)]
+        struct DigestOnlyOriginal {
+            root: PathBuf,
+            digest: [u8; 32],
+        }
+
+        impl crate::module_blob::OriginalSourceTree for DigestOnlyOriginal {
+            fn canonical_root(&self) -> &Path {
+                &self.root
+            }
+
+            fn original_digests(&self) -> Option<ibcmd_metadata_blob::OriginalSourceDigests<'_>> {
+                Some(Box::new(std::iter::once(("Catalogs/A.xml", &self.digest))))
+            }
+
+            fn read_original_path(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
+                anyhow::bail!("comparison should not read the body of {}", path.display())
+            }
+
+            fn require_unchanged(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let contents = xml("<Root/>");
+        let (mut comparer, _root) = comparer(&[("Catalogs/A.xml", &contents)], &[]);
+        let original = MetadataSourceContext::with_original_source(Arc::new(DigestOnlyOriginal {
+            root: fs::canonicalize(&comparer.tree_root).unwrap(),
+            digest: Sha256::digest(&contents).into(),
+        }));
+        comparer.bind_original(&original).unwrap();
+        produce(&comparer, "Catalogs/A.xml", &contents);
+        assert_eq!(comparer.finish().unwrap().identical, 1);
+    }
+
+    #[test]
+    fn stage_guard_checks_an_explicit_file_under_a_directory_the_walk_skips() {
+        const FILE: &str = "Catalogs/target/Ext/ObjectModule.bsl";
+        let contents = b"original module";
+        let (comparer, _root) = comparer(&[(FILE, contents)], &[]);
+        let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
+            &comparer.tree_root,
+        )
+        .unwrap();
+        let original = MetadataSourceContext::with_original_source(Arc::new(held));
+        let mut walk = TreeComparer::new(&comparer.output_root, &comparer.tree_root, vec![], &[]);
+        walk.bind_original(&original).unwrap();
+
+        let mut explicit = TreeComparer::new(
+            &comparer.output_root,
+            &comparer.tree_root,
+            vec![(FILE.to_string(), Some(sha256_hex(b"different module")))],
+            &[FILE.to_string()],
+        );
+        assert!(
+            explicit
+                .bind_original(&original)
+                .unwrap_err()
+                .to_string()
+                .contains(FILE)
+        );
+    }
+
+    #[test]
     fn held_selection_compares_original_bytes_not_a_reopened_source_path() {
         let relative = "CommonModules/Owner/Ext/Module.bsl";
         let (old, _scratch) = comparer(&[(relative, b"old\n")], &[relative]);
@@ -1934,6 +2144,7 @@ mod tests {
             kind,
             source_root: tree,
             tree: TreeFiles::Unlisted,
+            original: None,
             removed: &[],
             path_prefix: &[],
             source_version: Some(InfobaseConfigSourceVersion::V2_20),

@@ -42,6 +42,10 @@ const FIELD_REF: &str = "60ea359f-3a6e-48bb-8e71-d2a457572918";
 const CHARACTERISTIC: &str = "fe839d42-d094-40ba-b903-75bccc21ba30";
 const STANDARD_ATTRIBUTE: &str = "510405d3-2a0c-4fea-960a-7fee59b32f9b";
 const COMMAND_VALUE: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+
+pub(super) fn is_command_value_class(value: &Brace) -> bool {
+    value.as_atom() == Some(COMMAND_VALUE)
+}
 const LOCALIZED_STRING: &str = "87024738-fc2a-4436-ada1-df79d395c424";
 
 /// A configuration's compatibility mode, `Version8_3_24` -> `(8, 3, 24)`.

@@ -80,9 +80,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string, is_uuid_like_ascii};
 use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
+use ibcmd_schema::graphical_scheme;
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
@@ -330,6 +331,8 @@ struct FlowchartXmlItem {
     events: BTreeMap<String, Option<String>>,
 }
 
+pub type OriginalSourceDigests<'a> = Box<dyn Iterator<Item = (&'a str, &'a [u8; 32])> + 'a>;
+
 /// The original source tree one operation holds open: the files it reads
 /// are the copies captured when the tree was opened, and the tree is checked
 /// for change before anything is published. A context built on one
@@ -340,6 +343,10 @@ struct FlowchartXmlItem {
 pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// The canonical root the tree was opened at.
     fn canonical_root(&self) -> &Path;
+    /// Path spelling and digest from the held filesystem census, when present.
+    fn original_digests(&self) -> Option<OriginalSourceDigests<'_>> {
+        None
+    }
     /// The captured bytes of `path`, a path under the root, or why there are
     /// none: the path is outside the root or the census, or the file changed
     /// while it was read. An absent census member reports an I/O NotFound.
@@ -499,6 +506,11 @@ impl MetadataSourceContext {
             original_source: Some(source.clone()),
             ..Self::new(source.canonical_root().to_owned())
         }
+    }
+
+    #[doc(hidden)]
+    pub fn original_source(&self) -> Option<&dyn OriginalSourceTree> {
+        self.original_source.as_deref()
     }
 
     #[doc(hidden)]
@@ -1473,6 +1485,9 @@ pub fn pack_simple_metadata_blob_from_xml_with_source(
             patch_command_group_metadata_text(text, &command_group)?
         }
         "Configuration" => patch_configuration_source_metadata(text, &properties, xml)?,
+        ibcmd_schema::metadata_kind::RECALCULATION_KIND => {
+            patch_recalculation_metadata_text(text, &properties, xml)?
+        }
         _ => patch_simple_metadata_header_text(text, &properties)?,
     };
     let plain = patched.into_bytes();
@@ -2955,44 +2970,26 @@ pub fn pack_business_process_flowchart_blob_from_xml(
         inflate_raw(base_blob).context("failed to inflate base BusinessProcess Flowchart blob")?;
     let mut plain = String::from_utf8(inflated)
         .context("base BusinessProcess Flowchart blob is not valid UTF-8")?;
-    let body_start = plain
-        .find('{')
-        .ok_or_else(|| anyhow!("base BusinessProcess Flowchart body has no braced payload"))?;
-    let fields = scan_braced_fields(&plain, body_start)?;
-    if fields.first().map(|range| plain[range.clone()].trim()) != Some("5") {
-        return Err(anyhow!(
-            "base BusinessProcess Flowchart body does not start with type marker 5"
-        ));
-    }
-    let item_count = plain[fields
-        .get(2)
-        .ok_or_else(|| anyhow!("base BusinessProcess Flowchart has no item count"))?
-        .clone()]
-    .trim()
-    .parse::<usize>()
-    .context("invalid BusinessProcess Flowchart item count")?;
+    let fields = native_flowchart_fields(&plain)?;
     let mut replacements = Vec::<(Range<usize>, String)>::new();
+    patch_flowchart_grid(
+        &plain,
+        fields[graphical_scheme::SCHEME].clone(),
+        xml,
+        &mut replacements,
+    )?;
     let mut seen = BTreeSet::<String>::new();
-    let mut index = 3usize;
-    for _ in 0..item_count {
-        let code_range = fields
-            .get(index)
-            .ok_or_else(|| anyhow!("base BusinessProcess Flowchart item has no code"))?
-            .clone();
-        let code = plain[code_range].trim().to_string();
-        let body_range = fields
-            .get(index + 1)
-            .ok_or_else(|| anyhow!("base BusinessProcess Flowchart item has no body"))?
-            .clone();
+    for pair in fields[graphical_scheme::FIRST_ITEM..fields.len() - 1]
+        .chunks_exact(graphical_scheme::ITEM_FIELDS)
+    {
         collect_flowchart_item_replacements(
             &plain,
-            &code,
-            body_range,
+            plain[pair[0].clone()].trim(),
+            pair[1].clone(),
             &by_id,
             &mut seen,
             &mut replacements,
         )?;
-        index += 2;
     }
     let missing = by_id
         .keys()
@@ -3017,6 +3014,136 @@ pub fn pack_business_process_flowchart_blob_from_xml(
         plain_bytes: plain.len(),
         output_sha256,
     })
+}
+
+fn native_flowchart_fields(plain: &str) -> Result<Vec<Range<usize>>> {
+    let body = plain.trim_start_matches('\u{feff}').trim_start();
+    let start = plain.len() - body.len();
+    let fields = scan_braced_fields(plain, start)?;
+    ensure!(
+        plain[scan_balanced_braces(plain, start)?..]
+            .trim()
+            .is_empty()
+            && fields.first().map(|r| plain[r.clone()].trim())
+                == Some(graphical_scheme::BODY_MARKER),
+        "invalid native flowchart envelope"
+    );
+    let count = plain[fields
+        .get(graphical_scheme::ITEM_COUNT)
+        .context("missing flowchart item count")?
+        .clone()]
+    .trim()
+    .parse::<usize>()
+    .context("invalid flowchart item count")?;
+    ensure!(
+        graphical_scheme::item_counter_index(count).and_then(|index| index.checked_add(1))
+            == Some(fields.len()),
+        "flowchart item count does not match the stored records"
+    );
+    plain[fields.last().expect("validated length").clone()]
+        .trim()
+        .parse::<i64>()
+        .context("invalid flowchart item counter")?;
+    Ok(fields)
+}
+
+fn flowchart_grid_ranges(plain: &str, scheme: Range<usize>) -> Result<Vec<Range<usize>>> {
+    let fields = scan_flowchart_wrapped_fields(plain, scheme)?;
+    ensure!(
+        fields.len() > graphical_scheme::VERTICAL_GRID_STEP
+            && plain[fields[0].clone()].trim() == graphical_scheme::SCHEME_MARKER,
+        "unknown native flowchart scheme header"
+    );
+    Ok(fields)
+}
+
+fn patch_flowchart_grid(
+    plain: &str,
+    scheme: Range<usize>,
+    xml: &[u8],
+    replacements: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    let source = xml::parse_element_tree(xml)?;
+    ensure!(
+        source.name == graphical_scheme::XML_ROOT,
+        "expected graphical scheme root"
+    );
+    let grid = flowchart_grid_ranges(plain, scheme)?;
+    for (name, slot) in graphical_scheme::GRID_STEPS {
+        let mut values = source.children_named(name);
+        if let Some(value) = values.next() {
+            ensure!(
+                values.next().is_none() && value.children.is_empty(),
+                "invalid {name}"
+            );
+            let step = value
+                .text
+                .trim()
+                .parse::<i32>()
+                .with_context(|| format!("invalid {name}"))?;
+            replacements.push((grid[slot].clone(), step.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the bounded native brace representation of a graphical scheme.
+pub fn validate_native_flowchart(plain: &[u8]) -> Result<()> {
+    let plain = std::str::from_utf8(plain)?;
+    let fields = native_flowchart_fields(plain)?;
+    let grid = flowchart_grid_ranges(plain, fields[graphical_scheme::SCHEME].clone())?;
+    for (_, slot) in graphical_scheme::GRID_STEPS {
+        plain[grid[slot].clone()]
+            .trim()
+            .parse::<i32>()
+            .context("invalid native flowchart grid step")?;
+    }
+    let mut ids = BTreeSet::new();
+    for pair in fields[graphical_scheme::FIRST_ITEM..fields.len() - 1]
+        .chunks_exact(graphical_scheme::ITEM_FIELDS)
+    {
+        let code = plain[pair[0].clone()].trim();
+        ensure!(
+            code.parse::<u8>()
+                .is_ok_and(|n| n <= graphical_scheme::LAST_ITEM_TYPE && n.to_string() == code),
+            "unknown native flowchart item code"
+        );
+        let body = scan_flowchart_wrapped_fields(plain, pair[1].clone())?;
+        let (id, _, _) = flowchart_base_ranges(
+            plain,
+            code,
+            body.first()
+                .context("missing native flowchart item header")?
+                .clone(),
+        )?;
+        ensure!(ids.insert(id), "duplicate native flowchart item ID");
+    }
+    Ok(())
+}
+
+/// Native generation publication has measured changes to the grid increments.
+/// Preserve every other field in the original, including opaque item payloads.
+pub fn require_native_flowchart_grid_only_change(active: &[u8], staged: &[u8]) -> Result<()> {
+    fn grid_slices(plain: &[u8]) -> Result<[Range<usize>; 2]> {
+        let text = std::str::from_utf8(plain)?;
+        let fields = native_flowchart_fields(text)?;
+        let grid = flowchart_grid_ranges(text, fields[graphical_scheme::SCHEME].clone())?;
+        Ok([
+            grid[graphical_scheme::HORIZONTAL_GRID_STEP].clone(),
+            grid[graphical_scheme::VERTICAL_GRID_STEP].clone(),
+        ])
+    }
+
+    let [old_horizontal, old_vertical] = grid_slices(active)?;
+    let [new_horizontal, new_vertical] = grid_slices(staged)?;
+    ensure!(
+        active[..old_horizontal.start] == staged[..new_horizontal.start]
+            && active[old_horizontal.end..old_vertical.start]
+                == staged[new_horizontal.end..new_vertical.start]
+            && active[old_vertical.end..] == staged[new_vertical.end..],
+        "unmeasured native flowchart change outside the grid increments"
+    );
+    Ok(())
 }
 
 pub fn business_process_flowchart_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
@@ -4662,6 +4789,22 @@ fn scan_wrapped_braced_fields(plain: &str, range: Range<usize>) -> Result<Vec<Ra
     Ok(fields)
 }
 
+fn scan_flowchart_wrapped_fields(plain: &str, range: Range<usize>) -> Result<Vec<Range<usize>>> {
+    // Measured records need only a few wrappers. Bound rescans of large records.
+    let mut fields = scan_braced_fields(plain, trim_ascii_ws_range(plain, range).start)?;
+    for depth in 0..=8 {
+        if fields.len() != 1 || !range_starts_with_brace(plain, &fields[0]) {
+            return Ok(fields);
+        }
+        ensure!(
+            depth < 8,
+            "native flowchart wrapper depth exceeds the supported layout"
+        );
+        fields = scan_braced_fields(plain, trim_ascii_ws_range(plain, fields[0].clone()).start)?;
+    }
+    unreachable!()
+}
+
 fn range_starts_with_brace(plain: &str, range: &Range<usize>) -> bool {
     plain[range.clone()].trim_start().starts_with('{')
 }
@@ -4919,7 +5062,7 @@ fn flowchart_base_ranges(
     code: &str,
     base_range: Range<usize>,
 ) -> Result<(String, Range<usize>, Range<usize>)> {
-    let head_fields = scan_wrapped_braced_fields(plain, base_range)?;
+    let head_fields = scan_flowchart_wrapped_fields(plain, base_range)?;
     // Every item but a connection line (1) and a decoration (0) wraps its
     // base record `{4,<id>,<title>,<name>,<tab order>}` one level deeper:
     // start, end, condition, activity, the nested business process (10),
@@ -4930,7 +5073,7 @@ fn flowchart_base_ranges(
         .is_some_and(|range| range_starts_with_brace(plain, range));
     let _ = code;
     let base_fields = if wrapped {
-        scan_wrapped_braced_fields(
+        scan_flowchart_wrapped_fields(
             plain,
             head_fields
                 .first()
@@ -6753,6 +6896,54 @@ fn patch_simple_metadata_header_text(
     let _ = replace_1c_quoted_string(&mut text, comment_start, &properties.comment)?;
 
     Ok(text)
+}
+
+fn patch_recalculation_metadata_text(
+    mut text: String,
+    properties: &SimpleMetadataXmlProperties,
+    xml: &[u8],
+) -> Result<String> {
+    use ibcmd_schema::metadata_kind::{
+        RECALCULATION_DIMENSIONS, RECALCULATION_MSSQL_OWNER_TAIL, RECALCULATION_OWNER_TAG,
+        RECALCULATION_ROOT_TAG,
+    };
+    let document = xml::MetadataXml::parse(xml)?;
+    if let Some(lock) = document
+        .object()?
+        .path(&["Properties", "DataLockControlMode"])
+    {
+        let lock_modes = ["0", "1"];
+        let code = lock_modes
+            .into_iter()
+            .find(|code| {
+                ibcmd_schema::external_data_source::data_lock_name(code) == Some(lock.text.trim())
+            })
+            .context("unsupported selected Recalculation DataLockControlMode")?;
+        let text_start = text
+            .strip_prefix('\u{feff}')
+            .map_or(0, |_| '\u{feff}'.len_utf8());
+        let root = scan_braced_fields(&text, skip_ascii_ws(&text, text_start))?;
+        let value = |range: &Range<usize>| text[range.clone()].trim();
+        ensure!(
+            root.len() == 4
+                && value(&root[0]) == RECALCULATION_ROOT_TAG
+                && lock_modes.contains(&value(&root[2])),
+            "unsupported selected Recalculation root layout"
+        );
+        let owner = scan_braced_fields(&text, root[1].start)?;
+        let dimensions = scan_braced_fields(&text, root[3].start)?;
+        ensure!(
+            owner.len() == 9
+                && value(&owner[0]) == RECALCULATION_OWNER_TAG
+                && value(&owner[8]) == RECALCULATION_MSSQL_OWNER_TAIL
+                && value(&owner[7]).contains(&format!("{{1,0,{}}},", properties.uuid))
+                && dimensions.first().map(value) == Some(RECALCULATION_DIMENSIONS),
+            "unsupported selected Recalculation owner layout"
+        );
+        // Existing MSSQL rows use the mode in the outer record, after the owner.
+        text.replace_range(trim_ascii_ws_range(&text, root[2].clone()), code);
+    }
+    patch_simple_metadata_header_text(text, properties)
 }
 
 /// The root header's UUID is the application module group, while Version
@@ -8994,6 +9185,35 @@ mod tests {
         assert!(inflated.contains("\"NewApp\""));
         assert!(inflated.contains("{1,\"en\",\"New app\"}"));
         assert!(inflated.contains("\"New comment\""));
+    }
+
+    #[test]
+    fn selected_recalculation_writes_mode_outside_the_header() -> anyhow::Result<()> {
+        let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let types = "55555555-5555-4555-8555-555555555555";
+        let header = format!(r#"{{3,{{1,0,{id}}},"Result",{{0}},""}}"#);
+        let owner =
+            format!("{{4,{types},{types},{types},{types},{types},{types},{{0,{header}}},1}}");
+        let dimensions = ibcmd_schema::metadata_kind::RECALCULATION_DIMENSIONS;
+        let active = format!("\u{feff}{{1,{owner},0,{{{dimensions},0}}}}");
+        let xml = format!(
+            r#"<MetaDataObject><Recalculation uuid="{id}"><Properties><Name>Result</Name><DataLockControlMode>Managed</DataLockControlMode></Properties></Recalculation></MetaDataObject>"#
+        );
+        let packed = super::pack_simple_metadata_blob_from_xml(
+            &deflate_raw(active.as_bytes())?,
+            xml.as_bytes(),
+        )?;
+        let expected = format!("\u{feff}{{1,{owner},1,{{{dimensions},0}}}}");
+        assert_eq!(inflate_raw(&packed.blob)?, expected.as_bytes());
+        let unknown = xml.replace(">Managed<", ">AutomaticAndManaged<");
+        assert!(
+            super::pack_simple_metadata_blob_from_xml(
+                &deflate_raw(active.as_bytes())?,
+                unknown.as_bytes()
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -17078,10 +17298,35 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         let base_plain = format!(
             "{{5,{{{{1,{style},1,20,20}}}},3,2,{start_item},1,{line_item},3,{completion_item},4}}"
         );
+        let deeply_wrapped_body = base_plain.replace(
+            &start_item,
+            &format!("{}{start_item}{}", "{".repeat(256), "}".repeat(256)),
+        );
+        assert!(
+            super::validate_native_flowchart(deeply_wrapped_body.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("wrapper depth")
+        );
+        let grid_only = base_plain.replace(",1,20,20}", ",1,27,20}");
+        assert_ne!(base_plain, grid_only);
+        super::require_native_flowchart_grid_only_change(
+            base_plain.as_bytes(),
+            grid_only.as_bytes(),
+        )?;
+        let truncated = grid_only.replace(&line_item, &format!("{{{line_head}}}"));
+        assert!(
+            super::require_native_flowchart_grid_only_change(
+                base_plain.as_bytes(),
+                truncated.as_bytes()
+            )
+            .is_err()
+        );
         let base = super::deflate_raw(base_plain.as_bytes())?;
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <GraphicalSchema xmlns="http://v8.1c.ru/8.3/xcf/scheme" version="2.20">
+	<GridHorizontalStep>27</GridHorizontalStep>
 	<Items>
 		<Start id="1" uuid="{start_uuid}">
 			<Properties>
@@ -17115,6 +17360,11 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         let packed = super::pack_business_process_flowchart_blob_from_xml(&base, xml.as_bytes())?;
         let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
 
+        assert!(text.contains(&format!("{{1,{style},1,27,20}}")));
+        super::validate_native_flowchart(text.as_bytes())?;
+        assert!(
+            super::validate_native_flowchart(text.replace(",3,2,", ",2,2,").as_bytes()).is_err()
+        );
         assert!(text.contains(r#""StartRenamed",11"#));
         assert!(text.contains(r#""BeforeStartRenamed""#));
         assert!(text.contains(r#""LineRenamed",12"#));

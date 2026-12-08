@@ -220,6 +220,19 @@ impl LegacyMetadataRecordLayout {
     }
 }
 
+/// The form record fields shared by the 8.3 and 8.5 descriptors.
+pub struct FormDescriptorRecordLayout;
+impl FormDescriptorRecordLayout {
+    pub const REVISION_SLOT: usize = 0;
+    pub const FORM_TYPE_SLOT: usize = 3;
+    pub const LEGACY_MEMBERS: usize = 5;
+    pub const INTERFACE_MODE_SLOT: usize = Self::LEGACY_MEMBERS;
+    pub const LEGACY_REVISION: &str = "13";
+    pub const EXTENDED_REVISION: &str = "14";
+    pub const DEFAULT_INTERFACE_MODE: &str = "0";
+    pub const MANAGED_TYPE: &str = "1";
+}
+
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
     pub const PROPERTIES_CLASS_ID: &'static str = "9cd510cd-abfc-11d4-9434-004095e12fc7";

@@ -1,6 +1,88 @@
 //! Consumer regressions; the one real CIM control is explicitly ROOT-selected.
 use super::*;
 
+fn postauth_provider_refusal(hresult: u32, status: i32) -> anyhow::Error {
+    CensusCollectorFailure::Provider {
+        operation: "Win32_Process CIM query",
+        hresult: hresult as i32,
+        status,
+    }
+    .into()
+}
+
+#[test]
+fn postauth_cim_refusal_restarts_the_entire_read_pair_once() {
+    let mut trace = Vec::new();
+    let result = retry_postauth_cim_attestation(Instant::now() + Duration::from_secs(5), || {
+        trace.push("first census");
+        trace.push("TCP observation");
+        trace.push("second census");
+        if trace.len() == 3 {
+            (Err(postauth_provider_refusal(0x80131500, 1)), false)
+        } else {
+            (Ok(("new first", "new TCP", "new second")), false)
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        trace,
+        [
+            "first census",
+            "TCP observation",
+            "second census",
+            "first census",
+            "TCP observation",
+            "second census",
+        ]
+    );
+    assert_eq!(result, ("new first", "new TCP", "new second"));
+
+    let mut attempts = 0;
+    let err = retry_postauth_cim_attestation::<()>(Instant::now() + Duration::from_secs(5), || {
+        attempts += 1;
+        (Err(postauth_provider_refusal(0x80131500, 1)), false)
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 2);
+    assert!(is_measured_postauth_cim_failure(&err));
+}
+
+#[test]
+fn postauth_cim_retry_refuses_unproved_custody_wrong_provider_and_expired_budget() {
+    for (failure, failed) in [
+        (postauth_provider_refusal(0x80131500, 1), true),
+        (postauth_provider_refusal(0x80131500, 2), false),
+        (postauth_provider_refusal(0x80041010, 1), false),
+        (
+            anyhow::anyhow!(
+                "census Win32_Process CIM query failed (HRESULT 0x80131500, CIM status 1)"
+            ),
+            false,
+        ),
+    ] {
+        let mut failure = Some(failure);
+        assert!(
+            retry_postauth_cim_attestation::<()>(Instant::now() + Duration::from_secs(5), || (
+                Err(failure.take().expect("unproved read must not retry")),
+                failed
+            ),)
+            .is_err()
+        );
+    }
+    assert!(
+        retry_postauth_cim_attestation::<()>(Instant::now(), || {
+            panic!("expired attestation must not read")
+        })
+        .is_err()
+    );
+    assert!(
+        retry_postauth_cim_attestation(Instant::now() + Duration::from_secs(5), || {
+            (Ok(()), true)
+        })
+        .is_err()
+    );
+}
+
 fn fixture() -> (ShutdownCensus, ProcessIdentity, BTreeSet<u32>) {
     let row = CensusIdentity {
         pid: 800,
@@ -82,6 +164,36 @@ fn census_observer_separate_original_never_becomes_seed_descendant_or_listener()
         }
         assert!(!admitted(&changed, &bound, &seeds), "{fault}");
     }
+}
+
+#[test]
+fn census_observer_foreign_ppid_reuse_requires_strictly_disjoint_birth_interval() {
+    let (mut census, bound, seeds) = fixture();
+    census.foreign.push(ForeignProcessFact {
+        pid: 900,
+        parent: bound.pid,
+        birth_filetime: Some(90),
+        executable_present: false,
+        executable_path_sha256: None,
+        command_present: false,
+        command_sha256: None,
+        private_root_marker: None,
+    });
+    assert!(admitted(&census, &bound, &seeds));
+    for birth in [
+        None,
+        Some(0),
+        Some(91),
+        Some(100),
+        Some(110),
+        Some(u64::MAX),
+    ] {
+        census.foreign[0].birth_filetime = birth;
+        assert!(!admitted(&census, &bound, &seeds), "{birth:?}");
+    }
+    census.foreign[0].birth_filetime = Some(90);
+    census.foreign[0].pid = bound.pid;
+    assert!(!admitted(&census, &bound, &seeds));
 }
 
 #[test]
@@ -497,7 +609,7 @@ fn root_selected_readonly_census_observer_original_handle_and_both() -> Result<(
         "-NoProfile".into(),
         "-NonInteractive".into(),
         "-Command".into(),
-        shutdown_census_script(&root, "", "0"),
+        shutdown_census_script(&root, "", "0", false, false),
     ];
     let outcome = protect_readonly(ReadonlyCustody::new(), |custody| {
         let original_index = custody.collectors.len();
@@ -505,10 +617,9 @@ fn root_selected_readonly_census_observer_original_handle_and_both() -> Result<(
         let raw = super::super::command::run(
             &mut custody.failed,
             &mut custody.collectors,
-            &tool.path,
-            &argv,
             deadline,
             || tool.check(),
+            || OriginalChild::spawn_at(&tool.path, &argv, deadline, None),
             |output| {
                 custody.terminal = Some(ReadonlyTerminal {
                     original_index,

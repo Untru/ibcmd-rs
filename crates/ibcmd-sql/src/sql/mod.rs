@@ -336,6 +336,20 @@ impl SqlExec {
     /// The built-in SQL Server client, or the external tools when the
     /// options name sqlcmd. Nothing connects until the first request.
     pub fn from_options(options: SqlOptions<'_>) -> Result<Self> {
+        Self::from_options_with_session(options, false)
+    }
+
+    /// Keep diagnostic reads, staging and publication on one SQL Server session.
+    /// A failed request closes that session and later requests cannot reconnect.
+    pub fn from_options_retaining_session(options: SqlOptions<'_>) -> Result<Self> {
+        anyhow::ensure!(
+            options.sqlcmd.is_none(),
+            "the original SQL session requires the built-in client"
+        );
+        Self::from_options_with_session(options, true)
+    }
+
+    fn from_options_with_session(options: SqlOptions<'_>, retained: bool) -> Result<Self> {
         let target = SqlTarget {
             server: options.server.to_owned(),
             database: None,
@@ -355,7 +369,12 @@ impl SqlExec {
                         options.password_env
                     );
                 }
-                Self::sql_server(target)
+                if retained {
+                    let client = mssql::MssqlClient::retained(target.clone())?;
+                    Ok(Self::with_client(target, Box::new(client)))
+                } else {
+                    Self::sql_server(target)
+                }
             }
         }
     }
