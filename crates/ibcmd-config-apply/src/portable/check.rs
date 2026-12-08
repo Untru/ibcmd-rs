@@ -241,7 +241,7 @@ pub(super) fn inventory(
     Ok(())
 }
 
-fn xml_dialect(profile: BootstrapProfile) -> &'static str {
+pub(super) fn xml_dialect(profile: BootstrapProfile) -> &'static str {
     match profile {
         BootstrapProfile::Platform83 => "2.20",
         BootstrapProfile::Platform85 => "2.21",

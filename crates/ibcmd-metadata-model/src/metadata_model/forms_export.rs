@@ -299,7 +299,7 @@ fn common_form(payload: &Brace, context: &ExportContext) -> Result<Element> {
 }
 
 /// An object's template: `{2,type,<header>}`.
-fn template(payload: &Brace) -> Result<Element> {
+pub(super) fn template(payload: &Brace) -> Result<Element> {
     let fields = record(payload, "2", "Template")?;
     let head = header(item(fields, 2)?)?;
     let properties =

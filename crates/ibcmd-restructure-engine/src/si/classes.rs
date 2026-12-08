@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 
 use super::{SiMain, parse};
 
-fn order(main: &SiMain) -> Result<Vec<usize>> {
+fn used_order(main: &SiMain) -> Result<Vec<usize>> {
     ensure!(
         main.classes.iter().collect::<BTreeSet<_>>().len() == main.classes.len()
             && main
@@ -29,8 +29,13 @@ fn order(main: &SiMain) -> Result<Vec<usize>> {
             order.push(record.kind);
         }
     }
+    Ok(order)
+}
+
+fn order(main: &SiMain) -> Result<Vec<usize>> {
+    let order = used_order(main)?;
     ensure!(
-        used.len() == main.classes.len(),
+        order.len() == main.classes.len(),
         "registry contains an unreferenced class"
     );
     Ok(order)
@@ -95,6 +100,23 @@ pub(crate) fn append_classes(text: &[u8], additional: &[&str]) -> Result<Vec<u8>
 pub(crate) fn canonical_classes(text: &[u8]) -> Result<Vec<u8>> {
     let main = parse(text)?;
     let order = order(&main)?;
+    remap(text, &main, &order)
+}
+
+/// Reindex the complete registry after deleting one proved leaf. Its class
+/// may cease to be used; every other class must still have a record.
+pub(super) fn classes_after_leaf_removal(text: &[u8], class: usize) -> Result<Vec<u8>> {
+    let main = parse(text)?;
+    let order = used_order(&main)?;
+    ensure!(
+        class < main.classes.len()
+            && (0..main.classes.len()).all(|index| index == class || order.contains(&index)),
+        "registry leaf removal unbinds an unrelated class"
+    );
+    remap(text, &main, &order)
+}
+
+fn remap(text: &[u8], main: &SiMain, order: &[usize]) -> Result<Vec<u8>> {
     if order == (0..main.classes.len()).collect::<Vec<_>>() {
         return Ok(text.to_vec());
     }

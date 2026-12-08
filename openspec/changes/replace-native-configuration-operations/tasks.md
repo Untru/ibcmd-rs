@@ -293,6 +293,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   unchanged physical storage and settled repeat, and refusal on drift.
   [Design](design-existing-eds-field-projection.md#inverse-of-one-retained-tail-field),
   [evidence](evidence/retained-eds-file-inverse-7aw.md).
+- [x] 7ax (#817). Add and reverse one primary DataCompositionSchema
+  Template in an existing Report on File 8.3.27.2214 and 8.5.1.1529.
+  Bind the retained owner, exact descriptor/body and cache state, and
+  verify prior-image recovery, unchanged physical storage and repeat.
+  [Design](design-existing-file-report-main-schema.md),
+  [evidence](evidence/retained-report-primary-schema-file-7ax.md).
 - [x] 7ay (#817). Omit one retained Catalog TextDocument template body
   through whole-source MSSQL import and apply on 8.3.27.2214 and
   8.5.1.1529. Verify exact SQL rollback, retained metadata and application
