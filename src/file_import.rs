@@ -472,6 +472,7 @@ fn prepare_locked(
                 kind: crate::mssql::StageKind::Patch,
                 source_root: &tree,
                 tree: crate::mssql::TreeFiles::Unlisted,
+                original: None,
                 removed: &[],
                 path_prefix: &[],
                 source_version: Some(version),

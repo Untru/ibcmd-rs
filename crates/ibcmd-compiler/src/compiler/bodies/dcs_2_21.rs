@@ -343,18 +343,39 @@ pub fn store_absolute_png_values(
     xml: &str,
     read_png: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Option<String>> {
-    use ibcmd_schema::{
-        DCS_PICTURE_PNG_FILE, DCS_PICTURE_PNG_SIGNATURE, dcs_absolute_picture_members,
-        dcs_inline_picture_xml,
-    };
+    use ibcmd_schema::{DCS_PICTURE_PNG_FILE, DCS_PICTURE_PNG_SIGNATURE, dcs_inline_picture_xml};
     if !xml.contains(DCS_PICTURE_PNG_FILE) {
         return Ok(None);
     }
     let mut edits = XmlEdits::new(xml)?;
-    let mut reader = Some(read_png);
-    let mut base64 = String::new();
-    for element in 0..edits.elements.len() {
-        let item = &edits.elements[element];
+    let elements = absolute_png_elements(xml, &edits)?;
+    if elements.is_empty() {
+        return Ok(None);
+    }
+    let png = read_png()?;
+    if !png.starts_with(DCS_PICTURE_PNG_SIGNATURE) {
+        bail!("the DCS picture companion is not a PNG");
+    }
+    let stored = dcs_inline_picture_xml(VALUE_TAG, &ibcmd_1c_text::encode_base64(&png));
+    for element in elements {
+        edits.replace(element, &stored);
+    }
+    edits.finish().map(Some)
+}
+
+/// Whether compilation of this DCS source reads the external PNG companion.
+pub fn has_absolute_png_companion(xml: &str) -> Result<bool> {
+    if !xml.contains(ibcmd_schema::DCS_PICTURE_PNG_FILE) {
+        return Ok(false);
+    }
+    Ok(!absolute_png_elements(xml, &XmlEdits::new(xml)?)?.is_empty())
+}
+
+fn absolute_png_elements(xml: &str, edits: &XmlEdits<'_>) -> Result<Vec<usize>> {
+    use ibcmd_schema::dcs_absolute_picture_members;
+
+    let mut members = Vec::new();
+    for (element, item) in edits.elements.iter().enumerate() {
         if item.tag != VALUE_TAG || item.self_closing {
             continue;
         }
@@ -384,19 +405,9 @@ pub fn store_absolute_png_values(
             ],
         )?;
         require_picture_lines(xml, item.open_start, item.line_end, item.self_closing)?;
-        if let Some(reader) = reader.take() {
-            let png = reader()?;
-            if !png.starts_with(DCS_PICTURE_PNG_SIGNATURE) {
-                bail!("the DCS picture companion is not a PNG");
-            }
-            base64 = ibcmd_1c_text::encode_base64(&png);
-        }
-        edits.replace(element, &dcs_inline_picture_xml(VALUE_TAG, &base64));
+        members.push(element);
     }
-    if reader.is_some() {
-        return Ok(None);
-    }
-    edits.finish().map(Some)
+    Ok(members)
 }
 
 /// Publishes native inline DCS PNG values and their one deduplicated sidecar.

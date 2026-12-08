@@ -13,6 +13,7 @@ use ibcmd_schema::common_attribute::{
     SessionParameterLayout,
 };
 use ibcmd_schema::defined_type::DefinedTypeLayout;
+use ibcmd_schema::metadata_child_storage_facts::FILTER_CRITERION_FORM_COLLECTION;
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -590,7 +591,6 @@ fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
 
 const SETTINGS_STORAGE_TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
-const FILTER_CRITERION_FORMS: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
 const FILTER_CRITERION_COMMANDS: &str = "23fa3b84-220a-40e9-8331-e588bed87f7d";
 
 /// The items of the row's collection `class` (after `{1,<payload>,<n>,...}`).
@@ -705,7 +705,7 @@ fn filter_criterion(root: &[Brace], context: &ExportContext) -> Result<Element> 
         .child(localized_element("Explanation", item(fields, 12)?)?);
     let mut children = el("ChildObjects").children(owned(
         "Form",
-        collection(root, FILTER_CRITERION_FORMS)?,
+        collection(root, FILTER_CRITERION_FORM_COLLECTION)?,
         &full_name,
         context,
     )?);

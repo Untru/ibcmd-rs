@@ -1063,15 +1063,19 @@ mod tests {
             .unwrap();
         assert!(initial.require_config_apply_supported().is_err());
         assert!(initial.require_config_apply_dynamic_supported().is_err());
-        // Known XML builds are not evidence for another native write protocol.
-        let unmeasured = crate::platform::parse("8.3.27.2342").unwrap();
-        assert!(unmeasured.is_exact_build());
-        assert!(unmeasured.native_profile().is_none());
+        let online_source = profile("8.3.27.2342");
+        assert_eq!(
+            online_source,
+            MssqlNativePlatformProfile::Platform8_3_27_2342
+        );
+        online_source
+            .require_online_configuration_module_source_supported()
+            .unwrap();
+        assert!(online_source.require_config_apply_supported().is_err());
         assert!(
-            profile_of(unmeasured)
-                .unwrap_err()
-                .to_string()
-                .contains("8.3.27.2342")
+            online_source
+                .require_config_apply_dynamic_supported()
+                .is_err()
         );
         assert!(crate::platform::parse("8.5.1.1151").is_err());
     }

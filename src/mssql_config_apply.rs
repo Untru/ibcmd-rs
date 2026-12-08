@@ -21,5 +21,7 @@ pub(crate) use ibcmd_config_apply::mssql_config_apply::refusal_report;
 pub mod dynamic {
     pub use ibcmd_config_apply::mssql_config_apply::dynamic::*;
 
-    pub(crate) use ibcmd_config_apply::mssql_config_apply::dynamic::SourceOwnerPreimages;
+    pub(crate) use ibcmd_config_apply::mssql_config_apply::dynamic::{
+        SourceOwnerPreimages, prove_staged_metadata,
+    };
 }

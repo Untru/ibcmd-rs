@@ -38,15 +38,18 @@ const SERVICE_CLASSES: [&str; 16] = [
     "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb",
 ];
 
-pub(super) const CONFIG_FILTER: &str =
-    "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
+pub(super) use crate::mssql_main_activation::DYNAMIC_CONFIG_FILTER as CONFIG_FILTER;
 const PARAMS_FILTER: &str = "FileName = N'siVersions' OR FileName LIKE N'%.si' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
+// The measured larger Config stage does not change the supported service or
+// node-table inventories.
+const MAX_SERVICE_ROWS: usize = 128;
+const MAX_NODE_ROWS: usize = 128;
 
 /// Bound before any blob read, and reject multipart, malformed metadata and duplicate keys.
-fn bounded(rows: &[RowMeta]) -> Result<()> {
+fn bounded(rows: &[RowMeta], row_limit: usize) -> Result<()> {
     ensure!(
-        rows.len() <= MAX_ROWS,
-        "pending service inventory exceeds {MAX_ROWS} rows"
+        rows.len() <= row_limit,
+        "pending service inventory exceeds {row_limit} rows"
     );
     let mut keys = HashSet::new();
     let mut bytes = 0usize;
@@ -100,7 +103,7 @@ pub(super) fn ordinary_alias_name(name: &str, history: &[String]) -> Result<Stri
 }
 
 pub(super) fn inventory(client: &dyn SqlClient, db: &str) -> Result<Vec<RowMeta>> {
-    read_inventory(client, db, "Config", CONFIG_FILTER)
+    read_inventory(client, db, "Config", CONFIG_FILTER, MAX_ROWS)
 }
 
 fn read_inventory(
@@ -108,6 +111,7 @@ fn read_inventory(
     db: &str,
     table: &str,
     filter: &str,
+    row_limit: usize,
 ) -> Result<Vec<RowMeta>> {
     let summary = client.query_rows(&format!("SELECT COUNT_BIG(*), ISNULL(SUM(CONVERT(bigint, DATALENGTH(BinaryData))), 0), ISNULL(MAX(CONVERT(bigint, DATALENGTH(BinaryData))), 0) FROM {db}.dbo.{table} WHERE {filter}"), &[])?;
     let size = summary
@@ -115,7 +119,7 @@ fn read_inventory(
         .ok_or_else(|| anyhow!("missing service inventory size"))?;
     let count = size.i64(0)?;
     ensure!(
-        (0..=MAX_ROWS as i64).contains(&count)
+        (0..=row_limit as i64).contains(&count)
             && size.i64(1)? <= MAX_PLAN_BYTES as i64
             && size.i64(2)? <= MAX_ROW_BYTES as i64,
         "unmeasured service inventory size"
@@ -125,10 +129,10 @@ fn read_inventory(
         client,
         &format!(
             "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo",
-            MAX_ROWS + 1
+            row_limit + 1
         ),
     )?;
-    bounded(&rows)?;
+    bounded(&rows, row_limit)?;
     ensure!(
         rows.len() as i64 == count,
         "service inventory changed while being read"
@@ -237,8 +241,9 @@ pub(super) fn guard(table: &str, filter: &str, rows: &[RowMeta]) -> String {
         rows.len()
     );
     for row in rows {
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{}' AND PartNo = {} AND CONVERT(bigint, DataSize) = {} AND DATALENGTH(BinaryData) = {} AND Attributes = {} AND CONVERT(varchar(27), Creation, 121) = '{}' AND CONVERT(varchar(27), Modified, 121) = '{}' AND HASHBYTES('SHA2_256', BinaryData) = 0x{}) <> 1 THROW 57209, 'Pending {table} row drifted', 1;",
-            quote_string(&row.name), row.part, row.data_size, row.byte_len, row.attributes,
+        let name = quote_string(&row.name);
+        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{name}' AND PartNo = {} AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{name}') AND DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{name}') AND CONVERT(bigint, DataSize) = {} AND DATALENGTH(BinaryData) = {} AND Attributes = {} AND CONVERT(varchar(27), Creation, 121) = '{}' AND CONVERT(varchar(27), Modified, 121) = '{}' AND HASHBYTES('SHA2_256', BinaryData) = 0x{}) <> 1 THROW 57209, 'Pending {table} row drifted', 1;",
+            row.part, row.data_size, row.byte_len, row.attributes,
             quote_string(&row.creation), quote_string(&row.modified), row.sha256).unwrap();
     }
     sql
@@ -302,7 +307,7 @@ fn version_names(plain: &[u8]) -> Result<BTreeSet<String>> {
 }
 
 pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> Result<Collection> {
-    let rows = read_inventory(client, db, "Params", PARAMS_FILTER)?;
+    let rows = read_inventory(client, db, "Params", PARAMS_FILTER, MAX_SERVICE_ROWS)?;
     let ordinary = validate_service_rows(&rows, history)?;
     let by_name: HashMap<_, _> = rows
         .iter()
@@ -334,7 +339,7 @@ pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> R
 }
 
 fn validate_service_rows(rows: &[RowMeta], history: &[String]) -> Result<Vec<RowMeta>> {
-    bounded(rows)?;
+    bounded(rows, MAX_SERVICE_ROWS)?;
     let expected = service_names();
     let mut ordinary = Vec::new();
     let mut generations: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -615,10 +620,13 @@ pub(super) fn node_guard(
     expected: &[super::objects::RegistrationNode],
 ) -> Result<String> {
     let mut types = Vec::new();
-    client.read_rows(&format!("SELECT DISTINCT TOP ({}) CONVERT(bigint, CONVERT(int, _NodeTRef)), CONVERT(varchar(8), _NodeTRef, 2) FROM {db}.dbo._ConfigChngR ORDER BY 1", MAX_ROWS + 1), &[], &mut |row| {
+    client.read_rows(&format!("SELECT DISTINCT TOP ({}) CONVERT(bigint, CONVERT(int, _NodeTRef)), CONVERT(varchar(8), _NodeTRef, 2) FROM {db}.dbo._ConfigChngR ORDER BY 1", MAX_NODE_ROWS + 1), &[], &mut |row| {
         types.push((row.i64(0)?, row.text(1)?.to_ascii_uppercase())); Ok(())
     })?;
-    ensure!(types.len() <= MAX_ROWS, "node type inventory is too large");
+    ensure!(
+        types.len() <= MAX_NODE_ROWS,
+        "node type inventory is too large"
+    );
     let mut images = Vec::new();
     for (plan, kind) in types {
         ensure!(
@@ -626,10 +634,13 @@ pub(super) fn node_guard(
             "unmeasured node type"
         );
         let mut rows = Vec::new();
-        client.read_rows(&format!("SELECT TOP ({}) CONVERT(varchar(32), _IDRRef, 2), CASE WHEN _PredefinedID = 0x00000000000000000000000000000000 THEN 0 ELSE 1 END, CONVERT(int, _Marked) FROM {db}.dbo._Node{plan} ORDER BY _IDRRef", MAX_ROWS + 1), &[], &mut |row| {
+        client.read_rows(&format!("SELECT TOP ({}) CONVERT(varchar(32), _IDRRef, 2), CASE WHEN _PredefinedID = 0x00000000000000000000000000000000 THEN 0 ELSE 1 END, CONVERT(int, _Marked) FROM {db}.dbo._Node{plan} ORDER BY _IDRRef", MAX_NODE_ROWS + 1), &[], &mut |row| {
             rows.push((row.text(0)?.to_ascii_uppercase(), row.i64(1)?, row.i64(2)?)); Ok(())
         })?;
-        ensure!(rows.len() <= MAX_ROWS, "node table inventory is too large");
+        ensure!(
+            rows.len() <= MAX_NODE_ROWS,
+            "node table inventory is too large"
+        );
         images.push((plan, kind, rows));
     }
     render_node_guard(&images, expected)

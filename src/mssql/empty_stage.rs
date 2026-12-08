@@ -1962,6 +1962,7 @@ fn stage_base_free(
         version_replacements: Vec::new(),
         verification,
         overrides: None,
+        exact_stage: None,
     })
 }
 

@@ -3,16 +3,16 @@
 #![allow(dead_code)] // Shared private child also contains unrelated shutdown owners.
 
 mod common;
-#[path = "../crates/ibcmd-mssql-live/src/mssql_managed_worker/identity.rs"]
-mod identity;
-use identity::ProcessIdentity;
-#[path = "../crates/ibcmd-mssql-live/src/mssql_managed_worker/child.rs"]
-mod child;
-#[path = "../crates/ibcmd-mssql-live/src/mssql_managed_worker/command.rs"]
-mod managed_command;
+#[allow(
+    unused_imports,
+    reason = "the shared modules' libtest cases do not run in this harness"
+)]
+#[path = "managed_command_deadline/modules.rs"]
+mod mssql_managed_worker;
 #[path = "../crates/ibcmd-mssql-live/src/rac_process.rs"]
 mod rac_process;
 
+use mssql_managed_worker::{child::OriginalChild, command as managed_command};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -120,8 +120,6 @@ fn scenario(name: &str, marker: &Path) {
             let result = managed_command::run(
                 &mut failed,
                 &mut originals,
-                &executable,
-                &arguments("empty", marker),
                 deadline,
                 || {
                     if name == "late-tool-check" {
@@ -132,6 +130,14 @@ fn scenario(name: &str, marker: &Path) {
                     }
                     Ok(())
                 },
+                || {
+                    OriginalChild::spawn_at(
+                        &executable,
+                        &arguments("empty", marker),
+                        deadline,
+                        None,
+                    )
+                },
                 managed_command::strict_text,
             );
             assert!(result.is_err());
@@ -141,7 +147,7 @@ fn scenario(name: &str, marker: &Path) {
         "late-queued-terminal" => {
             let deadline = Instant::now() + Duration::from_millis(150);
             let mut original =
-                child::OriginalChild::spawn_at(&executable, &arguments("empty", marker), deadline)
+                OriginalChild::spawn_at(&executable, &arguments("empty", marker), deadline, None)
                     .unwrap();
             std::thread::sleep(Duration::from_millis(200));
             assert!(original.completed_at(deadline).is_err());
@@ -170,10 +176,9 @@ fn scenario(name: &str, marker: &Path) {
             let result = managed_command::run(
                 &mut failed,
                 &mut originals,
-                &executable,
-                &arguments(role, marker),
                 deadline,
                 || Ok(()),
+                || OriginalChild::spawn_at(&executable, &arguments(role, marker), deadline, None),
                 |output| {
                     if name == "nonzero-receipt" {
                         assert_eq!(output.0, 7);
@@ -215,27 +220,39 @@ fn scenario(name: &str, marker: &Path) {
         if name == "inherited-stdout" {
             std::thread::sleep(Duration::from_millis(4200));
         }
+        let deadline = Instant::now() + Duration::from_secs(2);
         let result = managed_command::run(
             &mut failed,
             &mut originals,
-            &executable,
-            &arguments("empty", &next_marker),
-            Instant::now() + Duration::from_secs(2),
+            deadline,
             || Ok(()),
+            || {
+                OriginalChild::spawn_at(
+                    &executable,
+                    &arguments("empty", &next_marker),
+                    deadline,
+                    None,
+                )
+            },
             managed_command::strict_text,
         );
         assert!(result.is_err());
         assert!(!next_marker.exists());
         assert_eq!(originals.len(), 1);
     } else {
+        let deadline = Instant::now() + Duration::from_secs(3);
         assert_eq!(
             managed_command::run(
                 &mut failed,
                 &mut originals,
-                &executable,
-                &arguments("empty", &next_marker),
-                Instant::now() + Duration::from_secs(3),
+                deadline,
                 || Ok(()),
+                || OriginalChild::spawn_at(
+                    &executable,
+                    &arguments("empty", &next_marker),
+                    deadline,
+                    None
+                ),
                 managed_command::strict_text
             )
             .unwrap(),
