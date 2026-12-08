@@ -66,6 +66,7 @@ pub struct ChangeContext {
     enum_order: EnumOrderBackend,
     file_role_rights: Option<String>,
     file_eds_field: Option<EdsPublication>,
+    file_report_schema: Option<super::ReportSchemaPublication>,
     retained_template_omission: Option<super::RetainedTemplateOmission>,
 }
 
@@ -94,6 +95,7 @@ impl ChangeContext {
             enum_order: EnumOrderBackend::Disabled,
             file_role_rights: None,
             file_eds_field: None,
+            file_report_schema: None,
             retained_template_omission: None,
         })
     }
@@ -130,6 +132,14 @@ impl ChangeContext {
 
     pub(crate) fn has_file_eds_field(&self) -> bool {
         self.file_eds_field.is_some()
+    }
+
+    pub(crate) fn with_file_report_schema(
+        mut self,
+        publication: super::ReportSchemaPublication,
+    ) -> Self {
+        self.file_report_schema = Some(publication);
+        self
     }
 
     pub(crate) fn with_retained_template_omission(
@@ -220,6 +230,7 @@ pub fn plan_change(
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()
         || context.has_file_eds_field()
+        || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()
     {
         None
@@ -253,6 +264,9 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(schema) = &context.file_report_schema {
+        schema.retain_stage(&mut output);
+    }
     if let Some(body) = context.file_role_rights.as_deref() {
         // Keep unrelated preimages. The ordinary generation's checked
         // service rows travel with the new Rights body and versions map.
@@ -294,6 +308,9 @@ pub fn plan_change(
     }
     if let Some(eds) = &context.file_eds_field {
         eds.publish(&mut output, now)?;
+    }
+    if let Some(schema) = &context.file_report_schema {
+        schema.publish(&mut output, now)?;
     }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(

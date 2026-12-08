@@ -1,4 +1,4 @@
-//! Explicit own resident-generation operations. The artifact never supplies SQL.
+//! PostgreSQL recovery and retained-generation finalization.
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -9,7 +9,7 @@ use crate::sql::postgres::PgClient;
 
 #[derive(Debug, Args)]
 pub struct PostgresConfigRecoverArgs {
-    /// Immutable artifact directory of an own Catalog rebuild or retained Enum reorder.
+    /// Sealed PostgreSQL recovery artifact from an own publication.
     pub artifact: PathBuf,
     #[arg(long)]
     pub settings: Option<PathBuf>,
@@ -45,7 +45,7 @@ pub fn run(args: &PostgresConfigRecoverArgs, finalize: bool) -> Result<()> {
     })?;
     let target = config
         .postgres()?
-        .context("PostgreSQL resident recovery target required")?;
+        .context("PostgreSQL recovery target required")?;
     let client = PgClient::new(target);
     if finalize {
         ibcmd_config_apply::postgres_apply::finalize(&client, &args.artifact)?;

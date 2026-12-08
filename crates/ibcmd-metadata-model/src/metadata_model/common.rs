@@ -681,6 +681,25 @@ use ibcmd_schema::external_named::{
 };
 
 impl Template {
+    /// Read an owned Template only if its entire descriptor is represented.
+    pub fn from_owned_brace(row: &Brace) -> Result<Self> {
+        let payload = row
+            .as_list()
+            .and_then(|fields| fields.get(1))
+            .ok_or_else(|| anyhow!("missing owned Template descriptor payload"))?;
+        let element = forms_export::template(payload)?;
+        let properties = child_properties(&element)?;
+        let template = Self {
+            header: Header::of_child(&element)?,
+            template_type: enum_prop(properties, "TemplateType", TEMPLATE_TYPES)?,
+        };
+        anyhow::ensure!(
+            template.to_owned_brace() == *row,
+            "owned Template descriptor has unrepresented stored fields"
+        );
+        Ok(template)
+    }
+
     pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
         let p = object.properties()?;
         Ok(Self {
