@@ -205,7 +205,7 @@ pub(crate) fn project_designer_root_event_order(config: &mut Configuration) {
 
 fn project_form_root_event_order(body: &mut morph1c_core::ir::FormBody) {
     use ibcmd_core::identity::ObjectUuid;
-    use morph1c_core::ir::{NativeFormEventOrder, form_event_guid};
+    use morph1c_core::ir::{form::NativeFormEventOrder, form_event_guid};
 
     if body.native_event_order.is_some() || body.events.len() < 2 {
         return;
@@ -1876,7 +1876,7 @@ mod tests {
 
     #[test]
     fn clean_edt_orders_single_owner_native_event_groups_by_identifier() {
-        use morph1c_core::ir::{FormBody, FormEvent, NativeFormEventOrder};
+        use morph1c_core::ir::{FormBody, FormEvent, form::NativeFormEventOrder};
 
         let mut body = FormBody::new();
         body.events = ["OnCreateAtServer", "ChoiceProcessing"]
