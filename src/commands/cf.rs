@@ -43,7 +43,6 @@ use crate::{
     commands::platform::PlatformFlag,
     compiler::{
         CompileAxes, CompileRequest, PrepackedSource, SourcePayload,
-        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree},
         overlay::compile_overlay_with_retained_budget,
     },
     module_blob::{
@@ -808,18 +807,18 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
             })?;
         return bootstrap_extension(args, storage_profile);
     }
+    let Some(storage_profile) = target
+        .storage_profile
+        .as_ref()
+        .map(|coordinate| coordinate.value.clone())
+    else {
+        return Err(bootstrap_failure(
+            &args,
+            "invalid_target_profile",
+            format!("target profile `{profile_id}` names no storage profile"),
+        ));
+    };
     if args.base_free {
-        let Some(storage_profile) = target
-            .storage_profile
-            .as_ref()
-            .map(|coordinate| coordinate.value.clone())
-        else {
-            return Err(bootstrap_failure(
-                &args,
-                "invalid_target_profile",
-                format!("target profile `{profile_id}` names no storage profile"),
-            ));
-        };
         return bootstrap_base_free(args, storage_profile);
     }
     let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
@@ -832,43 +831,33 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
             ),
         )
     })?;
-    let source_bytes = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>();
-    let limits = limits_for_len(source_bytes)
+    let counts = inspect_bootstrap_source_tree(&tree)
+        .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
+    let (patch, retained) =
+        crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
+            .map_err(|source| {
+                bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
+            })?;
+    let storage_entries = patch.len();
+    let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
-    let axes = args.source_version.version_axes();
-    let compilation = compile_bootstrap_source_tree(&tree, axes.xml_dialect().clone(), target)
-        .map_err(|source| bootstrap_compile_failure(&args, &source))?;
-    let source_files = compilation.source_files();
-    let metadata_files = compilation.metadata_files();
-    let asset_files = compilation.asset_files();
-    let non_source_files = compilation.non_source_files();
-    let storage_entries = compilation.patch().len();
     let revision = match args.revision {
         CfRevision::Format15 => Revision::Format15,
         CfRevision::Format16 => Revision::Format16,
     };
-    let mut cf_profile = BootstrapCfProfile::new(
-        revision,
-        args.storage_version,
-        compilation.storage_profile().clone(),
-    )
-    .with_reserved(args.reserved);
+    let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
+        .with_reserved(args.reserved);
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication =
-        publish_bootstrap_patch_new(compilation.into_patch(), cf_profile, &args.output, limits)
-            .map_err(|source| {
-                bootstrap_failure(
-                    &args,
-                    "bootstrap_publish_failed",
-                    format!("failed to publish bootstrap CF: {source}"),
-                )
-            })?;
+    let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
+        .map_err(|source| {
+            bootstrap_failure(
+                &args,
+                "bootstrap_publish_failed",
+                format!("failed to publish bootstrap CF: {source}"),
+            )
+        })?;
 
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -882,10 +871,10 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         storage_version: args.storage_version,
         page_size: args.page_size,
         reserved: args.reserved,
-        source_files,
-        metadata_files,
-        asset_files,
-        non_source_files,
+        source_files: counts.source_files,
+        metadata_files: counts.metadata_files,
+        asset_files: counts.asset_files,
+        non_source_files: counts.non_source_files,
         materialized_form_assets: Vec::new(),
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
@@ -1176,15 +1165,133 @@ fn bootstrap_failure(
     bootstrap_failure_many(args, vec![diagnostic(code, message)])
 }
 
-/// Renders a [`BootstrapCompileError`] as two report entries: the stable
-/// `bootstrap_compile_failed` umbrella every consumer already keys on, followed
-/// by the typed record naming the structural rule that rejected the tree, the
-/// exact source file, and — where the rule compares two sets — what was
-/// required against what was found.  Without the second entry the report only
-/// says that compilation failed, not what or where.
-fn bootstrap_compile_failure(
+struct BootstrapTreeCounts {
+    source_files: usize,
+    metadata_files: usize,
+    asset_files: usize,
+    non_source_files: usize,
+}
+
+struct BootstrapTreeValidationError {
+    code: &'static str,
+    path: String,
+    message: String,
+}
+
+fn inspect_bootstrap_source_tree(
+    tree: &ibcmd_xml::source_tree::SourceTree,
+) -> Result<BootstrapTreeCounts, BootstrapTreeValidationError> {
+    use crate::compiler::families::assets::SourceAssetRegistry;
+    use ibcmd_xml::{AttributeKind, XmlNode, XmlReader};
+
+    const MANIFEST_PATH: &str = "ConfigDumpInfo.xml";
+    const MANIFEST_ROOT: &str = "ConfigDumpInfo";
+    const MANIFEST_NS: &str = "http://v8.1c.ru/8.3/xcf/dumpinfo";
+
+    let mut owners: Vec<(String, String)> = Vec::new();
+    let mut consumed = std::collections::BTreeSet::<usize>::new();
+    let mut metadata_files = 0usize;
+    let mut non_source_files = 0usize;
+
+    for (index, entry) in tree.entries().iter().enumerate() {
+        let path = entry.path().as_str();
+        if !path.to_ascii_lowercase().ends_with(".xml") {
+            continue;
+        }
+        let Ok(doc) = XmlReader::from_slice(entry.bytes()) else {
+            continue;
+        };
+        let root = doc.root();
+        let prefix = root.name().prefix();
+        let ns = root.attributes().iter().find_map(|attr| match attr.kind() {
+            AttributeKind::Namespace(declared) if declared.as_deref() == prefix => {
+                Some(attr.value())
+            }
+            _ => None,
+        });
+        let is_manifest_root = root.name().local() == MANIFEST_ROOT && ns == Some(MANIFEST_NS);
+        if path == MANIFEST_PATH && !is_manifest_root {
+            return Err(BootstrapTreeValidationError {
+                code: "non_source_document_mismatch",
+                path: path.to_owned(),
+                message: format!(
+                    "`{MANIFEST_PATH}` is reserved for the export inventory manifest, but this document's root element is `{}`",
+                    root.name().raw()
+                ),
+            });
+        }
+        if path != MANIFEST_PATH && is_manifest_root {
+            return Err(BootstrapTreeValidationError {
+                code: "non_source_document_mismatch",
+                path: path.to_owned(),
+                message: format!(
+                    "export inventory manifest root `{{{MANIFEST_NS}}}{MANIFEST_ROOT}` is only valid at `{MANIFEST_PATH}`"
+                ),
+            });
+        }
+        if is_manifest_root {
+            non_source_files += 1;
+            consumed.insert(index);
+            continue;
+        }
+        if root.name().local() == "MetaDataObject" {
+            let family = root.children().iter().find_map(|node| match node {
+                XmlNode::Element(el) => Some(el.name().local().to_owned()),
+                _ => None,
+            });
+            if let Some(family) = family {
+                let owner_dir = if family == "Configuration" {
+                    String::new()
+                } else {
+                    path.strip_suffix(".xml").unwrap_or(path).to_owned()
+                };
+                owners.push((family, owner_dir));
+                metadata_files += 1;
+                consumed.insert(index);
+            }
+        }
+    }
+
+    let registry = SourceAssetRegistry;
+    let mut asset_files = 0usize;
+    for (index, entry) in tree.entries().iter().enumerate() {
+        if consumed.contains(&index) {
+            continue;
+        }
+        let path = entry.path().as_str();
+        let matched = owners.iter().any(|(family, owner_dir)| {
+            let relative = if owner_dir.is_empty() {
+                path.strip_prefix("Ext/")
+            } else {
+                path.strip_prefix(owner_dir.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            relative.is_some_and(|rel| {
+                registry.route_by_relative_path(family, rel).is_some() || rel.starts_with("Ext/")
+            })
+        });
+        if matched {
+            asset_files += 1;
+        } else {
+            return Err(BootstrapTreeValidationError {
+                code: "unconsumed_source",
+                path: path.to_owned(),
+                message: format!("unconsumed source file `{path}`"),
+            });
+        }
+    }
+
+    Ok(BootstrapTreeCounts {
+        source_files: tree.entries().len(),
+        metadata_files,
+        asset_files,
+        non_source_files,
+    })
+}
+
+fn bootstrap_source_validation_failure(
     args: &CfBootstrapArgs,
-    error: &BootstrapCompileError,
+    error: &BootstrapTreeValidationError,
 ) -> CfCommandError {
     bootstrap_failure_many(
         args,
@@ -1192,21 +1299,21 @@ fn bootstrap_compile_failure(
             diagnostic(
                 "bootstrap_compile_failed",
                 format!(
-                    "source tree cannot be bootstrapped: {error}. \
-                     This command used the limited legacy bootstrap compiler. \
+                    "source tree cannot be bootstrapped: {}. \
                      For native XML trees, try \
                      ibcmd-rs cf bootstrap --base-free --platform <version> <source-dir> <output.cf>. \
                      The --base-free option requires a build from sources newer than v0.4.0; \
                      published v0.4.0 lacks this option. \
-                     The following diagnostics retain the exact rejected file and rule."
+                     The following diagnostics retain the exact rejected file and rule.",
+                    error.message
                 ),
             ),
             CfDiagnostic {
-                code: error.code(),
-                message: error.to_string(),
-                element: error.source_path().map(str::to_owned),
-                expected: error.expected(),
-                actual: error.actual(),
+                code: error.code,
+                message: error.message.clone(),
+                element: Some(error.path.clone()),
+                expected: None,
+                actual: None,
             },
         ],
     )

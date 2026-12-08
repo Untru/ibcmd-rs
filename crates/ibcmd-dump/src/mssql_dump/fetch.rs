@@ -375,6 +375,7 @@ fn read_row_parts(client: &dyn SqlClient, query: &str) -> Result<Vec<BinaryConfi
 
 /// Every Config row a selection names (or every one), assembled from its
 /// parts.
+#[cfg(test)]
 pub(super) fn fetch_rows(
     sql: &SqlExec,
     database: &str,

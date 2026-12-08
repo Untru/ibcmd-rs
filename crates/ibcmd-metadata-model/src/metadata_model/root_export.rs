@@ -633,17 +633,14 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     }
     let compatibility = version_text(compat_26);
     // The extension compatibility the platform prints: its own edition for
-    // an older tuple and for ordinary V76; preserve the staged V68 rule.
-    let extension_compatibility = if shape < own_shape || shape == ConfigurationShape::V76 {
-        // Ordinary V76 at stored 80327/80327 still prints 80501 when read
-        // by 8.5 (native 8.5.1.1529). The reader edition is independent of
-        // the stored compatibility used by the inverse compiler.
-        platform.compatibility_mode()
-    } else if staged {
-        version_text(compat_43)
-    } else {
-        compatibility.clone()
-    };
+    // ordinary V67/V68/V76 configurations (matching native 8.3.27.2214 and
+    // 8.5.1.1529), preserving field 43 on staged split-compatibility rows.
+    let extension_compatibility =
+        if staged && shape == own_shape && shape == ConfigurationShape::V68 {
+            version_text(compat_43)
+        } else {
+            platform.compatibility_mode()
+        };
 
     // Default roles (field 39; field 12 keeps the first of them) and
     // Configuration <Content> (field 27). Both store design-time reference lists.
@@ -1332,6 +1329,17 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // A non-staged V68 row storing an older compatibility in both fields 26
+        // and 43 still prints the reading platform's edition for
+        // ConfigurationExtensionCompatibilityMode (matching native 8.3.27.2214).
+        let older_v68 = text.replace("80327", "80321");
+        assert_ne!(older_v68, text);
+        let exported_older =
+            export_descriptor("Configuration", older_v68.as_bytes(), &context).unwrap();
+        assert!(exported_older.contains("<CompatibilityMode>Version8_3_21</CompatibilityMode>"));
+        assert!(exported_older.contains(
+            "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
+        ));
         // Legacy `Version8_1` stores `1` in field 26 while field 43 keeps the
         // platform's extension compatibility mode.
         let staged_v81 = text.replacen("80327", "1", 1);
