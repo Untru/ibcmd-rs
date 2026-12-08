@@ -187,11 +187,9 @@ impl ModelPlan {
                 }
                 owned_kinds.insert(uuid.clone(), kind);
                 owned.push((owner.clone(), kind, uuid.clone()));
-                if matches!(kind, "Subsystem" | "Cube") {
-                    let nested = owned_lists(&uuid);
-                    if !nested.is_empty() {
-                        pending.push((uuid, nested));
-                    }
+                let nested = owned_lists(&uuid);
+                if !nested.is_empty() {
+                    pending.push((uuid, nested));
                 }
             }
         }
@@ -204,6 +202,10 @@ impl ModelPlan {
             owned,
             owned_kinds,
         }
+    }
+
+    pub(super) fn has_root(&self) -> bool {
+        self.root.is_some()
     }
 
     /// The kind of a metadata row: the configuration's own row, a top-level
@@ -650,6 +652,28 @@ impl ModelExport {
         Some((|| {
             let text = inflate_raw_deflate(stored)?;
             let tree = parse_row(&text)?;
+            let object = decode_object(kind, &tree, &self.context)?;
+            let xml = write_document(&object, &self.context.version);
+            Ok(ExtractedMetadataSourceXml {
+                relative_path,
+                xml: xml.into_bytes(),
+            })
+        })())
+    }
+
+    /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
+    /// model (preserving supported legacy form upgrades such as rev 12 -> 13).
+    pub(super) fn export_text_row(
+        &self,
+        row: &MetadataTextRow,
+    ) -> Option<Result<ExtractedMetadataSourceXml>> {
+        let kind = self.plan.kind_of(&row.file_name)?;
+        if !has_decoder(kind) {
+            return None;
+        }
+        let relative_path = self.relative_path(&row.file_name, kind)?;
+        Some((|| {
+            let tree = parse_row(row.text.as_bytes())?;
             let object = decode_object(kind, &tree, &self.context)?;
             let xml = write_document(&object, &self.context.version);
             Ok(ExtractedMetadataSourceXml {

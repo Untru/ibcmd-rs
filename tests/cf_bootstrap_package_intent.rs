@@ -751,18 +751,9 @@ fn ordinary_prefix_and_shared_compatibility_survive_public_native_rebuild() {
                 );
                 assert_eq!(stored[2].as_str(), Some(prefix));
                 assert_eq!(stored[26].as_atom(), Some("80324"));
-                // Legacy {68} transports the source's projected shared value;
-                // base-free {67} predates it and retains the own stored value.
-                assert_eq!(
-                    stored[43].as_atom(),
-                    Some(if base_free {
-                        "80324"
-                    } else if version == "2.20" {
-                        "80327"
-                    } else {
-                        "80501"
-                    })
-                );
+                // Both routes now use the unified base-free compiler: {67}
+                // retains the configuration's own stored value (80324).
+                assert_eq!(stored[43].as_atom(), Some("80324"));
                 let returned = scratch.0.join(format!("returned-{version}"));
                 export(&rebuilt, &returned, version);
                 // Independently authored properties must survive the actual
@@ -844,10 +835,7 @@ fn older_v85_projected_defaults_keep_complete_native_xml_through_both_routes() {
             let report = success(older_v85_bootstrap(&source, &first, base_free, "2.21"));
             assert_eq!(report["target_profile"], "platform-8.3.27.1989");
             let tuple = stored_configuration_tuple(&first, &scratch.0.join("first-tuple"));
-            assert_eq!(
-                tuple[0].as_atom(),
-                Some(if base_free { "67" } else { "68" })
-            );
+            assert_eq!(tuple[0].as_atom(), Some("67"));
             assert_mobile_tuple(&tuple, &[]);
             let native = scratch.0.join("native");
             export(&first, &native, "2.21");

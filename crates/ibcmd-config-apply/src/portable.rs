@@ -20,7 +20,7 @@ use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
 use ibcmd_restructure::service_cache::configuration_rows;
 use ibcmd_restructure_engine::restructure::{
-    bootstrap::{self, BootstrapInput, BootstrapOptions, ServiceRow},
+    bootstrap::{self, BootstrapInput, BootstrapOptions, BootstrapPlan, ServiceRow},
     schema::PhysicalTable,
     storage,
 };
@@ -42,6 +42,7 @@ pub struct PublicationPlan {
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
     structural: Option<crate::restructure::plan::Plan>,
+    enum_order: Option<bootstrap::EnumOrderTransition>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
     context: Option<String>,
@@ -63,6 +64,9 @@ impl PublicationPlan {
     }
     pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
         self.structural.as_ref()
+    }
+    pub(crate) fn enum_order(&self) -> Option<&bootstrap::EnumOrderTransition> {
+        self.enum_order.as_ref()
     }
     /// Exact record group for a created relation; absence means it starts empty.
     pub fn initial_rows_for(&self, table: &str) -> Option<&InitialTableRows> {
@@ -105,6 +109,23 @@ pub fn plan_first(
     options: &BootstrapOptions,
     now: &StoredTimestamp,
 ) -> Result<PublicationPlan> {
+    plan_first_with(source, options, now, bootstrap::plan)
+}
+
+pub(crate) fn plan_first_postgres_recovery(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+) -> Result<PublicationPlan> {
+    plan_first_with(source, options, now, bootstrap::plan_postgres_recovery)
+}
+
+fn plan_first_with(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+    bootstrap: fn(&BootstrapInput, &BootstrapOptions) -> Result<BootstrapPlan>,
+) -> Result<PublicationPlan> {
     let state = source.validate()?;
     ensure!(
         state.is_first_application(),
@@ -143,7 +164,7 @@ pub fn plan_first(
     // The engine consumes logical rows. Drop that temporary materialization
     // before cloning the physical output, so staged bodies aren't held in
     // three simultaneous copies while the plan is assembled.
-    let bootstrap = bootstrap::plan(
+    let bootstrap = bootstrap(
         &BootstrapInput {
             active_rows: logical_rows(&source.active),
             staged_rows,
@@ -191,6 +212,7 @@ pub fn plan_first(
         created_tables: bootstrap.created_tables,
         initial_rows: bootstrap.initial_rows,
         structural: None,
+        enum_order: None,
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
         context: None,

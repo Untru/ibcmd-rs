@@ -225,7 +225,7 @@ fn unsupported_source_prevents_publication() {
     assert_eq!(report["errors"][0]["code"], "bootstrap_compile_failed");
     let guidance = report["errors"][0]["message"].as_str().unwrap();
     assert!(
-        guidance.contains("limited legacy bootstrap compiler"),
+        guidance.contains("source tree cannot be bootstrapped"),
         "{guidance}"
     );
     assert!(guidance.contains("sources newer than v0.4.0"), "{guidance}");

@@ -495,6 +495,129 @@ pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<b
     Ok(false)
 }
 
+pub(super) fn enum_order(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
+    use ibcmd_apply_check::apply_check::{ReasonClass, RuleId};
+    use ibcmd_restructure::{
+        schema::DbSchema,
+        service_cache::{DB_NAMES, ENUM_KIND, rows},
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        EnumOrderRequest, project_existing_enum_order,
+    };
+
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+    let root_id = &root.configuration_uuid;
+    let root_bytes = old
+        .plain(root_id)?
+        .context("missing active root descriptor")?;
+    let facts =
+        configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(&root_bytes)?)?;
+    let mut owners = Vec::new();
+    for (kind, ids) in &facts.children {
+        if kind == ENUM_KIND {
+            for id in ids {
+                if staged.contains(id)
+                    && !old.same_bytes(&staged, id)
+                    && old.plain(id)? != staged.plain(id)?
+                {
+                    owners.push(id);
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return Ok(None);
+    }
+    let [owner] = owners.as_slice() else {
+        anyhow::bail!("File Enum order requires a single retained Enum");
+    };
+    let inputs = checked_inputs(&old, &staged, profile)?;
+    ensure!(
+        old.same_attributes(&staged, owner),
+        "staged Enum descriptor attributes differ"
+    );
+    for name in staged.names() {
+        if name == *owner
+            || matches!(
+                name.as_str(),
+                service::ROOT | service::VERSIONS | service::DELETED
+            )
+        {
+            continue;
+        }
+        let unchanged = old.same_attributes(&staged, name)
+            && (old.same_bytes(&staged, name)
+                || name == root_id
+                    && staged.plain(name)?.as_deref() == Some(root_bytes.as_slice()));
+        ensure!(unchanged, "File Enum order changes unrelated row {name}");
+    }
+    let before = inputs
+        .old_versions
+        .get(*owner)
+        .context("Enum has no active version")?;
+    let after = inputs
+        .new_versions
+        .get(*owner)
+        .context("Enum has no staged version")?;
+    ensure!(
+        before != after
+            && !uuid::Uuid::parse_str(before)?.is_nil()
+            && !uuid::Uuid::parse_str(after)?.is_nil(),
+        "changed Enum has no new nonnil version identity"
+    );
+    for (name, version) in &inputs.old_versions {
+        if name != *owner && name != root_id && !is_service(name) {
+            let unchanged = inputs.new_versions.get(name) == Some(version);
+            ensure!(
+                unchanged,
+                "File Enum order changes unrelated version {name}"
+            );
+        }
+    }
+    let provider = Provider::new(&old, &staged, profile)?;
+    provider.validate_staged_templates(&inputs)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    let bound_reason = matches!(verdict.reasons.as_slice(), [reason]
+        if reason.rule == RuleId::EnumValuesReordered
+            && reason.class == ReasonClass::Data
+            && reason.kind == ENUM_KIND
+            && reason.file_name.eq_ignore_ascii_case(owner));
+    ensure!(
+        !verdict.incomplete && provider.changed.borrow().is_empty() && bound_reason,
+        "File Enum order requires only the bound EnumValuesReordered transition: {:?}",
+        verdict.reasons
+    );
+    provider.validate_template_versions(&inputs)?;
+    let params = Rows::new(&source.params)?;
+    let param = |name| {
+        params
+            .stored(name)
+            .with_context(|| format!("missing retained Enum service row {name}"))
+    };
+    project_existing_enum_order(&EnumOrderRequest {
+        profile,
+        compatibility: facts.compatibility,
+        root: root_id,
+        owner,
+        active: &old
+            .stored(owner)
+            .context("missing retained Enum descriptor")?,
+        staged: &staged
+            .stored(owner)
+            .context("missing staged Enum descriptor")?,
+        schema: &DbSchema::parse_strict(&source.published_schema)?,
+        db_names: &param(DB_NAMES)?,
+        registry: &param(rows::REGISTRY)?,
+        xdto: &param(rows::XDTO)?,
+    })
+    .map(Some)
+}
+
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,

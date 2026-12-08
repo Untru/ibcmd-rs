@@ -151,7 +151,9 @@ pub mod export {
             unused_imports,
             reason = "the re-export hides a widened item from the public glob"
         )]
-        pub(crate) use ibcmd_metadata_model::metadata_model::export::names::root_class_kinds;
+        pub(crate) use ibcmd_metadata_model::metadata_model::export::names::{
+            root_class_kind, root_class_kinds,
+        };
     }
 
     /// The value writers the families share.
