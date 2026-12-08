@@ -564,6 +564,10 @@ fn configuration_real_cf_rev68_rev76_edt_and_v854_delta_scalability() {
         configuration::F_COMPATIBILITY_MODE,
         IrValue::Enum(Some("Version8_3_27".into())),
     );
+    cfg.set(
+        configuration::F_CONFIG_EXT_COMPAT_MODE,
+        IrValue::Enum(Some("Version8_3_27".into())),
+    );
 
     let patched_68 = patch_tuple_fields(&tuple_68, &cfg, ProfileId::V8_3_27, &resolver68)
         .expect("patch rev 68 Configuration tuple");
@@ -959,5 +963,215 @@ fn form_table_rev73_direct_codec_xml_order_and_migration() {
             .and_then(IrValue::as_str),
         Some("true"),
         "FormInputField.AutoMarkIncomplete=true must project to MarkRequiredComplete=true"
+    );
+}
+
+#[test]
+fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks() {
+    let root = repo_root();
+
+    // 1. XML & EDT entity decoding (`&amp;`, `&lt;`, numeric char refs)
+    let mut sub = IrObject::new(
+        ObjectKind::Subsystem,
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    );
+    sub.set(subsystem::F_NAME, IrValue::Str("Sales".into()));
+    sub.set(
+        subsystem::F_SYNONYM,
+        IrValue::Localized(vec![("ru".into(), "A & B <C>".into())]),
+    );
+    sub.set(subsystem::F_COMMENT, IrValue::Str("x & y".into()));
+    sub.set(subsystem::F_INCLUDE_HELP_IN_CONTENTS, IrValue::Bool(true));
+    sub.set(
+        subsystem::F_INCLUDE_IN_COMMAND_INTERFACE,
+        IrValue::Bool(true),
+    );
+    sub.set(subsystem::F_USE_ONE_COMMAND, IrValue::Bool(false));
+    sub.set(subsystem::F_EXPLANATION, IrValue::Localized(vec![]));
+    sub.set(
+        subsystem::F_PICTURE,
+        IrValue::Picture(PictureIr::Ref {
+            reference: "CommonPicture.Logo".into(),
+            load_transparent: false,
+        }),
+    );
+    sub.set(subsystem::F_CONTENT, IrValue::RefList(vec![]));
+
+    let xml = encode_metadata_xml(&sub, ProfileId::V8_5_1).expect("encode Subsystem XML");
+    assert!(xml.contains("A &amp; B &lt;C&gt;"));
+    let from_xml = decode_metadata_xml(
+        xml.as_bytes(),
+        ObjectKind::Subsystem,
+        ProfileId::V8_5_1,
+        true,
+    )
+    .expect("decode Subsystem XML with entities");
+    assert_eq!(
+        from_xml.get(subsystem::F_SYNONYM),
+        Some(&IrValue::Localized(vec![("ru".into(), "A & B <C>".into())]))
+    );
+    assert_eq!(
+        from_xml.get(subsystem::F_COMMENT),
+        Some(&IrValue::Str("x & y".into()))
+    );
+
+    // 2. EDT CommonPicture round-trips LoadTransparent=false and refuses mismatched true
+    let mdo = encode_edt_mdo(&sub, ProfileId::V8_5_1).expect("encode Subsystem EDT");
+    let from_mdo = decode_edt_mdo(mdo.as_bytes(), ObjectKind::Subsystem, ProfileId::V8_5_1)
+        .expect("decode Subsystem EDT");
+    assert_eq!(
+        from_mdo.get(subsystem::F_SYNONYM),
+        Some(&IrValue::Localized(vec![("ru".into(), "A & B <C>".into())]))
+    );
+    assert_eq!(
+        from_mdo.get(subsystem::F_PICTURE),
+        Some(&IrValue::Picture(PictureIr::Ref {
+            reference: "CommonPicture.Logo".into(),
+            load_transparent: false,
+        }))
+    );
+
+    let mut bad_pic = sub.clone();
+    bad_pic.set(
+        subsystem::F_PICTURE,
+        IrValue::Picture(PictureIr::Ref {
+            reference: "CommonPicture.Logo".into(),
+            load_transparent: true,
+        }),
+    );
+    assert!(encode_edt_mdo(&bad_pic, ProfileId::V8_5_1).is_err());
+
+    // 3. Subsystem Brace encode refuses unresolved child_names and resolves registered ones
+    let mut parent = sub.clone();
+    parent.child_names.push("ChildA".into());
+    let mut resolver = MapResolver::default();
+    assert!(encode_subsystem_row(&parent, ProfileId::V8_5_1, &resolver).is_err());
+    resolver.insert(
+        "Subsystem.Sales.Subsystem.ChildA",
+        "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    );
+    let encoded_parent =
+        encode_subsystem_row(&parent, ProfileId::V8_5_1, &resolver).expect("resolve child_names");
+    let decoded_parent =
+        decode_subsystem_row(&encoded_parent, ProfileId::V8_5_1, &resolver).expect("decode parent");
+    assert_eq!(
+        decoded_parent.child_uuids,
+        vec!["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".to_string()]
+    );
+
+    // 4. MapResolver keeps bijection clean when overwriting entries
+    resolver.insert("Catalog.A", "11111111-1111-1111-1111-111111111111");
+    resolver.insert("Catalog.A", "22222222-2222-2222-2222-222222222222");
+    assert_eq!(
+        resolver.name_of("11111111-1111-1111-1111-111111111111"),
+        None
+    );
+    assert_eq!(
+        resolver.name_of("22222222-2222-2222-2222-222222222222"),
+        Some("Catalog.A")
+    );
+
+    // 5. Catalog CodeType=String is emitted explicitly in EDT (absent default is Number)
+    let mut cat = IrObject::new(ObjectKind::Catalog, "cccccccc-cccc-cccc-cccc-cccccccccccc");
+    cat.set(catalog::F_NAME, IrValue::Str("Items".into()));
+    cat.set(catalog::F_CODE_TYPE, IrValue::Enum(Some("String".into())));
+    let cat_mdo = encode_edt_mdo(&cat, ProfileId::V8_5_1).expect("encode Catalog EDT");
+    assert!(
+        cat_mdo.contains("<codeType>String</codeType>"),
+        "CodeType=String must be emitted explicitly in EDT .mdo"
+    );
+
+    // 6. Configuration DefaultRunMode (slot 21), ScriptVariant (slot 3), header Name patch,
+    //    and V8_5_4 post-patch CompatibilityMode refusal on inherited Version8_1 base
+    let tuple_68 = extract_root_config_tuple(&root.join(
+        "tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-legacy-compat81-configuration/configuration.cf.b64",
+    ));
+    let native_8327_dir = root.join("tests/fixtures/file-infobase/compat81-mixed-case-xml");
+    let native_cfg_xml = decode_metadata_xml(
+        &std::fs::read(native_8327_dir.join("Configuration.xml")).expect("read Configuration.xml"),
+        ObjectKind::Configuration,
+        ProfileId::V8_3_27,
+        false,
+    )
+    .expect("decode Configuration.xml");
+    let mut r68 = MapResolver::default();
+    if let Some(refs) = native_cfg_xml
+        .get(configuration::F_CONTENT)
+        .and_then(IrValue::as_ref_list)
+    {
+        register_refs_from_native_dir(&mut r68, &native_8327_dir, refs);
+    }
+    if let Some(lang) = native_cfg_xml
+        .get(configuration::F_DEFAULT_LANGUAGE)
+        .and_then(IrValue::as_str)
+    {
+        register_refs_from_native_dir(&mut r68, &native_8327_dir, &[lang.to_owned()]);
+    }
+    let schema_68 = ResolvedSchema::resolve(ObjectKind::Configuration, ProfileId::V8_3_27);
+    let dec68 = decode_tuple(&tuple_68, &schema_68, &r68).expect("decode rev 68");
+    assert_eq!(
+        dec68
+            .get(configuration::F_DEFAULT_RUN_MODE)
+            .and_then(IrValue::as_str),
+        Some("OrdinaryApplication")
+    );
+    assert_eq!(
+        dec68
+            .get(configuration::F_SCRIPT_VARIANT)
+            .and_then(IrValue::as_str),
+        Some("Russian")
+    );
+
+    // Header Name patch updates in-place and survives decode_tuple
+    let mut rename_patch = IrObject::new(ObjectKind::Configuration, &dec68.uuid);
+    rename_patch.set(configuration::F_NAME, IrValue::Str("RenamedCfg".into()));
+    let renamed_tuple = patch_tuple_fields(&tuple_68, &rename_patch, ProfileId::V8_3_27, &r68)
+        .expect("patch header Name");
+    let dec_renamed = decode_tuple(&renamed_tuple, &schema_68, &r68).expect("decode renamed");
+    assert_eq!(dec_renamed.name(), "RenamedCfg");
+    assert_eq!(dec_renamed.uuid, dec68.uuid);
+
+    // Post-patch compatibility check catches inherited Version8_1 when targeting V8_5_4
+    let tuple_76 = extract_root_config_tuple(
+        &root.join("tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/configuration.cf.b64"),
+    );
+    let mut v76_items = tuple_76.as_list().expect("list").to_vec();
+    v76_items[26] = Brace::num(1); // Version8_1
+    let v76_compat81 = Brace::list(v76_items);
+    let mut caption_only = IrObject::new(ObjectKind::Configuration, "");
+    caption_only.set(
+        configuration::F_CAPTION,
+        IrValue::Localized(vec![("ru".into(), "Cap".into())]),
+    );
+    assert!(
+        patch_tuple_fields(&v76_compat81, &caption_only, ProfileId::V8_5_4, &r68).is_err(),
+        "V8_5_4 patch must reject inherited Version8_1 in slot 26"
+    );
+
+    // Missing required CompatibilityMode in XML encode fails closed instead of emitting <CompatibilityMode/>
+    let mut incomplete_cfg = IrObject::new(
+        ObjectKind::Configuration,
+        "dddddddd-dddd-dddd-dddd-dddddddddddd",
+    );
+    incomplete_cfg.set(configuration::F_NAME, IrValue::Str("NoCompat".into()));
+    assert!(encode_metadata_xml(&incomplete_cfg, ProfileId::V8_5_1).is_err());
+
+    // 7. Form rev-59 trailer & Table rev-73 tail reject non-default values in ConstDefault("0") slots
+    let mut bad_trailer = make_v59_raw_trailer(0, 0);
+    bad_trailer[0] = Brace::num(99);
+    assert!(decode_form_root_trailer(&bad_trailer, ProfileId::V8_5_1, &r68).is_err());
+
+    let mut bad_tail = vec![Brace::num(0); 28];
+    bad_tail[15] = Brace::num(2);
+    bad_tail[2] = Brace::num(7);
+    assert!(
+        decode_form_item_tail(
+            ObjectKind::FormTable,
+            "73",
+            &bad_tail,
+            ProfileId::V8_5_1,
+            &r68
+        )
+        .is_err()
     );
 }

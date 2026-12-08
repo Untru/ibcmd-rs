@@ -170,26 +170,26 @@ pub static INTERFACE_COMPAT_MODE_VALUES_V8_5_1: ValueMap = ValueMap::new(&[
 pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
-        xml: Some("ManagedApplication"),
-        edt: Some("ManagedApplication"),
+        xml: Some("OrdinaryApplication"),
+        edt: Some("OrdinaryApplication"),
     },
     EnumEntry {
         brace: "1",
-        xml: Some("OrdinaryApplication"),
-        edt: Some("OrdinaryApplication"),
+        xml: Some("ManagedApplication"),
+        edt: Some("ManagedApplication"),
     },
 ]);
 
 pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
-        xml: Some("Russian"),
-        edt: Some("Russian"),
+        xml: Some("English"),
+        edt: Some("English"),
     },
     EnumEntry {
         brace: "1",
-        xml: Some("English"),
-        edt: Some("English"),
+        xml: Some("Russian"),
+        edt: Some("Russian"),
     },
 ]);
 
@@ -206,56 +206,56 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),        // 8
     SlotAccounting::Field(F_DEFAULT_STYLE),              // 9
     SlotAccounting::Field(F_DEFAULT_LANGUAGE),           // 10
-    SlotAccounting::UnmodeledDefault,                    // 11
+    SlotAccounting::DeferredUnmodeled,                   // 11
     SlotAccounting::IgnoredWithoutOutput,                // 12: first default role mirror
     SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),   // 13
     SlotAccounting::Field(F_VENDOR),                     // 14
     SlotAccounting::Field(F_VERSION),                    // 15
     SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),     // 16
     SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),     // 17
-    SlotAccounting::UnmodeledDefault,                    // 18
+    SlotAccounting::DeferredUnmodeled,                   // 18
     SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE), // 19
-    SlotAccounting::UnmodeledDefault,                    // 20
-    SlotAccounting::UnmodeledDefault,                    // 21
-    SlotAccounting::UnmodeledDefault,                    // 22: CommonSettingsStorage
-    SlotAccounting::UnmodeledDefault,                    // 23: ReportsUserSettingsStorage
-    SlotAccounting::UnmodeledDefault,                    // 24: ReportsVariantsStorage
-    SlotAccounting::UnmodeledDefault,                    // 25: FormDataSettingsStorage
+    SlotAccounting::DeferredUnmodeled,                   // 20
+    SlotAccounting::Field(F_DEFAULT_RUN_MODE),           // 21
+    SlotAccounting::DeferredUnmodeled,                   // 22: CommonSettingsStorage
+    SlotAccounting::DeferredUnmodeled,                   // 23: ReportsUserSettingsStorage
+    SlotAccounting::DeferredUnmodeled,                   // 24: ReportsVariantsStorage
+    SlotAccounting::DeferredUnmodeled,                   // 25: FormDataSettingsStorage
     SlotAccounting::Field(F_COMPATIBILITY_MODE),         // 26
     SlotAccounting::Field(F_CONTENT),                    // 27
     SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),    // 28
     SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),    // 29
-    SlotAccounting::UnmodeledDefault,                    // 30: DefaultReportForm
-    SlotAccounting::UnmodeledDefault,                    // 31: DefaultReportVariantForm
-    SlotAccounting::UnmodeledDefault,                    // 32: DefaultReportSettingsForm
-    SlotAccounting::UnmodeledDefault,                    // 33: UsePurposes
-    SlotAccounting::UnmodeledDefault,                    // 34
-    SlotAccounting::UnmodeledDefault,                    // 35
+    SlotAccounting::DeferredUnmodeled,                   // 30: DefaultReportForm
+    SlotAccounting::DeferredUnmodeled,                   // 31: DefaultReportVariantForm
+    SlotAccounting::DeferredUnmodeled,                   // 32: DefaultReportSettingsForm
+    SlotAccounting::DeferredUnmodeled,                   // 33: UsePurposes
+    SlotAccounting::DeferredUnmodeled,                   // 34
+    SlotAccounting::DeferredUnmodeled,                   // 35
     SlotAccounting::Field(F_MODALITY_USE_MODE),          // 36
-    SlotAccounting::UnmodeledDefault,                    // 37: DefaultSearchForm
+    SlotAccounting::DeferredUnmodeled,                   // 37: DefaultSearchForm
     SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),      // 38
     SlotAccounting::Field(F_DEFAULT_ROLES),              // 39
     SlotAccounting::IgnoredWithoutOutput,                // 40
     SlotAccounting::Field(F_SYNC_CALL_USE_MODE),         // 41
-    SlotAccounting::UnmodeledDefault,                    // 42
+    SlotAccounting::DeferredUnmodeled,                   // 42
     SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),     // 43
-    SlotAccounting::UnmodeledDefault,                    // 44
-    SlotAccounting::UnmodeledDefault,                    // 45
-    SlotAccounting::UnmodeledDefault,                    // 46
-    SlotAccounting::UnmodeledDefault,                    // 47
-    SlotAccounting::UnmodeledDefault,                    // 48
-    SlotAccounting::UnmodeledDefault,                    // 49
-    SlotAccounting::UnmodeledDefault,                    // 50
+    SlotAccounting::DeferredUnmodeled,                   // 44
+    SlotAccounting::DeferredUnmodeled,                   // 45
+    SlotAccounting::DeferredUnmodeled,                   // 46
+    SlotAccounting::DeferredUnmodeled,                   // 47
+    SlotAccounting::DeferredUnmodeled,                   // 48
+    SlotAccounting::DeferredUnmodeled,                   // 49
+    SlotAccounting::DeferredUnmodeled,                   // 50
     SlotAccounting::IgnoredWithoutOutput,                // 51
-    SlotAccounting::UnmodeledDefault,                    // 52
-    SlotAccounting::UnmodeledDefault,                    // 53: UsedMobileApplicationFunctionalities
-    SlotAccounting::UnmodeledDefault,                    // 54
-    SlotAccounting::UnmodeledDefault,                    // 55
-    SlotAccounting::UnmodeledDefault,                    // 56
-    SlotAccounting::UnmodeledDefault,                    // 57
-    SlotAccounting::UnmodeledDefault,                    // 58
-    SlotAccounting::UnmodeledDefault,                    // 59: AllowedIncomingShareRequestTypes
-    SlotAccounting::UnmodeledDefault,                    // 60
+    SlotAccounting::DeferredUnmodeled,                   // 52
+    SlotAccounting::DeferredUnmodeled,                   // 53: UsedMobileApplicationFunctionalities
+    SlotAccounting::DeferredUnmodeled,                   // 54
+    SlotAccounting::DeferredUnmodeled,                   // 55
+    SlotAccounting::DeferredUnmodeled,                   // 56
+    SlotAccounting::DeferredUnmodeled,                   // 57
+    SlotAccounting::DeferredUnmodeled,                   // 58
+    SlotAccounting::DeferredUnmodeled,                   // 59: AllowedIncomingShareRequestTypes
+    SlotAccounting::DeferredUnmodeled,                   // 60
 ];
 
 /// Complete 77-slot accounting for `Configuration` rev `76` (`8.5.1`).
@@ -271,72 +271,72 @@ const SLOTS_V76: &[SlotAccounting] = &[
     SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),             // 8
     SlotAccounting::Field(F_DEFAULT_STYLE),                   // 9
     SlotAccounting::Field(F_DEFAULT_LANGUAGE),                // 10
-    SlotAccounting::UnmodeledDefault,                         // 11
+    SlotAccounting::DeferredUnmodeled,                        // 11
     SlotAccounting::IgnoredWithoutOutput,                     // 12
     SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),        // 13
     SlotAccounting::Field(F_VENDOR),                          // 14
     SlotAccounting::Field(F_VERSION),                         // 15
     SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),          // 16
     SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),          // 17
-    SlotAccounting::UnmodeledDefault,                         // 18
+    SlotAccounting::DeferredUnmodeled,                        // 18
     SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),      // 19
-    SlotAccounting::UnmodeledDefault,                         // 20
-    SlotAccounting::UnmodeledDefault,                         // 21
-    SlotAccounting::UnmodeledDefault,                         // 22
-    SlotAccounting::UnmodeledDefault,                         // 23
-    SlotAccounting::UnmodeledDefault,                         // 24
-    SlotAccounting::UnmodeledDefault,                         // 25
+    SlotAccounting::DeferredUnmodeled,                        // 20
+    SlotAccounting::Field(F_DEFAULT_RUN_MODE),                // 21
+    SlotAccounting::DeferredUnmodeled,                        // 22
+    SlotAccounting::DeferredUnmodeled,                        // 23
+    SlotAccounting::DeferredUnmodeled,                        // 24
+    SlotAccounting::DeferredUnmodeled,                        // 25
     SlotAccounting::Field(F_COMPATIBILITY_MODE),              // 26
     SlotAccounting::Field(F_CONTENT),                         // 27
     SlotAccounting::Field(F_USE_MANAGED_IN_ORDINARY),         // 28
     SlotAccounting::Field(F_USE_ORDINARY_IN_MANAGED),         // 29
-    SlotAccounting::UnmodeledDefault,                         // 30
-    SlotAccounting::UnmodeledDefault,                         // 31
-    SlotAccounting::UnmodeledDefault,                         // 32
-    SlotAccounting::UnmodeledDefault,                         // 33
-    SlotAccounting::UnmodeledDefault,                         // 34
-    SlotAccounting::UnmodeledDefault,                         // 35
+    SlotAccounting::DeferredUnmodeled,                        // 30
+    SlotAccounting::DeferredUnmodeled,                        // 31
+    SlotAccounting::DeferredUnmodeled,                        // 32
+    SlotAccounting::DeferredUnmodeled,                        // 33
+    SlotAccounting::DeferredUnmodeled,                        // 34
+    SlotAccounting::DeferredUnmodeled,                        // 35
     SlotAccounting::Field(F_MODALITY_USE_MODE),               // 36
-    SlotAccounting::UnmodeledDefault,                         // 37
+    SlotAccounting::DeferredUnmodeled,                        // 37
     SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),           // 38
     SlotAccounting::Field(F_DEFAULT_ROLES),                   // 39
     SlotAccounting::IgnoredWithoutOutput,                     // 40
     SlotAccounting::Field(F_SYNC_CALL_USE_MODE),              // 41
-    SlotAccounting::UnmodeledDefault,                         // 42
+    SlotAccounting::DeferredUnmodeled,                        // 42
     SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),          // 43
-    SlotAccounting::UnmodeledDefault,                         // 44
-    SlotAccounting::UnmodeledDefault,                         // 45
-    SlotAccounting::UnmodeledDefault,                         // 46
-    SlotAccounting::UnmodeledDefault,                         // 47
-    SlotAccounting::UnmodeledDefault,                         // 48
-    SlotAccounting::UnmodeledDefault,                         // 49
-    SlotAccounting::UnmodeledDefault,                         // 50
+    SlotAccounting::DeferredUnmodeled,                        // 44
+    SlotAccounting::DeferredUnmodeled,                        // 45
+    SlotAccounting::DeferredUnmodeled,                        // 46
+    SlotAccounting::DeferredUnmodeled,                        // 47
+    SlotAccounting::DeferredUnmodeled,                        // 48
+    SlotAccounting::DeferredUnmodeled,                        // 49
+    SlotAccounting::DeferredUnmodeled,                        // 50
     SlotAccounting::IgnoredWithoutOutput,                     // 51
-    SlotAccounting::UnmodeledDefault,                         // 52
-    SlotAccounting::UnmodeledDefault,                         // 53
-    SlotAccounting::UnmodeledDefault,                         // 54
-    SlotAccounting::UnmodeledDefault,                         // 55
-    SlotAccounting::UnmodeledDefault,                         // 56
-    SlotAccounting::UnmodeledDefault,                         // 57
-    SlotAccounting::UnmodeledDefault,                         // 58
-    SlotAccounting::UnmodeledDefault,                         // 59
-    SlotAccounting::UnmodeledDefault,                         // 60
-    SlotAccounting::UnmodeledDefault,                         // 61
+    SlotAccounting::DeferredUnmodeled,                        // 52
+    SlotAccounting::DeferredUnmodeled,                        // 53
+    SlotAccounting::DeferredUnmodeled,                        // 54
+    SlotAccounting::DeferredUnmodeled,                        // 55
+    SlotAccounting::DeferredUnmodeled,                        // 56
+    SlotAccounting::DeferredUnmodeled,                        // 57
+    SlotAccounting::DeferredUnmodeled,                        // 58
+    SlotAccounting::DeferredUnmodeled,                        // 59
+    SlotAccounting::DeferredUnmodeled,                        // 60
+    SlotAccounting::DeferredUnmodeled,                        // 61
     SlotAccounting::FieldPairSecond(F_INTERFACE_COMPAT_MODE), // 62
-    SlotAccounting::UnmodeledDefault,                         // 63
+    SlotAccounting::DeferredUnmodeled,                        // 63
     SlotAccounting::Field(F_CAPTION),                         // 64
     SlotAccounting::Field(F_SHORT_CAPTION),                   // 65
-    SlotAccounting::UnmodeledDefault,                         // 66
-    SlotAccounting::UnmodeledDefault,                         // 67
-    SlotAccounting::UnmodeledDefault,                         // 68
-    SlotAccounting::UnmodeledDefault,                         // 69
-    SlotAccounting::UnmodeledDefault,                         // 70
-    SlotAccounting::UnmodeledDefault,                         // 71
-    SlotAccounting::UnmodeledDefault,                         // 72
-    SlotAccounting::UnmodeledDefault,                         // 73
-    SlotAccounting::UnmodeledDefault,                         // 74
-    SlotAccounting::UnmodeledDefault,                         // 75
-    SlotAccounting::UnmodeledDefault,                         // 76
+    SlotAccounting::DeferredUnmodeled,                        // 66
+    SlotAccounting::DeferredUnmodeled,                        // 67
+    SlotAccounting::DeferredUnmodeled,                        // 68
+    SlotAccounting::DeferredUnmodeled,                        // 69
+    SlotAccounting::DeferredUnmodeled,                        // 70
+    SlotAccounting::DeferredUnmodeled,                        // 71
+    SlotAccounting::DeferredUnmodeled,                        // 72
+    SlotAccounting::DeferredUnmodeled,                        // 73
+    SlotAccounting::DeferredUnmodeled,                        // 74
+    SlotAccounting::DeferredUnmodeled,                        // 75
+    SlotAccounting::DeferredUnmodeled,                        // 76
 ];
 
 const FIELDS_V8_3_27: &[FieldSpec] = &[
@@ -434,7 +434,7 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         id: F_DEFAULT_RUN_MODE,
         value_kind: ValueKind::Enum(&DEFAULT_RUN_MODE_VALUES),
         min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Absent,
+        brace: BraceSlot::Tuple(21),
         xml: XmlBinding {
             tag: "DefaultRunMode",
             namespace: None,
@@ -928,7 +928,7 @@ const DELTA_V8_5_1_OVERRIDES: &[FieldSpec] = &[FieldSpec {
     },
     edt: Some(EdtBinding {
         tag: "interfaceCompatibilityMode",
-        implicit_default: None,
+        implicit_default: Some("Taxi"),
         list_mode: EdtListMode::None,
     }),
     si: None,

@@ -378,7 +378,7 @@ const FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "codeType",
-            implicit_default: Some("String"),
+            implicit_default: Some("Number"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -396,7 +396,7 @@ const FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "codeAllowedLength",
-            implicit_default: Some("Variable"),
+            implicit_default: Some("Fixed"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -468,7 +468,7 @@ const FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "defaultPresentation",
-            implicit_default: Some("AsDescription"),
+            implicit_default: Some("AsCode"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -486,7 +486,7 @@ const FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "editType",
-            implicit_default: Some("InDialog"),
+            implicit_default: Some("InList"),
             list_mode: EdtListMode::None,
         }),
         si: None,
@@ -522,7 +522,7 @@ const FIELDS: &[FieldSpec] = &[
         },
         edt: Some(EdtBinding {
             tag: "choiceMode",
-            implicit_default: Some("BothWays"),
+            implicit_default: Some("FromForm"),
             list_mode: EdtListMode::None,
         }),
         si: None,

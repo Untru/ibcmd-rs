@@ -18,7 +18,7 @@ Phase 0 separates three concerns that were previously conflated across multiple 
      `OrderAnchor`, `override_fields`, and `compatibility_rules`).
    - Accounts for every positional brace slot `0..arity` via `SlotAccounting`
      (`RevisionTag`, `Header`, `Field`, `FieldPairSecond`, `ConstDefault`,
-     `IgnoredWithoutOutput`, `UnmodeledDefault`), verified by
+     `IgnoredWithoutOutput`, `DeferredUnmodeled`), verified by
      `ResolvedSchema::validate_completeness()`.
 3. **Single-Pass Codecs, Migrations, and Projections (`ibcmd-ir`)**:
    - `brace_codec`: encodes/decodes brace tuples, `Subsystem` rows, rev-59 `Form`

@@ -229,8 +229,16 @@ impl MapResolver {
     pub fn insert(&mut self, full_name: impl Into<String>, uuid: impl Into<String>) {
         let full_name = full_name.into();
         let uuid = uuid.into().to_ascii_lowercase();
-        self.name_to_uuid.insert(full_name.clone(), uuid.clone());
-        self.uuid_to_name.insert(uuid, full_name);
+        if let Some(old_uuid) = self.name_to_uuid.insert(full_name.clone(), uuid.clone())
+            && old_uuid != uuid
+        {
+            self.uuid_to_name.remove(&old_uuid);
+        }
+        if let Some(old_name) = self.uuid_to_name.insert(uuid, full_name.clone())
+            && old_name != full_name
+        {
+            self.name_to_uuid.remove(&old_name);
+        }
     }
 }
 

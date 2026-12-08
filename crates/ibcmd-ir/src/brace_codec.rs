@@ -428,7 +428,7 @@ pub fn decode_tuple(
         match accounting {
             SlotAccounting::RevisionTag
             | SlotAccounting::IgnoredWithoutOutput
-            | SlotAccounting::UnmodeledDefault
+            | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_) => {}
             SlotAccounting::Header => {
                 let (uuid, name, synonym, comment) =
@@ -582,20 +582,43 @@ pub fn encode_subsystem_row(
                 )?);
             }
             SlotAccounting::IgnoredWithoutOutput
-            | SlotAccounting::UnmodeledDefault
+            | SlotAccounting::DeferredUnmodeled
             | SlotAccounting::FieldPairSecond(_) => {
                 bail!("Subsystem slot {index} cannot be encoded without explicit default");
             }
         }
     }
 
+    let resolved_child_uuids: Vec<String> = if !object.child_uuids.is_empty() {
+        object.child_uuids.clone()
+    } else if !object.child_names.is_empty() {
+        let parent_name = object.name();
+        let mut uuids = Vec::with_capacity(object.child_names.len());
+        for child_name in &object.child_names {
+            let scoped = format!("Subsystem.{parent_name}.Subsystem.{child_name}");
+            let flat = format!("Subsystem.{child_name}");
+            let uuid = resolver
+                .uuid_of(&scoped)
+                .or_else(|| resolver.uuid_of(&flat))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Subsystem.{parent_name}: unresolved child subsystem `{child_name}` (tried `{scoped}` and `{flat}`)"
+                    )
+                })?;
+            uuids.push(uuid.to_owned());
+        }
+        uuids
+    } else {
+        Vec::new()
+    };
+
     let class = schema
         .child_collection_class
         .ok_or_else(|| anyhow!("Subsystem schema missing child_collection_class"))?;
-    let mut children = Vec::with_capacity(2 + object.child_uuids.len());
+    let mut children = Vec::with_capacity(2 + resolved_child_uuids.len());
     children.push(Brace::atom(class));
-    children.push(Brace::num(object.child_uuids.len() as i64));
-    for uuid in &object.child_uuids {
+    children.push(Brace::num(resolved_child_uuids.len() as i64));
+    for uuid in &resolved_child_uuids {
         children.push(Brace::uuid(uuid));
     }
 
@@ -651,10 +674,68 @@ pub fn patch_tuple_fields(
                 items[first] = Brace::atom(c1);
                 items[second] = Brace::atom(c2);
             }
+            (BraceSlot::HeaderName | BraceSlot::HeaderSynonym | BraceSlot::HeaderComment, _) => {
+                let header_slot = schema
+                    .revision
+                    .slots
+                    .iter()
+                    .position(|s| matches!(s, SlotAccounting::Header))
+                    .ok_or_else(|| anyhow!("{label}: schema has no Header slot"))?;
+                patch_header_field(&mut items[header_slot], spec.brace, value, &label)?;
+            }
             _ => {}
         }
     }
-    Ok(Brace::list(items))
+    let result = Brace::list(items);
+    // Validate profile compatibility rules against the final effective tuple
+    // (catches forbidden values inherited from `base_tuple`, e.g. Version8_1 on V8_5_4).
+    if !schema.compatibility_rules.is_empty() {
+        let final_items = as_list(&result, schema.kind.xml_name())?;
+        let mut effective = IrObject::new(object.kind, &object.uuid);
+        for rule in &schema.compatibility_rules {
+            let ibcmd_format_schema::CompatibilityRule::ForbidFieldValue { field, .. } = rule;
+            if let Some(spec) = schema.field(*field)
+                && let BraceSlot::Tuple(slot) = spec.brace
+            {
+                let label = format!("{:?}.{}", object.kind, spec.id.0);
+                let val =
+                    decode_field_value(&final_items[slot], spec.value_kind, resolver, &label)?;
+                effective.set(*field, val);
+            }
+        }
+        validate_profile_compatibility(&effective, profile)?;
+    }
+    Ok(result)
+}
+
+fn patch_header_field(
+    header_node: &mut Brace,
+    slot: BraceSlot,
+    value: &IrValue,
+    label: &str,
+) -> Result<()> {
+    let outer = header_node
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("{label}: header slot is not a list"))?;
+    let is_wrapped = matches!(outer.first(), Some(Brace::Atom(a)) if a == "0");
+    let inner = if is_wrapped {
+        outer
+            .get_mut(1)
+            .and_then(Brace::as_list_mut)
+            .ok_or_else(|| anyhow!("{label}: wrapped header inner node is not a list"))?
+    } else {
+        outer
+    };
+    if !matches!(inner.first(), Some(Brace::Atom(a)) if a == "3") || inner.len() < 5 {
+        bail!("{label}: malformed metadata header");
+    }
+    match (slot, value) {
+        (BraceSlot::HeaderName, IrValue::Str(s)) => inner[2] = Brace::str(s),
+        (BraceSlot::HeaderSynonym, IrValue::Localized(v)) => inner[3] = encode_localized(v),
+        (BraceSlot::HeaderComment, IrValue::Str(s)) => inner[4] = Brace::str(s),
+        _ => bail!("{label}: incompatible IR value {value:?} for header slot {slot:?}"),
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -678,11 +759,29 @@ pub fn decode_form_root_trailer(
     }
 
     let logical = extract_form_v59_logical_trailer(raw_trailer)?;
-    for spec in &schema.fields {
-        if let BraceSlot::FormRootTrailer { slot, .. } = spec.brace {
-            let label = format!("Form.{}", spec.id.0);
-            let val = decode_field_value(&logical[slot], spec.value_kind, resolver, &label)?;
-            object.set(spec.id, val);
+    for (index, accounting) in schema.revision.slots.iter().enumerate() {
+        match accounting {
+            SlotAccounting::ConstDefault(expected_raw) => {
+                let actual = logical[index].format_inline();
+                if actual != *expected_raw {
+                    bail!(
+                        "Form@{profile:?} trailer slot {index}: expected constant `{expected_raw}`, got `{actual}`"
+                    );
+                }
+            }
+            SlotAccounting::Field(field_id) => {
+                let spec = schema
+                    .field(*field_id)
+                    .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                let label = format!("Form.{}", spec.id.0);
+                let val = decode_field_value(&logical[index], spec.value_kind, resolver, &label)?;
+                object.set(spec.id, val);
+            }
+            SlotAccounting::IgnoredWithoutOutput
+            | SlotAccounting::RevisionTag
+            | SlotAccounting::Header
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
     Ok(object)
@@ -743,19 +842,38 @@ pub fn decode_form_item_tail(
             tail.len()
         );
     }
-    for spec in &schema.fields {
-        if let BraceSlot::FormItemTail {
-            revision: expected_rev,
-            slot,
-            tail_len,
-        } = spec.brace
-        {
-            if revision != expected_rev || tail.len() != tail_len {
-                bail!("{kind:?}.{}: tail shape mismatch", spec.id.0);
+    for (index, accounting) in schema.revision.slots.iter().enumerate() {
+        match accounting {
+            SlotAccounting::ConstDefault(expected_raw) => {
+                let actual = tail[index].format_inline();
+                if actual != *expected_raw {
+                    bail!(
+                        "{kind:?}@{profile:?} tail slot {index}: expected constant `{expected_raw}`, got `{actual}`"
+                    );
+                }
             }
-            let label = format!("{kind:?}.{}", spec.id.0);
-            let val = decode_field_value(&tail[slot], spec.value_kind, resolver, &label)?;
-            object.set(spec.id, val);
+            SlotAccounting::Field(field_id) => {
+                let spec = schema
+                    .field(*field_id)
+                    .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                if let BraceSlot::FormItemTail {
+                    revision: expected_rev,
+                    slot,
+                    tail_len,
+                } = spec.brace
+                    && (revision != expected_rev || tail.len() != tail_len || slot != index)
+                {
+                    bail!("{kind:?}.{}: tail shape mismatch", spec.id.0);
+                }
+                let label = format!("{kind:?}.{}", spec.id.0);
+                let val = decode_field_value(&tail[index], spec.value_kind, resolver, &label)?;
+                object.set(spec.id, val);
+            }
+            SlotAccounting::IgnoredWithoutOutput
+            | SlotAccounting::RevisionTag
+            | SlotAccounting::Header
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldPairSecond(_) => {}
         }
     }
     Ok(object)

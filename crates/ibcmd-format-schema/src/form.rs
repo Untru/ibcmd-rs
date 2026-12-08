@@ -127,18 +127,18 @@ pub const FORM_BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 const FORM_SLOTS_V59_TRAILER: &[SlotAccounting] = &[
-    SlotAccounting::UnmodeledDefault,                         // 0
-    SlotAccounting::UnmodeledDefault,                         // 1
-    SlotAccounting::UnmodeledDefault,                         // 2 (panel slot)
-    SlotAccounting::UnmodeledDefault,                         // 3 (panel slot)
-    SlotAccounting::UnmodeledDefault,                         // 4
-    SlotAccounting::UnmodeledDefault,                         // 5
-    SlotAccounting::UnmodeledDefault,                         // 6
-    SlotAccounting::UnmodeledDefault,                         // 7
+    SlotAccounting::ConstDefault("0"),                        // 0
+    SlotAccounting::ConstDefault("0"),                        // 1
+    SlotAccounting::IgnoredWithoutOutput,                     // 2 (panel slot presence flag)
+    SlotAccounting::IgnoredWithoutOutput,                     // 3 (panel slot presence flag)
+    SlotAccounting::ConstDefault("0"),                        // 4
+    SlotAccounting::ConstDefault("0"),                        // 5
+    SlotAccounting::ConstDefault("0"),                        // 6
+    SlotAccounting::ConstDefault("0"),                        // 7
     SlotAccounting::Field(F_FORM_CHILD_ITEMS_TITLE_LOCATION), // 8 (-4 from end with 0 panels)
-    SlotAccounting::UnmodeledDefault,                         // 9 (panel slot)
-    SlotAccounting::UnmodeledDefault,                         // 10
-    SlotAccounting::UnmodeledDefault,                         // 11
+    SlotAccounting::IgnoredWithoutOutput,                     // 9 (panel slot presence flag)
+    SlotAccounting::ConstDefault("0"),                        // 10
+    SlotAccounting::ConstDefault("0"),                        // 11
 ];
 
 const FORM_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
@@ -304,34 +304,34 @@ pub const TABLE_BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
-    SlotAccounting::UnmodeledDefault,                        // 0
-    SlotAccounting::UnmodeledDefault,                        // 1
-    SlotAccounting::UnmodeledDefault,                        // 2
-    SlotAccounting::UnmodeledDefault,                        // 3
-    SlotAccounting::UnmodeledDefault,                        // 4
-    SlotAccounting::UnmodeledDefault,                        // 5
-    SlotAccounting::UnmodeledDefault,                        // 6
-    SlotAccounting::UnmodeledDefault,                        // 7
-    SlotAccounting::UnmodeledDefault,                        // 8
-    SlotAccounting::UnmodeledDefault,                        // 9
-    SlotAccounting::UnmodeledDefault,                        // 10
-    SlotAccounting::UnmodeledDefault,                        // 11
-    SlotAccounting::UnmodeledDefault,                        // 12
-    SlotAccounting::UnmodeledDefault,                        // 13
-    SlotAccounting::UnmodeledDefault,                        // 14
+    SlotAccounting::ConstDefault("0"),                       // 0
+    SlotAccounting::ConstDefault("0"),                       // 1
+    SlotAccounting::ConstDefault("0"),                       // 2
+    SlotAccounting::ConstDefault("0"),                       // 3
+    SlotAccounting::ConstDefault("0"),                       // 4
+    SlotAccounting::ConstDefault("0"),                       // 5
+    SlotAccounting::ConstDefault("0"),                       // 6
+    SlotAccounting::ConstDefault("0"),                       // 7
+    SlotAccounting::ConstDefault("0"),                       // 8
+    SlotAccounting::ConstDefault("0"),                       // 9
+    SlotAccounting::ConstDefault("0"),                       // 10
+    SlotAccounting::ConstDefault("0"),                       // 11
+    SlotAccounting::ConstDefault("0"),                       // 12
+    SlotAccounting::ConstDefault("0"),                       // 13
+    SlotAccounting::ConstDefault("0"),                       // 14
     SlotAccounting::Field(F_TABLE_MARK_REQUIRED_COMPLETE),   // 15
-    SlotAccounting::UnmodeledDefault,                        // 16
-    SlotAccounting::UnmodeledDefault,                        // 17
-    SlotAccounting::UnmodeledDefault,                        // 18
-    SlotAccounting::UnmodeledDefault,                        // 19
-    SlotAccounting::UnmodeledDefault,                        // 20
-    SlotAccounting::UnmodeledDefault,                        // 21
-    SlotAccounting::UnmodeledDefault,                        // 22
+    SlotAccounting::ConstDefault("0"),                       // 16
+    SlotAccounting::ConstDefault("0"),                       // 17
+    SlotAccounting::ConstDefault("0"),                       // 18
+    SlotAccounting::ConstDefault("0"),                       // 19
+    SlotAccounting::ConstDefault("0"),                       // 20
+    SlotAccounting::ConstDefault("0"),                       // 21
+    SlotAccounting::ConstDefault("0"),                       // 22
     SlotAccounting::Field(F_TABLE_HIERARCHY_PANEL_LOCATION), // 23
-    SlotAccounting::UnmodeledDefault,                        // 24
-    SlotAccounting::UnmodeledDefault,                        // 25
-    SlotAccounting::UnmodeledDefault,                        // 26
-    SlotAccounting::UnmodeledDefault,                        // 27
+    SlotAccounting::ConstDefault("0"),                       // 24
+    SlotAccounting::ConstDefault("0"),                       // 25
+    SlotAccounting::ConstDefault("0"),                       // 26
+    SlotAccounting::ConstDefault("0"),                       // 27
 ];
 
 const TABLE_DELTA_V8_5_1: &[DeltaField] = &[

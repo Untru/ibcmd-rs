@@ -288,8 +288,8 @@ pub enum SlotAccounting {
     ConstDefault(&'static str),
     /// Field observed to vary without driving `<Properties>` output (explicitly audited).
     IgnoredWithoutOutput,
-    /// Still-unmodeled default slot verified against reference bytes fail-closed.
-    UnmodeledDefault,
+    /// Slot intentionally deferred to a later migration phase (never claimed as default-verified).
+    DeferredUnmodeled,
 }
 
 /// Wire revision header and complete per-slot accounting for a brace tuple.

@@ -99,7 +99,16 @@ pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
             }
             (IrValue::Picture(picture), _) => match picture {
                 PictureIr::Empty => {}
-                PictureIr::Ref { reference, .. } => {
+                PictureIr::Ref {
+                    reference,
+                    load_transparent,
+                } => {
+                    let derived = reference.starts_with("StdPicture.");
+                    if *load_transparent != derived {
+                        bail!(
+                            "picture `{reference}` has LoadTransparent={load_transparent}, which EDT cannot represent (expected {derived})"
+                        );
+                    }
                     out.push_str(&format!(
                         "  <{} xsi:type=\"core:PictureRef\">\n    <picture>{}</picture>\n  </{}>\n",
                         edt.tag,
@@ -175,11 +184,12 @@ pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Res
                     .text
                     .trim()
                     .to_owned();
+                let load_transparent = reference.starts_with("StdPicture.");
                 object.set(
                     spec.id,
                     IrValue::Picture(PictureIr::Ref {
                         reference,
-                        load_transparent: true,
+                        load_transparent,
                     }),
                 );
             }

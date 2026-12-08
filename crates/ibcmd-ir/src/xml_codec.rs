@@ -136,6 +136,29 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
                     top.text.push_str(&unescaped);
                 }
             }
+            Event::CData(e) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&e.decode()?);
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(top) = stack.last_mut() {
+                    if let Some(ch) = e.resolve_char_ref()? {
+                        top.text.push(ch);
+                    } else {
+                        let name = e.decode()?;
+                        let resolved = match name.as_ref() {
+                            "amp" => "&",
+                            "lt" => "<",
+                            "gt" => ">",
+                            "quot" => "\"",
+                            "apos" => "'",
+                            other => bail!("unsupported XML entity reference `&{other};`"),
+                        };
+                        top.text.push_str(resolved);
+                    }
+                }
+            }
             Event::End(_) => {
                 let finished = stack.pop().ok_or_else(|| anyhow!("unbalanced XML end"))?;
                 if let Some(parent) = stack.last_mut() {
@@ -307,6 +330,23 @@ pub fn encode_metadata_xml(object: &IrObject, profile: ProfileId) -> Result<Stri
                         spec.xml.tag
                     ));
                 } else {
+                    let empty_allowed = match spec.value_kind {
+                        ValueKind::Str
+                        | ValueKind::Uuid
+                        | ValueKind::Localized
+                        | ValueKind::DesignTimeRef { .. }
+                        | ValueKind::DesignTimeRefList { .. }
+                        | ValueKind::Picture => true,
+                        ValueKind::Enum(map) => map.from_xml(None).is_some(),
+                        ValueKind::Bool | ValueKind::Int | ValueKind::VersionToken => false,
+                    };
+                    if !empty_allowed {
+                        bail!(
+                            "{:?}@{profile:?}: missing required field `{}` (no XML default)",
+                            object.kind,
+                            spec.id.0
+                        );
+                    }
                     out.push_str(&format!("\t\t\t<{}/>\r\n", spec.xml.tag));
                 }
             }
