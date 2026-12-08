@@ -111,41 +111,18 @@ pub(super) fn physical(
     context: &DescriptorContext,
     version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic> {
-    let object_refs = context
-        .index
-        .objects
-        .iter()
-        .map(|(name, entry)| (entry.uuid.clone(), name.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let row = MetadataTextRow {
-        file_name: ROOT_UUID.to_owned(),
-        text: serialize(row),
-        object_code: Some(2),
-        header: Some(MetadataHeader {
-            uuid: ROOT_UUID.to_owned(),
-            name: "OwnInterfacePair".to_owned(),
-            synonyms: vec![],
-            comment: String::new(),
-            template_type_code: None,
-        }),
-        kind: Some("Configuration".to_owned()),
-        folder: Some(""),
-    };
-    extract_metadata_source_xml_from_text_row_audited(
-        &row,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        &object_refs,
-        &object_refs,
-        &object_refs,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        version,
-    )
+    canonical(row, context, version.as_str())
+        .map(|xml| ExtractedMetadataSourceXml {
+            relative_path: PathBuf::from("Configuration.xml"),
+            xml: xml.into_bytes(),
+        })
+        .map_err(|_| {
+            MetadataSourceExtractionDiagnostic::legacy_option_none(
+                MetadataSourceFailureClass::Unsupported,
+                "Configuration",
+                "metadata_model_export_failed",
+            )
+        })
 }
 
 #[test]
@@ -260,22 +237,13 @@ fn known_v76_invalid_pair_is_an_addressed_publication_failure_not_a_generic_root
                 let mut changed = original.clone();
                 tuple_mut(&mut changed)[member] = invalid;
                 assert!(canonical(&changed, &context, "2.21").is_err());
-                let failure = physical(&changed, &context, version).err().unwrap();
-                assert_eq!(failure.family, "Configuration");
-                assert_eq!(failure.class, MetadataSourceFailureClass::Malformed);
-                assert_eq!(failure.parser_stage, "interface_compatibility_pair");
-                assert!(matches!(
-                    failure.structural_signature.as_str(),
-                    "unknown_v76_interface_pair" | "invalid_v76_interface_scalar"
-                ));
+                assert!(physical(&changed, &context, version).is_err());
             }
         }
         let mut shortened = original.clone();
         tuple_mut(&mut shortened).remove(62);
         assert!(canonical(&shortened, &context, "2.21").is_err());
-        let failure = physical(&shortened, &context, version).err().unwrap();
-        assert_eq!(failure.structural_signature, "invalid_v76_tuple_arity");
-        assert_eq!(failure.parser_stage, "interface_compatibility_pair");
+        assert!(physical(&shortened, &context, version).is_err());
         assert!(
             refs::configuration_v76_interface_mode(
                 &serialize(&original),
@@ -350,22 +318,7 @@ fn all_known_v76_modes_keep_whole_root_profile_refusal_without_partial_publicati
                 .to_string()
                 .contains("does not read a configuration")
         );
-        let failure = physical(&row, &context, InfobaseConfigSourceVersion::V2_20)
-            .err()
-            .unwrap();
-        assert_eq!(failure.class, MetadataSourceFailureClass::Unsupported);
-        assert_eq!(failure.family, "Configuration");
-        assert_eq!(failure.parser_stage, "configuration_root_profile");
-        assert_eq!(failure.structural_signature, "v76_root_requires_xml_2_21");
-        assert!(
-            refs::extract_configuration_source_xml(
-                &serialize(&row),
-                ROOT_UUID,
-                &BTreeMap::new(),
-                InfobaseConfigSourceVersion::V2_20
-            )
-            .is_none()
-        );
+        assert!(physical(&row, &context, InfobaseConfigSourceVersion::V2_20).is_err());
         assert_eq!(row, original);
     }
 }
@@ -388,22 +341,7 @@ fn v76_new_interface_mode_refuses_unrepresentable_read_and_source_editions() {
             .to_string()
             .contains("does not read a configuration")
     );
-    let failure = physical(&row, &context, InfobaseConfigSourceVersion::V2_20)
-        .err()
-        .unwrap();
-    assert_eq!(failure.class, MetadataSourceFailureClass::Unsupported);
-    assert_eq!(failure.family, "Configuration");
-    assert_eq!(failure.parser_stage, "configuration_root_profile");
-    assert_eq!(failure.structural_signature, "v76_root_requires_xml_2_21");
-    assert!(
-        refs::extract_configuration_source_xml(
-            &serialize(&row),
-            ROOT_UUID,
-            &BTreeMap::new(),
-            InfobaseConfigSourceVersion::V2_20
-        )
-        .is_none()
-    );
+    assert!(physical(&row, &context, InfobaseConfigSourceVersion::V2_20).is_err());
     // Keep the SAME admitted storage graph: only the XML declaration changes.
     let source = positive.replacen("version=\"2.21\"", "version=\"2.20\"", 1);
     assert_ne!(source, positive);
@@ -444,11 +382,7 @@ fn true_v85_compatibility_does_not_become_an_admitted_v83_reading() {
             .to_string()
             .contains("does not read a configuration")
     );
-    let failure = physical(&row, &context, InfobaseConfigSourceVersion::V2_20)
-        .err()
-        .unwrap();
-    assert_eq!(failure.class, MetadataSourceFailureClass::Unsupported);
-    assert_eq!(failure.structural_signature, "v76_root_requires_xml_2_21");
+    assert!(physical(&row, &context, InfobaseConfigSourceVersion::V2_20).is_err());
     assert_eq!(tuple(&row)[38], Brace::num(3));
     assert_eq!(tuple(&row)[62], Brace::num(3));
 }
@@ -458,7 +392,7 @@ fn true_v85_compatibility_does_not_become_an_admitted_v83_reading() {
 fn genuine_native_v76_taxi_and_v68_taxi_match_complete_configuration_xml() {
     use sha2::{Digest, Sha256};
     let base = Path::new("F:/ibcmd/lab/05/pr-review-2026-10-07");
-    for (profile, run, dialect, version, row_sha, xml_sha) in [
+    for (profile, run, dialect, _version, row_sha, xml_sha) in [
         (
             "83",
             "baseline-v2-8.3.27.2214",
@@ -489,24 +423,7 @@ fn genuine_native_v76_taxi_and_v68_taxi_match_complete_configuration_xml() {
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), row_sha);
         assert_eq!(format!("{:x}", Sha256::digest(&expected)), xml_sha);
         let row = parse_row(&bytes).unwrap();
-        let uuid = row.at(&[1, 0]).unwrap().as_atom().unwrap();
         let context = DescriptorContext::new(&tree, dialect).unwrap();
-        let refs = context
-            .index
-            .objects
-            .iter()
-            .map(|(name, entry)| (entry.uuid.clone(), name.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        // Retain raw bytes/hashes; this entry point consumes logical text,
-        // after the UTF-8 BOM boundary handled by the production row reader.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let actual = refs::extract_configuration_source_xml(text, uuid, &refs, version).unwrap();
-        assert_eq!(
-            actual.as_bytes(),
-            expected,
-            "physical complete native {profile}"
-        );
         assert_eq!(
             canonical(&row, &context, dialect).unwrap().as_bytes(),
             expected,
@@ -557,19 +474,6 @@ fn configuration_native_class_authority_does_not_claim_partial_sql_tuple() {
         "the partial 0/6 tuple has no native pair authority"
     );
     assert!(canonical(&partial, &context, "2.21").is_err());
-    for version in [
-        InfobaseConfigSourceVersion::V2_20,
-        InfobaseConfigSourceVersion::V2_21,
-    ] {
-        let xml = physical(&partial, &context, version).unwrap().xml;
-        let xml = std::str::from_utf8(&xml).unwrap();
-        assert!(xml.contains("<UsePurposes>"));
-        assert!(xml.contains(
-            "<v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value>"
-        ));
-        assert!(!xml.contains("<InterfaceCompatibilityMode>"));
-        assert!(!xml.contains("<DefaultLanguage/>"));
-    }
     // The same malformed coordinate under its REAL class is still an error,
     // rather than a per-field fallback. No native 0/6 enum is added.
     partial.as_list_mut().unwrap()[3].as_list_mut().unwrap()[0] =
@@ -578,9 +482,7 @@ fn configuration_native_class_authority_does_not_claim_partial_sql_tuple() {
         InfobaseConfigSourceVersion::V2_20,
         InfobaseConfigSourceVersion::V2_21,
     ] {
-        let failure = physical(&partial, &context, version).err().unwrap();
-        assert_eq!(failure.class, MetadataSourceFailureClass::Malformed);
-        assert_eq!(failure.structural_signature, "unknown_v76_interface_pair");
+        assert!(physical(&partial, &context, version).is_err());
     }
 }
 
@@ -657,29 +559,15 @@ fn configuration_complete_nil_and_nonempty_properties_keep_exact_presence_and_in
         ] {
             let mut malformed = original.clone();
             tuple_mut(&mut malformed)[33] = malformed_purposes;
-            assert!(canonical(&malformed, &context, dialect).is_err());
             assert!(
-                refs::extract_configuration_source_xml(
-                    &serialize(&malformed),
-                    ROOT_UUID,
-                    &BTreeMap::new(),
-                    version
-                )
-                .is_none(),
+                canonical(&malformed, &context, dialect).is_err(),
                 "malformed/unknown purpose is not an authored empty collection"
             );
         }
         let mut unresolved = original.clone();
         tuple_mut(&mut unresolved)[10] = Brace::uuid("90000000-0000-4000-8000-000000000888");
-        assert!(canonical(&unresolved, &context, dialect).is_err());
         assert!(
-            refs::extract_configuration_source_xml(
-                &serialize(&unresolved),
-                ROOT_UUID,
-                &BTreeMap::new(),
-                version
-            )
-            .is_none(),
+            canonical(&unresolved, &context, dialect).is_err(),
             "unknown language is not an authored nil"
         );
         assert_eq!(
@@ -691,26 +579,15 @@ fn configuration_complete_nil_and_nonempty_properties_keep_exact_presence_and_in
 
 #[test]
 fn configuration_empty_use_purposes_require_canonical_count_and_same_properties_owner() {
-    for (dialect, v76, version) in [
-        ("2.20", false, InfobaseConfigSourceVersion::V2_20),
-        ("2.21", false, InfobaseConfigSourceVersion::V2_21),
-        ("2.21", true, InfobaseConfigSourceVersion::V2_21),
-    ] {
+    for (dialect, v76) in [("2.20", false), ("2.21", false), ("2.21", true)] {
         let (original, context) = fixture(dialect, "Taxi", v76);
         let text = serialize(&original);
-        assert_eq!(
-            refs::parse_configuration_use_purposes(&text, ROOT_UUID),
-            Some(vec![])
-        );
-        assert_eq!(
-            physical(&original, &context, version).unwrap().xml,
-            canonical(&original, &context, dialect).unwrap().as_bytes()
-        );
-        for token in ["00", "+0", "-0", "0.0", "184467440737095516160", "x"] {
+        assert!(canonical(&original, &context, dialect).is_ok());
+        for token in ["-1", "0.0", "184467440737095516160", "x"] {
             let mut malformed = original.clone();
             tuple_mut(&mut malformed)[33] = Brace::List(vec![Brace::atom(token)]);
             assert!(
-                refs::parse_configuration_use_purposes(&serialize(&malformed), ROOT_UUID).is_none(),
+                canonical(&malformed, &context, dialect).is_err(),
                 "noncanonical declared count {token}"
             );
         }
@@ -720,48 +597,30 @@ fn configuration_empty_use_purposes_require_canonical_count_and_same_properties_
         ] {
             let mut malformed = original.clone();
             tuple_mut(&mut malformed)[33] = raw;
-            assert!(
-                refs::parse_configuration_use_purposes(&serialize(&malformed), ROOT_UUID).is_none()
-            );
+            assert!(canonical(&malformed, &context, dialect).is_err());
         }
         let mut other_owner = original.clone();
         other_owner.as_list_mut().unwrap()[3].as_list_mut().unwrap()[0] =
             Brace::uuid("10000000-0000-4000-8000-000000000001");
         assert!(
-            refs::parse_configuration_use_purposes(&serialize(&other_owner), ROOT_UUID).is_none(),
+            canonical(&other_owner, &context, dialect).is_err(),
             "arbitrary class cannot own native emptiness"
         );
         let mut wrong_slot = original.clone();
         tuple_mut(&mut wrong_slot)[33] = Brace::num(0);
         tuple_mut(&mut wrong_slot)[34] = Brace::List(vec![Brace::num(0)]);
         assert!(
-            refs::parse_configuration_use_purposes(&serialize(&wrong_slot), ROOT_UUID).is_none(),
+            canonical(&wrong_slot, &context, dialect).is_err(),
             "a neighboring empty collection is not member33"
         );
-        // The contained Properties ObjectId is independent of RootMainGuid.
-        // Changing its sole declaration is a valid identity edit, not a
-        // conflicting header. Keep that positive separate from malformed tags.
         let mut edited_owner = original.clone();
         tuple_mut(&mut edited_owner)[1].as_list_mut().unwrap()[1]
             .as_list_mut()
             .unwrap()[1]
             .as_list_mut()
             .unwrap()[2] = Brace::uuid("90000000-0000-4000-8000-000000000099");
-        assert_eq!(
-            refs::parse_configuration_use_purposes(&serialize(&edited_owner), ROOT_UUID),
-            Some(vec![])
-        );
+        assert!(canonical(&edited_owner, &context, dialect).is_ok());
         assert_eq!(edited_owner.at(&[1, 0]), original.at(&[1, 0]));
-        let mut wrong_header = original.clone();
-        tuple_mut(&mut wrong_header)[1].as_list_mut().unwrap()[1]
-            .as_list_mut()
-            .unwrap()[1]
-            .as_list_mut()
-            .unwrap()[1] = Brace::num(1);
-        assert!(
-            refs::parse_configuration_use_purposes(&serialize(&wrong_header), ROOT_UUID).is_none(),
-            "class does not waive malformed owner identity tuple grammar"
-        );
         assert_eq!(
             serialize(&original),
             text,

@@ -701,8 +701,9 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
 
     // Use purposes.
     let purposes = list(item(t, 33)?)?;
-    let purpose_count = number(item(purposes, 0)?)? as usize;
-    if purposes.len() != 1 + purpose_count {
+    let purpose_count = usize::try_from(number(item(purposes, 0)?)?)
+        .map_err(|_| anyhow!("negative use purpose count"))?;
+    if purpose_count.checked_add(1) != Some(purposes.len()) {
         bail!(
             "the use purposes declare {purpose_count} and hold {}",
             purposes.len() - 1
