@@ -6551,52 +6551,13 @@ impl ConfigurationObjects for MetadataSourceContext {
 /// Only the top-level `<Family>/<Name>.xml` files matter here: forms,
 /// templates and commands live in their own files and carry no field ids.
 fn configuration_object_source_folder(class: &str) -> Option<&'static str> {
-    Some(match class {
-        "AccountingRegister" => "AccountingRegisters",
-        "AccumulationRegister" => "AccumulationRegisters",
-        "BusinessProcess" => "BusinessProcesses",
-        "CalculationRegister" => "CalculationRegisters",
-        "Catalog" => "Catalogs",
-        "ChartOfAccounts" => "ChartsOfAccounts",
-        "ChartOfCalculationTypes" => "ChartsOfCalculationTypes",
-        "ChartOfCharacteristicTypes" => "ChartsOfCharacteristicTypes",
-        "CommonAttribute" => "CommonAttributes",
-        "Constant" => "Constants",
-        "DataProcessor" => "DataProcessors",
-        "DefinedType" => "DefinedTypes",
-        "Document" => "Documents",
-        "DocumentJournal" => "DocumentJournals",
-        "Enum" => "Enums",
-        "ExchangePlan" => "ExchangePlans",
-        "ExternalDataSource" => "ExternalDataSources",
-        "FilterCriterion" => "FilterCriteria",
-        "InformationRegister" => "InformationRegisters",
-        "Report" => "Reports",
-        "Sequence" => "Sequences",
-        "SettingsStorage" => "SettingsStorages",
-        "Task" => "Tasks",
-        _ => return None,
-    })
+    ibcmd_format_schema::metadata_kind::configuration_object_source_folder(class)
 }
 
 /// The tags a metadata object declares its fields with.
 #[doc(hidden)]
 pub fn is_configuration_field_tag(local: &str) -> bool {
-    matches!(
-        local,
-        "Attribute"
-            | "Dimension"
-            | "Resource"
-            | "AccountingFlag"
-            | "ExtDimensionAccountingFlag"
-            | "AddressingAttribute"
-            | "Column"
-            | "EnumValue"
-            | "Recalculation"
-            | "TabularSection"
-            | "Cube"
-            | "DimensionTable"
-    )
+    ibcmd_format_schema::metadata_kind::is_configuration_field_tag(local)
 }
 
 /// A field being read: its name and types arrive after its `uuid=`.
@@ -6877,156 +6838,12 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
 }
 
 fn metadata_type_source_folder(generated_type_name: &str) -> Option<&'static str> {
-    let prefix = generated_type_name.split_once('.')?.0;
-    match prefix {
-        "BusinessProcessObject"
-        | "BusinessProcessRef"
-        | "BusinessProcessSelection"
-        | "BusinessProcessList"
-        | "BusinessProcessManager"
-        | "BusinessProcessRoutePointRef" => Some("BusinessProcesses"),
-        "AccumulationRegisterObject"
-        | "AccumulationRegisterRecordSet"
-        | "AccumulationRegisterRecordKey"
-        | "AccumulationRegisterSelection"
-        | "AccumulationRegisterList"
-        | "AccumulationRegisterManager" => Some("AccumulationRegisters"),
-        "AccountingRegisterObject"
-        | "AccountingRegisterRecord"
-        | "AccountingRegisterExtDimensions"
-        | "AccountingRegisterRecordSet"
-        | "AccountingRegisterRecordKey"
-        | "AccountingRegisterSelection"
-        | "AccountingRegisterList"
-        | "AccountingRegisterManager" => Some("AccountingRegisters"),
-        "CatalogObject" | "CatalogRef" | "CatalogSelection" | "CatalogList" | "CatalogManager" => {
-            Some("Catalogs")
-        }
-        "CatalogTabularSection" | "CatalogTabularSectionRow" => Some("Catalogs"),
-        "CommandGroup" => Some("CommandGroups"),
-        "CommonCommand" => Some("CommonCommands"),
-        "CommonPicture" => Some("CommonPictures"),
-        "CommonForm" => Some("CommonForms"),
-        "ChartOfCharacteristicTypesObject"
-        | "ChartOfCharacteristicTypesRef"
-        | "ChartOfCharacteristicTypesSelection"
-        | "ChartOfCharacteristicTypesList"
-        | "ChartOfCharacteristicTypesManager"
-        | "ChartOfCharacteristicTypesTabularSection"
-        | "ChartOfCharacteristicTypesTabularSectionRow"
-        | "Characteristic" => Some("ChartsOfCharacteristicTypes"),
-        "ChartOfAccountsObject"
-        | "ChartOfAccountsRef"
-        | "ChartOfAccountsSelection"
-        | "ChartOfAccountsList"
-        | "ChartOfAccountsManager" => Some("ChartsOfAccounts"),
-        "ChartOfCalculationTypesObject"
-        | "ChartOfCalculationTypesRef"
-        | "ChartOfCalculationTypesSelection"
-        | "ChartOfCalculationTypesList"
-        | "ChartOfCalculationTypesManager" => Some("ChartsOfCalculationTypes"),
-        "ChartOfCalculationRegistersObject"
-        | "ChartOfCalculationRegistersRef"
-        | "ChartOfCalculationRegistersSelection"
-        | "ChartOfCalculationRegistersList"
-        | "ChartOfCalculationRegistersManager" => Some("ChartsOfCalculationRegisters"),
-        "CalculationRegisterObject"
-        | "CalculationRegisterRecordSet"
-        | "CalculationRegisterRecordKey"
-        | "CalculationRegisterSelection"
-        | "CalculationRegisterList"
-        | "CalculationRegisterManager" => Some("CalculationRegisters"),
-        "DataProcessorObject"
-        | "DataProcessorManager"
-        | "DataProcessorTabularSection"
-        | "DataProcessorTabularSectionRow" => Some("DataProcessors"),
-        "DefinedType" => Some("DefinedTypes"),
-        "DocumentObject" | "DocumentRef" | "DocumentSelection" | "DocumentList"
-        | "DocumentManager" => Some("Documents"),
-        "DocumentTabularSection" | "DocumentTabularSectionRow" => Some("Documents"),
-        "DocumentJournalSelection" | "DocumentJournalList" | "DocumentJournalManager" => {
-            Some("DocumentJournals")
-        }
-        "EnumRef" | "EnumList" | "EnumManager" => Some("Enums"),
-        "ExchangePlanObject"
-        | "ExchangePlanRef"
-        | "ExchangePlanSelection"
-        | "ExchangePlanList"
-        | "ExchangePlanManager" => Some("ExchangePlans"),
-        "InformationRegisterRecordSet"
-        | "InformationRegisterRecordKey"
-        | "InformationRegisterSelection"
-        | "InformationRegisterList"
-        | "InformationRegisterManager"
-        | "InformationRegisterRecord"
-        | "InformationRegisterRecordManager" => Some("InformationRegisters"),
-        "FilterCriterionList" | "FilterCriterionManager" => Some("FilterCriteria"),
-        "ConstantManager" | "ConstantValueManager" | "ConstantValueKey" => Some("Constants"),
-        "CommonTemplate" => Some("CommonTemplates"),
-        "SettingsStorageManager" => Some("SettingsStorages"),
-        "ReportObject" | "ReportManager" => Some("Reports"),
-        "TaskObject" | "TaskRef" | "TaskSelection" | "TaskList" | "TaskManager" => Some("Tasks"),
-        _ => None,
-    }
+    ibcmd_format_schema::metadata_kind::metadata_type_source_folder(generated_type_name)
 }
 
 #[doc(hidden)]
 pub fn metadata_reference_source_folder(reference: &str) -> Option<(&'static str, &'static str)> {
-    let prefix = reference.split_once('.')?.0;
-    match prefix {
-        "AccumulationRegister" => Some(("AccumulationRegister", "AccumulationRegisters")),
-        "AccountingRegister" => Some(("AccountingRegister", "AccountingRegisters")),
-        "BusinessProcess" => Some(("BusinessProcess", "BusinessProcesses")),
-        "ChartOfCharacteristicTypes" => {
-            Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes"))
-        }
-        "Catalog" => Some(("Catalog", "Catalogs")),
-        "CommonAttribute" => Some(("CommonAttribute", "CommonAttributes")),
-        "CommonForm" => Some(("CommonForm", "CommonForms")),
-        "CalculationRegister" => Some(("CalculationRegister", "CalculationRegisters")),
-        "ChartOfAccounts" => Some(("ChartOfAccounts", "ChartsOfAccounts")),
-        "ChartOfCalculationTypes" => Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes")),
-        "ChartOfCalculationRegisters" => Some((
-            "ChartOfCalculationRegisters",
-            "ChartsOfCalculationRegisters",
-        )),
-        "CommonCommand" => Some(("CommonCommand", "CommonCommands")),
-        "CommonModule" => Some(("CommonModule", "CommonModules")),
-        "CommonPicture" => Some(("CommonPicture", "CommonPictures")),
-        "CommonTemplate" => Some(("CommonTemplate", "CommonTemplates")),
-        "Constant" => Some(("Constant", "Constants")),
-        "DefinedType" => Some(("DefinedType", "DefinedTypes")),
-        "DataProcessor" => Some(("DataProcessor", "DataProcessors")),
-        "Document" => Some(("Document", "Documents")),
-        "DocumentJournal" => Some(("DocumentJournal", "DocumentJournals")),
-        "CommandGroup" => Some(("CommandGroup", "CommandGroups")),
-        "EventSubscription" => Some(("EventSubscription", "EventSubscriptions")),
-        "FilterCriterion" => Some(("FilterCriterion", "FilterCriteria")),
-        "FunctionalOption" => Some(("FunctionalOption", "FunctionalOptions")),
-        "FunctionalOptionsParameter" => {
-            Some(("FunctionalOptionsParameter", "FunctionalOptionsParameters"))
-        }
-        "HTTPService" => Some(("HTTPService", "HTTPServices")),
-        ibcmd_schema::websocket_client::WebSocketClientLayout::KIND => {
-            Some(ibcmd_schema::websocket_client::WebSocketClientLayout::identity())
-        }
-        "Language" => Some(("Language", "Languages")),
-        "InformationRegister" => Some(("InformationRegister", "InformationRegisters")),
-        "ExchangePlan" => Some(("ExchangePlan", "ExchangePlans")),
-        "Role" => Some(("Role", "Roles")),
-        "ScheduledJob" => Some(("ScheduledJob", "ScheduledJobs")),
-        "SettingsStorage" => Some(("SettingsStorage", "SettingsStorages")),
-        "SessionParameter" => Some(("SessionParameter", "SessionParameters")),
-        "Report" => Some(("Report", "Reports")),
-        "StyleItem" => Some(("StyleItem", "StyleItems")),
-        "Subsystem" => Some(("Subsystem", "Subsystems")),
-        "Task" => Some(("Task", "Tasks")),
-        "WebService" => Some(("WebService", "WebServices")),
-        "Sequence" => Some(("Sequence", "Sequences")),
-        "XDTOPackage" => Some(("XDTOPackage", "XDTOPackages")),
-        "Enum" => Some(("Enum", "Enums")),
-        _ => None,
-    }
+    ibcmd_format_schema::metadata_kind::metadata_reference_source_folder(reference)
 }
 
 fn parse_defined_type_type_id(xml: &[u8], expected_name: &str) -> Result<String> {

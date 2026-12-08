@@ -50,6 +50,8 @@ ibcmd-form-native = { path = "../ibcmd-form-native" }
 ibcmd-form-schema = { path = "../ibcmd-form-schema" }
 # The native form writer's 8.5 layout converters.
 ibcmd-form-writer = { path = "../ibcmd-form-writer" }
+# Declarative versioned format schemas and shared platform registries.
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 # The stored bodies' packers and the form body blob reader.
 ibcmd-metadata-blob = { path = "../ibcmd-metadata-blob" }
 # The metadata descriptor model and its export.

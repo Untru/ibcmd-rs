@@ -1982,26 +1982,13 @@ pub enum FormWrapper {
 }
 
 fn form_wrapper(owner_folder: &str) -> Result<FormWrapper> {
-    Ok(match owner_folder {
-        "BusinessProcesses"
-        | "Tasks"
-        | "ChartsOfAccounts"
-        | "ChartsOfCharacteristicTypes"
-        | "AccountingRegisters" => FormWrapper::Bare,
-        "Catalogs"
-        | "Documents"
-        | "DocumentJournals"
-        | "Enums"
-        | "ExchangePlans"
-        | "FilterCriteria"
-        | "InformationRegisters"
-        | "AccumulationRegisters"
-        | "CalculationRegisters"
-        | "ChartsOfCalculationTypes"
-        | "SettingsStorages" => FormWrapper::Versioned,
-        "DataProcessors" | "Reports" => FormWrapper::WithPresentation,
-        other => bail!("no form wrapper for owner folder {other}"),
-    })
+    use ibcmd_format_schema::metadata_kind::OwnerFormWrapper;
+    match ibcmd_format_schema::metadata_kind::form_wrapper_for_owner_folder(owner_folder) {
+        Some(OwnerFormWrapper::Bare) => Ok(FormWrapper::Bare),
+        Some(OwnerFormWrapper::Versioned) => Ok(FormWrapper::Versioned),
+        Some(OwnerFormWrapper::WithPresentation) => Ok(FormWrapper::WithPresentation),
+        None => bail!("no form wrapper for owner folder {owner_folder}"),
+    }
 }
 
 /// The first folder of an object's path under the tree (`Catalogs`).
