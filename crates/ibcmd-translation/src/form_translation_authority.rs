@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 const FORM_NS: &str = "http://g5.1c.ru/v8/dt/form";
 const METADATA_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
 const CORE_NS: &str = "http://g5.1c.ru/v8/dt/mcore";
+const ROOT_TITLE: &str = "Title";
 
 type Localized = BTreeMap<String, String>;
 type Authority = BTreeMap<String, Localized>;
@@ -67,10 +68,11 @@ pub(super) fn apply(
 }
 
 fn guarded_caption(key: &str) -> bool {
-    key.starts_with("Item.")
-        && key
-            .rsplit_once('.')
-            .is_some_and(|(_, property)| matches!(property, "Title" | "ToolTip"))
+    key == ROOT_TITLE
+        || (key.starts_with("Item.")
+            && key
+                .rsplit_once('.')
+                .is_some_and(|(_, property)| matches!(property, "Title" | "ToolTip")))
 }
 
 fn eligible(entry: &PreviewEntry) -> bool {
@@ -355,6 +357,7 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
     if root.name().local() != "Form" || !scope.matches(root, Some(FORM_NS)) {
         return None;
     }
+    let root_title = localized_pairs(root, &scope, "title");
     let mut keys = BTreeMap::new();
     let mut simple = BTreeMap::<_, Vec<_>>::new();
     for property in edt_form_nested_properties(root).ok()? {
@@ -439,6 +442,17 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
             .last()
             .is_some_and(|item| occurrences.get(&item.name) == Some(&1))
     });
+    if let Some(values) = root_title {
+        // Root inventory fields use the unqualified key within this form path.
+        found.simple.insert(
+            ROOT_TITLE.into(),
+            SimpleProperty {
+                path: Vec::new(),
+                values,
+                formatted: None,
+            },
+        );
+    }
     Some(found)
 }
 
@@ -827,6 +841,45 @@ mod tests {
             props.simple["Item.Amount.ToolTip"].values["ro"],
             "Main tooltip"
         );
+    }
+
+    #[test]
+    fn root_title_requires_unchanged_raw_captions_and_matching_dictionary_plans() {
+        let form = |extra: &str| {
+            format!(
+                r#"<form:Form xmlns:form="{FORM_NS}"><title><key>en</key><value>Order</value></title>{extra}</form:Form>"#,
+            )
+        };
+        let raw = form("");
+        let authored = form("<title><key>ro</key><value>Authored form title</value></title>");
+        let main = form("<title><key>ro</key><value>Main form title</value></title>");
+        for (active, saved_dictionary, expected) in [
+            (&raw, "Extension form title", "Main form title"),
+            (&raw, "Different saved title", "Extension form title"),
+            (&authored, "Extension form title", "Extension form title"),
+        ] {
+            let sources = BTreeMap::from([
+                (
+                    "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
+                    b"Title=Extension form title\n".to_vec(),
+                ),
+                (
+                    "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form_ro.lstr".into(),
+                    format!("Title={saved_dictionary}\n").into_bytes(),
+                ),
+            ]);
+            let translated = translate_with(active, &raw, &main, MAIN, &["ro"], &sources);
+            let active = read(&translated, PATH).unwrap();
+            let saved = read(&translated, SNAPSHOT).unwrap();
+            assert_eq!(
+                form_properties(active.root()).unwrap().simple[ROOT_TITLE].values["ro"],
+                expected
+            );
+            assert_eq!(
+                form_properties(saved.root()).unwrap().simple[ROOT_TITLE].values["ro"],
+                saved_dictionary
+            );
+        }
     }
 
     #[test]

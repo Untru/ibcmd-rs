@@ -40,8 +40,8 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
     project_titles(expected, inherited, ACTIVE_LOCALIZED_PROPERTIES, true)
 }
 
-/// The EDT translation stage has decided active Title, ToolTip, format,
-/// InputHint and ChoiceList ownership using the source and planned maps.
+/// The EDT translation stage has decided the active form title and control
+/// Title, ToolTip, format, InputHint and ChoiceList ownership.
 pub(super) fn project_edt_form_titles(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
     project_titles(expected, inherited, EDT_ACTIVE_LOCALIZED_PROPERTIES, false)
 }
@@ -50,7 +50,7 @@ fn project_titles(
     expected: &[u8],
     inherited: &[u8],
     active_localized_properties: &[&str],
-    project_active_choices: bool,
+    project_legacy_active_captions: bool,
 ) -> Option<Vec<u8>> {
     let expected = XmlReader::from_slice(expected).ok()?;
     let inherited = XmlReader::from_slice(inherited).ok()?;
@@ -71,7 +71,9 @@ fn project_titles(
     if let Some(property) = inherited_property(base, own, main, "Title") {
         updates.insert(base as *const XmlElement, (vec![property], own));
     }
-    if let Some(property) = inherited_active_property(base, own, main, "Title") {
+    if project_legacy_active_captions
+        && let Some(property) = inherited_active_property(base, own, main, "Title")
+    {
         updates.insert(own as *const XmlElement, (vec![property], own));
     }
     for saved in &base_controls {
@@ -120,7 +122,7 @@ fn project_titles(
                 .iter()
                 .filter_map(|name| inherited_active_property(saved, live, parent, name))
                 .collect();
-            if project_active_choices {
+            if project_legacy_active_captions {
                 active_properties.extend(inherited_choice_captions(
                     saved,
                     live,
@@ -925,9 +927,13 @@ mod tests {
         // source comparison has identified an authored active override.
         let flattened = properties("Extension caption");
         let current = properties("Main caption");
-        let source = choice_form(&flattened, Some(&flattened));
-        let main = choice_form(&current, None);
-        let expected = choice_form(&flattened, Some(&current));
+        let extension_root_title = title(&[("en", "Settings"), ("ro", "Extension title")]);
+        let main_root_title = title(&[("en", "Settings"), ("ro", "Main title")]);
+        let extension = format!("{extension_root_title}{flattened}");
+        let main_layout = format!("{main_root_title}{current}");
+        let source = choice_form(&extension, Some(&extension));
+        let main = choice_form(&main_layout, None);
+        let expected = choice_form(&extension, Some(&main_layout));
         let built = super::super::project_adopted_form_inheritance(
             source.as_bytes(),
             main.as_bytes(),
@@ -940,7 +946,7 @@ mod tests {
         ));
 
         let legacy = project(source.as_bytes(), main.as_bytes()).unwrap();
-        let expected = choice_form(&current, Some(&current));
+        let expected = choice_form(&main_layout, Some(&main_layout));
         assert!(equal_ignoring_source_formatting(
             &legacy,
             expected.as_bytes()
