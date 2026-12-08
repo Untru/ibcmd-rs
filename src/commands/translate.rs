@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cli::{CfArgs, CfBootstrapArgs, CfCommands, CfRevision},
-    conversion::{TemporaryDirectory, prepare_edt_import_stage},
+    conversion::{TemporaryDirectory, prepare_edt_import_stage_with_base},
     legacy_version::InfobaseConfigSourceVersion,
     platform::PlatformSpec,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
@@ -514,17 +514,6 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         translated
     };
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
-    let edt = if input.source_format == SourceFormat::Edt {
-        Some(prepare_edt_import_stage(
-            &staged_source,
-            &input.source_profile,
-        )?)
-    } else {
-        None
-    };
-    let build_source = edt
-        .as_ref()
-        .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
     let edt_base_path = input
         .base
         .as_deref()
@@ -553,6 +542,18 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .build_base_source
         .clone()
         .or_else(|| edt_base.as_ref().map(|base| base.stage_root().to_owned()));
+    let edt = if input.source_format == SourceFormat::Edt {
+        Some(prepare_edt_import_stage_with_base(
+            &staged_source,
+            &input.source_profile,
+            build_base_source.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let build_source = edt
+        .as_ref()
+        .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
     let build = super::cf::run(CfArgs {
         command: CfCommands::Bootstrap(CfBootstrapArgs {
             source_dir: build_source.to_owned(),

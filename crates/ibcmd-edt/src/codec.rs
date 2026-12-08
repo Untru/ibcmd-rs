@@ -997,7 +997,13 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination, v)?;
+                descriptors.write_designer(&destination, v, None)?;
+                if v == FormatVersion::new(2, 20) {
+                    crate::dcs_defaults::write(
+                        &destination,
+                        rendered.entries().iter().map(|entry| entry.path().as_str()),
+                    )?;
+                }
                 bounded::read_tree(&destination, large_limits())?
             } else {
                 rendered

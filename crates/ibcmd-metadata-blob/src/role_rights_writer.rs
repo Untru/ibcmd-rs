@@ -156,44 +156,13 @@ pub struct WrittenRoleRights {
 
 use ibcmd_schema::configuration_rights::CONFIGURATION_RIGHT_ORDER;
 
-pub fn role_source_is_adopted(descriptor: &[u8]) -> anyhow::Result<bool> {
-    let xml = crate::xml::MetadataXml::parse(descriptor)?;
-    let role = xml.object()?;
-    anyhow::ensure!(role.name == "Role", "expected a Role descriptor");
-    Ok(role
-        .child("Properties")
-        .and_then(|properties| properties.child_text("ObjectBelonging"))
-        == Some("Adopted"))
-}
-
 /// Compiles a `Rights.xml` into the stored row's plain text.
 pub fn write_role_rights(
     xml: &[u8],
     source: &dyn RoleRightsSource,
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
-    write_role_rights_with_adoption(xml, source, false)
-}
-
-pub fn write_role_rights_with_adoption(
-    xml: &[u8],
-    source: &dyn RoleRightsSource,
-    adopted_role: bool,
-) -> Result<WrittenRoleRights, RoleRightsRefusal> {
-    let document = effective_rights_document(xml, adopted_role)?;
+    let document = parse_rights_xml(xml)?;
     write_role_rights_document(&document, source)
-}
-
-fn effective_rights_document(
-    xml: &[u8],
-    adopted_role: bool,
-) -> Result<RightsDocument, RoleRightsRefusal> {
-    let mut document = parse_rights_xml(xml)?;
-    if adopted_role {
-        // EDT only exposes the default attribute rights flag for own roles.
-        // A source-only CFE stores the native default for an adopted role.
-        document.set_for_attributes_by_default = false;
-    }
-    Ok(document)
 }
 
 /// Compares an authored role to its native readback. An adopted object is
@@ -204,22 +173,13 @@ pub fn source_input_matches(
     actual: &[u8],
     source: &dyn RoleRightsSource,
 ) -> Result<bool, RoleRightsRefusal> {
-    source_input_matches_with_adoption(expected, actual, source, false)
-}
-
-pub fn source_input_matches_with_adoption(
-    expected: &[u8],
-    actual: &[u8],
-    source: &dyn RoleRightsSource,
-    adopted_role: bool,
-) -> Result<bool, RoleRightsRefusal> {
     if !source_envelope_supported(expected) || !source_envelope_supported(actual) {
         return Err(RoleRightsRefusal::new(
             "unsupported rights source envelope",
             "roles namespace, attributes or document markup",
         ));
     }
-    let mut expected = effective_rights_document(expected, adopted_role)?;
+    let mut expected = parse_rights_xml(expected)?;
     let mut actual = parse_rights_xml(actual)?;
     expected
         .objects
@@ -1588,40 +1548,6 @@ mod tests {
             [
                 0xecc0ac05, 0xab1efcef, 0x83e30f0b, 0x440ecfe8, 0x7406da96, 0x041c364f
             ]
-        );
-    }
-
-    #[test]
-    fn adopted_role_uses_the_platform_attribute_default_and_keeps_its_rights() {
-        let descriptor = br#"<MetaDataObject><Role><Properties>
-          <ObjectBelonging>Adopted</ObjectBelonging>
-        </Properties></Role></MetaDataObject>"#;
-        let is_adopted = role_source_is_adopted(descriptor).unwrap();
-        assert!(is_adopted);
-        assert!(!role_source_is_adopted(b"<MetaDataObject><Role/></MetaDataObject>").unwrap());
-        let xml = br#"<Rights><setForNewObjects>true</setForNewObjects>
-          <setForAttributesByDefault>true</setForAttributesByDefault>
-          <independentRightsOfChildObjects>false</independentRightsOfChildObjects>
-          <object><name>Catalog.A</name><right><name>Read</name><value>true</value></right></object>
-        </Rights>"#;
-        let native = String::from_utf8_lossy(xml).replace(
-            "<setForAttributesByDefault>true</setForAttributesByDefault>",
-            "<setForAttributesByDefault>false</setForAttributesByDefault>",
-        );
-        let adopted = write_role_rights_with_adoption(xml, &Fixed, is_adopted).unwrap();
-        assert_eq!(
-            adopted.plain,
-            write_role_rights(native.as_bytes(), &Fixed).unwrap().plain
-        );
-        assert_ne!(adopted.plain, write_role_rights(xml, &Fixed).unwrap().plain);
-        assert!(source_input_matches_with_adoption(xml, native.as_bytes(), &Fixed, true).unwrap());
-        assert!(
-            !source_input_matches_with_adoption(xml, native.as_bytes(), &Fixed, false).unwrap()
-        );
-        let without_grant = native.replace("<value>true</value>", "<value>false</value>");
-        assert!(
-            !source_input_matches_with_adoption(xml, without_grant.as_bytes(), &Fixed, true)
-                .unwrap()
         );
     }
 

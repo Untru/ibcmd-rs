@@ -26,6 +26,14 @@ pub(crate) fn prepare_edt_import_stage(
     source_dir: &Path,
     source_profile: &str,
 ) -> Result<PreparedEdtImport> {
+    prepare_edt_import_stage_with_base(source_dir, source_profile, None)
+}
+
+pub(crate) fn prepare_edt_import_stage_with_base(
+    source_dir: &Path,
+    source_profile: &str,
+    base_source: Option<&Path>,
+) -> Result<PreparedEdtImport> {
     let profiles = load_profile_registry(BUNDLED_PROFILES, None, ProfileRegistryLimits::default())
         .context("failed to load bundled conversion profiles")?;
     let profile_id = ProfileId::parse(source_profile)
@@ -82,7 +90,11 @@ pub(crate) fn prepare_edt_import_stage(
     };
     let project = read_directory_project(source_dir)
         .with_context(|| format!("не удалось прочитать проект EDT `{}`", source_dir.display()))?;
-    let conversion = project.edt_to_xml(&options).with_context(|| {
+    let conversion = match base_source {
+        Some(base_source) => project.edt_to_xml_with_base(&options, base_source),
+        None => project.edt_to_xml(&options),
+    }
+    .with_context(|| {
         format!(
             "не удалось преобразовать проект EDT `{}` (профиль `{source_profile}`)",
             source_dir.display()

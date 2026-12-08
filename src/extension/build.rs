@@ -742,13 +742,13 @@ pub(crate) fn verify_source(
         }
         Ok(files)
     }
-    let mut expected_files = files(root)?;
+    let mut expected = files(root)?;
     for (path, bytes) in expected_overrides {
         let relative = path
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
-        let entry = expected_files
+        let entry = expected
             .get_mut(&relative)
             .context("missing completed source descriptor")?;
         *entry = bytes.as_ref().clone();
@@ -758,7 +758,7 @@ pub(crate) fn verify_source(
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
-        if expected_files
+        if expected
             .insert(relative.clone(), bytes.as_ref().clone())
             .is_some()
         {
@@ -768,67 +768,46 @@ pub(crate) fn verify_source(
         }
     }
     let actual = files(&out.0)?;
-    let names = expected_files
+    let names = expected
         .keys()
         .chain(actual.keys())
         .collect::<std::collections::BTreeSet<_>>();
-    let differences =
-        names
-            .into_iter()
-            .filter(|n| match (expected_files.get(*n), actual.get(*n)) {
-                (Some(expected), Some(actual)) if expected == actual => false,
-                (Some(expected), Some(actual)) if n.ends_with(".xml") => {
-                    let role = n
-                        .strip_prefix("Roles/")
-                        .and_then(|path| path.split_once('/'))
-                        .filter(|(_, path)| *path == "Ext/Rights.xml")
-                        .map(|(role, _)| role);
-                    !(source_equivalence::native_normalization(expected, actual, base, |name| {
-                        descriptors.index.generated_types.contains_key(name)
-                    }) || (n.ends_with("/Ext/Template.xml")
-                        && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
-                            expected, actual,
-                        ))
-                        || (n.ends_with("/Ext/Form.xml")
-                            && form_source_roundtrip_matches(
-                                root,
-                                n,
-                                expected,
-                                actual,
-                                descriptors,
-                            )
+    let differences = names
+        .into_iter()
+        .filter(|n| match (expected.get(*n), actual.get(*n)) {
+            (Some(expected), Some(actual)) if expected == actual => false,
+            (Some(expected), Some(actual)) if n.ends_with(".xml") => {
+                let role_rights = n
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, path)| path == "Ext/Rights.xml");
+                !(source_equivalence::native_normalization(expected, actual, base, |name| {
+                    descriptors.index.generated_types.contains_key(name)
+                }) || (n.ends_with("/Ext/Template.xml")
+                    && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
+                        expected, actual,
+                    ))
+                    || (n.ends_with("/Ext/Form.xml")
+                        && form_source_roundtrip_matches(root, n, expected, actual, descriptors)
                             .unwrap_or(false))
-                        || role.is_some_and(|role| {
-                            use crate::compiler::bodies::role_rights_writer::{
-                                role_source_is_adopted, source_input_matches_with_adoption,
-                            };
-                            let Some(descriptor) = expected_files.get(&format!("Roles/{role}.xml"))
-                            else {
-                                return false;
-                            };
-                            let Ok(adopted) = role_source_is_adopted(descriptor) else {
-                                return false;
-                            };
-                            source_input_matches_with_adoption(
-                                expected,
-                                actual,
-                                descriptors.source.role_rights_source(),
-                                adopted,
-                            )
-                            .unwrap_or(false)
-                        }))
-                }
-                (Some(expected), Some(actual))
-                    if n.split_once("/Ext/Help/").is_some_and(|(_, name)| {
-                        name.ends_with(".html") && !name.contains('/')
-                    }) =>
-                {
-                    !crate::module_blob::help_html_source_input_equal(expected, actual)
-                }
-                _ => true,
-            });
+                    || (role_rights
+                        && crate::compiler::bodies::role_rights_writer::source_input_matches(
+                            expected,
+                            actual,
+                            descriptors.source.role_rights_source(),
+                        )
+                        .unwrap_or(false)))
+            }
+            (Some(expected), Some(actual))
+                if n.split_once("/Ext/Help/")
+                    .is_some_and(|(_, name)| name.ends_with(".html") && !name.contains('/')) =>
+            {
+                !crate::module_blob::help_html_source_input_equal(expected, actual)
+            }
+            _ => true,
+        });
     for path in differences {
-        let (code, message) = match (expected_files.contains_key(path), actual.contains_key(path)) {
+        let (code, message) = match (expected.contains_key(path), actual.contains_key(path)) {
             (true, true) => (
                 "extension_roundtrip_file_changed",
                 "source file changed after export",
