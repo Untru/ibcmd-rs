@@ -939,7 +939,6 @@ mod tests {
             postgres: None,
             postgres_snapshot: None,
             model_export: false,
-            legacy_export: false,
             output_dir: out.clone(),
             overwrite: false,
             include_config_save: false,

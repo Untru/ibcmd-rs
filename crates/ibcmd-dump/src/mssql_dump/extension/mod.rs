@@ -1591,32 +1591,30 @@ pub fn read_base_descriptor_sources(
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
     let type_leaves =
         super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
-    let model = if super::model_export::requested(true, false) {
-        let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
-        if plan.has_root() {
-            let predefined_names = plan.predefined_body_file_names();
-            let predefined_rows = if predefined_names.is_empty() {
-                Vec::new()
-            } else {
-                super::fetch::fetch_config_rows(sql, database, "Config", &predefined_names)?
-            };
-            let legacy = super::model_export::LegacyNames {
-                object_refs: &objects.references,
-                type_index: &types.references,
-                form_refs: &forms,
-                template_refs: &templates,
-            };
-            let complete = plan.names_from_rows_alone(&texts);
-            Some(super::model_export::ModelExport::build(
-                plan,
-                &rows,
-                &texts,
-                &predefined_rows,
-                (!complete).then_some(&legacy),
-            )?)
+    let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
+    let model = if plan.has_root() {
+        let predefined_names = plan.predefined_body_file_names();
+        let predefined_rows = if predefined_names.is_empty() {
+            Vec::new()
         } else {
-            None
-        }
+            super::fetch::fetch_config_rows(sql, database, "Config", &predefined_names)?
+        };
+        let legacy = super::model_export::LegacyNames {
+            object_refs: &objects.references,
+            type_index: &types.references,
+            form_refs: &forms,
+            template_refs: &templates,
+        };
+        let complete = plan.names_from_rows_alone(&texts);
+        Some(super::model_export::ModelExport::build(
+            plan,
+            &rows,
+            &texts,
+            &predefined_rows,
+            (!complete).then_some(&legacy),
+            None,
+            None,
+        )?)
     } else {
         None
     };
