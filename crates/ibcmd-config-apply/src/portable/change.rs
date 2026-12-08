@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
-    check::{Rows, check_change},
+    check::{Rows, check_change, is_service},
     same_backend,
     structural::{self, StructuralFacts},
 };
@@ -61,6 +61,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     file_enum_order: bool,
+    file_role_rights: Option<String>,
 }
 
 impl ChangeContext {
@@ -79,6 +80,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             file_enum_order: false,
+            file_role_rights: None,
         })
     }
 
@@ -93,6 +95,11 @@ impl ChangeContext {
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
         self.file_enum_order = true;
+        self
+    }
+
+    pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
+        self.file_role_rights = Some(body);
         self
     }
 }
@@ -180,7 +187,7 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
-        check_change(source, context.profile)?;
+        check_change(source, context.profile, context.file_role_rights.as_deref())?;
         None
     };
     for row in source
@@ -196,6 +203,13 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(body) = context.file_role_rights.as_deref() {
+        // Keep unrelated preimages. The ordinary generation's checked
+        // service rows travel with the new Rights body and versions map.
+        output
+            .staged
+            .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
+    }
     let replaced = output
         .staged
         .iter()
