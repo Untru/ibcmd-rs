@@ -215,6 +215,9 @@ pub(crate) fn preview_selected(
         target_languages: &nstr_targets,
         ..*options
     };
+    let fill_nstr_from_source = options.domain == Domain::Interface
+        && !nstr_targets.is_empty()
+        && crate::fills_empty_nstr_translations(tree, options.format, options.storages)?;
     let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
         if file.kind() == SourceKind::Module {
             !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
@@ -289,6 +292,7 @@ pub(crate) fn preview_selected(
                 context,
                 projects,
                 &nstr_options,
+                fill_nstr_from_source,
             ));
             continue;
         }
@@ -306,6 +310,10 @@ pub(crate) fn preview_selected(
         }
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok((fields, unsupported_commands)) => {
+                let caption = matches!(
+                    resource.kind,
+                    TranslationResourceKind::Metadata | TranslationResourceKind::Form
+                );
                 let spreadsheet = options.format == TranslationSourceFormat::Edt
                     && file.path().as_str().ends_with(".mxlx");
                 let spreadsheet_targets: BTreeSet<&str> = if fill_from_source
@@ -371,8 +379,9 @@ pub(crate) fn preview_selected(
                             let fallback = if spreadsheet {
                                 spreadsheet_targets.contains(target)
                             } else {
-                                resource.kind == TranslationResourceKind::Template
-                                    && entry.previous.as_deref().is_none_or(str::is_empty)
+                                caption
+                                    || (resource.kind == TranslationResourceKind::Template
+                                        && entry.previous.as_deref().is_none_or(str::is_empty))
                             };
                             if fill_from_source
                                 && fallback
@@ -381,13 +390,20 @@ pub(crate) fn preview_selected(
                                     PreviewStatus::Missing | PreviewStatus::Empty
                                 )
                             {
-                                match resolve(
-                                    projects,
-                                    &Lookup {
-                                        language: &source_language,
-                                        ..request
-                                    },
-                                ) {
+                                let source_translation = if caption {
+                                    // EDT caption import copies the current source value
+                                    // after applying the target languages from storage.
+                                    Outcome::Missing
+                                } else {
+                                    resolve(
+                                        projects,
+                                        &Lookup {
+                                            language: &source_language,
+                                            ..request
+                                        },
+                                    )
+                                };
+                                match source_translation {
                                     Outcome::Translated(translation) => {
                                         apply_lookup(&mut entry, Outcome::Translated(translation));
                                     }
@@ -449,6 +465,7 @@ fn preview_module(
     context: &str,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+    fill_from_source: bool,
 ) -> Vec<PreviewEntry> {
     let diagnostic = |status, detail| file_diagnostic(owner, file.path(), context, status, detail);
     if options.domain == Domain::Model {
@@ -469,6 +486,7 @@ fn preview_module(
         storages: options.storages,
         key_case: options.key_case,
         placeholder_policy: options.placeholder_policy,
+        fill_from_source,
     };
     let findings = match preview_nstr(module, projects, &nstr) {
         Ok(findings) => findings,

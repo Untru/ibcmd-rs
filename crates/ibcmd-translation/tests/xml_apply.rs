@@ -140,6 +140,120 @@ fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() 
     assert_eq!(result.changed.len(), 1);
 }
 
+#[test]
+fn edt_captions_fill_missing_and_empty_translations_from_source() {
+    let role_path = "src/Roles/ManageReasons/ManageReasons.mdo";
+    let form_path = "src/CommonForms/Details/Form.form";
+    let role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ManageReasons</name>
+  <synonym><key>en</key><value>Manage reasons</value></synonym>
+</mdclass:Role>"#;
+    let catalog_path = "src/Catalogs/Orders/Orders.mdo";
+    let catalog = r#"<Catalog><name>Orders</name>
+  <synonym><key>en</key><value>Orders</value></synonym>
+  <synonym><key>ro</key><value>Old translation</value></synonym>
+  <synonym><key>de</key><value>Bestellungen</value></synonym>
+  <codeLength>11</codeLength>
+  <forms><name>Details</name><objectBelonging>Adopted</objectBelonging>
+    <synonym><key>en</key><value>Details</value></synonym>
+    <toolTip><key>en</key><value/></toolTip>
+  </forms>
+</Catalog>"#;
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([
+            (
+                "src/Catalogs/Orders/Orders_ro.lstr".to_owned(),
+                b"Synonym=\nForm.Details.Synonym=Detalii\n".to_vec(),
+            ),
+            (
+                "src/Catalogs/Orders/Orders_en.lstr".to_owned(),
+                b"Synonym=Purchase orders\n".to_vec(),
+            ),
+        ]),
+        "Main",
+    )
+    .unwrap();
+    let options = PreviewOptions {
+        target_languages: &["ro", "ru"],
+        ..options(Edt)
+    };
+    let config = CONFIG_EDT.replace(
+        "</Configuration>",
+        "<languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>",
+    );
+    for fill in [false, true] {
+        let prefs = format!(
+            "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource={fill}\n"
+        );
+        let tree = SourceTree::new(vec![
+            entry(".settings/com.e1c.langtool.v8.dt.prefs", &prefs),
+            entry("src/Configuration/Configuration.mdo", &config),
+            entry(role_path, role),
+            entry(form_path, FORM_EDT),
+            entry(catalog_path, catalog),
+        ])
+        .unwrap();
+        let translated =
+            apply_xml_translations(&tree, None, std::slice::from_ref(&dictionary), &options)
+                .unwrap();
+        let content = |path| {
+            let file = translated
+                .tree
+                .entries()
+                .iter()
+                .find(|file| file.path().as_str() == path)
+                .unwrap();
+            std::str::from_utf8(file.bytes()).unwrap()
+        };
+        let role_output = content(role_path);
+        let catalog_output = content(catalog_path);
+        let form_output = content(form_path);
+        for lang in ["ro", "ru"] {
+            assert_eq!(
+                form_output.contains(&format!(
+                    "<toolTip><key>{lang}</key><value>Hint</value></toolTip>"
+                )),
+                fill
+            );
+            assert_eq!(
+                role_output.contains(&format!("<key>{lang}</key><value>Manage reasons</value>")),
+                fill
+            );
+            let edit = translated
+                .inventory
+                .entries
+                .iter()
+                .find(|edit| {
+                    edit.location.source_path == role_path
+                        && edit.target_language.as_deref() == Some(lang)
+                })
+                .unwrap();
+            assert_eq!(
+                edit.status,
+                if fill {
+                    PreviewStatus::Translated
+                } else {
+                    PreviewStatus::Missing
+                }
+            );
+        }
+        assert!(catalog_output.contains("<key>ro</key><value>Detalii</value>"));
+        assert!(catalog_output.contains("<key>de</key><value>Bestellungen</value>"));
+        assert!(catalog_output.contains("<codeLength>11</codeLength>"));
+        assert!(catalog_output.contains("<toolTip><key>en</key><value/></toolTip>"));
+        assert!(!catalog_output.contains("<toolTip><key>ro"));
+        assert!(!catalog_output.contains("<toolTip><key>ru"));
+        if fill {
+            assert!(catalog_output.contains("<key>ro</key><value>Orders</value>"));
+            assert!(catalog_output.contains("<key>ru</key><value>Orders</value>"));
+            assert!(!catalog_output.contains("Old translation"));
+        } else {
+            assert!(catalog_output.contains("<key>ro</key><value>Old translation</value>"));
+            assert!(!catalog_output.contains("<key>ru</key>"));
+        }
+    }
+}
+
 fn module_with_pair(
     format: TranslationSourceFormat,
     replacement: &str,

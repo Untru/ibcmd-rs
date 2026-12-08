@@ -1,4 +1,5 @@
 use crate::{DictionaryError, Domain, Storage, dictionary_text, properties, read_text};
+use ibcmd_edt::TranslationSourceFormat;
 use ibcmd_xml::source_tree::SourceTree;
 use serde::Deserialize;
 use std::fs;
@@ -34,6 +35,18 @@ pub(crate) fn fills_empty_interface_translations(tree: &SourceTree) -> Result<bo
         .iter()
         .rfind(|property| property.key == FILL_FROM_SOURCE)
         .is_some_and(|property| property.value.trim().eq_ignore_ascii_case("true")))
+}
+
+/// Whether this EDT interface project fills missing NStr variants from source.
+pub fn fills_empty_nstr_translations(
+    tree: &SourceTree,
+    format: TranslationSourceFormat,
+    storages: &[Storage],
+) -> Result<bool, String> {
+    if format != TranslationSourceFormat::Edt || !storages.contains(&Storage::Context) {
+        return Ok(false);
+    }
+    fills_empty_interface_translations(tree)
 }
 
 impl StoragePreferences {

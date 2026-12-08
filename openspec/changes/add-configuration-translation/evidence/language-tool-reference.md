@@ -383,6 +383,20 @@ an assignment. A call in a nested argument uses the same
 assignment, the variable is the root of the property path. A method-level
 key remains eligible when the assignment key is absent for that language.
 
+`BslNStrPreprocessingVisitor` computes the column of the opening quote with
+`BslUtils.getNodeIdentation`. The prefix length is measured in UTF-16 units,
+each tab counts as four positions, and the length is rounded to the nearest
+multiple of four to obtain the number of tabs. Existing continuation-line
+indents are consumed in order and the last indent is reused for added lines.
+
+For EDT's Interface setting `fillEmptyInterfaceTranslationFromSource`, the
+BSL preprocessor fills missing or empty selected variants from the source
+literal after dictionary lookup. An existing nonempty inline variant remains
+eligible if the dictionary has no value. The metadata importer looks up the
+selected language in the dictionary and uses the inline source value when
+the localized metadata field has no corresponding translation. This applies
+to a role synonym even when no context file exists for that role.
+
 In a spreadsheet with a matching context dictionary, including a dictionary
 with no entries, `fill-from-source` rebuilds the selected target variants.
 A missing cell translation uses the source text, and a target-only variant

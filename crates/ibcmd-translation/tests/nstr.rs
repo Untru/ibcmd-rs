@@ -20,7 +20,41 @@ fn options() -> NstrOptions<'static> {
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
         placeholder_policy: NstrPlaceholderPolicy::Validate,
+        fill_from_source: false,
     }
+}
+
+#[test]
+fn continuations_use_the_literal_column_and_existing_indents() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Caption.NStr.Invalid\\ address.Lines=Adresă nevalidă\n\
+         Method.Caption.NStr.First\\nSecond\\nThird.Lines=Unu\\nDoi\n",
+    )];
+    let source = concat!(
+        "Procedure Caption()\n",
+        "\t\tRaise NStr(\"en = 'Invalid address'\");\n",
+        "\tReturn NStr(\"en = 'First\n",
+        "\t\t|Second\n",
+        "\t |Third'\");\n",
+        "EndProcedure\n",
+    );
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(
+        result.text,
+        concat!(
+            "Procedure Caption()\n",
+            "\t\tRaise NStr(\"en = 'Invalid address';\n",
+            "\t\t\t\t\t|ro = 'Adresă nevalidă'\");\n",
+            "\tReturn NStr(\"en = 'First\n",
+            "\t\t|Second\n",
+            "\t |Third';\n",
+            "\t |ro = 'Unu\n",
+            "\t |Doi'\");\n",
+            "EndProcedure\n",
+        )
+    );
 }
 
 #[test]
@@ -49,8 +83,8 @@ fn marketplace_log_translations_match_language_tool_layout() {
         concat!(
             "Function NameForLogEvents() Export\r\n",
             "\tReturn NStr(\"ru = 'Интеграция с маркетплейсами';\r\n",
-            "\t\t|en = 'Marketplace integration';\r\n",
-            "\t\t|ro = 'Integrare cu marketplace-uri'\");\r\n",
+            "\t\t\t\t|en = 'Marketplace integration';\r\n",
+            "\t\t\t\t|ro = 'Integrare cu marketplace-uri'\");\r\n",
             "EndFunction\r\n",
         )
     );
@@ -76,7 +110,7 @@ fn query_extension_directives_do_not_block_neighboring_nstr() {
         result.text,
         source.replace(
             "en = 'Order %1'",
-            &format!("en = 'Order %1';{line_break}\t\t|ro = 'Comandă %1'")
+            &format!("en = 'Order %1';{line_break}\t\t\t\t|ro = 'Comandă %1'")
         )
     );
     assert_eq!(result.findings.len(), 1);
@@ -110,7 +144,7 @@ fn language_tool_policy_uses_dictionary_text_and_reports_placeholder_mismatch() 
         concat!(
             "Function Caption()\n",
             "    Return NStr(\"en = 'Item %1';\n",
-            "\t\t|ro = 'Articol %2'\");\n",
+            "\t\t\t\t|ro = 'Articol %2'\");\n",
             "EndFunction\n",
         )
     );
@@ -140,13 +174,13 @@ fn separate_methods_get_different_values_and_explicit_language_argument_is_prese
         concat!(
             "Function Heading() Export\r\n",
             "\tReturn NStr(\"ru = 'Заказ %1';\r\n",
-            "\t\t|en = 'Order %1';\r\n",
-            "\t\t|ro = 'Comanda %1'\", \"ro\");\r\n",
+            "\t\t\t\t|en = 'Order %1';\r\n",
+            "\t\t\t\t|ro = 'Comanda %1'\", \"ro\");\r\n",
             "EndFunction\r\n",
             "\r\n",
             "Function Shipping() Export\r\n",
             "\tReturn NStr(\"en = 'Order %1';\r\n",
-            "\t\t|ro = 'Expediere %1'\");\r\n",
+            "\t\t\t\t|ro = 'Expediere %1'\");\r\n",
             "EndFunction\r\n",
         )
     );
@@ -546,7 +580,7 @@ fn dictionary_line_breaks_round_trip_through_bsl_continuations() {
         assert_eq!(again[0].value.as_deref(), Some(value));
         assert_eq!(result.findings[0].value.as_deref(), Some(value));
         assert!(result.text.contains(&format!(
-            "ro = 'Comanda %1{line_break}\t\t|{line_break}\t\t|Linie{line_break}\t\t|Ultima'"
+            "ro = 'Comanda %1{line_break}\t\t\t\t|{line_break}\t\t\t\t|Linie{line_break}\t\t\t\t|Ultima'"
         )));
         let repeated = translate_nstr(&result.text, &dictionaries, &options()).unwrap();
         assert_eq!(repeated.text, result.text);
@@ -574,4 +608,128 @@ fn a_module_method_with_the_platform_name_blocks_builtin_assumption() {
     assert_eq!(result.findings.len(), 1);
     assert_eq!(result.findings[0].status, NstrStatus::Unsupported);
     assert_eq!(result.findings[0].line, 6);
+}
+
+#[test]
+fn source_fallback_preserves_inline_variants_and_context_priority() {
+    let source = concat!(
+        "Function Caption()\n",
+        "\tNStr(\"en = 'Absent %1'\");\n",
+        "\tNStr(\"en = 'Empty'; ro = ''\");\n",
+        "\tNStr(\"en = 'Keep'; ro = 'Păstrat'\");\n",
+        "\tNStr(\"en = 'Listed'; ro = 'Vechi'\");\n",
+        "\tNStr(\"en = '  '\");\n",
+        "\tText = \"en = 'Unproven'\";\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        concat!(
+            "Method.Caption.NStr.Empty.Lines=\n",
+            "Method.Caption.NStr.Keep.Lines=\n",
+            "Method.Caption.NStr.Listed.Lines=Tradus\n",
+        ),
+    )];
+    let mut settings = options();
+    settings.fill_from_source = true;
+
+    let preview = preview_nstr(source, &dictionaries, &settings).unwrap();
+    let result = translate_nstr(source, &dictionaries, &settings).unwrap();
+    for findings in [&preview, &result.findings] {
+        let decisions = findings
+            .iter()
+            .map(|finding| (finding.status, finding.value.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decisions,
+            [
+                (NstrStatus::Translated, Some("Absent %1")),
+                (NstrStatus::Translated, Some("Empty")),
+                (NstrStatus::Unchanged, Some("Păstrat")),
+                (NstrStatus::Translated, Some("Tradus")),
+            ],
+        );
+        assert!(findings[0].origins.is_empty());
+        assert_eq!(findings[1].origins[0].line, 1);
+        assert_eq!(findings[3].origins[0].line, 3);
+    }
+    assert!(result.text.contains("ro = 'Absent %1'"));
+    assert!(result.text.contains("ro = 'Empty'"));
+    assert!(
+        result
+            .text
+            .contains("\tNStr(\"en = 'Keep'; ro = 'Păstrat'\");")
+    );
+    assert!(result.text.contains("ro = 'Tradus'"));
+    assert!(result.text.contains("\tNStr(\"en = '  '\");"));
+    assert!(result.text.contains("\tText = \"en = 'Unproven'\";"));
+    assert_eq!(
+        translate_nstr(&result.text, &dictionaries, &settings)
+            .unwrap()
+            .text,
+        result.text,
+    );
+}
+
+#[test]
+fn source_fallback_preview_uses_edt_preferences_without_a_module_dictionary() {
+    use ibcmd_edt::TranslationSourceFormat;
+    use ibcmd_translation::{
+        Domain, InterfacePart, InterfaceSelection, PreviewOptions, PreviewStatus,
+        fills_empty_nstr_translations, preview_interface,
+    };
+    use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+    use std::collections::BTreeMap;
+
+    let make_entry = |path, text: &str| {
+        SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec()).unwrap()
+    };
+    let module = make_entry(
+        "src/CommonModules/Labels/Module.bsl",
+        "Function Caption()\n\tReturn NStr(\"en = 'Example'\");\nEndFunction\n",
+    );
+    let active = SourceTree::new(vec![
+        module.clone(),
+        make_entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+    ])
+    .unwrap();
+    let inactive = SourceTree::new(vec![module]).unwrap();
+    let selected = InterfaceSelection::new(
+        &["ro".to_owned()],
+        BTreeMap::from([("ro".to_owned(), vec![InterfacePart::Nstr])]),
+    )
+    .unwrap();
+    let preview_options = PreviewOptions {
+        format: TranslationSourceFormat::Edt,
+        domain: Domain::Interface,
+        owners: &["Main"],
+        source_language: "en",
+        target_languages: &["ro"],
+        storages: &[Storage::Context],
+        key_case: KeyCase::Exact,
+        scopes: &[],
+        placeholder_policy: NstrPlaceholderPolicy::Validate,
+    };
+    let report = preview_interface(&active, &[], &preview_options, &selected).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].status, PreviewStatus::Translated);
+    assert_eq!(report.entries[0].value.as_deref(), Some("Example"));
+    let report = preview_interface(&inactive, &[], &preview_options, &selected).unwrap();
+    assert_eq!(report.entries[0].status, PreviewStatus::Missing);
+    assert!(
+        !fills_empty_nstr_translations(&active, TranslationSourceFormat::Edt, &[Storage::Common])
+            .unwrap()
+    );
+    assert!(
+        !fills_empty_nstr_translations(
+            &active,
+            TranslationSourceFormat::DesignerXml,
+            &[Storage::Context]
+        )
+        .unwrap()
+    );
 }

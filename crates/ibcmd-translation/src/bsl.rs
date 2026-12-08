@@ -18,6 +18,8 @@ pub struct NstrOptions<'a> {
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
     pub placeholder_policy: NstrPlaceholderPolicy,
+    /// Fill missing or empty target variants from the source after context lookup.
+    pub fill_from_source: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -153,6 +155,7 @@ fn plan_nstr(
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
                 if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
     });
+    let fill_from_source = options.fill_from_source && options.storages.contains(&Storage::Context);
     let mut method = None;
     let mut findings = Vec::new();
     let mut edits = Vec::new();
@@ -266,6 +269,9 @@ fn plan_nstr(
             }
             continue;
         };
+        if fill_from_source && source.trim().is_empty() {
+            continue;
+        }
         // Language Tool can address a literal by the variable that receives
         // the expression, including an NStr nested inside another call.
         let literal_index = if inferred { index } else { index + 2 };
@@ -342,11 +348,12 @@ fn plan_nstr(
                 origins: Vec::new(),
                 description: None,
             };
-            match resolve(projects, &request) {
-                Outcome::Missing => (),
+            let translated = match resolve(projects, &request) {
+                Outcome::Missing => None,
                 Outcome::Empty(entries) => {
                     finding.status = NstrStatus::Empty;
                     finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                    None
                 }
                 Outcome::Conflict(entries) => {
                     let origins = entries
@@ -361,11 +368,11 @@ fn plan_nstr(
                     finding.description = Some(message);
                     finding.status = NstrStatus::Conflict;
                     finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                    None
                 }
                 Outcome::Translated(entry) => {
                     let value = normalized_line_breaks(&entry.value);
                     finding.origins.push(entry.into());
-                    finding.value = Some(value.as_ref().to_owned());
                     let actual = placeholders(&value);
                     let placeholder_error = match (&expected, &actual) {
                         (None, _) => Some("malformed source placeholder blocks"),
@@ -391,37 +398,54 @@ fn plan_nstr(
                             }
                             finding.description = Some(message);
                             finding.status = NstrStatus::InvalidTranslation;
+                            finding.value = Some(value.into_owned());
                             findings.push(finding);
                             continue;
                         }
                         finding.description = Some(message);
                     }
-                    if finding.previous.as_deref() == Some(value.as_ref()) {
-                        finding.status = NstrStatus::Unchanged;
-                    } else {
-                        finding.status = NstrStatus::Translated;
-                        if apply {
-                            if let Some(previous) = previous.take() {
-                                previous.text = value.into_owned();
-                            } else {
-                                variants.push(NstrVariant {
-                                    language: target.clone(),
-                                    text: value.into_owned(),
-                                    prefix_lines: 0..0,
-                                    text_lines: 0..0,
-                                });
-                            }
-                            changed = true;
+                    Some(value)
+                }
+            };
+            let translated = translated.or_else(|| {
+                if !fill_from_source
+                    || !matches!(finding.status, NstrStatus::Missing | NstrStatus::Empty)
+                {
+                    return None;
+                }
+                if let Some(inline) = finding.previous.as_deref().filter(|text| !text.is_empty()) {
+                    Some(Cow::Owned(inline.to_owned()))
+                } else {
+                    finding.description = Some("filled from the source variant".to_owned());
+                    Some(Cow::Borrowed(&source))
+                }
+            });
+            if let Some(value) = translated {
+                finding.value = Some(value.as_ref().to_owned());
+                if finding.previous.as_deref() == Some(value.as_ref()) {
+                    finding.status = NstrStatus::Unchanged;
+                } else {
+                    finding.status = NstrStatus::Translated;
+                    if apply {
+                        if let Some(previous) = previous.take() {
+                            previous.text = value.into_owned();
+                        } else {
+                            variants.push(NstrVariant {
+                                language: target.clone(),
+                                text: value.into_owned(),
+                                prefix_lines: 0..0,
+                                text_lines: 0..0,
+                            });
                         }
+                        changed = true;
                     }
                 }
             }
             findings.push(finding);
         }
         if changed {
-            let raw = &module[literal.span.clone()];
             order_like_language_tool(&mut variants);
-            let encoded = encode_literal(&variants, raw, module, &literal.string_comments);
+            let encoded = encode_literal(&variants, literal, module);
             edits.push((literal.span.clone(), encoded));
         }
     }
@@ -822,12 +846,7 @@ fn order_like_language_tool(variants: &mut [NstrVariant]) {
     });
 }
 
-fn encode_literal(
-    variants: &[NstrVariant],
-    original: &str,
-    module: &str,
-    comments: &[(usize, &str)],
-) -> String {
+fn encode_literal(variants: &[NstrVariant], literal: &Token<'_>, module: &str) -> String {
     let line_break = if module.contains("\r\n") {
         "\r\n"
     } else if module.contains('\r') && !module.contains('\n') {
@@ -835,20 +854,36 @@ fn encode_literal(
     } else {
         "\n"
     };
-    let indent = original
-        .split(['\r', '\n'])
-        .skip(1)
-        .find_map(|line| {
-            let (indent, _) = line.split_once('|')?;
-            indent
-                .chars()
-                .all(|c| matches!(c, ' ' | '\t'))
-                .then_some(indent)
-        })
-        .unwrap_or("\t\t");
-    let continuation_prefix = format!("{line_break}{indent}");
+    let original = &module[literal.span.clone()];
+    let mut indents = original.split(['\r', '\n']).skip(1).filter_map(|line| {
+        let (indent, _) = line.split_once('|')?;
+        indent
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t'))
+            .then_some(indent)
+    });
+    // EDT measures the prefix up to the opening quote in UTF-16 units. A
+    // source tab counts as four positions and the result rounds to whole tabs.
+    let line_prefix = module[..literal.span.start]
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    let columns = line_prefix.encode_utf16().count() + 3 * line_prefix.matches('\t').count();
+    let tabs = (columns + 2) / 4;
+    let initial_indent = "\t".repeat(if tabs == 0 { 2 } else { tabs });
+    let mut indent = initial_indent.as_str();
+    let mut continue_line = |encoded: &mut String, comment_prefix: Option<&str>| {
+        indent = indents.next().unwrap_or(indent);
+        if let Some(comment_prefix) = comment_prefix {
+            encoded.push_str(comment_prefix);
+        } else {
+            encoded.push_str(line_break);
+            encoded.push_str(indent);
+        }
+        encoded.push('|');
+    };
     let mut encoded = String::from("\"");
-    let mut comments: BTreeMap<_, _> = comments.iter().copied().collect();
+    let mut comments: BTreeMap<_, _> = literal.string_comments.iter().copied().collect();
     for (index, variant) in variants.iter().enumerate() {
         if index > 0 {
             encoded.push(';');
@@ -857,8 +892,7 @@ fn encode_literal(
                 .next()
                 .map(|(&line, _)| line);
             let prefix = comment_at.and_then(|line| comments.remove(&line));
-            encoded.push_str(prefix.unwrap_or(&continuation_prefix));
-            encoded.push('|');
+            continue_line(&mut encoded, prefix);
         }
         encoded.push_str(&variant.language);
         encoded.push_str(" = '");
@@ -869,8 +903,7 @@ fn encode_literal(
                 '"' => encoded.push_str("\"\""),
                 '\n' => {
                     let prefix = text_lines.next().and_then(|line| comments.remove(&line));
-                    encoded.push_str(prefix.unwrap_or(&continuation_prefix));
-                    encoded.push('|');
+                    continue_line(&mut encoded, prefix);
                 }
                 _ => encoded.push(c),
             }

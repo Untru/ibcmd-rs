@@ -17,8 +17,9 @@ use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, InterfacePart, InterfaceSelection, Inventory,
     KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
     PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
-    apply_edt_languages, apply_xml_translations, is_edt_language_manifest, preview_interface,
-    resolve, translate_model_trees, translate_nstr, validate_interface_languages,
+    apply_edt_languages, apply_xml_translations, fills_empty_nstr_translations,
+    is_edt_language_manifest, preview_interface, resolve, translate_model_trees, translate_nstr,
+    validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -911,6 +912,8 @@ fn translate_interface(
     if nstr.is_empty() {
         return Ok(tree.into_owned());
     }
+    let fill_from_source = fills_empty_nstr_translations(&tree, options.format, options.storages)
+        .map_err(anyhow::Error::msg)?;
     let mut entries = Vec::with_capacity(tree.entries().len());
     for entry in tree.entries() {
         if entry.kind() != SourceKind::Module {
@@ -941,6 +944,7 @@ fn translate_interface(
                 storages: options.storages,
                 key_case: options.key_case,
                 placeholder_policy: options.placeholder_policy,
+                fill_from_source,
             },
         )
         .with_context(|| format!("module {}", entry.path()))?;

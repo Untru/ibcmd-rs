@@ -30,7 +30,7 @@ pub use model_tree::{
     ModelTreeChange, ModelTreeDiagnostic, ModelTreeInput, ModelTreeOptions, ModelTreeOutput,
     translate_model_trees,
 };
-pub use settings::StoragePreferences;
+pub use settings::{StoragePreferences, fills_empty_nstr_translations};
 pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_languages};
 
 use quick_xml::Reader;
