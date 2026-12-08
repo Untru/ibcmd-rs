@@ -7,6 +7,7 @@ use crate::common;
 
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -172,6 +173,204 @@ fn packed_entries(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+type NumberingFixture = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+const ADOPTED_NUMBERING_FIXTURES: [NumberingFixture; 3] = [
+    (
+        "adopted/document_children",
+        "Documents/Документ.xml",
+        &[
+            ("NumberType", "1"),
+            ("NumberLength", "9"),
+            ("NumberAllowedLength", "1"),
+            ("CheckUnique", "1"),
+        ],
+    ),
+    (
+        "adopted/catalog_object_module",
+        "Catalogs/Справочник.xml",
+        &[
+            ("CodeType", "1"),
+            ("CodeLength", "9"),
+            ("DescriptionLength", "25"),
+            ("CodeAllowedLength", "1"),
+        ],
+    ),
+    (
+        "adopted/exchange_plan",
+        "ExchangePlans/План.xml",
+        &[
+            ("CodeLength", "9"),
+            ("DescriptionLength", "25"),
+            ("CodeAllowedLength", "1"),
+        ],
+    ),
+];
+
+fn assert_numbering_snapshot(
+    cfe: &Path,
+    descriptor: &[u8],
+    fields: &[(&str, &str)],
+) -> ibcmd_rs::extension::adoption::Adoption {
+    use ibcmd_restructure_engine::restructure::catalog::record_positions;
+    use ibcmd_rs::{
+        extension::adoption,
+        metadata_model::brace::{self, Brace},
+    };
+
+    let source = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(descriptor).unwrap();
+    let packed = packed_entries(cfe);
+    let mut plain = Vec::new();
+    flate2::read::DeflateDecoder::new(packed[&source.uuid].as_slice())
+        .read_to_end(&mut plain)
+        .unwrap();
+    let plain_text = std::str::from_utf8(&plain).unwrap();
+    let state = adoption::parse(adoption::header_of(plain_text, &source.uuid).unwrap()).unwrap();
+    assert!(state.adopted);
+    let row = brace::parse_row(&plain).unwrap();
+    let values = row.as_list().unwrap()[1].as_list().unwrap();
+    let tag = values[0].as_atom().unwrap().parse().unwrap();
+    let (positions, _) = record_positions(&source.kind, tag).unwrap();
+    for &(name, expected) in fields {
+        assert_eq!(
+            values.get(positions[name]).and_then(Brace::as_atom),
+            Some(expected),
+            "{}.{name}",
+            source.kind
+        );
+        if let Some(guid) =
+            ibcmd_dump::mssql_dump::extension::properties::guid_for(&source.kind, name)
+        {
+            assert_eq!(state.state(guid), None, "{}.{name}", source.kind);
+        }
+    }
+    state
+}
+
+#[test]
+fn adopted_numbering_snapshots_survive_xml_bootstrap() {
+    for (fixture, path, fields) in ADOPTED_NUMBERING_FIXTURES {
+        let (native, tree) = exported(fixture, "input.cfe", "adopted-numbering");
+        let mut descriptor = fs::read_to_string(tree.join(path)).unwrap();
+        let state = assert_numbering_snapshot(&native, descriptor.as_bytes(), fields);
+        for (property, _) in fields {
+            assert!(!descriptor.contains(&format!("<{property}>")), "{path}");
+        }
+        if fixture == "adopted/exchange_plan" {
+            // Exercise the numbering independently of an extended content list.
+            fs::remove_file(tree.join("ExchangePlans/План/Ext/Content.xml")).unwrap();
+            let start = descriptor.find("\t\t\t<xr:PropertyState>").unwrap();
+            let tail = "\t\t\t</xr:PropertyState>\r\n";
+            let end = start + descriptor[start..].find(tail).unwrap() + tail.len();
+            assert!(descriptor[start..end].contains("<xr:Property>Content</xr:Property>"));
+            descriptor.replace_range(start..end, "");
+            fs::write(tree.join(path), &descriptor).unwrap();
+        }
+        let output = fresh_output("adopted-numbering-bootstrap", "cfe");
+        let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap"])
+            .arg(&*tree)
+            .arg(&*output)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{path}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let rebuilt = assert_numbering_snapshot(&output, descriptor.as_bytes(), fields);
+        assert_eq!(rebuilt.extended_object, state.extended_object);
+        if fixture != "adopted/exchange_plan" {
+            assert_eq!(rebuilt, state, "{path}");
+        }
+        let back = common::temp_dir("adopted-numbering-readback");
+        let run = common::export(&output, &back);
+        assert!(
+            run.status.success(),
+            "{path}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            fs::read(back.join(path)).unwrap(),
+            descriptor.as_bytes(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn adopted_numbering_snapshots_survive_localized_load() {
+    for (fixture, path, fields) in ADOPTED_NUMBERING_FIXTURES {
+        let (base, tree) = exported(fixture, "input.cfe", "adopted-numbering-load");
+        let descriptor = fs::read(tree.join(path)).unwrap();
+        let id = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&descriptor)
+            .unwrap()
+            .uuid;
+        let base_rows = packed_entries(&base);
+        let state = assert_numbering_snapshot(&base, &descriptor, fields);
+
+        edit(
+            &tree.join("Configuration.xml"),
+            "<Comment/>",
+            "<Comment>Localized extension</Comment>",
+        );
+        let (_, _, output) = load_back(&tree, &base, "adopted-untouched-numbering", "cfe", false);
+        assert_eq!(packed_entries(&output)[&id], base_rows[&id], "{path}");
+
+        edit(
+            &tree.join(path),
+            "<Comment/>",
+            "<Comment>Localized object</Comment>",
+        );
+        let (_, _, output) = load_back(&tree, &base, "adopted-edited-numbering", "cfe", false);
+        assert_eq!(
+            assert_numbering_snapshot(&output, &descriptor, fields),
+            state,
+            "{path}"
+        );
+        let updated = packed_entries(&output);
+        assert_ne!(updated[&id], base_rows[&id], "{path}");
+        let root = fs::read(tree.join("Configuration.xml")).unwrap();
+        let conf = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&root).unwrap();
+        for (name, bytes) in &base_rows {
+            if name != "configinfo" && name != &id && name != &conf.uuid {
+                assert_eq!(&updated[name], bytes, "{path}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn adopted_numbering_snapshot_refuses_to_recompile_an_existing_owner() {
+    let (base, tree) = exported(
+        "adopted/form_events",
+        "input.cfe",
+        "adopted-numbering-owner",
+    );
+    let owner = "Catalogs/Справочник";
+    for suffix in [".xml", "/Ext/Form.xml", "/Ext/Form/Module.bsl"] {
+        fs::remove_file(tree.join(format!("{owner}/Forms/ФормаЭлемента{suffix}"))).unwrap();
+    }
+    edit(
+        &tree.join(format!("{owner}.xml")),
+        "<Form>ФормаЭлемента</Form>",
+        "",
+    );
+    let output = fresh_output("adopted-numbering-owner-out", "cfe");
+    let run = load(&tree, &output, &base);
+    assert!(!run.status.success());
+    let diagnostic = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        diagnostic.contains("preserving the native adopted snapshot"),
+        "{diagnostic}"
+    );
+    assert!(!output.exists());
+}
+
 #[test]
 fn an_object_s_unchanged_bodies_stay_byte_for_byte() {
     // Only the form's metadata changes: its body entry is the base's, not a
@@ -274,7 +473,6 @@ fn base64(bytes: &[u8]) -> String {
 fn configinfo_digests(
     entries: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> std::collections::BTreeMap<String, String> {
-    use std::io::Read;
     let mut text = String::new();
     flate2::read::DeflateDecoder::new(entries["configinfo"].as_slice())
         .read_to_string(&mut text)
@@ -407,6 +605,68 @@ fn an_own_attribute_added_to_an_adopted_document_loads() {
     );
     collection[1] = Brace::atom(collection.len() - 2);
     assert_eq!(updated, original);
+}
+
+#[test]
+fn an_adopted_tabular_section_added_to_an_adopted_catalog_loads() {
+    let tag = "compiled-adopted-section";
+    let (base, tree) = exported("adopted/catalog_object_module", "input.cfe", tag);
+    let donor = common::fixture("adopted/document_children").join("Documents/Документ.xml");
+    let donor = fs::read_to_string(donor).unwrap();
+    let start = donor.find("\t\t\t<TabularSection ").unwrap();
+    let close = "\t\t\t</TabularSection>";
+    let end = start + donor[start..].find(close).unwrap() + close.len();
+    let section = donor[start..end]
+        .replace("DocumentTabularSection", "CatalogTabularSection")
+        .replace(".Документ.", ".Справочник.");
+    let path = "Catalogs/Справочник.xml";
+    let original_xml = fs::read(tree.join(path)).unwrap();
+    edit(
+        &tree.join(path),
+        "<ChildObjects/>",
+        &format!("<ChildObjects>\r\n{section}\r\n\t\t</ChildObjects>"),
+    );
+    let (report, _, output) = load_back(&tree, &base, tag, "cfe", true);
+    assert_eq!(
+        report["compiled_objects"],
+        serde_json::json!(["Catalogs/Справочник"])
+    );
+
+    use ibcmd_restructure_engine::restructure::caches::facts::TABULAR_SECTIONS;
+    use ibcmd_rs::metadata_model::brace::{self, Brace};
+    let owner = ibcmd_rs::module_blob::parse_simple_metadata_xml_properties(&original_xml)
+        .unwrap()
+        .uuid;
+    let read_owner = |path: &Path| {
+        let entries = packed_entries(path);
+        let mut decoded = Vec::new();
+        flate2::read::DeflateDecoder::new(entries[&owner].as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        brace::parse_row(&decoded).unwrap()
+    };
+    let base_row = read_owner(&base);
+    let mut new_row = read_owner(&output);
+    let is_section_collection = |item: &Brace| {
+        item.as_list()
+            .and_then(|items| items.first())
+            .and_then(Brace::as_atom)
+            == Some(TABULAR_SECTIONS)
+    };
+    let items = new_row.as_list_mut().unwrap();
+    let at = items.iter().position(is_section_collection).unwrap();
+    if let Some(old) = base_row
+        .as_list()
+        .unwrap()
+        .iter()
+        .find(|item| is_section_collection(item))
+    {
+        items[at] = old.clone();
+    } else {
+        items.remove(at);
+        items[2] = Brace::atom(items[2].as_atom().unwrap().parse::<usize>().unwrap() - 1);
+    }
+    assert_eq!(new_row, base_row, "changed the existing adopted snapshot");
 }
 
 #[test]

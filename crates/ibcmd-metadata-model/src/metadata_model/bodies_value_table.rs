@@ -167,6 +167,10 @@ pub fn number_value(text: &str) -> Brace {
     brace_list![Brace::str("N"), Brace::atom(text)]
 }
 
+pub fn undefined_value() -> Brace {
+    brace_list![Brace::str("U")]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

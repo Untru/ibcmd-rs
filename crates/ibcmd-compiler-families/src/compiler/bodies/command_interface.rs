@@ -158,6 +158,13 @@ pub fn decode_command_interface(
     body_from_native(native)
 }
 
+pub fn validate_command_interface_body(blob: &[u8]) -> Result<(), CommandInterfaceCodecError> {
+    let native = inflate_and_parse(blob)?;
+    let model = model_from_native_sections(&native, true)?;
+    validate_model(&model)?;
+    Ok(())
+}
+
 fn body_from_native(
     native: NativeValue,
 ) -> Result<CommandInterfaceBody, CommandInterfaceCodecError> {
@@ -254,6 +261,13 @@ pub(crate) fn native_visibility(common: bool, values: &[VisibilityValue]) -> Nat
 fn model_from_native(
     native: &NativeValue,
 ) -> Result<CommandInterfaceModel, CommandInterfaceCodecError> {
+    model_from_native_sections(native, false)
+}
+
+fn model_from_native_sections(
+    native: &NativeValue,
+    allow_legacy_visibility_only: bool,
+) -> Result<CommandInterfaceModel, CommandInterfaceCodecError> {
     let fields = required_list(native, "CommandInterface root")?;
     if fields.is_empty() {
         return Err(CommandInterfaceCodecError::InvalidShape(
@@ -274,6 +288,21 @@ fn model_from_native(
             command,
             common,
             values,
+        });
+    }
+
+    // Legacy visibility-only Subsystem layout terminates after exactly three
+    // empty trailing section markers (`0,0,0`). Any other tail continues
+    // through the regular 6-section decoder and fails closed there.
+    if allow_legacy_visibility_only
+        && let [a, b, c] = &fields[index..]
+        && exact_token(a, "0", "legacy trailing section").is_ok()
+        && exact_token(b, "0", "legacy trailing section").is_ok()
+        && exact_token(c, "0", "legacy trailing section").is_ok()
+    {
+        return Ok(CommandInterfaceModel {
+            commands_visibility,
+            ..CommandInterfaceModel::default()
         });
     }
 
@@ -686,5 +715,25 @@ mod tests {
         let no_bom = format!("{{7,1,1,{{0,{COMMAND_A}}},{{0,{{0,{{\"B\",1}},0}}}},0,0,0,0,0}}");
         let blob = deflate_bytes(no_bom.as_bytes()).unwrap();
         assert!(decode_command_interface(&profile, &blob).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_legacy_visibility_only_tail_and_rejects_non_exact_tails() {
+        let legacy = format!("\u{feff}{{7,1,1,{{0,{COMMAND_A}}},{{0,{{0,{{\"B\",0}},0}}}},0,0,0}}");
+        validate_command_interface_body(&deflate_bytes(legacy.as_bytes()).unwrap()).unwrap();
+
+        let standard =
+            format!("\u{feff}{{7,1,1,{{0,{COMMAND_A}}},{{0,{{0,{{\"B\",0}},0}}}},0,0,0,0,0}}");
+        validate_command_interface_body(&deflate_bytes(standard.as_bytes()).unwrap()).unwrap();
+
+        for bad_tail in ["0,0", "0,0,0,0", "0,0,1", "0,0,0,0,0,0"] {
+            let malformed =
+                format!("\u{feff}{{7,1,1,{{0,{COMMAND_A}}},{{0,{{0,{{\"B\",0}},0}}}},{bad_tail}}}");
+            assert!(
+                validate_command_interface_body(&deflate_bytes(malformed.as_bytes()).unwrap())
+                    .is_err(),
+                "expected non-exact tail `{bad_tail}` to fail validation"
+            );
+        }
     }
 }

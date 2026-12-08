@@ -141,6 +141,9 @@ The archive contains exactly one versioned root and this allowlist:
   the complete source and notices of the separately licensed Rust number formatter.
 - `third-party/morph1c/{LICENSE-APACHE,NOTICE.md}`, the selected license and
   attribution notice of the source-only codec snapshot.
+- `third-party/zlib/LICENSE`, the original zlib notice from the stock zlib
+  1.3.1 sources bundled by the locked `libz-sys` 1.1.20 crate. The release
+  links that C library statically, without using vcpkg's system libraries.
 
 No DLL/shared library, Java archive/class, EDT/OSGi payload, vendor executable,
 or hidden runtime can be added without making `scripts/audit_release.py` fail.
@@ -169,6 +172,11 @@ including the locally implemented Java-compatible floating-point lexical parser.
 The CycloneDX 1.5 SBOM is generated from Cargo's locked, normal-dependency
 graph. Components and dependency edges are sorted, registry checksums are read
 from `Cargo.lock`, and the target/default-feature coordinates are recorded.
+The statically linked native zlib is added as its own CycloneDX component
+(`Zlib` license), with an explicit dependency edge from the Rust `libz-sys`
+wrapper (`MIT OR Apache-2.0`). The audit checks both records, the dependency
+edge and the packaged original license notice; a change of the pinned
+compressor requires reviewing these records together.
 
 The ZIP writer normalizes text line endings, sorts member names, stores fixed
 Unix modes, uses no variable compression metadata, and takes its timestamp from

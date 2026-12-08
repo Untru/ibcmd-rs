@@ -26,7 +26,8 @@ use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
 use crate::restructure::entry::RefTables;
 use crate::restructure::names::{deflate, inflate};
-use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
+use crate::restructure::xdto::render_xml_row;
+use ibcmd_1c_text::escape_xml_text;
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
 
@@ -353,17 +354,7 @@ impl XdtoModel {
         let mut xml = Vec::with_capacity(self.xml.len() + 3);
         xml.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         xml.extend_from_slice(self.xml.as_bytes());
-        let token = platform_base64_token(&xml);
-        let mut text = String::with_capacity(PREFIX.len() + token.len() + SUFFIX.len());
-        text.push_str(PREFIX);
-        text.push_str(&token);
-        text.push_str(SUFFIX);
-        let mut out = Vec::with_capacity(text.len() + 3);
-        if self.bom {
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        }
-        out.extend_from_slice(text.as_bytes());
-        out
+        render_xml_row(&xml, self.bom)
     }
 
     /// The stored (deflated) row.

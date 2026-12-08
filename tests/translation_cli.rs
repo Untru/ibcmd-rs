@@ -222,6 +222,60 @@ fn strict_and_conflicting_plans_leave_no_partial_tree_or_archive() {
     );
 }
 
+#[test]
+fn language_tool_placeholder_compatibility_is_explicit_and_reported() {
+    let scratch = crate::common::temp_dir("translation-cli-langtool-placeholders");
+    let input = scratch.join("xml");
+    let module = source(&input, "xml");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, "Method.Caption.NStr.Order\\ %1.Lines=Comandă %2\n");
+    let output = scratch.join("translated");
+    let refused = report(
+        run(&input, &dict, "xml", &["--output"], Some(&output)),
+        false,
+    );
+    assert_eq!(
+        refused["inventory"]["entries"][0]["status"],
+        "invalid_translation"
+    );
+    assert!(!output.exists());
+
+    let incompatible = run(
+        &input,
+        &dict,
+        "xml",
+        &["--language-tool-placeholders", "--strict", "--output"],
+        Some(&output),
+    );
+    assert!(!incompatible.status.success());
+    assert!(!output.exists());
+
+    let applied = report(
+        run(
+            &input,
+            &dict,
+            "xml",
+            &["--language-tool-placeholders", "--output"],
+            Some(&output),
+        ),
+        true,
+    );
+    let finding = &applied["inventory"]["entries"][0];
+    assert_eq!(finding["status"], "translated");
+    assert!(
+        finding["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed placeholders")
+    );
+    assert_eq!(finding["dictionary"][0]["line"], 1);
+    assert!(
+        fs::read_to_string(output.join(module))
+            .unwrap()
+            .contains("ro = 'Comandă %2'")
+    );
+}
+
 fn assert_nested_object_command_strict_refusal(format: &str) {
     let scratch = crate::common::temp_dir("translation-cli-object-command");
     let input = scratch.join("input");

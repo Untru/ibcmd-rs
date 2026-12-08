@@ -414,7 +414,7 @@ fn a_stage_equal_to_the_physical_base_reverts_the_effective_alias_synonym() {
             ],
         ],
     ));
-    let changes = read_changes(&client, "testdb", &[OWNER.to_owned()]).unwrap();
+    let changes = read_changes(&client, "testdb", &[OWNER.to_owned()], true).unwrap();
     assert_eq!(
         changes.len(),
         2,
@@ -442,8 +442,30 @@ fn an_unchanged_stage_keeps_the_registry_and_its_version_untouched() {
             ),
         ]],
     ));
-    let changes = read_changes(&client, "testdb", &[OWNER.to_owned()]).unwrap();
+    let changes = read_changes(&client, "testdb", &[OWNER.to_owned()], true).unwrap();
     let (rewrites, count) = plan_search_info(&client, "testdb", &changes, Vec::new()).unwrap();
     assert_eq!(count, 0);
     assert!(rewrites.is_empty(), "no registry or siVersions churn");
+}
+
+#[test]
+fn a_structural_edit_leaves_unmodified_descriptor_synonyms_in_the_registry() {
+    let mut client = registry_database();
+    let active = descriptor(&ru("Заголовок в описании"), &ru("Реквизит"));
+    let staged = active.replace("\"\",0,0", "\"changed comment\",0,0");
+    assert_ne!(active, staged);
+    for (table, descriptor) in [("ConfigSave", staged), ("Config", active)] {
+        client.rules.push((
+            format!("FROM [testdb].dbo.{table} s WHERE"),
+            vec![vec![
+                text(OWNER),
+                SqlValue::Int(0),
+                SqlValue::Binary(deflate_row(descriptor.as_bytes()).unwrap()),
+            ]],
+        ));
+    }
+    let changes = read_changes(&client, "testdb", &[OWNER.to_owned()], false).unwrap();
+    let (rewrites, count) = plan_search_info(&client, "testdb", &changes, Vec::new()).unwrap();
+    assert_eq!(count, 0);
+    assert!(rewrites.is_empty());
 }

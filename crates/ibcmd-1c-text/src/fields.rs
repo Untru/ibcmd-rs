@@ -223,16 +223,26 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 /// payloads carry it, and 31 of 34 and 174 of 184 common pictures. The rest
 /// were written by an older writer the source does not tell apart.
 pub fn platform_base64_token(bytes: &[u8]) -> String {
+    format_platform_base64(bytes, "{#base64:", "}")
+}
+
+/// A base64 string with the platform's line breaks, as stored in form bags.
+pub fn platform_base64(bytes: &[u8]) -> String {
+    format_platform_base64(bytes, "", "")
+}
+
+fn format_platform_base64(bytes: &[u8], prefix: &str, suffix: &str) -> String {
     let encoded = encode_base64(bytes);
-    let mut token = String::with_capacity(encoded.len() + encoded.len() / 64 * 3 + 10);
-    token.push_str("{#base64:");
+    let mut token =
+        String::with_capacity(prefix.len() + encoded.len() + encoded.len() / 64 * 3 + suffix.len());
+    token.push_str(prefix);
     for line in encoded.as_bytes().chunks(64) {
         token.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
         if line.len() == 64 {
             token.push_str("\r\r\n");
         }
     }
-    token.push('}');
+    token.push_str(suffix);
     token
 }
 

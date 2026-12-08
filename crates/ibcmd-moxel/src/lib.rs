@@ -5184,6 +5184,24 @@ mod native_font_tests {
     }
 
     #[test]
+    fn absolute_font_mask_63_omits_scale_while_mask_575_emits_scale() {
+        assert_eq!(
+            xml(r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#),
+            Some(
+                "\t<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\"/>\r\n"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            xml(r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#),
+            Some(
+                "\t<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>\r\n"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn oem_fixed_font_retains_reference_and_explicit_members() {
         assert_eq!(
             xml("{7,1,3,{1},120,\"Arial\",1,100}"),
@@ -5388,6 +5406,7 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
         // names this shape, so an extra equality on an unused field only
         // rejected valid records.
         "0" if fields.len() == 19 || legacy_absolute => {
+            let mask = fields.get(2)?.trim().parse::<usize>().ok()?;
             let height_raw = fields.get(3)?.trim().parse::<usize>().ok()?;
             let weight = fields.get(7)?.trim().parse::<usize>().ok()?;
             Some(MoxelFont {
@@ -5399,11 +5418,15 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                 underline: Some(fields.get(9)?.trim() != "0"),
                 strikeout: Some(fields.get(10)?.trim() != "0"),
                 kind: "Absolute",
-                scale: Some(if legacy_absolute {
-                    100
+                // Mask 63 (all 6 face/height/weight/style bits set, bit 9 =
+                // MOXCEL_FONT_SCALE_BIT clear) omits `scale` in native XML.
+                scale: if legacy_absolute {
+                    Some(100)
+                } else if mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT) {
+                    None
                 } else {
-                    fields.get(18)?.trim().parse::<usize>().ok()?
-                }),
+                    Some(fields.get(18)?.trim().parse::<usize>().ok()?)
+                },
             })
         }
         kind @ ("1" | "2") => {

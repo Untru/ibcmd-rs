@@ -34,6 +34,14 @@ fn module<'a>(resource: &'a str, name: &'a str, text: &'a str) -> BslModelModule
 }
 
 #[test]
+fn patched_query_continuations_block_model_translation() {
+    let text = include_str!("fixtures/extension_query_edits.bsl");
+    let input = [module("CommonModules/Orders/Module", "Orders", text)];
+    let error = translate_bsl_model(&input, &[], &options()).unwrap_err();
+    assert!(error.to_string().contains("patched BSL strings"));
+}
+
+#[test]
 fn renames_scoped_bindings_and_cross_module_calls_without_rewriting_literals() {
     let temp = tempfile::tempdir().unwrap();
     let project = dictionary(

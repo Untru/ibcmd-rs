@@ -28,6 +28,7 @@ pub mod graphical_scheme;
 pub mod interface;
 pub mod role_rights;
 pub mod spreadsheet_value_list;
+pub mod subsystem_service_cache;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -5988,6 +5989,16 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         &whole[..end]
     }
 
+    /// `DynamicListsUserSettingsStorage` and `URLExternalDataStorage`, before
+    /// `<Content>`.
+    pub fn storage_before_content_segment(&self) -> &'static str {
+        let whole = self.storage_and_content_segment();
+        let end = whole
+            .find("\t\t\t<Content/>")
+            .expect("the evidenced default block always carries Content");
+        &whole[..end]
+    }
+
     /// `DefaultReportAppearanceTemplate` through
     /// `RequiredMobileApplicationPermissions`.
     pub fn default_forms_and_permissions_segment(&self) -> &'static str {
@@ -6072,6 +6083,31 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// writer's own (already-correct) `CompatibilityMode`.
     pub fn default_constants_form_segment(&self) -> &'static str {
         "\t\t\t<DefaultConstantsForm/>\r\n"
+    }
+
+    /// `DataLockControlMode` (tuple field 17): single ASCII digit proven
+    /// against native `8.3.27.2214` (`{68,...}`) and `8.5.1.1529` (`{76,...}`):
+    /// `'0'` = `Automatic`, `'1'` = `Managed` (platform default), `'2'` =
+    /// `AutomaticAndManaged`. Any other byte must fail closed.
+    pub fn data_lock_control_mode_xml(&self, digit: u8) -> Option<&'static str> {
+        match digit {
+            b'0' => Some("Automatic"),
+            b'1' => Some("Managed"),
+            b'2' => Some("AutomaticAndManaged"),
+            _ => None,
+        }
+    }
+
+    /// `ObjectAutonumerationMode` (tuple field 19): single ASCII digit proven
+    /// against native `8.3.27.2214` (`{68,...}`) and `8.5.1.1529` (`{76,...}`):
+    /// `'0'` = `AutoFree`, `'1'` = `NotAutoFree` (platform default). Any other
+    /// byte must fail closed.
+    pub fn object_autonumeration_mode_xml(&self, digit: u8) -> Option<&'static str> {
+        match digit {
+            b'0' => Some("AutoFree"),
+            b'1' => Some("NotAutoFree"),
+            _ => None,
+        }
     }
 
     /// `IncludeHelpInContents` (config-body tuple offset 428): single ASCII
@@ -6230,18 +6266,37 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         9
     }
 
+    /// Tuple field of `<DataLockControlMode>` (`0` = `Automatic`, `1` =
+    /// `Managed`, `2` = `AutomaticAndManaged`), proven on both `8.3.27.2214`
+    /// and `8.5.1.1529`.
+    pub fn data_lock_control_mode_tuple_field(&self) -> usize {
+        17
+    }
+
+    /// Tuple field of `<ObjectAutonumerationMode>` (`0` = `AutoFree`, `1` =
+    /// `NotAutoFree`), proven on both `8.3.27.2214` and `8.5.1.1529`.
+    pub fn object_autonumeration_mode_tuple_field(&self) -> usize {
+        19
+    }
+
+    /// Tuple field of `<Content>` (`{0,<count>,...}` design-time reference
+    /// list), proven on both `8.3.27.2214` and `8.5.1.1529`.
+    pub fn content_tuple_field(&self) -> usize {
+        27
+    }
+
     /// Tuple fields of the 61-field Configuration `<Properties>` tuple that
     /// no reader decodes and that therefore stay proven -- rather than
     /// assumed -- only by requiring byte identity with the evidenced
     /// all-default reference. Everything not listed here is either decoded
     /// from its own coordinate (fields
-    /// 1..8, 10, 13, 14, 15, 16, 22..26, 28..33, 36..39, 41, 43, 53, 59) or
+    /// 1..8, 10, 13, 14, 15, 16, 17, 19, 22..33, 36..39, 41, 43, 53, 59) or
     /// carries no `<Properties>` output at all (fields 12, 40 and 51 -- see
     /// [`Self::tuple_fields_without_properties_output`]).
     pub fn unproven_tuple_fields(&self) -> &'static [usize] {
         &[
-            0, 9, 11, 17, 18, 19, 20, 21, 27, 34, 35, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55,
-            56, 57, 58, 60,
+            0, 9, 11, 18, 20, 21, 34, 35, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55, 56, 57, 58,
+            60,
         ]
     }
 
@@ -6261,6 +6316,16 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// mis-emitted rather than refused.
     pub fn tuple_fields_without_properties_output(&self) -> &'static [usize] {
         &[12, 40, 51]
+    }
+
+    /// Inverse of [`Self::data_lock_control_mode_xml`].
+    pub fn data_lock_control_mode_digit(&self, xml: &str) -> Option<u8> {
+        invert(xml, |digit| self.data_lock_control_mode_xml(digit))
+    }
+
+    /// Inverse of [`Self::object_autonumeration_mode_xml`].
+    pub fn object_autonumeration_mode_digit(&self, xml: &str) -> Option<u8> {
+        invert(xml, |digit| self.object_autonumeration_mode_xml(digit))
     }
 
     /// Inverse of [`Self::include_help_in_contents_xml`].
@@ -14612,6 +14677,13 @@ mod configuration_properties_evidenced_default_block_policy_tests {
         assert!(mobile.starts_with("\t\t\t<UsedMobileApplicationFunctionalities>\r\n"));
         assert!(mobile.ends_with("\t\t\t</UsedMobileApplicationFunctionalities>\r\n"));
         assert_eq!(mobile.matches("<app:functionality>\r\n").count(), 38);
+        assert_eq!(
+            policy.storage_and_content_segment(),
+            format!(
+                "{}\t\t\t<Content/>\r\n",
+                policy.storage_before_content_segment()
+            )
+        );
         assert_eq!(format!("{head}{report_forms}{middle}{mobile}{tail}"), whole);
     }
 
@@ -14699,6 +14771,22 @@ mod configuration_properties_evidenced_default_block_policy_tests {
     #[test]
     fn typed_field_maps_are_fail_closed() {
         let policy = configuration_properties_evidenced_default_block_policy();
+        assert_eq!(policy.data_lock_control_mode_xml(b'0'), Some("Automatic"));
+        assert_eq!(policy.data_lock_control_mode_xml(b'1'), Some("Managed"));
+        assert_eq!(
+            policy.data_lock_control_mode_xml(b'2'),
+            Some("AutomaticAndManaged")
+        );
+        assert_eq!(policy.data_lock_control_mode_xml(b'3'), None);
+        assert_eq!(
+            policy.object_autonumeration_mode_xml(b'0'),
+            Some("AutoFree")
+        );
+        assert_eq!(
+            policy.object_autonumeration_mode_xml(b'1'),
+            Some("NotAutoFree")
+        );
+        assert_eq!(policy.object_autonumeration_mode_xml(b'2'), None);
         assert_eq!(policy.include_help_in_contents_xml(b'0'), Some("false"));
         assert_eq!(policy.include_help_in_contents_xml(b'1'), Some("true"));
         assert_eq!(policy.include_help_in_contents_xml(b'2'), None);
@@ -14730,6 +14818,12 @@ mod configuration_properties_evidenced_default_block_policy_tests {
     fn reverse_value_maps_invert_the_proven_forward_maps_and_refuse_everything_else() {
         let policy = configuration_properties_evidenced_default_block_policy();
         for digit in b'0'..=b'9' {
+            if let Some(xml) = policy.data_lock_control_mode_xml(digit) {
+                assert_eq!(policy.data_lock_control_mode_digit(xml), Some(digit));
+            }
+            if let Some(xml) = policy.object_autonumeration_mode_xml(digit) {
+                assert_eq!(policy.object_autonumeration_mode_digit(xml), Some(digit));
+            }
             if let Some(xml) = policy.include_help_in_contents_xml(digit) {
                 assert_eq!(policy.include_help_in_contents_digit(xml), Some(digit));
             }

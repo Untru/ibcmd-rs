@@ -10,8 +10,9 @@
 //! `objects_parts.rs`: standard attributes, commands, tabular sections,
 //! attribute wrappers, characteristics, field and metadata references.
 //!
-//! Record versions follow the configuration's compatibility mode, not the
-//! platform: 8.3.24 stores the older versions; 8.3.27 adds
+//! Record versions normally follow the configuration's compatibility mode.
+//! The 2.20 patch importer uses the writer layout for catalogs and documents.
+//! 8.3.24 stores the older versions; 8.3.27 adds
 //! `LineNumberLength` to tabular sections, `TypeReductionMode` to standard
 //! attributes and a constant tail to attributes; 8.5.1 adds
 //! `AuxiliaryVariantForm` to reports and colours to enum values.
@@ -25,15 +26,29 @@ pub mod parts;
 use anyhow::{Result, anyhow};
 use ibcmd_schema::metadata_kind as kind_name;
 
-use self::parts::{Obj, restore_crlf};
+use self::parts::{Compat, Obj, restore_crlf};
 use super::brace::Brace;
 use super::{DescriptorContext, ObjectXml};
 pub(crate) use ibcmd_restructure::descriptor::*;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    let layout =
-        layout(object.kind).ok_or_else(|| anyhow!("{} is not a reference object", object.kind))?;
-    let mut tree = Obj::new(object, context)?.compile(layout)?;
+    compile_record(Obj::new(object, context)?)
+}
+
+pub(super) fn compile_in_writer_layout(
+    object: &ObjectXml<'_>,
+    context: &DescriptorContext,
+) -> Result<Brace> {
+    let mut source = Obj::new(object, context)?;
+    let [major, minor, patch] = context.platform().release();
+    source.compat = source.compat.max(Compat(major, minor, patch));
+    compile_record(source)
+}
+
+fn compile_record(source: Obj<'_>) -> Result<Brace> {
+    let kind = source.xml.kind;
+    let layout = layout(kind).ok_or_else(|| anyhow!("{kind} is not a reference object"))?;
+    let mut tree = source.compile(layout)?;
     restore_crlf(&mut tree);
     Ok(tree)
 }
@@ -128,10 +143,46 @@ pub fn owned_command_id<'a>(parent_kind: &str, class: &str, item: &'a Brace) -> 
 mod tests {
     use std::fs;
 
-    use super::super::{DescriptorContext, compile_descriptor};
+    use super::super::brace::parse_row;
+    use super::super::{DescriptorContext, compile_descriptor, compile_patch_descriptor};
 
     const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#;
+
+    #[test]
+    fn patch_catalog_uses_writer_layout_in_older_compatibility() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("ibcmd-patch-catalog-{}", std::process::id()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir(&root)?;
+        let configuration = format!(
+            "{HEAD}<Configuration uuid=\"11111111-1111-1111-1111-111111111111\"><Properties><Name>C</Name><CompatibilityMode>Version8_3_24</CompatibilityMode></Properties></Configuration></MetaDataObject>"
+        );
+        fs::write(root.join("Configuration.xml"), configuration)?;
+        let folder = root.join("Catalogs");
+        fs::create_dir(&folder)?;
+        let path = folder.join("ДемоНовыйСправочник.xml");
+        let xml = include_bytes!("../../../../scripts/restructure-lab/s1k/skeleton_catalog.xml");
+        fs::write(&path, xml)?;
+        let context = DescriptorContext::new(&root, "2.20")?;
+        let tag_of = |row: Vec<u8>| {
+            parse_row(&row)
+                .unwrap()
+                .at(&[1, 0])
+                .unwrap()
+                .as_atom()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            tag_of(compile_descriptor("Catalog", &path, xml, &context)?),
+            "56"
+        );
+        assert_eq!(
+            tag_of(compile_patch_descriptor("Catalog", &path, xml, &context)?),
+            "57"
+        );
+        Ok(())
+    }
 
     /// An enum compiles to its stored row with no base: owner record,
     /// generated types, the four collections, the value records; the
