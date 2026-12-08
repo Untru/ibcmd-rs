@@ -40,7 +40,7 @@ pub(super) use ibcmd_form_body::{
 };
 
 /// `FormBaseForm::from_document`, the root's: the base form's document is
-/// read with the 2.21 writer's `XmlEdits`.
+/// read with `ibcmd_xml::XmlEdits`.
 trait FormBaseFormExt: Sized {
     /// The written document `xml` of the base form, in the dialect
     /// `source_version`.
@@ -49,8 +49,8 @@ trait FormBaseFormExt: Sized {
 
 impl FormBaseFormExt for FormBaseForm {
     fn from_document(source_version: InfobaseConfigSourceVersion, xml: &str) -> Result<Self> {
-        let document = super::form::xml_2_21_writer::XmlEdits::new(xml)
-            .context("the adopted form's base form document")?;
+        let document =
+            ibcmd_xml::XmlEdits::new(xml).context("the adopted form's base form document")?;
         let root = document.root()?;
         Ok(Self {
             version: source_version.as_str(),
