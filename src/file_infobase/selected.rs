@@ -273,7 +273,9 @@ fn plan_stage(
                 )));
             }
             let compiled =
-                crate::module_blob::pack_common_module_metadata_blob_from_xml(original, &xml)?;
+                crate::metadata_model::descriptor_patch::compile_common_module_descriptor_blob(
+                    original, &xml,
+                )?;
             owner_delta.insert(id.clone(), compiled.blob);
             originals.insert(path.clone(), Arc::clone(&xml));
         } else {
