@@ -22,15 +22,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
 use ibcmd_form_schema::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
+use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 
 use crate::ParsedFormBodyBlob;
 
 /// Layout revision of a platform 8.5 managed-form root.
-pub const FORM_ROOT_REVISION_8_5_1: &str = FormRootV85TrailerSchema::REVISION;
-const FORM_ROOT_REVISION_8_3: &str = "50";
-const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
-const FORM_COMMAND_CLASS_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
-const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
+pub const FORM_ROOT_REVISION_8_5_1: &str = form_schema::FORM_ROOT_REVISION_8_5_1;
+const FORM_ROOT_REVISION_8_3: &str = form_schema::FORM_ROOT_REVISION_8_3;
+const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
+const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
+const FORM_CHOICE_LIST_VALUE_UUID: &str = form_schema::FORM_CHOICE_LIST_VALUE_UUID;
 
 /// A parsed brace tuple. Leaves keep their exact text (quoted strings with
 /// their quotes, base64 payloads with their own line breaks).
@@ -84,18 +85,46 @@ impl Node {
 
 /// Parses one brace tuple that starts at the first `{` of `text`.
 pub fn parse_node(text: &str) -> Result<Node> {
+    parse_node_with_mode(text, false)
+}
+
+/// Parses one brace tuple keeping every leaf as written except surrounding
+/// whitespace — preserving trailing line breaks on `#base64:` leaves.
+pub fn parse_raw_node(text: &str) -> Result<Node> {
+    parse_node_with_mode(text, true)
+}
+
+fn parse_node_with_mode(text: &str, preserve_base64_trailing: bool) -> Result<Node> {
     let start = text
         .find('{')
         .ok_or_else(|| anyhow!("8.5 form body tuple has no opening brace"))?;
     let bytes = text.as_bytes();
-    let (node, end) = parse_list(text, bytes, start)?;
+    let (node, end) = parse_list(text, bytes, start, preserve_base64_trailing)?;
     if !text[end..].trim().is_empty() {
         bail!("8.5 form body tuple has trailing text after its closing brace");
     }
     Ok(node)
 }
 
-fn parse_list(text: &str, bytes: &[u8], start: usize) -> Result<(Node, usize)> {
+fn trim_leaf(text: &str, preserve_base64_trailing: bool) -> &str {
+    if preserve_base64_trailing {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("#base64:") {
+            trimmed
+        } else {
+            trimmed.trim_end()
+        }
+    } else {
+        text.trim()
+    }
+}
+
+fn parse_list(
+    text: &str,
+    bytes: &[u8],
+    start: usize,
+    preserve_base64_trailing: bool,
+) -> Result<(Node, usize)> {
     debug_assert_eq!(bytes[start], b'{');
     let mut items = Vec::new();
     let mut index = start + 1;
@@ -119,7 +148,7 @@ fn parse_list(text: &str, bytes: &[u8], start: usize) -> Result<(Node, usize)> {
                 }
             }
             b'{' => {
-                let (node, end) = parse_list(text, bytes, index)?;
+                let (node, end) = parse_list(text, bytes, index, preserve_base64_trailing)?;
                 items.push(node);
                 pending_leaf = false;
                 index = end;
@@ -127,7 +156,9 @@ fn parse_list(text: &str, bytes: &[u8], start: usize) -> Result<(Node, usize)> {
             }
             b',' => {
                 if pending_leaf {
-                    items.push(Node::Leaf(text[leaf_start..index].trim().to_owned()));
+                    items.push(Node::Leaf(
+                        trim_leaf(&text[leaf_start..index], preserve_base64_trailing).to_owned(),
+                    ));
                 } else if !text[leaf_start..index].trim().is_empty() {
                     bail!("8.5 form body has text between a tuple and its separator");
                 }
@@ -137,7 +168,7 @@ fn parse_list(text: &str, bytes: &[u8], start: usize) -> Result<(Node, usize)> {
             }
             b'}' => {
                 if pending_leaf {
-                    let leaf = text[leaf_start..index].trim();
+                    let leaf = trim_leaf(&text[leaf_start..index], preserve_base64_trailing);
                     if !leaf.is_empty() || !items.is_empty() {
                         items.push(Node::Leaf(leaf.to_owned()));
                     }
@@ -340,15 +371,6 @@ fn is_int(text: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn is_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
 /// `{4,<space>,{<payload>},<kind>}`: the 8.5 colour tuple.
 fn is_color_8_5_1(members: &[Node]) -> bool {
     if members.len() != 4 || members[0].leaf() != Some("4") {
@@ -467,7 +489,7 @@ pub fn palette_color_index_8_5_1(text: &str) -> Option<i64> {
 
 /// The span of the brace tuple that opens at `start`, if it closes within
 /// `limit` bytes.
-fn short_tuple_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+pub fn short_tuple_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut index = start;
     let end = bytes.len().min(start.saturating_add(limit));
@@ -659,87 +681,25 @@ fn item_identity(members: &[Node]) -> Option<&str> {
 
 /// 8.5 item revision -> (8.3.27 revision, appended members).
 pub fn item_revision(revision: &str) -> Option<(&'static str, usize)> {
-    Some(match revision {
-        "48" => ("37", 15),
-        "34" => ("31", 7),
-        "73" => ("55", 28),
-        "22" => ("22", 0),
-        "12" => ("12", 0),
-        "6" => ("5", 1),
-        _ => return None,
-    })
+    form_schema::item_revision_from_8_5_1(revision)
+        .map(|spec| (spec.v8_3_rev, spec.v8_5_1_tail_len))
 }
 
 /// The property-bag slot of a record that carries one, before the optional
 /// common prefix shifts it.
 pub fn bag_base_slot(v8_3_revision: &str) -> Option<usize> {
-    match v8_3_revision {
-        "22" => Some(20),
-        "37" => Some(39),
-        "12" => Some(18),
-        _ => None,
-    }
+    form_schema::bag_base_slot(v8_3_revision)
 }
 
 /// (owner 8.3.27 revision, item kind, 8.5 bag revision, 8.5 bag length) ->
 /// (8.3.27 bag revision, appended members).
-///
-/// Keyed by the item kind because two kinds share a shape across the
-/// revisions: a `ButtonGroup` (group kind 6) keeps its `{2,...}` bag of four
-/// members, while a `CommandBar` (kind 0) moves from `{1,...}` of three to
-/// `{2,...}` of four. Every (kind, shape) pair of the 8.5 BSP bodies is listed;
-/// each maps onto the one shape the 8.3.27 BSP bodies give that kind.
 pub fn bag_revision(
     v8_3_owner: &str,
     kind: &str,
     revision: &str,
     len: usize,
 ) -> Option<(&'static str, usize)> {
-    Some(match (v8_3_owner, kind, revision, len) {
-        // Groups: CommandBar, ColumnGroup, Popup, Pages, Page, UsualGroup,
-        // ButtonGroup, ContextMenu, AutoCommandBar.
-        ("22", "0", "2", 4) => ("1", 1),
-        ("22", "1", "8", 10) => ("7", 1),
-        ("22", "2", "5", 16) => ("2", 4),
-        ("22", "3", "4", 6) => ("4", 0),
-        ("22", "4", "22", 24) => ("18", 4),
-        ("22", "5", "38", 42) => ("29", 13),
-        ("22", "6", "2", 4) => ("2", 0),
-        ("22", "8", "1", 2) => ("1", 0),
-        ("22", "9", "1", 4) => ("0", 1),
-        // Fields, by field kind.
-        ("37", "1", "12", 21) => ("11", 1),
-        ("37", "2", "38", 71) => ("36", 5),
-        ("37", "3", "13", 15) => ("11", 2),
-        ("37", "4", "12", 26) => ("10", 2),
-        ("37", "5", "11", 15) => ("8", 3),
-        ("37", "6", "15", 34) => ("13", 2),
-        ("37", "7", "5", 16) => ("5", 0),
-        ("37", "8", "6", 24) => ("6", 0),
-        ("37", "9", "4", 16) => ("4", 0),
-        ("37", "10", "2", 18) => ("2", 0),
-        ("37", "11", "1", 11) => ("1", 0),
-        ("37", "14", "3", 14) => ("3", 0),
-        ("37", "15", "4", 14) => ("3", 1),
-        ("37", "16", "2", 13) => ("2", 0),
-        ("37", "17", "1", 16) => ("1", 0),
-        ("37", "18", "2", 14) => ("2", 0),
-        // A planner field (19): the БСП 8.5 extension ServiceDesk keeps the same
-        // form as its 8.3.27 version, and the bag has the same revision and
-        // length in both (its event list gains `BeforeCreate`, which the event
-        // reader takes by count).
-        ("37", "19", "1", 11) => ("1", 0),
-        // A Gantt chart (12) and a PDF document (20) field: no 8.5 BSP form
-        // carries one, and ERP УХ's are all in the 8.3.27 layout, so their
-        // 8.5 bags are unmeasured; they are read, and loaded, as 8.3.27
-        // wrote them, with nothing appended.
-        ("37", "12", "3", 16) => ("3", 0),
-        ("37", "20", "1", 14) => ("1", 0),
-        // Decorations: label (and extended tooltip), picture.
-        ("12", "0", "5", 9) => ("5", 0),
-        ("12", "1", "6", 15) => ("4", 2),
-        _ => return None,
-    })
+    form_schema::down_bag_revision(v8_3_owner, kind, revision, len)
 }
 
 // Native XML omits these default panels and the 8.5 writer regenerates them.
@@ -920,10 +880,7 @@ fn convert_values_and_commands(node: Node, facts: &mut FormFactsV8_5_1) -> Resul
 /// The events 8.5 lets a usual group handle, by the identifier its event
 /// record stores (8.5.1.1150 BSP: three `Click` handlers).
 pub fn group_event_name_8_5_1(id: &str) -> Option<&'static str> {
-    match id {
-        "a3da1388-983a-4d28-87f2-5096d7e3a4ef" => Some("Click"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_events::group_event_name_8_5_1(id)
 }
 
 #[cfg(test)]

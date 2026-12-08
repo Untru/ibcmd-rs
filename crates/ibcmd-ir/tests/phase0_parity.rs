@@ -852,15 +852,22 @@ fn form_table_rev73_direct_codec_xml_order_and_migration() {
     );
     table_ir.set(
         form::F_TABLE_HIERARCHY_PANEL_LOCATION,
-        IrValue::Enum(Some("Left".into())),
+        IrValue::Enum(Some("None".into())),
     );
 
-    // Direct single-pass rev 73 encode/decode (slot 15 = MarkRequiredComplete, slot 23 = HierarchyPanelLocation)
+    // Direct single-pass rev 73 encode/decode:
+    // slot 2 = HierarchyPanelLocation, slot 15 = MarkRequiredComplete,
+    // slot 23 = CellHyperlinksRepresentation.
+    table_ir.set(
+        form::F_TABLE_CELL_HYPERLINKS_REPRESENTATION,
+        IrValue::Enum(Some("DontShow".into())),
+    );
     let encoded_tail = encode_form_item_tail(&table_ir, &[], ProfileId::V8_5_1, &resolver)
         .expect("encode rev 73 FormTable tail");
     assert_eq!(encoded_tail.len(), 28);
+    assert_eq!(encoded_tail[2], Brace::num(1)); // "None" -> 1 (0=default, 1=None)
     assert_eq!(encoded_tail[15], Brace::num(0)); // "false" -> 0
-    assert_eq!(encoded_tail[23], Brace::num(3)); // "Left" -> 3 (0=default, 1=None, 2=Top, 3=Left)
+    assert_eq!(encoded_tail[23], Brace::num(3)); // "DontShow" -> 3
 
     let decoded = decode_form_item_tail(
         ObjectKind::FormTable,
@@ -880,17 +887,24 @@ fn form_table_rev73_direct_codec_xml_order_and_migration() {
         decoded
             .get(form::F_TABLE_HIERARCHY_PANEL_LOCATION)
             .and_then(IrValue::as_str),
-        Some("Left")
+        Some("None")
+    );
+    assert_eq!(
+        decoded
+            .get(form::F_TABLE_CELL_HYPERLINKS_REPRESENTATION)
+            .and_then(IrValue::as_str),
+        Some("DontShow")
     );
 
     // XML emission order is strictly governed by ResolvedSchema anchor ordering:
-    // AutoMarkIncomplete -> MarkRequiredComplete -> SearchOnInput -> HierarchyPanelLocation
+    // AutoMarkIncomplete -> MarkRequiredComplete -> SearchOnInput -> HierarchyPanelLocation -> CellHyperlinksRepresentation
     let xml_props = encode_form_element_properties_xml(&table_ir, ProfileId::V8_5_1, "\t\t")
         .expect("encode FormTable XML props");
     let expected = "\t\t<AutoMarkIncomplete>true</AutoMarkIncomplete>\r\n\
 \t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n\
 \t\t<SearchOnInput>Use</SearchOnInput>\r\n\
-\t\t<HierarchyPanelLocation>Left</HierarchyPanelLocation>\r\n";
+\t\t<HierarchyPanelLocation>None</HierarchyPanelLocation>\r\n\
+\t\t<CellHyperlinksRepresentation>DontShow</CellHyperlinksRepresentation>\r\n";
     assert_eq!(xml_props, expected);
 
     // Decode XML fragment back into IR
@@ -910,19 +924,25 @@ fn form_table_rev73_direct_codec_xml_order_and_migration() {
         reparsed
             .get(form::F_TABLE_HIERARCHY_PANEL_LOCATION)
             .and_then(IrValue::as_str),
-        Some("Left")
+        Some("None")
     );
 
-    // InputField tail rev 48 direct encode/decode
+    // InputField tail rev 48 (15 slots) direct encode/decode
     let mut input_ir = IrObject::new(ObjectKind::FormInputField, "");
     input_ir.set(form::F_INPUT_AUTO_MARK_INCOMPLETE, IrValue::Bool(true));
     input_ir.set(
         form::F_INPUT_MARK_REQUIRED_COMPLETE,
         IrValue::Enum(Some("true".into())),
     );
+    input_ir.set(
+        form::F_INPUT_AUTO_WIDTH_IN_TABLE,
+        IrValue::Enum(Some("ByData".into())),
+    );
     let encoded_input_tail = encode_form_item_tail(&input_ir, &[], ProfileId::V8_5_1, &resolver)
         .expect("encode rev 48 FormInputField tail");
-    assert_eq!(encoded_input_tail, vec![Brace::num(1)]);
+    assert_eq!(encoded_input_tail.len(), form::FIELD_V48_TAIL_LEN);
+    assert_eq!(encoded_input_tail[0], Brace::num(1));
+    assert_eq!(encoded_input_tail[12], Brace::num(1));
     let decoded_input = decode_form_item_tail(
         ObjectKind::FormInputField,
         "48",
@@ -936,6 +956,12 @@ fn form_table_rev73_direct_codec_xml_order_and_migration() {
             .get(form::F_INPUT_MARK_REQUIRED_COMPLETE)
             .and_then(IrValue::as_str),
         Some("true")
+    );
+    assert_eq!(
+        decoded_input
+            .get(form::F_INPUT_AUTO_WIDTH_IN_TABLE)
+            .and_then(IrValue::as_str),
+        Some("ByData")
     );
 
     // Isolated IR -> IR migration (V8_3_27 -> V8_5_1) proves #905 distinction:
@@ -1163,7 +1189,7 @@ fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks(
 
     let mut bad_tail = vec![Brace::num(0); 28];
     bad_tail[15] = Brace::num(2);
-    bad_tail[2] = Brace::num(7);
+    bad_tail[3] = Brace::num(7);
     assert!(
         decode_form_item_tail(
             ObjectKind::FormTable,

@@ -114,9 +114,12 @@ use ibcmd_form_body::{
 use ibcmd_form_body::FormBodyRevision;
 
 #[doc(hidden)]
-pub const FORM_DYNAMIC_LIST_TYPE_UUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
-const FORM_UPDATE_ON_DATA_CHANGE_UUID: &str = "eac7bfa0-10b4-4369-996c-d258871ad519";
-const FORM_STANDARD_PERIOD_UUID: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
+pub const FORM_DYNAMIC_LIST_TYPE_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_DYNAMIC_LIST_TYPE_UUID;
+const FORM_UPDATE_ON_DATA_CHANGE_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_UPDATE_ON_DATA_CHANGE_UUID;
+const FORM_STANDARD_PERIOD_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_STANDARD_PERIOD_UUID;
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 #[doc(hidden)]
@@ -1038,20 +1041,13 @@ pub fn format_style_body_color_value(
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if hex.len() != 6 {
-            return Err(anyhow!("unsupported Style color literal: {value}"));
-        }
-        let red = u32::from_str_radix(&hex[0..2], 16)?;
-        let green = u32::from_str_radix(&hex[2..4], 16)?;
-        let blue = u32::from_str_radix(&hex[4..6], 16)?;
-        let packed = red | (green << 8) | (blue << 16);
-        return Ok(format!("{{4,0,{{{packed}}},0}}"));
-    }
-    if let Some(name) = value.strip_prefix("web:") {
-        let code = ibcmd_1c_vocab::web_color::by_name(name)
-            .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
-        return Ok(format!("{{4,2,{{{code}}},2}}"));
+    if value.strip_prefix('#').is_some() || value.strip_prefix("web:").is_some() {
+        return ibcmd_form_native::format_native_color_for_profile(
+            ibcmd_format_schema::ProfileId::V8_5_1,
+            Some(value),
+            |_| None,
+        )
+        .ok_or_else(|| anyhow!("unsupported Style color value: {value}"));
     }
     if value.starts_with("style:") {
         let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
@@ -7529,23 +7525,6 @@ fn format_native_form_body_with_bindings(
 /// the XML dialect; a load onto a database leaves this off.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// The 8.3.27 (dialect 2.20) native form writer.
-pub fn compile_native_form_body_8_3(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        None,
-        RootPatchDefaults::default(),
-    )
-}
 
 fn compile_native_form_body_8_3_with_bindings(
     form_xml: &[u8],
@@ -15061,41 +15040,11 @@ pub fn native_object_standard_command(
             "{reference} carries a field, which is only measured on an information register"
         ));
     }
-    let ordinal = OBJECT_STANDARD_COMMAND_ORDINALS
-        .iter()
-        .find_map(|(candidate, command, ordinal)| {
-            (*candidate == kind && *command == name).then_some(*ordinal)
-        })
-        .ok_or_else(|| anyhow!("no measured ordinal for {kind}.StandardCommand.{name}"))?;
+    let ordinal =
+        ibcmd_format_schema::form_commands::object_standard_command_ordinal(kind, name)
+            .ok_or_else(|| anyhow!("no measured ordinal for {kind}.StandardCommand.{name}"))?;
     Ok(format!("{{{ordinal},{uuid}}}"))
 }
-
-/// `(owner kind, standard command, ordinal)`, each a constant over every owner
-/// the corpora name. The uuid beside it is the plain object lookup and is
-/// never in doubt: over 552 distinct owners not one stores two uuids.
-const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
-    ("AccountingRegister", "OpenByRecorder", 1),
-    ("AccountingRegister", "OpenList", 0),
-    ("ChartOfAccounts", "OpenList", 0),
-    ("AccumulationRegister", "OpenByRecorder", 1),
-    ("BusinessProcess", "CreateBasedOn", 2),
-    ("CalculationRegister", "OpenByRecorder", 1),
-    ("Catalog", "Create", 1),
-    ("Catalog", "CreateBasedOn", 3),
-    ("Catalog", "OpenByValue", 4),
-    ("Catalog", "OpenList", 0),
-    ("CommonForm", "Open", 100),
-    ("DataProcessor", "Open", 0),
-    ("Document", "Create", 1),
-    ("Document", "CreateBasedOn", 2),
-    ("ExchangePlan", "CreateBasedOn", 2),
-    ("Document", "OpenList", 0),
-    ("DocumentJournal", "OpenList", 0),
-    ("FilterCriterion", "OpenByValue", 0),
-    ("InformationRegister", "OpenByRecorder", 2),
-    ("InformationRegister", "OpenList", 0),
-    ("Report", "Open", 0),
-];
 
 /// Whether a path sits under a command interface panel, either of the two.
 ///
@@ -15941,97 +15890,8 @@ fn parse_form_excluded_command_xml(value: &str) -> Result<FormXmlExcludedCommand
 /// `form_standard_excluded_command_uuid_round_trips` keeps this table and the
 /// export's in step.
 fn form_standard_excluded_command_uuid(name: &str) -> Option<&'static str> {
-    FORM_STANDARD_EXCLUDED_COMMAND_UUIDS
-        .iter()
-        .find_map(|(candidate, uuid)| (*candidate == name).then_some(*uuid))
+    ibcmd_format_schema::form_commands::form_standard_excluded_command_uuid(name)
 }
-
-const FORM_STANDARD_EXCLUDED_COMMAND_UUIDS: &[(&str, &str)] = &[
-    ("Abort", "3f01ed62-97f8-465b-b4f7-6517ac2bc994"),
-    ("Activate", "6f959e83-23ec-4991-901d-575d7ea98868"),
-    ("Cancel", "679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
-    ("CancelEdit", "8149a06a-dbf3-4d4d-a275-5385a4196fc7"),
-    ("CancelSearch", "96e0bc70-f8ff-4732-8119-060923203629"),
-    ("Change", "6886601d-276c-4d3f-af0a-05c586025608"),
-    (
-        "ChangeSettingsStructure",
-        "3ea8bf45-5f33-4545-a3bb-29f80666b627",
-    ),
-    ("ChangeVariant", "fb9d7977-258a-440a-9b59-0a650c86f6a2"),
-    ("Choose", "8e2b82cf-d1ea-46b2-afdf-a8d64e66ea2b"),
-    (
-        "ClearChartAppearance",
-        "77fe7401-0b78-44e2-be82-9a5b2b760070",
-    ),
-    ("Close", "3772996b-41f4-4c47-a5a8-ea397db424ae"),
-    ("CompactViewMode", "45bea91e-d9e5-4756-b5e6-375ab84b6903"),
-    ("Create", "4f834c38-add1-45e4-a9f3-cefe3efac5c9"),
-    ("CreateByParameter", "0ce53bd5-a3c5-43e0-b051-54c835a87be5"),
-    ("CreateFolder", "d8772fd1-a3bf-417d-8334-c49968dbb45e"),
-    ("CustomizeForm", "198ea630-fda2-4cda-8a23-f999f4c67ee6"),
-    (
-        "DynamicListStandardSettings",
-        "d603a249-6eb3-4e38-bb2d-a8a86a8ab156",
-    ),
-    ("EndEdit", "74c1abd6-b274-4654-baf0-7b8418b792ea"),
-    ("Execute", "2cacadf7-8fb3-4ec6-ae2b-0ca3fd311c9e"),
-    ("Find", "bdefa701-6685-453e-a02a-3683d0cc16d3"),
-    ("FindByCurrentValue", "b520ca45-d8db-4982-b128-bb42a6afd911"),
-    ("Generate", "b5e6da6b-cec4-450c-876a-6a5f0837f6cc"),
-    ("GetURL", "9885f4b6-d830-435f-a0e3-6b70ffe0f85c"),
-    ("Help", "39bb0fe9-771d-4dd5-8a6e-2d16984523af"),
-    ("HierarchicalList", "ffc5e8d5-40a7-4893-a590-49bd588f9466"),
-    ("Ignore", "d7e9e72c-8fa7-430c-a3e9-aeadfd57dfc7"),
-    ("LevelDown", "aa042316-63ba-4f10-8d39-3935474562d0"),
-    ("LevelUp", "e44f9b41-bf53-4837-b4d4-f0ff9cdf0feb"),
-    ("List", "a2b927a1-35af-43e3-af73-4af22ac2c0fa"),
-    ("ListSettings", "1c00edb8-a826-4855-9bde-94dbc5f620e5"),
-    (
-        "LoadDynamicListSettings",
-        "952c2984-9955-415a-8235-5c710aabe732",
-    ),
-    ("LoadReportSettings", "b0c9afb6-320c-4e36-be21-8f6d48116415"),
-    ("LoadVariant", "b08b7a35-583a-4756-b814-0436ff9139c0"),
-    ("MoveItem", "39c6a2fb-45cc-41b1-853f-967fb68aa1df"),
-    ("NewWindow", "03df6ee5-883c-4cc6-b319-d886d1a9b2c8"),
-    ("No", "06ee6a21-061e-47f8-81c5-92ae8b8f3b5d"),
-    ("OK", "f3613d5c-20c6-46e5-b4d5-7d712ece1296"),
-    ("OpenFromMainServer", "573e81b7-57eb-45f0-ba4d-ada7c2537a2d"),
-    (
-        "OpenFromStandaloneServer",
-        "0ea1a92b-3477-44dd-b152-ea7d411f1c5d",
-    ),
-    ("OutputList", "9758d344-4b1d-4dc9-80bd-81060bc18b2a"),
-    ("PostAndClose", "87317f86-057f-477e-9045-2da4e4980199"),
-    ("Print", "a11fe36e-0b45-4c07-80b3-2346b660a51e"),
-    ("Refresh", "fd8f031f-c168-4e1b-8b0c-15eb3057e688"),
-    ("ReportSettings", "0fb774df-ec1c-4e23-9ed1-e089974f74bf"),
-    ("Reread", "1f317795-c420-4a30-b594-c492abc55f7a"),
-    ("RestoreValues", "71e0226e-ebb2-4e33-8745-0a94a01bbf15"),
-    ("Retry", "5174ad3f-0569-42fd-8adf-011d8206db6c"),
-    ("Save", "a6d73055-3730-42e7-8934-3145ee987141"),
-    (
-        "SaveDynamicListSettings",
-        "d5c3842d-7252-4370-9174-756a6cc553e5",
-    ),
-    ("SaveReportSettings", "7910bb04-ddcc-4e5d-89f0-104c6ad0f187"),
-    ("SaveValues", "239f0103-8de9-4fdf-b485-eb5531da7e51"),
-    ("SaveVariant", "9bffcf73-7b1d-4a8d-bf23-5e051af3ee29"),
-    ("SetDateInterval", "eb880cb2-a91f-4ad6-afb7-f0e6d7a1b111"),
-    ("ShowInList", "3a17e914-ec6a-4280-b4df-78914f40522b"),
-    (
-        "ShowMultipleSelection",
-        "9fea4ba9-7d33-47d4-a271-cb54df4a9b74",
-    ),
-    ("StandardSettings", "c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3"),
-    ("Start", "8d7bcd38-1bbb-4dc1-a9ad-cc9d5966ca8e"),
-    ("StartAndClose", "e6a9041f-4d43-4f06-8e17-e95753531565"),
-    ("SwitchActivity", "f4613f71-5449-48ed-aea5-de005b272a1d"),
-    ("Tree", "0b83270d-7f95-4cdd-93c3-342d7991fed5"),
-    ("Write", "fe558fde-99b3-45d0-a060-9fc2905309f6"),
-    ("WriteAndClose", "32df4349-2607-4c2b-a4b9-bca4a1a28bd7"),
-    ("Yes", "5d41082e-9619-42ec-b96f-98b082b3a2f0"),
-];
 
 fn parse_form_use_for_folders_and_items_xml(value: &str) -> Result<FormXmlUseForFoldersAndItems> {
     match value {
@@ -16383,16 +16243,13 @@ fn patch_form_layout_properties(
     Ok(())
 }
 
-// Platform-level 1C form property and standard command IDs, not DB object IDs.
-const FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID: &str = "59ef2b80-c86b-11d5-a3c1-0050bae0a776";
-const FORM_AUTO_TIME_UUID: &str = "adeb08a0-415c-11d6-b9d1-0050bae0a95d";
-const FORM_USE_POSTING_MODE_UUID: &str = "20d89b09-bd04-4304-a8c7-4d07fac6338a";
-const FORM_CONVERSATIONS_REPRESENTATION_UUID: &str = "f26c3706-a6ca-45cb-869a-e6ad38cd5f78";
-const FORM_REPORT_FORM_TYPE_UUID: &str = "acbc2eeb-2efb-48e4-b78a-661fd09fcf80";
-const FORM_REPORT_RESULT_VIEW_MODE_UUID: &str = "b9311bea-b26b-4ae0-8b5d-7b64048fd2df";
-const FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID: &str =
-    "874260df-7e23-4f02-9e10-5794914b5adf";
-const FORM_REPORT_ATTRIBUTE_REF_UUID: &str = "11cfd3e0-86f8-4480-aaa5-dc6a6ccac689";
+// Platform-level 1C form property and standard command IDs, shared via `ibcmd-format-schema`.
+use ibcmd_format_schema::form_commands::{
+    FORM_AUTO_SHOW_STATE_UUID as FORM_CONVERSATIONS_REPRESENTATION_UUID, FORM_AUTO_TIME_UUID,
+    FORM_REPORT_ATTRIBUTE_REF_UUID, FORM_REPORT_FORM_TYPE_UUID, FORM_REPORT_RESULT_VIEW_MODE_UUID,
+    FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID, FORM_USE_POSTING_MODE_UUID,
+    FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+};
 
 fn replace_form_auto_url(layout: &mut String, value: bool) -> Result<()> {
     let fields = scan_braced_fields(layout, 0)?;
@@ -22348,90 +22205,7 @@ fn form_event_field_matches(field: &str, identifiers: &[&str]) -> bool {
 }
 
 fn form_event_layout_identifiers(name: &str) -> Vec<&str> {
-    let mut identifiers = vec![name];
-    match name {
-        "ActivationProcessing" => identifiers.push("2042ec93-3108-4190-b767-ec6c10dd9ff4"),
-        "AdditionalDetailProcessing" => identifiers.push("0b8dc702-d001-4637-a215-9f35613e096c"),
-        "AfterWrite" => identifiers.push("047d4d09-961c-4bdc-8519-eef10674c35b"),
-        "AfterWriteAtServer" => identifiers.push("213d1900-dcad-4616-9f20-3f077156a40f"),
-        "BeforeClose" => identifiers.push("52dbb775-1631-4fd5-8c55-1615b5881dac"),
-        "BeforeCollapse" => identifiers.push("a7a9dc42-29b6-4c5b-8980-6d0b87149bdd"),
-        "BeforeEditEnd" => identifiers.push("4d88756d-bad4-4fde-92e1-c1f1402ac6b2"),
-        "BeforeExpand" => identifiers.push("7c39b7bc-db0f-4410-9d98-8e5b7896995e"),
-        "BeforeLoadDataFromSettingsAtServer" => {
-            identifiers.push("e773807c-0c0c-4689-a093-231ddcd6409f")
-        }
-        "BeforeLoadUserSettingsAtServer" => {
-            identifiers.push("40925042-2517-455b-a600-d68282829334")
-        }
-        "BeforeLoadVariantAtServer" => identifiers.push("1dd89674-8b50-4240-9899-e3426b79cb02"),
-        "BeforeWrite" => identifiers.extend([
-            "9cc34712-da5f-4faa-a653-343d2085fbe8",
-            "8a5894c9-d2ff-4c1d-b433-89cc352bbfbc",
-            "b7646583-04d3-4905-8f04-8985914bd1b7",
-        ]),
-        "BeforeWriteAtServer" => identifiers.extend([
-            "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6",
-            "8f42e083-be92-4102-b1f0-fa58452c1a63",
-        ]),
-        "ChoiceProcessing" => identifiers.extend([
-            "1d632984-de3c-4b4b-ad9f-d69682a10182",
-            "8bfdb5eb-62dc-4851-8a2c-e983526356bf",
-            "f72043b8-2d79-414e-bc4e-3972fe9dbca1",
-        ]),
-        "Click" => identifiers.extend([
-            "11707a99-4eb9-4373-bc8c-84891483a034",
-            "9874537f-454c-40ae-83e9-3b9cefbc6d08",
-            "da8dfb86-c5d1-4e35-a8a4-01b167a60ad3",
-        ]),
-        "Creating" => identifiers.push("aeba313d-c467-44b3-b4a2-956340932c8f"),
-        "DetailProcessing" => identifiers.push("2988b2a5-c887-4928-94ae-5d0c9c31e999"),
-        "DocumentComplete" => identifiers.push("53325f0c-b112-4c44-ab12-5d1ee0b1f07b"),
-        "EditTextChange" => identifiers.push("14256303-d2b7-4a58-bfab-e77493d10a59"),
-        "ExternalEvent" => identifiers.push("5426e344-5740-4f23-99c1-99179a200dc5"),
-        "FillCheckProcessingAtServer" => identifiers.push("e73d6384-49d2-4885-a752-a674d6ff7742"),
-        "NavigationProcessing" => identifiers.push("93dfba16-26db-46f8-acb5-4f92f50c855f"),
-        "NewWriteProcessing" => identifiers.push("ce67decf-16b8-4d61-b347-4e6a063580dc"),
-        "NotificationProcessing" => identifiers.push("3699f6a3-9a2a-4c82-a775-6ff4824a08ca"),
-        "OnChange" => identifiers.push("fe115cc8-9e33-4684-a166-bd5136fe7a9f"),
-        "OnClose" => identifiers.push("ca21cd18-35b2-4281-b5c8-016ecc8da8ac"),
-        "OnCreateAtServer" => identifiers.push("9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b"),
-        "OnGetDataAtServer" => identifiers.push("97365900-eadf-4dfd-a9aa-fbb9ecabd079"),
-        "OnLoadDataFromSettingsAtServer" => {
-            identifiers.push("79cea13e-f6fb-4483-905d-713326405771")
-        }
-        "OnLoadUserSettingsAtServer" => identifiers.push("7b15b3db-1cd0-4e1d-a74b-2c972c9e2226"),
-        "OnLoadVariantAtServer" => identifiers.push("87ce636e-9de6-4e42-9395-f0f189d08397"),
-        "OnMainServerAvailabilityChange" => {
-            identifiers.push("d6b86f20-722b-4fe6-83fa-85c6aa4c1fe5")
-        }
-        "OnOpen" => identifiers.push("3ccc650e-f631-4cae-8e33-3eaac610b5f9"),
-        "OnReadAtServer" => identifiers.push("390d5e4b-e732-4c88-8748-9e211a416984"),
-        "OnReopen" => identifiers.push("6b3175a5-c143-4179-a670-ef231dc0a688"),
-        "OnSaveDataInSettingsAtServer" => identifiers.push("1952a54f-35ad-4928-902f-df212ab38ca3"),
-        "OnSaveUserSettingsAtServer" => identifiers.push("961ee7c6-0327-422b-adcb-97a90c46753d"),
-        "OnSaveVariantAtServer" => identifiers.push("499bb7af-6262-4de4-819f-ef264d1a20ec"),
-        "OnUpdateUserSettingSetAtServer" => {
-            identifiers.push("d817bccf-504e-4133-a79a-dd16e3a4df73")
-        }
-        "OnWriteAtServer" => identifiers.push("c1bc0d3e-d35e-4207-a06b-ece68ed25314"),
-        "OnActivateField" => identifiers.push("6e973761-8683-47fa-a609-4e230950294d"),
-        "Opening" => identifiers.push("ac5a9c5a-5f1d-4fc5-b88c-a187038c16d1"),
-        "Selection" => identifiers.extend([
-            "1282f000-23b6-4887-87f4-9e8e79db3d32",
-            "22287505-97d8-4258-a318-209e2493f7eb",
-            "3c3da18f-fc18-4f77-8c2d-96c25bec40a5",
-        ]),
-        "StartListChoice" => identifiers.push("b3b65989-73ac-4db3-b6cb-398cb41a062f"),
-        "TextEditEnd" => identifiers.push("c331eb1b-d32b-4533-844c-1276600b64e3"),
-        "URLGetProcessing" => identifiers.push("674956b3-e469-4fdc-acf5-24ebf88cf7ab"),
-        "URLProcessing" => identifiers.extend([
-            "d710ea07-5c96-4c43-ab6e-e138d3653780",
-            "e0cd9bdf-88fa-428c-9f1f-86f7f73b11e2",
-        ]),
-        _ => {}
-    }
-    identifiers
+    ibcmd_format_schema::form_events::form_event_layout_identifiers(name)
 }
 
 fn form_window_opening_mode_code(value: FormXmlWindowOpeningMode) -> &'static str {
@@ -25782,7 +25556,8 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut names_by_uuid = BTreeMap::<&str, &str>::new();
-        for (name, uuid) in super::FORM_STANDARD_EXCLUDED_COMMAND_UUIDS {
+        for (name, uuid) in ibcmd_format_schema::form_commands::FORM_STANDARD_EXCLUDED_COMMAND_UUIDS
+        {
             assert_eq!(
                 ibcmd_form_body::form_body::form_standard_command_suffix(uuid),
                 Some(*name),

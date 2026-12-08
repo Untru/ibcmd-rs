@@ -14,7 +14,7 @@ original allocated virtual relation and complete held service preimages.
 
 #### Scenario: An old field changes or the held service state is unproved
 
-- **GIVEN** a removed or moved field, a duplicate identity, an unmeasured descriptor change, an ambiguous relation allocation or an incomplete or stale Registry, XDTO or EDB preimage
+- **GIVEN** a removal outside the measured inverse, a moved field, a duplicate identity, an unmeasured descriptor change, an ambiguous relation allocation or an incomplete or stale Registry, XDTO or EDB preimage
 - **WHEN** the planner validates the transition
 - **THEN** it SHALL refuse without returning a publishable cache transition or writing any data
 
@@ -26,7 +26,7 @@ original allocated virtual relation and complete held service preimages.
 
 ### Requirement: Selected source intake for an existing external-source Table
 
-The source intake SHALL compile exactly one selected Table descriptor against the retained graph of the declared owner for either measured platform profile. It SHALL return a compiled row only for one authored, nullable String field appended after the complete retained field list.
+The source intake SHALL compile exactly one selected Table descriptor against the retained graph of the declared owner for either measured platform profile. An append SHALL return a compiled row only for one authored, nullable String field after the complete retained field list. A removal SHALL satisfy the measured inverse below.
 
 #### Scenario: The selected descriptor adds one field to the retained Table
 
@@ -58,7 +58,7 @@ The File backend SHALL stage a supported one-file Table change only after provin
 
 #### Scenario: Stage or publication contains an unsupported change
 
-- **GIVEN** an ambiguous build, a prior stage, mixed edits, stale or incomplete service state, or another change outside the measured Table append
+- **GIVEN** an ambiguous build, a prior stage, mixed edits, stale or incomplete service state, or another change outside the measured Table transition
 - **WHEN** selected import or File apply validates the held source and storage
 - **THEN** the operation refuses before publishing any replacement
 
@@ -67,3 +67,22 @@ The File backend SHALL stage a supported one-file Table change only after provin
 - **GIVEN** the already published Table matches the selected XML
 - **WHEN** the same import and apply run again
 - **THEN** both leave the File image byte-identical and create no additional backup
+
+### Requirement: Inverse of one retained external-source Table field in File storage
+
+On File 8.3.27.2214 and 8.5.1.1529, a selected Table update SHALL also admit
+the removal of exactly one last, nullable String field when at least one
+earlier field remains, the full retained peer state is unchanged and the
+removed field is unreferenced in the effective descriptor inventory.
+
+#### Scenario: A selected Table drops the last retained field
+
+- **GIVEN** the exact selected Table and owner, the complete retained old descriptor and service state, and source preserving every token except the last measured field
+- **WHEN** selected import stages the change and File apply revalidates it
+- **THEN** File atomically removes the field descriptor, its unique Registry leaf and the corresponding typed XDTO and EDB material, preserves the physical schema and all unrelated data, clears the stage and backs up the held input image
+
+#### Scenario: Removal would change another identity or held preimage
+
+- **GIVEN** a moved, referenced, differently typed or ambiguously owned field, an unrepresented descriptor, multiple removals, or stale Registry, XDTO, EDB or File state
+- **WHEN** selected import or File apply validates the inverse
+- **THEN** the operation refuses before publishing a replacement or creating a backup
