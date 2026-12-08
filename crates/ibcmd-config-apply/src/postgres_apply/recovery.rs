@@ -1,6 +1,7 @@
 //! Immutable exact preimages. Payloads stay binary in one pack; row names
 //! never become filenames and database connection credentials are not stored.
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -31,6 +32,16 @@ struct Pack {
     offset: u64,
 }
 impl Pack {
+    fn create(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            file: OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join("rows.pack"))?,
+            offset: 0,
+        })
+    }
+
     fn add(&mut self, bytes: &[u8]) -> Result<Blob> {
         let length = u64::try_from(bytes.len())?;
         let reference = Blob {
@@ -67,6 +78,28 @@ struct Schema {
     current: Blob,
     created: Blob,
     dropped: Blob,
+}
+
+impl Schema {
+    fn pack(pack: &mut Pack, state: &crate::snapshot::SchemaState) -> Result<Self> {
+        Ok(Self {
+            id: state.id,
+            status: state.status,
+            current: pack.add(&state.current_schema)?,
+            created: pack.add(&state.new_generation_created)?,
+            dropped: pack.add(&state.new_generation_dropped)?,
+        })
+    }
+
+    fn unpack(self, reader: &mut Reader) -> Result<crate::snapshot::SchemaState> {
+        Ok(crate::snapshot::SchemaState {
+            id: self.id,
+            status: self.status,
+            current_schema: reader.blob(&self.current)?,
+            new_generation_created: reader.blob(&self.created)?,
+            new_generation_dropped: reader.blob(&self.dropped)?,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -123,6 +156,134 @@ pub(super) struct Artifact {
 }
 
 const RESIDENT_FORMAT: &str = "ibcmd-postgres-existing-catalog-resident-v1";
+const ENUM_FORMAT: &str = "ibcmd-postgres-retained-enum-order-v1";
+pub(super) const ENUM_POSTIMAGE: &str = "enum-postimage.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EnumAdmission {
+    pub relations: BTreeMap<String, u32>,
+    pub clock: String,
+    pub mobile_generation: [u8; 16],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnumManifest {
+    format: String,
+    source_fingerprint: [u8; 32],
+    output_fingerprint: [u8; 32],
+    context: context::Record,
+    admission: EnumAdmission,
+    active: Vec<Row>,
+    staged: Vec<Row>,
+    params: Vec<Row>,
+    files: Vec<Row>,
+    published_schema: Blob,
+    schema_storage: Vec<Schema>,
+}
+
+pub(super) struct EnumImage {
+    pub source: ConfigurationSnapshot,
+    pub output_fingerprint: [u8; 32],
+    pub context: context::Record,
+    pub admission: EnumAdmission,
+    pub postimage: TableState,
+}
+
+pub(super) fn save_enum(
+    root: &Path,
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    context: context::Record,
+    relations: &BTreeMap<String, u32>,
+    clock: &StoredTimestamp,
+    mobile_generation: Uuid,
+) -> Result<Artifact> {
+    plan.require_context_binding(&context.binding(source)?)?;
+    let artifact = Artifact::create(root, "postgres-enum")?;
+    let mut pack = Pack::create(artifact.path())?;
+    let manifest = EnumManifest {
+        format: ENUM_FORMAT.to_owned(),
+        source_fingerprint: source.fingerprint()?,
+        output_fingerprint: plan.output().fingerprint()?,
+        context,
+        admission: EnumAdmission {
+            relations: relations.clone(),
+            clock: timestamp(clock)?,
+            mobile_generation: *mobile_generation.as_bytes(),
+        },
+        active: rows(&mut pack, &source.active.iter().collect::<Vec<_>>())?,
+        staged: rows(&mut pack, &source.staged.iter().collect::<Vec<_>>())?,
+        params: rows(&mut pack, &source.params.iter().collect::<Vec<_>>())?,
+        files: rows(&mut pack, &source.files.iter().collect::<Vec<_>>())?,
+        published_schema: pack.add(&source.published_schema)?,
+        schema_storage: source
+            .schema_storage
+            .iter()
+            .map(|state| Schema::pack(&mut pack, state))
+            .collect::<Result<_>>()?,
+    };
+    pack.file.sync_all()?;
+    artifact.write_json("manifest.json", &manifest)?;
+    Ok(artifact)
+}
+
+pub(super) fn load_enum(dir: &Path) -> Result<EnumImage> {
+    let metadata = fs::symlink_metadata(dir)?;
+    ensure!(
+        metadata.file_type().is_dir(),
+        "linked PostgreSQL Enum artifact"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "linked PostgreSQL Enum artifact"
+        );
+    }
+    require_roster(dir, ENUM_POSTIMAGE)?;
+    let manifest: EnumManifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
+    ensure!(
+        manifest.format == ENUM_FORMAT
+            && manifest.admission.mobile_generation != [0; 16]
+            && manifest
+                .context
+                .inventory
+                .iter()
+                .eq(manifest.admission.relations.keys()),
+        "invalid PostgreSQL Enum artifact format or inventory"
+    );
+    let mut reader = Reader::open(dir)?;
+    let source = ConfigurationSnapshot {
+        active: reader.rows(manifest.active)?,
+        staged: reader.rows(manifest.staged)?,
+        params: reader.rows(manifest.params)?,
+        files: reader.rows(manifest.files)?,
+        published_schema: reader.blob(&manifest.published_schema)?,
+        schema_storage: manifest
+            .schema_storage
+            .into_iter()
+            .map(|state| state.unpack(&mut reader))
+            .collect::<Result<_>>()?,
+    };
+    let shape = source.validate_for_portable_apply()?;
+    ensure!(
+        reader.offset == reader.length
+            && shape.staged.is_some()
+            && !shape.is_first_application()
+            && source.fingerprint()? == manifest.source_fingerprint,
+        "PostgreSQL Enum artifact source differs"
+    );
+    Ok(EnumImage {
+        source,
+        context: manifest.context,
+        output_fingerprint: manifest.output_fingerprint,
+        admission: manifest.admission,
+        postimage: serde_json::from_reader(File::open(dir.join(ENUM_POSTIMAGE))?)?,
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,20 +309,8 @@ pub(super) fn save_resident(
     context: context::Record,
     prepared: &populated::Prepared,
 ) -> Result<Artifact> {
-    fs::create_dir_all(root).context("create PostgreSQL resident artifact parent")?;
-    let dir = root.join(format!("postgres-catalog-{}", Uuid::new_v4().simple()));
-    fs::create_dir(&dir)?;
-    let artifact = Artifact {
-        dir,
-        retained: false,
-    };
-    let mut pack = Pack {
-        file: OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(artifact.path().join("rows.pack"))?,
-        offset: 0,
-    };
+    let artifact = Artifact::create(root, "postgres-catalog")?;
+    let mut pack = Pack::create(artifact.path())?;
     let mut all_rows = |rows_: &[StoredRow]| rows(&mut pack, &rows_.iter().collect::<Vec<_>>());
     let active = all_rows(&source.active)?;
     let staged = all_rows(&source.staged)?;
@@ -172,15 +321,7 @@ pub(super) fn save_resident(
     let schema_storage = source
         .schema_storage
         .iter()
-        .map(|state| {
-            Ok(Schema {
-                id: state.id,
-                status: state.status,
-                current: pack.add(&state.current_schema)?,
-                created: pack.add(&state.new_generation_created)?,
-                dropped: pack.add(&state.new_generation_dropped)?,
-            })
-        })
+        .map(|state| Schema::pack(&mut pack, state))
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
     ensure!(
@@ -210,13 +351,7 @@ pub(super) fn save_resident(
         output_schema,
         schema_storage,
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(artifact.path().join("manifest.json"))?;
-    serde_json::to_writer(&mut file, &manifest)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    artifact.write_json("manifest.json", &manifest)?;
     Ok(artifact)
 }
 
@@ -234,6 +369,16 @@ struct Reader {
     length: u64,
 }
 impl Reader {
+    fn open(dir: &Path) -> Result<Self> {
+        let file = File::open(dir.join("rows.pack"))?;
+        let length = file.metadata()?.len();
+        Ok(Self {
+            file,
+            offset: 0,
+            length,
+        })
+    }
+
     fn blob(&mut self, reference: &Blob) -> Result<Vec<u8>> {
         ensure!(
             reference.offset == self.offset
@@ -272,7 +417,7 @@ impl Reader {
     }
 }
 
-pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
+fn require_roster(dir: &Path, postimage: &str) -> Result<()> {
     // No arbitrary paths or SQL text come from the manifest.
     let mut names = std::collections::BTreeSet::new();
     for entry in fs::read_dir(dir)? {
@@ -299,25 +444,24 @@ pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
     }
     ensure!(
         names
-            == ["manifest.json", "rows.pack", "populated-postimage.json"]
+            == ["manifest.json", "rows.pack", postimage]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
         "unexpected resident artifact roster"
     );
+    Ok(())
+}
+
+pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
+    require_roster(dir, "populated-postimage.json")?;
     let manifest: ResidentManifest =
         serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     ensure!(
         manifest.format == RESIDENT_FORMAT,
         "unsupported PostgreSQL resident artifact format"
     );
-    let file = File::open(dir.join("rows.pack"))?;
-    let length = file.metadata()?.len();
-    let mut reader = Reader {
-        file,
-        offset: 0,
-        length,
-    };
+    let mut reader = Reader::open(dir)?;
     let active = reader.rows(manifest.active)?;
     let staged = reader.rows(manifest.staged)?;
     let params = reader.rows(manifest.params)?;
@@ -327,17 +471,12 @@ pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
     let schema_storage = manifest
         .schema_storage
         .into_iter()
-        .map(|state| {
-            Ok(crate::snapshot::SchemaState {
-                id: state.id,
-                status: state.status,
-                current_schema: reader.blob(&state.current)?,
-                new_generation_created: reader.blob(&state.created)?,
-                new_generation_dropped: reader.blob(&state.dropped)?,
-            })
-        })
+        .map(|state| state.unpack(&mut reader))
         .collect::<Result<_>>()?;
-    ensure!(reader.offset == length, "trailing resident recovery bytes");
+    ensure!(
+        reader.offset == reader.length,
+        "trailing resident recovery bytes"
+    );
     let source = ConfigurationSnapshot {
         active,
         staged,
@@ -372,6 +511,16 @@ pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
 }
 
 impl Artifact {
+    fn create(root: &Path, family: &str) -> Result<Self> {
+        fs::create_dir_all(root).context("create PostgreSQL recovery artifact parent")?;
+        let dir = root.join(format!("{family}-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            retained: false,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -400,11 +549,20 @@ impl Artifact {
     }
 
     pub fn seal(&self, created: &[TableState]) -> Result<()> {
+        self.write_json("postimage.json", created)
+    }
+
+    pub(super) fn seal_enum(&self, table: &TableState) -> Result<()> {
+        self.write_json(ENUM_POSTIMAGE, table)?;
+        self.sync_resident_directories()
+    }
+
+    fn write_json(&self, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.dir.join("postimage.json"))?;
-        serde_json::to_writer(&mut file, created)?;
+            .open(self.dir.join(name))?;
+        serde_json::to_writer(&mut file, value)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         Ok(())
@@ -418,6 +576,7 @@ impl Drop for Artifact {
                 "manifest.json",
                 "postimage.json",
                 "populated-postimage.json",
+                ENUM_POSTIMAGE,
             ] {
                 if let Err(error) = fs::remove_file(self.dir.join(name))
                     && error.kind() != std::io::ErrorKind::NotFound
