@@ -2236,6 +2236,53 @@ fn own_file_first_predefined_job_matches_the_archived_seed_on_both_profiles() {
 }
 
 #[test]
+#[ignore = "requires the sealed ordinary scheduled-job fixture pair on both target builds"]
+fn own_file_first_ordinary_job_allocates_an_empty_table_on_both_profiles() {
+    use sha2::{Digest, Sha256};
+
+    let oracle = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_FIRST_ORDINARY_JOB_ORACLES").expect("explicit oracle directory"),
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(oracle.join("manifest.json")).unwrap()).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let witness = manifest["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["profile"] == profile && entry["mode"] == "ordinary")
+            .unwrap();
+        let original = fs::read(oracle.join(profile).join("ordinary/staged.1CD")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&original)),
+            witness["staged_sha256"].as_str().unwrap()
+        );
+        let own = scratch("first-ordinary-job");
+        let image = own.join("1Cv8.1CD");
+        fs::write(&image, &original).unwrap();
+        let args = [
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&own),
+            format!("--platform={profile}").into(),
+            "--dynamic=disable".into(),
+            "--force".into(),
+        ];
+        ok(&run_without_platform(&args));
+        let applied = fs::read(&image).unwrap();
+        let mut stored = ibcmd_filedb::FileDb::open(&image).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(stored.rows("_ScheduledJobs53").unwrap().is_empty());
+        assert_eq!(stored.verify_table_indexes("_ScheduledJobs53").unwrap(), 0);
+        drop(stored);
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(&image).unwrap(), applied);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&own)).unwrap(), original);
+    }
+}
+
+#[test]
 fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,

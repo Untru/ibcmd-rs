@@ -280,8 +280,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/postgres-existing-enum-order.md).
   [Design](design-postgres-existing-enum-order.md).
 - [ ] 7az (#817). Publish declared base ScheduledJob tables and predefined rows on both exact profiles.
-  Verify the File and SQL adapters against the measured typed source and recovery preimages.
+  Verify the File and SQL adapters against the measured typed source and the unchanged repeat.
   [Design](design-first-scheduled-jobs.md).
+- [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
+  Verify stage restoration, exact seed ownership and refusal after text or binary drift.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

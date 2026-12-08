@@ -9,6 +9,9 @@ sealed publication identity and the job metadata identity.
 
 Use the held small standalone fixtures on both 8.3.27.2214 and 8.5.1.1529
 to prove that the job descriptor, table name and normalised activation
-bytes agree with the archive. Separately exercise the backend recovery
-checks for nonempty key and description and for a changed binary value.
-This is one dependency of the Status 200 repair described in #884.
+bytes agree with the archive. The job planner supplies the expected values
+to each backend's existing first-publication checks.
+
+Post-commit inversion and Status 200 repair require separate ownership
+and recovery checks for job rows. Track that work under #884 and keep it
+open until the current recovery routes verify the exact stage and seeds.
