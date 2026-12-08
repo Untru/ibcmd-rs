@@ -22,6 +22,7 @@ mod nested_external_sources;
 mod physical;
 mod registry_only;
 mod resources;
+mod scheduled_jobs;
 mod seeds;
 mod subsystems;
 mod type_dependencies;
@@ -600,6 +601,7 @@ fn plan_with_retained_external_sources(
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
     let mut all_subsystems = Vec::new();
+    let mut scheduled_jobs = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -681,6 +683,9 @@ fn plan_with_retained_external_sources(
                     }
                     if let Some(option) = verified.functional_option {
                         functional_options.push(option);
+                    }
+                    if let Some(job) = verified.scheduled_job {
+                        scheduled_jobs.push(job);
                     }
                     if let Some(group) = verified.command_group {
                         command_groups.push(group);
@@ -906,6 +911,8 @@ fn plan_with_retained_external_sources(
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            scheduled_jobs: &scheduled_jobs,
+            publication_identity: wire_uuid(&staged_versions.generation)?,
             constants: &constants,
             functional_options: &functional_options,
             configuration_uuid: &uuid,

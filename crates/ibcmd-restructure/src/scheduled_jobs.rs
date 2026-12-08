@@ -7,6 +7,18 @@ use anyhow::{Context, Result, bail};
 use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as L;
 use std::collections::BTreeSet;
 
+pub use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as JobLayout;
+
+/// Logical default schedule for a newly instantiated predefined base job.
+/// The outer V8 element framing is written by the existing container writer.
+pub fn default_activation_payload() -> Vec<u8> {
+    format!(
+        "\u{feff}{{\"#\",{},\r\n{{00010101000000,00010101000000,00010101000000,00010101000000,00010101000000,0,0,0,0,0,0,0,1,0,0}}\r\n}}",
+        L::DEFAULT_ACTIVATION_TYPE
+    )
+    .into_bytes()
+}
+
 fn list(items: Vec<Brace>) -> Brace {
     let mut all = vec![Brace::atom(items.len())];
     all.extend(items);
