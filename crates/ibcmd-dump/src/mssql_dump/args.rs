@@ -106,14 +106,10 @@ pub struct MssqlDumpConfigArgs {
     /// One operation's retained PostgreSQL probe rows; never a CLI option.
     #[arg(skip)]
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
-    /// Write every descriptor through the metadata model (the default for a
-    /// full export; kept for scripts that pass it).
-    #[arg(long, hide = true, conflicts_with = "legacy_export")]
+    /// Write every descriptor through the metadata model (always enabled; kept
+    /// as a hidden compatibility flag for scripts that pass it).
+    #[arg(long, hide = true)]
     pub model_export: bool,
-    /// Write the descriptors through the legacy converters instead of the
-    /// metadata model (also `IBCMD_RS_LEGACY_EXPORT=1`).
-    #[arg(long)]
-    pub legacy_export: bool,
     /// Output directory for dumped rows and manifest.json.
     #[arg(short, long)]
     pub output_dir: PathBuf,

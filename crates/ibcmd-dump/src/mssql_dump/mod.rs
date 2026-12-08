@@ -2580,21 +2580,16 @@ pub fn dump_config_with(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, None, None)
+    dump_config_with_options(args, hooks, None)
 }
 
-/// Validate an editor's selected map without changing the renderer that the
-/// same selection uses for observational reads. The extra indexes prove values
-/// and completeness; their presence alone does not enable another writer.
-/// SQL main readers previously converted the whole overlay, so their original
-/// writer eligibility remains unfiltered even when conversion is now selected.
+/// Validate an editor's selected map using the model exporter.
 #[doc(hidden)]
 pub fn dump_config_with_selected_validation(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
-    originally_unfiltered: bool,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, Some(originally_unfiltered), None)
+    dump_config_with_options(args, hooks, None)
 }
 
 /// Point reads validate only the descriptor actually returned, on the same raw
@@ -2604,15 +2599,13 @@ pub fn dump_config_with_descriptor_validation(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
     path: &str,
-    originally_unfiltered: bool,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, Some(originally_unfiltered), Some(path))
+    dump_config_with_options(args, hooks, Some(path))
 }
 
 fn dump_config_with_options(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
-    editor_writer_scope: Option<bool>,
     requested_descriptor: Option<&str>,
 ) -> Result<MssqlDumpConfigReport> {
     if args.chart_series_names != MoxelChartSeriesAutomaticName::Stored
@@ -2646,7 +2639,7 @@ fn dump_config_with_options(
         &args.database,
         args.runtime_journal.as_deref(),
     )?;
-    match dump_config_inner(args, hooks, editor_writer_scope, requested_descriptor) {
+    match dump_config_inner(args, hooks, requested_descriptor) {
         Ok(report) => {
             subprocess_journal.finish_passed()?;
             Ok(report)
@@ -2763,7 +2756,6 @@ mod object_selector_tests {
 fn dump_config_inner(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
-    editor_writer_scope: Option<bool>,
     requested_descriptor: Option<&str>,
 ) -> Result<MssqlDumpConfigReport> {
     // Lab aid: `IBCMD_RS_EXTENSION_MODE=1` runs this export as an extension
@@ -2959,7 +2951,6 @@ fn dump_config_inner(
             source_version,
             args.chart_series_names,
             args.collect_all_source_asset_diagnostics,
-            model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
             args.main_configuration && !args.include_config_save,
             args.rows_dir.is_some() && role == MssqlConfigurationTableRole::Current,
@@ -2967,7 +2958,6 @@ fn dump_config_inner(
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
-            editor_writer_scope,
             requested_descriptor,
         )?;
         let mut dumped = dumped;
@@ -3226,14 +3216,12 @@ pub fn export_staged_state(
             source_version,
             MoxelChartSeriesAutomaticName::Stored,
             false,
-            model_export::requested(false, false),
             Some(sink),
             // The state is the rows of the memory, not a database's tables.
             false,
             false,
             None,
             false,
-            None,
             None,
         )
     };
@@ -4871,13 +4859,15 @@ fn dump_table_rows_with_options_mode(
     } else {
         output
     };
-    let model_export = if extract_metadata_xml
-        && extension::active().is_none()
-        && foreign.is_none()
-        && model_export::requested(true, false)
-    {
-        let plan = model_export::ModelPlan::new(&rows, metadata_texts, source_version);
-        if plan.has_root() {
+    let active_extension = extension::active();
+    let model_export = if extract_metadata_xml {
+        let plan = model_export::ModelPlan::new_with_options(
+            &rows,
+            metadata_texts,
+            source_version,
+            foreign.is_some(),
+        );
+        if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             let predefined_rows: Vec<ConfigRow> = rows
                 .iter()
@@ -4896,7 +4886,9 @@ fn dump_table_rows_with_options_mode(
                 &rows,
                 metadata_texts,
                 &predefined_rows,
-                (!complete).then_some(&legacy),
+                (!complete || foreign.is_some()).then_some(&legacy),
+                foreign,
+                active_extension.as_deref(),
             ) {
                 Ok(built) => Some(built),
                 Err(_) if continue_on_row_error => None,
@@ -5292,13 +5284,11 @@ fn dump_table_rows_streamed(
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
     collect_all_source_asset_diagnostics: bool,
-    model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
     main_configuration: bool,
     empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
-    editor_writer_scope: Option<bool>,
     requested_descriptor: Option<&str>,
 ) -> Result<DumpedTable> {
     let table = inventory_plan.role().sql_name();
@@ -5573,14 +5563,18 @@ fn dump_table_rows_streamed(
                 &file_names,
                 selected_metadata_texts,
             ));
-    let broad_metadata_indexes_without_command_refs =
-        selected_object_export || requested_descriptor.is_some() || natural_broad_metadata_indexes;
+    let selected_has_descriptor_rows = !inventory_only
+        && extract_metadata_xml
+        && selected_metadata_texts
+            .iter()
+            .any(|row| !row.file_name.contains('.'));
+    let broad_metadata_indexes_without_command_refs = selected_object_export
+        || requested_descriptor.is_some()
+        || selected_has_descriptor_rows
+        || natural_broad_metadata_indexes;
     let mut selected_configuration_body_rows = Vec::new();
-    if !(if editor_writer_scope.is_some() {
-        natural_broad_metadata_indexes
-    } else {
-        broad_metadata_indexes_without_command_refs
-    }) && extract_metadata_xml
+    if !broad_metadata_indexes_without_command_refs
+        && extract_metadata_xml
         && selected_configuration_index_needs
             .is_some_and(|needs| needs.command_refs || needs.metadata_refs)
     {
@@ -5600,12 +5594,7 @@ fn dump_table_rows_streamed(
     if selected_command_interface_refs.is_none() {
         broad_metadata_indexes = true;
     }
-    let model_writer_enabled = model_export
-        && editor_writer_scope.is_none_or(|originally_unfiltered| {
-            originally_unfiltered
-                || natural_broad_metadata_indexes
-                || selected_command_interface_refs.is_none()
-        });
+    let model_writer_enabled = extract_metadata_xml;
     if broad_metadata_indexes && !selected_file_names.is_empty() {
         let metadata_fetch_started = Instant::now();
         metadata_rows = fetch_metadata_rows(sql, database, table)?;
@@ -5876,11 +5865,8 @@ fn dump_table_rows_streamed(
     // a run that fetched part of it stays legacy.
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
-    let model_plan = (!inventory_only
-        && (model_export || selected_object_export || requested_descriptor.is_some())
-        && extract_metadata_xml
-        && broad_metadata_indexes)
-        .then(|| {
+    let model_plan =
+        (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
             model_export::ModelPlan::new(&metadata_rows, &index_metadata_texts, source_version)
         });
     // The shadow check runs the legacy converters too, so it keeps what
@@ -6663,12 +6649,15 @@ fn dump_table_rows_streamed(
             template_refs: &template_refs,
         };
         let complete = plan.names_from_rows_alone(&index_metadata_texts);
+        let active_extension = extension::active();
         let model = model_export::ModelExport::build(
             plan,
             &metadata_rows,
             &index_metadata_texts,
             &predefined_rows,
             (!complete).then_some(&legacy),
+            None,
+            active_extension.as_deref(),
         )?;
         timings.prepare_model_index_ms += elapsed_ms(started);
         cpu_add(&mut timings, "prepare.model_index", model_cpu);

@@ -465,7 +465,6 @@ impl CheckedRows {
         args.no_binary_rows = true;
         if complete_assets {
             args.model_export = true;
-            args.legacy_export = false;
             args.inflate = false;
             args.chart_series_names = super::MoxelChartSeriesAutomaticName::Stored;
         }

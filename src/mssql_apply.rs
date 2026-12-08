@@ -248,7 +248,6 @@ fn apply_source_change_inner(
                 postgres: None,
                 postgres_snapshot: None,
                 model_export: false,
-                legacy_export: false,
                 sqlcmd: args.sqlcmd.clone(),
                 bcp_executable: args.bcp_executable.clone(),
                 runtime_journal: None,
