@@ -2104,7 +2104,7 @@ fn own_file_existing_enum_value_order_roundtrip() {
         assert!(!rejected.status.success());
         assert!(
             String::from_utf8_lossy(&rejected.stderr)
-                .contains("File Enum transition requires one addition or a retained reorder"),
+                .contains("File Enum removal also reorders retained values"),
             "{}",
             String::from_utf8_lossy(&rejected.stderr)
         );
