@@ -52,31 +52,30 @@ impl State {
     }
 }
 
-struct Guard {
-    connection: TdsConnection,
+struct Guard<'a> {
+    connection: &'a mut TdsConnection,
     complete: bool,
 }
-impl Drop for Guard {
+impl Drop for Guard<'_> {
     fn drop(&mut self) {
         if !self.complete {
             let _ = self
                 .connection
                 .run_batch("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;");
         }
-        // A dedicated connection is always closed, including an undrained
-        // callback error or panic; it never returns to a reusable pool.
+        // The connection's owner closes it on an error or panic.
     }
 }
-impl Guard {
+impl Guard<'_> {
     fn abort(&mut self, error: anyhow::Error) -> anyhow::Error {
-        let active = state(&mut self.connection).is_ok_and(|s| s.count == 1 && s.transaction != 0);
+        let active = state(self.connection).is_ok_and(|s| s.count == 1 && s.transaction != 0);
         if !active {
             return CommitOutcomeUnknown(error.context("failure after the dedicated transaction became unobservable; no unchanged-database claim is possible")).into();
         }
         let rollback = self
             .connection
             .run_batch("IF @@TRANCOUNT>0 ROLLBACK TRANSACTION;")
-            .and_then(|_| state(&mut self.connection))
+            .and_then(|_| state(self.connection))
             .and_then(|s| {
                 ensure!(s.idle(), "rollback did not return to idle");
                 Ok(())
@@ -134,84 +133,96 @@ impl TdsPool {
     ) -> Result<SqlCommitReceipt> {
         let batches = split_batches(work, variables)?;
         ensure!(!batches.is_empty(), "empty transaction work");
-        let mut guard = Guard {
-            connection: self.dedicated()?,
-            complete: false,
-        };
-        let initial = state(&mut guard.connection)?;
-        ensure!(
-            initial.idle(),
-            "dedicated connection initial transaction state: {initial:?}"
-        );
-        if let Some(stage) = stage {
-            validate_local_stage(stage)?;
-            check()?;
-            guard.connection.run_batch(stage.create)?;
-            for chunk in insert_chunks(stage.rows, stage.columns.len()) {
-                check()?;
-                let slice = &stage.rows[chunk];
-                let statement = insert_statement(stage.table, stage.columns, slice.len());
-                let params = slice.iter().flatten().copied().collect::<Vec<_>>();
-                ensure!(
-                    guard.connection.execute(&statement, &params)? == u64::try_from(slice.len())?,
-                    "local temporary stage INSERT count differs"
-                );
-            }
-            ensure!(
-                state(&mut guard.connection)? == initial,
-                "local stage changed the dedicated session state"
-            );
-            check()?;
-            // Any failure above closes the dedicated connection; no durable
-            // work has started and its local temporary table cannot survive.
-        }
-        for batch in batches {
-            if let Err(error) = guard.connection.run_batch(&batch.text) {
-                return Err(guard.abort(error));
-            }
-        }
-        let prior = match state(&mut guard.connection) {
-            Ok(s) if s.active() => s,
-            Ok(_) => {
-                return Err(CommitOutcomeUnknown(anyhow!(
-                    "work did not retain exactly one committable transaction"
-                ))
-                .into());
-            }
-            Err(e) => return Err(guard.abort(e)),
-        };
-        if let Err(error) = before_commit(&mut guard.connection) {
-            return Err(guard.abort(error));
-        }
-        match state(&mut guard.connection) {
-            Ok(s) if s == prior => {}
-            Ok(_) => {
-                return Err(CommitOutcomeUnknown(anyhow!(
-                    "precommit callback changed the transaction, session or database"
-                ))
-                .into());
-            }
-            Err(e) => return Err(guard.abort(e)),
-        }
-        if let Err(error) = check() {
-            return Err(guard.abort(error));
-        }
-        let receipt=guard.connection.batch_rows("IF XACT_STATE()<>1 OR @@TRANCOUNT<>1 THROW 57304,'precommit transaction state changed',1; COMMIT TRANSACTION; DECLARE @ibcmd_xact_state int=XACT_STATE(),@ibcmd_trancount int=@@TRANCOUNT; SELECT @ibcmd_xact_state,@ibcmd_trancount,@@SPID,DB_ID();").map_err(CommitOutcomeUnknown)?;
-        let confirmed = decode_state(&receipt).map(|receipt| {
-            receipt.idle() && receipt.session == prior.session && receipt.database == prior.database
-        });
-        ensure!(
-            confirmed.map_err(CommitOutcomeUnknown)?,
-            CommitOutcomeUnknown(anyhow!(
-                "COMMIT receipt does not match the dedicated transaction"
-            ))
-        );
-        guard.complete = true;
-        Ok(SqlCommitReceipt {
-            session_id: prior.session,
-            database_id: prior.database,
+        self.with_script_connection(|connection| {
+            run_precommit_on(connection, batches, stage, check, before_commit)
         })
     }
+}
+
+fn run_precommit_on(
+    connection: &mut TdsConnection,
+    batches: Vec<super::ScriptBatch>,
+    stage: Option<&LocalStage<'_>>,
+    check: &mut dyn FnMut() -> Result<()>,
+    before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+) -> Result<SqlCommitReceipt> {
+    let mut guard = Guard {
+        connection,
+        complete: false,
+    };
+    let initial = state(guard.connection)?;
+    ensure!(
+        initial.idle(),
+        "dedicated connection initial transaction state: {initial:?}"
+    );
+    if let Some(stage) = stage {
+        validate_local_stage(stage)?;
+        check()?;
+        guard.connection.run_batch(stage.create)?;
+        for chunk in insert_chunks(stage.rows, stage.columns.len()) {
+            check()?;
+            let slice = &stage.rows[chunk];
+            let statement = insert_statement(stage.table, stage.columns, slice.len());
+            let params = slice.iter().flatten().copied().collect::<Vec<_>>();
+            ensure!(
+                guard.connection.execute(&statement, &params)? == u64::try_from(slice.len())?,
+                "local temporary stage INSERT count differs"
+            );
+        }
+        ensure!(
+            state(guard.connection)? == initial,
+            "local stage changed the dedicated session state"
+        );
+        check()?;
+        // Any failure above closes the dedicated connection; no durable
+        // work has started and its local temporary table cannot survive.
+    }
+    for batch in batches {
+        if let Err(error) = guard.connection.run_batch(&batch.text) {
+            return Err(guard.abort(error));
+        }
+    }
+    let prior = match state(guard.connection) {
+        Ok(s) if s.active() => s,
+        Ok(_) => {
+            return Err(CommitOutcomeUnknown(anyhow!(
+                "work did not retain exactly one committable transaction"
+            ))
+            .into());
+        }
+        Err(e) => return Err(guard.abort(e)),
+    };
+    if let Err(error) = before_commit(guard.connection) {
+        return Err(guard.abort(error));
+    }
+    match state(guard.connection) {
+        Ok(s) if s == prior => {}
+        Ok(_) => {
+            return Err(CommitOutcomeUnknown(anyhow!(
+                "precommit callback changed the transaction, session or database"
+            ))
+            .into());
+        }
+        Err(e) => return Err(guard.abort(e)),
+    }
+    if let Err(error) = check() {
+        return Err(guard.abort(error));
+    }
+    let receipt=guard.connection.batch_rows("IF XACT_STATE()<>1 OR @@TRANCOUNT<>1 THROW 57304,'precommit transaction state changed',1; COMMIT TRANSACTION; DECLARE @ibcmd_xact_state int=XACT_STATE(),@ibcmd_trancount int=@@TRANCOUNT; SELECT @ibcmd_xact_state,@ibcmd_trancount,@@SPID,DB_ID();").map_err(CommitOutcomeUnknown)?;
+    let confirmed = decode_state(&receipt).map(|receipt| {
+        receipt.idle() && receipt.session == prior.session && receipt.database == prior.database
+    });
+    ensure!(
+        confirmed.map_err(CommitOutcomeUnknown)?,
+        CommitOutcomeUnknown(anyhow!(
+            "COMMIT receipt does not match the dedicated transaction"
+        ))
+    );
+    guard.complete = true;
+    Ok(SqlCommitReceipt {
+        session_id: prior.session,
+        database_id: prior.database,
+    })
 }
 
 fn validate_local_stage(stage: &LocalStage<'_>) -> Result<()> {

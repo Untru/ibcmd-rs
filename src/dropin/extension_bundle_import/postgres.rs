@@ -5,12 +5,13 @@ use crate::{
         extension_query::{pg_binary, pg_number, pg_text, postgres_layout},
         extension_save::{
             read_archive,
-            sql::{pg_layout, pg_parts, pg_settled},
+            sql::{pg_layout, pg_parts, pg_settled, pg_settled_for_activation},
         },
         extension_update::sql::pg_rows,
     },
     mssql_dump::{
-        PostgresExtensionStageScope, PostgresMetadataReader, read_postgres_active_extension,
+        PostgresExtensionStageScope, PostgresMetadataReader, cas::CasHash,
+        read_postgres_active_extension,
     },
     mssql_extensions::{
         inventory::{NativeRegistryEntry, local_stage_members},
@@ -57,21 +58,46 @@ fn one_text(reader: &mut PostgresMetadataReader<'_>, sql: &str) -> Result<String
     value.context("missing PostgreSQL stage scalar receipt")
 }
 
-/// No PostgreSQL content-publication witness is available. Only the entirely
-/// settled, marker-free ordinary state may be certified, using the same held
-/// read-only snapshot as active extension capture.
+/// Verify the existing active graph and any prepared change in one held
+/// read-only snapshot. Publish no prepared state until the PostgreSQL
+/// lifecycle is independently established.
 pub(super) fn apply_existing(
     target: &PgTarget,
     name: &str,
     version: Version,
+    temporary: Option<&Path>,
 ) -> Result<activation::Report> {
-    read_postgres_active_extension(target, |reader| {
+    let has_prepared = read_postgres_active_extension(target, |reader| {
         pg_layout(reader)?;
-        ensure!(
-            one_text(reader, "SELECT count(*) FROM ONLY public.configcassave")? == "0",
-            "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
-        );
-        pg_settled(reader)?;
+        let count =
+            one_text(reader, "SELECT count(*) FROM ONLY public.configcassave")?.parse::<usize>()?;
+        let prepared = if count == 0 {
+            pg_settled(reader)?;
+            None
+        } else {
+            pg_settled_for_activation(reader)?;
+            require_stage_layout(reader)?;
+            Some(read_prepared(reader, count)?)
+        };
+        let has_prepared = prepared.is_some();
+        let mut groups = BTreeMap::<String, BTreeMap<String, Vec<u8>>>::new();
+        for (filename, bytes) in prepared.into_iter().flatten() {
+            let (prefix, logical) = filename
+                .split_once("__")
+                .context("unknown extension stage filename")?;
+            ensure!(
+                !logical.is_empty(),
+                "unclassified existing extension stage row"
+            );
+            groups
+                .entry(prefix.to_owned())
+                .or_default()
+                .insert(logical.to_owned(), bytes);
+        }
+        let base = has_prepared
+            .then(|| reader.extension_base_provider())
+            .transpose()?;
+        let mut selected = None;
         visit_held_members(
             reader,
             Some(version),
@@ -82,12 +108,178 @@ pub(super) fn apply_existing(
                 );
                 Ok(())
             },
-            |_| Ok(()),
+            |member| {
+                let prefix = extension_namespace_prefix(member.physical_id);
+                if let Some(rows) = groups.remove(&prefix) {
+                    let candidate = activation::prepare_member(
+                        name,
+                        version,
+                        &member,
+                        rows,
+                        base.as_ref().context("missing held base graph")?.clone(),
+                        "storage:postgres-configcas",
+                        temporary,
+                    )?;
+                    if candidate.is_some() {
+                        selected = candidate;
+                    }
+                }
+                Ok(())
+            },
         )?;
-        reader.extension_base_provider()?;
+        if !has_prepared {
+            reader.extension_base_provider()?;
+            return Ok(false);
+        }
+        ensure!(
+            groups.is_empty(),
+            "unclassified existing extension stage row"
+        );
+        if let Some(selected) = selected {
+            for (name, expected) in &selected.cas {
+                verify_retained_cas(reader, CasHash::parse_hex(name)?, expected)?;
+            }
+        }
+        Ok(true)
+    })?;
+    ensure!(
+        !has_prepared,
+        "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
+    );
+    Ok(activation::Report::no_op(name))
+}
+
+/// The complete physical CAS census in the same held snapshot has already
+/// admitted the lowercase address and its ordered, contiguous part headers.
+fn verify_retained_cas(
+    reader: &mut PostgresMetadataReader<'_>,
+    hash: CasHash,
+    expected: &[u8],
+) -> Result<()> {
+    let name = hash.to_hex();
+    let size = one_text(
+        reader,
+        &format!(
+            "SELECT COALESCE(sum(octet_length(binarydata)), -1)::bigint FROM ONLY public.configcas WHERE lower(filename::text)='{name}'"
+        ),
+    )?
+    .parse::<i64>()?;
+    if size == -1 {
+        return Ok(());
+    }
+    ensure!(
+        usize::try_from(size)? == expected.len(),
+        "immutable retained PostgreSQL CAS size differs"
+    );
+    // Read through the held callback in bounded slices. No retained CAS body
+    // is assembled and a size mismatch is rejected before requesting bytes.
+    const CHUNK: usize = 64 * 1024;
+    let mut offset = 0usize;
+    reader.select(
+        &format!(
+            "SELECT encode(substring(binarydata FROM byte_offset FOR {CHUNK}),'hex') FROM ONLY public.configcas CROSS JOIN LATERAL pg_catalog.generate_series(1,octet_length(binarydata),{CHUNK}) AS slice(byte_offset) WHERE lower(filename::text)='{name}' ORDER BY partno,byte_offset"
+        ),
+        &mut |row| {
+            ensure!(row.len() == 1, "invalid retained PostgreSQL CAS slice");
+            let bytes = pg_binary(&row, 0)?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= CHUNK,
+                "invalid retained PostgreSQL CAS slice size"
+            );
+            let end = offset.checked_add(bytes.len()).context("CAS comparison overflow")?;
+            ensure!(
+                expected.get(offset..end) == Some(bytes.as_slice()),
+                "immutable retained PostgreSQL CAS content collision"
+            );
+            offset = end;
+            Ok(())
+        },
+    )?;
+    ensure!(
+        offset == expected.len(),
+        "immutable retained PostgreSQL CAS size differs"
+    );
+    Ok(())
+}
+
+fn read_prepared(
+    reader: &mut PostgresMetadataReader<'_>,
+    count: usize,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let limits = ResourceLimits::default();
+    ensure!(
+        count <= limits.max_entries(),
+        "PostgreSQL prepared stage entry budget exceeded"
+    );
+    let mut census = super::physical_census::Census::default();
+    let mut expected = BTreeMap::new();
+    let mut clock = None;
+    let mut bytes_total = 0u64;
+    reader.select("SELECT filename::text,partno::bigint,creation::text,modified::text,attributes::bigint,datasize::bigint,octet_length(binarydata)::bigint FROM ONLY public.configcassave",&mut |row| {
+        ensure!(
+            row.len() == 7 && expected.len() < count,
+            "invalid held PostgreSQL prepared stage header"
+        );
+        let name = pg_text(&row, 0)?;
+        let created = pg_text(&row, 2)?;
+        let total = u64::try_from(pg_number(&row, 5)?)?;
+        ensure!(
+            pg_number(&row, 1)? == 0
+                && pg_number(&row, 4)? == 0
+                && created == pg_text(&row, 3)?
+                && total == u64::try_from(pg_number(&row, 6)?)?,
+            "unclassified physical PostgreSQL prepared stage row"
+        );
+        super::sql::validate_clock(created, b' ')?;
+        let expected_clock = clock.get_or_insert_with(|| created.to_owned());
+        ensure!(expected_clock.as_str() == created, "inconsistent PostgreSQL prepared stage clocks");
+        bytes_total = bytes_total
+            .checked_add(total)
+            .context("PostgreSQL prepared stage byte count overflow")?;
+        ensure!(
+            bytes_total <= limits.max_encoded_bytes()
+                && bytes_total <= limits.max_retained_bytes(),
+            "PostgreSQL prepared stage payload budget exceeded"
+        );
+        census.add(false, name, 0, total, 0, Some(total))?;
+        ensure!(
+            expected.insert(name.to_owned(), total).is_none(),
+            "duplicate PostgreSQL prepared stage row"
+        );
         Ok(())
     })?;
-    Ok(activation::Report::no_op(name))
+    ensure!(
+        expected.len() == count,
+        "incomplete held PostgreSQL prepared stage census"
+    );
+    census.finish()?;
+    let mut rows = BTreeMap::new();
+    reader.select(
+        "SELECT filename::text,encode(binarydata,'hex') FROM ONLY public.configcassave",
+        &mut |row| {
+            crate::cancel::check()?;
+            ensure!(
+                row.len() == 2,
+                "invalid PostgreSQL prepared stage payload receipt"
+            );
+            let name = pg_text(&row, 0)?;
+            let total = expected
+                .remove(name)
+                .context("unexpected PostgreSQL prepared stage payload")?;
+            let bytes = pg_binary(&row, 1)?;
+            ensure!(
+                bytes.len() as u64 == total,
+                "PostgreSQL prepared stage payload length differs from its receipt"
+            );
+            rows.insert(name.to_owned(), bytes);
+            Ok(())
+        },
+    )?;
+    ensure!(
+        expected.is_empty(),
+        "incomplete held PostgreSQL prepared stage payload"
+    );
+    Ok(rows)
 }
 
 type MemberIdentity = (String, [u8; 16], [u8; RegistryLayout::DIGEST_BYTES]);
@@ -178,6 +370,10 @@ fn cas_census(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
 
 fn layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     pg_layout(reader)?;
+    require_stage_layout(reader)
+}
+
+fn require_stage_layout(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
     ensure!(
         one_text(reader, STAGE_LAYOUT)? == "1",
         "unmeasured PostgreSQL ConfigCASSave write layout"

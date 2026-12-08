@@ -141,6 +141,7 @@ const ROLES: &[(&str, &str, BodyRole)] = &[
     ("Role", "0", safe("Rights")),
     ("ScheduledJob", "0", safe("Schedule")),
     ("Sequence", "0", safe("RecordSetModule")),
+    ("Recalculation", "0", safe("RecordSetModule")),
     ("SettingsStorage", "8", safe("ManagerModule")),
     ("Style", "0", safe("Style")),
     ("Subsystem", "0", safe("Help")),

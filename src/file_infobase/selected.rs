@@ -413,6 +413,7 @@ fn plan_stage(
         .collect::<Vec<_>>();
     let verification = crate::mssql::verify_staged_state(
         &crate::mssql::GuardRequest {
+            original: None,
             kind: crate::mssql::StageKind::SparsePatch,
             source_root: source.held.canonical_root(),
             tree: crate::mssql::TreeFiles::Held(&originals),

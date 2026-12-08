@@ -409,13 +409,11 @@ fn existing_file_ordinary_activation_consumes_only_selected_stage() {
             &format!("--platform={platform}"),
             &format!("--db-path={}", db.display()),
         ];
-        let parsed = crate::dropin::parse::parse_infobase(
-            &args
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let args = args
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        let parsed = crate::dropin::parse::parse_infobase(&args).unwrap();
         let crate::dropin::parse::Invocation::Apply(request) = parsed else {
             panic!("not apply")
         };
@@ -459,7 +457,7 @@ fn existing_file_ordinary_activation_consumes_only_selected_stage() {
                 invalid_backup
             );
         }
-        let result = super::super::extension::run_apply(&request);
+        let result = crate::dropin::run_infobase(&args);
         if result != 0 {
             assert_eq!(fs::read(&db).unwrap(), old_file);
             assert_eq!(
@@ -581,7 +579,7 @@ fn existing_file_ordinary_activation_consumes_only_selected_stage() {
         }
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), old_file);
         let published = fs::read(&db).unwrap();
-        assert_eq!(super::super::extension::run_apply(&request), 0);
+        assert_eq!(crate::dropin::run_infobase(&args), 0);
         assert_eq!(fs::read(&db).unwrap(), published);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), old_file);
         let mut peer_request = request.clone();
