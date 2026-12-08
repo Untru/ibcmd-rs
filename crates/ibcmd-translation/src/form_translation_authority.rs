@@ -299,8 +299,10 @@ fn property_authority(
     let mut authority = Authority::new();
     for (key, active) in active.simple {
         if let (Some(saved), Some(main)) = (saved.simple.get(&key), main.simple.get(&key))
-            && active.path == saved.path
-            && active.values == saved.values
+            && !active.values.is_empty()
+            && (active.values == saved.values
+                || (key.ends_with(".ToolTip")
+                    && stale_source_tooltip(&active, saved, main, source_language)))
             && active.formatted == saved.formatted
             && active.formatted == main.formatted
             && same_source(&active.values, &main.values, source_language)
@@ -309,9 +311,16 @@ fn property_authority(
             && (!requires_matching_caption_plans(&key)
                 || same_planned_caption(&active.values, active_edits, saved_edits, &key))
         {
-            let update_saved = key.ends_with(".EditFormat")
+            let same_saved_path = active.path == saved.path;
+            let update_saved = same_saved_path
+                && key.ends_with(".EditFormat")
                 && input_field_in_added_main_groups(&active.path, &main.path);
-            if active.path == main.path || update_saved {
+            // EDT locates inherited captions by form-wide model identity,
+            // even if the control's containers have moved between forms.
+            let title = requires_matching_caption_plans(&key);
+            let moved_caption = (title || key.ends_with(".ToolTip"))
+                && caption_counterparts(&active.path, &saved.path, &main.path, title);
+            if (same_saved_path && active.path == main.path) || update_saved || moved_caption {
                 authority.insert(
                     key,
                     InheritedProperty {
@@ -363,6 +372,43 @@ fn property_authority(
         }
     }
     Some(authority)
+}
+
+fn caption_counterparts(
+    active: &[ItemIdentity],
+    saved: &[ItemIdentity],
+    main: &[ItemIdentity],
+    title: bool,
+) -> bool {
+    let Some(((control, parents), (old, old_parents))) =
+        active.split_last().zip(saved.split_last())
+    else {
+        return false;
+    };
+    main.last() == Some(control)
+        && (old == control
+            || (title
+                && control.model_class == "FormGroup"
+                && control.kind.as_deref() == Some("UsualGroup")
+                && control.model_class == old.model_class
+                && control.kind == old.kind
+                && control.name == old.name
+                && parents == old_parents))
+}
+
+fn stale_source_tooltip(
+    active: &SimpleProperty,
+    saved: &SimpleProperty,
+    main: &SimpleProperty,
+    source_language: &str,
+) -> bool {
+    if active.path != saved.path || active.path != main.path || active.values.len() != 1 {
+        return false;
+    }
+    // FormObjectCounterpartComparer excludes direct ToolTip. With the exact
+    // current source in active and main, a source-only saved slot can be stale.
+    saved.values.is_empty()
+        || (saved.values.len() == 1 && saved.values.contains_key(source_language))
 }
 
 /// When only the saved source caption of a single radio choice is stale, the
@@ -653,7 +699,11 @@ fn insert_captions(
         } else {
             None
         };
-        if let Some(values) = localized_pairs(item, scope, tag) {
+        let values = localized_pairs(item, scope, tag).or_else(|| {
+            (tag == "toolTip" && children(item).all(|child| child.name().local() != tag))
+                .then(Localized::new)
+        });
+        if let Some(values) = values {
             properties.insert(
                 format!("Item.{}.{field}", identity.name),
                 SimpleProperty {
@@ -1121,6 +1171,89 @@ mod tests {
     }
 
     #[test]
+    fn inherits_unchanged_edt_captions_after_reparenting_the_same_control() {
+        let raw = caption_form("", "", "");
+        let saved = raw.replace(
+            "<name>Details</name><id>10</id>",
+            "<name>OldDetails</name><id>14</id>",
+        );
+        let main = main_caption_form().replace(
+            "<name>Details</name><id>10</id>",
+            "<name>NewDetails</name><id>15</id>",
+        );
+        let sources = caption_dictionary("Russian extension title");
+        let translate =
+            |active, main| translate_with(active, &saved, main, MAIN, &["ro", "ru"], &sources);
+        let translated = translate(&raw, &main);
+        let active = read(&translated, PATH).unwrap();
+        let properties = form_properties(active.root()).unwrap();
+        for (key, caption) in [
+            ("Item.Amount.Title", "Main title"),
+            ("Item.Amount.ToolTip", "Main tooltip"),
+            ("Item.AmountHelp.Title", "Main extended help"),
+        ] {
+            assert_eq!(properties.simple[key].values["ro"], caption);
+        }
+
+        let different_item = main.replace("<id>11</id>", "<id>21</id>");
+        let authored = caption_form(
+            "<title><key>ro</key><value>My caption</value></title>",
+            "<toolTip><key>ro</key><value>My tooltip</value></toolTip>",
+            "",
+        );
+        for (active, main) in [(&raw, &different_item), (&authored, &main)] {
+            let translated = translate(active, main);
+            let active = read(&translated, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            assert_eq!(
+                properties.simple["Item.Amount.Title"].values["ro"],
+                "Extension title"
+            );
+            assert_eq!(
+                properties.simple["Item.Amount.ToolTip"].values["ro"],
+                "Extension tooltip"
+            );
+        }
+    }
+
+    #[test]
+    fn inherits_the_current_group_title_when_only_snapshot_group_id_is_stale() {
+        let form = |parent_id, item_id, romanian| {
+            format!(
+                r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <items xsi:type="form:FormGroup"><name>Details</name><id>{parent_id}</id><type>UsualGroup</type>
+                <items xsi:type="form:FormGroup"><name>Amount</name><id>{item_id}</id><type>UsualGroup</type>
+                  <title><key>en</key><value>Amount</value></title>{romanian}
+                </items>
+              </items></form:Form>"#,
+            )
+        };
+        let active = form(10, 21, "");
+        let main = form(
+            12,
+            21,
+            "<title><key>ro</key><value>Main title</value></title>",
+        );
+        for (saved_parent, expected) in [(10, "Main title"), (11, "Extension title")] {
+            let saved = form(saved_parent, 22, "");
+            let result = translate_with(
+                &active,
+                &saved,
+                &main,
+                MAIN,
+                &["ro", "ru"],
+                &caption_dictionary("Russian extension title"),
+            );
+            let active = read(&result, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            assert_eq!(
+                properties.simple["Item.Amount.Title"].values["ro"],
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn direct_tooltips_inherit_across_dictionary_differences_but_respect_raw_edits() {
         let raw = caption_form("", "", "");
         let authored = caption_form(
@@ -1155,6 +1288,49 @@ mod tests {
             assert_eq!(
                 props.simple["Item.AmountHelp.Title"].values["ro"],
                 "Extension help title"
+            );
+        }
+    }
+
+    #[test]
+    fn inherits_current_source_only_tooltip_after_a_missing_or_stale_snapshot_slot() {
+        let raw = caption_form("", "", "");
+        let current = raw.replace("Enter amount</value>", "Enter amount.</value>");
+        let present = "<toolTip><key>en</key><value>Enter amount</value></toolTip>";
+        let missing = raw.replace(present, "");
+        let main = main_caption_form().replace("Enter amount</value>", "Enter amount.</value>");
+        let stale_source = raw.replace("Enter amount</value>", "Enter units</value>");
+        let active_override = current.replace("Enter amount.</value>", "Enter a volume.</value>");
+        let localized = caption_form(
+            "",
+            "<toolTip><key>ro</key><value>Authored tooltip</value></toolTip>",
+            "",
+        )
+        .replace("Enter amount</value>", "Enter amount.</value>");
+        let moved = missing.replace("<id>10</id>", "<id>50</id>");
+        let empty_element = raw.replace(present, "<toolTip/>");
+        for (active, saved, expected) in [
+            (&current, &raw, "Main tooltip"),
+            (&current, &missing, "Main tooltip"),
+            (&current, &stale_source, "Main tooltip"),
+            (&active_override, &missing, "Extension tooltip"),
+            (&current, &moved, "Extension tooltip"),
+            (&current, &empty_element, "Extension tooltip"),
+            (&localized, &missing, "Extension tooltip"),
+        ] {
+            let translated = translate_with(
+                active,
+                saved,
+                &main,
+                MAIN,
+                &["ro"],
+                &caption_dictionary("Russian extension title"),
+            );
+            let active = read(&translated, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            assert_eq!(
+                properties.simple["Item.Amount.ToolTip"].values["ro"],
+                expected
             );
         }
     }

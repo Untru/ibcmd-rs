@@ -209,7 +209,12 @@ fn verify_present_features(
         } else {
             inherited.find(|candidate| {
                 source_elements_equal(feature, candidate)
-                    || same_except_translated_rows(feature, candidate, translated_languages)
+                    || same_except_translated_rows(
+                        feature,
+                        candidate,
+                        translated_languages,
+                        staged.name().raw() == "ExtendedTooltip",
+                    )
                     || (typed_choice_lists
                         && same_except_translated_choice_captions(
                             feature,
@@ -226,11 +231,15 @@ fn same_except_translated_rows(
     staged: &XmlElement,
     main: &XmlElement,
     translated_languages: &[String],
+    allow_formatted_title: bool,
 ) -> bool {
     if translated_languages.is_empty() || !same_header(staged, main) {
         return false;
     }
-    let (Some(mut staged), Some(mut main)) = (localized_rows(staged), localized_rows(main)) else {
+    let (Some(mut staged), Some(mut main)) = (
+        localized_rows(staged, allow_formatted_title),
+        localized_rows(main, allow_formatted_title),
+    ) else {
         return false;
     };
     let is_untranslated =
@@ -269,7 +278,12 @@ fn same_except_translated_choice_captions(
                 return false;
             };
             source_elements_equal(&staged, &main)
-                && same_except_translated_rows(staged_title, main_title, translated_languages)
+                && same_except_translated_rows(
+                    staged_title,
+                    main_title,
+                    translated_languages,
+                    false,
+                )
         })
 }
 
@@ -286,11 +300,12 @@ fn typed_choice_item(item: &XmlElement) -> Option<(XmlElement, &XmlElement)> {
     Some((unlocalized, title?))
 }
 
-fn localized_rows(node: &XmlElement) -> Option<BTreeMap<&str, &str>> {
-    let plain_title = node.name().raw() == "Title"
+fn localized_rows(node: &XmlElement, allow_formatted_title: bool) -> Option<BTreeMap<&str, &str>> {
+    let title_format = attr(node, "formatted");
+    let title = node.name().raw() == "Title"
         && node.attributes().len() == 1
-        && attr(node, "formatted") == Some("false");
-    if !node.attributes().is_empty() && !plain_title {
+        && (title_format == Some("false") || allow_formatted_title && title_format == Some("true"));
+    if !node.attributes().is_empty() && !title {
         return None;
     }
     let nodes = |node: &XmlElement| {
@@ -662,5 +677,46 @@ mod tests {
         ] {
             assert!(project(&changed).is_none());
         }
+    }
+
+    #[test]
+    fn translated_layout_proof_accepts_scalar_formatted_tooltip_titles() {
+        let source = std::str::from_utf8(OWN).unwrap().replace(
+            r#"version="2.20">"#,
+            r#"xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">"#,
+        );
+        let form = |translation: &str| {
+            source.replace(
+                "</DataPath>",
+                &format!(
+                    r#"</DataPath><ExtendedTooltip name="OrganizationHelp" id="51"><Title formatted="true"><v8:item><v8:lang>en</v8:lang><v8:content>Enter the organization.</v8:content></v8:item>{translation}</Title></ExtendedTooltip>"#
+                ),
+            )
+        };
+        let main = form("");
+        let translated = form(
+            "<v8:item><v8:lang>ro</v8:lang><v8:content>Completați organizația.</v8:content></v8:item>",
+        );
+        let selected = ["ro".to_owned()];
+        let project = |source: &str, main: &str| {
+            project_adopted_form_without_snapshot_with_translated_main(
+                source.as_bytes(),
+                main.as_bytes(),
+                &selected,
+            )
+        };
+        assert!(project(&translated, &main).is_some());
+        for changed in [
+            translated.replace("Enter the organization.", "Changed source."),
+            translated.replace(r#"formatted="true""#, r#"formatted="false""#),
+            translated.replace("<v8:content>Completați", "<v8:content><item/>Completați"),
+        ] {
+            assert!(project(&changed, &main).is_none());
+        }
+        let ordinary_title = |xml: &str| {
+            xml.replace(r#"<ExtendedTooltip name="OrganizationHelp" id="51">"#, "")
+                .replace("</Title></ExtendedTooltip>", "</Title>")
+        };
+        assert!(project(&ordinary_title(&translated), &ordinary_title(&main)).is_none());
     }
 }

@@ -2102,12 +2102,12 @@ fn native_context_menu(
     items_root: Option<&Path>,
 ) -> Result<String> {
     if data_paths.anonymous_skeleton_services
-        && menu.id == "0"
         && menu.autofill.is_none()
         && menu.child_items.is_empty()
-        && let Some(owner) = menu.name.strip_suffix("ContextMenu")
+        && let Some(record) =
+            ibcmd_form_native::format_anonymous_empty_context_menu(&menu.id, &menu.name)
     {
-        return Ok(ibcmd_form_native::format_implicit_label_column_services(owner).0);
+        return Ok(record);
     }
     let mut children = Vec::new();
     for child in &menu.child_items {
@@ -5987,11 +5987,14 @@ fn native_item_extended_tooltip(
     };
     let Some(tip) = item.extended_tooltip_item.as_deref() else {
         if anonymous_skeleton_services
-            && tooltip.id == "0"
             && tooltip.display_importance.is_none()
-            && tooltip.name.strip_suffix("ExtendedTooltip") == Some(item.name.as_str())
+            && let Some(record) = native::format_anonymous_empty_extended_tooltip(
+                &tooltip.id,
+                &tooltip.name,
+                &item.name,
+            )
         {
-            return Ok(Some(native::format_implicit_extended_tooltip(&item.name)));
+            return Ok(Some(record));
         }
         let display_importance = native::native_display_importance(
             tooltip.display_importance.as_deref(),

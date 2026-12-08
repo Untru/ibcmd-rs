@@ -491,6 +491,23 @@ pub fn format_implicit_extended_tooltip(name: &str) -> String {
     format_extended_tooltip_with_identity("{0}", &format!("{name}ExtendedTooltip"), "0")
 }
 
+/// An empty context menu in a proven detached EDT skeleton is written with
+/// the anonymous identity. Its staged XML names the owner and spells ID zero.
+pub fn format_anonymous_empty_context_menu(id: &str, name: &str) -> Option<String> {
+    (id == "0" && name.ends_with("ContextMenu"))
+        .then(|| format_field_context_menu_with_identity("{0}", name, None, &[]))
+}
+
+/// Resolve the staged XML identity of an empty tooltip on a detached item.
+pub fn format_anonymous_empty_extended_tooltip(
+    id: &str,
+    name: &str,
+    owner: &str,
+) -> Option<String> {
+    (id == "0" && name.strip_suffix("ExtendedTooltip") == Some(owner))
+        .then(|| format_implicit_extended_tooltip(owner))
+}
+
 /// A field, as the body stores it.
 ///
 /// Member 4 is the same flag a container carries: when it is 1 a

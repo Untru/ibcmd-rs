@@ -1828,7 +1828,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             let (_, right, _) = pair[1];
             ensure!(
                 !java_case_fold::equal(left, right),
-                "<namedItem> entries {left:?} and {right:?} have the same native name"
+                "Named spreadsheet items {left:?} and {right:?} have the same native name"
             );
         }
         let mut record = format!("{{{}", items.len());

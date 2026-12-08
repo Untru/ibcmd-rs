@@ -977,11 +977,11 @@ fn tabular_section_line_number_length(properties: &Element) -> Result<Brace> {
     }
     let text = properties
         .child_text("LineNumberLength")
-        .context("no <LineNumberLength>")?
+        .context("Tabular section line number length is missing")?
         .trim();
     let digits = text
         .parse()
-        .with_context(|| format!("<LineNumberLength> is {text:?}, not a number"))?;
+        .with_context(|| format!("Line number length {text:?} must be an integer"))?;
     let length = ibcmd_restructure::descriptor::LineNumberLength::new(digits)?;
     Ok(num(i64::from(length.digits())))
 }
