@@ -1281,3 +1281,205 @@ fn existing_file_role_rights_refuses_an_unrelated_version_stamp() {
         file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
     });
 }
+
+#[derive(Clone, Copy)]
+enum FileHelpIndexCase {
+    Stale,
+    FormVersionAlias,
+    IncompleteMaster,
+    ReusedHelpVersion,
+}
+
+#[test]
+fn existing_help_index_discards_only_documents_with_stale_help_versions() {
+    check_existing_file_help_index(FileHelpIndexCase::Stale);
+}
+
+#[test]
+fn existing_help_index_does_not_bind_a_stale_version_to_the_form_body() {
+    check_existing_file_help_index(FileHelpIndexCase::FormVersionAlias);
+}
+
+#[test]
+fn existing_help_index_refuses_an_incomplete_master_without_writes() {
+    check_existing_file_help_index(FileHelpIndexCase::IncompleteMaster);
+}
+
+#[test]
+fn existing_help_index_refuses_changed_help_with_a_reused_version() {
+    check_existing_file_help_index(FileHelpIndexCase::ReusedHelpVersion);
+}
+
+fn check_existing_file_help_index(case: FileHelpIndexCase) {
+    use ibcmd_config_apply::restructure::names::deflate;
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use std::fmt::Write as _;
+
+    let scratch = fixture("default-button");
+    let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514";
+    let help_name = format!("{owner}.1");
+    let names = [
+        "userDocs_en.bin",
+        "userPostings_en.bin",
+        "userVocabulary_en.bin",
+    ];
+    let timestamp = Timestamp::new(2026, 12, 3, 0, 0, 0).unwrap();
+    let row = |file_name: String, binary: Vec<u8>| ConfigRow {
+        file_name,
+        part_no: 0,
+        creation: timestamp,
+        modified: timestamp,
+        attributes: 0,
+        data_size: binary.len() as u64,
+        binary,
+    };
+    let help = |base64: &str| {
+        deflate(format!("\u{feff}{{5,1,\"en\",\r\n{{#base64:{base64}}},0}}").as_bytes()).unwrap()
+    };
+    let utf16le = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut active = db.config_rows("CONFIG").unwrap();
+    let mut files = db.config_rows("FILES").unwrap();
+    drop(db);
+    // The original Help body contains the single indexed literal "old".
+    active.push(row(
+        help_name.clone(),
+        help("PGh0bWw+PGJvZHk+b2xkPC9ib2R5PjwvaHRtbD4="),
+    ));
+    let versions = active
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    *versions = row(
+        "versions".into(),
+        ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &versions.binary,
+            std::slice::from_ref(&help_name),
+            false,
+        )
+        .unwrap()
+        .blob,
+    );
+    let version_map =
+        parse_versions_plain(&inflate_complete_row(&versions.binary).unwrap()).unwrap();
+    let version_name = match case {
+        FileHelpIndexCase::FormVersionAlias => format!("{owner}.0"),
+        _ => help_name.clone(),
+    };
+    let version = uuid::Uuid::parse_str(&version_map.entries[&version_name]).unwrap();
+    let mut fingerprint = String::new();
+    for byte in version.to_bytes_le() {
+        write!(&mut fingerprint, "{byte:02x}").unwrap();
+    }
+    let docs = format!(
+        "9\t1\t{fingerprint}00000000\tv8config://mdobject/id{owner}/038b5c85-fb1c-4082-9c4c-e69f8928bf3a\tGenerated form\r\n"
+    );
+    files.retain(|row| !names.contains(&row.file_name.as_str()));
+    let indexed = [
+        utf16le(&docs),
+        vec![0x89, 0x81, 0x80],
+        utf16le("old 3 0\r\n"),
+    ];
+    files.extend(
+        names
+            .into_iter()
+            .zip(indexed)
+            .map(|(name, payload)| row(name.into(), deflate(&payload).unwrap())),
+    );
+    if matches!(case, FileHelpIndexCase::IncompleteMaster) {
+        files.retain(|row| row.file_name != "userPostings_en.bin");
+    }
+    let shard = row(
+        "userDocs_en_0123456789abcdef0123456789abcdef01234567.bin".into(),
+        vec![4, 1, 8],
+    );
+    let outside_language_set = row("userDocs_de.bin".into(), vec![3, 7, 9]);
+    files.extend([shard.clone(), outside_language_set.clone()]);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIG", &active)
+        .unwrap();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("FILES", &files)
+        .unwrap();
+
+    // Replace the existing Help body and issue a fresh effective version.
+    let old_help = active
+        .iter_mut()
+        .find(|row| row.file_name == help_name)
+        .unwrap();
+    *old_help = row(
+        help_name.clone(),
+        help("PGh0bWw+PGJvZHk+bmV3PC9ib2R5PjwvaHRtbD4="),
+    );
+    let versions = active
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let changed = if matches!(case, FileHelpIndexCase::ReusedHelpVersion) {
+        Vec::new()
+    } else {
+        vec![help_name]
+    };
+    *versions = row(
+        "versions".into(),
+        ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &changed, false)
+            .unwrap()
+            .blob,
+    );
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &active)
+        .unwrap();
+
+    let refusal = match case {
+        FileHelpIndexCase::IncompleteMaster => Some("HelpSearch posting stream missing"),
+        FileHelpIndexCase::ReusedHelpVersion => Some("has no new version identity"),
+        _ => None,
+    };
+    let file = scratch.0.join("1Cv8.1CD");
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    let read_backup = || match fs::read(&backup) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read File backup: {error}"),
+    };
+    let before = refusal.map(|_| (fs::read(&file).unwrap(), read_backup()));
+    let result = ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
+    if let Some(reason) = refusal {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!((fs::read(&file).unwrap(), read_backup()), before.unwrap());
+        return;
+    }
+    result.unwrap();
+    let mut after = FileDb::open(&scratch.0).unwrap();
+    let files = after.config_rows("FILES").unwrap();
+    for name in names {
+        let master = files.iter().find(|row| row.file_name == name).unwrap();
+        assert!(
+            inflate_complete_row(&master.binary).unwrap().is_empty(),
+            "{name} retained a stale Help version"
+        );
+    }
+    assert!(
+        files.contains(&shard),
+        "the per-SHA HelpSearch shard changed"
+    );
+    assert!(
+        files.contains(&outside_language_set),
+        "a File row outside the declared Language set changed"
+    );
+    assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(after);
+    let before_repeat = fs::read(&file).unwrap();
+    let repeat = ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    assert!(repeat.nothing_to_apply);
+    assert_eq!(fs::read(&file).unwrap(), before_repeat);
+}

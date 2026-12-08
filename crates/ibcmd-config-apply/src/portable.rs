@@ -6,6 +6,7 @@
 
 mod change;
 mod check;
+mod help_search;
 mod structural;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
