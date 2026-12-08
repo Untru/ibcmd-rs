@@ -659,6 +659,8 @@ mod tests {
                 "Catalogs/X/Ext/Help.xml",
                 "InformationRegisters/R.xml",
                 "InformationRegisters/R/Ext/RecordSetModule.bsl",
+                "FilterCriteria/F.xml",
+                "FilterCriteria/F/Ext/ManagerModule.bsl",
                 "Reports/Y/Templates/T.xml",
                 "Reports/Y/Templates/T/Ext/Template.xml",
             ],
@@ -689,6 +691,14 @@ mod tests {
             select(&tree.0, &files)
                 .unwrap()
                 .measured_body_files(&tree.0, &tree.0.join("InformationRegisters/R.xml"))
+                .unwrap(),
+            Some(files)
+        );
+        let files = list(&["FilterCriteria/F/Ext/ManagerModule.bsl"]);
+        assert_eq!(
+            select(&tree.0, &files)
+                .unwrap()
+                .measured_body_files(&tree.0, &tree.0.join("FilterCriteria/F.xml"))
                 .unwrap(),
             None
         );

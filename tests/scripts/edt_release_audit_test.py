@@ -122,6 +122,41 @@ class ExtensionCommandBoundary(unittest.TestCase):
 
 
 class MarkerBoundary(unittest.TestCase):
+    def test_windows_managed_observer_is_the_only_platform_marker_exception(self) -> None:
+        data = b"1CV8C.EXE 1CV8.EXE ibcmd.exe designer.exe"
+        self.assertEqual(len(audit.forbidden_binary_markers(data)), 4)
+        self.assertCountEqual(
+            audit.forbidden_binary_markers(data, windows_observer=True),
+            [b"1cv8.exe", b"ibcmd.exe", b"designer.exe"],
+        )
+
+    def test_windows_observer_exception_refuses_multiple_binary_occurrences(self) -> None:
+        data = b"1cv8c.exe\0another use\0" + b"1CV8C.EXE"
+        self.assertIn(b"1cv8c.exe", audit.forbidden_binary_markers(data, windows_observer=True))
+
+    def test_managed_observer_source_boundary_accepts_only_audited_identity(self) -> None:
+        repo = source.parent.parent
+        audit.require_windows_observer_source_boundary(repo)
+        with tempfile.TemporaryDirectory(prefix="observer-audit-") as temp:
+            fixture = Path(temp)
+            for path in audit.WINDOWS_OBSERVER_SOURCE_FIXTURE_PATHS:
+                target = fixture / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((repo / path).read_bytes())
+            audit.require_windows_observer_source_boundary(fixture)
+            # An additional reference, even if its binary constant were
+            # deduplicated, is not covered by the observer exception.
+            unexpected = fixture / "src" / "unreviewed.rs"
+            unexpected.write_text('const OTHER: &str = "1CV8C.EXE";\n', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "observer source boundary"):
+                audit.require_windows_observer_source_boundary(fixture)
+            unexpected.unlink()
+            # An altered identity consumer cannot inherit the old approval.
+            target = fixture / audit.WINDOWS_OBSERVER_NATIVE_SOURCE
+            target.write_bytes(target.read_bytes() + b"\n// unreviewed source change\n")
+            with self.assertRaisesRegex(SystemExit, "observer source boundary"):
+                audit.require_windows_observer_source_boundary(fixture)
+
     def elf_fixture(self):
         return bytearray.fromhex((source.parent.parent / "tests/fixtures/elf-debug-numeric.hex").read_text(encoding="ascii"))
 

@@ -532,8 +532,8 @@ pub fn render_extension_activation_sql(
     sql.push_str("IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK) WHERE _IDRRef=@ExtensionId AND _Version=@ExpectedVersion AND DATALENGTH(_ExtensionZippedInfo)=DATALENGTH(@Before) AND _ExtensionZippedInfo=@Before) <> 1 THROW 57201, 'Extension registry optimistic predicate failed', 1;\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName LIKE N'{}' ESCAPE N'~') <> {} THROW 57202, 'Selected ConfigCASSave prefix row count changed', 1;", quote_string(&pattern), plan.staged_rows.len()).unwrap();
     for (name, attributes, bytes, part) in &plan.staged_rows {
-        let full_name = format!("{}__{}", plan.namespace_prefix, name);
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}' AND Attributes={} AND DataSize={} AND DATALENGTH(BinaryData)={} AND BinaryData=0x{} AND PartNo={}) <> 1 THROW 57203, 'Selected ConfigCASSave row changed', 1;", quote_string(&full_name), attributes, bytes.len(), bytes.len(), hex(bytes), part).unwrap();
+        let full_name = quote_string(&format!("{}__{}", plan.namespace_prefix, name));
+        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{full_name}' AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{full_name}') AND DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{full_name}') AND Attributes={} AND DataSize={} AND DATALENGTH(BinaryData)={} AND BinaryData=0x{} AND PartNo={}) <> 1 THROW 57203, 'Selected ConfigCASSave row changed', 1;", attributes, bytes.len(), bytes.len(), hex(bytes), part).unwrap();
     }
     if plan.no_op {
         writeln!(sql, "DELETE dbo.ConfigCASSave WHERE FileName LIKE N'{}' ESCAPE N'~'; IF @@ROWCOUNT<>{} THROW 57209, 'Selected ConfigCASSave cleanup count changed', 1;", quote_string(&pattern), plan.staged_rows.len()).unwrap();
@@ -874,6 +874,17 @@ mod tests {
         assert!(script.sql().contains("USE [db]]name]"));
         assert!(script.sql().contains("ConfigCASSave"));
         assert!(script.sql().contains("ESCAPE N'~'"));
+        let exact_name = "347eea02-0773-11e8-8780-107b44a2858a__configinfo";
+        assert!(script.sql().lines().any(|line| {
+            line.contains("THROW 57203")
+                && line.contains(&format!("WHERE FileName=N'{exact_name}'"))
+                && line.contains(&format!(
+                    "CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{exact_name}')"
+                ))
+                && line.contains(&format!(
+                    "DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{exact_name}')"
+                ))
+        }));
         assert!(
             script
                 .sql()

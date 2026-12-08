@@ -10,6 +10,8 @@
 pub mod export;
 
 use anyhow::{Context, Result, anyhow};
+use ibcmd_schema::metadata_child_storage_facts::FILTER_CRITERION_FORM_COLLECTION;
+use ibcmd_schema::metadata_kind as kind_name;
 
 use super::attribute::{
     attribute_body, attribute_body_with_type_pattern, bool_prop, localized_prop, typed_header,
@@ -429,12 +431,22 @@ fn owned_object_uuids(
 }
 
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
+const SETTINGS_STORAGE_KIND: &str = "SettingsStorage";
 const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
 
-/// Canonical collection classes already used by the SettingsStorage encoder.
+/// Canonical collection classes used by the simple-object encoders.
 pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {
-    (kind == "SettingsStorage")
-        .then(|| vec![(SETTINGS_STORAGE_FORMS, "Form"), (TEMPLATES, "Template")])
+    match kind {
+        SETTINGS_STORAGE_KIND => Some(vec![
+            (SETTINGS_STORAGE_FORMS, kind_name::FORM_KIND),
+            (TEMPLATES, kind_name::TEMPLATE_KIND),
+        ]),
+        kind_name::FILTER_CRITERION_KIND => Some(vec![(
+            FILTER_CRITERION_FORM_COLLECTION,
+            kind_name::FORM_KIND,
+        )]),
+        _ => None,
+    }
 }
 
 /// `{1,{2,{0,<md base>},<Manager ids>,<DefaultLoadForm>,<DefaultSaveForm>,
@@ -475,7 +487,6 @@ fn settings_storage(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
 /// <AuxiliaryForm>,<ListPresentation>,<ExtendedListPresentation>,
 /// <Explanation>},2,{00867c40-...,<forms>},{23fa3b84-...,<commands>}}`
 fn filter_criterion(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    const FORMS: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
     const COMMANDS: &str = "23fa3b84-220a-40e9-8331-e588bed87f7d";
     let properties = object.properties()?;
     let (manager_type, manager_value) = generated_ids(object.element, "Manager")?;
@@ -518,7 +529,10 @@ fn filter_criterion(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
             localized_prop(properties, "Explanation"),
         ],
         Brace::num(2),
-        collection(FORMS, owned_object_uuids(object, "Form", context)?),
+        collection(
+            FILTER_CRITERION_FORM_COLLECTION,
+            owned_object_uuids(object, "Form", context)?
+        ),
         collection(COMMANDS, commands),
     ])
 }
