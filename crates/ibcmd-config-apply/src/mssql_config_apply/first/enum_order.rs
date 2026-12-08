@@ -1,5 +1,7 @@
 //! Locked SQL Server publication of one retained enumeration permutation.
 
+pub(super) mod recovery;
+
 use std::fmt::Write as _;
 
 use anyhow::{Result, ensure};
@@ -13,7 +15,7 @@ use crate::{
 
 pub(super) struct Publication<'a> {
     order: &'a EnumOrderTransition,
-    object_id: i64,
+    pub(super) object_id: i64,
 }
 
 impl<'a> Publication<'a> {
@@ -39,8 +41,17 @@ impl<'a> Publication<'a> {
     }
 
     pub(super) fn append(&self, sql: &mut String) -> Result<()> {
+        self.append_direction(sql, false)
+    }
+
+    fn append_direction(&self, sql: &mut String, reverse: bool) -> Result<()> {
         let (before, after) = self.order.retained_ordinals()?;
-        let table = self.order.before.definition();
+        let (before, after, prior, post) = if reverse {
+            (after, before, &self.order.after, &self.order.before)
+        } else {
+            (before, after, &self.order.before, &self.order.after)
+        };
+        let table = prior.definition();
         let [identity, ordinal] = self.order.before.columns() else {
             anyhow::bail!("Enum order column width differs");
         };
@@ -49,7 +60,7 @@ impl<'a> Publication<'a> {
         let ordinal = quote_ident(&ordinal.name)?;
 
         // The complete row census holds an exclusive table lock through commit.
-        assert_initial_records(sql, table, Some(&self.order.before), 0)?;
+        assert_initial_records(sql, table, Some(prior), 0)?;
         let object = format!("OBJECT_ID(N'dbo.{}',N'U')", table.name);
         writeln!(
             sql,
@@ -72,7 +83,7 @@ impl<'a> Publication<'a> {
                 )?;
             }
         }
-        assert_initial_records(sql, table, Some(&self.order.after), 0)?;
+        assert_initial_records(sql, table, Some(post), 0)?;
         Ok(())
     }
 }
