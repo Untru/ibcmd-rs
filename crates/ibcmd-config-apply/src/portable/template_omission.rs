@@ -1,8 +1,12 @@
 //! One independently measured omission of a retained Catalog text template.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
+    ObjectXml,
     bodies_rows::body_row_suffix,
+    common::Template,
     export::{ExportContext, decode_object, names::owned_groups},
     objects::parts::Compat,
     root::export::configuration_service_facts,
@@ -16,12 +20,11 @@ use ibcmd_restructure::{
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, validate_retained_scalar_template_body,
 };
+use ibcmd_schema::metadata_kind::TEMPLATE_KIND;
 use uuid::Uuid;
 
 use super::check::{Rows, inventory, is_service};
 use crate::snapshot::ConfigurationSnapshot;
-
-const TEMPLATE: &str = "Template";
 
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedTemplateOmission {
@@ -53,7 +56,7 @@ pub(crate) fn candidate_template_body(marker: &[u8]) -> Result<Option<(String, U
         return Ok(None);
     };
     if DeletedEntryKind::from_wire(*flag) != Some(DeletedEntryKind::PhysicalRow)
-        || Some(suffix) != body_row_suffix(TEMPLATE)
+        || Some(suffix) != body_row_suffix(TEMPLATE_KIND)
     {
         return Ok(None);
     }
@@ -98,7 +101,7 @@ pub(crate) fn retained_template_omission(
                 .plain(owner)?
                 .context("missing declared active object")?;
             for group in owned_groups(&parse_row_strict(&row)?) {
-                if group.kind == TEMPLATE {
+                if group.kind == TEMPLATE_KIND {
                     owners.extend(
                         group
                             .members
@@ -127,7 +130,7 @@ pub(crate) fn retained_template_omission(
         BootstrapProfile::Platform85 => ("2.21", Compat(8, 5, 1)),
     };
     let template = decode_object(
-        TEMPLATE,
+        TEMPLATE_KIND,
         &descriptor_row,
         &ExportContext {
             names: Default::default(),
@@ -135,17 +138,26 @@ pub(crate) fn retained_template_omission(
             compat,
         },
     )?;
+    let uuid = template
+        .attr("uuid")
+        .context("missing active Template UUID")?;
+    let name = template
+        .path(&["Properties", "Name"])
+        .context("missing active Template name")?;
+    let template = Template::from_xml(&ObjectXml {
+        element: &template,
+        kind: TEMPLATE_KIND,
+        uuid: uuid.to_owned(),
+        name: name.text.clone(),
+        path: Path::new(""),
+    })?;
     ensure!(
-        template
-            .attr("uuid")
-            .and_then(|id| Uuid::parse_str(id).ok())
-            == Some(descriptor)
-            && template
-                .path(&["Properties", "TemplateType"])
-                .is_some_and(|kind| kind.text == "TextDocument"),
+        Uuid::parse_str(&template.header.uuid)? == descriptor
+            && ScalarTemplateKind::from_native_code(template.template_type)
+                == Some(ScalarTemplateKind::Text),
         "retained Catalog Template is not a bound TextDocument"
     );
-    let suffix = body_row_suffix(TEMPLATE).context("missing stored Template body name")?;
+    let suffix = body_row_suffix(TEMPLATE_KIND).context("missing stored Template body name")?;
     validate_retained_scalar_template_body(
         ScalarTemplateKind::Text,
         suffix,
@@ -163,7 +175,8 @@ pub(crate) fn retained_template_omission(
             && old
                 .names()
                 .chain(stage.names())
-                .all(|name| name != "dynamicallyupdated" && !name.contains("_dynupdate_")),
+                .all(|name| name != service::DYNAMIC_MARKER
+                    && !name.contains(service::DYNAMIC_ALIAS_INFIX)),
         "retained Catalog text template requires an isolated ordinary omission"
     );
     let mut before = old.versions()?;

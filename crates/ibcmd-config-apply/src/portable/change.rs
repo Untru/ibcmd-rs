@@ -275,10 +275,9 @@ pub fn plan_change(
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
     if let Some(omission) = &context.retained_template_omission {
-        ensure!(
-            matches!(now, StoredTimestamp::SqlServer(_)),
-            "retained Template omission uses the SQL Server executor"
-        );
+        let StoredTimestamp::SqlServer(_) = now else {
+            anyhow::bail!("retained Template omission uses the SQL Server executor");
+        };
         omission.require_source(source)?;
         output
             .active

@@ -250,7 +250,7 @@ fn removed_catalog_template_body(
         );
         let bytes = super::read_stage_source(original, &root.join(&file.path))?;
         ensure!(
-            hex_sha256(&bytes) == file.sha256,
+            hex_sha256(&bytes).eq_ignore_ascii_case(&file.sha256),
             "retained template source changed during import"
         );
         MetadataXml::parse(&bytes)
@@ -885,7 +885,15 @@ mod tests {
                 descriptor: template_id
             })
         );
+        let old_manifest = crate::source::scan_sources(&root).unwrap();
         fs::write(&template, template_xml("BinaryData")).unwrap();
+        let changed = removed_catalog_template_body(&root, &old_manifest, &difference, None);
+        assert!(
+            changed
+                .unwrap_err()
+                .to_string()
+                .contains("retained template source changed during import")
+        );
         assert!(detect().is_none());
         fs::write(&template, template_xml("TextDocument")).unwrap();
         fs::write(
