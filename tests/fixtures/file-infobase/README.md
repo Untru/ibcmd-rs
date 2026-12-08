@@ -7,6 +7,7 @@ the `.1CD` files are gzip-compressed (`gzip -9 -n`).
 |------|-----------------|
 | `empty.1CD.gz` | `ibcmd infobase create --db-path=empty --create-database` — an infobase with no configuration (`CONFIG` holds no row). |
 | `ru-empty.1CD.gz` | `ibcmd infobase create --db-path=ru-empty --locale=ru_RU --create-database` (run with `LANG=ru_RU.UTF-8`): the `ru_RU` collation. |
+| `en-empty.1CD.gz` | Clean-room empty File infobase created using 8.5.1.1529 with explicit `--locale=en_US`. Physical root en_US, no active or staged configuration and no user or application records. Uncompressed SHA-256 `2de3bc3e2fd1b899f1b9b27e187de1134686c6d6d07b5bd22106d3cf5a3d5629`. |
 | `de-empty.1CD.gz` | `ibcmd infobase create --db-path=de-empty --locale=de_DE --create-database`: a collation ibcmd-rs does not write. |
 | `tiny-source/` | The XML of `empty` (`ibcmd infobase config export`) with one common module added by hand (`ФайловаяБазаПроверка`, own uuid and text). |
 | `tiny.1CD.gz` | `ibcmd infobase create --db-path=tiny --create-database --import=tiny-source --apply --force`. |

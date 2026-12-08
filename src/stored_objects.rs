@@ -1372,18 +1372,9 @@ impl StoredConfiguration {
             sink: Some(sink.clone()),
         };
         let report = if selected.is_some() {
-            crate::mssql_dump::dump_config_with_selected_validation(
-                &args,
-                hooks,
-                self.main_configuration && matches!(self.source, ConfigSource::Database { .. }),
-            )?
+            crate::mssql_dump::dump_config_with_selected_validation(&args, hooks)?
         } else if let Some(path) = requested_descriptor {
-            crate::mssql_dump::dump_config_with_descriptor_validation(
-                &args,
-                hooks,
-                path,
-                self.main_configuration && matches!(self.source, ConfigSource::Database { .. }),
-            )?
+            crate::mssql_dump::dump_config_with_descriptor_validation(&args, hooks, path)?
         } else {
             dump_config_with(&args, hooks)?
         };
@@ -1863,7 +1854,6 @@ fn export_args(
         postgres: None,
         postgres_snapshot: None,
         model_export: false,
-        legacy_export: false,
         output_dir: PathBuf::from(MEMORY_ROOT),
         overwrite: false,
         include_config_save: false,

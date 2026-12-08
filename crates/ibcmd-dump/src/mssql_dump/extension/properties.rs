@@ -41,6 +41,10 @@ pub(crate) enum Meaning {
 const TYPE_PROPERTY: &str = "b1053250-abe6-11d4-9434-004095e12fc7";
 const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
 
+pub(crate) fn is_type_property(guid: &str) -> bool {
+    guid.eq_ignore_ascii_case(TYPE_PROPERTY)
+}
+
 /// The meaning of property `guid` on an element called `element`
 /// (`Catalog`, `Attribute`, `CommonModule`, ...), if it is known.
 pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {

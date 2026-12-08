@@ -11,22 +11,12 @@ use std::{
 };
 
 use ibcmd_cf::payload::{PayloadEncoding, encode_payload};
-use ibcmd_core::artifact::ProfileId;
-use ibcmd_core::diagnostic::{ObjectPath, PathSegment, PropertyPath};
-use ibcmd_core::identity::{LogicalIdentity, ObjectUuid};
 use ibcmd_core::limits::ResourceLimits;
-use ibcmd_core::model::{
-    CanonicalConfiguration, CanonicalObject, CanonicalObjectParts, MetadataKind,
+use ibcmd_rs::metadata_model::{
+    DescriptorContext, compile_descriptor,
+    index::ConfigIndex,
+    root::{ConfigurationFacts, ConfigurationShape, root_row, section_class_ids, version_row},
 };
-use ibcmd_core::provenance::{CanonicalAnchor, SourceProvenance};
-use ibcmd_core::validate::validate_configuration;
-use ibcmd_rs::compiler::graph::{ObjectStorageRoute, build_bootstrap_graph};
-use ibcmd_rs::compiler::identity::collect_bootstrap_identities;
-use ibcmd_rs::compiler::root::{
-    ConfigurationBodyProperties, compile_configuration_body, compile_root,
-};
-use ibcmd_rs::compiler::version::{SpecialEntryProfile, compile_version};
-use ibcmd_rs::profile_registry::load_bundled_profile_registry;
 use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 use serde_json::Value;
 
@@ -71,45 +61,69 @@ fn packed(name: &str, text: &str) -> Format15Element {
     Format15Element::named(name, Some(payload))
 }
 
-/// Use the production clean-room compiler's complete seven-section root, not
+/// Use the production metadata-model compiler's complete seven-section root, not
 /// a permissive fallback header that cannot own a ConfigDumpInfo inventory.
 fn canonical_configuration_entries(name: &str) -> Vec<Format15Element> {
-    let profile_id = ProfileId::parse("platform-8.3.27.1989").unwrap();
-    let path = ObjectPath::new(vec![PathSegment::name("Configuration").unwrap()]).unwrap();
-    let configuration = CanonicalConfiguration::new(vec![
-        CanonicalObject::new(CanonicalObjectParts::new(
-            LogicalIdentity::new(ObjectUuid::parse(CONFIG).unwrap(), path.clone()),
-            MetadataKind::new("Configuration").unwrap(),
-            SourceProvenance::new(
-                profile_id.clone(),
-                CanonicalAnchor::new(path, PropertyPath::root()),
-            ),
-        ))
-        .unwrap(),
-    ])
-    .unwrap();
-    let validated = validate_configuration(&configuration).unwrap();
-    let identities = collect_bootstrap_identities(&validated).unwrap();
-    let graph = build_bootstrap_graph(
-        &identities,
-        profile_id.clone(),
-        vec![ObjectStorageRoute::new(identities.configuration_uuid(), vec![]).unwrap()],
+    let mut internal = String::new();
+    for (i, class) in section_class_ids().into_iter().enumerate() {
+        internal.push_str(&format!(
+            "<xr:ContainedObject><xr:ClassId>{class}</xr:ClassId><xr:ObjectId>aaaaaaaa-aaaa-4aaa-8aaa-0000000001{:02x}</xr:ObjectId></xr:ContainedObject>",
+            i + 1
+        ));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\
+         <Configuration uuid=\"{CONFIG}\"><InternalInfo>{internal}</InternalInfo><Properties>\
+         <Name>{name}</Name><Synonym/><Comment/><NamePrefix/><ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>\
+         <DefaultRunMode>ManagedApplication</DefaultRunMode><UsePurposes><v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value></UsePurposes>\
+         <ScriptVariant>Russian</ScriptVariant><DefaultRoles/><Vendor/><Version/><UpdateCatalogAddress/><IncludeHelpInContents>false</IncludeHelpInContents>\
+         <UseManagedFormInOrdinaryApplication>false</UseManagedFormInOrdinaryApplication><UseOrdinaryFormInManagedApplication>false</UseOrdinaryFormInManagedApplication>\
+         <AdditionalFullTextSearchDictionaries/><CommonSettingsStorage/><ReportsUserSettingsStorage/><ReportsVariantsStorage/><FormDataSettingsStorage/>\
+         <DynamicListsUserSettingsStorage/><URLExternalDataStorage/><Content/><DefaultReportForm/><DefaultReportVariantForm/><DefaultReportSettingsForm/>\
+         <DefaultReportAppearanceTemplate/><DefaultDynamicListSettingsForm/><DefaultSearchForm/><DefaultDataHistoryChangeHistoryForm/>\
+         <DefaultDataHistoryVersionDataForm/><DefaultDataHistoryVersionDifferencesForm/><DefaultCollaborationSystemUsersChoiceForm/>\
+         <RequiredMobileApplicationPermissions/><StandaloneConfigurationRestrictionRoles/><MobileApplicationURLs/>\
+         <AllowedIncomingShareRequestTypes/><MainClientApplicationWindowMode>Normal</MainClientApplicationWindowMode><DefaultInterface/><DefaultStyle/>\
+         <DefaultLanguage/><BriefInformation/><DetailedInformation/><Copyright/><VendorInformationAddress/><ConfigurationInformationAddress/>\
+         <DataLockControlMode>Managed</DataLockControlMode><ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode><ModalityUseMode>DontUse</ModalityUseMode>\
+         <SynchronousPlatformExtensionAndAddInCallUseMode>DontUse</SynchronousPlatformExtensionAndAddInCallUseMode><InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>\
+         <DatabaseTablespacesUseMode>DontUse</DatabaseTablespacesUseMode><CompatibilityMode>Version8_3_27</CompatibilityMode><DefaultConstantsForm/>\
+         </Properties><ChildObjects/></Configuration></MetaDataObject>"
+    );
+    let context = DescriptorContext {
+        root: PathBuf::from("."),
+        index: ConfigIndex::default(),
+        source: ibcmd_metadata_blob::MetadataSourceContext::new(PathBuf::from(".")),
+        version: "2.20".into(),
+    };
+    let config_plain = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        xml.as_bytes(),
+        &context,
     )
     .unwrap();
-    let profiles = load_bundled_profile_registry().unwrap();
-    let profile = SpecialEntryProfile::from_effective(profiles.get(&profile_id).unwrap()).unwrap();
-    let properties = ConfigurationBodyProperties::minimal(name, profile.compatibility());
+    let facts = ConfigurationFacts {
+        uuid: CONFIG.to_owned(),
+        compatibility: 80327,
+        shape: ConfigurationShape::V68,
+        features: Vec::new(),
+    };
     [
-        compile_root(&graph, &profile).unwrap(),
-        compile_version(&graph, &profile).unwrap(),
-        compile_configuration_body(&identities, &graph, &profile, &properties).unwrap(),
+        ("root", root_row(&facts)),
+        ("version", version_row(&facts).unwrap()),
+        (CONFIG, config_plain),
     ]
     .into_iter()
-    .map(|entry| {
-        Format15Element::named(
-            entry.target().key().as_str(),
-            Some(entry.outcome().compiled_payload().unwrap().bytes().to_vec()),
+    .map(|(entry_name, plain)| {
+        let payload = encode_payload(
+            PayloadEncoding::RawDeflate,
+            &plain,
+            ResourceLimits::default(),
         )
+        .unwrap();
+        Format15Element::named(entry_name, Some(payload))
     })
     .collect()
 }

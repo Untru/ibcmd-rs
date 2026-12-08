@@ -1,5 +1,6 @@
 //! Configuration publication in a closed File base, without platform executables.
 
+mod enum_order;
 mod initial;
 mod repair;
 mod structural;
@@ -161,7 +162,8 @@ pub fn read_change_context_with_build(
         profile,
         work,
     )?
-    .with_structural_build(structural_build);
+    .with_structural_build(structural_build)
+    .with_file_enum_order();
     if crate::portable::has_descriptor_changes(&source.configuration)? {
         Ok(context.with_structural_facts(structural::facts(session, source)?))
     } else if let Some(body) = crate::portable::retained_role_rights(&source.configuration)? {
@@ -281,6 +283,16 @@ pub fn apply_plan(
     } else {
         None
     };
+    let reordered = plan
+        .enum_order()
+        .map(|order| {
+            ensure!(
+                output.published_schema == source.configuration.published_schema,
+                "File Enum order changes the published schema"
+            );
+            enum_order::prepare(&mut session, &source.configuration, order)
+        })
+        .transpose()?;
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -332,6 +344,9 @@ pub fn apply_plan(
             definition: &rewritten.definition,
             rows: &rewritten.rows,
         });
+    }
+    if let Some((table, rows)) = &reordered {
+        mutations.push(Mutation::Rows { table, rows });
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

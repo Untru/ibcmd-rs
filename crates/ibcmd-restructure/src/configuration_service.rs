@@ -456,6 +456,12 @@ pub fn convert_cf_versions_for_database_with_check(
 /// Inflate exactly one complete raw-DEFLATE stream. Truncated streams and
 /// trailing bytes are refused; no arbitrary document-size limit is imposed.
 pub fn inflate_complete_row(bytes: &[u8]) -> Result<Vec<u8>> {
+    inflate_complete_row_bounded(bytes, usize::MAX)
+}
+
+/// Decode a retained row up to the size of its independently planned payload.
+/// The stream must still terminate exactly at the stored compressed extent.
+pub fn inflate_complete_row_bounded(bytes: &[u8], planned_len: usize) -> Result<Vec<u8>> {
     let mut decoder = Decompress::new(false);
     let mut output = Vec::new();
     let mut buffer = [0; 8192];
@@ -468,6 +474,10 @@ pub fn inflate_complete_row(bytes: &[u8]) -> Result<Vec<u8>> {
             .context("configuration service row is not raw DEFLATE")?;
         let produced = usize::try_from(decoder.total_out() - before_out)
             .context("decompressed row length overflow")?;
+        ensure!(
+            produced <= planned_len.saturating_sub(output.len()),
+            "configuration service row exceeds its planned length"
+        );
         output.extend_from_slice(&buffer[..produced]);
         if status == Status::StreamEnd {
             ensure!(
@@ -772,6 +782,11 @@ mod tests {
         let plain = vec![42; 100_000];
         let compressed = deflate(&plain).unwrap();
         assert_eq!(inflate_complete_row(&compressed).unwrap(), plain);
+        assert_eq!(
+            inflate_complete_row_bounded(&compressed, plain.len()).unwrap(),
+            plain
+        );
+        assert!(inflate_complete_row_bounded(&compressed, plain.len() - 1).is_err());
         for length in 0..compressed.len() {
             assert!(
                 inflate_complete_row(&compressed[..length]).is_err(),
@@ -781,6 +796,7 @@ mod tests {
         let mut trailing = compressed;
         trailing.push(42);
         assert!(inflate_complete_row(&trailing).is_err());
+        assert!(inflate_complete_row_bounded(&trailing, plain.len()).is_err());
         assert!(inflate_complete_row(&[42]).is_err());
     }
 }

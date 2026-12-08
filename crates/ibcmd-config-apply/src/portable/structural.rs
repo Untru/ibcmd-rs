@@ -286,7 +286,7 @@ pub(super) fn decide(
     Ok(plan)
 }
 
-fn replace(
+pub(super) fn replace(
     rows: &mut Vec<StoredRow>,
     name: &str,
     bytes: &[u8],

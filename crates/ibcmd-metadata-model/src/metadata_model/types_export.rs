@@ -272,15 +272,15 @@ pub(crate) fn type_children(pattern: &Brace, names: &NameIndex) -> Result<Vec<El
             }
             "#" => {
                 let type_id = atom(item(fields, 1)?)?;
-                let name = match builtin_type_qname(type_id) {
-                    Some(name) => name.to_string(),
-                    None => match names.type_name(type_id) {
-                        Some(name) => format!("cfg:{name}"),
-                        None => {
-                            unnamed.push(leaf("v8:TypeId", type_id));
-                            continue;
-                        }
-                    },
+                let name = if let Some(override_qname) = names.type_override(type_id) {
+                    override_qname.to_string()
+                } else if let Some(name) = builtin_type_qname(type_id) {
+                    name.to_string()
+                } else if let Some(name) = names.type_name(type_id) {
+                    format!("cfg:{name}")
+                } else {
+                    unnamed.push(leaf("v8:TypeId", type_id));
+                    continue;
                 };
                 if is_type_set(&name) {
                     sets.push(leaf("v8:TypeSet", name));
@@ -312,28 +312,39 @@ pub(crate) fn type_element(qname: &str, pattern: &Brace, names: &NameIndex) -> R
 /// `{0,<ref type id>,<value uuid>}` -> `Catalog.X.EmptyRef`,
 /// `Enum.E.EnumValue.V`, `Catalog.X.<predefined item>`, or the stored pair
 /// when the type or the value is named by nothing.
-pub(crate) fn design_time_ref_text(type_id: &str, value: &str, names: &NameIndex) -> String {
+pub(crate) fn design_time_ref_text(
+    type_id: &str,
+    value: &str,
+    names: &NameIndex,
+) -> Result<String> {
     if is_nil(type_id) && is_nil(value) {
-        return String::new();
+        return Ok(String::new());
     }
-    if let Some(type_name) = names.type_name(type_id)
-        && let Some((prefix, object)) = type_name.split_once('.')
-        && let Some(family) = ref_family(prefix)
-    {
-        let owner = format!("{family}.{object}");
+    let owner = names
+        .type_name(type_id)
+        .and_then(|type_name| {
+            let (prefix, object) = type_name.split_once('.')?;
+            let family = ref_family(prefix)?;
+            Some(format!("{family}.{object}"))
+        })
+        .or_else(|| names.base_design_time_owner(type_id).map(str::to_owned));
+    if let Some(owner) = owner {
         if is_nil(value) {
-            return format!("{owner}.EmptyRef");
+            return Ok(format!("{owner}.EmptyRef"));
         }
         if let Some(full) = names.name(value)
             && full.starts_with(&format!("{owner}.EnumValue."))
         {
-            return full.to_string();
+            return Ok(full.to_string());
         }
         if let Some(item) = names.predefined(value) {
-            return format!("{owner}.{item}");
+            return Ok(format!("{owner}.{item}"));
+        }
+        if let Some(base_enum) = names.resolve_base_enum_value(type_id, &owner, value)? {
+            return Ok(base_enum);
         }
     }
-    format!("{type_id}.{value}")
+    Ok(format!("{type_id}.{value}"))
 }
 
 /// `yyyymmddhhmmss` -> `yyyy-mm-ddThh:mm:ss`.
@@ -372,7 +383,7 @@ pub(crate) fn value_element(qname: &str, node: &Brace, names: &NameIndex) -> Res
                     let pair = list(payload)?;
                     typed(
                         "xr:DesignTimeRef",
-                        design_time_ref_text(atom(item(pair, 1)?)?, atom(item(pair, 2)?)?, names),
+                        design_time_ref_text(atom(item(pair, 1)?)?, atom(item(pair, 2)?)?, names)?,
                     )
                 }
                 METADATA_OBJECT_REF_TYPE => {
