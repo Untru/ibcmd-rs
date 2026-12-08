@@ -61,10 +61,15 @@ the same executable hashes and generated fixture recipe.
 For #882 this adds a positive SQL transport and public-command control
 on both measured profiles, exact output order, exclusion of a common
 attribute marked `DontUse`, refusal of a prepared generation and stable
-metadata fingerprints. A preserved, genuinely settled SQL infobase with
-the same physical separation and matching declarations is still needed
-for that acceptance criterion. This evidence does not settle exact
-native stdout comparison.
+metadata fingerprints. The active store is a complete logical snapshot
+for the reader: root, version, versions, the Configuration descriptor,
+one Language, three CommonAttributes and four SessionParameters. The
+public reader validated the versions inventory and selected typed
+descriptors using its normal protected backend path. Only placement of
+these generated metadata rows into the fresh SQL active store was
+synthetic. This is a settled logical configuration for the read
+contract. Physical separation and service history belong to #910.
+Exact native stdout was not measured.
 
 For #910 the four actual apply attempts are negative controls. Each
 produced the explicit typed refusal and preserved configuration metadata
