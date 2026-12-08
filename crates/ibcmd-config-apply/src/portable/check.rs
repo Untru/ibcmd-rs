@@ -75,7 +75,7 @@ impl<'a> Rows<'a> {
         })
     }
 
-    fn same_bytes(&self, other: &Self, name: &str) -> bool {
+    pub(super) fn same_bytes(&self, other: &Self, name: &str) -> bool {
         let key = name.to_lowercase();
         match (self.rows.get(&key), other.rows.get(&key)) {
             (Some(left), Some(right)) => left
@@ -89,7 +89,7 @@ impl<'a> Rows<'a> {
 
     /// Structural metadata does not change physical attribute flags on an
     /// unrelated or already retained row. Timestamps are stage-owned.
-    fn same_attributes(&self, other: &Self, name: &str) -> bool {
+    pub(super) fn same_attributes(&self, other: &Self, name: &str) -> bool {
         let key = name.to_lowercase();
         let (Some(old), Some(new)) = (self.rows.get(&key), other.rows.get(&key)) else {
             return false;
@@ -129,7 +129,7 @@ impl<'a> Rows<'a> {
             .collect()
     }
 
-    fn versions(&self) -> Result<ConfigurationVersions> {
+    pub(super) fn versions(&self) -> Result<ConfigurationVersions> {
         parse_native_database_versions_plain(
             &self
                 .plain(service::VERSIONS)?
