@@ -201,7 +201,7 @@ impl EdsPublication {
         })?;
         ensure!(
             projection.field.is_some(),
-            "File EDS Field stage has no measured retained Field append"
+            "File EDS Field stage has no measured retained Field change"
         );
         let owner_name = format!("{}{owner}_{}", eds::FILE_OWNER_PREFIX, Uuid::nil());
         Ok(Some(Self {

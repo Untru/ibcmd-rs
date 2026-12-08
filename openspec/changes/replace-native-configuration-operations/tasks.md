@@ -284,6 +284,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   allocation, records, recovery and refusal on a disposable database.
   [Design](design-mssql-retained-catalog-1529.md).
   [Evidence](evidence/mssql-retained-catalog-1529.md).
+- [x] 7aw (#817). Reverse one retained last nullable String field in an
+  existing external-source Table on File 8.3.27.2214 and 8.5.1.1529.
+  Prove isolated descriptor and cache restoration, prior-image backup,
+  unchanged physical storage and settled repeat, and refusal on drift.
+  [Design](design-existing-eds-field-projection.md#inverse-of-one-retained-tail-field),
+  [evidence](evidence/retained-eds-file-inverse-7aw.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
