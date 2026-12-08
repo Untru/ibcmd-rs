@@ -293,3 +293,346 @@ fn populated_ordinary_enum_repair_preserves_stage_and_recreates_exact_donor_rows
         assert_eq!(fs::read(backup_file(&base)).unwrap(), backup);
     }
 }
+
+fn empty_eds_stage(profile: BootstrapProfile, clock: Timestamp) -> Vec<ConfigRow> {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use ibcmd_restructure_engine::restructure::names::deflate;
+    use std::{path::PathBuf, sync::Arc};
+
+    let (coordinate, dialect) = match profile {
+        BootstrapProfile::Platform83 => ("8.3.27.2342", "2.20"),
+        BootstrapProfile::Platform85 => ("8.5.1.1150", "2.21"),
+    };
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{coordinate}/externaldatasources/native"
+    ));
+    let files = [
+        "Configuration.xml",
+        "Languages/Русский.xml",
+        "ExternalDataSources/CovTemplate.xml",
+    ]
+    .map(|relative| {
+        let path = source.join(relative);
+        let bytes = Arc::new(fs::read(&path).unwrap());
+        (path, bytes)
+    });
+    let facts = root::configuration_facts(&files[0].1).unwrap();
+    let context = DescriptorContext::with_files(&source, dialect, &files).unwrap();
+    let stored = |file_name: String, text: &[u8]| {
+        let binary = deflate(text).unwrap();
+        ConfigRow {
+            file_name,
+            part_no: 0,
+            creation: clock,
+            modified: clock,
+            attributes: 0,
+            data_size: binary.len() as u64,
+            binary,
+        }
+    };
+    let mut rows = vec![
+        stored("root".into(), &root::root_row(&facts)),
+        stored("version".into(), &root::version_row(&facts).unwrap()),
+    ];
+    for entry in context.index.objects.values() {
+        let (_, bytes) = files.iter().find(|(path, _)| *path == entry.path).unwrap();
+        let descriptor = compile_descriptor(&entry.kind, &entry.path, bytes, &context).unwrap();
+        rows.push(stored(entry.uuid.clone(), &descriptor));
+    }
+    let names = rows
+        .iter()
+        .map(|row| row.file_name.clone())
+        .collect::<Vec<_>>();
+    rows.push(stored(
+        "versions".into(),
+        &root::versions_row(&names, || Uuid::new_v4().to_string()),
+    ));
+    rows
+}
+
+#[test]
+fn first_file_empty_eds_repair_keeps_prospective_registry_then_resumes() {
+    use ibcmd_restructure::schema::external_data_source_layout as eds;
+
+    let scratch = TestScratch::adopt(
+        std::env::temp_dir().join(format!("ibcmd-file-empty-eds-repair-{}", Uuid::new_v4())),
+    );
+    fs::create_dir(scratch.as_ref()).unwrap();
+    for (profile, directory) in [
+        (BootstrapProfile::Platform83, "27"),
+        (BootstrapProfile::Platform85, "85"),
+    ] {
+        let dir = scratch.join(directory);
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("prepared.1CD");
+        let donor = dir.join("donor.1CD");
+        let mut seed = flate2::read::GzDecoder::new(
+            &include_bytes!("../../../../../tests/fixtures/file-infobase/ru-empty.1CD.gz")[..],
+        );
+        std::io::copy(&mut seed, &mut fs::File::create(&file).unwrap()).unwrap();
+        let stage = empty_eds_stage(profile, Timestamp::new(2026, 12, 8, 12, 0, 0).unwrap());
+        open_for_write(&file)
+            .unwrap()
+            .mutate(&[Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &stage,
+            }])
+            .unwrap();
+        let mut session = open_for_write(&file).unwrap();
+        let prepared = file::read_physical(&mut session).unwrap().configuration;
+        let generation = prepared.validate().unwrap().staged.unwrap().generation;
+        let stage = session.config_rows("CONFIGSAVE").unwrap();
+        let mut pending_files = session.config_rows("FILES").unwrap();
+        let old_params = session.config_rows("PARAMS").unwrap();
+        let old_schema = session.rows("DBSCHEMA").unwrap();
+        let idle = session.rows("SCHEMASTORAGE").unwrap();
+        drop(session);
+
+        fs::copy(&file, &donor).unwrap();
+        super::super::apply(&donor, Some(profile)).unwrap();
+        let mut donor_session = open_for_write(&donor).unwrap();
+        let applied = file::read_physical(&mut donor_session)
+            .unwrap()
+            .configuration;
+        let schema = DbSchema::parse_strict(&applied.published_schema).unwrap();
+        let eds_table = schema.position(eds::PARAMETERS_TABLE_KIND).unwrap();
+        let pending = DbSchema::from_tables(vec![schema.tables()[eds_table].clone()]);
+        let relation = physical_tables(&pending.view(0).unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let actual = donor_session
+            .tables()
+            .find(|table| table.name.eq_ignore_ascii_case(&relation.name))
+            .unwrap()
+            .clone();
+        assert!(donor_session.rows(&actual.name).unwrap().is_empty());
+        let definition = TableDefinition {
+            name: format!(
+                "{}{}",
+                actual.name.to_uppercase(),
+                storage::NEW_GENERATION_SUFFIX
+            ),
+            fields: actual.fields,
+            indexes: actual.indexes,
+        };
+        let mut final_registry = Vec::new();
+        for mut row in donor_session.config_rows("FILES").unwrap() {
+            if row.file_name == MOBILE_VERSIONS {
+                row.file_name.push_str(PROSPECTIVE_SERVICE_SUFFIX);
+            } else if row.file_name == EDS_FILE_OWNER_VECTOR {
+                final_registry.push((row.file_name.clone(), row.binary.clone()));
+            } else if row.file_name.starts_with(EDS_FILE_OWNER_PREFIX) {
+                final_registry.push((row.file_name.clone(), row.binary.clone()));
+                let owner = row
+                    .file_name
+                    .strip_suffix(&format!("_{}", Uuid::nil()))
+                    .unwrap();
+                row.file_name = format!("{owner}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}");
+            } else {
+                continue;
+            }
+            pending_files.push(row);
+        }
+        assert_eq!(final_registry.len(), 2);
+        drop(donor_session);
+
+        let clones = stage
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                row.file_name.push_str(
+                    ibcmd_restructure::service_cache::configuration_rows::STAGE_NEW_SUFFIX,
+                );
+                row
+            })
+            .collect::<Vec<_>>();
+        let session = open_for_write(&file).unwrap();
+        let table = session.table("SCHEMASTORAGE").unwrap();
+        let field = |name| {
+            table
+                .fields
+                .iter()
+                .position(|field| field.name == name)
+                .unwrap()
+        };
+        let mut interrupted = idle.clone();
+        interrupted[0][field("STATUS")] = Cell::Number(storage::STATUS_CREATED.to_string());
+        interrupted[0][field("NEWGENCREATED")] = Cell::Binary(pending.to_text());
+        session
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: &clones,
+                },
+                Mutation::Config {
+                    table: "FILES",
+                    rows: &pending_files,
+                },
+                Mutation::Rows {
+                    table: "SCHEMASTORAGE",
+                    rows: &interrupted,
+                },
+                Mutation::Define {
+                    definition: &definition,
+                    rows: &[],
+                },
+            ])
+            .unwrap();
+        let owner_index = pending_files
+            .iter()
+            .position(|row| row.file_name.starts_with(EDS_FILE_OWNER_PREFIX))
+            .unwrap();
+        let vector_index = pending_files
+            .iter()
+            .position(|row| row.file_name == EDS_FILE_OWNER_VECTOR)
+            .unwrap();
+        let mut wrong_payload = pending_files.clone();
+        wrong_payload[owner_index].binary.push(0);
+        wrong_payload[owner_index].data_size += 1;
+        let mut wrong_vector = pending_files.clone();
+        *wrong_vector[vector_index].binary.last_mut().unwrap() ^= 1;
+        let mut wrong_generation = pending_files.clone();
+        let (owner, _) = wrong_generation[owner_index]
+            .file_name
+            .rsplit_once('_')
+            .unwrap();
+        wrong_generation[owner_index].file_name =
+            format!("{owner}_{}{PROSPECTIVE_SERVICE_SUFFIX}", Uuid::new_v4());
+        let mut foreign_owner = pending_files.clone();
+        foreign_owner[owner_index].file_name = format!(
+            "{EDS_FILE_OWNER_PREFIX}{}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}",
+            Uuid::new_v4()
+        );
+        let mut extra_owner = pending_files.clone();
+        extra_owner.push(foreign_owner[owner_index].clone());
+        let mut missing_vector = pending_files.clone();
+        missing_vector.remove(vector_index);
+        let mut wrong_clock = pending_files.clone();
+        wrong_clock[owner_index].creation = Timestamp::new(2000, 1, 1, 0, 0, 0).unwrap();
+        let mut alias = pending_files.clone();
+        alias[vector_index].file_name = EDS_FILE_OWNER_VECTOR.to_ascii_lowercase();
+        let require_refusal = |reason: &str| {
+            let before = fs::read(&file).unwrap();
+            let backup = fs::read(backup_file(&file)).unwrap();
+            let error = repair(&file, Some(profile)).unwrap_err();
+            assert!(
+                error.to_string().contains(reason),
+                "wrong refusal for {profile:?}: {error:#}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), before);
+            assert_eq!(fs::read(backup_file(&file)).unwrap(), backup);
+        };
+        for (rows, reason) in [
+            (&wrong_payload, "registry bytes differ"),
+            (&wrong_vector, "registry bytes differ"),
+            (&wrong_generation, "staged generation differs"),
+            (&foreign_owner, "planned owner census"),
+            (&extra_owner, "planned owner census"),
+            (&missing_vector, "planned owner census"),
+            (&wrong_clock, "external-source Files header"),
+            (&alias, "unrepresented pending Files service name"),
+        ] {
+            open_for_write(&file)
+                .unwrap()
+                .mutate(&[Mutation::Config {
+                    table: "FILES",
+                    rows,
+                }])
+                .unwrap();
+            require_refusal(reason);
+        }
+        open_for_write(&file)
+            .unwrap()
+            .mutate(&[Mutation::Config {
+                table: "FILES",
+                rows: &pending_files,
+            }])
+            .unwrap();
+        mutate_rows(
+            &file,
+            &definition.name,
+            &[vec![
+                Cell::Binary(vec![1; 16]),
+                Cell::Binary(vec![2; 16]),
+                Cell::Null,
+            ]],
+        );
+        require_refusal("not the proved empty initial definition");
+        mutate_rows(&file, &definition.name, &[]);
+        let before = fs::read(&file).unwrap();
+        let repaired = repair(&file, Some(profile)).unwrap();
+        assert_eq!(repaired.rolled_back_tables, 1);
+        assert_eq!(fs::read(backup_file(&file)).unwrap(), before);
+        let mut session = open_for_write(&file).unwrap();
+        assert_eq!(session.rows("SCHEMASTORAGE").unwrap(), idle);
+        assert_eq!(session.rows("DBSCHEMA").unwrap(), old_schema);
+        assert_eq!(session.config_rows("CONFIG").unwrap(), clones);
+        assert_eq!(session.config_rows("CONFIGSAVE").unwrap(), stage);
+        assert_eq!(session.config_rows("FILES").unwrap(), pending_files);
+        assert_eq!(session.config_rows("PARAMS").unwrap(), old_params);
+        assert!(session.table(&definition.name).is_none());
+        drop(session);
+        let idle_bytes = fs::read(&file).unwrap();
+        assert!(repair(&file, Some(profile)).unwrap().nothing_to_repair);
+        assert_eq!(fs::read(&file).unwrap(), idle_bytes);
+
+        open_for_write(&file)
+            .unwrap()
+            .mutate(&[Mutation::Config {
+                table: "FILES",
+                rows: &wrong_vector,
+            }])
+            .unwrap();
+        let before = fs::read(&file).unwrap();
+        let backup = fs::read(backup_file(&file)).unwrap();
+        let error = super::super::apply(&file, Some(profile)).unwrap_err();
+        assert!(
+            error.to_string().contains("registry bytes differ"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read(backup_file(&file)).unwrap(), backup);
+        open_for_write(&file)
+            .unwrap()
+            .mutate(&[Mutation::Config {
+                table: "FILES",
+                rows: &pending_files,
+            }])
+            .unwrap();
+
+        super::super::apply(&file, Some(profile)).unwrap();
+        let mut session = open_for_write(&file).unwrap();
+        let current = file::read_physical(&mut session).unwrap().configuration;
+        assert_eq!(current.published_schema, applied.published_schema);
+        assert!(current.staged.is_empty());
+        let actual_registry = session
+            .config_rows("FILES")
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                row.file_name.starts_with(EDS_FILE_OWNER_PREFIX)
+                    || row.file_name == EDS_FILE_OWNER_VECTOR
+            })
+            .map(|row| (row.file_name, row.binary))
+            .collect::<Vec<_>>();
+        assert_eq!(actual_registry, final_registry);
+        let name = session
+            .tables()
+            .find(|table| table.name.eq_ignore_ascii_case(&relation.name))
+            .unwrap()
+            .name
+            .clone();
+        assert!(session.rows(&name).unwrap().is_empty());
+        assert_eq!(session.verify_table_indexes(&name).unwrap(), 0);
+        drop(session);
+        let settled = fs::read(&file).unwrap();
+        assert!(
+            super::super::apply(&file, Some(profile))
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert!(repair(&file, Some(profile)).unwrap().nothing_to_repair);
+        assert_eq!(fs::read(&file).unwrap(), settled);
+    }
+}
