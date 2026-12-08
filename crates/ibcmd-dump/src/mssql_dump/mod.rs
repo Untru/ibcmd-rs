@@ -4891,13 +4891,17 @@ fn dump_table_rows_with_options_mode(
                 template_refs: &template_refs,
             };
             let complete = plan.names_from_rows_alone(metadata_texts);
-            Some(model_export::ModelExport::build(
+            match model_export::ModelExport::build(
                 plan,
                 &rows,
                 metadata_texts,
                 &predefined_rows,
                 (!complete).then_some(&legacy),
-            )?)
+            ) {
+                Ok(built) => Some(built),
+                Err(_) if continue_on_row_error => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         }
@@ -4980,6 +4984,7 @@ fn dump_table_rows_with_options_mode(
     let mut source_asset_rows = 0;
     let mut source_asset_completeness = SourceAssetCompletenessReport::default();
     let mut metadata_extraction_diagnostics = BTreeMap::new();
+    let mut model_fallbacks = BTreeMap::new();
     let mut failed_rows = Vec::new();
     for (row, dumped) in rows.iter().zip(dumped_rows) {
         let dumped = match dumped {
@@ -5002,7 +5007,21 @@ fn dump_table_rows_with_options_mode(
         if let Some(diagnostic) = dumped.metadata_xml_diagnostic {
             metadata_extraction_diagnostics.insert(row.file_name.clone(), diagnostic);
         }
+        if let Some(reason) = dumped.model_fallback {
+            model_fallbacks.insert(row.file_name.clone(), reason);
+        }
         manifests.push(dumped.manifest);
+    }
+    if !model_fallbacks.is_empty() {
+        let failures = model_fallbacks
+            .into_iter()
+            .map(|(name, reason)| format!("{name}: {reason}"))
+            .collect::<Vec<_>>();
+        bail!(
+            "metadata model refused {} descriptor rows:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
     if let Some(extension) = extension::active() {
         for (file_name, diagnostic) in &metadata_extraction_diagnostics {

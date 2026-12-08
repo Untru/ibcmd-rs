@@ -1591,10 +1591,6 @@ pub fn read_base_descriptor_sources(
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
     let type_leaves =
         super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
-    let raw_by_name: BTreeMap<&str, &super::ConfigRow> = rows
-        .iter()
-        .map(|row| (row.file_name.as_str(), row))
-        .collect();
     let model = if super::model_export::requested(true, false) {
         let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
         if plan.has_root() {
@@ -1628,13 +1624,7 @@ pub fn read_base_descriptor_sources(
     for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
         let modelled = model
             .as_ref()
-            .and_then(|exporter| {
-                let stored = raw_by_name
-                    .get(row.file_name.as_str())?
-                    .binary_bytes()
-                    .ok()?;
-                exporter.export_row(row, &stored)
-            })
+            .and_then(|exporter| exporter.export_text_row(row))
             .transpose()?;
         let source = match modelled {
             Some(extracted) => extracted,

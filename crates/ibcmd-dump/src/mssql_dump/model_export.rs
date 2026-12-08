@@ -661,6 +661,28 @@ impl ModelExport {
         })())
     }
 
+    /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
+    /// model (preserving supported legacy form upgrades such as rev 12 -> 13).
+    pub(super) fn export_text_row(
+        &self,
+        row: &MetadataTextRow,
+    ) -> Option<Result<ExtractedMetadataSourceXml>> {
+        let kind = self.plan.kind_of(&row.file_name)?;
+        if !has_decoder(kind) {
+            return None;
+        }
+        let relative_path = self.relative_path(&row.file_name, kind)?;
+        Some((|| {
+            let tree = parse_row(row.text.as_bytes())?;
+            let object = decode_object(kind, &tree, &self.context)?;
+            let xml = write_document(&object, &self.context.version);
+            Ok(ExtractedMetadataSourceXml {
+                relative_path,
+                xml: xml.into_bytes(),
+            })
+        })())
+    }
+
     /// `Configuration.xml`, `Catalogs/X.xml`, `Catalogs/X/Forms/F.xml`,
     /// `Subsystems/A/Subsystems/B.xml`: the folders follow the full name.
     fn relative_path(&self, file_name: &str, kind: &str) -> Option<PathBuf> {
