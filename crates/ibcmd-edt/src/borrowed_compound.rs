@@ -365,6 +365,7 @@ impl Compound {
         root: &Path,
         directory: &str,
         version: FormatVersion,
+        base_source: Option<&Path>,
     ) -> Result<(), EdtError> {
         let path = root.join(directory).join(format!("{}.xml", self.name));
         let bytes = fs::read(&path).map_err(EdtError::source)?;
@@ -420,6 +421,11 @@ impl Compound {
         let written = serialize(&document.with_root(replace_child(root_node, object)))?;
         fs::write(path, written).map_err(EdtError::source)?;
         let owner = root.join(directory).join(&self.name);
+        if self.kind == "InformationRegister"
+            && let Some(base_source) = base_source
+        {
+            crate::borrowed_list_paths::write(base_source, &owner, &self.name, self.base)?;
+        }
         self.predefined.write_designer(&owner)?;
         self.forms.write_designer(&owner, version)
     }

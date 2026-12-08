@@ -90,6 +90,257 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
     }
 }
 
+#[test]
+fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField">
+    <name>Period</name>
+    <extInfo x:type="f:InputFieldExtInfo">
+      <choiceList><value>0</value></choiceList>
+      <choiceList><presentation><key>en</key><value>Any</value></presentation><value>1</value></choiceList>
+      <editFormat><key>en</key><value>DE=01/01/0001</value></editFormat>
+    </extInfo>
+  </items>
+  <attributes><name>Rows</name>
+    <columns><name>Note</name><title><key>en</key><value>Note</value></title></columns>
+  </attributes>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dict = DictionaryProject::read_snapshot(Path::new("dictionary"), &std::collections::BTreeMap::from([(
+        "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+        b"Item.Period.ChoiceList.1.Presentation=Oricare\nItem.Period.EditFormat=DE=00/00/0000\nAttribute.Rows.Note.Title=Nota\n".to_vec(),
+    )]), "Main").unwrap();
+    let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains("<choiceList><value>0</value></choiceList>"));
+    for (pair, value) in [
+        ("presentation", "Oricare"),
+        ("editFormat", "DE=00/00/0000"),
+        ("title", "Nota"),
+    ] {
+        assert!(
+            output.contains(&format!(
+                "<{pair}><key>ro</key><value>{value}</value></{pair}>"
+            )),
+            "{output}"
+        );
+    }
+    assert_eq!(result.changed.len(), 1);
+}
+
+#[test]
+fn edt_captions_fill_missing_and_empty_translations_from_source() {
+    let role_path = "src/Roles/ManageReasons/ManageReasons.mdo";
+    let form_path = "src/CommonForms/Details/Form.form";
+    let role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ManageReasons</name>
+  <synonym><key>en</key><value>Manage reasons</value></synonym>
+</mdclass:Role>"#;
+    let catalog_path = "src/Catalogs/Orders/Orders.mdo";
+    let catalog = r#"<Catalog><name>Orders</name>
+  <synonym><key>en</key><value>Orders</value></synonym>
+  <synonym><key>ro</key><value>Old translation</value></synonym>
+  <synonym><key>de</key><value>Bestellungen</value></synonym>
+  <codeLength>11</codeLength>
+  <forms><name>Details</name><objectBelonging>Adopted</objectBelonging>
+    <synonym><key>en</key><value>Details</value></synonym>
+    <toolTip><key>en</key><value/></toolTip>
+  </forms>
+</Catalog>"#;
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([
+            (
+                "src/Catalogs/Orders/Orders_ro.lstr".to_owned(),
+                b"Synonym=\nForm.Details.Synonym=Detalii\n".to_vec(),
+            ),
+            (
+                "src/Catalogs/Orders/Orders_en.lstr".to_owned(),
+                b"Synonym=Purchase orders\n".to_vec(),
+            ),
+        ]),
+        "Main",
+    )
+    .unwrap();
+    let options = PreviewOptions {
+        target_languages: &["ro", "ru"],
+        ..options(Edt)
+    };
+    let config = CONFIG_EDT.replace(
+        "</Configuration>",
+        "<languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>",
+    );
+    for fill in [false, true] {
+        let prefs = format!(
+            "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource={fill}\n"
+        );
+        let tree = SourceTree::new(vec![
+            entry(".settings/com.e1c.langtool.v8.dt.prefs", &prefs),
+            entry("src/Configuration/Configuration.mdo", &config),
+            entry(role_path, role),
+            entry(form_path, FORM_EDT),
+            entry(catalog_path, catalog),
+        ])
+        .unwrap();
+        let translated =
+            apply_xml_translations(&tree, None, std::slice::from_ref(&dictionary), &options)
+                .unwrap();
+        let content = |path| {
+            let file = translated
+                .tree
+                .entries()
+                .iter()
+                .find(|file| file.path().as_str() == path)
+                .unwrap();
+            std::str::from_utf8(file.bytes()).unwrap()
+        };
+        let role_output = content(role_path);
+        let catalog_output = content(catalog_path);
+        let form_output = content(form_path);
+        for lang in ["ro", "ru"] {
+            assert_eq!(
+                form_output.contains(&format!(
+                    "<toolTip><key>{lang}</key><value>Hint</value></toolTip>"
+                )),
+                fill
+            );
+            assert_eq!(
+                role_output.contains(&format!("<key>{lang}</key><value>Manage reasons</value>")),
+                fill
+            );
+            let edit = translated
+                .inventory
+                .entries
+                .iter()
+                .find(|edit| {
+                    edit.location.source_path == role_path
+                        && edit.target_language.as_deref() == Some(lang)
+                })
+                .unwrap();
+            assert_eq!(
+                edit.status,
+                if fill {
+                    PreviewStatus::Translated
+                } else {
+                    PreviewStatus::Missing
+                }
+            );
+        }
+        assert!(catalog_output.contains("<key>ro</key><value>Detalii</value>"));
+        assert!(catalog_output.contains("<key>de</key><value>Bestellungen</value>"));
+        assert!(catalog_output.contains("<codeLength>11</codeLength>"));
+        assert!(catalog_output.contains("<toolTip><key>en</key><value/></toolTip>"));
+        assert!(!catalog_output.contains("<toolTip><key>ro"));
+        assert!(!catalog_output.contains("<toolTip><key>ru"));
+        if fill {
+            assert!(catalog_output.contains("<key>ro</key><value>Orders</value>"));
+            assert!(catalog_output.contains("<key>ru</key><value>Orders</value>"));
+            assert!(!catalog_output.contains("Old translation"));
+        } else {
+            assert!(catalog_output.contains("<key>ro</key><value>Old translation</value>"));
+            assert!(!catalog_output.contains("<key>ru</key>"));
+        }
+    }
+}
+
+#[test]
+fn edt_captions_remove_stale_targets_without_source_text() {
+    let role_path = "src/Roles/ManageReasons/ManageReasons.mdo";
+    let role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ManageReasons</name>
+  <synonym><key>ro</key><value>Stale role</value></synonym>
+</mdclass:Role>"#;
+    let form_path = "src/CommonForms/Details/Form.form";
+    let form = r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField">
+    <name>Memo</name>
+    <title><key>en</key><value/></title>
+    <title><key>ro</key><value>Stale title</value></title>
+    <toolTip><key>ro</key><value>Old tooltip</value></toolTip>
+    <toolTip><key>de</key><value>Hinweis</value></toolTip>
+  </items>
+  <items x:type="f:FormField"><name>Automatic</name><toolTip/></items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(role_path, role),
+        entry(form_path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            b"Item.Memo.Title=\nItem.Memo.ToolTip=Updated tooltip\nItem.Automatic.ToolTip=Do not add\n"
+                .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let common_only = PreviewOptions {
+        storages: &[Storage::Common],
+        ..options(Edt)
+    };
+    let retained =
+        apply_xml_translations(&tree, None, std::slice::from_ref(&dictionary), &common_only)
+            .unwrap();
+    assert!(retained.changed.is_empty());
+    assert!(retained.inventory.entries.iter().any(|edit| {
+        edit.location.source_path == role_path
+            && edit.previous.as_deref() == Some("Stale role")
+            && edit.status == PreviewStatus::MissingSource
+    }));
+
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let content = |path| {
+        std::str::from_utf8(
+            result
+                .tree
+                .entries()
+                .iter()
+                .find(|file| file.path().as_str() == path)
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap()
+    };
+    let role = content(role_path);
+    assert!(!role.contains("<synonym"));
+    let form = content(form_path);
+    assert!(!form.contains("<title><key>ro</key>"));
+    assert!(form.contains("<title><key>en</key><value/></title>"));
+    assert!(form.contains("<toolTip><key>ro</key><value>Updated tooltip</value></toolTip>"));
+    assert!(form.contains("<toolTip><key>de</key><value>Hinweis</value></toolTip>"));
+    assert!(form.contains("<name>Automatic</name><toolTip/>"));
+    let cleared = result
+        .inventory
+        .entries
+        .iter()
+        .filter(|entry| entry.status == PreviewStatus::Cleared)
+        .map(|entry| entry.location.key.as_deref().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        cleared,
+        ["Item.Memo.Title", "Synonym"]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
 fn module_with_pair(
     format: TranslationSourceFormat,
     replacement: &str,
