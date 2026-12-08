@@ -1317,14 +1317,16 @@ fn optional_file_role_rights_refuses_unbound_deletion_and_missing_census() {
 
     let (scratch, _, mut stage) = staged_role_rights(false);
     stage_role_rights_removal(&mut stage);
-    let mut session = open_for_write(&scratch.0).unwrap();
-    session.replace("CONFIGSAVE", &stage).unwrap();
-    session
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    open_for_write(&scratch.0)
+        .unwrap()
         .mutate(&[Mutation::Drop {
             table: "V8USERSMATKEYS",
         }])
         .unwrap();
-    drop(session);
     refusal_preserves_file(&scratch, "v8usersmatkeys", || {
         file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
     });
