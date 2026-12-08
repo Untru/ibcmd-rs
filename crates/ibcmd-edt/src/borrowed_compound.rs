@@ -421,7 +421,10 @@ impl Compound {
             )?;
         }
         self.predefined.write_designer(&owner)?;
-        self.forms.write_designer(&owner, version)
+        let base_forms =
+            base_source.map(|base| base.join(directory).join(&self.name).join("Forms"));
+        self.forms
+            .write_designer(&owner, version, base_forms.as_deref())
     }
 }
 

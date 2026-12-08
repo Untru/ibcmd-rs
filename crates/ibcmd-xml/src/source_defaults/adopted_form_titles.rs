@@ -1,4 +1,4 @@
-//! Projects a verified main-form title onto a stale detached BaseForm control.
+//! Projects verified main-form translations onto detached BaseForm controls.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,10 +8,18 @@ use super::{attr, elements, scalar};
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const LOCALIZED_NS: &str = "http://v8.1c.ru/8.1/data/core";
+const LOCALIZED_PROPERTIES: &[&str] = &[
+    "Title",
+    "ToolTip",
+    "InputHint",
+    "WarningOnEdit",
+    "FooterText",
+    "Format",
+    "EditFormat",
+];
 
 /// The caller has resolved the main form by the exact adopted metadata UUID.
-/// Its translated title can refresh a stale or untranslated snapshot or
-/// supply a missing title when the active control agrees with the main form.
+/// Only matching controls can inherit localized properties from that form.
 pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
     let expected = XmlReader::from_slice(expected).ok()?;
     let inherited = XmlReader::from_slice(inherited).ok()?;
@@ -26,11 +34,9 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
     let own_controls = controls(own)?;
     let base_controls = controls(base)?;
     let main_controls = controls(main)?;
-    let mut titles = BTreeMap::new();
+    let mut updates = BTreeMap::new();
     for saved in &base_controls {
-        if !matches!(saved.node.name().raw(), "Button" | "InputField")
-            || matching_control(&base_controls, saved).is_none()
-        {
+        if matching_control(&base_controls, saved).is_none() {
             continue;
         }
         let Some(live) = matching_control(&own_controls, saved) else {
@@ -39,63 +45,118 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         let Some(parent) = matching_control(&main_controls, saved) else {
             continue;
         };
-        if let Some(title) = inherited_title(saved.node, live.node, parent.node) {
-            titles.insert(saved.node as *const XmlElement, (title, live.node));
+        let properties: Vec<_> = LOCALIZED_PROPERTIES
+            .iter()
+            .filter_map(|name| inherited_property(saved.node, live.node, parent.node, name))
+            .collect();
+        if !properties.is_empty() {
+            updates.insert(saved.node as *const XmlElement, (properties, live.node));
         }
     }
-    if titles.is_empty() {
+    if updates.is_empty() {
         return None;
     }
     let root = rewrite(own, &|node, children| {
-        if let Some((title, live)) = titles.get(&(node as *const XmlElement)) {
-            write_title(children, title, live);
+        if let Some((properties, live)) = updates.get(&(node as *const XmlElement)) {
+            for property in properties {
+                write_property(children, property, live);
+            }
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
 }
 
-fn inherited_title<'a>(
+fn inherited_property(
     saved: &XmlElement,
     live: &XmlElement,
-    main: &'a XmlElement,
-) -> Option<&'a XmlElement> {
-    let main_title = field(main, "Title")??;
-    let main_variants = localized_variants(main_title)?;
-    let live_variants = localized_variants(field(live, "Title")??)?;
-    let &(locale, current_title) = main_variants.first()?;
-    if current_title.trim().is_empty() || live_variants.first() != main_variants.first() {
+    main: &XmlElement,
+    name: &str,
+) -> Option<XmlElement> {
+    let main_property = field(main, name)??;
+    let main_variants = localized_variants(main_property)?;
+    let source = main_variants.first()?;
+    if source.text.trim().is_empty() {
         return None;
     }
-    match field(saved, "Title")? {
-        Some(saved_title) => {
-            let saved_variants = localized_variants(saved_title)?;
-            let &(saved_locale, saved_value) = saved_variants.first()?;
-            let stale = saved_value != current_title;
-            let fallback = saved_variants.iter().all(|(_, text)| *text == saved_value);
-            // A translation of an older title is stale together with that
-            // title. A current title can have its own explicit translations.
-            if saved_value.trim().is_empty()
-                || saved_locale != locale
-                || !(stale || fallback)
-                || (saved_variants.len() == main_variants.len()
-                    && saved_variants
-                        .iter()
-                        .all(|value| main_variants.contains(value)))
-            {
-                return None;
-            }
-            Some(main_title)
-        }
-        None => Some(main_title),
+    let can_refresh_title = || {
+        name == "Title"
+            && matches!(saved.name().raw(), "Button" | "InputField")
+            && field(live, "Title")
+                .flatten()
+                .and_then(localized_variants)
+                .is_some_and(|variants| shares_first_translation(&variants, source))
+    };
+    let Some(saved_property) = field(saved, name)? else {
+        return can_refresh_title().then(|| main_property.clone());
+    };
+    let saved_variants = localized_variants(saved_property)?;
+    let first_saved = saved_variants.first()?;
+    let stale_title = first_saved.language == source.language
+        && !first_saved.text.trim().is_empty()
+        && first_saved.text != source.text;
+    if shares_first_translation(&saved_variants, source) || (stale_title && can_refresh_title()) {
+        merge_translations(saved_property, &saved_variants, &main_variants)
+    } else {
+        None
     }
 }
 
-fn localized_variants(title: &XmlElement) -> Option<Vec<(&str, &str)>> {
-    if !is_plain_container(title) {
+struct LocalizedVariant<'a> {
+    language: &'a str,
+    text: &'a str,
+    element: &'a XmlElement,
+}
+
+fn shares_first_translation(
+    variants: &[LocalizedVariant<'_>],
+    source: &LocalizedVariant<'_>,
+) -> bool {
+    variants
+        .first()
+        .is_some_and(|variant| variant.language == source.language && variant.text == source.text)
+}
+
+fn merge_translations(
+    saved: &XmlElement,
+    saved_variants: &[LocalizedVariant<'_>],
+    main_variants: &[LocalizedVariant<'_>],
+) -> Option<XmlElement> {
+    let mut children = saved.children().to_vec();
+    let mut changed = false;
+    let items = children
+        .iter_mut()
+        .filter(|node| matches!(node, XmlNode::Element(_)));
+    for (saved_item, saved_variant) in items.zip(saved_variants) {
+        if let Some(main_variant) = main_variants
+            .iter()
+            .find(|main| main.language == saved_variant.language && !main.text.trim().is_empty())
+            && main_variant.text != saved_variant.text
+        {
+            *saved_item = XmlNode::Element(main_variant.element.clone());
+            changed = true;
+        }
+    }
+    for main_variant in main_variants
+        .iter()
+        .filter(|main| !main.text.trim().is_empty())
+    {
+        if !saved_variants
+            .iter()
+            .any(|old| old.language == main_variant.language)
+        {
+            children.push(XmlNode::Element(main_variant.element.clone()));
+            changed = true;
+        }
+    }
+    changed.then(|| saved.with_children(children))
+}
+
+fn localized_variants(property: &XmlElement) -> Option<Vec<LocalizedVariant<'_>>> {
+    if !is_plain_container(property) {
         return None;
     }
     let mut languages = BTreeSet::new();
-    elements(title)
+    elements(property)
         .map(|item| {
             if item.name().raw() != "v8:item"
                 || !is_plain_container(item)
@@ -103,10 +164,19 @@ fn localized_variants(title: &XmlElement) -> Option<Vec<(&str, &str)>> {
             {
                 return None;
             }
-            let lang =
+            let language =
                 scalar(item, "v8:lang").filter(|lang| !lang.is_empty() && lang.trim() == *lang)?;
-            let text = scalar(item, "v8:content")?;
-            languages.insert(lang).then_some((lang, text))
+            let content = elements(item).find(|child| child.name().raw() == "v8:content")?;
+            let text = if content.attributes().is_empty() && content.children().is_empty() {
+                ""
+            } else {
+                scalar(item, "v8:content")?
+            };
+            languages.insert(language).then_some(LocalizedVariant {
+                language,
+                text,
+                element: item,
+            })
         })
         .collect()
 }
@@ -138,15 +208,16 @@ fn has_localized_prefix(root: &XmlElement) -> bool {
     true
 }
 
-fn write_title(children: &mut Vec<XmlNode>, title: &XmlElement, live: &XmlElement) {
+fn write_property(children: &mut Vec<XmlNode>, property: &XmlElement, live: &XmlElement) {
     let has_tag = |node: &XmlNode, name: &str| matches!(node, XmlNode::Element(element) if element.name().raw() == name);
-    if let Some(existing) = children.iter_mut().find(|node| has_tag(node, "Title")) {
-        *existing = XmlNode::Element(title.clone());
+    let name = property.name().raw();
+    if let Some(existing) = children.iter_mut().find(|node| has_tag(node, name)) {
+        *existing = XmlNode::Element(property.clone());
         return;
     }
     // The active counterpart supplies the position, not the localized text.
     let offset = elements(live)
-        .skip_while(|element| element.name().raw() != "Title")
+        .skip_while(|element| element.name().raw() != name)
         .skip(1)
         .find_map(|following| {
             children
@@ -154,7 +225,7 @@ fn write_title(children: &mut Vec<XmlNode>, title: &XmlElement, live: &XmlElemen
                 .position(|node| has_tag(node, following.name().raw()))
         })
         .unwrap_or(children.len());
-    children.insert(offset, XmlNode::Element(title.clone()));
+    children.insert(offset, XmlNode::Element(property.clone()));
 }
 
 #[cfg(test)]
@@ -163,14 +234,18 @@ mod tests {
     use crate::equal_ignoring_source_formatting;
 
     fn title(values: &[(&str, &str)]) -> String {
-        let mut title = "<Title>".to_owned();
+        localized("Title", values)
+    }
+
+    fn localized(name: &str, values: &[(&str, &str)]) -> String {
+        let mut property = format!("<{name}>");
         for (lang, text) in values {
-            title.push_str(&format!(
+            property.push_str(&format!(
                 "<v8:item><v8:lang>{lang}</v8:lang><v8:content>{text}</v8:content></v8:item>"
             ));
         }
-        title.push_str("</Title>");
-        title
+        property.push_str(&format!("</{name}>"));
+        property
     }
 
     fn layout(tag: &str, title: &str) -> String {
@@ -211,13 +286,70 @@ mod tests {
             assert!(project(&completed, main.as_bytes()).is_none());
         }
         for snapshot_title in [
-            title(&[("de", "Rechnung"), ("ro", "Document")]),
             title(&[("de", "Dokument"), ("de", "Dokument")]),
             title(&[("ro", "Dokument")]),
         ] {
             let own = form(&active, Some(&layout("InputField", &snapshot_title)));
             assert!(project(own.as_bytes(), main.as_bytes()).is_none());
         }
+    }
+
+    #[test]
+    fn matching_snapshot_source_inherits_only_available_main_translations() {
+        let active_values = [("de", "Rechnung"), ("ro", "Text din extensie")];
+        let main_values = [
+            ("de", "Rechnung"),
+            ("ro", "Factură"),
+            ("ru", ""),
+            ("it", "Fattura"),
+        ];
+        let saved_values = [
+            ("de", "Rechnung"),
+            ("ro", "Document"),
+            ("ru", "Счёт"),
+            ("pl", "Dokument"),
+        ];
+        let expected_values = [
+            ("de", "Rechnung"),
+            ("ro", "Factură"),
+            ("ru", "Счёт"),
+            ("pl", "Dokument"),
+            ("it", "Fattura"),
+        ];
+        let properties = [
+            "Title",
+            "ToolTip",
+            "InputHint",
+            "WarningOnEdit",
+            "FooterText",
+            "Format",
+            "EditFormat",
+        ];
+        let fields = |values: &[(&str, &str)]| {
+            properties
+                .iter()
+                .map(|name| localized(name, values))
+                .collect::<String>()
+        };
+        let active = layout("InputField", &fields(&active_values));
+        let main = form(&layout("InputField", &fields(&main_values)), None);
+        let saved = fields(&saved_values) + "<DataPath>Object.Snapshot</DataPath>";
+        let own = form(&active, Some(&layout("InputField", &saved)));
+        let completed = project(own.as_bytes(), main.as_bytes()).unwrap();
+        let expected = fields(&expected_values) + "<DataPath>Object.Snapshot</DataPath>";
+        let expected = form(&active, Some(&layout("InputField", &expected)));
+        assert!(equal_ignoring_source_formatting(
+            &completed,
+            expected.as_bytes()
+        ));
+        assert!(project(&completed, main.as_bytes()).is_none());
+
+        let saved = localized("ToolTip", &[("de", "Eigener Inhalt"), ("ro", "Document")]);
+        let mismatched = form(
+            &layout("InputField", &localized("ToolTip", &active_values)),
+            Some(&layout("InputField", &saved)),
+        );
+        assert!(project(mismatched.as_bytes(), main.as_bytes()).is_none());
     }
 
     #[test]

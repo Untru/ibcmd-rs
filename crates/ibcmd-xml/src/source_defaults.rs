@@ -3,7 +3,9 @@
 use crate::source_comparison::documents_equal;
 use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
+mod adopted_form_button_pictures;
 mod adopted_form_commands;
+pub use adopted_form_button_pictures::project_inherited_button_pngs;
 mod adopted_form_data_paths;
 mod adopted_form_row_pictures;
 mod adopted_form_titles;
