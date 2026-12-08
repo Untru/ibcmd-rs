@@ -22,6 +22,8 @@ tests/fixtures/file-infobase/tiny-xml/** -text whitespace=cr-at-eol
 tests/fixtures/file-infobase/tiny-source/** -text whitespace=cr-at-eol
 tests/fixtures/file-infobase/empty-xml-8.3.27/** -text whitespace=cr-at-eol
 tests/fixtures/file-infobase/empty-xml-8.5.1/** -text whitespace=cr-at-eol
+# Native 8.1-compatibility XML oracles use CRLF on every checkout.
+tests/fixtures/file-infobase/compat81-mixed-case-xml/**/*.xml text eol=crlf
 crates/ibcmd-dump/src/mssql_dump/empty_configuration/** -text whitespace=cr-at-eol
 tests/fixtures/file-infobase/default-button-xml/** -text whitespace=cr-at-eol
 tests/fixtures/file-infobase/default-button-source/** -text whitespace=cr-at-eol

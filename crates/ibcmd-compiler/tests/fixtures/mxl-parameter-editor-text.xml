@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+    <columns><size>1</size></columns>
+    <rowsItem>
+        <index>0</index>
+        <row><c><c>
+            <f>1</f>
+            <tl><v8:item><v8:lang>en</v8:lang><v8:content>.........</v8:content></v8:item></tl>
+            <parameter>ExampleParameter</parameter>
+        </c></c></row>
+    </rowsItem>
+    <templateMode>true</templateMode>
+    <defaultFormatIndex>1</defaultFormatIndex>
+    <height>1</height>
+    <vgRows>1</vgRows>
+    <format><fillType>Parameter</fillType></format>
+</document>

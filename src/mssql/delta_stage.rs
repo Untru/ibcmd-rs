@@ -24,7 +24,8 @@
 //! * the rows an online update the target has pending publishes under another name
 //!   (`BASE_ROW_ALIASES`): the apply replaces them with the plain rows, so they are staged
 //!   from the published ones as before;
-//! * the descriptors the override compiles (`override_stage`) and the objects it builds.
+//! * the objects the override builds (`override_stage`). Its replacement descriptors are
+//!   compiled only when the target's export differs at the descriptor's XML file.
 //!
 //! When a file that differs belongs to no object the stage prepares, nothing is left out
 //! (the reason is in the report) and the stage stages everything, as it did.
@@ -38,7 +39,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use super::override_stage::Plan;
-use super::stage_guard::{Difference, FileDifference, compare_tree_with_target};
+use super::stage_guard::{Difference, FileDifference, TargetComparison, compare_tree_with_target};
 use super::{PreparedCommonModuleObjectStage, PreparedMetadataObjectStage};
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::module_blob::{hex_sha256, inflate_raw};
@@ -214,18 +215,22 @@ pub(super) fn plan(
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
     }
-    let root = args.source_root.as_path();
+    plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)
+}
+
+fn plan_for_comparison(
+    root: &Path,
+    xmls: &[&Path],
+    overrides: &mut Plan,
+    aliases: &BTreeMap<String, String>,
+    comparison: TargetComparison,
+) -> Result<Outcome> {
     let mut units = xmls
         .iter()
         .map(|xml| relative(root, xml))
         .collect::<HashSet<_>>();
-    let forced_units = overrides
-        .changed
-        .iter()
-        .map(|(_, file)| lower(file))
-        .collect::<HashSet<_>>();
     units.extend(overrides.added.iter().map(|file| lower(file)));
-    units.extend(forced_units.iter().cloned());
+    units.extend(overrides.changed.iter().map(|(_, file)| lower(file)));
 
     let mut differing = comparison
         .differences
@@ -290,12 +295,23 @@ pub(super) fn plan(
         })?
     };
 
+    let differing_set = differing.iter().cloned().collect::<HashSet<_>>();
+    // The descriptor-only comparison can report differences that disappear in
+    // the full export, which resolves cross-object references in context.
+    // Keep the stored descriptor bytes whenever that export reproduces its XML.
+    overrides
+        .changed
+        .retain(|(_, file)| differing_set.contains(&lower(file)));
+    let forced_units = overrides
+        .changed
+        .iter()
+        .map(|(_, file)| lower(file))
+        .collect();
     let forced_ids = overrides
         .changed
         .iter()
         .map(|(id, _)| id.to_lowercase())
         .collect();
-    let differing_set = differing.iter().cloned().collect();
     Ok(Outcome::Active(Box::new(Delta {
         stats: DeltaStats {
             compared: comparison.compared,
@@ -652,6 +668,42 @@ mod tests {
 
     fn delta(differing: &[&str], forced: &[&str], aliased: &[&str]) -> Delta {
         Delta::for_test(differing, forced, aliased)
+    }
+
+    #[test]
+    fn delta_only_compiles_descriptors_the_target_did_not_reproduce() {
+        let root = Path::new("tree");
+        let edited = root.join("Catalogs/Edited.xml");
+        let unchanged = root.join("Reports/Unchanged.xml");
+        let mut overrides = Plan::default();
+        overrides.changed = vec![
+            ("edited".into(), "Catalogs/Edited.xml".into()),
+            ("unchanged".into(), "Reports/Unchanged.xml".into()),
+        ];
+        let comparison = TargetComparison {
+            differences: vec![FileDifference {
+                path: "Catalogs/Edited.xml".into(),
+                difference: Difference::Changed { leaves: vec![] },
+            }],
+            compared: 2,
+            identical: 1,
+            seconds: 0.0,
+        };
+        let Outcome::Active(delta) = plan_for_comparison(
+            root,
+            &[&edited, &unchanged],
+            &mut overrides,
+            &BTreeMap::new(),
+            comparison,
+        )
+        .unwrap() else {
+            panic!("the edited file is owned by a staged object");
+        };
+
+        assert!(delta.prepares(root, &edited));
+        assert!(!delta.prepares(root, &unchanged));
+        assert_eq!(overrides.changed.len(), 1);
+        assert_eq!(overrides.changed[0].0, "edited");
     }
 
     #[test]

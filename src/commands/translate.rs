@@ -15,10 +15,10 @@ use ibcmd_edt::{
 };
 use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, InterfacePart, InterfaceSelection, Inventory,
-    KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, Outcome, PreviewEntry,
-    PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
-    apply_xml_translations, preview_interface, resolve, translate_model_trees, translate_nstr,
-    validate_interface_languages,
+    KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
+    PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
+    apply_edt_languages, apply_xml_translations, is_edt_language_manifest, preview_interface,
+    resolve, translate_model_trees, translate_nstr, validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -162,9 +162,18 @@ pub struct TranslateArgs {
     /// Target platform when building the translated artifact.
     #[arg(long, requires = "build", value_parser = crate::platform::parse_flag)]
     pub platform: Option<PlatformSpec>,
+    /// Read-only Designer XML of the main configuration for adopted CFE references.
+    #[arg(long, requires = "build")]
+    pub build_base_source: Option<PathBuf>,
+    /// Read-only Designer XML of this extension for generated register type IDs.
+    #[arg(long, requires = "build")]
+    pub build_extension_source: Option<PathBuf>,
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
+    /// Reproduce Language Tool's interface placeholder mismatches and report their provenance.
+    #[arg(long, conflicts_with = "strict")]
+    pub language_tool_placeholders: bool,
     /// Write the stable JSON report to stdout, including when translation fails.
     #[arg(long)]
     pub json: bool,
@@ -302,13 +311,29 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
             report.published = published;
             report.ok = true;
         }
-        Err(error) => report.errors.push(format!("{error:#}")),
+        Err(error) => match error.downcast_ref::<super::cf::CfCommandError>() {
+            Some(build) if !build.report().errors().is_empty() => {
+                report
+                    .errors
+                    .extend(build.report().errors().iter().map(|issue| {
+                        match issue.element.as_deref() {
+                            Some(element) => format!("{element}: {}", issue.message),
+                            None => issue.message.clone(),
+                        }
+                    }));
+            }
+            _ => report.errors.push(format!("{error:#}")),
+        },
     }
     report
 }
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
     let input = args.resolve_input()?;
+    ensure!(
+        !args.language_tool_placeholders || input.mode == TranslationMode::Interface,
+        "--language-tool-placeholders requires interface translation"
+    );
     report.mode = Some(input.mode);
     let requested_destination = args.output.as_ref().or(args.build.as_ref());
     let publication = requested_destination
@@ -389,18 +414,42 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             KeyCase::Exact
         },
         scopes: &scopes,
+        placeholder_policy: if args.language_tool_placeholders {
+            NstrPlaceholderPolicy::LanguageTool
+        } else {
+            NstrPlaceholderPolicy::Validate
+        },
     };
     let translated = match input.mode {
         TranslationMode::Interface => {
-            let inventory = preview_interface(&tree, &projects, &options, &input.selection)
+            let (source, base) = if input.source_format == SourceFormat::Edt {
+                let source =
+                    apply_edt_languages(&tree, &projects, &owner).map_err(anyhow::Error::msg)?;
+                let base = base
+                    .as_ref()
+                    .zip(base_owner.as_deref())
+                    .map(|(tree, owner)| apply_edt_languages(tree, &projects, owner))
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?;
+                (source, base)
+            } else {
+                (Cow::Borrowed(&tree), base.as_ref().map(Cow::Borrowed))
+            };
+            let inventory = preview_interface(&source, &projects, &options, &input.selection)
                 .map_err(anyhow::Error::msg)?;
             check_inventory(args, report, inventory, None)?;
-            validate_interface_languages(&tree, base.as_ref(), &options)
+            validate_interface_languages(&source, base.as_deref(), &options)
                 .map_err(anyhow::Error::msg)?;
             if args.dry_run {
                 return Ok(None);
             }
-            translate_interface(&tree, base.as_ref(), &projects, &options, &input.selection)?
+            translate_interface(
+                &source,
+                base.as_deref(),
+                &projects,
+                &options,
+                &input.selection,
+            )?
         }
         TranslationMode::Model => {
             let translated = translate_model(
@@ -436,6 +485,26 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     );
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
+    let translated = if input.source_format == SourceFormat::Edt
+        && input.mode == TranslationMode::Interface
+        && translated
+            .entries()
+            .iter()
+            .any(|file| is_edt_language_manifest(file.path().as_str()))
+    {
+        // The compiler consumes the registered Language objects. The copied
+        // .tlx resources are inputs to the translation step only.
+        SourceTree::new(
+            translated
+                .entries()
+                .iter()
+                .filter(|file| !is_edt_language_manifest(file.path().as_str()))
+                .cloned()
+                .collect(),
+        )?
+    } else {
+        translated
+    };
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
     let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
@@ -454,8 +523,8 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             output: destination,
             platform: Some(platform),
             source_version: profile.xml,
-            base_source: None,
-            extension_source: None,
+            base_source: args.build_base_source.clone(),
+            extension_source: args.build_extension_source.clone(),
             target_profile: String::new(),
             profile_dir: None,
             revision: CfRevision::Format16,
@@ -823,6 +892,7 @@ fn translate_interface(
                 target_languages: &nstr,
                 storages: options.storages,
                 key_case: options.key_case,
+                placeholder_policy: options.placeholder_policy,
             },
         )
         .with_context(|| format!("module {}", entry.path()))?;

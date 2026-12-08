@@ -2,3 +2,7 @@
 # The verification loop for people and coding agents: `cargo xtask check`,
 # `cargo xtask ci`, `cargo xtask affected`. See CONTRIBUTING.md.
 xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --"
+
+[env]
+# Native Config bytes require the zlib bundled by the locked libz-sys crate.
+ZLIB_NO_VCPKG = { value = "1", force = true }

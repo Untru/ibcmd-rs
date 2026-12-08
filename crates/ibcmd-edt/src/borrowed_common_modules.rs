@@ -142,7 +142,12 @@ impl AdoptedModule {
         }
         let flags = flags.ok_or_else(|| EdtError::new("EDT CommonModule has no adoption flags"))?;
         let controls = common_module_fields(root, flags)?;
-        if child(root, "synonym")?.is_some() && !controls.synonym {
+        // EDT stores a synonym element for each language.
+        let has_synonym = root
+            .children()
+            .iter()
+            .any(|node| matches!(node, XmlNode::Element(field) if field.name().raw() == "synonym"));
+        if has_synonym && !controls.synonym {
             return Err(EdtError::new(
                 "EDT CommonModule synonym disagrees with the Extended synonym flag",
             ));

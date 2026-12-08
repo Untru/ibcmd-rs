@@ -22,6 +22,12 @@ mod types;
 
 pub(crate) type ProjectedForms = BTreeMap<PathBuf, Arc<Vec<u8>>>;
 
+#[derive(Default)]
+pub(crate) struct PreparedForms {
+    pub layouts: ProjectedForms,
+    pub failures: Vec<(PathBuf, anyhow::Error)>,
+}
+
 fn property<'a>(element: &'a Element, name: &'static str) -> Result<Option<&'a str>> {
     let mut values = element.children_named(name);
     let value = values.next();
@@ -69,35 +75,42 @@ pub(crate) fn prepare(
     descriptors: &[(PathBuf, Arc<Vec<u8>>)],
     base: &ResolvedIndexes,
     version: &str,
-) -> Result<ProjectedForms> {
-    let mut projected = ProjectedForms::new();
+) -> PreparedForms {
+    let mut prepared = PreparedForms::default();
     let Some(main_root) = base.main_source_root.as_deref() else {
-        return Ok(projected);
+        return prepared;
     };
     for (path, bytes) in descriptors {
         let is_form = path
             .components()
             .any(|part| matches!(part.as_os_str().to_str(), Some("Forms" | "CommonForms")));
-        if !is_form || !requires_projection(path)? {
+        if !is_form {
             continue;
         }
-        let Some(base_uuid) = adopted_form_base_uuid(bytes)? else {
-            continue;
-        };
-        let Some(source) = base.form_sources.get(&base_uuid) else {
-            continue;
-        };
-        let body = project_body(path, bytes, source, main_root, &base_uuid, version, base)
-            .with_context(|| {
-                format!("cannot project the inherited layout of {}", path.display())
-            })?;
-        let target = path.with_extension("").join("Ext/Form.xml");
-        ensure!(
-            projected.insert(target, Arc::new(body)).is_none(),
-            "ambiguous derived form path"
-        );
+        let result = (|| {
+            if !requires_projection(path)? {
+                return Ok(());
+            }
+            let Some(base_uuid) = adopted_form_base_uuid(bytes)? else {
+                return Ok(());
+            };
+            let Some(source) = base.form_sources.get(&base_uuid) else {
+                return Ok(());
+            };
+            let body = project_body(path, bytes, source, main_root, &base_uuid, version, base)?;
+            let target = path.with_extension("").join("Ext/Form.xml");
+            let std::collections::btree_map::Entry::Vacant(entry) = prepared.layouts.entry(target)
+            else {
+                anyhow::bail!("ambiguous derived form path");
+            };
+            entry.insert(Arc::new(body));
+            Ok(())
+        })();
+        if let Err(error) = result {
+            prepared.failures.push((path.clone(), error));
+        }
     }
-    Ok(projected)
+    prepared
 }
 
 fn verify_body_owner(descriptor: &[u8], base_uuid: &str, version: &str) -> Result<()> {
@@ -134,6 +147,46 @@ fn refuse_companion_assets(body_dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_module_only_forms_are_checked_independently() {
+        let root = crate::test_scratch::TestScratch::new("cfe-inherited-form-diagnostics");
+        let base = ResolvedIndexes {
+            main_source_root: Some(root.to_path_buf()),
+            ..Default::default()
+        };
+        let descriptor = Arc::new(
+            br#"<MetaDataObject version="2.20">
+                <CommonForm uuid="a1000000-0000-4000-8000-000000000001">
+                    <Properties>
+                        <ObjectBelonging>Adopted</ObjectBelonging>
+                        <ExtendedConfigurationObject>invalid-uuid</ExtendedConfigurationObject>
+                    </Properties>
+                </CommonForm>
+            </MetaDataObject>"#
+                .to_vec(),
+        );
+        let forms = ["First", "Second"].map(|name| {
+            let base = root.join("CommonForms").join(name);
+            let body = base.join("Ext/Form");
+            fs::create_dir_all(&body).unwrap();
+            fs::write(body.join("Module.bsl"), "// module-only adopted form").unwrap();
+            (base.with_extension("xml"), descriptor.clone())
+        });
+
+        let prepared = prepare(&forms, &base, "2.20");
+        assert!(prepared.layouts.is_empty());
+        assert_eq!(prepared.failures.len(), 2);
+        for ((path, error), (expected, _)) in prepared.failures.iter().zip(&forms) {
+            assert_eq!(path, expected);
+            assert!(format!("{error:#}").contains("invalid main form UUID"));
+        }
+    }
 }
 
 fn project_body(

@@ -368,6 +368,29 @@ def audit_sbom_document(bom: dict) -> None:
         {"expression": "GPL-2.0-only WITH Classpath-exception-2.0"}
     ]:
         raise SystemExit("release SBOM must identify the number formatter and its actual license")
+    # The native compressor has its own license, distinct from libz-sys.
+    wrappers = [component for component in bom.get("components", [])
+                if component.get("name") == "libz-sys"]
+    wrapper_ref = "pkg:cargo/libz-sys@1.1.20"
+    if len(wrappers) != 1 or any(wrappers[0].get(key) != expected for key, expected in {
+        "type": "library", "version": "1.1.20", "bom-ref": wrapper_ref, "purl": wrapper_ref,
+        "licenses": [{"expression": "MIT OR Apache-2.0"}],
+    }.items()):
+        raise SystemExit("release SBOM must identify the locked libz-sys wrapper")
+    native = [component for component in bom.get("components", [])
+              if component.get("name") == "zlib"]
+    native_ref = "pkg:generic/zlib@1.3.1"
+    if len(native) != 1 or any(native[0].get(key) != expected for key, expected in {
+        "type": "library", "version": "1.3.1", "bom-ref": native_ref, "purl": native_ref,
+        "licenses": [{"expression": "Zlib"}],
+    }.items()):
+        raise SystemExit("release SBOM must identify the bundled zlib 1.3.1 and its actual license")
+    wrapper_edges = [item for item in bom.get("dependencies", []) if item.get("ref") == wrapper_ref]
+    native_edges = [item for item in bom.get("dependencies", []) if item.get("ref") == native_ref]
+    wrapper_dependencies = wrapper_edges[0].get("dependsOn") if len(wrapper_edges) == 1 else None
+    if (not isinstance(wrapper_dependencies, list) or wrapper_dependencies.count(native_ref) != 1
+            or native_edges != [{"ref": native_ref, "dependsOn": []}]):
+        raise SystemExit("release SBOM is missing the exact bundled zlib dependency edge")
 
 
 def audit_archive(archive_path: pathlib.Path, binary: pathlib.Path, sbom: dict | None,
@@ -394,6 +417,7 @@ def audit_archive(archive_path: pathlib.Path, binary: pathlib.Path, sbom: dict |
                         for name in formatter_sources)
         expected.update(f"{root}/third-party/morph1c/{name}"
                         for name in ("LICENSE-APACHE", "NOTICE.md"))
+        expected.add(f"{root}/third-party/zlib/LICENSE")
         if any(name.endswith("/ibcmd-rs.exe") for name in names):
             expected.remove(f"{root}/ibcmd-rs")
             expected.add(f"{root}/ibcmd-rs.exe")
@@ -420,6 +444,10 @@ def audit_archive(archive_path: pathlib.Path, binary: pathlib.Path, sbom: dict |
             text = source.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
             if archive.read(f"{root}/third-party/morph1c/{name}") != text.encode("utf-8"):
                 raise SystemExit(f"release morph1c license/notice differs: {name}")
+        zlib_license = (source_root / "crates/ibcmd-native-deflate/ZLIB-LICENSE").read_text(encoding="utf-8")
+        zlib_license = zlib_license.replace("\r\n", "\n").replace("\r", "\n")
+        if archive.read(f"{root}/third-party/zlib/LICENSE") != zlib_license.encode("utf-8"):
+            raise SystemExit("release zlib license differs from the pinned source notice")
         binary_members = [
             name for name in names if name.endswith("/ibcmd-rs") or name.endswith("/ibcmd-rs.exe")
         ]

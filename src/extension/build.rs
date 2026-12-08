@@ -13,13 +13,49 @@ use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
 };
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use super::adopted_type_witness::{self, DescriptorOverrides};
 use super::inherited_form_body::ProjectedForms;
 
 pub(crate) mod source_equivalence;
+
+#[derive(Debug)]
+pub(crate) struct BuildIssue {
+    pub code: &'static str,
+    pub element: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct BuildFailures {
+    pub issues: Vec<BuildIssue>,
+    retained_export: Option<PathBuf>,
+}
+
+impl BuildFailures {
+    pub fn summary(&self) -> String {
+        let mut message = format!("extension build found {} errors", self.issues.len());
+        if let Some(path) = &self.retained_export {
+            message.push_str(&format!("; round-trip XML retained at {}", path.display()));
+        }
+        message
+    }
+}
+
+impl fmt::Display for BuildFailures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary())?;
+        for issue in &self.issues {
+            write!(f, "\n{}: {}", issue.element, issue.message)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BuildFailures {}
 
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
@@ -54,42 +90,78 @@ pub(crate) fn patch_with_context_in(
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
-    let overrides = extension_source
+    let prepared = extension_source
         .map(|witness| adopted_type_witness::prepare(root, witness, version))
         .transpose()?
         .unwrap_or_default();
-    let stage = crate::mssql::empty_stage::prepare_empty_stage_with_base(
+    let overrides = prepared.overrides;
+    let mut issues = prepared
+        .failures
+        .iter()
+        .map(|(path, error)| BuildIssue {
+            code: "extension_reference_invalid",
+            element: path.clone(),
+            message: error.clone(),
+        })
+        .collect::<Vec<_>>();
+    let stage = match crate::mssql::empty_stage::prepare_empty_stage_with_base(
         root,
         Some(version.as_str()),
         base.as_ref(),
         Some(&overrides),
-    )?;
+    ) {
+        Ok(stage) => stage,
+        Err(error) if issues.is_empty() => return Err(error),
+        Err(error) => {
+            issues.push(BuildIssue {
+                code: "extension_compile_context_invalid",
+                element: "Configuration.xml".into(),
+                message: format!("{error:#}"),
+            });
+            return Err(BuildFailures {
+                issues,
+                retained_export: None,
+            }
+            .into());
+        }
+    };
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
     }
-    let failures = stage
-        .failures()
-        .map(|f| format!("{} {}: {}", f.source, f.family, f.error))
-        .collect::<Vec<_>>();
-    if !failures.is_empty() {
-        bail!(
-            "{} extension rows cannot be compiled {}:\n{}",
-            failures.len(),
-            if base.is_some() {
-                "with the supplied main-configuration reference context"
-            } else {
-                "without a base"
-            },
-            failures.join("\n")
-        );
-    }
+    issues.extend(stage.failures().filter_map(|failure| {
+        // A rejected witness already explains a descriptor's missing types.
+        if prepared.failures.contains_key(&failure.source)
+            && failure.family == "descriptor"
+            && failure.error.contains("has no generated type ")
+        {
+            return None;
+        }
+        Some(BuildIssue {
+            code: "extension_row_compile_failed",
+            element: failure.source.clone(),
+            message: format!("{}: {}", failure.family, failure.error),
+        })
+    }));
     let mut entries = BTreeMap::<String, Vec<u8>>::new();
     for row in stage.rows().filter(|row| row.family != "service") {
-        if let Some(old) = entries.insert(row.file_name.clone(), row.blob.clone()) {
-            if old != row.blob {
-                bail!("conflicting compiled extension row {}", row.file_name);
+        match entries.entry(row.file_name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(row.blob.clone());
             }
+            Entry::Occupied(entry) if *entry.get() != row.blob => issues.push(BuildIssue {
+                code: "extension_row_conflict",
+                element: row.source.clone(),
+                message: format!("conflicting compiled extension row {}", row.file_name),
+            }),
+            Entry::Occupied(_) => {}
         }
+    }
+    if !issues.is_empty() {
+        return Err(BuildFailures {
+            issues,
+            retained_export: None,
+        }
+        .into());
     }
     let identity = crate::mssql_extension_stage::ConfigInfoIdentity {
         storage_format: stage.context.facts.compatibility,
@@ -450,16 +522,39 @@ fn replace_headers(row: &mut Brace, headers: &BTreeMap<String, Vec<Brace>>) -> R
     Ok(())
 }
 
+pub(crate) fn is_adopted(object: &Element) -> bool {
+    object
+        .path(&["Properties", "ObjectBelonging"])
+        .is_some_and(|property| property.text.trim() == "Adopted")
+}
+
 /// The absent fields of an adopted object are not checks on its base object.
 /// Fill those private encoder inputs from the kind's typed slot definitions;
 /// only the original XML determines which properties the header controls.
 fn fill_uncontrolled(e: &mut Element) {
-    if e.path(&["Properties", "ObjectBelonging"])
-        .map(|p| p.text.as_str())
-        == Some("Adopted")
-    {
+    if is_adopted(e) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
+            // The native XML importer writes initial numbering values for
+            // these unchecked slots. They are independent of the values in
+            // the main configuration and must stay out of the adoption header.
             let defaults: &[(&str, &str)] = match e.name.as_str() {
+                "Catalog" => &[
+                    ("CodeLength", "9"),
+                    ("DescriptionLength", "25"),
+                    ("CodeType", "String"),
+                    ("CodeAllowedLength", "Variable"),
+                ],
+                "Document" => &[
+                    ("NumberType", "String"),
+                    ("NumberLength", "9"),
+                    ("NumberAllowedLength", "Variable"),
+                    ("CheckUnique", "true"),
+                ],
+                "ExchangePlan" => &[
+                    ("CodeLength", "9"),
+                    ("DescriptionLength", "25"),
+                    ("CodeAllowedLength", "Variable"),
+                ],
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
                 "CommandGroup" => &[("Representation", "Auto")],
                 "CommonAttribute" => &[
@@ -571,10 +666,16 @@ fn fill_slot(p: &mut Element, slot: &crate::metadata_model::objects::parts::Slot
     }
 }
 
-struct ExportScratch(std::path::PathBuf);
+struct ExportScratch(PathBuf);
+impl ExportScratch {
+    fn retained_path(&self) -> Option<&Path> {
+        std::env::var_os("IBCMD_RS_CFE_BUILD_KEEP").map(|_| self.0.as_path())
+    }
+}
+
 impl Drop for ExportScratch {
     fn drop(&mut self) {
-        if std::env::var_os("IBCMD_RS_CFE_BUILD_KEEP").is_none() {
+        if self.retained_path().is_none() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -610,21 +711,25 @@ pub(crate) fn verify_source(
         version,
         base,
     )?;
-    if report.storage.failed != 0 || report.storage.opaque != 0 {
-        let errors = report
-            .storage
-            .entries
-            .iter()
-            .filter(|e| e.disposition != ibcmd_cf::export::StorageExportDisposition::Supported)
-            .map(|e| format!("{}: {:?}", e.logical_key, e.message))
-            .collect::<Vec<_>>();
-        bail!(
-            "compiled extension cannot be exported completely: {} failed, {} opaque rows; {}",
-            report.storage.failed,
-            report.storage.opaque,
-            errors.join("; ")
-        );
-    }
+    use ibcmd_cf::export::StorageExportDisposition;
+    let mut issues = report
+        .storage
+        .entries
+        .iter()
+        .filter(|entry| entry.disposition != StorageExportDisposition::Supported)
+        .map(|entry| BuildIssue {
+            code: match entry.disposition {
+                StorageExportDisposition::Opaque => "extension_roundtrip_row_opaque",
+                _ => "extension_roundtrip_row_failed",
+            },
+            element: entry.logical_key.clone(),
+            message: entry
+                .message
+                .clone()
+                .unwrap_or_else(|| "compiled extension row could not be exported".into()),
+        })
+        .collect::<Vec<_>>();
+    let complete_export = issues.is_empty();
     fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
         for p in crate::source_listing::walk(root).files {
@@ -699,16 +804,38 @@ pub(crate) fn verify_source(
                 !crate::module_blob::help_html_source_input_equal(expected, actual)
             }
             _ => true,
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if !differences.is_empty() {
-        bail!(
-            "compiled extension export differs in {} source files: {}; scratch {}",
-            differences.len(),
-            differences.join(", "),
-            out.0.display()
-        );
+        });
+    for path in differences {
+        let (code, message) = match (expected.contains_key(path), actual.contains_key(path)) {
+            (true, true) => (
+                "extension_roundtrip_file_changed",
+                "source file changed after export",
+            ),
+            (true, false) if complete_export => (
+                "extension_roundtrip_file_missing",
+                "source file missing after export",
+            ),
+            (true, false) => (
+                "extension_roundtrip_file_missing_after_partial_export",
+                "source file missing after a partial export",
+            ),
+            _ => (
+                "extension_roundtrip_file_unexpected",
+                "unexpected file in the exported source",
+            ),
+        };
+        issues.push(BuildIssue {
+            code,
+            element: path.clone(),
+            message: message.into(),
+        });
+    }
+    if !issues.is_empty() {
+        return Err(BuildFailures {
+            issues,
+            retained_export: out.retained_path().map(Path::to_owned),
+        }
+        .into());
     }
     Ok(())
 }
@@ -912,6 +1039,31 @@ mod tests {
             assert!(!names.contains(forbidden));
         }
     }
+
+    #[test]
+    fn extension_roundtrip_reports_all_unexported_source_files() {
+        let _export = crate::test_scratch::extension_export_lock();
+        let root = source_fixture();
+        std::fs::write(root.0.join("first.txt"), b"first extra input").unwrap();
+        std::fs::write(root.0.join("second.txt"), b"second extra input").unwrap();
+
+        let error = patch(&root.0, InfobaseConfigSourceVersion::V2_21)
+            .err()
+            .expect("a package with unexported input must not compile");
+        let failures = error.downcast_ref::<BuildFailures>().unwrap();
+        assert_eq!(
+            failures
+                .issues
+                .iter()
+                .map(|issue| (issue.code, issue.element.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("extension_roundtrip_file_missing", "first.txt"),
+                ("extension_roundtrip_file_missing", "second.txt"),
+            ]
+        );
+    }
+
     #[test]
     fn adopted_metadata_fills_uncontrolled_encoder_values() {
         let input = r#"<MetaDataObject version="2.20">

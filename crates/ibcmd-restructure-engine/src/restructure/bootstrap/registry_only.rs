@@ -7,7 +7,10 @@ use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::{Header, style_item_uses_modern_palette, validate_registry_identity},
     compile_descriptor,
-    export::{ExportContext, ObjectNames, decode_object, object_names, write_document},
+    export::{
+        ExportContext, ObjectNames, decode_object, names::owned_objects_strict, object_names,
+        owned_object_names, write_document,
+    },
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
     xml::MetadataXml,
 };
@@ -17,6 +20,7 @@ use ibcmd_restructure::{
         CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
         StaticRegistryKind,
         command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
+        subsystem_service_cache::{SUBSYSTEM_KIND, SUBSYSTEM_MAX_NESTING_DEPTH},
     },
 };
 use std::{
@@ -29,9 +33,11 @@ use super::{
     accumulation_registers::{self, AccumulationRegister},
     command_groups, common_commands,
     constants::{self, Constant},
+    external_sources,
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
     information_registers::{self, InformationRegister},
+    subsystems,
 };
 
 pub(super) fn admitted(kind: &str) -> bool {
@@ -43,9 +49,11 @@ pub(super) fn admitted(kind: &str) -> bool {
                 | FUNCTIONAL_OPTION_KIND
                 | COMMAND_GROUP_KIND
                 | COMMON_COMMAND_KIND
+                | SUBSYSTEM_KIND
         )
         || kind == information_registers::KIND
         || kind == accumulation_registers::KIND
+        || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
 }
 
@@ -59,18 +67,122 @@ struct Candidate {
     /// Document owner in this same closed graph.
     reference: Option<String>,
     generated: Option<Generated>,
+    external: Option<external_sources::Owner>,
     register_names: Option<ObjectNames>,
 }
 
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<Generated>,
+    pub external: Option<external_sources::Owner>,
     pub constant: Option<Constant>,
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
+    pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_nested_subsystems(
+    owner_tree: &Brace,
+    owner_dir: &std::path::Path,
+    owner_full_name: &str,
+    folder: &str,
+    staged: &BTreeMap<String, &Vec<u8>>,
+    context: &ExportContext,
+    names: &mut HashSet<String>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    candidates: &mut Vec<Candidate>,
+    depth: usize,
+) -> Result<()> {
+    ensure!(
+        depth < SUBSYSTEM_MAX_NESTING_DEPTH,
+        "subsystem nesting depth limit exceeded"
+    );
+    for (child_kind, child_uuid) in owned_objects_strict(owner_tree)? {
+        ensure!(
+            child_kind == SUBSYSTEM_KIND,
+            "subsystem descriptor has unrepresented child kind {child_kind}"
+        );
+        let blob = staged
+            .get(&child_uuid)
+            .with_context(|| format!("missing descriptor {child_uuid}"))?;
+        let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+        let model = decode_object(SUBSYSTEM_KIND, &tree, context)
+            .with_context(|| format!("invalid {SUBSYSTEM_KIND} descriptor {child_uuid}"))?;
+        let xml = Arc::new(write_document(&model, &context.version).into_bytes());
+        let document = MetadataXml::parse(&xml)?;
+        let element = document.object()?;
+        let properties = element
+            .child("Properties")
+            .context("descriptor has no properties")?;
+        let header = Header::from_properties(
+            element.attr("uuid").context("descriptor has no UUID")?,
+            properties,
+        );
+        ensure!(
+            header.uuid == child_uuid,
+            "descriptor identity differs from staged owner"
+        );
+        validate_registry_identity(&header.name, &header.synonym)?;
+        ensure!(
+            ibcmd_1c_text::is_source_path_segment(&header.name),
+            "descriptor has an unrepresentable source name"
+        );
+        let full_name = format!("{owner_full_name}.{SUBSYSTEM_KIND}.{}", header.name);
+        ensure!(
+            names.insert(full_name.to_lowercase()),
+            "descriptor name has another owner in its metadata family"
+        );
+        let identities = owned_object_names(SUBSYSTEM_KIND, &tree, owner_full_name)?;
+        ensure!(
+            identities.uuid == child_uuid && identities.full_name == full_name,
+            "verified descriptor identity differs from its owner"
+        );
+        ensure!(
+            identities.children.is_empty()
+                && identities.types.is_empty()
+                && identities.type_definition.is_none(),
+            "registry-only descriptor has unrepresented children or generated types"
+        );
+        ensure!(
+            element.child("ChildObjects").is_none_or(|node| node
+                .children
+                .iter()
+                .all(|child| child.name == SUBSYSTEM_KIND)),
+            "registry-only descriptor has unrepresented child objects"
+        );
+        let path = owner_dir.join(folder).join(format!("{}.xml", header.name));
+        let next_owner_dir = owner_dir.join(folder).join(&header.name);
+        files.push((path.clone(), xml.clone()));
+        let child_tree = tree.clone();
+        candidates.push(Candidate {
+            kind: SUBSYSTEM_KIND.to_owned(),
+            header,
+            tree,
+            path,
+            xml,
+            reference: None,
+            generated: None,
+            external: None,
+            register_names: None,
+        });
+        collect_nested_subsystems(
+            &child_tree,
+            &next_owner_dir,
+            &full_name,
+            folder,
+            staged,
+            context,
+            names,
+            files,
+            candidates,
+            depth + 1,
+        )?;
+    }
+    Ok(())
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -158,8 +270,9 @@ pub(super) fn verify(
                 ibcmd_1c_text::is_source_path_segment(&header.name),
                 "descriptor has an unrepresentable source name"
             );
+            let full_name = format!("{kind}.{}", header.name);
             ensure!(
-                names.insert((kind, header.name.to_lowercase())),
+                names.insert(full_name.to_lowercase()),
                 "descriptor name has another owner in its metadata family"
             );
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
@@ -226,8 +339,12 @@ pub(super) fn verify(
                 "verified descriptor identity differs from its owner"
             );
             let mut register_names = None;
+            let mut external = None;
             let generated = if kind == DEFINED_TYPE_KIND {
                 Some(Generated::decode(identities)?)
+            } else if kind == ibcmd_restructure::schema::external_data_source_layout::KIND {
+                external = Some(external_sources::Owner::decode(identities)?);
+                None
             } else if kind == CONSTANT_KIND {
                 ensure!(
                     identities.children.is_empty() && identities.type_definition.is_none(),
@@ -246,7 +363,15 @@ pub(super) fn verify(
                 );
                 None
             };
-            if register_names.is_none() {
+            if kind == SUBSYSTEM_KIND {
+                ensure!(
+                    element.child("ChildObjects").is_none_or(|node| node
+                        .children
+                        .iter()
+                        .all(|child| child.name == SUBSYSTEM_KIND)),
+                    "registry-only descriptor has unrepresented child objects"
+                );
+            } else if register_names.is_none() {
                 ensure!(
                     element
                         .child("ChildObjects")
@@ -275,6 +400,13 @@ pub(super) fn verify(
             } else {
                 None
             };
+            let subsystem_tree = (kind == SUBSYSTEM_KIND).then(|| {
+                (
+                    tree.clone(),
+                    anchor.join(folder).join(&header.name),
+                    full_name.clone(),
+                )
+            });
             candidates.push(Candidate {
                 kind: kind.clone(),
                 header,
@@ -283,13 +415,28 @@ pub(super) fn verify(
                 xml,
                 reference,
                 generated,
+                external,
                 register_names,
             });
+            if let Some((owner_tree, owner_dir, owner_full_name)) = subsystem_tree {
+                collect_nested_subsystems(
+                    &owner_tree,
+                    &owner_dir,
+                    &owner_full_name,
+                    folder,
+                    staged,
+                    context,
+                    &mut names,
+                    &mut files,
+                    &mut candidates,
+                    0,
+                )?;
+            }
         }
     }
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
     let mut headers = HashMap::new();
-    headers.try_reserve(candidate_count)?;
+    headers.try_reserve(candidates.len())?;
     for candidate in candidates {
         if let Some(reference) = &candidate.reference {
             let target = compiler.index.objects.get(reference).context(
@@ -365,6 +512,9 @@ pub(super) fn verify(
         let common_command = (candidate.kind == COMMON_COMMAND_KIND)
             .then(|| common_commands::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
+        let subsystem = (candidate.kind == SUBSYSTEM_KIND)
+            .then(|| subsystems::decode(&candidate.xml, &candidate.path, &compiler))
+            .transpose()?;
         let header = candidate.header;
         ensure!(
             headers
@@ -373,12 +523,14 @@ pub(super) fn verify(
                     VerifiedDescriptor {
                         header,
                         generated: candidate.generated,
+                        external: candidate.external,
                         constant,
                         functional_option,
                         information_register,
                         accumulation_register,
                         command_group,
                         common_command,
+                        subsystem,
                     }
                 )
                 .is_none(),
@@ -389,11 +541,16 @@ pub(super) fn verify(
         if let Some((owner, suffix)) = name.rsplit_once('.')
             && let Some(descriptor) = headers.get(owner)
         {
-            ensure!(
-                descriptor.common_command.is_some()
+            let admitted_asset = (descriptor.common_command.is_some()
+                && SourceAssetRegistry
+                    .route_by_suffix(COMMON_COMMAND_KIND, suffix)
+                    .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
+                || (descriptor.subsystem.is_some()
                     && SourceAssetRegistry
-                        .route_by_suffix(COMMON_COMMAND_KIND, suffix)
-                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule),
+                        .route_by_suffix(SUBSYSTEM_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandInterface));
+            ensure!(
+                admitted_asset,
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

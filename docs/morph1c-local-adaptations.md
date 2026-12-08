@@ -81,3 +81,18 @@ records the later EDT 2026.2.2.21 witness. The host-side
 `exchange_plan_standard_attributes` and `parent_distribution` tests
 exercise synthetic positive and rejection controls. These are scoped compatibility adaptations under #773, not a claim
 of complete BSP conversion or closure of that follow-up.
+
+## Additional approved scope: PR #942 (2026-12-07)
+
+The maintainer explicitly approved the three Configuration metadata adaptations below on 2026-12-07 for `8.3.27` (XML `2.20`), `8.5.1` (XML `2.21`), and `EDT 2025.2.3+30` parity ([PR #942](https://github.com/Untru/ibcmd-rs/pull/942)).
+The upstream vendor baseline and all other manifest records remain unchanged.
+
+| Path (relative to vendor/morph1c) | Approved SHA-256 |
+| --- | --- |
+| crates/core/src/spec/metadata/configuration.rs | 978004578b8b7886108b79350f2448ab730c66da607f643d9a8ae297c9c65e16 |
+| crates/formats/designer/src/metadata/configuration.rs | 8f660c47c47da90dcc215f217edb4d5e6d3564e5a83d569a275bad21760e35db |
+| crates/formats/edt/src/metadata/configuration.rs | edb215eea199e0997b309c965d4f6f822844ba2544d1fac7c8c3ad8e59fdd53b |
+
+- `Configuration` `F_CONTENT` uses `ValueKind::List` with `Codec::RefList` (`DesignerItem` in Designer XML and repeated `<content>` elements in EDT `Configuration.mdo`, placed after `reportsVariantsStorage` and before `defaultReportForm`).
+- `F_DATA_LOCK_CONTROL_MODE` and `F_OBJECT_AUTONUMERATION_MODE` use the authentic EDT implicit defaults (`Automatic` and `AutoFree`), omitting those tags in `Configuration.mdo` when equal to default and restoring them on `EDT -> XML`.
+- Positive and rejection coverage is enforced by `ibcmd-edt` unit/integration tests and `tests/legacy_compat81_parity.rs` (`configuration_content_lock_mode_and_autonumeration_round_trip_8327_and_851`).

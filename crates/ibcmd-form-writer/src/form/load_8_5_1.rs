@@ -32,7 +32,10 @@ use super::xml_2_21_writer::{
 };
 use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{Node, is_height_only_auto_font_tuple};
-use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
+use ibcmd_form_schema::{
+    FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
+    FormTableMarkRequiredCompleteSchema,
+};
 use ibcmd_metadata_source::MetadataSource;
 
 const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
@@ -310,7 +313,24 @@ fn down_convert_xml_2_21_form_as(
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
-    validate_hierarchy_panel_location_xml(xml)?;
+    validate_strict_scalar_element_xml(
+        xml,
+        FormRootChildItemsTitleLocationSchema::FORM_XML_NAME,
+        FormRootChildItemsTitleLocationSchema::XML_NAME,
+        FormRootChildItemsTitleLocationSchema::XML_NAMESPACE,
+    )?;
+    validate_strict_scalar_element_xml(
+        xml,
+        FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME,
+        FormTableHierarchyPanelLocationSchema::XML_NAME,
+        FormTableHierarchyPanelLocationSchema::XML_NAMESPACE,
+    )?;
+    validate_strict_scalar_element_xml(
+        xml,
+        FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME,
+        FormTableMarkRequiredCompleteSchema::XML_NAME,
+        FormTableMarkRequiredCompleteSchema::XML_NAMESPACE,
+    )?;
     // Check source facets before the projection can remove an unsupported one.
     crate::validate_form_xml_document(xml.as_bytes())?;
     let mut facts = FormLoadFactsV8_5_1::default();
@@ -321,7 +341,7 @@ fn down_convert_xml_2_21_form_as(
         .position(|element| element.parent.is_none() && element.tag == "Form")
         .ok_or_else(|| anyhow!("2.21 form XML has no <Form> root"))?;
     facts.report_state = report_state_of(&edits, root, source, items_root)?;
-    load_root(&mut edits, root, &mut facts)?;
+    load_root(&mut edits, root, &mut facts, layout)?;
 
     // Items by id outside the attribute, command and parameter sections,
     // whose ids number different spaces; commands by id inside theirs.
@@ -477,7 +497,12 @@ fn report_state_of(
     }))
 }
 
-fn load_root(edits: &mut XmlEdits<'_>, root: usize, facts: &mut FormLoadFactsV8_5_1) -> Result<()> {
+fn load_root(
+    edits: &mut XmlEdits<'_>,
+    root: usize,
+    facts: &mut FormLoadFactsV8_5_1,
+    layout: FormLayout,
+) -> Result<()> {
     // WindowOpeningMode: 8.5 keeps `LockOwnerWindow` and `LockWholeInterface`
     // in the 8.3.27 slot and leaves an explicit `DontBlock` unset there.
     let mode = peek(edits, root, "WindowOpeningMode")?;
@@ -538,6 +563,22 @@ fn load_root(edits: &mut XmlEdits<'_>, root: usize, facts: &mut FormLoadFactsV8_
         "Group",
         &["Horizontal", "HorizontalIfPossible", "AlwaysHorizontal"],
     )?;
+    let title_location = take(edits, root, FormRootChildItemsTitleLocationSchema::XML_NAME)?;
+    if layout == FormLayout::V8_3 && title_location.is_some() {
+        bail!(
+            "{} {} cannot be stored losslessly in the 8.3 layout",
+            FormRootChildItemsTitleLocationSchema::FORM_XML_NAME,
+            FormRootChildItemsTitleLocationSchema::XML_NAME
+        );
+    }
+    facts.root_tail.insert(
+        FormRootChildItemsTitleLocationSchema::tail_slot(),
+        code_of(
+            FormRootChildItemsTitleLocationSchema::VALUES,
+            title_location.as_deref(),
+            FormRootChildItemsTitleLocationSchema::XML_NAME,
+        )?,
+    );
     let title = peek(edits, root, "ShowTitle")?;
     facts.root_tail.insert(
         10,
@@ -863,8 +904,13 @@ fn load_field(
     Ok(())
 }
 
-fn validate_hierarchy_panel_location_xml(xml: &str) -> Result<()> {
-    if !xml.contains(FormTableHierarchyPanelLocationSchema::XML_NAME) {
+fn validate_strict_scalar_element_xml(
+    xml: &str,
+    parent_tag: &str,
+    xml_name: &str,
+    xml_namespace: &str,
+) -> Result<()> {
+    if !xml.contains(xml_name) {
         return Ok(());
     }
     let mut reader = quick_xml::NsReader::from_str(xml);
@@ -872,43 +918,29 @@ fn validate_hierarchy_panel_location_xml(xml: &str) -> Result<()> {
     loop {
         match reader.read_event()? {
             quick_xml::events::Event::Empty(event)
-                if event.local_name().as_ref()
-                    == FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
-                    && path.last().map(String::as_str)
-                        == Some(FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME) =>
+                if event.local_name().as_ref() == xml_name.as_bytes()
+                    && path.last().map(String::as_str) == Some(parent_tag) =>
             {
-                bail!(
-                    "<{}> must carry a value",
-                    FormTableHierarchyPanelLocationSchema::XML_NAME
-                );
+                bail!("<{xml_name}> must carry a value");
             }
             quick_xml::events::Event::Start(event)
-                if event.local_name().as_ref()
-                    == FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
-                    && path.last().map(String::as_str)
-                        == Some(FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME) =>
+                if event.local_name().as_ref() == xml_name.as_bytes()
+                    && path.last().map(String::as_str) == Some(parent_tag) =>
             {
-                if event.name().as_ref()
-                    != FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
+                if event.name().as_ref() != xml_name.as_bytes()
                     || !matches!(reader.resolve_element(event.name()).0,
                         quick_xml::name::ResolveResult::Bound(namespace)
-                        if namespace.as_ref() == FormTableHierarchyPanelLocationSchema::XML_NAMESPACE.as_bytes())
+                        if namespace.as_ref() == xml_namespace.as_bytes())
                 {
-                    bail!(
-                        "unsupported namespace or qualified name on <{}>",
-                        FormTableHierarchyPanelLocationSchema::XML_NAME
-                    );
+                    bail!("unsupported namespace or qualified name on <{xml_name}>");
                 }
                 for attribute in event.attributes() {
                     let attribute = attribute?;
                     if attribute.key.as_namespace_binding().is_none() {
-                        bail!(
-                            "unsupported attribute on <{}>",
-                            FormTableHierarchyPanelLocationSchema::XML_NAME
-                        );
+                        bail!("unsupported attribute on <{xml_name}>");
                     }
                 }
-                path.push(FormTableHierarchyPanelLocationSchema::XML_NAME.to_owned());
+                path.push(xml_name.to_owned());
             }
             quick_xml::events::Event::Start(event) => {
                 path.push(String::from_utf8_lossy(event.name().as_ref()).into_owned());
@@ -1027,6 +1059,26 @@ fn load_table(
     };
     item.tail.insert(11, set.to_owned());
     item.tail.insert(12, which.to_owned());
+    let mark_required = take(
+        edits,
+        element,
+        FormTableMarkRequiredCompleteSchema::XML_NAME,
+    )?;
+    if layout == FormLayout::V8_3 && mark_required.is_some() {
+        bail!(
+            "{} {} cannot be stored losslessly in the 8.3 layout",
+            FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME,
+            FormTableMarkRequiredCompleteSchema::XML_NAME
+        );
+    }
+    item.tail.insert(
+        FormTableMarkRequiredCompleteSchema::tail_slot(),
+        code_of(
+            FormTableMarkRequiredCompleteSchema::VALUES,
+            mark_required.as_deref(),
+            FormTableMarkRequiredCompleteSchema::XML_NAME,
+        )?,
+    );
     let selection = peek(edits, element, "RowSelectionMode")?;
     item.tail.insert(
         17,
@@ -1314,6 +1366,35 @@ fn emit_1c(node: &Node, out: &mut String) {
             out.push('}');
         }
     }
+}
+
+/// Lays out the generated 8.3 body before it is written to storage.
+pub(crate) fn format_8_3_form_storage(body: &str) -> Result<String> {
+    let mut node = parse_raw(body)?;
+    normalize_8_3_storage_leaves(&mut node)?;
+    let mut out = String::with_capacity(body.len());
+    emit_1c(&node, &mut out);
+    Ok(out)
+}
+
+fn normalize_8_3_storage_leaves(node: &mut Node) -> Result<()> {
+    match node {
+        Node::List(members) => {
+            for member in members {
+                normalize_8_3_storage_leaves(member)?;
+            }
+        }
+        Node::Leaf(text) => {
+            if text.starts_with('"') && text.contains('\n') {
+                *text = crlf_line_breaks(text);
+            } else if let Some(payload) = text.strip_prefix("#base64:") {
+                let bytes = ibcmd_1c_text::decode_base64_mime(payload)
+                    .ok_or_else(|| anyhow!("the generated form contains invalid base64"))?;
+                *text = format!("#base64:{}", ibcmd_1c_text::platform_base64(&bytes));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn leaf(node: &Node) -> Option<&str> {
@@ -2214,11 +2295,14 @@ pub fn compile_native_form_body_8_5_1(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
-    let (xml20, facts) = down_convert_xml_2_21_form(xml, source, items_root)?;
-    let body =
-        crate::compile_native_form_body_8_3(xml20.as_bytes(), module_text, source, items_root)?;
-    up_convert_form_body_8_5_1(&body, &facts)
+    compile_xml_2_21_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        FormLayout::V8_5_1,
+        Default::default(),
+    )
 }
 
 /// A 2.21 Form.xml stored in the 8.3.27 layout: its 8.3.27 reading through
@@ -2231,9 +2315,39 @@ pub fn compile_xml_2_21_form_body_in_layout_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_xml_2_21_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        FormLayout::V8_3,
+        Default::default(),
+    )
+}
+
+pub(crate) fn compile_xml_2_21_form_body_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    layout: FormLayout,
+    mut defaults: crate::RootPatchDefaults,
+) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
-    let (xml20, _) = down_convert_xml_2_21_form_as(xml, source, items_root, FormLayout::V8_3)?;
-    crate::compile_native_form_body_8_3(xml20.as_bytes(), module_text, source, items_root)
+    let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
+    let body = crate::compile_native_form_body_8_3_inner(
+        xml20.as_bytes(),
+        module_text,
+        source,
+        items_root,
+        None,
+        defaults,
+    )?;
+    match layout {
+        FormLayout::V8_3 => Ok(body),
+        FormLayout::V8_5_1 => up_convert_form_body_8_5_1(&body, &facts),
+    }
 }
 
 #[cfg(test)]
@@ -2576,6 +2690,178 @@ mod tests {
             "<HierarchyPanelLocation></HierarchyPanelLocation>",
             "<HierarchyPanelLocation><Unknown>None</Unknown></HierarchyPanelLocation>",
             "<HierarchyPanelLocation>None</HierarchyPanelLocation><HierarchyPanelLocation>None</HierarchyPanelLocation>",
+        ] {
+            assert!(
+                down_convert_xml_2_21_form(
+                    &hierarchy_table(&format!("\t\t\t{property}\r\n")),
+                    None,
+                    None
+                )
+                .is_err(),
+                "{property}"
+            );
+        }
+    }
+
+    fn root_with_title_location(property: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n{property}\t<ChildItems/>\r\n</Form>"
+        )
+    }
+
+    #[test]
+    fn child_items_title_location_is_encoded_in_root_tail() {
+        for (property, expected) in [
+            ("", "0"),
+            (
+                "\t<ChildItemsTitleLocation>Left</ChildItemsTitleLocation>\r\n",
+                "1",
+            ),
+            (
+                "\t<ChildItemsTitleLocation>LeftIfPossible</ChildItemsTitleLocation>\r\n",
+                "2",
+            ),
+            (
+                "\t<ChildItemsTitleLocation>Top</ChildItemsTitleLocation>\r\n",
+                "3",
+            ),
+        ] {
+            let xml = root_with_title_location(property);
+            let (xml20, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert!(!xml20.contains("ChildItemsTitleLocation"));
+            assert_eq!(
+                facts.root_tail.get(&8).map(String::as_str),
+                Some(expected),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_items_title_location_rejects_unknown_lossy_and_invalid_xml() {
+        for value in ["Unknown", "Auto", "Right", "Bottom", "None"] {
+            let xml = root_with_title_location(&format!(
+                "\t<ChildItemsTitleLocation>{value}</ChildItemsTitleLocation>\r\n"
+            ));
+            assert!(
+                down_convert_xml_2_21_form(&xml, None, None).is_err(),
+                "{value}"
+            );
+        }
+        let explicit = root_with_title_location(
+            "\t<ChildItemsTitleLocation>Top</ChildItemsTitleLocation>\r\n",
+        );
+        assert!(down_convert_xml_2_21_form_as(&explicit, None, None, FormLayout::V8_3).is_err());
+
+        for declaration in [
+            "xmlns=\"http://v8.1c.ru/8.3/xcf/logform\"",
+            "xmlns:unused=\"urn:unused\"",
+        ] {
+            let xml = root_with_title_location(&format!(
+                "\t<ChildItemsTitleLocation {declaration}>Top</ChildItemsTitleLocation>\r\n"
+            ));
+            let (_, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert_eq!(facts.root_tail.get(&8).map(String::as_str), Some("3"));
+        }
+
+        for property in [
+            "<ChildItemsTitleLocation extra=\"x\">Top</ChildItemsTitleLocation>",
+            "<ChildItemsTitleLocation xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\">Top</ChildItemsTitleLocation>",
+            "<ChildItemsTitleLocation xmlns=\"urn:foreign\">Top</ChildItemsTitleLocation>",
+            "<foreign:ChildItemsTitleLocation xmlns:foreign=\"urn:foreign\">Top</foreign:ChildItemsTitleLocation>",
+            "<missing:ChildItemsTitleLocation>Top</missing:ChildItemsTitleLocation>",
+            "<ChildItemsTitleLocation/>",
+            "<ChildItemsTitleLocation></ChildItemsTitleLocation>",
+            "<ChildItemsTitleLocation><Unknown>Top</Unknown></ChildItemsTitleLocation>",
+            "<ChildItemsTitleLocation>Top</ChildItemsTitleLocation><ChildItemsTitleLocation>Left</ChildItemsTitleLocation>",
+        ] {
+            assert!(
+                down_convert_xml_2_21_form(
+                    &root_with_title_location(&format!("\t{property}\r\n")),
+                    None,
+                    None
+                )
+                .is_err(),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_mark_required_complete_is_encoded_in_table_tail_independently_of_input_field() {
+        let form = |table_prop: &str, input_prop: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{table_prop}\t\t</Table>\r\n\t\t<InputField name=\"Field\" id=\"2\">\r\n{input_prop}\t\t</InputField>\r\n\t</ChildItems>\r\n</Form>"
+            )
+        };
+        for (table_prop, expected_table, input_prop, expected_input) in [
+            ("", "2", "", "2"),
+            (
+                "\t\t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n",
+                "0",
+                "\t\t\t<MarkRequiredComplete>true</MarkRequiredComplete>\r\n",
+                "1",
+            ),
+            (
+                "\t\t\t<MarkRequiredComplete>true</MarkRequiredComplete>\r\n",
+                "1",
+                "\t\t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n",
+                "0",
+            ),
+        ] {
+            let xml = form(table_prop, input_prop);
+            let (xml20, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert!(!xml20.contains("MarkRequiredComplete"));
+            assert_eq!(
+                facts.items["1"].tail.get(&15).map(String::as_str),
+                Some(expected_table)
+            );
+            assert_eq!(
+                facts.items["2"].tail.get(&0).map(String::as_str),
+                Some(expected_input)
+            );
+        }
+    }
+
+    #[test]
+    fn table_mark_required_complete_rejects_unknown_lossy_and_invalid_xml() {
+        for value in ["Unknown", "auto", "Auto"] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<MarkRequiredComplete>{value}</MarkRequiredComplete>\r\n"
+            ));
+            assert!(
+                down_convert_xml_2_21_form(&xml, None, None).is_err(),
+                "{value}"
+            );
+        }
+        let explicit =
+            hierarchy_table("\t\t\t<MarkRequiredComplete>false</MarkRequiredComplete>\r\n");
+        assert!(down_convert_xml_2_21_form_as(&explicit, None, None, FormLayout::V8_3).is_err());
+
+        for declaration in [
+            "xmlns=\"http://v8.1c.ru/8.3/xcf/logform\"",
+            "xmlns:unused=\"urn:unused\"",
+        ] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<MarkRequiredComplete {declaration}>false</MarkRequiredComplete>\r\n"
+            ));
+            let (_, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert_eq!(
+                facts.items["1"].tail.get(&15).map(String::as_str),
+                Some("0")
+            );
+        }
+
+        for property in [
+            "<MarkRequiredComplete extra=\"x\">false</MarkRequiredComplete>",
+            "<MarkRequiredComplete xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\">false</MarkRequiredComplete>",
+            "<MarkRequiredComplete xmlns=\"urn:foreign\">false</MarkRequiredComplete>",
+            "<foreign:MarkRequiredComplete xmlns:foreign=\"urn:foreign\">false</foreign:MarkRequiredComplete>",
+            "<missing:MarkRequiredComplete>false</missing:MarkRequiredComplete>",
+            "<MarkRequiredComplete/>",
+            "<MarkRequiredComplete></MarkRequiredComplete>",
+            "<MarkRequiredComplete><Unknown>false</Unknown></MarkRequiredComplete>",
+            "<MarkRequiredComplete>false</MarkRequiredComplete><MarkRequiredComplete>true</MarkRequiredComplete>",
         ] {
             assert!(
                 down_convert_xml_2_21_form(

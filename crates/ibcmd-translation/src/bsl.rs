@@ -17,6 +17,14 @@ pub struct NstrOptions<'a> {
     pub target_languages: &'a [&'a str],
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
+    pub placeholder_policy: NstrPlaceholderPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NstrPlaceholderPolicy {
+    #[default]
+    Validate,
+    LanguageTool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,8 +104,8 @@ pub fn translate_nstr(
     Ok(NstrTranslation { text, findings })
 }
 
-/// Report decisions without producing replacement text. Conflicts and unsafe
-/// placeholder changes remain visible alongside decisions for other calls.
+/// Report decisions without producing replacement text. Conflicts and
+/// placeholder mismatches remain visible alongside decisions for other calls.
 pub fn preview_nstr(
     module: &str,
     projects: &[DictionaryProject],
@@ -139,7 +147,7 @@ fn plan_nstr(
     targets.sort();
     targets.dedup();
     let line_starts = line_starts(module);
-    let tokens = tokenize(module, &line_starts)?;
+    let tokens = tokenize_for_domain(module, &line_starts, Domain::Interface)?;
     let shadows_nstr = tokens.windows(2).any(|pair| {
         matches!((&pair[0].kind, &pair[1].kind),
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
@@ -195,6 +203,13 @@ fn plan_nstr(
                     findings.push(unsupported(line, "NStr has no literal first argument"));
                     continue;
                 };
+                if matches!(&literal.kind, TokenKind::PatchedString) {
+                    findings.push(unsupported(
+                        line,
+                        "NStr literal contains extension directives",
+                    ));
+                    continue;
+                }
                 let TokenKind::String(value) = &literal.kind else {
                     findings.push(unsupported(
                         line,
@@ -213,7 +228,8 @@ fn plan_nstr(
                 let mut variants = parse_variants(value).map_err(|reason| at(line, reason))?;
                 let Some(source) = variants
                     .iter()
-                    .find_map(|(lang, text)| (*lang == source_language).then(|| text.clone()))
+                    .find(|variant| variant.language == source_language)
+                    .map(|variant| variant.text.clone())
                 else {
                     let mut finding = unsupported(line, &format!("no {source_language} variant"));
                     finding.status = NstrStatus::MissingSource;
@@ -233,14 +249,16 @@ fn plan_nstr(
                         context: Some((options.resource, &key)),
                         source: &source,
                     };
-                    let mut previous = variants.iter_mut().find(|(lang, _)| lang == target);
+                    let mut previous = variants
+                        .iter_mut()
+                        .find(|variant| &variant.language == target);
                     let mut finding = NstrFinding {
                         line,
                         status: NstrStatus::Missing,
                         key: Some(key.clone()),
                         target_language: Some(target.clone()),
                         source: Some(source.clone()),
-                        previous: previous.as_ref().map(|(_, text)| text.clone()),
+                        previous: previous.as_ref().map(|variant| variant.text.clone()),
                         value: None,
                         origins: Vec::new(),
                         description: None,
@@ -269,10 +287,11 @@ fn plan_nstr(
                             let value = normalized_line_breaks(&entry.value);
                             finding.origins.push(entry.into());
                             finding.value = Some(value.as_ref().to_owned());
-                            let placeholder_error = match (&expected, placeholders(&value)) {
+                            let actual = placeholders(&value);
+                            let placeholder_error = match (&expected, &actual) {
                                 (None, _) => Some("malformed source placeholder blocks"),
                                 (_, None) => Some("malformed placeholder in"),
-                                (Some(expected), Some(actual)) if expected != &actual => {
+                                (Some(expected), Some(actual)) if expected != actual => {
                                     Some("changed placeholders in")
                                 }
                                 _ => None,
@@ -283,23 +302,35 @@ fn plan_nstr(
                                     entry.file.display(),
                                     entry.line
                                 );
-                                if apply {
-                                    return Err(at(line, message));
+                                let compatible_mismatch = options.placeholder_policy
+                                    == NstrPlaceholderPolicy::LanguageTool
+                                    && expected.is_some()
+                                    && actual.is_some();
+                                if !compatible_mismatch {
+                                    if apply {
+                                        return Err(at(line, message));
+                                    }
+                                    finding.description = Some(message);
+                                    finding.status = NstrStatus::InvalidTranslation;
+                                    findings.push(finding);
+                                    continue;
                                 }
                                 finding.description = Some(message);
-                                finding.status = NstrStatus::InvalidTranslation;
-                                findings.push(finding);
-                                continue;
                             }
                             if finding.previous.as_deref() == Some(value.as_ref()) {
                                 finding.status = NstrStatus::Unchanged;
                             } else {
                                 finding.status = NstrStatus::Translated;
                                 if apply {
-                                    if let Some((_, previous)) = previous.take() {
-                                        *previous = value.into_owned();
+                                    if let Some(previous) = previous.take() {
+                                        previous.text = value.into_owned();
                                     } else {
-                                        variants.push((target.clone(), value.into_owned()));
+                                        variants.push(NstrVariant {
+                                            language: target.clone(),
+                                            text: value.into_owned(),
+                                            prefix_lines: 0..0,
+                                            text_lines: 0..0,
+                                        });
                                     }
                                     changed = true;
                                 }
@@ -310,6 +341,7 @@ fn plan_nstr(
                 }
                 if changed {
                     let raw = &module[literal.span.clone()];
+                    order_like_language_tool(&mut variants);
                     let encoded = encode_literal(&variants, raw, module, &literal.string_comments);
                     edits.push((literal.span.clone(), encoded));
                 }
@@ -378,15 +410,25 @@ impl Token<'_> {
 pub(crate) enum TokenKind<'a> {
     Identifier(&'a str),
     String(String),
+    PatchedString,
     Punctuation(char),
 }
 
 struct BslString<'a> {
     value: String,
     comments: Vec<(usize, &'a str)>,
+    patched: bool,
 }
 
 pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
+    tokenize_for_domain(module, lines, Domain::Model)
+}
+
+fn tokenize_for_domain<'a>(
+    module: &'a str,
+    lines: &[usize],
+    domain: Domain,
+) -> Result<Vec<Token<'a>>, NstrError> {
     let mut tokens = Vec::new();
     let mut offset = 0;
     while offset < module.len() {
@@ -407,7 +449,18 @@ pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token
                 bsl_string(remaining).map_err(|reason| at(line_at(lines, start), reason))?;
             offset += len;
             string_comments = string.comments;
-            TokenKind::String(string.value)
+            if string.patched {
+                if domain == Domain::Model {
+                    return Err(at(
+                        line_at(lines, start),
+                        "model translation cannot resolve references in patched BSL strings",
+                    ));
+                }
+                // The text of the effective literal depends on extension edits.
+                TokenKind::PatchedString
+            } else {
+                TokenKind::String(string.value)
+            }
         } else if c.is_alphabetic() || c == '_' {
             let length = remaining
                 .char_indices()
@@ -432,6 +485,7 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
     let mut chars = input.char_indices().skip(1).peekable();
     let mut value = String::new();
     let mut comments = Vec::new();
+    let mut patched = false;
     let mut continuation = 0;
     while let Some((offset, c)) = chars.next() {
         match c {
@@ -439,12 +493,22 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
                 chars.next();
                 value.push('"');
             }
-            '"' => return Ok((offset + 1, BslString { value, comments })),
+            '"' => {
+                return Ok((
+                    offset + 1,
+                    BslString {
+                        value,
+                        comments,
+                        patched,
+                    },
+                ));
+            }
             '\r' | '\n' => {
-                let (pipe, has_comment) = bsl_continuation(&mut chars)?;
+                let (pipe, has_comment, has_directive) = bsl_continuation(input, &mut chars)?;
                 if has_comment {
                     comments.push((continuation, &input[offset..pipe]));
                 }
+                patched |= has_directive;
                 continuation += 1;
                 value.push('\n');
             }
@@ -455,9 +519,11 @@ fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
 }
 
 fn bsl_continuation(
+    input: &str,
     chars: &mut Peekable<impl Iterator<Item = (usize, char)>>,
-) -> Result<(usize, bool), &'static str> {
+) -> Result<(usize, bool, bool), &'static str> {
     let mut has_comment = false;
+    let mut has_directive = false;
     loop {
         while chars
             .peek()
@@ -466,9 +532,13 @@ fn bsl_continuation(
             chars.next();
         }
         match chars.next() {
-            Some((pipe, '|')) => return Ok((pipe, has_comment)),
+            Some((pipe, '|')) => return Ok((pipe, has_comment, has_directive)),
             Some((_, '/')) if chars.peek().is_some_and(|(_, next)| *next == '/') => {
                 has_comment = true;
+                chars.find(|(_, next)| matches!(next, '\r' | '\n'));
+            }
+            Some((hash, '#')) if is_extension_directive_line(&input[hash + 1..]) => {
+                has_directive = true;
                 chars.find(|(_, next)| matches!(next, '\r' | '\n'));
             }
             _ => return Err("missing continuation in multiline string"),
@@ -476,11 +546,36 @@ fn bsl_continuation(
     }
 }
 
-fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
+fn is_extension_directive_line(input: &str) -> bool {
+    let text = input.split(['\r', '\n']).next().expect("first line");
+    let directive = text.split("//").next().expect("directive before comment");
+    matches!(
+        directive.trim().to_lowercase().as_str(),
+        "insert"
+            | "endinsert"
+            | "delete"
+            | "enddelete"
+            | "вставка"
+            | "конецвставки"
+            | "удаление"
+            | "конецудаления"
+    )
+}
+
+struct NstrVariant {
+    language: String,
+    text: String,
+    prefix_lines: Range<usize>,
+    text_lines: Range<usize>,
+}
+
+fn parse_variants(input: &str) -> Result<Vec<NstrVariant>, &'static str> {
     let mut chars = input.chars().peekable();
-    let mut result = Vec::new();
+    let mut result: Vec<NstrVariant> = Vec::new();
+    let mut line = 0;
+    let mut previous_end = 0;
     loop {
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.peek().is_none() {
             break;
         }
@@ -494,21 +589,28 @@ fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
         if !language_code(&code) {
             return Err("invalid NStr language code");
         }
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.next() != Some('=') {
             return Err("expected = after NStr language code");
         }
-        skip_space(&mut chars);
+        line += skip_space(&mut chars);
         if chars.next() != Some('\'') {
             return Err("expected a quoted NStr value");
         }
-        let value = variant_text(&mut chars)?;
-        let code = code.to_ascii_lowercase();
-        if result.iter().any(|(lang, _)| *lang == code) {
+        let text = variant_text(&mut chars)?;
+        let language = code.to_ascii_lowercase();
+        if result.iter().any(|variant| variant.language == language) {
             return Err("repeated NStr language code");
         }
-        result.push((code, value));
-        skip_space(&mut chars);
+        let text_end = line + text.bytes().filter(|&b| b == b'\n').count();
+        result.push(NstrVariant {
+            language,
+            text,
+            prefix_lines: previous_end..line,
+            text_lines: line..text_end,
+        });
+        previous_end = text_end;
+        line = text_end + skip_space(&mut chars);
         match chars.next() {
             None => break,
             Some(';') => (),
@@ -522,10 +624,12 @@ fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
     }
 }
 
-fn skip_space(chars: &mut Peekable<Chars<'_>>) {
+fn skip_space(chars: &mut Peekable<Chars<'_>>) -> usize {
+    let mut lines = 0;
     while chars.peek().is_some_and(|c| c.is_whitespace()) {
-        chars.next();
+        lines += usize::from(chars.next() == Some('\n'));
     }
+    lines
 }
 
 fn variant_text(chars: &mut Peekable<Chars<'_>>) -> Result<String, &'static str> {
@@ -552,8 +656,20 @@ fn normalized_line_breaks(text: &str) -> Cow<'_, str> {
     }
 }
 
+fn order_like_language_tool(variants: &mut [NstrVariant]) {
+    // V8ParametersStringParser uses Java HashMap by default. Its bucket order
+    // gives ru/en/ro, while entries in the same bucket keep insertion order.
+    let capacity = (variants.len() * 4).div_ceil(3).max(16).next_power_of_two();
+    variants.sort_by_key(|variant| {
+        let hash = variant.language.bytes().fold(0_u32, |hash, byte| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+        });
+        (hash ^ (hash >> 16)) as usize & (capacity - 1)
+    });
+}
+
 fn encode_literal(
-    variants: &[(String, String)],
+    variants: &[NstrVariant],
     original: &str,
     module: &str,
     comments: &[(usize, &str)],
@@ -575,30 +691,32 @@ fn encode_literal(
                 .all(|c| matches!(c, ' ' | '\t'))
                 .then_some(indent)
         })
-        .unwrap_or("\t");
+        .unwrap_or("\t\t");
+    let continuation_prefix = format!("{line_break}{indent}");
     let mut encoded = String::from("\"");
-    let mut comments = comments.iter().peekable();
-    let mut continuation = 0;
-    for (index, (lang, text)) in variants.iter().enumerate() {
+    let mut comments: BTreeMap<_, _> = comments.iter().copied().collect();
+    for (index, variant) in variants.iter().enumerate() {
         if index > 0 {
-            encoded.push_str("; ");
+            encoded.push(';');
+            let comment_at = comments
+                .range(variant.prefix_lines.clone())
+                .next()
+                .map(|(&line, _)| line);
+            let prefix = comment_at.and_then(|line| comments.remove(&line));
+            encoded.push_str(prefix.unwrap_or(&continuation_prefix));
+            encoded.push('|');
         }
-        encoded.push_str(lang);
+        encoded.push_str(&variant.language);
         encoded.push_str(" = '");
-        for c in text.chars() {
+        let mut text_lines = variant.text_lines.clone();
+        for c in variant.text.chars() {
             match c {
                 '\'' => encoded.push_str("''"),
                 '"' => encoded.push_str("\"\""),
                 '\n' => {
-                    if let Some((_, prefix)) = comments.next_if(|(index, _)| *index == continuation)
-                    {
-                        encoded.push_str(prefix);
-                    } else {
-                        encoded.push_str(line_break);
-                        encoded.push_str(indent);
-                    }
+                    let prefix = text_lines.next().and_then(|line| comments.remove(&line));
+                    encoded.push_str(prefix.unwrap_or(&continuation_prefix));
                     encoded.push('|');
-                    continuation += 1;
                 }
                 _ => encoded.push(c),
             }
@@ -606,7 +724,7 @@ fn encode_literal(
         encoded.push('\'');
     }
     encoded.push('"');
-    if comments.peek().is_none() {
+    if comments.is_empty() {
         return encoded;
     }
 

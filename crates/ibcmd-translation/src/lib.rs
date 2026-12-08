@@ -2,6 +2,7 @@
 
 mod bsl;
 mod bsl_model;
+mod edt_languages;
 mod interface;
 mod inventory;
 mod model_tree;
@@ -11,14 +12,15 @@ mod template;
 mod xml_apply;
 
 pub use bsl::{
-    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
-    translate_nstr,
+    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrPlaceholderPolicy, NstrStatus,
+    NstrTranslation, preview_nstr, translate_nstr,
 };
 pub use bsl_model::{
     BslCommonModule, BslModelChange, BslModelDiagnostic, BslModelError, BslModelModule,
     BslModelOptions, BslModelOutput, BslModelReference, BslModelVariableRename,
     translate_bsl_model,
 };
+pub use edt_languages::{apply_edt_languages, is_edt_language_manifest};
 pub use interface::{InterfacePart, InterfaceSelection};
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
@@ -117,6 +119,7 @@ struct IndexKey {
 #[derive(Default)]
 pub struct DictionaryProject {
     owner: String,
+    languages: Vec<edt_languages::LanguageManifest>,
     entries: Vec<TranslationEntry>,
     exact: HashMap<IndexKey, Vec<usize>>,
     folded: HashMap<IndexKey, Vec<usize>>,
@@ -175,13 +178,24 @@ impl DictionaryProject {
     ) -> Result<Self, DictionaryError> {
         files.sort();
         let mut languages = Vec::new();
+        let mut manifests = Vec::new();
         for path in &files {
             if path.extension().and_then(|part| part.to_str()) == Some("tlx") {
-                languages.push(read_language(path, &text_at(path)?)?);
+                let xml = text_at(path)?;
+                languages.push(read_language(path, &xml)?);
+                let relative = path.strip_prefix(src).expect("files collected below src");
+                if let Some(slot) = edt_languages::language_slot(relative) {
+                    manifests.push(edt_languages::LanguageManifest {
+                        slot: slot.to_owned(),
+                        path: path.clone(),
+                        xml,
+                    });
+                }
             }
         }
         let mut project = Self {
             owner,
+            languages: manifests,
             ..Self::default()
         };
         for path in files {
@@ -203,9 +217,7 @@ impl DictionaryProject {
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
-                    // Language Tool .lstr files treat \u as a literal u.
-                    let decode_unicode_escapes = extension != "lstr";
-                    for property in properties::parse(&path, &text, decode_unicode_escapes)? {
+                    for property in properties::parse(&path, &text, extension == "lstr")? {
                         let key = IndexKey {
                             domain: format.domain,
                             storage: format.storage,

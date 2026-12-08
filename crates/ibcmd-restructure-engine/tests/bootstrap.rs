@@ -26,6 +26,8 @@ mod constants;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "bootstrap/empty_external_sources.rs"]
+mod empty_external_sources;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
 #[path = "bootstrap/information_registers.rs"]
@@ -38,10 +40,14 @@ mod initial_constants;
 mod initial_enums;
 #[path = "../../../tests/common/initial_resources.rs"]
 mod initial_resources;
+#[path = "../../../tests/common/initial_subsystems.rs"]
+mod initial_subsystems;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
+#[path = "bootstrap/subsystems.rs"]
+mod subsystems;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -210,6 +216,9 @@ struct SourceAdditions {
     accumulation_registers: Option<accumulation_register_source::Case>,
     commands: Option<commands::Case>,
     common_attributes: Option<common_attribute_source::Mode>,
+    external_sources: usize,
+    compatibility_override: Option<&'static str>,
+    subsystems: bool,
 }
 
 fn source_with_additions(
@@ -227,6 +236,19 @@ fn source_with_additions(
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
     };
     let mut configuration = std::fs::read(source.join("Configuration.xml")).unwrap();
+    if let Some(compatibility) = additions.compatibility_override {
+        let original = match profile {
+            BootstrapProfile::Platform83 => "Version8_3_27",
+            BootstrapProfile::Platform85 => "Version8_5_1",
+        };
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace(
+                &format!("<CompatibilityMode>{original}</CompatibilityMode>"),
+                &format!("<CompatibilityMode>{compatibility}</CompatibilityMode>"),
+            )
+            .into_bytes();
+    }
     if profile == BootstrapProfile::Platform83 {
         configuration = String::from_utf8(configuration)
             .unwrap()
@@ -450,6 +472,27 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if additions.external_sources != 0 {
+        empty_external_sources::append_source(
+            &source,
+            version,
+            additions.external_sources,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.subsystems {
+        initial_subsystems::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            catalogs.is_some() && document,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -482,6 +525,19 @@ fn source_with_additions(
         );
         staged_rows.insert(
             format!("{}.0", Uuid::from_u128(initial_commands::PICTURE_ID)),
+            deflate(
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    initial_commands::PNG_BASE64
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+    if additions.subsystems {
+        staged_rows.insert(
+            format!("{}.0", Uuid::from_u128(initial_subsystems::PICTURE_ID)),
             deflate(
                 format!(
                     "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",

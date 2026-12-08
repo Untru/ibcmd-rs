@@ -212,7 +212,12 @@ pub fn is_form_body_8_5_1(body: &ParsedFormBodyBlob) -> bool {
 /// The low-level fragment reader also supports legacy root-59 fragments.
 /// This predicate proves a modern trailer; it is not a publication gate.
 pub fn has_valid_form_body_8_5_1_trailer(body: &ParsedFormBodyBlob) -> bool {
-    root_trailer_schema(&body.layout).is_some()
+    has_valid_form_root_8_5_1_trailer(&body.layout)
+}
+
+/// The same predicate for a raw root layout, before a legacy patch rewrites it.
+pub fn has_valid_form_root_8_5_1_trailer(layout: &str) -> bool {
+    root_trailer_schema(layout).is_some()
 }
 
 fn classify_root_member(fields: &[&str], index: usize) -> FormRootV85TrailerMember {
@@ -1144,6 +1149,52 @@ mod tests {
                 facts.generated_root_panels.len(),
                 mask.count_ones() as usize
             );
+        }
+    }
+
+    #[test]
+    fn child_items_title_location_slot_survives_all_optional_root_panel_masks() {
+        for mask in 0..8 {
+            for code in ["0", "1", "2", "3"] {
+                let mut fields = vec!["59".to_owned()];
+                fields.extend(vec!["0".to_owned(); 12]);
+                fields.extend(["{59,0}".to_owned(), "1".to_owned()]);
+                for slot in 0..12 {
+                    if let Some(role) = [2, 3, 9].iter().position(|candidate| *candidate == slot) {
+                        if mask & (1 << role) != 0 {
+                            fields.push("1".to_owned());
+                            fields.push(generated_panel(-2 - role as i32));
+                        } else {
+                            fields.push("0".to_owned());
+                        }
+                    } else if slot
+                        == ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::tail_slot()
+                    {
+                        fields.push(code.to_owned());
+                    } else {
+                        fields.push("0".to_owned());
+                    }
+                }
+                let body = ParsedFormBodyBlob {
+                    revision: crate::FormBodyRevision::V4,
+                    layout: format!("{{{}}}", fields.join(",")),
+                    module_text: String::new(),
+                    trailing: Vec::new(),
+                    trailing_fields: 0,
+                };
+                let (_, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+                assert_eq!(
+                    facts.root_tail.len(),
+                    FormRootV85TrailerSchema::LOGICAL_MEMBERS,
+                    "mask={mask} code={code}"
+                );
+                assert_eq!(
+                    facts.root_tail
+                        [ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::tail_slot()],
+                    Node::Leaf(code.to_owned()),
+                    "mask={mask} code={code}"
+                );
+            }
         }
     }
 

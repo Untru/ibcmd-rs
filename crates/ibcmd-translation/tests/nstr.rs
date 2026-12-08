@@ -1,5 +1,6 @@
 use ibcmd_translation::{
-    DictionaryProject, KeyCase, NstrOptions, NstrStatus, Storage, preview_nstr, translate_nstr,
+    DictionaryProject, KeyCase, NstrOptions, NstrPlaceholderPolicy, NstrStatus, Storage,
+    preview_nstr, translate_nstr,
 };
 use std::fs;
 
@@ -18,7 +19,103 @@ fn options() -> NstrOptions<'static> {
         target_languages: &["ro"],
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
+        placeholder_policy: NstrPlaceholderPolicy::Validate,
     }
+}
+
+#[test]
+fn marketplace_log_translations_match_language_tool_layout() {
+    let source = concat!(
+        "Function NameForLogEvents() Export\r\n",
+        "\tReturn NStr(\"en = 'Marketplace integration'\");\r\n",
+        "EndFunction\r\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let key = "Method.NameForLogEvents.NStr.Marketplace\\ integration.Lines";
+    dictionary(root, &format!("{key}=Integrare cu marketplace-uri\n"));
+    fs::write(
+        root.join("src/CommonModules/Labels/Module_ru.lstr"),
+        format!("{key}=Интеграция с маркетплейсами\n"),
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut settings = options();
+    settings.target_languages = &["ro", "ru"];
+
+    let result = translate_nstr(source, &dictionaries, &settings).unwrap();
+    assert_eq!(
+        result.text,
+        concat!(
+            "Function NameForLogEvents() Export\r\n",
+            "\tReturn NStr(\"ru = 'Интеграция с маркетплейсами';\r\n",
+            "\t\t|en = 'Marketplace integration';\r\n",
+            "\t\t|ro = 'Integrare cu marketplace-uri'\");\r\n",
+            "EndFunction\r\n",
+        )
+    );
+    let repeated = translate_nstr(&result.text, &dictionaries, &settings).unwrap();
+    assert_eq!(repeated.text, result.text);
+}
+
+#[test]
+fn query_extension_directives_do_not_block_neighboring_nstr() {
+    let source = include_str!("fixtures/extension_query_edits.bsl");
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Caption.NStr.Order\\ %1.Lines=Comandă %1\n",
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    let line_break = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    assert_eq!(
+        result.text,
+        source.replace(
+            "en = 'Order %1'",
+            &format!("en = 'Order %1';{line_break}\t\t|ro = 'Comandă %1'")
+        )
+    );
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
+}
+
+#[test]
+fn language_tool_policy_uses_dictionary_text_and_reports_placeholder_mismatch() {
+    let source = "Function Caption()\n    Return NStr(\"en = 'Item %1'\");\nEndFunction\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Caption.NStr.Item\\ %1.Lines=Articol %2\n",
+    )];
+    let mut compatibility = options();
+    compatibility.placeholder_policy = NstrPlaceholderPolicy::LanguageTool;
+    let preview = preview_nstr(source, &dictionaries, &compatibility).unwrap();
+    assert_eq!(preview[0].status, NstrStatus::Translated);
+    assert_eq!(preview[0].value.as_deref(), Some("Articol %2"));
+    assert!(
+        preview[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("changed placeholders")
+    );
+    assert_eq!(preview[0].origins[0].line, 1);
+    let applied = translate_nstr(source, &dictionaries, &compatibility).unwrap();
+    assert_eq!(
+        applied.text,
+        concat!(
+            "Function Caption()\n",
+            "    Return NStr(\"en = 'Item %1';\n",
+            "\t\t|ro = 'Articol %2'\");\n",
+            "EndFunction\n",
+        )
+    );
+    assert_eq!(applied.findings[0].description, preview[0].description);
+    assert!(translate_nstr(source, &dictionaries, &options()).is_err());
 }
 
 #[test]
@@ -42,11 +139,14 @@ fn separate_methods_get_different_values_and_explicit_language_argument_is_prese
         first.text,
         concat!(
             "Function Heading() Export\r\n",
-            "\tReturn NStr(\"en = 'Order %1'; ru = 'Заказ %1'; ro = 'Comanda %1'\", \"ro\");\r\n",
+            "\tReturn NStr(\"ru = 'Заказ %1';\r\n",
+            "\t\t|en = 'Order %1';\r\n",
+            "\t\t|ro = 'Comanda %1'\", \"ro\");\r\n",
             "EndFunction\r\n",
             "\r\n",
             "Function Shipping() Export\r\n",
-            "\tReturn NStr(\"en = 'Order %1'; ro = 'Expediere %1'\");\r\n",
+            "\tReturn NStr(\"en = 'Order %1';\r\n",
+            "\t\t|ro = 'Expediere %1'\");\r\n",
             "EndFunction\r\n",
         )
     );
@@ -109,7 +209,9 @@ fn comments_between_continuations_are_kept_without_changing_lookup_values() {
         "\tReturn NStr(\"en = 'First\r\n",
         "\t\t// Keep this source comment with its continuation.\r\n",
         "\t\t// The text containing \"quote\" and %Marker% is not part of the key.\r\n",
-        "\t\t|Second'; ro = 'Vechi\r\n",
+        "\t\t|Second';\r\n",
+        "\t\t// Keep the comment between language variants.\r\n",
+        "\t\t|ro = 'Vechi\r\n",
         "\t\t// Keep the old translation comment too.\r\n",
         "\t\t|Rând'\");\r\n",
     );
@@ -128,7 +230,9 @@ fn comments_between_continuations_are_kept_without_changing_lookup_values() {
     assert!(result.text.contains(query));
     assert!(result.text.contains(concat!(
         "\t\t// The text containing \"quote\" and %Marker% is not part of the key.\r\n",
-        "\t\t|Second'; ro = 'Nou'\"",
+        "\t\t|Second';\r\n",
+        "\t\t// Keep the comment between language variants.\r\n",
+        "\t\t|ro = 'Nou'\"",
         "\r\n\t\t// Keep the old translation comment too.\r\n",
         "\t\t);",
     )));
@@ -277,6 +381,8 @@ fn malformed_numeric_placeholders_cannot_be_introduced() {
     );
     let temp = tempfile::tempdir().unwrap();
     let key = "Method.Heading.NStr.Order\\ %1.Lines";
+    let mut compatibility = options();
+    compatibility.placeholder_policy = NstrPlaceholderPolicy::LanguageTool;
     for malformed in ["%(3", "%(3x)", "%(0)"] {
         let value = format!("Comanda %1 {malformed}");
         let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
@@ -285,6 +391,7 @@ fn malformed_numeric_placeholders_cannot_be_introduced() {
         let error = translate_nstr(source, &dictionaries, &options())
             .expect_err("a malformed placeholder must block apply");
         assert!(error.message.contains("malformed placeholder"), "{error}");
+        assert!(translate_nstr(source, &dictionaries, &compatibility).is_err());
     }
 
     let value = "%1 at 95%(before tax); escaped %%(3";
@@ -317,7 +424,7 @@ fn dictionary_line_breaks_round_trip_through_bsl_continuations() {
         assert_eq!(again[0].value.as_deref(), Some(value));
         assert_eq!(result.findings[0].value.as_deref(), Some(value));
         assert!(result.text.contains(&format!(
-            "ro = 'Comanda %1{line_break}\t|{line_break}\t|Linie{line_break}\t|Ultima'"
+            "ro = 'Comanda %1{line_break}\t\t|{line_break}\t\t|Linie{line_break}\t\t|Ultima'"
         )));
         let repeated = translate_nstr(&result.text, &dictionaries, &options()).unwrap();
         assert_eq!(repeated.text, result.text);

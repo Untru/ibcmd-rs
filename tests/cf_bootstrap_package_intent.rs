@@ -171,6 +171,73 @@ fn incomplete_extension_and_external_families_are_never_published_as_cf() {
 }
 
 #[test]
+fn cfe_bootstrap_reports_all_missing_adopted_register_witnesses() {
+    let scratch = Scratch::new();
+    let configuration = configuration()
+        .replace(
+            "<CompatibilityMode>Version8_3_24</CompatibilityMode>",
+            concat!(
+                "<ObjectBelonging>Adopted</ObjectBelonging>",
+                "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>",
+                "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>",
+            ),
+        )
+        .replace(
+            "<ChildObjects/>",
+            concat!(
+                "<ChildObjects><InformationRegister>HistoryA</InformationRegister>",
+                "<InformationRegister>HistoryB</InformationRegister></ChildObjects>",
+            ),
+        );
+    let source = scratch.source("Configuration.xml", &configuration);
+    let registers = source.join("InformationRegisters");
+    fs::create_dir(&registers).unwrap();
+    let sparse = include_str!(
+        "../crates/ibcmd-edt/tests/fixtures/extension-adoption/sparse-register/designer-sparse.xml"
+    );
+    for (name, prefix) in [("HistoryA", 'a'), ("HistoryB", 'b')] {
+        let register = sparse
+            .replace("ProbeSparseHistory", name)
+            .replace("d1000000", &format!("{prefix}2000000"))
+            .replace("b1000000", &format!("{prefix}3000000"));
+        fs::write(registers.join(format!("{name}.xml")), register).unwrap();
+    }
+    let witness = scratch.0.join("witness");
+    fs::create_dir(&witness).unwrap();
+    fs::write(witness.join("Configuration.xml"), &configuration).unwrap();
+    let output = scratch.0.join("blocked.cfe");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "bootstrap", "--platform", "8.3.27.2214"])
+        .arg(&source)
+        .arg(&output)
+        .arg("--extension-source")
+        .arg(&witness)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+
+    assert!(!result.status.success());
+    assert!(!output.exists());
+    let report: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert!(report["publication"].is_null());
+    let missing = report["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|error| error["code"] == "extension_reference_invalid")
+        .map(|error| error["element"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        missing,
+        [
+            "InformationRegisters/HistoryA.xml",
+            "InformationRegisters/HistoryB.xml",
+        ],
+        "{report}"
+    );
+}
+
+#[test]
 fn renamed_prefixed_extension_and_explicit_xml_file_are_addressed() {
     let xml = format!(
         r#"<a:MetaDataObject xmlns:a="{MD}" version="2.20"><b:Configuration xmlns:b="{MD}" uuid="{ROOT_UUID}"><b:Properties><c:NamePrefix xmlns:c="{MD}">Own_</c:NamePrefix><c:ConfigurationExtensionCompatibilityMode xmlns:c="{MD}">Version8_3_27</c:ConfigurationExtensionCompatibilityMode><c:ConfigurationExtensionPurpose xmlns:c="{MD}">Customization</c:ConfigurationExtensionPurpose></b:Properties></b:Configuration></a:MetaDataObject>"#

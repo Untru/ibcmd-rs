@@ -85,6 +85,7 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         target_languages: &["RO"],
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
+        placeholder_policy: Default::default(),
         scopes: &[],
     }
 }
@@ -277,6 +278,76 @@ fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
             apply_xml_translations(&result.tree, None, &dictionaries, &options(format)).unwrap();
         assert!(again.changed.is_empty());
         assert_eq!(again.tree, result.tree);
+    }
+}
+
+#[test]
+fn translates_edt_form_command_captions() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path(), "a", "Comandă")];
+    let path = "src/CommonForms/Details/Form.form";
+    let original = source(Edt, true);
+    let tree = SourceTree::new(
+        original
+            .entries()
+            .iter()
+            .map(|file| {
+                if file.path().as_str() == path {
+                    entry(path, include_str!("fixtures/edt_form_commands.form"))
+                } else {
+                    file.clone()
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    let form = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    assert!(
+        std::str::from_utf8(form.bytes())
+            .unwrap()
+            .contains("<value>Deschide</value>")
+    );
+}
+
+#[test]
+fn adopted_edt_form_and_base_snapshot_use_distinct_dictionary_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let form = "src/CommonForms/Details/Form.form";
+    let base = "src/CommonForms/Details/BaseForm/Form.form";
+    for (path, value) in [(form, "Current title"), (base, "Base title")] {
+        let dictionary = temp.path().join(path.replace(".form", "_ro.lstr"));
+        fs::create_dir_all(dictionary.parent().unwrap()).unwrap();
+        fs::write(dictionary, format!("Item.Field.Title={value}\n")).unwrap();
+    }
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let fixture = include_str!("fixtures/edt_base_form_caption.form");
+    let original = source(Edt, true);
+    let mut entries = original
+        .entries()
+        .iter()
+        .filter(|file| file.path().as_str() != form)
+        .cloned()
+        .collect::<Vec<_>>();
+    entries.extend([entry(form, fixture), entry(base, fixture)]);
+    let tree = SourceTree::new(entries).unwrap();
+    let result = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    for (path, value) in [(form, "Current title"), (base, "Base title")] {
+        let file = result
+            .tree
+            .entries()
+            .iter()
+            .find(|file| file.path().as_str() == path)
+            .unwrap();
+        assert!(
+            std::str::from_utf8(file.bytes()).unwrap().contains(value),
+            "{path}"
+        );
     }
 }
 

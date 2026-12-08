@@ -182,7 +182,9 @@ impl LocusMap for DesignerConfiguration {
             cfg::F_FORM_DATA_SETTINGS_STORAGE => plain(PP_FORM_DATA_SETTINGS),
             cfg::F_DYNAMIC_LISTS_USER_SETTINGS_STORAGE => plain(PP_DYN_LISTS_USER_SETTINGS),
             cfg::F_URL_EXTERNAL_DATA_STORAGE => plain(PP_URL_EXT_DATA),
-            cfg::F_CONTENT => plain(PP_CONTENT),
+            cfg::F_CONTENT => {
+                p(PP_CONTENT, Codec::RefList(formats_xml::ref_list::RefListDialect::DesignerItem))
+            }
             cfg::F_DEFAULT_REPORT_FORM => plain(PP_DEFAULT_REPORT_FORM),
             cfg::F_DEFAULT_REPORT_VARIANT_FORM => plain(PP_DEFAULT_REPORT_VARIANT),
             cfg::F_DEFAULT_REPORT_SETTINGS_FORM => plain(PP_DEFAULT_REPORT_SETTINGS),

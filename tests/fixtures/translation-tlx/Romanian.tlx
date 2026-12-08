@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<v8lang:V8TranslateLanguage xmi:version="2.0" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" xmlns:v8lang="http://1c.ru/langtool/v8/dt/lang/model" uuid="238ea41d-d2c3-4962-bd18-6dc680b0d1ae" extendedConfigurationObject="593169d5-101b-423a-965b-b4c745dea4be">
+  <name>Romanian</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:LanguageExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <languageCode>Checked</languageCode>
+  </extension>
+  <languageCode>ro</languageCode>
+  <option>INTERFACE_ONLY</option>
+</v8lang:V8TranslateLanguage>

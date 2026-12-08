@@ -138,7 +138,10 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
             _ => None,
         };
     }
-    if file == "Form.form" && is_form_directory(&parts) {
+    if file == "Form.form"
+        && (is_form_directory(&parts)
+            || matches!(parts.as_slice(), [form @ .., "BaseForm"] if is_form_directory(form)))
+    {
         return Some((Form, format!("{directory}/Form")));
     }
     if matches!(file, "Template.mxlx" | "Template.dcs") && is_template_directory(&parts) {
