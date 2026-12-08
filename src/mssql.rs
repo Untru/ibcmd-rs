@@ -50,7 +50,7 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_picture_policy, compile_scalar_source_template,
+    compile_evidenced_template_with_source_policy, compile_scalar_source_template,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
@@ -2612,13 +2612,18 @@ pub(crate) fn compile_dcs_template_body(
                 } else {
                     ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Stored
                 };
-            compile_evidenced_template_with_picture_policy(
+            compile_evidenced_template_with_source_policy(
                 TemplateKind::DataCompositionSchema,
                 TemplateSource::Bytes(bytes),
                 source.dcs_style_items(),
                 &resolver,
                 picture_refs.as_ref(),
-                empty_spelling,
+                ibcmd_compiler::compiler::bodies::dcs::DcsSourcePolicy {
+                    empty_picture: empty_spelling,
+                    script: source.configuration_script_variant().unwrap_or(
+                        ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::Russian,
+                    ),
+                },
             )
         }
         None => compile_evidenced_template(
@@ -4509,9 +4514,9 @@ fn stage_source_objects_patch(
             } else {
                 Vec::new()
             };
-            override_stage::removal(&names, &plan, dynamic)
+            override_stage::removal(&names, &plan, dynamic)?
         } else {
-            override_stage::removal(&[], &plan, Vec::new())
+            override_stage::removal(&[], &plan, Vec::new())?
         };
         if !removal.object_rows.is_empty() {
             patched_versions.blob = override_stage::drop_versions_entries(

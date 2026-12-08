@@ -36,23 +36,20 @@ use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
 
+use ibcmd_format_schema::mxl::{
+    ARRAY_VALUE_TYPE, CELL_LINE_KIND, CHART_DRAWING_TYPE, CHART_DRAWING_VALUE_PREFIX,
+    CURRENT_CONFIG_NS, DEFAULT_GROUP_COLOR_SPELLINGS, DRAWING_BORDER_FLAG_TAGS, DRAWING_LINE_KIND,
+    GANTT_CHART_DRAWING_TYPE, GANTT_CHART_DRAWING_VALUE_PREFIX, MxlFormatMember,
+    MxlPrintSettingKind, PALETTE_COLORS_NS, REFERENCE_VALUE_TYPE, STRUCTURE_VALUE_TYPE,
+    SYSTEM_FONTS_NS, WEB_COLORS_NS, WINDOWS_COLORS_NS, mxl_drawing_picture_size_code,
+    mxl_format_enum_code, mxl_format_member, mxl_pattern_code, mxl_print_enum_record,
+    mxl_print_setting, mxl_report_style_color as report_style_color,
+};
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_module_blob::{PackedRawDeflatedBlob, deflate_raw, hex_sha256};
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
-const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
-/// The value type a stored `<r>` reference carries; the XML publishes only the
-/// index, and every stored reference of both corpora names this type.
-const REFERENCE_VALUE_TYPE: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
-const STRUCTURE_VALUE_TYPE: &str = "4238019d-7e49-4fc9-91db-b6b951d5cf8e";
-const ARRAY_VALUE_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
-const PALETTE_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
-const WEB_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
-const WINDOWS_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
-const CURRENT_CONFIG_NS: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
-const SYSTEM_FONTS_NS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 
 /// The stored body of a `Template.xml`, from `{8,` to the closing brace, with
 /// the platform's line layout (CRLF before every `{` but the first and before
@@ -1495,14 +1492,8 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 } else {
                     self.picture_ref(picture - 1)? + 1
                 };
-                let size = match picture_size {
-                    "RealSize" => 0,
-                    "Stretch" => 1,
-                    "Proportionally" => 2,
-                    "Tile" => 3,
-                    "AutoSize" => 4,
-                    "ByFontSize" => 7,
-                    other => bail!("a picture drawing's <pictureSize> {other} has no stored code"),
+                let Some(size) = mxl_drawing_picture_size_code(picture_size) else {
+                    bail!("unsupported picture drawing size: {picture_size}");
                 };
                 format!("{{{head},5,{geometry},{id},{picture},{size},{auto_size}}}")
             }
@@ -1542,11 +1533,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     /// the chart's own members -- `{11},{74,…}` for a chart, `{19,…}` for a
     /// Gantt chart -- in one more pair of braces.
     fn chart(&self, object: &Node, gantt: bool) -> Result<(&'static str, String)> {
-        const CHART_TYPE: &str = "a8b97779-1a4b-4059-b09c-807f86d2a461";
-        const GANTT_CHART_TYPE: &str = "e5fdc112-5c84-4a16-9728-72b85692b6e2";
-        const CHART_VALUE: &str = "{0,1,\"Chart\",{\"#\",3543ef08-3316-4f7e-9447-0cd0a1cbf1d5,";
-        const GANTT_CHART_VALUE: &str =
-            "{0,1,\"GanttChart\",{\"#\",3a6e63bf-16aa-42eb-b48c-2fff9670ad2f,";
         let expected = if gantt {
             "d3p1:GanttChart"
         } else {
@@ -1576,7 +1562,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     &settings,
                     crate::compiler::bodies::form_chart::ChartHost::SpreadsheetTemplate,
                 )?,
-                GANTT_CHART_VALUE,
+                GANTT_CHART_DRAWING_VALUE_PREFIX,
             )
         } else {
             (
@@ -1584,7 +1570,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     &settings,
                     crate::compiler::bodies::form_chart::ChartHost::SpreadsheetTemplate,
                 )?,
-                CHART_VALUE,
+                CHART_DRAWING_VALUE_PREFIX,
             )
         };
         let members = value
@@ -1625,7 +1611,14 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 expected.get(at).map(String::as_str).unwrap_or("<end>"),
             );
         }
-        Ok((if gantt { GANTT_CHART_TYPE } else { CHART_TYPE }, field))
+        Ok((
+            if gantt {
+                GANTT_CHART_DRAWING_TYPE
+            } else {
+                CHART_DRAWING_TYPE
+            },
+            field,
+        ))
     }
 
     /// Every `style:<name>` element text naming a configuration style item,
@@ -1854,51 +1847,17 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         for member in &settings.children {
             let value = member.text.as_str();
             let what = format!("<printSettings><{}>", member.name);
-            let (key, stored) = match member.name.as_str() {
-                "paper" => (0, number(value, &what)?),
-                "pageSize" => (0, format!("{{\"S\",{}}}", quote(value))),
-                "pageOrientation" => (
-                    1,
-                    match value {
-                        "Portrait" => "{\"N\",1}".to_string(),
-                        "Landscape" => "{\"N\",2}".to_string(),
-                        other => bail!("{what} {other} has no stored code"),
-                    },
-                ),
-                "scale" => (2, number(value, &what)?),
-                "collate" => (3, flag(value, &what)?),
-                "copies" => (4, number(value, &what)?),
-                "perPage" => (5, number(value, &what)?),
-                "topMargin" => (6, number(value, &what)?),
-                "leftMargin" => (7, number(value, &what)?),
-                "bottomMargin" => (8, number(value, &what)?),
-                "rightMargin" => (9, number(value, &what)?),
-                "headerSize" => (10, number(value, &what)?),
-                "footerSize" => (11, number(value, &what)?),
-                "fitToPage" => (12, flag(value, &what)?),
-                "blackAndWhite" => (13, flag(value, &what)?),
-                "printerName" => (14, format!("{{\"S\",{}}}", quote(value))),
-                "paperSource" => (15, number(value, &what)?),
-                "pageWidth" => (16, decimal(value, &what)?),
-                "pageHeight" => (17, decimal(value, &what)?),
-                "duplexType" => (
-                    19,
-                    match value {
-                        "None" => "{\"N\",1}".to_string(),
-                        "FlipPagesLeft" => "{\"N\",2}".to_string(),
-                        "UsePrinterSettings" => "{\"N\",4}".to_string(),
-                        other => bail!("{what} {other} has no stored code"),
-                    },
-                ),
-                "pagePlacementAlternation" => (
-                    20,
-                    match value {
-                        "Auto" => "{\"N\",0}".to_string(),
-                        other => bail!("{what} {other} has no stored code"),
-                    },
-                ),
-                "firstPageNumber" => (21, number(value, &what)?),
-                other => bail!("<printSettings><{other}> has no writer"),
+            let Some((key, kind)) = mxl_print_setting(member.name.as_str()) else {
+                bail!("{what} has no writer");
+            };
+            let stored = match kind {
+                MxlPrintSettingKind::Number => number(value, &what)?,
+                MxlPrintSettingKind::QuotedString => format!("{{\"S\",{}}}", quote(value)),
+                MxlPrintSettingKind::Flag => flag(value, &what)?,
+                MxlPrintSettingKind::Decimal => decimal(value, &what)?,
+                MxlPrintSettingKind::Enum(enum_kind) => mxl_print_enum_record(enum_kind, value)
+                    .ok_or_else(|| anyhow!("{what} {value} has no stored code"))?
+                    .to_string(),
             };
             if entries.iter().any(|(existing, _)| *existing == key) {
                 bail!("{what} is spelled twice");
@@ -1932,14 +1891,8 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             None => "0,0,0,0".to_string(),
             Some(area) => repeat_rows_slots(area)?,
         };
-        let defaults = [
-            "style:FormBackColor",
-            "style:FormTextColor",
-            "style:FormBackColor",
-            "style:FormTextColor",
-        ];
         let mut slots = Vec::with_capacity(4);
-        for (role, default) in defaults.iter().enumerate() {
+        for (role, default) in DEFAULT_GROUP_COLOR_SPELLINGS.iter().enumerate() {
             let slot = match self.document.group_colors[role] {
                 Some(node) => self.color_slot(node, &node.text)?,
                 None => self.palette_slot_for_spelling(default, None)?,
@@ -1987,145 +1940,68 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         for member in &node.children {
             let text = member.text.as_str();
             let what = format!("<format><{}>", member.name);
-            match member.name.as_str() {
-                "font" => {
+            let Some(kind) = mxl_format_member(member.name.as_str(), drawing) else {
+                bail!(
+                    "{what} has no writer{}",
+                    if drawing { " on a drawing format" } else { "" }
+                );
+            };
+            match kind {
+                MxlFormatMember::Font => {
                     let index = parse_usize(text, &what)?;
                     if index >= self.document.fonts.len() {
                         bail!("{what} names font {index} of {}", self.document.fonts.len());
                     }
                     put(0, self.fonts.intern(index).to_string());
                 }
-                // A drawing's format spends members 1, 3 and 4 on its own
-                // border, the packed `drawingHave*Border` flags and `print`.
-                "border" if !drawing => {
+                MxlFormatMember::AllBorders => {
                     let line = self.line_ref(text, &what)?;
                     for bit in 1..=4 {
                         put(bit, line.to_string());
                     }
                 }
-                "leftBorder" if !drawing => put(1, self.line_ref(text, &what)?.to_string()),
-                "topBorder" => put(2, self.line_ref(text, &what)?.to_string()),
-                "rightBorder" if !drawing => put(3, self.line_ref(text, &what)?.to_string()),
-                "bottomBorder" if !drawing => put(4, self.line_ref(text, &what)?.to_string()),
-                "drawingBorder" if drawing => put(1, self.line_ref(text, &what)?.to_string()),
-                "drawingHaveLeftBorder"
-                | "drawingHaveTopBorder"
-                | "drawingHaveRightBorder"
-                | "drawingHaveBottomBorder"
-                    if drawing => {}
-                "print" if drawing => put(
-                    4,
-                    if parse_bool(text, &what)? { "0" } else { "1" }.to_string(),
-                ),
-                "borderColor" => put(5, self.color_slot(member, text)?.to_string()),
-                "height" => put(6, parse_i64(text, &what)?.to_string()),
-                "width" => put(7, parse_usize(text, &what)?.to_string()),
-                "horizontalAlignment" => put(
-                    8,
-                    match text {
-                        "Left" => "0",
-                        "Right" => "2",
-                        "Justify" => "4",
-                        "Auto" => "5",
-                        "Center" => "6",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "verticalAlignment" => put(
-                    9,
-                    match text {
-                        "Top" => "0",
-                        "Center" => "24",
-                        "Bottom" => "8",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "textColor" => put(10, self.color_slot(member, text)?.to_string()),
-                "backColor" => put(11, self.color_slot(member, text)?.to_string()),
-                "pattern" => put(12, pattern_code(text, &what)?.to_string()),
-                "patternColor" => put(13, self.color_slot(member, text)?.to_string()),
-                "textPlacement" => put(
-                    14,
-                    match text {
-                        "Auto" => "0",
-                        "Cut" => "1",
-                        "Block" => "2",
-                        "Wrap" => "3",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "fillType" => put(
-                    15,
-                    match text {
-                        "Text" => "0",
-                        "Parameter" => "1",
-                        "Template" => "2",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "protection" => put(
-                    16,
-                    if parse_bool(text, &what)? { "0" } else { "1" }.to_string(),
-                ),
-                "hidden" => put(17, u8::from(parse_bool(text, &what)?).to_string()),
-                "textOrientation" => put(18, parse_usize(text, &what)?.to_string()),
-                "detailsUse" => put(
-                    19,
-                    match text {
-                        "Cell" => "0",
-                        "Row" => "1",
-                        "WithoutProcessing" => "2",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "bySelectedColumns" => put(20, u8::from(parse_bool(text, &what)?).to_string()),
-                "markNegatives" => put(21, u8::from(parse_bool(text, &what)?).to_string()),
-                "containsValue" => put(22, u8::from(parse_bool(text, &what)?).to_string()),
-                "valueType" => {
-                    let entry = self.value_type_entry(member)?;
-                    put(23, self.value_types.intern(entry).to_string());
+                MxlFormatMember::LineRef(bit) => put(bit, self.line_ref(text, &what)?.to_string()),
+                MxlFormatMember::DrawingBorderFlagIgnored => {}
+                MxlFormatMember::InvertedBool(bit) => {
+                    put(bit, u8::from(!parse_bool(text, &what)?).to_string());
                 }
-                "format" => {
-                    let entry = localized_items(member, "format")?;
-                    put(24, self.number_formats.intern(entry).to_string());
+                MxlFormatMember::BoolFlag(bit) => {
+                    put(bit, u8::from(parse_bool(text, &what)?).to_string());
                 }
-                "controlType" => {
-                    let entry = uuid_text(text, &what)?;
-                    put(25, self.control_types.intern(entry).to_string());
-                }
-                "hyperLink" => put(26, u8::from(parse_bool(text, &what)?).to_string()),
-                "autoMarkIncomplete" => put(28, u8::from(parse_bool(text, &what)?).to_string()),
-                "markIncomplete" => {
+                MxlFormatMember::MarkIncompleteFalseOnly => {
                     if parse_bool(text, &what)? {
                         bail!("{what} true has no stored code");
                     }
-                    put(29, "0".to_string());
+                    put(29, 0u8.to_string());
                 }
-                "indent" => put(30, parse_usize(text, &what)?.to_string()),
-                "autoIndent" => put(31, parse_usize(text, &what)?.to_string()),
-                "editFormat" => {
-                    let entry = localized_items(member, "editFormat")?;
-                    put(32, self.number_formats.intern(entry).to_string());
+                MxlFormatMember::ColorSlot(bit) => {
+                    put(bit, self.color_slot(member, text)?.to_string());
                 }
-                "columnSizeChange" => put(
-                    33,
-                    match text {
-                        "Normal" => "0",
-                        "QuickChange" => "1",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "mask" => {
-                    let entry = localized_items(member, "mask")?;
+                MxlFormatMember::I64(bit) => put(bit, parse_i64(text, &what)?.to_string()),
+                MxlFormatMember::Usize(bit) => put(bit, parse_usize(text, &what)?.to_string()),
+                MxlFormatMember::Pattern => put(12, pattern_code(text, &what)?.to_string()),
+                MxlFormatMember::Enum(bit, enum_kind) => {
+                    let code = mxl_format_enum_code(enum_kind, text)
+                        .ok_or_else(|| anyhow!("{what} {text} has no stored code"))?;
+                    put(bit, code.to_string());
+                }
+                MxlFormatMember::ValueType => {
+                    let entry = self.value_type_entry(member)?;
+                    put(23, self.value_types.intern(entry).to_string());
+                }
+                MxlFormatMember::NumberFormat(bit) => {
+                    let entry = localized_items(member, member.name.as_str())?;
+                    put(bit, self.number_formats.intern(entry).to_string());
+                }
+                MxlFormatMember::ControlType => {
+                    let entry = uuid_text(text, &what)?;
+                    put(25, self.control_types.intern(entry).to_string());
+                }
+                MxlFormatMember::Mask => {
+                    let entry = localized_items(member, member.name.as_str())?;
                     put(34, self.masks.intern(entry).to_string());
                 }
-                "picIndex" => {
+                MxlFormatMember::PicIndex => {
                     let index = parse_usize(text, &what)?;
                     let stored = if index == 0 {
                         0
@@ -2134,74 +2010,12 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     };
                     put(35, stored.to_string());
                 }
-                "picHorizontalAlignment" => put(
-                    36,
-                    match text {
-                        "Left" => "0",
-                        "Right" => "2",
-                        "Auto" => "5",
-                        "Center" => "6",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "picVerticalAlignment" => put(
-                    37,
-                    match text {
-                        "Top" => "0",
-                        "Center" => "24",
-                        "Bottom" => "8",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "pictureSizeMode" => put(
-                    38,
-                    match text {
-                        "RealSize" => "0",
-                        "Stretch" => "1",
-                        "Proportionally" => "2",
-                        "AutoSize" => "4",
-                        "ByFontSize" => "7",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "textPosition" => put(
-                    39,
-                    match text {
-                        "Left" => "0",
-                        "Right" => "1",
-                        "Top" => "2",
-                        "Bottom" => "3",
-                        "OnTop" => "4",
-                        "Auto" => "5",
-                        other => bail!("{what} {other} has no stored code"),
-                    }
-                    .to_string(),
-                ),
-                "autoWidthCalculation" => put(40, u8::from(parse_bool(text, &what)?).to_string()),
-                "widthWeightFactor" => put(41, parse_usize(text, &what)?.to_string()),
-                "leftMargin" => put(42, parse_usize(text, &what)?.to_string()),
-                "topMargin" => put(43, parse_usize(text, &what)?.to_string()),
-                "rightMargin" => put(44, parse_usize(text, &what)?.to_string()),
-                "bottomMargin" => put(45, parse_usize(text, &what)?.to_string()),
-                other => bail!(
-                    "<format><{other}> has no writer{}",
-                    if drawing { " on a drawing format" } else { "" }
-                ),
             }
         }
         if drawing {
             // The four packed flags share member 3.
-            let flags = [
-                "drawingHaveLeftBorder",
-                "drawingHaveTopBorder",
-                "drawingHaveRightBorder",
-                "drawingHaveBottomBorder",
-            ];
             let mut packed = None::<u32>;
-            for (bit, tag) in flags.iter().enumerate() {
+            for (bit, tag) in DRAWING_BORDER_FLAG_TAGS.iter().enumerate() {
                 if let Some(flag) = node.child(tag) {
                     let value = parse_bool(&flag.text, tag)?;
                     let current = packed.get_or_insert(0);
@@ -3178,28 +2992,7 @@ fn font_height(text: &str) -> Result<String> {
 }
 
 fn pattern_code(text: &str, what: &str) -> Result<usize> {
-    match text {
-        "Solid" => Ok(0),
-        "WithoutPattern" => Ok(255),
-        other => other
-            .strip_prefix("Pattern")
-            .and_then(|number| number.parse::<usize>().ok())
-            .filter(|number| (1..=18).contains(number))
-            .ok_or_else(|| anyhow!("{what} {other} has no stored code")),
-    }
-}
-
-/// The report colours: the slot stores the colour's own value and an
-/// override names the style. Every override of both corpora pairs each code
-/// with exactly this value.
-fn report_style_color(name: &str) -> Option<(i32, u32)> {
-    Some(match name {
-        "ReportHeaderBackColor" => (-25, 12_971_252),
-        "ReportGroup1BackColor" => (-26, 14_217_976),
-        "ReportGroup2BackColor" => (-27, 15_530_491),
-        "ReportLineColor" => (-28, 8_765_644),
-        _ => return None,
-    })
+    mxl_pattern_code(text).ok_or_else(|| anyhow!("{what} {text} has no stored code"))
 }
 
 #[cfg(test)]

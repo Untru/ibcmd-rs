@@ -87,6 +87,13 @@ pub(super) struct Plan {
     pub removed: Vec<String>,
     /// Individual module rows of objects that stay in a full import.
     pub removed_modules: HashSet<String>,
+    pub removed_template_body: Option<RetainedTemplateBodyRemoval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RetainedTemplateBodyRemoval {
+    pub owner: uuid::Uuid,
+    pub descriptor: uuid::Uuid,
 }
 
 impl Plan {
@@ -95,6 +102,7 @@ impl Plan {
             && self.changed.is_empty()
             && self.removed.is_empty()
             && self.removed_modules.is_empty()
+            && self.removed_template_body.is_none()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -581,7 +589,7 @@ pub(super) struct Removal {
     pub deleted: Vec<String>,
 }
 
-pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Removal {
+pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Result<Removal> {
     let mut object_rows = rows_of_objects(versions, &plan.removed);
     object_rows.extend(
         versions
@@ -589,16 +597,42 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
             .filter(|name| plan.removed_modules.contains(&name.to_ascii_lowercase()))
             .cloned(),
     );
+    if let Some(template) = &plan.removed_template_body {
+        let suffix = crate::metadata_model::bodies_rows::body_row_suffix("Template")
+            .context("missing stored Template body name")?;
+        let owner = template.owner.to_string();
+        let descriptor = template.descriptor.to_string();
+        let body = format!("{descriptor}.{suffix}");
+        anyhow::ensure!(
+            dynamic.is_empty()
+                && object_rows.is_empty()
+                && plan.removed.is_empty()
+                && plan.removed_modules.is_empty()
+                && plan.added.is_empty()
+                && plan.changed.is_empty()
+                && [&owner, &descriptor, &body].iter().all(|name| versions
+                    .iter()
+                    .filter(|stored| stored.eq_ignore_ascii_case(name))
+                    .count()
+                    == 1),
+            "retained Catalog template body omission requires an isolated exact versions inventory"
+        );
+        let name = versions
+            .iter()
+            .find(|stored| stored.eq_ignore_ascii_case(&body))
+            .context("template body missing from retained versions")?;
+        object_rows.push(name.clone());
+    }
     let mut deleted = object_rows.clone();
     for name in dynamic {
         if !deleted.contains(&name) {
             deleted.push(name);
         }
     }
-    Removal {
+    Ok(Removal {
         object_rows,
         deleted,
-    }
+    })
 }
 
 /// A short report of what the stage built and removed, for the import's JSON.
@@ -713,7 +747,8 @@ mod tests {
                 "DynamicallyUpdated".to_string(),
                 "keep_dynupdate_x".to_string(),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(removal.object_rows, ["obj", "obj.0", "keep.0"]);
         assert_eq!(
             removal.deleted,
@@ -725,6 +760,25 @@ mod tests {
                 "keep_dynupdate_x"
             ]
         );
+    }
+
+    #[test]
+    fn text_template_omission_requires_all_three_exact_retained_versions() {
+        let owner = uuid::Uuid::from_u128(1);
+        let descriptor = uuid::Uuid::from_u128(2);
+        let body = format!("{descriptor}.0");
+        let valid = vec![owner.to_string(), descriptor.to_string(), body.clone()];
+        let plan = Plan {
+            removed_template_body: Some(RetainedTemplateBodyRemoval { owner, descriptor }),
+            ..Plan::default()
+        };
+        let output = removal(&valid, &plan, Vec::new()).unwrap();
+        assert_eq!(output.object_rows, [body.clone()]);
+        assert_eq!(output.deleted, [body.clone()]);
+        assert!(removal(&valid[1..], &plan, Vec::new()).is_err());
+        let duplicate = valid.iter().cloned().chain([body]).collect::<Vec<_>>();
+        assert!(removal(&duplicate, &plan, Vec::new()).is_err());
+        assert!(removal(&valid, &plan, vec!["DynamicallyUpdated".into()]).is_err());
     }
 
     #[test]

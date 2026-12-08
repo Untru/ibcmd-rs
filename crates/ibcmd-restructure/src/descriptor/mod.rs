@@ -159,6 +159,7 @@ pub fn layout(kind: &str) -> Option<&'static Layout> {
 
 // Collection class uuids (the platform's, not the configuration's).
 pub const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
+pub const REPORT_MAIN_SCHEMA_PROPERTY: &str = "MainDataCompositionSchema";
 pub const TS_ATTRIBUTES: &str = "888744e1-b616-11d4-9436-004095e12fc7";
 
 // Enumerations as the rows store them.
