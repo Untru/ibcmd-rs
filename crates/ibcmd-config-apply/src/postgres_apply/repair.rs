@@ -881,10 +881,14 @@ fn verify_pending(
                 .get(name)
                 .context("missing pending catalog definition")?,
             model,
-        )?;
+        )
+        .with_context(|| format!("unclassified retained PostgreSQL pending definition: {name}"))?;
         // The schema renderer is the independent typed witness. Probe DDL
         // and its removal are in the same transaction, under the same locks.
-        let prefix = format!("_ibcmdw_{}", Uuid::new_v4().simple());
+        // Keep the full random identity while leaving room for PostgreSQL's
+        // generated column-based NOT NULL names. A longer relation prefix
+        // truncates the prefix in those names at NAMEDATALEN.
+        let prefix = format!("_w_{}", Uuid::new_v4().simple());
         let mut witness = model.clone();
         witness.name = prefix.clone();
         for (position, index) in witness.indexes.iter_mut().enumerate() {
@@ -904,7 +908,10 @@ fn verify_pending(
                 .get(&probe)
                 .context("missing pending witness catalog")?,
             &witness,
-        )?;
+        )
+        .with_context(|| {
+            format!("unclassified independently rendered PostgreSQL definition: {name}")
+        })?;
         if populated && profile == BootstrapProfile::Platform85 {
             normalize_populated_enum_storage(&mut observed, &expected, model)?;
         }
