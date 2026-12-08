@@ -155,6 +155,7 @@ fn check_first_empty_exchange_node(
         "current node requires the publication clock"
     );
     assert_eq!(actual.verify_table_indexes(node).unwrap(), 4);
+    assert_eq!(expected.verify_table_indexes(node).unwrap(), 4);
     check_exchange_services(&mut actual, &mut expected);
     assert!(!actual.config_rows("CONFIG").unwrap().is_empty());
     assert!(actual.config_rows("CONFIGSAVE").unwrap().is_empty());

@@ -191,6 +191,15 @@ pub(crate) fn collation_name_key(collation: Collation, file_name: &str) -> Resul
     Ok(key)
 }
 
+/// Ordinary indexed text may be empty. The measured empty component has
+/// no secondary weights, but retains both delimiters before the next field.
+pub(crate) fn collation_text_key(collation: Collation, text: &str) -> Result<Vec<u8>> {
+    if text.is_empty() {
+        return Ok(vec![0x01, 0x00]);
+    }
+    collation_name_key(collation, text)
+}
+
 /// Every `(record, key)` of the index in key order.
 #[cfg(test)]
 pub(crate) fn read_entries(object: &[u8], page_size: usize) -> Result<Vec<(u32, Vec<u8>)>> {
