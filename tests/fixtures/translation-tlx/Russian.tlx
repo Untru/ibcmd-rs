@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<v8lang:V8TranslateLanguage xmi:version="2.0" xmlns:xmi="http://www.omg.org/XMI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" xmlns:v8lang="http://1c.ru/langtool/v8/dt/lang/model" uuid="a8a9d2af-90f6-43fb-bf03-94f5b821cf1c" extendedConfigurationObject="0663bf5b-bcba-4a40-a862-a0b3baa2d884">
+  <name>Russian</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:LanguageExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <languageCode>Checked</languageCode>
+  </extension>
+  <languageCode>ru</languageCode>
+  <option>INTERFACE_ONLY</option>
+</v8lang:V8TranslateLanguage>

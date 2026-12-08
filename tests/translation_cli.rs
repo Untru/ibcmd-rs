@@ -129,6 +129,153 @@ fn report(output: Output, expected_success: bool) -> Value {
 }
 
 #[test]
+fn edt_translate_registers_languages_declared_by_language_tool() {
+    let scratch = crate::common::temp_dir("translation-cli-tlx-languages");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    let output = scratch.join("translated");
+    let module = source(&input, "edt");
+    let descriptor = "src/Configuration/Configuration.mdo";
+    let source_config = fs::read_to_string(input.join(descriptor)).unwrap().replace(
+        "<languages><name>Romanian</name><languageCode>ro</languageCode></languages>",
+        "",
+    );
+    write(&input, descriptor, &source_config);
+    mark_extension(&input, "edt");
+    let pristine = fs::read(input.join(descriptor)).unwrap();
+    dictionary(&dict, DICTIONARY);
+    write(
+        &dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: PortableConfig\n",
+    );
+    write(
+        &dict,
+        "src/Languages/Romanian/Romanian.tlx",
+        include_str!("fixtures/translation-tlx/Romanian.tlx"),
+    );
+    write(
+        &dict,
+        "src/CommonModules/Portable/Module_ru.lstr",
+        "Method.Caption.NStr.Order\\ %1.Lines=Заказ %1\n",
+    );
+    write(
+        &input,
+        "src/Languages/Russian/Russian.tlx",
+        include_str!("fixtures/translation-tlx/Russian.tlx"),
+    );
+
+    let command = || {
+        let mut command = interface_command(&input, &dict, "edt");
+        command.args(["--target-language", "ru"]);
+        command
+    };
+    let preview = report(command().arg("--dry-run").output().unwrap(), true);
+    let applied = report(
+        command().arg("--output").arg(&output).output().unwrap(),
+        true,
+    );
+    assert_eq!(preview["inventory"], applied["inventory"]);
+    let config = fs::read_to_string(output.join(descriptor)).unwrap();
+    assert!(config.contains("<languageCode>en</languageCode>"));
+    assert!(config.contains("<languageCode>ro</languageCode>"));
+    assert!(config.contains("<languageCode>ru</languageCode>"));
+    assert!(config.contains("uuid=\"238ea41d-d2c3-4962-bd18-6dc680b0d1ae\" extendedConfigurationObject=\"593169d5-101b-423a-965b-b4c745dea4be\""));
+    assert!(config.contains("uuid=\"a8a9d2af-90f6-43fb-bf03-94f5b821cf1c\" extendedConfigurationObject=\"0663bf5b-bcba-4a40-a862-a0b3baa2d884\""));
+    assert!(!config.contains("INTERFACE_ONLY"));
+    let translated = fs::read_to_string(output.join(&module)).unwrap();
+    assert!(translated.contains("ro = 'Comandă %1'"));
+    assert!(translated.contains("ru = 'Заказ %1'"));
+    assert_eq!(fs::read(input.join(descriptor)).unwrap(), pristine);
+    assert_eq!(fs::read_to_string(input.join(module)).unwrap(), BSL);
+}
+
+#[test]
+fn edt_tlx_languages_are_in_the_built_cfe() {
+    let scratch = crate::common::temp_dir("translation-cli-tlx-cfe");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    let base = scratch.join("base");
+    let archive = scratch.join("translated.cfe");
+    let exported = scratch.join("exported");
+    let descriptor = "src/Configuration/Configuration.mdo";
+    let original = include_str!("fixtures/translation-tlx/Configuration.mdo");
+    write(&input, descriptor, original);
+    source(&base, "edt");
+    write(
+        &base,
+        ".project",
+        "<projectDescription><name>TranslationBase</name></projectDescription>",
+    );
+    write(
+        &input,
+        "DT-INF/PROJECT.PMF",
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: TranslationBase\n",
+    );
+    write(
+        &dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: PortableConfig\n",
+    );
+    write(
+        &dict,
+        "src/Languages/Romanian/Romanian.tlx",
+        include_str!("fixtures/translation-tlx/Romanian.tlx"),
+    );
+    write(
+        &input,
+        "src/Languages/Russian/Russian.tlx",
+        include_str!("fixtures/translation-tlx/Russian.tlx"),
+    );
+    let built = interface_command(&input, &dict, "edt")
+        .arg("--base")
+        .arg(&base)
+        .args([
+            "--target-language",
+            "ru",
+            "--platform",
+            "8.3.27.2214",
+            "--build",
+        ])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let exported_result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "export"])
+        .arg(&archive)
+        .arg(&exported)
+        .args(["--platform", "8.3.27.2214", "--fail-on-opaque"])
+        .output()
+        .unwrap();
+    assert!(
+        exported_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported_result.stderr)
+    );
+    for (file, code, expected_uuid) in [
+        ("Romanian", "ro", "593169d5-101b-423a-965b-b4c745dea4be"),
+        ("Russian", "ru", "0663bf5b-bcba-4a40-a862-a0b3baa2d884"),
+    ] {
+        let xml = fs::read_to_string(exported.join(format!("Languages/{file}.xml"))).unwrap();
+        assert!(xml.contains(&format!("<LanguageCode>{code}</LanguageCode>")));
+        assert!(xml.contains(&format!(
+            "<ExtendedConfigurationObject>{expected_uuid}</ExtendedConfigurationObject>"
+        )));
+    }
+    assert_eq!(
+        fs::read_to_string(input.join(descriptor)).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn paired_formats_preview_then_publish_in_the_original_format_offline() {
     let scratch = crate::common::temp_dir("translation-cli-paired");
     let dict = scratch.join("dictionary");
@@ -161,7 +308,7 @@ fn paired_formats_preview_then_publish_in_the_original_format_offline() {
         assert!(
             fs::read_to_string(dest.join(&module))
                 .unwrap()
-                .contains("ro = 'Comandă %1'")
+                .contains("en = 'Order %1';\n\t\t|ro = 'Comandă %1'")
         );
         assert_eq!(fs::read_to_string(input.join(module)).unwrap(), BSL);
     }
