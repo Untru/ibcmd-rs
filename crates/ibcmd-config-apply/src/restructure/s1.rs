@@ -35,7 +35,7 @@ use crate::mssql_config_apply::gate::{
     ConservativeGate, CreatedObject, DESCRIPTOR_DIFFERS, GateInput, GateVerdict, StructuralGate,
     StructurePhase,
 };
-use crate::mssql_config_apply::model::RowMeta;
+use crate::mssql_config_apply::model::{RowMeta, RowName, classify_name};
 use crate::mssql_config_apply::sqlgen::ParamsRewrite;
 use crate::restructure::plan::{Inputs, NameAllocation, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
@@ -52,17 +52,21 @@ fn sha256_upper(bytes: &[u8]) -> String {
 }
 
 fn require_catalog_descriptors<'a>(
+    names: &BTreeSet<String>,
     stored: &BTreeMap<String, Vec<u8>>,
     rows: impl IntoIterator<Item = &'a RowMeta>,
 ) -> Result<()> {
     let mut by_name = BTreeMap::<String, Vec<&RowMeta>>::new();
     for row in rows {
         let name = row.name.to_ascii_lowercase();
-        if stored.contains_key(&name) {
+        if names.contains(&name) {
             by_name.entry(name).or_default().push(row);
         }
     }
-    for (name, bytes) in stored {
+    for name in names {
+        let bytes = stored
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing S1 Catalog descriptor {name}"))?;
         let mut parts = by_name
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("missing held Catalog descriptor {name}"))?;
@@ -84,6 +88,42 @@ fn require_catalog_descriptors<'a>(
         );
     }
     Ok(())
+}
+
+fn require_catalog_inputs(input: &GateInput<'_>, source: &Inputs) -> Result<()> {
+    let reviewed = input
+        .staged
+        .iter()
+        .filter_map(|row| match classify_name(&row.name) {
+            RowName::Descriptor(name)
+                if input.active.get(&row.key()).is_none_or(|before| {
+                    before.sha256 != row.sha256
+                        || before.data_size != row.data_size
+                        || before.attributes != row.attributes
+                }) =>
+            {
+                Some(name.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let planned = source
+        .staged
+        .new_descriptors
+        .iter()
+        .filter(|(name, after)| source.staged.old_descriptors.get(*name) != Some(*after))
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        planned == reviewed,
+        "S1 Catalog descriptor inventory changed after the stage was checked"
+    );
+    require_catalog_descriptors(
+        &reviewed,
+        &source.staged.old_descriptors,
+        input.active.values(),
+    )?;
+    require_catalog_descriptors(&reviewed, &source.staged.new_descriptors, input.staged)
 }
 
 /// The stored `deleted` row without the given names (lower-cased); `None` stays `None`.
@@ -545,8 +585,7 @@ impl StructuralGate for S1Gate<'_> {
         };
         let (mut inputs, storage) = read_inputs(&mut source)?;
         if self.options.name_allocation == NameAllocation::Platform85_1529 {
-            require_catalog_descriptors(&inputs.staged.old_descriptors, input.active.values())?;
-            require_catalog_descriptors(&inputs.staged.new_descriptors, input.staged)?;
+            require_catalog_inputs(input, &inputs)?;
         }
         // The names of the `deleted` list that the apply has executed itself (the rows of removed forms
         // and templates) are not the plan's to judge: it reads the attributes that are left.
@@ -627,9 +666,13 @@ mod catalog_binding_tests {
             sha256: sha256_upper(digest),
         };
         let held = [row(1, &bytes[2..]), row(0, &bytes[..2])];
-        let typed = BTreeMap::from([(name.clone(), bytes.to_vec())]);
-        require_catalog_descriptors(&typed, &held).unwrap();
+        let names = BTreeSet::from([name.clone()]);
+        let typed = BTreeMap::from([
+            (name.clone(), bytes.to_vec()),
+            ("00000000-0000-0000-0000-000000000003".into(), vec![5, 6]),
+        ]);
+        require_catalog_descriptors(&names, &typed, &held).unwrap();
         let changed = BTreeMap::from([(name, vec![1, 2, 4, 3])]);
-        assert!(require_catalog_descriptors(&changed, &held).is_err());
+        assert!(require_catalog_descriptors(&names, &changed, &held).is_err());
     }
 }
