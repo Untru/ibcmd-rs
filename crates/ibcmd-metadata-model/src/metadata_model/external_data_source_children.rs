@@ -1296,6 +1296,19 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
     })
 }
 
+/// Recognize the encoded Table family before resolving its declared EDS
+/// owner. Publication must still bind the complete owner graph.
+#[doc(hidden)]
+pub fn is_retained_table_descriptor(stored: &Brace, table: &str) -> bool {
+    let Ok(row) = Row::parse(stored, schema::TABLE_KIND) else {
+        return false;
+    };
+    row.header(schema::TABLE_KIND)
+        .is_ok_and(|header| header.uuid == table)
+        && row.items(schema::TABLE_FORMS_COLLECTION).is_ok()
+        && row.items(schema::FIELDS_COLLECTION).is_ok()
+}
+
 /// Read the measured append-only transition of one inline Field on a retained
 /// Table descriptor. The caller must still bind the enclosing owner and its
 /// stored cache preimages before authorizing service publication.
@@ -1595,6 +1608,32 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_table_recognition_requires_its_schema_owned_collections_and_bound_uuid()
+    -> Result<()> {
+        let mut table = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))?;
+        let id = Row::parse(&table, schema::TABLE_KIND)?
+            .header(schema::TABLE_KIND)?
+            .uuid;
+        assert!(is_retained_table_descriptor(&table, &id));
+        assert!(!is_retained_table_descriptor(
+            &table,
+            &uuid::Uuid::new_v4().to_string()
+        ));
+        let forms = table.as_list_mut().unwrap()[schema::ROW_COLLECTIONS_START..]
+            .iter_mut()
+            .filter_map(Brace::as_list_mut)
+            .find(|members| {
+                members.first().and_then(Brace::as_atom) == Some(schema::TABLE_FORMS_COLLECTION)
+            })
+            .unwrap();
+        forms[0] = Brace::atom(schema::DIMENSION_TABLE_FORMS_COLLECTION);
+        assert!(!is_retained_table_descriptor(&table, &id));
+        Ok(())
+    }
 
     #[test]
     fn table_append_preserves_the_complete_old_descriptor_and_owns_one_new_identity() -> Result<()>

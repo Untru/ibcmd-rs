@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::roles::{RowName, parse_row_name};
 use ibcmd_metadata_model::metadata_model::{
-    external_data_source_children::root_children, root::export::configuration_service_facts,
+    external_data_source_children::{is_retained_table_descriptor, root_children},
+    root::export::configuration_service_facts,
 };
 use ibcmd_restructure::{
     brace::parse_row_strict,
-    configuration_service::parse_root_plain,
+    configuration_service::{inflate_complete_row, parse_root_plain},
     names::deflate,
     schema::external_data_source_layout as eds,
     service_cache::{CACHE_ORDER, SI_SUFFIX, SI_VERSIONS, configuration_rows as service},
@@ -68,6 +69,17 @@ impl EdsPublication {
         if !matches!(parse_row_name(table), RowName::Descriptor(_)) || !active.contains(table) {
             return Ok(None);
         }
+        let old_table = active.stored(table).context("missing active descriptor")?;
+        let new_table = staged.stored(table).context("missing staged descriptor")?;
+        if old_table == new_table {
+            return Ok(None);
+        }
+        let old_plain = inflate_complete_row(&old_table)?;
+        if !is_retained_table_descriptor(&parse_row_strict(&old_plain)?, table)
+            || old_plain == inflate_complete_row(&new_table)?
+        {
+            return Ok(None);
+        }
         let root = parse_root_plain(
             &active
                 .plain(service::ROOT)?
@@ -104,11 +116,6 @@ impl EdsPublication {
         let Some(owner) = owner else {
             return Ok(None);
         };
-        let old_table = active.stored(table).context("missing active EDS Table")?;
-        let new_table = staged.stored(table).context("missing staged EDS Table")?;
-        if old_table == new_table {
-            return Ok(None);
-        }
         ensure!(
             build.is_some_and(|build| build.profile() == profile),
             "File EDS Field publication requires an exact target build (8.3.27.2214 or 8.5.1.1529)"
