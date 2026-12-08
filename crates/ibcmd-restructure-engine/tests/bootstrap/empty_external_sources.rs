@@ -7,6 +7,139 @@ use ibcmd_restructure::{
 use ibcmd_restructure_engine::restructure::caches::{root::kind_of_class, type_index::TypeIndex};
 use std::path::Path;
 
+#[test]
+#[ignore = "requires the independent compact PostgreSQL staged/applied bootstrap oracle"]
+fn captured_nested_external_graph_reconstructs_native_service_state() -> anyhow::Result<()> {
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        service_cache::{
+            DB_NAMES, EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, SI_SUFFIX, configuration_rows,
+        },
+    };
+    use std::collections::BTreeSet;
+
+    #[derive(serde::Deserialize)]
+    struct Initial {
+        active_rows: BTreeMap<String, Vec<u8>>,
+        staged_rows: BTreeMap<String, Vec<u8>>,
+        params: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, Vec<u8>>,
+        schema: Vec<u8>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Expected {
+        params: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, Vec<u8>>,
+        schema: Vec<u8>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        profile: String,
+        initial: Initial,
+        expected: Expected,
+    }
+
+    let path = std::env::var_os("IBCMD_TEST_PG_EDS_BOOTSTRAP_GRAPH")
+        .ok_or_else(|| anyhow::anyhow!("missing compact staged/applied bootstrap fixture"))?;
+    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let profile = match case.profile.as_str() {
+            "8.3.27.2214" => BootstrapProfile::Platform83,
+            "8.5.1.1529" => BootstrapProfile::Platform85,
+            _ => anyhow::bail!("unverified retained bootstrap profile"),
+        };
+        let mut staged_rows = case.initial.staged_rows;
+        if let Some(deleted) = staged_rows.remove(configuration_rows::DELETED) {
+            let deleted = inflate_complete_row(&deleted)?;
+            assert_eq!(
+                std::str::from_utf8(&deleted)?
+                    .trim_start_matches('\u{feff}')
+                    .trim(),
+                "0"
+            );
+        }
+        let input = BootstrapInput {
+            active_rows: case.initial.active_rows,
+            staged_rows,
+            params: case.initial.params,
+            files: case.initial.files,
+            schema: case.initial.schema,
+        };
+        let options = BootstrapOptions {
+            profile,
+            ..Default::default()
+        };
+        assert!(
+            plan(&input, &options).is_err(),
+            "ordinary bootstrap must stay closed"
+        );
+        let actual = ibcmd_restructure_engine::restructure::bootstrap::plan_postgres_recovery(
+            &input, &options,
+        )
+        .map_err(|error| anyhow::anyhow!("{}: {error:#}", case.profile))?;
+        assert_eq!(
+            Sha256::digest(actual.schema.to_text()),
+            Sha256::digest(&case.expected.schema),
+            "{} complete logical schema",
+            case.profile,
+        );
+        let params: BTreeMap<_, _> = actual
+            .params
+            .iter()
+            .filter(|row| row.name == DB_NAMES || row.name.ends_with(SI_SUFFIX))
+            .map(|row| (row.name.as_str(), &row.bytes))
+            .collect();
+        assert_eq!(
+            params.keys().copied().collect::<BTreeSet<_>>(),
+            case.expected.params.keys().map(String::as_str).collect(),
+            "{} complete DBNames/SI census",
+            case.profile,
+        );
+        for (name, raw) in &case.expected.params {
+            let planned = inflate_complete_row(params[name.as_str()])?;
+            let expected = inflate_complete_row(raw)?;
+            assert_eq!(
+                Sha256::digest(&planned),
+                Sha256::digest(&expected),
+                "{} cache {} (bytes {} versus {})",
+                case.profile,
+                name,
+                planned.len(),
+                expected.len(),
+            );
+        }
+        let files: BTreeMap<_, _> = actual
+            .files
+            .iter()
+            .filter(|row| {
+                row.name.starts_with(EDS_FILE_OWNER_PREFIX) || row.name == EDS_FILE_OWNER_VECTOR
+            })
+            .map(|row| (row.name.as_str(), &row.bytes))
+            .collect();
+        assert_eq!(
+            files.keys().copied().collect::<BTreeSet<_>>(),
+            case.expected.files.keys().map(String::as_str).collect(),
+            "{} complete external-source Files census",
+            case.profile,
+        );
+        for (name, raw) in &case.expected.files {
+            let planned = files[name.as_str()];
+            if name == EDS_FILE_OWNER_VECTOR {
+                assert_eq!(planned, raw, "{} raw owner vector", case.profile);
+            } else {
+                assert_eq!(
+                    inflate_complete_row(planned)?,
+                    inflate_complete_row(raw)?,
+                    "{} complete owner virtual schema",
+                    case.profile,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn identity(owner: usize, offset: usize) -> Uuid {
     Uuid::from_u128(0x43500000_0000_4000_8000_000000000000 + (owner * 8 + offset + 1) as u128)
 }

@@ -702,6 +702,7 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
 }
 
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
+pub use ibcmd_schema::external_data_source_children as external_data_source_child_layout;
 
 /// Native empty global relation. No existing connection state is interpreted.
 pub fn external_data_source_parameters_entry(number: u64) -> Result<Brace> {
