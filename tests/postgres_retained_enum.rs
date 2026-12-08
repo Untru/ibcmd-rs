@@ -11,7 +11,7 @@ use ibcmd_sql::sql::{
     SqlClient, SqlParam, SqlValue,
     postgres::{PgClient, PgTarget, query_on_with_tag},
 };
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, ops::Range, path::Path, process::Command};
 use uuid::Uuid;
 
 use crate::common::{files, temp_dir};
@@ -308,17 +308,20 @@ fn source(root: &Path, modern: bool) -> Result<()> {
     Ok(())
 }
 
-fn reordered(path: &Path) -> Result<Vec<u8>> {
-    let xml = fs::read_to_string(path)?;
-    let members = xml
-        .match_indices("<EnumValue uuid=\"")
+fn enum_values(xml: &str) -> Result<Vec<Range<usize>>> {
+    xml.match_indices("<EnumValue uuid=\"")
         .map(|(start, _)| {
             let end = xml[start..]
                 .find("</EnumValue>")
                 .context("value closing tag")?;
             Ok(start..start + end + "</EnumValue>".len())
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn reordered(path: &Path) -> Result<Vec<u8>> {
+    let xml = fs::read_to_string(path)?;
+    let members = enum_values(&xml)?;
     let [third, first, second] = members.as_slice() else {
         bail!("fixture must contain three retained values");
     };
@@ -468,14 +471,19 @@ fn own_postgres_retained_enum_permutation_roundtrip() -> Result<()> {
             ensure!(cli.snapshot()? == settled && selected.state(&cli)? == applied);
             let mut augmentation = expected;
             let xml = std::str::from_utf8(&augmentation[OWNER])?;
-            let closing = "</ChildObjects>";
-            ensure!(xml.matches(closing).count() == 1);
-            let added = format!(
-                "<EnumValue uuid=\"{}\"><Properties><Name>FourthValue</Name><Synonym/><Comment/>{}</Properties></EnumValue>{closing}",
-                Uuid::from_u128(0xc004),
-                if modern { "<Color>pal:Red</Color>" } else { "" }
-            );
-            augmentation.insert(OWNER.to_owned(), xml.replace(closing, &added).into_bytes());
+            let members = enum_values(xml)?;
+            let [_, second, third] = members.as_slice() else {
+                bail!("fixture requires three values before adding a fourth");
+            };
+            let gap = &xml[second.end..third.start];
+            let added = xml[third.clone()]
+                .replace(
+                    &Uuid::from_u128(0xc003).to_string(),
+                    &Uuid::from_u128(0xc004).to_string(),
+                )
+                .replace("Третий", "Четвертый");
+            let updated = format!("{}{gap}{added}{}", &xml[..third.end], &xml[third.end..]);
+            augmentation.insert(OWNER.to_owned(), updated.into_bytes());
             let added = scratch.join("augmented");
             write_source(&added, augmentation)?;
             cli.invoke(&import, Some(&added))?;
