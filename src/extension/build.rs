@@ -928,6 +928,12 @@ fn project_form_readback<'a>(
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
     {
         let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
+        if super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
+            && let Some(projected) =
+                source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
+        {
+            expected = Cow::Owned(projected);
+        }
         if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
             && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
         {

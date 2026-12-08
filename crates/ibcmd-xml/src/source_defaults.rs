@@ -11,6 +11,10 @@ mod adopted_form_data_paths;
 mod adopted_form_layout;
 mod adopted_form_row_pictures;
 mod adopted_form_titles;
+mod adopted_form_without_snapshot;
+pub use adopted_form_without_snapshot::{
+    project_adopted_form_without_snapshot, project_adopted_form_without_snapshot_readback,
+};
 mod adopted_report_form;
 pub use adopted_form_row_pictures::{
     project_inherited_form_picture_decorations, project_inherited_form_row_pictures,

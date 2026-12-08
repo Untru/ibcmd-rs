@@ -73,7 +73,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             })
             .collect();
         if !properties.is_empty() {
-            layouts.insert(saved.node as *const XmlElement, (active.node, properties));
+            layouts.insert(saved.node as *const XmlElement, (main.node, properties));
         }
         if let Some(identity) =
             refreshed_identity(saved.node, active.node, main.node, &mut saved_ids)
@@ -107,9 +107,9 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
                 );
             }
         }
-        if let Some((active, properties)) = layouts.get(&(node as *const XmlElement)) {
+        if let Some((main, properties)) = layouts.get(&(node as *const XmlElement)) {
             for (name, replacement) in properties {
-                write_property(children, name, *replacement, active);
+                write_property(children, name, *replacement, main);
             }
         }
     });
@@ -189,7 +189,7 @@ fn write_property(
     children: &mut Vec<XmlNode>,
     name: &str,
     replacement: Option<&XmlElement>,
-    active: &XmlElement,
+    main: &XmlElement,
 ) {
     let is_property =
         |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name().raw() == name);
@@ -202,7 +202,9 @@ fn write_property(
         return;
     }
     if let Some(replacement) = replacement {
-        let successors = elements(active)
+        // Active controls may omit an inherited command that still determines
+        // the native position of a layout property in the saved counterpart.
+        let successors = elements(main)
             .skip_while(|element| element.name().raw() != name)
             .skip(1);
         let index = successors
@@ -220,6 +222,45 @@ fn write_property(
 #[cfg(test)]
 mod tests {
     use super::project_inherited_form_layout as project;
+
+    #[test]
+    fn inserts_enabled_before_the_saved_inherited_command() {
+        use crate::source_defaults::{
+            project_implicit_button_command_names, project_inherited_form_bindings,
+        };
+
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let button = |fields: &str| {
+            format!(
+                "<ChildItems><Button name='Resolve' id='7'><Type>UsualButton</Type>{fields}<ExtendedTooltip name='ResolveTooltip' id='8'/></Button></ChildItems>"
+            )
+        };
+        let active = button("<Enabled>false</Enabled>");
+        let saved = button("<CommandName>Form.Command.Resolve</CommandName>");
+        let main = wrap(&format!(
+            "{}<Commands><Command name='Resolve' id='10'/></Commands>",
+            button("<Enabled>false</Enabled><CommandName>Form.Command.Resolve</CommandName>")
+        ));
+        let extended = |active: &str, saved: &str| {
+            wrap(&format!(
+                "{active}<BaseForm version='2.20'>{saved}</BaseForm>"
+            ))
+        };
+        let authored = extended(&active, &saved);
+        let inherited = project_inherited_form_bindings(authored.as_bytes(), main.as_bytes())
+            .expect("saved inherited command is written as zero");
+        let projected = project(&inherited, main.as_bytes()).unwrap();
+        let native_button = button("<Enabled>false</Enabled><CommandName>0</CommandName>");
+        let native = extended(&native_button, &native_button);
+        let normalized = project_implicit_button_command_names(&projected, native.as_bytes())
+            .expect("the active inherited command remains absent from source");
+        assert!(crate::equal_ignoring_source_formatting(
+            &normalized,
+            native.as_bytes()
+        ));
+    }
 
     #[test]
     fn refreshes_shared_snapshot_layout_without_replacing_an_active_override() {

@@ -422,7 +422,7 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
                 // The auto-adopted-feature synchronizer also copies the main
                 // binding into a detached BaseForm when the local declaration
                 // rebinds the main attribute in both extension layouts.
-                restore_data.insert(control.node as *const XmlElement, active);
+                restore_data.insert(control.node as *const XmlElement, (active, main));
             }
         }
         if control.node.name().raw() == "Table"
@@ -439,7 +439,7 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
         {
             // The table can need both fields. Keep RowPictureDataPath in a
             // separate map entry keyed by its original field value's owner.
-            restore_rows.insert(control.node as *const XmlElement, active);
+            restore_rows.insert(control.node as *const XmlElement, (active, main));
         }
         if control.node.name().raw() == "Button" {
             clear_inherited_command(&scope, control.node, active, main, &mut zero);
@@ -482,26 +482,29 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
             index += 1;
             !matches!(child, XmlNode::Element(element) if omit.contains(&(element as *const XmlElement)))
         });
-        if let Some(&source) = restore_data.get(&(node as *const XmlElement)) {
-            restore_field(children, source, "DataPath");
+        if let Some(&(active, main)) = restore_data.get(&(node as *const XmlElement)) {
+            restore_field(children, active, main, "DataPath");
         }
-        if let Some(&source) = restore_rows.get(&(node as *const XmlElement)) {
-            restore_field(children, source, "RowPictureDataPath");
+        if let Some(&(active, main)) = restore_rows.get(&(node as *const XmlElement)) {
+            restore_field(children, active, main, "RowPictureDataPath");
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
 }
 
-fn restore_field(children: &mut Vec<XmlNode>, source: &XmlElement, name: &str) {
-    let Some(Some(field)) = field(source, name) else {
+fn restore_field(children: &mut Vec<XmlNode>, active: &XmlElement, main: &XmlElement, name: &str) {
+    let (Some(Some(replacement)), Some(Some(anchor))) = (field(active, name), field(main, name))
+    else {
         return;
     };
-    let Some(source_index) = source.children().iter().position(
-        |child| matches!(child, XmlNode::Element(element) if std::ptr::eq(element, field)),
+    let Some(main_index) = main.children().iter().position(
+        |child| matches!(child, XmlNode::Element(element) if std::ptr::eq(element, anchor)),
     ) else {
         return;
     };
-    let index = source.children()[..source_index]
+    // The main layout can still place a command ahead of the binding when
+    // the active extension only carries the binding itself.
+    let index = main.children()[..main_index]
         .iter()
         .rev()
         .find_map(|old| {
@@ -513,7 +516,7 @@ fn restore_field(children: &mut Vec<XmlNode>, source: &XmlElement, name: &str) {
         }
         })
         .unwrap_or(0);
-    children.insert(index, XmlNode::Element(field.clone()));
+    children.insert(index, XmlNode::Element(replacement.clone()));
 }
 
 #[cfg(test)]
@@ -757,5 +760,38 @@ mod tests {
 
         let source = source.replacen(r#"id="20""#, r#"id="22""#, 1);
         assert!(project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn restores_button_binding_after_the_saved_inherited_command() {
+        use crate::source_defaults::project_implicit_button_command_names;
+
+        let layout = |command: &str, binding: &str| {
+            format!(
+                r#"<ChildItems><Button name="CreateNote" id="7"><Type>UsualButton</Type>{command}{binding}<ExtendedTooltip name="CreateNoteTip" id="8"/></Button><Table name="RowsView" id="9"><DataPath>Rows</DataPath></Table></ChildItems>"#
+            )
+        };
+        let command = "<CommandName>CommonCommand.CreateSubjectNote</CommandName>";
+        let binding = "<DataPath>Items.RowsView.CurrentData.Ref</DataPath>";
+        let local = attribute("Rows", 1000002, "cfg:DynamicList");
+        let main_layout = layout(command, binding);
+        let main = root(
+            &format!("{main_layout}{}", attribute("Rows", 5, "cfg:DynamicList")),
+            "",
+        );
+        let authored = root(
+            &format!("{}{local}", layout("", binding)),
+            &snapshot_of(&format!("{}{local}", layout(command, ""))),
+        );
+        let projected = project_inherited_form_bindings(authored.as_bytes(), main.as_bytes())
+            .expect("saved inherited binding and command are projected");
+        let native_layout = format!("{}{local}", layout("<CommandName>0</CommandName>", binding));
+        let native = root(&native_layout, &snapshot_of(&native_layout));
+        let normalized = project_implicit_button_command_names(&projected, native.as_bytes())
+            .expect("the active inherited command remains absent from source");
+        assert!(crate::equal_ignoring_source_formatting(
+            &normalized,
+            native.as_bytes()
+        ));
     }
 }
