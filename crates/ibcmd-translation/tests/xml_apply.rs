@@ -291,6 +291,20 @@ fn edt_captions_remove_stale_targets_without_source_text() {
         "Main",
     )
     .unwrap();
+    let common_only = PreviewOptions {
+        storages: &[Storage::Common],
+        ..options(Edt)
+    };
+    let retained =
+        apply_xml_translations(&tree, None, std::slice::from_ref(&dictionary), &common_only)
+            .unwrap();
+    assert!(retained.changed.is_empty());
+    assert!(retained.inventory.entries.iter().any(|edit| {
+        edit.location.source_path == role_path
+            && edit.previous.as_deref() == Some("Stale role")
+            && edit.status == PreviewStatus::MissingSource
+    }));
+
     let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
     let content = |path| {
         std::str::from_utf8(

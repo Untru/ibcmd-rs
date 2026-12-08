@@ -4,6 +4,7 @@ use std::{borrow::Cow, path::Path};
 pub(crate) struct Property {
     pub(crate) line: usize,
     pub(crate) key: String,
+    pub(crate) key_separators: Vec<usize>,
     pub(crate) value: String,
 }
 
@@ -49,9 +50,10 @@ pub(crate) fn parse(
         }
         logical_line.push_str(natural_line);
         let (key, value) = split_property(&logical_line);
-        let key = unescape(key, language_tool_lstr)
+        let mut key_separators = Vec::new();
+        let key = unescape(key, language_tool_lstr, Some(&mut key_separators))
             .map_err(|reason| DictionaryError::at(path, number, reason))?;
-        let value = unescape(value, language_tool_lstr)
+        let value = unescape(value, language_tool_lstr, None)
             .map_err(|reason| DictionaryError::at(path, number, reason))?;
         if key.is_empty() {
             return Err(DictionaryError::at(path, number, "empty translation key"));
@@ -59,6 +61,7 @@ pub(crate) fn parse(
         properties.push(Property {
             line: number,
             key,
+            key_separators,
             value,
         });
     }
@@ -94,11 +97,22 @@ fn split_property(line: &str) -> (&str, &str) {
     (line, "")
 }
 
-fn unescape(text: &str, language_tool_lstr: bool) -> Result<String, &'static str> {
+fn unescape(
+    text: &str,
+    language_tool_lstr: bool,
+    mut separators: Option<&mut Vec<usize>>,
+) -> Result<String, &'static str> {
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars();
+    let mut dots_seen = 0;
     while let Some(c) = chars.next() {
         if c != '\\' {
+            if c == '.' {
+                if let Some(separators) = separators.as_deref_mut() {
+                    separators.push(dots_seen);
+                }
+                dots_seen += 1;
+            }
             output.push(c);
             continue;
         }
@@ -111,6 +125,7 @@ fn unescape(text: &str, language_tool_lstr: bool) -> Result<String, &'static str
             Some(escaped) => escaped,
             None => return Err("unterminated escape"),
         };
+        dots_seen += usize::from(replacement == '.');
         output.push(replacement);
     }
     Ok(output)

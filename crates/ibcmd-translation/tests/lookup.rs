@@ -283,6 +283,35 @@ fn edt_interface_context_uses_its_case_setting_and_last_entry() {
 }
 
 #[test]
+fn edt_context_does_not_treat_distinct_segment_boundaries_as_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "src/CommonModules/OrderLabels/Module_ro.lstr",
+        r"Method.Heading.NStr.A\.B.Lines=First
+Method.Heading.NStr.A.B.Lines=Second
+",
+    );
+    let projects = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut lookup = interface_lookup();
+    lookup.key_case = KeyCase::LanguageToolContext {
+        case_sensitive: false,
+    };
+    lookup.context = Some((
+        "CommonModules/OrderLabels/Module",
+        "Method.Heading.NStr.A.B.Lines",
+    ));
+    let Outcome::Conflict(entries) = resolve(&projects, &lookup) else {
+        panic!("distinct keys with the same flattened spelling must remain ambiguous")
+    };
+    assert_eq!(
+        entries.iter().map(|entry| entry.line).collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
 fn lstr_escapes_match_language_tool() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -123,6 +123,7 @@ pub struct DictionaryProject {
     languages: Vec<edt_languages::LanguageManifest>,
     interface_contexts: HashMap<String, HashSet<String>>,
     entries: Vec<TranslationEntry>,
+    key_separators: Vec<Box<[usize]>>,
     exact: HashMap<IndexKey, Vec<usize>>,
     folded: HashMap<IndexKey, Vec<usize>>,
 }
@@ -251,6 +252,9 @@ impl DictionaryProject {
                             key: property.key,
                             value: property.value,
                         });
+                        project
+                            .key_separators
+                            .push(property.key_separators.into_boxed_slice());
                         project.exact.entry(key).or_default().push(index);
                         project.folded.entry(folded_key).or_default().push(index);
                     }
@@ -345,11 +349,12 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
                 if native_context
                     && matches.len() > 1
                     && let Some(&last) = matches.last()
-                    && matches
-                        .iter()
-                        .all(|&index| project.entries[index].file == project.entries[last].file)
+                    && matches.iter().all(|&index| {
+                        project.entries[index].file == project.entries[last].file
+                            && project.key_separators[index] == project.key_separators[last]
+                    })
                 {
-                    // EDT loads one context file into a map in file order.
+                    // EDT loads each segmented context key in file order.
                     let entry = &project.entries[last];
                     if !entry.value.is_empty() {
                         return Outcome::Translated(entry);

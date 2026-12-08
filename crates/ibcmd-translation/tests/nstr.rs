@@ -804,13 +804,22 @@ fn module_level_literal_requires_a_bare_context_dictionary_key() {
         ),
     )];
     let mut settings = options();
-    settings.fill_from_source = true;
+    settings.target_languages = &["ro", "ru"];
     let preview = preview_nstr(source, &dictionaries, &settings).unwrap();
     assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].target_language.as_deref(), Some("ro"));
+
+    settings.fill_from_source = true;
+    let preview = preview_nstr(source, &dictionaries, &settings).unwrap();
+    assert_eq!(preview.len(), 2);
     assert_eq!(preview[0].key.as_deref(), Some("NStr.Example.Lines"));
     assert_eq!(preview[0].value.as_deref(), Some("Exemplu"));
+    assert_eq!(preview[1].target_language.as_deref(), Some("ru"));
+    assert_eq!(preview[1].value.as_deref(), Some("Example"));
+    assert!(preview[1].origins.is_empty());
     let translated = translate_nstr(source, &dictionaries, &settings).unwrap();
     assert!(translated.text.contains("ro = 'Exemplu'"));
+    assert!(translated.text.contains("ru = 'Example'"));
     assert!(
         translated
             .text

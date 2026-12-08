@@ -296,6 +296,25 @@ fn plan_nstr(
             Some((name, _)) => format!("Method.{name}.NStr.{source_key}.Lines"),
             None => format!("NStr.{source_key}.Lines"),
         };
+        let module_fallback = module_level
+            && fill_from_source
+            && targets.iter().any(|target| {
+                !matches!(
+                    resolve(
+                        projects,
+                        &Lookup {
+                            domain: Domain::Interface,
+                            language: target,
+                            owners: options.owners,
+                            storages: &[Storage::Context],
+                            key_case: options.key_case,
+                            context: Some((options.resource, &method_key)),
+                            source: &source,
+                        }
+                    ),
+                    Outcome::Missing,
+                )
+            });
         let expected = placeholders(&source);
         let mut changed = false;
         let mut has_module_address = false;
@@ -336,7 +355,8 @@ fn plan_nstr(
                 }
             }
             let outcome = resolve(projects, &request);
-            if module_level && (!uses_context || matches!(outcome, Outcome::Missing))
+            if module_level
+                && (!uses_context || !module_fallback && matches!(outcome, Outcome::Missing))
                 || inferred
                     && matches!(
                         resolve(

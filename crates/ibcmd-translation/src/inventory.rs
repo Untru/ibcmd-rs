@@ -316,10 +316,9 @@ pub(crate) fn preview_selected(
                 );
                 let spreadsheet = options.format == TranslationSourceFormat::Edt
                     && file.path().as_str().ends_with(".mxlx");
-                let spreadsheet_targets: BTreeSet<&str> = if fill_from_source
-                    && spreadsheet
-                    && options.storages.contains(&Storage::Context)
-                {
+                let fill_from_context =
+                    fill_from_source && options.storages.contains(&Storage::Context);
+                let spreadsheet_targets: BTreeSet<&str> = if fill_from_context && spreadsheet {
                     caption_targets
                         .iter()
                         .copied()
@@ -422,11 +421,11 @@ pub(crate) fn preview_selected(
                                 }
                             }
                         } else if entry.previous.is_some()
-                            && ((fill_from_source && caption)
+                            && ((fill_from_context && caption)
                                 || spreadsheet_targets.contains(target))
                         {
                             // A context key does not need source text to identify the field.
-                            if caption && options.storages.contains(&Storage::Context) {
+                            if caption {
                                 apply_lookup(
                                     &mut entry,
                                     resolve(
