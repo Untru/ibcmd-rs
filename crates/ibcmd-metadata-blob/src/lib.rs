@@ -388,6 +388,11 @@ pub struct MetadataSourceContext {
     help_references: Arc<Mutex<BTreeMap<String, Result<HelpReference, String>>>>,
     /// `Configuration.xml`'s own uuid, read once (`None` when it cannot be).
     configuration_uuid: Arc<std::sync::OnceLock<Option<String>>>,
+    script_variant: Arc<
+        std::sync::OnceLock<
+            Option<ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant>,
+        >,
+    >,
     /// `moxel_object_refs`, read once: every chart of a spreadsheet template
     /// asks for it, and each answer read every common picture and style item
     /// of the tree (ERP УХ: 3 350 files per chart; one template took 64-89 s).
@@ -430,6 +435,7 @@ impl MetadataSourceContext {
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
+            script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
             preloaded: PreloadedSourceFiles::default(),
             original_source: None,
@@ -439,6 +445,25 @@ impl MetadataSourceContext {
 
     pub fn source_root(&self) -> &Path {
         &self.source_root
+    }
+
+    pub fn configuration_script_variant(
+        &self,
+    ) -> Option<ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant> {
+        use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
+        *self.script_variant.get_or_init(|| {
+            let bytes = self
+                .read_source(&self.source_root.join("Configuration.xml"))
+                .ok()?;
+            let document = xml::MetadataXml::parse(&bytes).ok()?;
+            let object = document.object().ok()?;
+            if object.name != ibcmd_schema::metadata_kind::CONFIGURATION_KIND {
+                return None;
+            }
+            ConfigurationScriptVariant::from_metadata_name(
+                object.child("Properties")?.child_text("ScriptVariant")?,
+            )
+        })
     }
 
     pub fn external_types(&self) -> &HashMap<String, String> {

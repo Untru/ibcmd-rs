@@ -9,8 +9,8 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::EffectiveProfile;
 
 use super::dcs::{
-    DcsBody, DcsCodecError, DcsCodecProfile, DcsTemplateKind,
-    compile_evidenced_dcs_with_picture_policy, compile_evidenced_dcs_with_references,
+    DcsBody, DcsCodecError, DcsCodecProfile, DcsSourcePolicy, DcsTemplateKind,
+    compile_evidenced_dcs_with_references, compile_evidenced_dcs_with_source_policy,
     decode_compatible_dcs, validate_raw_xml_root,
 };
 use super::mxl::{
@@ -240,36 +240,36 @@ pub fn compile_evidenced_template_with_resolvers(
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, TemplateCodecError> {
-    compile_evidenced_template_with_picture_policy(
+    compile_evidenced_template_with_source_policy(
         kind,
         source,
         style_reference_types,
         types,
         picture_object_refs,
-        ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable,
+        DcsSourcePolicy::default(),
     )
 }
 
 /// Compiles with the explicitly selected target build's empty DCS picture
 /// policy. The inverse still has to reproduce the complete source document.
 #[doc(hidden)]
-pub fn compile_evidenced_template_with_picture_policy(
+pub fn compile_evidenced_template_with_source_policy(
     kind: TemplateKind,
     source: TemplateSource<'_>,
     style_reference_types: &BTreeMap<String, String>,
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
-    empty_spelling: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
+    policy: DcsSourcePolicy,
 ) -> Result<Vec<u8>, TemplateCodecError> {
     let blob = match (kind, source) {
         (TemplateKind::DataCompositionSchema, TemplateSource::Bytes(xml)) => {
-            compile_evidenced_dcs_with_picture_policy(
+            compile_evidenced_dcs_with_source_policy(
                 DcsTemplateKind::Schema,
                 xml,
                 style_reference_types,
                 types,
                 picture_object_refs,
-                empty_spelling,
+                policy,
             )
             .map_err(|error| TemplateCodecError::Dcs(error.to_string()))?
         }

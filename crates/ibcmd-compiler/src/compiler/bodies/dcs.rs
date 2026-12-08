@@ -7,6 +7,9 @@ use std::ops::Range;
 
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::EffectiveProfile;
+use ibcmd_schema::{
+    dcs_picture_values::EmptyPictureSpelling, metadata_record_upgrades::ConfigurationScriptVariant,
+};
 use ibcmd_xml::{
     DcsSchemaTemplateError, DcsStorageTypeResolver, DcsStorageTypeSpelling,
     analyze_dcs_schema_template_documents_with_references, compile_dcs_schema_storage_documents,
@@ -39,6 +42,22 @@ const EMPTY_SETTINGS: &str = "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composi
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DcsCodecProfile(SelectedBodyProfile);
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct DcsSourcePolicy {
+    pub empty_picture: EmptyPictureSpelling,
+    pub script: ConfigurationScriptVariant,
+}
+
+impl Default for DcsSourcePolicy {
+    fn default() -> Self {
+        Self {
+            empty_picture: EmptyPictureSpelling::Readable,
+            script: ConfigurationScriptVariant::Russian,
+        }
+    }
+}
 
 impl DcsCodecProfile {
     pub fn from_effective(profile: &EffectiveProfile) -> Result<Self, BodyProfileError> {
@@ -174,23 +193,23 @@ pub(crate) fn compile_evidenced_dcs_with_resolvers(
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, DcsCodecError> {
-    compile_evidenced_dcs_with_picture_policy(
+    compile_evidenced_dcs_with_source_policy(
         kind,
         xml,
         style_reference_types,
         types,
         picture_object_refs,
-        ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable,
+        DcsSourcePolicy::default(),
     )
 }
 
-pub(crate) fn compile_evidenced_dcs_with_picture_policy(
+pub(crate) fn compile_evidenced_dcs_with_source_policy(
     kind: DcsTemplateKind,
     xml: &[u8],
     style_reference_types: &BTreeMap<String, String>,
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
-    empty_spelling: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
+    policy: DcsSourcePolicy,
 ) -> Result<Vec<u8>, DcsCodecError> {
     match kind {
         DcsTemplateKind::Appearance => {
@@ -221,7 +240,7 @@ pub(crate) fn compile_evidenced_dcs_with_picture_policy(
                 let restored = super::dcs_2_21::with_8_5_picture_values_for_policy(
                     stored,
                     refs,
-                    empty_spelling,
+                    policy.empty_picture,
                 )
                 .map_err(|error| DcsCodecError::RoundTrip(format!("{error:#}")))?;
                 if document_without_shell(restored.as_bytes()) != document_without_shell(xml) {
@@ -239,7 +258,7 @@ pub(crate) fn compile_evidenced_dcs_with_picture_policy(
             )?;
             let blob = deflate_bytes(&plain)?;
             let body = decode_strict_with_references(kind, &blob, style_reference_types)?;
-            verify_schema_round_trip(xml, &body, &type_index, &object_refs)?;
+            verify_schema_round_trip(xml, &body, &type_index, &object_refs, policy.script)?;
             Ok(blob)
         }
     }
@@ -261,6 +280,7 @@ fn verify_schema_round_trip(
     body: &DcsBody,
     type_index: &DcsTypeIndex,
     object_refs: &BTreeMap<String, String>,
+    script: ConfigurationScriptVariant,
 ) -> Result<(), DcsCodecError> {
     let export = |dialect: &str| {
         ibcmd_form_body::normalize_data_composition_schema_template_documents_with_profiles(
@@ -289,6 +309,15 @@ fn verify_schema_round_trip(
     let actual_xml_2_21 = document_without_shell(&exported_xml_2_21);
     if expected == actual_xml_2_21 {
         return Ok(());
+    }
+    if script == ConfigurationScriptVariant::English {
+        for exported in [&exported, &exported_xml_2_21] {
+            let english = ibcmd_xml::dcs_parameters::with_english_parameter_names(exported)
+                .map_err(|error| DcsCodecError::RoundTrip(error.to_string()))?;
+            if expected == document_without_shell(&english) {
+                return Ok(());
+            }
+        }
     }
     // Diagnostic: both readings of a refused schema, beside its source.
     if let Some(dir) = std::env::var_os("IBCMD_RS_DCS_GATE_DUMP_DIR") {
