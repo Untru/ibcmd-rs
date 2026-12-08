@@ -1415,7 +1415,7 @@ pub fn reference_column_layout(field: &FieldEntry) -> Result<Option<ReferenceCol
     // Native R/k=2 is the record's own identity, not a dependent field.
     // Generated identity rows are managed by their relation's own plan.
     if reference.k == 2 {
-        ensure!(
+        anyhow::ensure!(
             field.types.len() == 1,
             "record identity has a composite reference layout"
         );
@@ -1457,7 +1457,7 @@ pub fn reference_column_layout(field: &FieldEntry) -> Result<Option<ReferenceCol
     } else {
         None
     };
-    ensure!(
+    anyhow::ensure!(
         id.sql_type
             == if target.is_some() {
                 SqlType::Reference
