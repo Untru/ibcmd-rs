@@ -51,6 +51,15 @@ fn identities(model: &enumerations::Enumeration) -> Result<Vec<Uuid>> {
         .collect::<std::result::Result<_, _>>()?)
 }
 
+fn table_number(names: &DbNames, owner: &str) -> Result<u64> {
+    names
+        .structural_allocation_ledger()?
+        .into_values()
+        .find(|entry| entry.kind == ENUM_KIND && entry.uuid.eq_ignore_ascii_case(owner))
+        .map(|entry| entry.number)
+        .context("retained Enum has no DBNames allocation")
+}
+
 fn registry(
     packed: &[u8],
     root: &str,
@@ -170,18 +179,14 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
         "Enum permutation changes membership or other descriptor metadata"
     );
     let names = DbNames::parse_strict(&inflate_complete_row(input.db_names)?)?;
-    let table = names
-        .structural_allocation_ledger()?
-        .into_values()
-        .find(|entry| entry.kind == ENUM_KIND && entry.uuid == input.owner)
-        .context("retained Enum has no DBNames allocation")?;
+    let number = table_number(&names, input.owner)?;
     let generated = |ids: &[Uuid]| {
         let ids = ids.iter().map(|id| *id.as_bytes()).collect::<Vec<_>>();
-        enumeration(table.number, &ids)
+        enumeration(number, &ids)
     };
     let old_rows = generated(&old_ids)?;
     let new_rows = generated(&new_ids)?;
-    let logical = format!("{ENUM_KIND}{}", table.number);
+    let logical = format!("{ENUM_KIND}{number}");
     let found = (0..input.schema.len())
         .filter(|at| {
             input
@@ -212,4 +217,21 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_enum_allocation_uses_the_uuid_identity() {
+        let names = DbNames::parse_strict(
+            br#"{53,{2,{00112233-4455-4677-8899-AABBCCDDEEFF,"Enum",53},{00112233-4455-4677-8899-AABBCCDDEEFF,"EnumValue",52}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            table_number(&names, "00112233-4455-4677-8899-aabbccddeeff").unwrap(),
+            53
+        );
+    }
 }
