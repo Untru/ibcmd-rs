@@ -1,17 +1,15 @@
-//! A full `mssql-dump-config` writes the descriptor rows of every kind the
-//! metadata model decodes row -> model -> XML through `metadata_model::export`
-//! instead of the legacy converters; `--legacy-export` (or
-//! `IBCMD_RS_LEGACY_EXPORT=1`) keeps the legacy converters.
+//! Every descriptor row of a modelled kind is decoded row -> model -> XML
+//! through `metadata_model::export`.
 //!
 //! Two steps. A [`ModelPlan`], from the rows alone and before any legacy
 //! index: the root row's lists give every top-level object's kind, the
 //! owners' lists every owned object's (forms, templates, recalculations,
-//! nested subsystems). Then the [`ModelExport`]'s [`NameIndex`]: each object
-//! row through its kind's `object_names`, owned objects under their owner's
-//! name, the predefined items of the predefined-data bodies. Kinds whose rows
-//! `object_names` cannot read yet borrow their names from the legacy indexes
-//! the export builds anyway, so the export stays whole while the kinds move
-//! over one by one.
+//! nested subsystems). For standalone `.epf`/`.erf` exports without a
+//! `Configuration` root, the plan seeds top-level external roots directly.
+//! Then the [`ModelExport`]'s [`NameIndex`]: each object row through its
+//! kind's `object_names`, owned objects under their owner's name, the
+//! predefined items of the predefined-data bodies, plus optional foreign or
+//! extended-configuration references.
 
 use super::*;
 use ibcmd_metadata_model::metadata_model::brace::parse_row;
@@ -38,25 +36,8 @@ pub(super) fn quiet_summaries() -> bool {
     QUIET_SUMMARIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The environment switches, for callers without the command-line flags:
-/// `IBCMD_RS_LEGACY_EXPORT=1` (or `IBCMD_RS_MODEL_EXPORT=0`) opts out.
-pub(super) const MODEL_EXPORT_ENV: &str = "IBCMD_RS_MODEL_EXPORT";
-pub(super) const LEGACY_EXPORT_ENV: &str = "IBCMD_RS_LEGACY_EXPORT";
-
 fn env_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|set| set.trim() == value)
-}
-
-/// Whether a full export writes its descriptors through the model: yes,
-/// unless `--legacy-export`, `IBCMD_RS_LEGACY_EXPORT=1` or
-/// `IBCMD_RS_MODEL_EXPORT=0` asks for the legacy converters.
-/// (`--model-export` is the default spelled out.)
-pub(super) fn requested(model_flag: bool, legacy_flag: bool) -> bool {
-    if legacy_flag || env_is(LEGACY_EXPORT_ENV, "1") || env_is(MODEL_EXPORT_ENV, "0") {
-        return false;
-    }
-    let _ = model_flag;
-    true
 }
 
 /// `IBCMD_RS_MODEL_EXPORT_SHADOW=1`: the legacy converter also runs on the
@@ -73,10 +54,66 @@ pub(super) fn fail_on_fallback() -> bool {
     env_is("IBCMD_RS_FAIL_ON_MODEL_FALLBACK", "1")
 }
 
+/// Inflates a stored row without applying legacy layout upgrades.
+fn raw_row_bytes(stored: &[u8]) -> Result<Vec<u8>> {
+    inflate_raw_deflate(stored)
+}
+
+/// Applies evidenced legacy record-layout upgrades (`upgrade.rs` +
+/// `legacy_child.rs`) to an already-inflated row without downgrading 8.5
+/// colour/font tuples. Returns `None` when no upgrade rule changed the text.
+fn upgrade_inflated_row(raw: &[u8], file_name: &str, kind: Option<&str>) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let upgraded = match upgrade::upgrade_record_by_shape(text, file_name) {
+        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
+        None => std::borrow::Cow::Borrowed(text),
+    };
+    let upgraded = match kind.and_then(|k| upgrade::upgrade_metadata_record(k, &upgraded)) {
+        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
+        None => upgraded,
+    };
+    let upgraded = match upgrade::upgrade_subsystem_to_v22(&upgraded) {
+        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
+        None => upgraded,
+    };
+    let upgraded = match legacy_child::upgrade_legacy_child_records(&upgraded) {
+        Some(upgraded) => std::borrow::Cow::Owned(upgraded),
+        None => upgraded,
+    };
+    match upgraded {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(upgraded) => Some(upgraded.into_bytes()),
+    }
+}
+
 /// A text row's raw row: inflated as stored, with no rewriting.
 fn raw_row_text(row: &ConfigRow) -> Result<Vec<u8>> {
     let bytes = row.binary_bytes()?;
-    inflate_raw_deflate(&bytes)
+    raw_row_bytes(&bytes)
+}
+
+/// Runs `op` on the raw inflated bytes first (zero-copy fast path that
+/// preserves exact compatibility-mode record tags), falling back to the
+/// evidenced legacy record upgrades only when the raw decode fails with a
+/// non-value structural error.
+fn decode_raw_or_upgraded<T>(
+    raw: &[u8],
+    file_name: &str,
+    kind: Option<&str>,
+    mut op: impl FnMut(&[u8]) -> Result<T>,
+) -> Result<T> {
+    match op(raw) {
+        Ok(value) => Ok(value),
+        Err(error)
+            if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
+        {
+            Err(error)
+        }
+        Err(raw_error) => match upgrade_inflated_row(raw, file_name, kind) {
+            Some(upgraded) => op(&upgraded),
+            None => Err(raw_error),
+        },
+    }
 }
 
 /// The root kind of a full name (`Catalog.X.Attribute.Y` -> `Catalog`).
@@ -131,6 +168,15 @@ impl ModelPlan {
         texts: &[MetadataTextRow],
         source_version: InfobaseConfigSourceVersion,
     ) -> Self {
+        Self::new_with_options(metadata_rows, texts, source_version, false)
+    }
+
+    pub(super) fn new_with_options(
+        metadata_rows: &[ConfigRow],
+        texts: &[MetadataTextRow],
+        source_version: InfobaseConfigSourceVersion,
+        seed_external_roots: bool,
+    ) -> Self {
         let raw_by_name = metadata_rows
             .iter()
             .map(|row| (row.file_name.as_str(), row))
@@ -151,30 +197,52 @@ impl ModelPlan {
                         .release();
                 Compat(major, minor, patch)
             });
-        let kinds = root
+        let mut kinds = root
             .and_then(|row| raw_by_name.get(row.file_name.as_str()))
             .and_then(|raw| raw_row_text(raw).ok())
             .and_then(|text| parse_row(&text).ok())
             .map(|tree| root_kinds(&tree))
             .unwrap_or_default();
+        if root.is_none() && seed_external_roots {
+            let known_root_kinds =
+                ibcmd_metadata_model::metadata_model::export::names::root_class_kinds();
+            for row in texts {
+                if row.file_name.contains('.') {
+                    continue;
+                }
+                if let Some(kind_name) = row.kind.as_deref()
+                    && let Some((_, static_kind)) =
+                        known_root_kinds.iter().find(|(_, k)| *k == kind_name)
+                {
+                    kinds.insert(row.file_name.clone(), *static_kind);
+                }
+            }
+        }
 
         // Owners' lists, top-level owners in parallel, nested subsystems as
         // they come.
-        let owned_lists = |uuid: &str| -> Vec<(&'static str, String)> {
+        let owned_lists = |uuid: &str, kind: Option<&str>| -> Vec<(&'static str, String)> {
             raw_by_name
                 .get(uuid)
                 .and_then(|raw| raw_row_text(raw).ok())
-                .filter(|text| std::str::from_utf8(text).is_ok_and(may_own_objects))
-                .and_then(|text| parse_row(&text).ok())
-                .map(|tree| owned_objects(&tree))
+                .and_then(|raw| {
+                    let text = upgrade_inflated_row(&raw, uuid, kind).unwrap_or(raw);
+                    std::str::from_utf8(&text)
+                        .ok()
+                        .filter(|s| may_own_objects(s))
+                        .and_then(|_| parse_row(&text).ok())
+                        .map(|tree| owned_objects(&tree))
+                })
                 .unwrap_or_default()
         };
         let mut pending = parallel::install_memory_bound_or_inline(|| {
             texts
                 .par_iter()
-                .filter(|row| kinds.contains_key(row.file_name.as_str()))
-                .map(|row| (row.file_name.clone(), owned_lists(&row.file_name)))
-                .filter(|(_, owned)| !owned.is_empty())
+                .filter_map(|row| {
+                    let kind = *kinds.get(row.file_name.as_str())?;
+                    let owned = owned_lists(&row.file_name, Some(kind));
+                    (!owned.is_empty()).then(|| (row.file_name.clone(), owned))
+                })
                 .collect::<Vec<_>>()
         });
         pending.reverse();
@@ -187,11 +255,18 @@ impl ModelPlan {
                 }
                 owned_kinds.insert(uuid.clone(), kind);
                 owned.push((owner.clone(), kind, uuid.clone()));
-                let nested = owned_lists(&uuid);
+                let nested = owned_lists(&uuid, Some(kind));
                 if !nested.is_empty() {
                     pending.push((uuid, nested));
                 }
             }
+        }
+        // Standalone external packages (.epf/.erf) can hold owned forms whose
+        // `{0,{13,...}}` wrapper shares object code 0 with top-level kinds;
+        // once the owner's child lists identify them as owned, drop them from
+        // the provisional top-level set so they decode under their owned kind.
+        if root.is_none() && seed_external_roots {
+            kinds.retain(|uuid, _| !owned_kinds.contains_key(uuid));
         }
         Self {
             version: source_version.as_str().to_string(),
@@ -206,6 +281,10 @@ impl ModelPlan {
 
     pub(super) fn has_root(&self) -> bool {
         self.root.is_some()
+    }
+
+    pub(super) fn has_descriptors(&self) -> bool {
+        self.root.is_some() || !self.kinds.is_empty()
     }
 
     /// The kind of a metadata row: the configuration's own row, a top-level
@@ -335,6 +414,7 @@ pub(super) struct ModelExport {
     context: ExportContext,
     plan: ModelPlan,
     source_directories: HashMap<String, PathBuf>,
+    extension: bool,
     pub(super) report: ModelIndexReport,
 }
 
@@ -402,6 +482,8 @@ impl ModelExport {
         texts: &[MetadataTextRow],
         predefined_rows: &[ConfigRow],
         legacy: Option<&LegacyNames<'_>>,
+        foreign: Option<&ForeignReferences>,
+        extension_context: Option<&extension::ExtensionContext>,
     ) -> Result<Self> {
         let raw_by_name = metadata_rows
             .iter()
@@ -433,8 +515,12 @@ impl ModelExport {
                         .get(row.file_name.as_str())
                         .ok_or_else(|| anyhow!("no stored row"))
                         .and_then(|raw| raw_row_text(raw))
-                        .and_then(|text| parse_row(&text))
-                        .and_then(|tree| object_names(kind, &tree));
+                        .and_then(|raw| {
+                            decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
+                                let tree = parse_row(text)?;
+                                object_names(kind, &tree)
+                            })
+                        });
                     Some((kind, result))
                 })
                 .collect::<Vec<_>>()
@@ -494,8 +580,12 @@ impl ModelExport {
                     .get(uuid.as_str())
                     .ok_or_else(|| anyhow!("no stored row"))
                     .and_then(|raw| raw_row_text(raw))
-                    .and_then(|text| parse_row(&text))
-                    .and_then(|tree| owned_object_names(kind, &tree, &owner_name));
+                    .and_then(|raw| {
+                        decode_raw_or_upgraded(&raw, uuid, Some(kind), |text| {
+                            let tree = parse_row(text)?;
+                            owned_object_names(kind, &tree, &owner_name)
+                        })
+                    });
                 match names {
                     Ok(names) => {
                         index.set_name(&names.uuid, &names.full_name);
@@ -559,6 +649,61 @@ impl ModelExport {
             }
         }
 
+        if let Some(foreign) = foreign {
+            for (uuid, name) in &foreign.objects {
+                index.insert_name(uuid, name);
+            }
+            if let Some(legacy) = legacy {
+                for (type_id, reference, _) in &foreign.types {
+                    if legacy.type_index.contains_key(type_id) {
+                        index.insert_type_override(type_id, reference);
+                    }
+                }
+            }
+        }
+        if let Some(ext) = extension_context {
+            index.set_raw_unresolved_refs(true);
+            if let Some(base) = ext.base_indexes() {
+                for key in base.object_refs.keys() {
+                    if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {
+                        index.insert_base_known_id(candidate);
+                    } else {
+                        index.insert_base_known_id(key);
+                    }
+                }
+                for key in base.type_index.keys() {
+                    index.insert_base_known_id(key);
+                }
+                let mut base_enum_owners = std::collections::HashSet::new();
+                for (type_id, type_name) in &base.type_index {
+                    if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
+                        let owner_ref = owner.owner_reference();
+                        index.insert_base_design_time_owner(type_id, &owner_ref);
+                        if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
+                            index.insert_base_enum_owner(type_id, &owner_ref);
+                            base_enum_owners.insert(owner_ref);
+                        }
+                    }
+                }
+                for (key, value) in &base.object_refs {
+                    if let Some((owner, value_uuid)) = metadata_owner_value_reference_key_parts(key)
+                    {
+                        if value.starts_with(owner) {
+                            index.insert_base_enum_value(value_uuid, owner, value);
+                        }
+                    } else {
+                        index.insert_base_design_time_owner(key, value);
+                        if let Some(owner) = base_enum_owners.iter().find(|owner| {
+                            value.starts_with(owner.as_str())
+                                && value.as_bytes().get(owner.len()) == Some(&b'.')
+                        }) {
+                            index.insert_base_enum_value(key, owner, value);
+                        }
+                    }
+                }
+            }
+        }
+
         // Predefined items, from the bodies, under their owner's full name.
         let items = parallel::install_memory_bound_or_inline(|| {
             predefined_rows
@@ -599,6 +744,7 @@ impl ModelExport {
             },
             plan,
             source_directories,
+            extension: extension_context.is_some(),
             report,
         })
     }
@@ -619,14 +765,11 @@ impl ModelExport {
             return Ok(());
         };
         let result = (|| {
-            let text = String::from_utf8(inflate_raw_deflate(stored)?)?;
-            // Legacy readers apply these native-evidenced upgrades before
-            // conversion. Validate the same stored values in that admitted
-            // layout too, without changing the raw model writer's coverage.
-            let text = upgrade::upgrade_record_by_shape(&text, file_name).unwrap_or(text);
-            let text = upgrade::upgrade_metadata_record(kind, &text).unwrap_or(text);
-            let tree = parse_row(text.as_bytes())?;
-            decode_object(kind, &tree, &self.context)
+            let raw = raw_row_bytes(stored)?;
+            decode_raw_or_upgraded(&raw, file_name, Some(kind), |text| {
+                let tree = parse_row(text)?;
+                decode_object(kind, &tree, &self.context)
+            })
         })();
         if let Err(error) = result
             && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
@@ -648,11 +791,34 @@ impl ModelExport {
         if !has_decoder(kind) {
             return None;
         }
+        // Extension root `Configuration.xml` uses `extension::root::extension_root_xml`
+        // (controlled properties, `NamePrefix`, `ConfigurationExtensionPurpose`).
+        if self.extension && self.plan.root.as_deref() == Some(row.file_name.as_str()) {
+            return None;
+        }
         let relative_path = self.relative_path(&row.file_name, kind)?;
         Some((|| {
-            let text = inflate_raw_deflate(stored)?;
-            let tree = parse_row(&text)?;
-            let object = decode_object(kind, &tree, &self.context)?;
+            let raw = raw_row_bytes(stored)?;
+            let object = decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
+                let tree = parse_row(text)?;
+                decode_object(kind, &tree, &self.context)
+            })?;
+            if self.extension
+                && kind == ibcmd_schema::common_attribute::SessionParameterLayout::KIND
+                && let Some(ext) = extension::active()
+                && let Some(header) = ext.adopted(&row.file_name)
+                && object
+                    .children
+                    .first()
+                    .and_then(|props| props.children.get(3))
+                    .is_some_and(|t| t.children.is_empty() && t.text.is_empty())
+                && header
+                    .properties
+                    .iter()
+                    .any(|(guid, _)| extension::properties::is_type_property(guid))
+            {
+                bail!("adopted SessionParameter controls Type with an empty pattern");
+            }
             let xml = write_document(&object, &self.context.version);
             Ok(ExtractedMetadataSourceXml {
                 relative_path,
@@ -962,6 +1128,8 @@ pub fn audit_name_index(
         &texts,
         &predefined_rows,
         (!complete).then_some(&legacy),
+        None,
+        None,
     )?;
     let model_ms = elapsed_ms(model_started);
     let build_rows_ms = elapsed_ms(started);
@@ -1190,6 +1358,7 @@ mod tests {
             },
             plan,
             source_directories,
+            extension: false,
             report: ModelIndexReport::default(),
         };
         assert_eq!(

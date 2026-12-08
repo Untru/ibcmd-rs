@@ -715,7 +715,6 @@ pub(crate) fn dump_args(
         postgres: config.postgres().ok().flatten(),
         postgres_snapshot,
         model_export: false,
-        legacy_export: false,
         sqlcmd: sqlcmd.map(Path::to_path_buf),
         bcp_executable: None,
         runtime_journal: None,
