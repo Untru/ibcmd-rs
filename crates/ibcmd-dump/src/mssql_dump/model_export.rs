@@ -40,16 +40,7 @@ fn env_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|set| set.trim() == value)
 }
 
-/// `IBCMD_RS_MODEL_EXPORT_SHADOW=1`: the legacy converter also runs on the
-/// modelled rows, to time it on the same rows and compare the bytes.
-pub(super) fn shadow() -> bool {
-    static SHADOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHADOW.get_or_init(|| {
-        std::env::var("IBCMD_RS_MODEL_EXPORT_SHADOW").is_ok_and(|value| value.trim() == "1")
-    })
-}
-
-/// Refuse descriptor rows whose model conversion would fall back to legacy.
+/// Refuse descriptor rows whose model conversion fails.
 pub(super) fn fail_on_fallback() -> bool {
     env_is("IBCMD_RS_FAIL_ON_MODEL_FALLBACK", "1")
 }
@@ -307,26 +298,6 @@ impl ModelPlan {
             && !self.owned_kinds.contains_key(file_name)
     }
 
-    /// Whether every descriptor row goes through the model: then the legacy
-    /// indexes only the descriptor converters read need not be built.
-    pub(super) fn models_every_descriptor(&self, texts: &[MetadataTextRow]) -> bool {
-        texts
-            .iter()
-            .filter(|row| !row.file_name.contains('.') && row.header.is_some())
-            .all(|row| self.kind_of(&row.file_name).is_some_and(has_decoder))
-    }
-
-    /// Whether every row of these kinds goes through the model: each kind has
-    /// a decoder and the plan knows the kind of every descriptor row (a row
-    /// it cannot place could be one of them).
-    pub(super) fn models_kinds(&self, kinds: &[&str], texts: &[MetadataTextRow]) -> bool {
-        kinds.iter().all(|kind| has_decoder(kind))
-            && texts
-                .iter()
-                .filter(|row| !row.file_name.contains('.') && row.header.is_some())
-                .all(|row| self.kind_of(&row.file_name).is_some())
-    }
-
     /// Whether the rows alone name everything: every top-level kind has
     /// `object_names`, every owned kind `owned_object_names`, and the plan
     /// places every descriptor row. Then the index takes nothing from the
@@ -338,26 +309,6 @@ impl ModelPlan {
                 .iter()
                 .filter(|row| !row.file_name.contains('.') && row.header.is_some())
                 .all(|row| self.kind_of(&row.file_name).is_some())
-    }
-
-    /// The descriptor rows the legacy converters still write, by kind (`?`
-    /// for a row neither the root's nor an owner's lists name).
-    pub(super) fn legacy_descriptor_kinds(
-        &self,
-        texts: &[MetadataTextRow],
-    ) -> BTreeMap<&'static str, usize> {
-        let mut out = BTreeMap::new();
-        for row in texts
-            .iter()
-            .filter(|row| !row.file_name.contains('.') && row.header.is_some())
-        {
-            match self.kind_of(&row.file_name) {
-                Some(kind) if has_decoder(kind) => {}
-                Some(kind) => *out.entry(kind).or_default() += 1,
-                None => *out.entry("?").or_default() += 1,
-            }
-        }
-        out
     }
 
     /// The predefined-data bodies the index reads: `<owner>.<suffix>` of every
@@ -780,6 +731,37 @@ impl ModelExport {
         Ok(())
     }
 
+    fn decode_object_for_row(
+        &self,
+        kind: &str,
+        file_name: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+    ) -> Result<ibcmd_metadata_model::metadata_model::xml::Element> {
+        match decode_object(kind, tree, &self.context) {
+            Ok(object) => Ok(object),
+            Err(error)
+                if error.is::<ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue>() =>
+            {
+                Err(error)
+            }
+            Err(error) if self.plan.root.as_deref() != Some(file_name) => {
+                let [major, minor, patch] =
+                    ibcmd_platform_spec::platform::of_xml_dialect(&self.context.version).release();
+                let platform_compat = Compat(major, minor, patch);
+                if platform_compat == self.context.compat {
+                    return Err(error);
+                }
+                let platform_context = ExportContext {
+                    names: self.context.names.clone(),
+                    version: self.context.version.clone(),
+                    compat: platform_compat,
+                };
+                decode_object(kind, tree, &platform_context)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The descriptor XML of a row through the model, or `None` when its kind
     /// has no decoder: the legacy converter writes it then.
     pub(super) fn export_row(
@@ -801,7 +783,7 @@ impl ModelExport {
             let raw = raw_row_bytes(stored)?;
             let object = decode_raw_or_upgraded(&raw, &row.file_name, Some(kind), |text| {
                 let tree = parse_row(text)?;
-                decode_object(kind, &tree, &self.context)
+                self.decode_object_for_row(kind, &row.file_name, &tree)
             })?;
             if self.extension
                 && kind == ibcmd_schema::common_attribute::SessionParameterLayout::KIND
@@ -825,6 +807,11 @@ impl ModelExport {
                 xml: xml.into_bytes(),
             })
         })())
+    }
+
+    pub(super) fn descriptor_relative_path(&self, file_name: &str) -> Option<PathBuf> {
+        let kind = self.plan.kind_of(file_name)?;
+        self.relative_path(file_name, kind)
     }
 
     /// Exports a pre-inflated, layout-upgraded [`MetadataTextRow`] through the
@@ -1018,51 +1005,16 @@ fn configuration_compatibility_from_read(
 // ---------------------------------------------------------------------------
 // Diagnostics.
 
-/// A row of a modelled kind the model could not write: said once per row on
-/// stderr (the first twenty), and the legacy converter writes it.
+/// A descriptor row the model could not write: reported once per row on stderr
+/// (the first twenty).
 pub(super) fn report_fallback(file_name: &str, error: &anyhow::Error) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static REPORTED: AtomicUsize = AtomicUsize::new(0);
     if REPORTED.fetch_add(1, Ordering::Relaxed) < 20 {
         let text = format!("{error:#}");
         eprintln!(
-            "model export: {file_name}: {}; the legacy converter writes it",
+            "model export: {file_name}: {}",
             text.lines().next().unwrap_or_default()
-        );
-    }
-}
-
-/// The bytes a descriptor's file gets (`write_source_xml_file`).
-fn as_written(xml: &[u8], source_version: InfobaseConfigSourceVersion) -> Vec<u8> {
-    let adapter = MssqlLegacyAdapter::from_legacy_selector(source_version);
-    let mut normalized =
-        normalize_legacy_source_asset_xml_version_bytes(xml, adapter.xml_dialect());
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
-        normalized = declare_palette_namespace_beside_style(normalized);
-    }
-    normalized
-}
-
-/// Whether the legacy converter would have written the same file.
-pub(super) fn same_as_written(
-    legacy: Option<&ExtractedMetadataSourceXml>,
-    modelled: &ExtractedMetadataSourceXml,
-    source_version: InfobaseConfigSourceVersion,
-) -> bool {
-    legacy.is_some_and(|legacy| {
-        legacy.relative_path == modelled.relative_path
-            && as_written(&legacy.xml, source_version) == as_written(&modelled.xml, source_version)
-    })
-}
-
-/// A modelled row whose file differs from the legacy one (the first twenty).
-pub(super) fn report_shadow_difference(file_name: &str, relative_path: &Path) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static REPORTED: AtomicUsize = AtomicUsize::new(0);
-    if REPORTED.fetch_add(1, Ordering::Relaxed) < 20 {
-        eprintln!(
-            "model export shadow: {file_name} ({}) differs from the legacy converter's file",
-            relative_path.display()
         );
     }
 }

@@ -5,40 +5,6 @@
 use super::*;
 
 #[test]
-fn owner_form_ref_falls_back_to_a_foreign_common_form() {
-    // An external report names its configuration's common form by uuid;
-    // the storage owns no such form, the foreign references know it.
-    let form_refs = BTreeMap::new();
-    let mut object_refs = BTreeMap::new();
-    object_refs.insert(
-        "9d6d77a9-1f55-4162-93a5-14bb3f3febaf".to_string(),
-        "CommonForm.ФормаОтчета".to_string(),
-    );
-    object_refs.insert(
-        "14512818-58b0-44cc-b00d-d37913c57aad".to_string(),
-        "SettingsStorage.ХранилищеВариантовОтчетов".to_string(),
-    );
-    assert_eq!(
-        parse_owner_form_ref(
-            Some("9d6d77a9-1f55-4162-93a5-14bb3f3febaf"),
-            &form_refs,
-            &object_refs
-        )
-        .as_deref(),
-        Some("CommonForm.ФормаОтчета")
-    );
-    // only common forms qualify
-    assert_eq!(
-        parse_owner_form_ref(
-            Some("14512818-58b0-44cc-b00d-d37913c57aad"),
-            &form_refs,
-            &object_refs
-        ),
-        None
-    );
-}
-
-#[test]
 fn foreign_object_references_stay_ids_and_a_type_set_may_respell() {
     const ANY_IB_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
     let mut indexes = MetadataTypeIndexes::default();

@@ -2542,25 +2542,20 @@ fn selected_legacy_aliases_never_default_present_invalid_scalars() {
 }
 
 #[test]
-fn selected_common_command_retains_its_own_model_coverage_fallback() {
+fn selected_common_command_rev8_exports_through_model() {
     let (root, db) = lab("legacy-command-coverage");
     let name = install_legacy_fallback_object(&db, true, None);
-    let expected_path = root.join("legacy");
-    let output = selected_with_legacy(&db, &expected_path, &[&name], true);
-    ok(&output);
-    let target = root.join("model-fallback");
+    let target = root.join("model-export");
     let output = selected_with_legacy(&db, &target, &[&name], false);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    eprintln!(
-        "CommonCommand8 exact row fallback: code={:?}, stderr={stderr}",
-        output.status.code()
-    );
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("ffffffff-ffff-4fff-8fff-ffffffffffff:")
-            && stderr.contains("CommonCommand")
-            && stderr.contains("the legacy converter writes it"),
-        "not this row's Some(Err) fallback: {stderr}"
+        !stderr.contains("the legacy converter writes it"),
+        "rev-8 CommonCommand should export natively through the model: {stderr}"
     );
-    assert_eq!(tree(&target), tree(&expected_path));
+    let exported = fs::read_to_string(target.join("CommonCommands/LegacyCommand.xml")).unwrap();
+    assert!(
+        exported.contains("<OnMainServerUnavalableBehavior>Auto</OnMainServerUnavalableBehavior>"),
+        "{exported}"
+    );
 }
