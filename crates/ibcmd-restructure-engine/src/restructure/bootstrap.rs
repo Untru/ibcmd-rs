@@ -18,6 +18,7 @@ mod physical;
 mod registry_only;
 mod resources;
 mod seeds;
+mod subsystems;
 mod type_dependencies;
 
 pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecycle};
@@ -38,6 +39,7 @@ use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
     DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
     command_service_cache::COMMON_COMMAND_KIND, configuration_rows,
+    subsystem_service_cache::SUBSYSTEM_KIND,
 };
 use uuid::Uuid;
 
@@ -474,6 +476,23 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == SUBSYSTEM_KIND {
+                ensure!(
+                    names.children.is_empty(),
+                    "nested metadata is outside the first-application scope"
+                );
+                let full_name = names.full_name.clone();
+                context.names.add(&names);
+                subsystems::index_nested(
+                    &tree,
+                    &full_name,
+                    &staged,
+                    &mut identities,
+                    &mut qualified_names,
+                    &mut context.names,
+                    0,
+                )?;
+                continue;
             } else {
                 ensure!(
                     names.children.is_empty(),
@@ -516,6 +535,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut accumulation_registers = Vec::new();
     let mut command_groups = Vec::new();
     let mut common_commands = Vec::new();
+    let mut all_subsystems = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -551,6 +571,20 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     header
                 }
                 kind if registry_only::admitted(kind) => {
+                    if kind == SUBSYSTEM_KIND {
+                        subsystems::collect_tree(
+                            &object,
+                            &uuid,
+                            &mut registry_only_headers,
+                            &mut descriptors,
+                            &mut kinds,
+                            &mut classes,
+                            &mut records,
+                            &mut all_subsystems,
+                            0,
+                        )?;
+                        continue;
+                    }
                     let verified = registry_only_headers
                         .remove(&object)
                         .context("registry-only owner lacks its verified descriptor")?;
@@ -703,6 +737,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == SUBSYSTEM_KIND && route.role() == SourceAssetRole::CommandInterface {
+                ibcmd_compiler_families::compiler::bodies::command_interface::validate_command_interface_body(
+                    staged[name],
+                )
+                .with_context(|| format!("invalid command interface {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             let admitted = matches!(
                 route.role(),
                 SourceAssetRole::Module
@@ -744,6 +786,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
     let command_group_help = command_groups::add(&mut service, &command_groups, &common_commands)?;
+    if !all_subsystems.is_empty() {
+        service.insert(
+            protocol::CACHE_C40AAFD6,
+            subsystems::content_cache(&all_subsystems)?,
+        );
+    }
+    let subsystem_help = subsystems::help_entries(&all_subsystems);
+    let subsystem_explanations = subsystems::explanations(&all_subsystems);
     if !functional_options.is_empty() {
         let registered = records
             .iter()
@@ -784,6 +834,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             accumulation_registers: &accumulation_registers,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
+            subsystem_help: &subsystem_help,
+            subsystem_explanations: &subsystem_explanations,
         },
         names,
         schema,

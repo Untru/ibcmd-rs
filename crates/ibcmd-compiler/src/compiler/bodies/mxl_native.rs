@@ -1200,7 +1200,21 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 localized_items_stripped(text, "tfl")?,
                 Some(localized_items(text, "tfl")?),
             )),
-            (None, None, Some(parameter)) => {
+            (text, None, Some(parameter)) => {
+                if let Some(text) = text {
+                    let fill_type = xml_format
+                        .checked_sub(1)
+                        .and_then(|index| self.document.formats.get(index))
+                        .and_then(|format| format.text_of("fillType"))
+                        .map(str::trim);
+                    ensure!(
+                        fill_type == Some("Parameter"),
+                        "a cell with both localized text and a parameter requires Parameter fill"
+                    );
+                    // The parameter format publishes only its parameter reference.
+                    // EDT can also retain the localized text used in the editor.
+                    localized_items(text, "tl")?;
+                }
                 Some((format!("{{1,1,{{\"\",{}}}}}", quote(&parameter.text)), None))
             }
             _ => bail!("a cell spells more than one of <tl>, <tfl> and <parameter>"),
@@ -2541,13 +2555,18 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     Some(italic),
                     Some(underline),
                     Some(strikeout),
-                    Some(scale),
-                ) = (face, height, weight, italic, underline, strikeout, scale)
+                ) = (face, height, weight, italic, underline, strikeout)
                 else {
                     bail!("an Absolute <font> leaves a member unspelled");
                 };
+                // Native 8.3.27 encodes an Absolute <font> without `scale` using
+                // mask 63 (bit 9 = MOXCEL_FONT_SCALE_BIT clear) and trailing 100.
+                let (mask, scale) = match scale {
+                    Some(scale) => (575_usize, scale),
+                    None => (63_usize, 100_usize),
+                };
                 Ok(format!(
-                    "{{7,0,575,{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
+                    "{{7,0,{mask},{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
                     quote(face)
                 ))
             }
@@ -3181,6 +3200,34 @@ fn report_style_color(name: &str) -> Option<(i32, u32)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parameter_fill_uses_the_parameter_when_edt_keeps_editor_text() {
+        let source = include_str!("../../../tests/fixtures/mxl-parameter-editor-text.xml");
+        let without_editor_text = source.replace(
+            "<tl><v8:item><v8:lang>en</v8:lang><v8:content>.........</v8:content></v8:item></tl>",
+            "",
+        );
+        let expected = write_native_moxel_body(without_editor_text.as_bytes(), None).unwrap();
+        let actual = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        assert_eq!(actual, expected);
+        let xml = ibcmd_moxel::extract_moxel_body_xml(
+            &actual,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            xml.contains("<parameter>ExampleParameter</parameter>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("........."), "{xml}");
+        let text_fill = source.replace("<fillType>Parameter", "<fillType>Text");
+        assert!(write_native_moxel_body(text_fill.as_bytes(), None).is_err());
+    }
+
     fn sandy_brown_native_xml(platform: &str) -> Vec<u8> {
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3685,5 +3732,53 @@ mod native_font_tests {
         let unknown_namespace = oem.replace(SYSTEM_FONTS_NS, "https://invalid.example/fonts");
         assert_ne!(unknown_namespace, oem);
         assert!(write_native_moxel_body(unknown_namespace.as_bytes(), None).is_err());
+    }
+
+    #[test]
+    fn absolute_font_without_scale_uses_mask_63_and_round_trips() {
+        let native = String::from_utf8(source("8.3.27.2214", "CovSheetAutoFontHeight")).unwrap();
+        let without_scale = native.replace(
+            "<font height=\"9\" kind=\"AutoFont\"/>",
+            "<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\"/>",
+        );
+        assert_ne!(without_scale, native);
+        let body = write_native_moxel_body(without_scale.as_bytes(), None).unwrap();
+        assert!(
+            body.replace(['\r', '\n'], "")
+                .contains("{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"),
+            "{body}"
+        );
+        let actual = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, without_scale);
+
+        let with_scale = native.replace(
+            "<font height=\"9\" kind=\"AutoFont\"/>",
+            "<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>",
+        );
+        let body_with_scale = write_native_moxel_body(with_scale.as_bytes(), None).unwrap();
+        assert!(
+            body_with_scale
+                .replace(['\r', '\n'], "")
+                .contains("{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"),
+            "{body_with_scale}"
+        );
+        let actual_with_scale = ibcmd_moxel::extract_moxel_body_xml(
+            &body_with_scale,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual_with_scale, with_scale);
     }
 }

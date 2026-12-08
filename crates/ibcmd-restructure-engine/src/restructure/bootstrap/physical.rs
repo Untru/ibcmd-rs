@@ -78,6 +78,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
+    pub subsystem_help: &'a [HelpEntry],
+    pub subsystem_explanations: &'a [(String, Vec<(String, String)>)],
 }
 
 pub(super) fn build(
@@ -99,6 +101,8 @@ pub(super) fn build(
         accumulation_registers,
         command_group_help,
         external_owners,
+        subsystem_help,
+        subsystem_explanations,
     } = input;
     let has_external_parameters = !external_owners.is_empty();
     let image = StagedImage {
@@ -180,8 +184,10 @@ pub(super) fn build(
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
-        if !command_group_help.is_empty() {
-            let mut help = command_group_help.to_vec();
+        if !subsystem_help.is_empty() || !command_group_help.is_empty() {
+            let mut help = Vec::with_capacity(subsystem_help.len() + command_group_help.len() + 1);
+            help.extend_from_slice(subsystem_help);
+            help.extend_from_slice(command_group_help);
             let [global] =
                 <[_; 1]>::try_from(HelpProps::parse(&service[rows::HELP_PROPS])?.entries)
                     .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
@@ -191,6 +197,11 @@ pub(super) fn build(
             );
             help.push(global);
             service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
+        }
+        if !subsystem_explanations.is_empty() {
+            let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+            synonyms.prepend_initial_explanations(subsystem_explanations, &all, &kind_of_class)?;
+            service.insert(rows::SYNONYMS, synonyms.render());
         }
         let mut tables = Vec::new();
         if has_external_parameters {
@@ -772,7 +783,9 @@ pub(super) fn build(
                 .collect::<Vec<_>>(),
         )?;
         let entry = HelpProps::enum_entry(facts)?;
-        if information_registers.is_empty()
+        if (information_registers.is_empty()
+            && subsystem_help.is_empty()
+            && command_group_help.is_empty())
             || entry
                 .props
                 .iter()
@@ -793,11 +806,12 @@ pub(super) fn build(
             }
         }
     }
-    // Native register owner-property phase is after quick-choice enum and
-    // before deferred enum; keep the previous Enum-only route unchanged.
+    // Native owner-property phase order: Catalog, Document, QuickChoice Enum,
+    // InformationRegister, Subsystem, CommandGroup, then deferred Ref-only Enum.
     help.entries.extend(register_help);
-    help.entries.extend(deferred_enum_help);
+    help.entries.extend_from_slice(subsystem_help);
     help.entries.extend_from_slice(command_group_help);
+    help.entries.extend(deferred_enum_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     external_sources::append_index(external_owners, &all, &mut sections)?;
@@ -828,6 +842,9 @@ pub(super) fn build(
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
+    if !subsystem_explanations.is_empty() {
+        synonyms.prepend_initial_explanations(subsystem_explanations, &all, &kind_of_class)?;
+    }
     service.insert(rows::SYNONYMS, synonyms.render());
     let enum_names = enumerations
         .iter()

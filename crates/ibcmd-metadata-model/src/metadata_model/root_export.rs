@@ -458,9 +458,16 @@ fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result
         })
 }
 
-/// `80324` -> `Version8_3_24`.
+/// Legacy `Version8_1` compatibility code stored in Configuration field 26
+/// (measured on native 8.3.27.2214 and 8.5.1.1529).
+const VERSION_8_1_PACKED: u32 = 1;
+
+/// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
+    if value == VERSION_8_1_PACKED {
+        return "Version8_1".to_string();
+    }
     format!(
         "Version{}_{}_{}",
         value / 10000,
@@ -474,7 +481,7 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
     value
         .parse::<u32>()
         .ok()
-        .filter(|value| *value >= 80000)
+        .filter(|value| *value == VERSION_8_1_PACKED || *value >= 80000)
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
@@ -546,11 +553,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let nil = NIL_UUID;
     for (index, expected) in [
         (11, nil),
-        (17, "1"),
         (18, "{0,0}"),
-        (19, "1"),
         (20, "{0,0}"),
-        (27, "{0,0}"),
         (34, nil),
         (35, nil),
         (42, "\"\""),
@@ -601,8 +605,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
     let staged = compat_43 > compat_26
-        && shape == ConfigurationShape::V68
-        && own_shape == ConfigurationShape::V68;
+        && shape == own_shape
+        && matches!(shape, ConfigurationShape::V68 | ConfigurationShape::V76);
     if compat_26 != compat_43 && !staged {
         bail!(
             "Configuration fields 26 and 43 hold {compat_26} and {compat_43}; no corpus shows which one the platform prints"
@@ -628,44 +632,62 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         compatibility.clone()
     };
 
-    // Default roles; field 12 keeps the first of them.
-    let roles_node = list(item(t, 39)?)?;
-    if atom(item(roles_node, 0)?)? != "0" {
-        bail!("the default roles list does not open with 0");
-    }
-    let role_count = number(item(roles_node, 1)?)? as usize;
-    if roles_node.len() != 2 + role_count {
-        bail!(
-            "the default roles list declares {role_count} roles and holds {}",
-            roles_node.len() - 2
-        );
-    }
-    let mut roles = Vec::with_capacity(role_count);
-    let mut role_uuids = Vec::with_capacity(role_count);
-    for role in &roles_node[2..] {
-        let fields = list(role)?;
-        if string(item(fields, 0)?)? != "#"
-            || atom(item(fields, 1)?)? != DESIGN_TIME_REFERENCE_CLASS_ID
-        {
-            bail!(
-                "a default role is not a design-time reference: {}",
-                short(role)
-            );
-        }
-        let target = list(item(fields, 2)?)?;
-        if atom(item(target, 0)?)? != "1" {
-            bail!("a default role reference does not open with 1");
-        }
-        let uuid = atom(item(target, 1)?)?.to_ascii_lowercase();
-        let name = reference_name(&uuid, &context.names)?;
+    // Default roles (field 39; field 12 keeps the first of them) and
+    // Configuration <Content> (field 27). Both store design-time reference lists.
+    let read_design_time_references =
+        |index: usize, label: &str| -> Result<(Vec<String>, Vec<String>)> {
+            let node = list(item(t, index)?)?;
+            if number(item(node, 0)?)? != 0 {
+                bail!("the {label} list does not open with 0");
+            }
+            let count = usize::try_from(number(item(node, 1)?)?)
+                .map_err(|_| anyhow!("the {label} list declares a negative item count"))?;
+            if node.len() != 2 + count {
+                bail!(
+                    "the {label} list declares {count} items and holds {}",
+                    node.len() - 2
+                );
+            }
+            let mut resolved = Vec::with_capacity(count);
+            let mut uuids = Vec::with_capacity(count);
+            for entry in &node[2..] {
+                let fields = list(entry)?;
+                if fields.len() != 3 {
+                    bail!(
+                        "a {label} entry has {} fields instead of 3: {}",
+                        fields.len(),
+                        short(entry)
+                    );
+                }
+                if string(item(fields, 0)?)? != "#"
+                    || atom(item(fields, 1)?)? != DESIGN_TIME_REFERENCE_CLASS_ID
+                {
+                    bail!(
+                        "a {label} entry is not a design-time reference: {}",
+                        short(entry)
+                    );
+                }
+                let target = list(item(fields, 2)?)?;
+                if target.len() != 2 || number(item(target, 0)?)? != 1 {
+                    bail!("a {label} reference does not open with 1");
+                }
+                let uuid = atom(item(target, 1)?)?.to_ascii_lowercase();
+                let name = reference_name(&uuid, &context.names)?;
+                uuids.push(uuid);
+                resolved.push(name);
+            }
+            Ok((resolved, uuids))
+        };
+    let (roles, role_uuids) = read_design_time_references(39, "default roles")?;
+    for (uuid, name) in role_uuids.iter().zip(&roles) {
         if !name.starts_with("Role.") {
             bail!("default role {uuid} is {name}");
         }
-        role_uuids.push(uuid);
-        roles.push(name);
     }
     let main_role = role_uuids.first().map_or(NIL_UUID, String::as_str);
     expect(t, 12, main_role)?;
+
+    let (content_refs, _) = read_design_time_references(27, "content")?;
 
     // Use purposes.
     let purposes = list(item(t, 33)?)?;
@@ -953,7 +975,13 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     ));
     push(el("DynamicListsUserSettingsStorage"));
     push(el("URLExternalDataStorage"));
-    push(el("Content"));
+    push(
+        el("Content").children(
+            content_refs
+                .into_iter()
+                .map(|item| leaf("xr:Item", item).attr("type", "xr:MDObjectRef")),
+        ),
+    );
     push(leaf(
         "DefaultReportForm",
         nil_or_reference(t, 30, "CommonForm", context)?,
@@ -1054,8 +1082,22 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         "ConfigurationInformationAddress",
         item(t, 8)?,
     )?);
-    push(leaf("DataLockControlMode", "Managed"));
-    push(leaf("ObjectAutonumerationMode", "NotAutoFree"));
+    push(leaf(
+        "DataLockControlMode",
+        code(
+            t,
+            17,
+            &[
+                ("Automatic", "0"),
+                ("Managed", "1"),
+                ("AutomaticAndManaged", "2"),
+            ],
+        )?,
+    ));
+    push(leaf(
+        "ObjectAutonumerationMode",
+        code(t, 19, &[("AutoFree", "0"), ("NotAutoFree", "1")])?,
+    ));
     push(leaf("ModalityUseMode", code(t, 36, &modes)?));
     push(leaf(
         "SynchronousPlatformExtensionAndAddInCallUseMode",
@@ -1277,6 +1319,19 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // Legacy `Version8_1` stores `1` in field 26 while field 43 keeps the
+        // platform's extension compatibility mode.
+        let staged_v81 = text.replacen("80327", "1", 1);
+        assert_ne!(staged_v81, text);
+        let exported_v81 =
+            export_descriptor("Configuration", staged_v81.as_bytes(), &context).unwrap();
+        assert!(exported_v81.contains("<CompatibilityMode>Version8_1</CompatibilityMode>"));
+        assert!(exported_v81.contains(
+            "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
+        ));
+        let service_v81 =
+            configuration_service_facts(&parse_row(staged_v81.as_bytes()).unwrap()).unwrap();
+        assert_eq!(service_v81.compatibility, 1);
         let tree = parse_row(&row).unwrap();
         let service = configuration_service_facts(&tree).unwrap();
         assert_eq!(service.uuid, "11111111-1111-1111-1111-111111111111");
@@ -1322,6 +1377,40 @@ mod tests {
         let expected = staged.replace(&format!(",1,{language_uuid}}}"), ",0}");
         assert_ne!(expected, staged);
         assert_eq!(grafted, expected.as_bytes());
+
+        // Round-trip DataLockControlMode (`Automatic`, `AutomaticAndManaged`),
+        // ObjectAutonumerationMode (`AutoFree`), and non-empty `<Content>`.
+        for (lock_mode, autonum, content) in [
+            (
+                "Automatic",
+                "AutoFree",
+                "\t\t\t<Content>\r\n\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">Language.Русский</xr:Item>\r\n\t\t\t</Content>",
+            ),
+            ("AutomaticAndManaged", "NotAutoFree", "\t\t\t<Content/>"),
+        ] {
+            let variant = xml
+                .replace(
+                    "<DataLockControlMode>Managed</DataLockControlMode>",
+                    &format!("<DataLockControlMode>{lock_mode}</DataLockControlMode>"),
+                )
+                .replace(
+                    "<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>",
+                    &format!("<ObjectAutonumerationMode>{autonum}</ObjectAutonumerationMode>"),
+                )
+                .replace("\t\t\t<Content/>", content);
+            assert_ne!(variant, xml);
+            let compiled = compile_descriptor(
+                "Configuration",
+                &path,
+                variant.as_bytes(),
+                &descriptor_context,
+            )
+            .unwrap();
+            assert_eq!(
+                export_descriptor("Configuration", &compiled, &context).unwrap(),
+                variant
+            );
+        }
     }
 
     #[test]

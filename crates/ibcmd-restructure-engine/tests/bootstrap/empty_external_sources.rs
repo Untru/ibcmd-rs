@@ -339,9 +339,7 @@ fn existing_case_variant_external_parameter_relation_refused_at_admission() {
             relation.as_list_mut().unwrap()[0] = Brace::str(relation_name);
             schema.append_initial(relation).unwrap();
             stage.schema = schema.to_text();
-            let error = plan(&stage, &options)
-                .err()
-                .expect("existing relation accepted");
+            let error = plan(&stage, &options).expect_err("existing relation accepted");
             assert!(
                 format!("{error:#}").contains("existing external parameter relation"),
                 "{error:#}"
@@ -373,9 +371,7 @@ fn unmeasured_external_source_compatibility_refused_at_admission() {
             },
         )
         .0;
-        let error = plan(&stage, &options)
-            .err()
-            .expect("unmeasured compatibility accepted");
+        let error = plan(&stage, &options).expect_err("unmeasured compatibility accepted");
         assert!(
             format!("{error:#}").contains("unmeasured external source compatibility"),
             "{error:#}"

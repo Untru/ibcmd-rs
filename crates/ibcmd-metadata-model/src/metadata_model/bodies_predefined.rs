@@ -26,8 +26,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::DescriptorContext;
 use super::bodies_value_table::{
-    Column, Row, bool_value, number_value, pattern, string_value, value_table, value_table_value,
-    value_tree,
+    Column, Row, bool_value, number_value, pattern, string_value, undefined_value, value_table,
+    value_table_value, value_tree,
 };
 use super::brace::{Brace, NIL_UUID};
 use super::types::{predefined_item_id, type_pattern};
@@ -444,11 +444,12 @@ fn standard_prefix(uri: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 /// `{2,{1,<columns>,<rows>}}`: ref, name, code, description, account type,
-/// off-balance, the extra dimension types (a value table), one boolean
-/// column per accounting flag (named by the flag's uuid), the order (10000)
-/// and a number always 0 (20000). A row stores the order and the 20000
-/// number right after the dimension types and the flags last. The root
-/// `Счета` stores the first seven values.
+/// off-balance, the extra dimension types (a value table, or `{"U"}` when the
+/// chart declares no `<ExtDimensionTypes>`), one boolean column per accounting
+/// flag (named by the flag's uuid), the order (10000) and a number always 0
+/// (20000). A row stores the order and the 20000 number right after the
+/// dimension types and the flags last. The root `Счета` stores the first seven
+/// values, plus an empty order as its eighth value when `OrderLength` is 0.
 fn account_row(
     owner: &Element,
     owner_name: &str,
@@ -458,6 +459,8 @@ fn account_row(
     let properties = owner
         .child("Properties")
         .ok_or_else(|| anyhow!("ChartOfAccounts has no <Properties>"))?;
+    let order_length = number_prop(properties, "OrderLength")?;
+    let has_ext_dimensions = !text(properties, "ExtDimensionTypes").trim().is_empty();
     let flags = child_object_ids(owner, "AccountingFlag")?;
     let dimension_flags = child_object_ids(owner, "ExtDimensionAccountingFlag")?;
     let mut columns = vec![
@@ -487,21 +490,17 @@ fn account_row(
             9 + position as i64,
         ));
     }
-    columns.push(Column::new(
-        10000,
-        "",
-        string_pattern(number_prop(properties, "OrderLength")?),
-        7,
-    ));
+    columns.push(Column::new(10000, "", string_pattern(order_length), 7));
     columns.push(Column::new(20000, "", simple_pattern("N"), 8));
 
     let chart = AccountChart {
         owner_name,
+        has_ext_dimensions,
         flags: &flags,
         dimension_flags: &dimension_flags,
         context,
     };
-    let mut root = Row::new(vec![
+    let mut root_values = vec![
         nil_ref(),
         string_value("Счета"),
         string_value(""),
@@ -509,7 +508,11 @@ fn account_row(
         number_value("0"),
         bool_value(false),
         chart.dimension_types(None)?,
-    ]);
+    ];
+    if order_length == 0 {
+        root_values.push(string_value(""));
+    }
+    let mut root = Row::new(root_values);
     root.children = chart.items(items)?;
     Ok(brace_list![Brace::num(2), value_tree(&columns, &[root])])
 }
@@ -536,6 +539,7 @@ fn child_object_ids(owner: &Element, name: &str) -> Result<Vec<(String, String)>
 
 struct AccountChart<'a> {
     owner_name: &'a str,
+    has_ext_dimensions: bool,
     flags: &'a [(String, String)],
     dimension_flags: &'a [(String, String)],
     context: &'a DescriptorContext,
@@ -580,8 +584,18 @@ impl AccountChart<'_> {
     }
 
     /// The extra dimension types value table: the characteristic kind, the
-    /// turnover flag, one column per extra-dimension accounting flag.
+    /// turnover flag, one column per extra-dimension accounting flag; or `{"U"}`
+    /// when the chart declares no `<ExtDimensionTypes>`.
     fn dimension_types(&self, list: Option<&Element>) -> Result<Brace> {
+        if !self.has_ext_dimensions {
+            if list.is_some_and(|list| list.children_named("ExtDimensionType").next().is_some()) {
+                bail!(
+                    "ChartOfAccounts.{} predefined item lists ExtDimensionType without ExtDimensionTypes",
+                    self.owner_name
+                );
+            }
+            return Ok(undefined_value());
+        }
         let mut columns = vec![
             Column::new(0, "", ref_pattern(), 0),
             Column::new(1, "", simple_pattern("B"), 1),
@@ -746,5 +760,189 @@ mod tests {
         assert_eq!(rows[0].values.last(), Some(&number_value("2")));
         assert_eq!(rows[0].children[0].values.last(), Some(&number_value("0")));
         Ok(())
+    }
+
+    #[test]
+    fn account_predefined_without_ext_dimensions_and_zero_order_length_stores_undefined()
+    -> Result<()> {
+        use crate::metadata_model::brace::serialize;
+
+        let owner = parse_element_tree(
+            br#"<ChartOfAccounts uuid="b7dffdc9-3b02-5d41-a766-95c4301bc3d8">
+                <Properties>
+                    <Name>CovLegacyCoa</Name>
+                    <ExtDimensionTypes/>
+                    <CodeLength>9</CodeLength>
+                    <DescriptionLength>25</DescriptionLength>
+                    <OrderLength>0</OrderLength>
+                </Properties>
+                <ChildObjects/>
+            </ChartOfAccounts>"#,
+        )?;
+        let predefined = parse_element_tree(
+            br#"<PredefinedData>
+                <Item id="a6f3555c-177d-5bb3-b3ea-47f68561d0ec">
+                    <Name>CovAccount</Name>
+                    <Code>01</Code>
+                    <Description>CovAccount</Description>
+                    <AccountType>Active</AccountType>
+                    <OffBalance>false</OffBalance>
+                    <Order/>
+                    <AccountingFlags/>
+                </Item>
+            </PredefinedData>"#,
+        )?;
+        let items = predefined.children_named("Item").collect::<Vec<_>>();
+        let context = DescriptorContext::with_files(Path::new("."), "2.20", &[])?;
+        let row = account_row(&owner, "CovLegacyCoa", &items, &context)?;
+        let text = serialize(&row).replace("\r\n", "");
+
+        assert!(
+            text.contains(
+                r##"{2,0,8,{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},{"S","Счета"},{"S",""},{"S",""},{"N",0},{"B",0},{"U"},{"S",""},1,"##
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r##"{2,1,9,{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,a6f3555c-177d-5bb3-b3ea-47f68561d0ec}},{"S","CovAccount"},{"S","01"},{"S","CovAccount"},{"N",0},{"B",0},{"U"},{"S",""},{"N",0},0}"##
+            ),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn account_predefined_with_ext_dimensions_flags_and_subaccounts_encodes_value_tables()
+    -> Result<()> {
+        use crate::metadata_model::brace::serialize;
+
+        let owner = parse_element_tree(
+            br#"<ChartOfAccounts uuid="50000000-0000-4000-8000-000000000001">
+                <Properties>
+                    <Name>CoaFull</Name>
+                    <ExtDimensionTypes>ChartOfCharacteristicTypes.DimKinds</ExtDimensionTypes>
+                    <CodeLength>9</CodeLength>
+                    <DescriptionLength>25</DescriptionLength>
+                    <OrderLength>5</OrderLength>
+                </Properties>
+                <ChildObjects>
+                    <AccountingFlag uuid="51000000-0000-4000-8000-000000000001">
+                        <Properties><Name>Currency</Name></Properties>
+                    </AccountingFlag>
+                    <ExtDimensionAccountingFlag uuid="52000000-0000-4000-8000-000000000001">
+                        <Properties><Name>Quantitative</Name></Properties>
+                    </ExtDimensionAccountingFlag>
+                </ChildObjects>
+            </ChartOfAccounts>"#,
+        )?;
+        let predefined = parse_element_tree(
+            br#"<PredefinedData>
+                <Item id="53000000-0000-4000-8000-000000000001">
+                    <Name>Receivables</Name>
+                    <Code>62</Code>
+                    <Description>Receivables</Description>
+                    <AccountType>ActivePassive</AccountType>
+                    <OffBalance>false</OffBalance>
+                    <Order>00062</Order>
+                    <AccountingFlags>
+                        <Flag ref="ChartOfAccounts.CoaFull.AccountingFlag.Currency">true</Flag>
+                    </AccountingFlags>
+                    <ExtDimensionTypes>
+                        <ExtDimensionType name="31000000-0000-4000-8000-000000000001">
+                            <Turnover>true</Turnover>
+                            <AccountingFlags>
+                                <Flag ref="ChartOfAccounts.CoaFull.ExtDimensionAccountingFlag.Quantitative">true</Flag>
+                            </AccountingFlags>
+                        </ExtDimensionType>
+                    </ExtDimensionTypes>
+                    <ChildItems>
+                        <Item id="53000000-0000-4000-8000-000000000002">
+                            <Name>ReceivablesSub</Name>
+                            <Code>62.01</Code>
+                            <Description>Receivables Sub</Description>
+                            <AccountType>Passive</AccountType>
+                            <OffBalance>true</OffBalance>
+                            <Order/>
+                            <AccountingFlags>
+                                <Flag ref="ChartOfAccounts.CoaFull.AccountingFlag.Currency">false</Flag>
+                            </AccountingFlags>
+                            <ExtDimensionTypes/>
+                        </Item>
+                    </ChildItems>
+                </Item>
+            </PredefinedData>"#,
+        )?;
+        let items = predefined.children_named("Item").collect::<Vec<_>>();
+        let context = DescriptorContext::with_files(Path::new("."), "2.20", &[])?;
+        let row = account_row(&owner, "CoaFull", &items, &context)?;
+        let text = serialize(&row).replace("\r\n", "");
+
+        // Positive OrderLength keeps 7 values on synthetic root and uses value tables for col 6.
+        assert!(
+            text.contains(
+                r##"{2,0,7,{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},{"S","Счета"},{"S",""},{"S",""},{"N",0},{"B",0},{"#",acf6192e-81ca-46ef-93a6-5a6968b78663,{9,"##
+            ),
+            "{text}"
+        );
+        assert!(!text.contains(r#"{"U"}"#), "{text}");
+        assert!(
+            text.contains(
+                r##"{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,31000000-0000-4000-8000-000000000001}},{"B",1},{"B",1}"##
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"{"S","00062"},{"N",0},{"B",1},1,"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"{"S","ReceivablesSub"}"#), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn account_predefined_rejects_ext_dimension_type_when_owner_has_no_ext_dimension_types() {
+        let owner = parse_element_tree(
+            br#"<ChartOfAccounts uuid="40000000-0000-4000-8000-000000000001">
+                <Properties>
+                    <Name>CoaNoExt</Name>
+                    <ExtDimensionTypes/>
+                    <CodeLength>9</CodeLength>
+                    <DescriptionLength>25</DescriptionLength>
+                    <OrderLength>0</OrderLength>
+                </Properties>
+                <ChildObjects/>
+            </ChartOfAccounts>"#,
+        )
+        .unwrap();
+        let predefined = parse_element_tree(
+            br#"<PredefinedData>
+                <Item id="41000000-0000-4000-8000-000000000001">
+                    <Name>BadAccount</Name>
+                    <Code>50</Code>
+                    <Description>BadAccount</Description>
+                    <AccountType>Active</AccountType>
+                    <OffBalance>false</OffBalance>
+                    <Order/>
+                    <AccountingFlags/>
+                    <ExtDimensionTypes>
+                        <ExtDimensionType name="31000000-0000-4000-8000-000000000001">
+                            <Turnover>false</Turnover>
+                            <AccountingFlags/>
+                        </ExtDimensionType>
+                    </ExtDimensionTypes>
+                </Item>
+            </PredefinedData>"#,
+        )
+        .unwrap();
+        let items = predefined.children_named("Item").collect::<Vec<_>>();
+        let context = DescriptorContext::with_files(Path::new("."), "2.20", &[]).unwrap();
+        let error = account_row(&owner, "CoaNoExt", &items, &context)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("without ExtDimensionTypes"),
+            "unexpected error: {error}"
+        );
     }
 }
