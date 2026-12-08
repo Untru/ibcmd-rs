@@ -656,6 +656,7 @@ pub(crate) struct EmptyStage {
     pub objects: Vec<EmptyStageObject>,
     pub stubs: StubRows,
     pub service: Vec<EmptyStageRow>,
+    pub preparation_failures: Vec<EmptyStageFailure>,
     /// Every file of the tree, as the stage walked it: what the guard compares
     /// with the export without walking the tree again.
     pub tree_files: Vec<PathBuf>,
@@ -664,9 +665,13 @@ pub(crate) struct EmptyStage {
 
 impl EmptyStage {
     pub fn failures(&self) -> impl Iterator<Item = &EmptyStageFailure> {
-        self.objects
+        self.preparation_failures
             .iter()
-            .flat_map(|object| object.failures.iter())
+            .chain(
+                self.objects
+                    .iter()
+                    .flat_map(|object| object.failures.iter()),
+            )
             .chain(self.stubs.failures.iter())
     }
 
@@ -733,13 +738,24 @@ pub(crate) fn prepare_empty_stage_with_base(
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
     let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
+    let mut preparation_failures = Vec::new();
     if let Some(base) = base {
         if !context.extension {
             bail!("a main-configuration reference context is only for extensions");
         }
         crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
-        projected_forms =
-            crate::extension::inherited_form_body::prepare(&files, base, &context.version)?;
+        let prepared =
+            crate::extension::inherited_form_body::prepare(&files, base, &context.version);
+        projected_forms = prepared.layouts;
+        preparation_failures.extend(prepared.failures.into_iter().map(|(path, error)| {
+            EmptyStageFailure {
+                file_name: None,
+                kind: "Form".into(),
+                family: "inherited form layout".into(),
+                source: relative_of(root, &path),
+                error: error_text(&error),
+            }
+        }));
         context
             .descriptors
             .source
@@ -773,6 +789,7 @@ pub(crate) fn prepare_empty_stage_with_base(
         objects,
         stubs,
         service,
+        preparation_failures,
         tree_files: walked.files,
         projected_forms,
     })
