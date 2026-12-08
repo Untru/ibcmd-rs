@@ -53,7 +53,12 @@ impl Fixture<'_> {
                         && name.to_string_lossy().starts_with("postgres-first-"),
                     "unexpected test preimage directory"
                 );
-                for name in ["rows.pack", "manifest.json", "postimage.json"] {
+                for name in [
+                    "rows.pack",
+                    "manifest.json",
+                    "postimage.json",
+                    "first-metadata-postimage.json",
+                ] {
                     let path = dir.path().join(name);
                     if path.exists() {
                         ensure!(
@@ -173,9 +178,22 @@ fn first_apply_rehearse_repeat_and_preserve_fixture() -> Result<()> {
         let output = client.with_session(read)?;
         ensure!(output.staged.is_empty() && !output.active.is_empty());
         output.validate()?;
+        if applied.created_tables == 0 {
+            let artifact = applied
+                .recovery_dir
+                .as_deref()
+                .context("missing first recovery")?;
+            postgres_apply::recover(&client, artifact)?;
+            ensure!(
+                client.with_session(read)?.fingerprint()? == before.fingerprint()?,
+                "metadata inverse did not restore the original stage"
+            );
+            ensure!(postgres_apply::apply(&client, &options)?.executed);
+        }
+        let settled = client.with_session(read)?.fingerprint()?;
         let repeat = postgres_apply::apply(&client, &options)?;
         ensure!(repeat.nothing_to_apply && !repeat.executed && repeat.recovery_dir.is_none());
-        ensure!(client.with_session(read)?.fingerprint()? == output.fingerprint()?);
+        ensure!(client.with_session(read)?.fingerprint()? == settled);
         Ok(())
     })();
     drop(client);

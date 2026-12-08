@@ -173,6 +173,17 @@ pub fn read_change_context_with_build(
         structural::require_relation_inventory(session, &schema)?;
         source.require_current(session)?;
         Ok(context.with_file_eds_field(eds))
+    } else if let Some(report) = crate::portable::ReportSchemaPublication::plan(
+        &source.configuration,
+        profile,
+        structural_build,
+    )? {
+        let schema = ibcmd_restructure::schema::DbSchema::parse_strict(
+            &source.configuration.published_schema,
+        )?;
+        structural::require_relation_inventory(session, &schema)?;
+        source.require_current(session)?;
+        Ok(context.with_file_report_schema(report))
     } else if crate::portable::has_descriptor_changes(&source.configuration)? {
         Ok(context.with_structural_facts(structural::facts(session, source)?))
     } else if let Some(body) = crate::portable::retained_role_rights(&source.configuration)? {
