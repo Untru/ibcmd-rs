@@ -195,26 +195,7 @@ pub(super) struct FactRule {
     values: &'static ibcmd_format_schema::ValueMap,
 }
 
-pub const FIELD_TAGS: &[&str] = &[
-    "InputField",
-    "LabelField",
-    "CheckBoxField",
-    "PictureField",
-    "RadioButtonField",
-    "SpreadSheetDocumentField",
-    "TextDocumentField",
-    "FormattedDocumentField",
-    "HTMLDocumentField",
-    "CalendarField",
-    "GraphicalSchemaField",
-    "GeographicalSchemaField",
-    "ProgressBarField",
-    "TrackBarField",
-    "ChartField",
-    "PlannerField",
-    ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG,
-    "PDFDocumentField",
-];
+pub const FIELD_TAGS: &[&str] = ibcmd_ir::form_xml_codec::FORM_FIELD_TAGS;
 
 impl FactRule {
     pub(super) fn values_for(&self, tag: &str) -> &'static [ibcmd_format_schema::EnumEntry] {
@@ -1016,88 +997,14 @@ fn add_simple(edits: &mut XmlEdits<'_>, parent: usize, tag: &str, value: &str) -
 
 /// The 2.21 reading of a form body still in the 8.3.27 layout.
 ///
-/// Platform 8.5 upgrades such a body in memory before it writes it: the
-/// members 8.5 appends take their defaults, some of them derived from an
-/// 8.3.27 property, and a few properties change their spelling. Each rule is
-/// a total function over the 13 044 forms the 8.5.1.1150 ERP УХ export writes
-/// from bodies its 8.3.27.2214 export wrote the same way, measured element by
-/// element against the 8.3.27 property it follows
-/// (`F:/ibcmd/lab/v85/tools/upg.py`). A value outside a rule's evidence
-/// refuses the form rather than guessing a spelling.
+/// Delegated to the canonical `FormIr` migration (`ibcmd_ir::form_xml_codec::upgrade_form_xml_2_20_to_2_21`
+/// -> `ibcmd_ir::migrate::migrate_form`), preserving fail-closed evidence checks
+/// and XML 2.21 child ordering.
 pub fn apply_xml_2_21_upgrade_defaults(xml: String) -> Result<String> {
-    let mut edits = XmlEdits::new(&xml)?;
-    for index in 0..edits.elements.len() {
-        if edits.within(index, BASE_FORM) {
-            continue;
-        }
-        let tag = edits.elements[index].tag.clone();
-        let is_root = edits.elements[index].parent.is_none();
-        let is_item = edits.elements[index].id.is_some();
-        match tag.as_str() {
-            "Form" if is_root => upgrade_form_root(&mut edits, index)?,
-            "Table" if is_item => upgrade_table(&mut edits, index)?,
-            "Button" if is_item => upgrade_button(&mut edits, index)?,
-            "Page" if is_item => {
-                if child_text(&edits, index, "ScrollOnCompress")?.is_none() {
-                    add_simple(&mut edits, index, "ScrollOnCompress", "false")?;
-                }
-                if child_text(&edits, index, "Group")?.is_none() {
-                    add_simple(&mut edits, index, "Group", "Vertical")?;
-                }
-            }
-            "UsualGroup" if is_item => upgrade_usual_group(&mut edits, index)?,
-            "PictureDecoration" if is_item => upgrade_picture_color(&mut edits, index)?,
-            tag if is_item && FIELD_TAGS.contains(&tag) => upgrade_field(&mut edits, index, tag)?,
-            _ => {}
-        }
-    }
-    finish_xml_2_21_edits(edits)
-}
-
-fn upgrade_form_root(edits: &mut XmlEdits<'_>, form: usize) -> Result<()> {
-    if child_text(edits, form, "Group")?.is_none() {
-        add_simple(edits, form, "Group", "Vertical")?;
-    }
-    match child_text(edits, form, "WindowOpeningMode")? {
-        None => add_simple(edits, form, "WindowOpeningMode", "DontBlock")?,
-        Some((child, "LockOwnerWindow")) => {
-            edits.remove(child);
-            add_simple(edits, form, "WindowOpeningMode", "LockOwner")?;
-        }
-        Some((_, "LockWholeInterface")) => {}
-        Some((_, value)) => bail!("<Form> WindowOpeningMode {value} has no 2.21 upgrade"),
-    }
-    if child_text(edits, form, "ShowCommandBar")?.is_none() {
-        match child_text(edits, form, "CommandBarLocation")?.map(|(_, value)| value) {
-            None => {}
-            Some("Top" | "Bottom") => add_simple(edits, form, "ShowCommandBar", "true")?,
-            Some("None") => add_simple(edits, form, "ShowCommandBar", "false")?,
-            Some(value) => bail!("<Form> CommandBarLocation {value} has no 2.21 upgrade"),
-        }
-    }
-    Ok(())
-}
-
-fn upgrade_table(edits: &mut XmlEdits<'_>, table: usize) -> Result<()> {
-    if child_text(edits, table, "RowSelectionMode")?.is_none() {
-        add_simple(edits, table, "RowSelectionMode", "Cell")?;
-    }
-    match child_text(edits, table, "UseAlternationRowColor")? {
-        None => add_simple(edits, table, "UseAlternationRowColorBWA", "false")?,
-        Some((child, "true")) => edits.remove(child),
-        Some((_, value)) => bail!("<Table> UseAlternationRowColor {value} has no 2.21 upgrade"),
-    }
-    for (old, new) in [
-        ("HorizontalLines", "HorizontalLinesBWA"),
-        ("VerticalLines", "VerticalLinesBWA"),
-    ] {
-        if let Some((child, value)) = child_text(edits, table, old)? {
-            let value = value.to_owned();
-            edits.remove(child);
-            add_simple(edits, table, new, &value)?;
-        }
-    }
-    show_user_settings_mode(edits, table)
+    ibcmd_ir::form_xml_codec::upgrade_form_xml_2_20_to_2_21(&xml, |parent| {
+        super::xml_2_21_order::child_order(parent)
+            .map(|base| ibcmd_format_schema::form::complete_xml_2_21_child_order(parent, base))
+    })
 }
 
 /// `ComplexSettingsViewMode` `Show` on a table bound to a settings
@@ -1111,20 +1018,6 @@ fn show_user_settings_mode(edits: &mut XmlEdits<'_>, table: usize) -> Result<()>
     Ok(())
 }
 
-fn upgrade_button(edits: &mut XmlEdits<'_>, button: usize) -> Result<()> {
-    if child_text(edits, button, "ButtonImportance")?.is_none() {
-        let default = child_text(edits, button, "DefaultButton")?.map(|(_, value)| value);
-        let shape = child_text(edits, button, "ShapeRepresentation")?.map(|(_, value)| value);
-        match (default, shape) {
-            (Some("true"), _) => add_simple(edits, button, "ButtonImportance", "Main")?,
-            (None, Some("None")) => add_simple(edits, button, "ButtonImportance", "Supplementary")?,
-            (None, _) => {}
-            (Some(value), _) => bail!("<Button> DefaultButton {value} has no 2.21 upgrade"),
-        }
-    }
-    omit_automatic_button_background(edits, button)
-}
-
 fn omit_automatic_button_background(edits: &mut XmlEdits<'_>, button: usize) -> Result<()> {
     if let Some((child, "auto")) = child_text(edits, button, "BackColor")? {
         edits.remove(child);
@@ -1133,13 +1026,8 @@ fn omit_automatic_button_background(edits: &mut XmlEdits<'_>, button: usize) -> 
 }
 
 /// An 8.5 button record whose `ButtonImportance` member holds code `1` (no
-/// importance of its own) on a default button: 8.5.1.1529 writes `Main`, as
-/// it does for the 8.3.27 default button [`upgrade_button`] reads (fixture
-/// `v85_extension/v85_form`: a button saved by 8.5 with `DefaultButton`
-/// `true` and code `1`). 8.5.1.1150 writes nothing there: three default
-/// buttons of the БСП 8.5 configuration (`DataProcessors/ИнформационныйЦентр`,
-/// `Reports/ИсторияРазмераПриложения`) carry code `1` and no importance in its
-/// own dump. The rule therefore applies to the builds whose registry profile
+/// importance of its own) on a default button: 8.5.1.1529 writes `Main`,
+/// whereas 8.5.1.1150 writes nothing there. Applied when the build profile
 /// declares `platform.form.default_button_importance`.
 fn default_button_importance(
     edits: &mut XmlEdits<'_>,
@@ -1157,77 +1045,6 @@ fn default_button_importance(
         && child_text(edits, button, "DefaultButton")?.is_some_and(|(_, value)| value == "true")
     {
         add_simple(edits, button, "ButtonImportance", "Main")?;
-    }
-    Ok(())
-}
-
-fn upgrade_usual_group(edits: &mut XmlEdits<'_>, group: usize) -> Result<()> {
-    if child_text(edits, group, "Representation")?.is_none() {
-        add_simple(edits, group, "Representation", "WeakSeparation")?;
-    }
-    if child_text(edits, group, "Group")?.is_none() {
-        add_simple(edits, group, "Group", "HorizontalIfPossible")?;
-    }
-    match child_text(edits, group, "ControlRepresentation")? {
-        None => {}
-        Some((child, "Picture")) => {
-            edits.remove(child);
-            add_simple(edits, group, "ControlRepresentation", "Button")?;
-        }
-        Some((_, value)) => bail!("<UsualGroup> ControlRepresentation {value} has no 2.21 upgrade"),
-    }
-    Ok(())
-}
-
-/// 2.21 colours a picture with its own `PictureColor`, which an upgraded
-/// body takes from the item's text colour.
-fn upgrade_picture_color(edits: &mut XmlEdits<'_>, item: usize) -> Result<()> {
-    if child_text(edits, item, "PictureColor")?.is_none()
-        && let Some((_, color)) = child_text(edits, item, "TextColor")?
-    {
-        let color = color.to_owned();
-        add_simple(edits, item, "PictureColor", &color)?;
-    }
-    Ok(())
-}
-
-fn upgrade_field(edits: &mut XmlEdits<'_>, field: usize, tag: &str) -> Result<()> {
-    if child_text(edits, field, "AutoEditMode")?.is_none() {
-        match child_text(edits, field, "EditMode")?.map(|(_, value)| value) {
-            Some("EnterOnInput") => add_simple(edits, field, "AutoEditMode", "true")?,
-            None | Some("Directly") => {}
-            Some(value) => bail!("<{tag}> EditMode {value} has no 2.21 upgrade"),
-        }
-    }
-    if tag == "InputField" && child_text(edits, field, "MarkRequiredComplete")?.is_none() {
-        match child_text(edits, field, "AutoMarkIncomplete")?.map(|(_, value)| value) {
-            None => {}
-            Some(value @ ("true" | "false")) => {
-                let value = value.to_owned();
-                add_simple(edits, field, "MarkRequiredComplete", &value)?;
-            }
-            Some(value) => bail!("<{tag}> AutoMarkIncomplete {value} has no 2.21 upgrade"),
-        }
-    }
-    match child_text(edits, field, "CellHyperlink")?.map(|(_, value)| value) {
-        None => {}
-        Some("true") => {
-            if child_text(edits, field, "CellHyperlinkRepresentation")?.is_none() {
-                add_simple(edits, field, "CellHyperlinkRepresentation", "Show")?;
-            }
-            if child_text(edits, field, "CellHyperlinkDisplayVariant")?.is_none() {
-                add_simple(edits, field, "CellHyperlinkDisplayVariant", "Always")?;
-            }
-        }
-        Some(value) => bail!("<{tag}> CellHyperlink {value} has no 2.21 upgrade"),
-    }
-    if tag == "CheckBoxField"
-        && let Some((child, "Auto")) = child_text(edits, field, "CheckBoxType")?
-    {
-        edits.remove(child);
-    }
-    if tag == "PictureField" {
-        upgrade_picture_color(edits, field)?;
     }
     Ok(())
 }

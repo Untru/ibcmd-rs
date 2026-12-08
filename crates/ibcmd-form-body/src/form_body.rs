@@ -4244,36 +4244,7 @@ pub(super) fn form_main_attribute_extension(
 /// Only the states the platform was observed to decline in decline here: a
 /// family this join has not seen carrying an identifier keeps naming it.
 fn form_root_event_extension_owns(identifier: &str, write_extension: Option<&str>) -> bool {
-    let Some(name) = form_event_name_from_identifier(identifier) else {
-        return true;
-    };
-    if !matches!(
-        name,
-        "AfterWrite"
-            | "AfterWriteAtServer"
-            | "BeforeWrite"
-            | "BeforeWriteAtServer"
-            | "OnReadAtServer"
-            | "OnWriteAtServer"
-            | "OnUpdateUserSettingSetAtServer"
-    ) {
-        return true;
-    }
-    match write_extension {
-        None | Some("DataProcessorObject") => false,
-        Some("DocumentObject") => !matches!(
-            identifier,
-            "9cc34712-da5f-4faa-a653-343d2085fbe8" | "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6"
-        ),
-        // The document pair is the document's alone: ERP WE 2.5
-        // `Catalogs/ПравилаРаспределенияРасходов/Forms/ФормаНастроекНаПартии`
-        // carries both pairs against the same handlers, and the platform names
-        // the catalog's own pair and writes `8a5894c9-…`/`8f42e083-…` out.
-        Some(_) => !matches!(
-            identifier,
-            "8a5894c9-d2ff-4c1d-b433-89cc352bbfbc" | "8f42e083-be92-4102-b1f0-fa58452c1a63"
-        ),
-    }
+    ibcmd_format_schema::form_events::form_root_event_extension_owns(identifier, write_extension)
 }
 
 pub(super) fn extract_form_body_events(
@@ -4423,152 +4394,7 @@ pub(super) fn parse_form_root_event_identifier(
 }
 
 pub(super) fn form_event_name_from_identifier(identifier: &str) -> Option<&'static str> {
-    match identifier {
-        "ActivationProcessing" => Some("ActivationProcessing"),
-        "AdditionalDetailProcessing" => Some("AdditionalDetailProcessing"),
-        "OnOpen" => Some("OnOpen"),
-        "BeforeClose" => Some("BeforeClose"),
-        "OnClose" => Some("OnClose"),
-        "OnCreateAtServer" => Some("OnCreateAtServer"),
-        "OnReadAtServer" => Some("OnReadAtServer"),
-        "AfterWrite" => Some("AfterWrite"),
-        "BeforeWrite" => Some("BeforeWrite"),
-        "BeforeWriteAtServer" => Some("BeforeWriteAtServer"),
-        "AfterWriteAtServer" => Some("AfterWriteAtServer"),
-        "OnWriteAtServer" => Some("OnWriteAtServer"),
-        "BeforeCollapse" => Some("BeforeCollapse"),
-        "BeforeEditEnd" => Some("BeforeEditEnd"),
-        "BeforeExpand" => Some("BeforeExpand"),
-        "OnLoadDataFromSettingsAtServer" => Some("OnLoadDataFromSettingsAtServer"),
-        "BeforeLoadDataFromSettingsAtServer" => Some("BeforeLoadDataFromSettingsAtServer"),
-        "OnSaveDataInSettingsAtServer" => Some("OnSaveDataInSettingsAtServer"),
-        "BeforeLoadUserSettingsAtServer" => Some("BeforeLoadUserSettingsAtServer"),
-        "OnLoadUserSettingsAtServer" => Some("OnLoadUserSettingsAtServer"),
-        "OnSaveUserSettingsAtServer" => Some("OnSaveUserSettingsAtServer"),
-        "BeforeLoadVariantAtServer" => Some("BeforeLoadVariantAtServer"),
-        "OnLoadVariantAtServer" => Some("OnLoadVariantAtServer"),
-        "OnSaveVariantAtServer" => Some("OnSaveVariantAtServer"),
-        "OnUpdateUserSettingSetAtServer" => Some("OnUpdateUserSettingSetAtServer"),
-        "FillCheckProcessingAtServer" => Some("FillCheckProcessingAtServer"),
-        "ChoiceProcessing" => Some("ChoiceProcessing"),
-        "Click" => Some("Click"),
-        "Creating" => Some("Creating"),
-        "DetailProcessing" => Some("DetailProcessing"),
-        "DocumentComplete" => Some("DocumentComplete"),
-        "EditTextChange" => Some("EditTextChange"),
-        "NotificationProcessing" => Some("NotificationProcessing"),
-        "ExternalEvent" => Some("ExternalEvent"),
-        "NavigationProcessing" => Some("NavigationProcessing"),
-        "NewWriteProcessing" => Some("NewWriteProcessing"),
-        "OnActivateField" => Some("OnActivateField"),
-        "Selection" => Some("Selection"),
-        "StartListChoice" => Some("StartListChoice"),
-        "TextEditEnd" => Some("TextEditEnd"),
-        "URLGetProcessing" => Some("URLGetProcessing"),
-        "URLProcessing" => Some("URLProcessing"),
-        "Opening" => Some("Opening"),
-        "OnReopen" => Some("OnReopen"),
-        "OnActivate" => Some("OnActivate"),
-        "OnMainServerAvailabilityChange" => Some("OnMainServerAvailabilityChange"),
-        "047d4d09-961c-4bdc-8519-eef10674c35b" => Some("AfterWrite"),
-        "0b8dc702-d001-4637-a215-9f35613e096c" => Some("AdditionalDetailProcessing"),
-        "14256303-d2b7-4a58-bfab-e77493d10a59" => Some("EditTextChange"),
-        "1dd89674-8b50-4240-9899-e3426b79cb02" => Some("BeforeLoadVariantAtServer"),
-        "2042ec93-3108-4190-b767-ec6c10dd9ff4" => Some("ActivationProcessing"),
-        "213d1900-dcad-4616-9f20-3f077156a40f" => Some("AfterWriteAtServer"),
-        "22287505-97d8-4258-a318-209e2493f7eb" => Some("Selection"),
-        "2988b2a5-c887-4928-94ae-5d0c9c31e999" => Some("DetailProcessing"),
-        "390d5e4b-e732-4c88-8748-9e211a416984" => Some("OnReadAtServer"),
-        "3c3da18f-fc18-4f77-8c2d-96c25bec40a5" => Some("Selection"),
-        "40925042-2517-455b-a600-d68282829334" => Some("BeforeLoadUserSettingsAtServer"),
-        // Platform event identifier, not an infobase metadata object identifier.
-        "c41e7b98-098c-433e-8ac3-56ec2a2c49e2" => Some("BeforeLoadUserSettingsAtServer"),
-        "499bb7af-6262-4de4-819f-ef264d1a20ec" => Some("OnSaveVariantAtServer"),
-        "4d88756d-bad4-4fde-92e1-c1f1402ac6b2" => Some("BeforeEditEnd"),
-        "53325f0c-b112-4c44-ab12-5d1ee0b1f07b" => Some("DocumentComplete"),
-        "674956b3-e469-4fdc-acf5-24ebf88cf7ab" => Some("URLGetProcessing"),
-        "6e973761-8683-47fa-a609-4e230950294d" => Some("OnActivateField"),
-        "7b15b3db-1cd0-4e1d-a74b-2c972c9e2226" => Some("OnLoadUserSettingsAtServer"),
-        "7c39b7bc-db0f-4410-9d98-8e5b7896995e" => Some("BeforeExpand"),
-        "87ce636e-9de6-4e42-9395-f0f189d08397" => Some("OnLoadVariantAtServer"),
-        "8a5894c9-d2ff-4c1d-b433-89cc352bbfbc" => Some("BeforeWrite"),
-        "8bfdb5eb-62dc-4851-8a2c-e983526356bf" => Some("ChoiceProcessing"),
-        "8f42e083-be92-4102-b1f0-fa58452c1a63" => Some("BeforeWriteAtServer"),
-        "93dfba16-26db-46f8-acb5-4f92f50c855f" => Some("NavigationProcessing"),
-        "961ee7c6-0327-422b-adcb-97a90c46753d" => Some("OnSaveUserSettingsAtServer"),
-        // A table's own `OnSaveUserSettingsAtServer` is a second identifier
-        // for the same event name, alongside the form-level one above. Read
-        // off the platform: this is the only identifier in all 44 237 native
-        // `<Event>` elements of UT 11.5.27.75 that no entry named, and the
-        // platform prints `OnSaveUserSettingsAtServer` for it.
-        "a73dae96-734d-42e4-8ae7-b70249ecd233" => Some("OnSaveUserSettingsAtServer"),
-        "9cc34712-da5f-4faa-a653-343d2085fbe8" => Some("BeforeWrite"),
-        "a7a9dc42-29b6-4c5b-8980-6d0b87149bdd" => Some("BeforeCollapse"),
-        "aeba313d-c467-44b3-b4a2-956340932c8f" => Some("Creating"),
-        "b3b65989-73ac-4db3-b6cb-398cb41a062f" => Some("StartListChoice"),
-        "b7646583-04d3-4905-8f04-8985914bd1b7" => Some("BeforeWrite"),
-        "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6" => Some("BeforeWriteAtServer"),
-        "c1bc0d3e-d35e-4207-a06b-ece68ed25314" => Some("OnWriteAtServer"),
-        "c331eb1b-d32b-4533-844c-1276600b64e3" => Some("TextEditEnd"),
-        "ce67decf-16b8-4d61-b347-4e6a063580dc" => Some("NewWriteProcessing"),
-        "d6b86f20-722b-4fe6-83fa-85c6aa4c1fe5" => Some("OnMainServerAvailabilityChange"),
-        "d817bccf-504e-4133-a79a-dd16e3a4df73" => Some("OnUpdateUserSettingSetAtServer"),
-        "da8dfb86-c5d1-4e35-a8a4-01b167a60ad3" => Some("Click"),
-        "e0cd9bdf-88fa-428c-9f1f-86f7f73b11e2" => Some("URLProcessing"),
-        "3ccc650e-f631-4cae-8e33-3eaac610b5f9" => Some("OnOpen"),
-        "52dbb775-1631-4fd5-8c55-1615b5881dac" => Some("BeforeClose"),
-        "6b3175a5-c143-4179-a670-ef231dc0a688" => Some("OnReopen"),
-        "ca21cd18-35b2-4281-b5c8-016ecc8da8ac" => Some("OnClose"),
-        "1d632984-de3c-4b4b-ad9f-d69682a10182" => Some("ChoiceProcessing"),
-        "3699f6a3-9a2a-4c82-a775-6ff4824a08ca" => Some("NotificationProcessing"),
-        "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b" => Some("OnCreateAtServer"),
-        "79cea13e-f6fb-4483-905d-713326405771" => Some("OnLoadDataFromSettingsAtServer"),
-        "e73d6384-49d2-4885-a752-a674d6ff7742" => Some("FillCheckProcessingAtServer"),
-        "1952a54f-35ad-4928-902f-df212ab38ca3" => Some("OnSaveDataInSettingsAtServer"),
-        "e773807c-0c0c-4689-a093-231ddcd6409f" => Some("BeforeLoadDataFromSettingsAtServer"),
-        "5426e344-5740-4f23-99c1-99179a200dc5" => Some("ExternalEvent"),
-        "ac5a9c5a-5f1d-4fc5-b88c-a187038c16d1" => Some("Opening"),
-        // Platform event identifiers, not infobase metadata object identifiers.
-        "3b644f4f-055f-4808-bdc6-a50ce895e4d9" => Some("NewWriteProcessing"),
-        "e91128e6-621d-4dc8-b12e-bd65aeb37e2d" => Some("OnUpdateUserSettingSetAtServer"),
-        "fe115cc8-9e33-4684-a166-bd5136fe7a9f" => Some("OnChange"),
-        // Six more platform event identifiers, each read off the native
-        // "1С:Управление торговлей" 11.5.27.75 tree: the platform names the
-        // event whose handler our decoder already emits verbatim beside the
-        // raw identifier, in the same position of the same `<Events>` list
-        // (26 occurrences for the first, 3 for the second, 1 for the rest).
-        "44498116-1641-4bfa-ae33-86e53c205797" => Some("URLListGetProcessing"),
-        "ff33c4d6-a0db-4906-992e-37b3f44cd97a" => Some("RefreshRequestProcessing"),
-        "336b3ee5-d67f-4651-b098-e2c53f8317e2" => Some("OnLoadUserSettingsAtServer"),
-        "49ede602-af78-4a50-b821-ec81f6778f2d" => Some("MultipleValuesDelete"),
-        "2971b9a9-1724-4f34-aaa4-f3db584c3ca0" => Some("OnCurrentParentChange"),
-        "b98da5a8-349c-4159-a6a8-17a34ceb10ec" => Some("OnChangeDisplaySettings"),
-        // Three more platform event identifiers, read off the native
-        // "Документооборот КОРП" 3.0.21.3 tree, the only one of the eight
-        // stand corpora that writes any of the three names.  The decoder
-        // already emits the handler verbatim beside the raw identifier, so
-        // each occurrence pairs one identifier with one platform-written
-        // name, and every occurrence agrees: `2c5f182c` with
-        // `OnPasteFromClipboard` (2 of 2), `e6e68c5f` with
-        // `MultipleValueOpening` (6 of 6) and `7de586c4` with `BeforePrint`
-        // (3 of 3, beside the spreadsheet field's own `BeforePrint`
-        // identifier, which the item-scoped table already names).
-        // The form-level `ActivationProcessing` identifier, measured directly
-        // rather than read off a tree: seed `hg7-a` against 8.3.27.2214 is a
-        // managed form whose only root event is
-        // `<Event name="ActivationProcessing">ОбработкаАктивизации</Event>`,
-        // and its stored root event list is
-        // `{1,b47699e1-b5d8-4c8a-91e9-183dec5820f5,"ОбработкаАктивизации",1,0,
-        // b47699e1-b5d8-4c8a-91e9-183dec5820f5,0,1}`. The identifier is
-        // spelled once in the eight native stand trees -- ERP УХ 3.2.12.6
-        // `InformationRegisters/ЖурналОбменаСЭТП/Forms/ФормаСписка` -- where
-        // the platform writes the same name beside the same handler.
-        "b47699e1-b5d8-4c8a-91e9-183dec5820f5" => Some("ActivationProcessing"),
-        "2c5f182c-1a2b-4fe1-a340-71979d5c39a8" => Some("OnPasteFromClipboard"),
-        "e6e68c5f-dc83-43c1-b6ca-438be00b77c1" => Some("MultipleValueOpening"),
-        "7de586c4-b5b7-40f7-917f-8049b127e015" => Some("BeforePrint"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_events::form_event_name_from_identifier(identifier)
 }
 
 pub(super) fn is_probable_form_event_handler(value: &str) -> bool {
@@ -24827,89 +24653,12 @@ pub(super) fn parse_form_child_item_event_identifier(
     if !names_events && is_uuid_text(identifier) {
         return Some(identifier.to_string());
     }
-    match identifier {
-        "ActivationProcessing" => Some("ActivationProcessing".to_string()),
-        "AdditionalDetailProcessing" => Some("AdditionalDetailProcessing".to_string()),
-        "AutoComplete" => Some("AutoComplete".to_string()),
-        "OnGetDataAtServer" => Some("OnGetDataAtServer".to_string()),
-        "OnChange" => Some("OnChange".to_string()),
-        "StartChoice" => Some("StartChoice".to_string()),
-        "1960479b-4d89-4eba-8b39-0aa802020558" => Some("StartChoice".to_string()),
-        "StartListChoice" => Some("StartListChoice".to_string()),
-        "ValueChoice" => Some("ValueChoice".to_string()),
-        "0d8cf5b0-55eb-4d1e-960a-22c160210945" => Some("ValueChoice".to_string()),
-        "Click" => Some("Click".to_string()),
-        "OnClick" => Some("OnClick".to_string()),
-        "11707a99-4eb9-4373-bc8c-84891483a034" => Some("Click".to_string()),
-        "9874537f-454c-40ae-83e9-3b9cefbc6d08" => Some("Click".to_string()),
-        "Clearing" => Some("Clearing".to_string()),
-        "ChoiceProcessing" => Some("ChoiceProcessing".to_string()),
-        "b50dc41b-c15a-4ebe-a17f-d01e51c47de6" => Some("Clearing".to_string()),
-        "f72043b8-2d79-414e-bc4e-3972fe9dbca1" => Some("ChoiceProcessing".to_string()),
-        "URLProcessing" => Some("URLProcessing".to_string()),
-        "d710ea07-5c96-4c43-ab6e-e138d3653780" => Some("URLProcessing".to_string()),
-        "URLGetProcessing" => Some("URLGetProcessing".to_string()),
-        "URLListGetProcessing" => Some("URLListGetProcessing".to_string()),
-        "TextEditEnd" => Some("TextEditEnd".to_string()),
-        "EditTextChange" => Some("EditTextChange".to_string()),
-        "ac5a9c5a-5f1d-4fc5-b88c-a187038c16d1" => Some("Opening".to_string()),
-        "178a97c4-0ffe-4fcc-93e6-505369939da5" => Some("AutoComplete".to_string()),
-        "OnActivateCell" => Some("OnActivateCell".to_string()),
-        "f228b12f-d892-4925-b338-695617357b32" => Some("OnActivateCell".to_string()),
-        "OnActivateField" => Some("OnActivateField".to_string()),
-        "OnActivateRow" => Some("OnActivateRow".to_string()),
-        "60edb81d-887b-478e-94ee-7fef2b13393d" => Some("OnActivateRow".to_string()),
-        // Platform 8.5 events; each identifier pairs with the native name on
-        // every 8.5.1.1150 BSP item that binds it (78, 6 and 5 bindings).
-        "c676f87f-6c33-4dba-aad8-0526726d1bcf" => Some("OnHover".to_string()),
-        "26b8cded-3de1-4118-90ea-08e3cde193ec" => Some("MultipleValueURLProcessing".to_string()),
-        "9d59f117-9183-4044-be98-829c9cd48754" => Some("MultipleValuesAdd".to_string()),
-        "147fd867-8f22-4463-939d-4b48c5860c89" => Some("OnSelectedRowsSetChange".to_string()),
-        "fe115cc8-9e33-4684-a166-bd5136fe7a9f" => Some("OnChange".to_string()),
-        "97365900-eadf-4dfd-a9aa-fbb9ecabd079" => Some("OnGetDataAtServer".to_string()),
-        "BeforeAddRow" => Some("BeforeAddRow".to_string()),
-        "2391e7b8-7235-45d7-ab7e-6ff3dc086396" => Some("BeforeAddRow".to_string()),
-        "Creating" => Some("Creating".to_string()),
-        "OnCurrentPageChange" => Some("OnCurrentPageChange".to_string()),
-        "OnCurrentParentChange" => Some("OnCurrentParentChange".to_string()),
-        "OnEditEnd" => Some("OnEditEnd".to_string()),
-        "01d80ddd-dce5-4db3-beb5-f63c97cb05b9" => Some("OnEditEnd".to_string()),
-        "BeforeEditEnd" => Some("BeforeEditEnd".to_string()),
-        "BeforeDeleteRow" => Some("BeforeDeleteRow".to_string()),
-        "2ccfdec5-583d-4eca-8319-e55de492665a" => Some("BeforeDeleteRow".to_string()),
-        "OnStartEdit" => Some("OnStartEdit".to_string()),
-        "b3c10170-c5ff-4cba-b537-679e1c872b45" => Some("OnStartEdit".to_string()),
-        "Selection" => Some("Selection".to_string()),
-        "1282f000-23b6-4887-87f4-9e8e79db3d32" => Some("Selection".to_string()),
-        "BeforeRowChange" => Some("BeforeRowChange".to_string()),
-        "ab930362-ff94-4dcb-ad16-188805d23e3c" => Some("BeforeRowChange".to_string()),
-        "AfterDeleteRow" => Some("AfterDeleteRow".to_string()),
-        "de65638d-a806-4a76-bc10-f62bbc86e0e7" => Some("AfterDeleteRow".to_string()),
-        "BeforeCollapse" => Some("BeforeCollapse".to_string()),
-        "BeforeExpand" => Some("BeforeExpand".to_string()),
-        "BeforePrint" => Some("BeforePrint".to_string()),
-        "DetailProcessing" => Some("DetailProcessing".to_string()),
-        "DocumentComplete" => Some("DocumentComplete".to_string()),
-        "Drag" => Some("Drag".to_string()),
-        "8ad48496-8d0b-4f6c-ae48-99d95227884b" => Some("Drag".to_string()),
-        "DragCheck" => Some("DragCheck".to_string()),
-        "0d644ff6-443b-4390-86fa-7f9105e42711" => Some("DragCheck".to_string()),
-        "DragEnd" => Some("DragEnd".to_string()),
-        "cb286ab3-3a1c-40d2-a232-6e64f624ccec" => Some("DragEnd".to_string()),
-        "DragStart" => Some("DragStart".to_string()),
-        "6d4d6747-a823-4f61-ab31-a426572f2c6c" => Some("DragStart".to_string()),
-        "MultipleValuesDelete" => Some("MultipleValuesDelete".to_string()),
-        "NavigationProcessing" => Some("NavigationProcessing".to_string()),
-        "NewWriteProcessing" => Some("NewWriteProcessing".to_string()),
-        "OnChangeAreaContent" => Some("OnChangeAreaContent".to_string()),
-        "OnChangeDisplaySettings" => Some("OnChangeDisplaySettings".to_string()),
-        "OnIntervalEditEnd" => Some("OnIntervalEditEnd".to_string()),
-        "OnPeriodOutput" => Some("OnPeriodOutput".to_string()),
-        "RefreshRequestProcessing" => Some("RefreshRequestProcessing".to_string()),
-        "Tuning" => Some("Tuning".to_string()),
-        "70636369-514c-4662-977e-1c3976c9756c" => Some("Tuning".to_string()),
-        _ => parse_form_event_identifier(identifier),
+    if let Some(name) =
+        ibcmd_format_schema::form_events::form_child_event_name_from_identifier(identifier)
+    {
+        return Some(name.to_string());
     }
+    parse_form_event_identifier(identifier)
 }
 
 #[allow(

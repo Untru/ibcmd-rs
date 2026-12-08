@@ -315,14 +315,19 @@ fn upgrade_field(field: &mut IrObject) -> Result<()> {
         && field
             .get(form_schema::F_INPUT_MARK_REQUIRED_COMPLETE)
             .is_none()
-        && let Some(IrValue::Bool(auto_mark)) = field
-            .get(form_schema::F_INPUT_AUTO_MARK_INCOMPLETE)
-            .cloned()
     {
-        field.set(
-            form_schema::F_INPUT_MARK_REQUIRED_COMPLETE,
-            IrValue::Enum(Some(if auto_mark { "true" } else { "false" }.to_owned())),
-        );
+        match field.get(form_schema::F_INPUT_AUTO_MARK_INCOMPLETE) {
+            None => {}
+            Some(IrValue::Bool(auto_mark)) => {
+                field.set(
+                    form_schema::F_INPUT_MARK_REQUIRED_COMPLETE,
+                    IrValue::Enum(Some(if *auto_mark { "true" } else { "false" }.to_owned())),
+                );
+            }
+            Some(other) => {
+                bail!("FormInputField.AutoMarkIncomplete `{other:?}` has no 8.5.1 upgrade");
+            }
+        }
     }
     match field.get(form_schema::F_FIELD_CELL_HYPERLINK) {
         None => {}

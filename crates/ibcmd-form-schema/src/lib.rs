@@ -3953,70 +3953,6 @@ pub struct FormChildItemEventCollectionSchema {
     collection_slot: usize,
 }
 
-// Platform event type IDs stored in the strict managed-form event collections below.
-const FORM_LABEL_FIELD_CLICK_EVENT_UUID: &str = "eba5f295-c611-4dd9-84b5-22911ad60c53";
-const FORM_LABEL_FIELD_URL_PROCESSING_EVENT_UUID: &str = "509eca20-d6e4-4fef-a0f8-3a6b44c64178";
-const FORM_PICTURE_FIELD_CLICK_EVENT_UUID: &str = "996b8c30-7a89-4973-8d56-2c9ce2976695";
-const FORM_SPREADSHEET_ADDITIONAL_DETAIL_PROCESSING_EVENT_UUID: &str =
-    "0b8dc702-d001-4637-a215-9f35613e096c";
-const FORM_SPREADSHEET_BEFORE_WRITE_EVENT_UUID: &str = "b7646583-04d3-4905-8f04-8985914bd1b7";
-const FORM_SPREADSHEET_DETAIL_PROCESSING_EVENT_UUID: &str = "2988b2a5-c887-4928-94ae-5d0c9c31e999";
-// The drag pair is not spreadsheet-specific: the same two identifiers name
-// `Drag` and `DragCheck` on a `CalendarField` too, so they are spelled once
-// and shared by both owner tables.
-const FORM_ITEM_DRAG_EVENT_UUID: &str = "8ad48496-8d0b-4f6c-ae48-99d95227884b";
-const FORM_ITEM_DRAG_CHECK_EVENT_UUID: &str = "0d644ff6-443b-4390-86fa-7f9105e42711";
-// The other half of the drag family, shared the same way: the raw-slot event
-// decoder already names both identifiers, the strict collections did not.
-const FORM_ITEM_DRAG_START_EVENT_UUID: &str = "6d4d6747-a823-4f61-ab31-a426572f2c6c";
-const FORM_ITEM_DRAG_END_EVENT_UUID: &str = "cb286ab3-3a1c-40d2-a232-6e64f624ccec";
-const FORM_SPREADSHEET_ON_ACTIVATE_EVENT_UUID: &str = "2042ec93-3108-4190-b767-ec6c10dd9ff4";
-const FORM_SPREADSHEET_ON_CHANGE_AREA_CONTENT_EVENT_UUID: &str =
-    "411a4578-276c-4f4a-b56a-b3b01181c997";
-const FORM_SPREADSHEET_SELECTION_EVENT_UUID: &str = "22287505-97d8-4258-a318-209e2493f7eb";
-const FORM_SPREADSHEET_URL_PROCESSING_EVENT_UUID: &str = "06d41ccc-4e8a-46f8-aeff-b3303cf753d2";
-const FORM_SPREADSHEET_BEFORE_PRINT_EVENT_UUID: &str = "61455593-0982-4415-bc2e-2e8722a7abd0";
-const FORM_GRAPHICAL_SCHEMA_ON_ACTIVATE_EVENT_UUID: &str = "83c14f85-ab1f-4c77-bd3b-81970b72543b";
-const FORM_CALENDAR_ON_PERIOD_OUTPUT_EVENT_UUID: &str = "1490ede6-6f33-4c6d-b971-53b2541331ea";
-const FORM_CALENDAR_SELECTION_EVENT_UUID: &str = "2feb1ee9-b750-4352-bb4c-67ba1c608dc6";
-const FORM_CALENDAR_ON_ACTIVATE_DATE_EVENT_UUID: &str = "3793cac5-9f9a-4b7c-adda-386e5cccf794";
-const FORM_GRAPHICAL_SCHEMA_SELECTION_EVENT_UUID: &str = "3c3da18f-fc18-4f77-8c2d-96c25bec40a5";
-const FORM_CHART_SELECTION_EVENT_UUID: &str = "515cd17b-dd4c-4181-bbbf-8676467acf49";
-const FORM_CHART_DETAIL_PROCESSING_EVENT_UUID: &str = "650da4af-3233-4ce0-a1ae-23f87a226eee";
-// The Gantt chart's own three identifiers, named by the whole population the
-// construct has in the eight stand corpora: the 15 collections the 20 items
-// carry name these three and nothing else, and every `<Event name>` the
-// platform prints on those items is matched by exactly one of them, with no
-// identifier left unnamed and no name used twice. `8724b8d4` carries the
-// `…ОбработкаРасшифровки` handler on all 13 items that hold it and the platform
-// prints `DetailProcessing`; `3aab5acd` carries `ДиаграммаГантаВыбор` on
-// Документооборот КОРП 3.0.21.3 `Catalogs/ПроектныеЗадачи/Forms/
-// ФормаПланаПроекта` and the platform prints `Selection`; `fe4544e7` carries
-// `…ПриОкончанииРедактированияИнтервала` on that item and on ERP УХ
-// `DataProcessors/ДиаграммаГантаОперации/Forms/Форма`, and the platform prints
-// `OnIntervalEditEnd` on both.
-const FORM_GANTT_CHART_SELECTION_EVENT_UUID: &str = "3aab5acd-9e00-4d33-8242-3cdb677bb0f3";
-const FORM_GANTT_CHART_DETAIL_PROCESSING_EVENT_UUID: &str = "8724b8d4-140d-4357-8ac9-46e29ba7b168";
-const FORM_GANTT_CHART_ON_INTERVAL_EDIT_END_EVENT_UUID: &str =
-    "fe4544e7-5b1a-441c-8ab9-198137e6d3c7";
-const FORM_PAGES_CURRENT_PAGE_CHANGE_EVENT_UUID: &str = "526c501f-ed3f-4db4-8731-fd0324707501";
-// The planner's own eight events. Each identifier is named by the whole
-// native population of the construct: the five `PlannerField` items of
-// Документооборот КОРП 3.0.21.3 store between six and eight of them, in the
-// order the platform prints, and every `<Event name>` the five write is
-// matched by exactly one identifier, with no identifier left unnamed and no
-// name used twice.
-const FORM_PLANNER_BEFORE_CREATE_EVENT_UUID: &str = "2c8ad9e0-53f0-406d-9c8b-460f6cb6fd74";
-const FORM_PLANNER_ON_CURRENT_REPRESENTATION_PERIOD_CHANGE_EVENT_UUID: &str =
-    "5e6c8466-44d0-4fd0-8d87-ac749c16ff60";
-const FORM_PLANNER_ON_EDIT_END_EVENT_UUID: &str = "68fc3ed6-a517-4843-a7a4-473cf4e27209";
-const FORM_PLANNER_BEFORE_DELETE_EVENT_UUID: &str = "6f758c30-b414-4949-a236-584bccb0102a";
-const FORM_PLANNER_BEFORE_START_EDIT_EVENT_UUID: &str = "82f5f464-5aa5-4efc-9813-51432c74ff8e";
-const FORM_PLANNER_BEFORE_START_QUICK_EDIT_EVENT_UUID: &str =
-    "b56fa930-855b-4e67-a87c-8ea917d1dfab";
-const FORM_PLANNER_SELECTION_EVENT_UUID: &str = "b6aaed5c-8a5a-4a03-bd5b-1f14d0f099ec";
-const FORM_PLANNER_ON_ACTIVATE_EVENT_UUID: &str = "be7d3bef-f900-44da-a5e9-88da3c0a9a8a";
-
 impl FormChildItemEventCollectionSchema {
     pub fn from_field_schema(_field_schema: FormFieldSchema, item_tag: &str) -> Option<Self> {
         let (owner, collection_slot) = match item_tag {
@@ -4136,150 +4072,20 @@ impl FormChildItemEventCollectionSchema {
     }
 
     pub fn event_name(self, event_id: &str) -> Option<&'static str> {
-        let mappings: &[(&str, &str)] = match self.owner {
-            FormChildItemEventCollectionOwner::LabelField => &[
-                (FORM_LABEL_FIELD_CLICK_EVENT_UUID, "Click"),
-                (FORM_LABEL_FIELD_URL_PROCESSING_EVENT_UUID, "URLProcessing"),
-            ],
-            // The picture field carries the same shared drag pair every other
-            // draggable control does, and the single-entry table cost it every
-            // event beside them: a collection that names one identifier this
-            // table does not know is discarded whole. The two native picture
-            // fields of the eight stand corpora that carry a three-member
-            // collection -- `АдресКартинкиПросмотр` and
-            // `АдресКартинкиМиниПросмотр` of ERP УХ 3.2.12.6
-            // `Catalogs/СканированныеДокументыДляПередачиВЭлектронномВиде/
-            // Forms/ФормаЭлементаНовая` -- lost their whole `<Events>` list.
-            //
-            // Measured: seed `hg7-c` against 8.3.27.2214 carries a picture
-            // field written `<Event name="DragCheck">`, `<Event name="Drag">`,
-            // `<Event name="Click">` and a twin written none. Their option
-            // bags agree member for member except at slot 16, where the twin
-            // holds the empty `{0,1,0}` and the first holds
-            // `{3,0d644ff6-…,"…ПроверкаПеретаскивания",8ad48496-…,
-            // "…Перетаскивание",996b8c30-…,"…Нажатие",1,0,…}` -- the two
-            // shared identifiers, in the platform's own print order, beside
-            // the `Click` identifier this table already named.
-            FormChildItemEventCollectionOwner::PictureField => &[
-                (FORM_PICTURE_FIELD_CLICK_EVENT_UUID, "Click"),
-                (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
-                (FORM_ITEM_DRAG_EVENT_UUID, "Drag"),
-            ],
-            FormChildItemEventCollectionOwner::SpreadSheetDocumentField => &[
-                (
-                    FORM_SPREADSHEET_ADDITIONAL_DETAIL_PROCESSING_EVENT_UUID,
-                    "AdditionalDetailProcessing",
-                ),
-                (FORM_SPREADSHEET_BEFORE_WRITE_EVENT_UUID, "BeforeWrite"),
-                (
-                    FORM_SPREADSHEET_DETAIL_PROCESSING_EVENT_UUID,
-                    "DetailProcessing",
-                ),
-                (FORM_ITEM_DRAG_EVENT_UUID, "Drag"),
-                (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
-                (FORM_SPREADSHEET_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
-                (
-                    FORM_SPREADSHEET_ON_CHANGE_AREA_CONTENT_EVENT_UUID,
-                    "OnChangeAreaContent",
-                ),
-                (FORM_SPREADSHEET_SELECTION_EVENT_UUID, "Selection"),
-                // A collection that names one member this table does not know
-                // is discarded whole, so a single missing identifier costs
-                // every event beside it. These two were the missing ones: the
-                // corpus writes `06d41ccc` beside the already-named
-                // `DetailProcessing` and `61455593` beside the already-named
-                // `Selection`, and the platform prints `URLProcessing` and
-                // `BeforePrint` for them.
-                (FORM_SPREADSHEET_URL_PROCESSING_EVENT_UUID, "URLProcessing"),
-                (FORM_SPREADSHEET_BEFORE_PRINT_EVENT_UUID, "BeforePrint"),
-                // The other half of the drag family, missing for the same
-                // reason and at the same cost: the two spreadsheet fields of
-                // ERP УХ 3.2.12.6
-                // `Reports/СетеваяДиаграммаШаблонаУниверсальногоПроцесса/
-                // Forms/Форма` name `DragStart` and `DragEnd` beside already
-                // named members and lost every event in the collection.
-                //
-                // Measured: seed `hg7-c` against 8.3.27.2214 carries a
-                // spreadsheet field written `DragCheck`, `OnActivate`,
-                // `Selection`, `DragStart`, `Drag`, `DragEnd`, and its
-                // collection at option slot 18 spells the six identifiers in
-                // that order -- `0d644ff6`, `2042ec93`, `22287505`,
-                // `6d4d6747`, `8ad48496`, `cb286ab3` -- so the two unnamed
-                // ones are exactly `DragStart` and `DragEnd`.
-                (FORM_ITEM_DRAG_START_EVENT_UUID, "DragStart"),
-                (FORM_ITEM_DRAG_END_EVENT_UUID, "DragEnd"),
-            ],
-            FormChildItemEventCollectionOwner::CalendarField => &[
-                (FORM_CALENDAR_ON_PERIOD_OUTPUT_EVENT_UUID, "OnPeriodOutput"),
-                (FORM_CALENDAR_SELECTION_EVENT_UUID, "Selection"),
-                // The same all-or-nothing rule as the spreadsheet table above:
-                // one unnamed identifier discarded every event beside it, and
-                // three native calendars of Документооборот КОРП 3.0.21.3 lost
-                // their whole `<Events>` list to it.  The decoder emits each
-                // handler verbatim beside the raw identifier, and the platform
-                // names them without ambiguity: `3793cac5` is the
-                // `OnActivateDate` of all 3 `<Event name="OnActivateDate">`
-                // elements in the eight stand corpora, and the drag pair
-                // repeats the identifiers the spreadsheet field already uses.
-                (FORM_CALENDAR_ON_ACTIVATE_DATE_EVENT_UUID, "OnActivateDate"),
-                (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
-                (FORM_ITEM_DRAG_EVENT_UUID, "Drag"),
-            ],
-            FormChildItemEventCollectionOwner::GraphicalSchemaField => &[
-                (FORM_GRAPHICAL_SCHEMA_SELECTION_EVENT_UUID, "Selection"),
-                // Same all-or-nothing rule: the corpus's only graphical-schema
-                // collection with two members names `83c14f85` beside the
-                // already-named `Selection`, and the platform prints
-                // `OnActivate` for it.
-                (FORM_GRAPHICAL_SCHEMA_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
-            ],
-            FormChildItemEventCollectionOwner::PlannerField => &[
-                (
-                    "b34abb58-ee89-4119-945c-6432e9ef04a9",
-                    "CommandGenerateProcessing",
-                ),
-                (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
-                (FORM_ITEM_DRAG_START_EVENT_UUID, "DragStart"),
-                (FORM_ITEM_DRAG_END_EVENT_UUID, "DragEnd"),
-                (FORM_PLANNER_BEFORE_CREATE_EVENT_UUID, "BeforeCreate"),
-                (
-                    FORM_PLANNER_ON_CURRENT_REPRESENTATION_PERIOD_CHANGE_EVENT_UUID,
-                    "OnCurrentRepresentationPeriodChange",
-                ),
-                (FORM_PLANNER_ON_EDIT_END_EVENT_UUID, "OnEditEnd"),
-                (FORM_PLANNER_BEFORE_DELETE_EVENT_UUID, "BeforeDelete"),
-                (FORM_PLANNER_BEFORE_START_EDIT_EVENT_UUID, "BeforeStartEdit"),
-                (
-                    FORM_PLANNER_BEFORE_START_QUICK_EDIT_EVENT_UUID,
-                    "BeforeStartQuickEdit",
-                ),
-                (FORM_PLANNER_SELECTION_EVENT_UUID, "Selection"),
-                (FORM_PLANNER_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
-            ],
-            FormChildItemEventCollectionOwner::ChartField => &[
-                ("97b47b15-7987-4fb4-915f-3ed53d69adfa", "OnActivate"),
-                (FORM_CHART_SELECTION_EVENT_UUID, "Selection"),
-                (FORM_CHART_DETAIL_PROCESSING_EVENT_UUID, "DetailProcessing"),
-            ],
-            FormChildItemEventCollectionOwner::GanttChartField => &[
-                (FORM_GANTT_CHART_SELECTION_EVENT_UUID, "Selection"),
-                (
-                    FORM_GANTT_CHART_DETAIL_PROCESSING_EVENT_UUID,
-                    "DetailProcessing",
-                ),
-                (
-                    FORM_GANTT_CHART_ON_INTERVAL_EDIT_END_EVENT_UUID,
-                    "OnIntervalEditEnd",
-                ),
-            ],
-            FormChildItemEventCollectionOwner::Pages => &[(
-                FORM_PAGES_CURRENT_PAGE_CHANGE_EVENT_UUID,
-                "OnCurrentPageChange",
-            )],
+        let owner_tag = match self.owner {
+            FormChildItemEventCollectionOwner::LabelField => "LabelField",
+            FormChildItemEventCollectionOwner::PictureField => "PictureField",
+            FormChildItemEventCollectionOwner::SpreadSheetDocumentField => {
+                "SpreadSheetDocumentField"
+            }
+            FormChildItemEventCollectionOwner::CalendarField => "CalendarField",
+            FormChildItemEventCollectionOwner::GraphicalSchemaField => "GraphicalSchemaField",
+            FormChildItemEventCollectionOwner::PlannerField => "PlannerField",
+            FormChildItemEventCollectionOwner::ChartField => "ChartField",
+            FormChildItemEventCollectionOwner::GanttChartField => "GanttChartField",
+            FormChildItemEventCollectionOwner::Pages => "Pages",
         };
-        mappings
-            .iter()
-            .find_map(|(id, name)| id.eq_ignore_ascii_case(event_id).then_some(*name))
+        ibcmd_format_schema::form_events::form_child_collection_event_name(owner_tag, event_id)
     }
 }
 
