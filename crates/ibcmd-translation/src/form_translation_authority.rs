@@ -301,8 +301,7 @@ fn property_authority(
         if let (Some(saved), Some(main)) = (saved.simple.get(&key), main.simple.get(&key))
             && !active.values.is_empty()
             && (active.values == saved.values
-                || (key.ends_with(".ToolTip")
-                    && stale_source_tooltip(&active, saved, main, source_language)))
+                || stale_source_property(&key, &active, saved, main, source_language))
             && active.formatted == saved.formatted
             && active.formatted == main.formatted
             && same_source(&active.values, &main.values, source_language)
@@ -396,7 +395,8 @@ fn caption_counterparts(
                 && parents == old_parents))
 }
 
-fn stale_source_tooltip(
+fn stale_source_property(
+    key: &str,
     active: &SimpleProperty,
     saved: &SimpleProperty,
     main: &SimpleProperty,
@@ -405,10 +405,16 @@ fn stale_source_tooltip(
     if active.path != saved.path || active.path != main.path || active.values.len() != 1 {
         return false;
     }
-    // FormObjectCounterpartComparer excludes direct ToolTip. With the exact
-    // current source in active and main, a source-only saved slot can be stale.
-    saved.values.is_empty()
-        || (saved.values.len() == 1 && saved.values.contains_key(source_language))
+    let source_only = saved.values.len() == 1 && saved.values.contains_key(source_language);
+    let kind = active.path.last().and_then(|item| item.kind.as_deref());
+    match (key.rsplit_once('.').map(|(_, field)| field), kind) {
+        // FormObjectCounterpartComparer excludes direct ToolTip. The two
+        // typed ExtInfo maps are synchronized as contained references.
+        (Some("ToolTip"), _) => saved.values.is_empty() || source_only,
+        (Some("InputHint"), Some("InputField")) => source_only,
+        (Some("Format"), Some("LabelField")) => saved.values.is_empty(),
+        _ => false,
+    }
 }
 
 /// When only the saved source caption of a single radio choice is stale, the
@@ -639,10 +645,12 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
                 false,
             );
         }
-        if let Some(ext_info) = one_child(item, "extInfo")
-            && let Some(properties) = simple.get(&std::ptr::from_ref(ext_info))
-        {
-            for property in properties {
+        if let Some(ext_info) = one_child(item, "extInfo") {
+            for property in simple
+                .get(&std::ptr::from_ref(ext_info))
+                .into_iter()
+                .flatten()
+            {
                 if let Some(values) = simple_values(property, &path) {
                     found.simple.insert(
                         property.key.clone(),
@@ -653,6 +661,24 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
                         },
                     );
                 }
+            }
+            if let Some(field) = path.last()
+                && field.model_class == "FormField"
+                && field.kind.as_deref() == Some("LabelField")
+                && scope.matches(ext_info, None)
+                && scope
+                    .with_element(ext_info)
+                    .has_type(ext_info, FORM_NS, "LabelFieldExtInfo")
+                && children(ext_info).all(|child| child.name().local() != "format")
+            {
+                found.simple.insert(
+                    format!("Item.{}.Format", field.name),
+                    SimpleProperty {
+                        path: path.clone(),
+                        values: Localized::new(),
+                        formatted: None,
+                    },
+                );
             }
         }
     }
@@ -1773,6 +1799,79 @@ mod tests {
         let props = form_properties(doc.root()).unwrap();
         for (key, _, extension) in CHECKS {
             assert_eq!(props.simple[key].values["ro"], extension);
+        }
+    }
+
+    #[test]
+    fn inherits_typed_current_values_from_an_empty_label_format_and_stale_input_hint() {
+        let captions = |name: &str, en: &str, translated: Option<(&str, &str)>| {
+            let mut result = format!("<{name}><key>en</key><value>{en}</value></{name}>");
+            if let Some((language, value)) = translated {
+                result.push_str(&format!(
+                    "<{name}><key>{language}</key><value>{value}</value></{name}>"
+                ));
+            }
+            result
+        };
+        let form = |format: &str, input_hint: &str| {
+            format!(
+                r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <items xsi:type="form:FormField"><name>Amount</name><id>11</id><type>LabelField</type>
+                <extInfo xsi:type="form:LabelFieldExtInfo">{format}</extInfo></items>
+              <items xsi:type="form:FormField"><name>Employee</name><id>12</id><type>InputField</type>
+                <extInfo xsi:type="form:InputFieldExtInfo">{input_hint}</extInfo></items>
+            </form:Form>"#,
+            )
+        };
+        let current_format = "NFD=2; NZ=0.00; NLZ=";
+        let base_format = "NFD=2; NZ=0,00; NLZ=";
+        let active = form(
+            &captions("format", current_format, None),
+            &captions("inputHint", "Job title", None),
+        );
+        let saved = form("", &captions("inputHint", "Position", None));
+        let main = form(
+            &captions("format", current_format, Some(("ru", base_format))),
+            &captions("inputHint", "Job title", Some(("ro", "Funcție"))),
+        );
+        let authored = form(
+            &captions("format", current_format, Some(("ru", "NZ=Override"))),
+            &captions("inputHint", "Job title", Some(("ro", "Authored hint"))),
+        );
+        let changed_snapshot = form(
+            &captions("format", "NZ=Old format", None),
+            &captions("inputHint", "Position", Some(("ro", "Authored hint"))),
+        );
+        let different_fields = saved
+            .replace("<id>11</id>", "<id>15</id>")
+            .replace("<id>12</id>", "<id>16</id>");
+        let sources = BTreeMap::from([
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/Form_ru.lstr".into(),
+                format!("Item.Amount.Format={current_format}\n").into_bytes(),
+            ),
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
+                b"Item.Employee.InputHint=Position\n".to_vec(),
+            ),
+        ]);
+        for (active, saved, expected_format, expected_hint) in [
+            (&active, &saved, base_format, "Funcție"),
+            (&authored, &saved, current_format, "Position"),
+            (&active, &changed_snapshot, current_format, "Position"),
+            (&active, &different_fields, current_format, "Position"),
+        ] {
+            let result = translate_with(active, saved, &main, MAIN, &["ro", "ru"], &sources);
+            let active = read(&result, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            assert_eq!(
+                properties.simple["Item.Amount.Format"].values["ru"],
+                expected_format
+            );
+            assert_eq!(
+                properties.simple["Item.Employee.InputHint"].values["ro"],
+                expected_hint
+            );
         }
     }
 
