@@ -58,8 +58,9 @@ pub use command_interface::{
 };
 pub use commands::{
     ShortcutModifierStyle, command_interface_standard_command,
-    command_interface_standard_command_for_code, parse_common_command_picture_value,
-    parse_common_command_shortcut_value, parse_common_command_shortcut_value_with_style,
+    command_interface_standard_command_for_code, format_common_command_shortcut_value,
+    parse_common_command_picture_value, parse_common_command_shortcut_value,
+    parse_common_command_shortcut_value_with_style,
 };
 pub use patterns::{
     metadata_type_pattern_field_type_id, parse_form_metadata_type_pattern,

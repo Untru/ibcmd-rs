@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use quick_xml::{Reader, events::Event};
 
-use ibcmd_form_writer::form::xml_2_21_writer::XmlEdits;
+use ibcmd_xml::XmlEdits;
 
 use ibcmd_schema::dcs_picture_values::{
     EmptyPictureSpelling, PICTURE_TYPE, READABLE_NAMESPACE as READABLE_NS, VALUE_TAG,
@@ -172,7 +172,7 @@ pub fn with_8_5_picture_values_for_policy(
     if !changed {
         return Ok(xml.to_owned());
     }
-    edits.finish()
+    Ok(edits.finish()?)
 }
 
 /// `CommonPicture.<name>` for a picture of the configuration, else
@@ -270,7 +270,7 @@ pub(crate) fn with_stored_picture_values(xml: &str) -> Result<Option<String>> {
     if !changed {
         return Ok(None);
     }
-    edits.finish().map(Some)
+    Ok(Some(edits.finish()?))
 }
 
 pub(crate) fn resolve_nontransparent_picture_refs(
@@ -311,7 +311,7 @@ pub(crate) fn resolve_nontransparent_picture_refs(
             &ibcmd_schema::dcs_nontransparent_picture_xml(VALUE_TAG, &format!("0:{uuid}")),
         );
     }
-    edits.finish()
+    Ok(edits.finish()?)
 }
 
 /// The prefix of `open` (a value's start tag) when it declares the readable
@@ -360,7 +360,7 @@ pub fn store_absolute_png_values(
     for element in elements {
         edits.replace(element, &stored);
     }
-    edits.finish().map(Some)
+    Ok(Some(edits.finish()?))
 }
 
 /// Whether compilation of this DCS source reads the external PNG companion.

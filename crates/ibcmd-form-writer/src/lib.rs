@@ -1038,20 +1038,13 @@ pub fn format_style_body_color_value(
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if hex.len() != 6 {
-            return Err(anyhow!("unsupported Style color literal: {value}"));
-        }
-        let red = u32::from_str_radix(&hex[0..2], 16)?;
-        let green = u32::from_str_radix(&hex[2..4], 16)?;
-        let blue = u32::from_str_radix(&hex[4..6], 16)?;
-        let packed = red | (green << 8) | (blue << 16);
-        return Ok(format!("{{4,0,{{{packed}}},0}}"));
-    }
-    if let Some(name) = value.strip_prefix("web:") {
-        let code = ibcmd_1c_vocab::web_color::by_name(name)
-            .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
-        return Ok(format!("{{4,2,{{{code}}},2}}"));
+    if value.strip_prefix('#').is_some() || value.strip_prefix("web:").is_some() {
+        return ibcmd_form_native::format_native_color_for_profile(
+            ibcmd_format_schema::ProfileId::V8_5_1,
+            Some(value),
+            |_| None,
+        )
+        .ok_or_else(|| anyhow!("unsupported Style color value: {value}"));
     }
     if value.starts_with("style:") {
         let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
