@@ -1607,20 +1607,13 @@ mod tests {
     fn comparer(
         tree_files: &[(&str, &[u8])],
         scope: &[&str],
-    ) -> (TreeComparer, crate::test_scratch::TestScratch) {
-        let root = std::env::temp_dir().join(format!(
-            "ibcmd-rs-stage-guard-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        ));
+    ) -> (crate::test_scratch::TestScratch, TreeComparer) {
+        let root = crate::test_scratch::TestScratch::new("ibcmd-rs-stage-guard");
         let mut files = Vec::new();
         for (relative, bytes) in tree_files {
             let path = relative
                 .split('/')
-                .fold(root.clone(), |path, part| path.join(part));
+                .fold(root.to_path_buf(), |path, part| path.join(part));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             files.push(crate::source::SourceFile {
@@ -1633,7 +1626,7 @@ mod tests {
             });
         }
         let manifest = SourceManifest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             generated_at_unix: 0,
             files,
         };
@@ -1647,7 +1640,8 @@ mod tests {
             .map(|file| (file.path.clone(), Some(file.sha256.clone())))
             .collect();
         let comparer = TreeComparer::new(&root.join("virtual"), &root, listed, &scope);
-        (comparer, crate::test_scratch::TestScratch::adopt(root))
+        // The comparer can hold a source handle that denies removing the directory.
+        (root, comparer)
     }
 
     fn produce(comparer: &TreeComparer, relative: &str, bytes: &[u8]) {
@@ -1661,7 +1655,7 @@ mod tests {
     fn stage_guard_checks_scanned_hashes_and_semantic_xml_against_the_held_original() {
         const FILE: &str = "Catalogs/A.xml";
         let contents = xml("<Root><Title>A</Title></Root>");
-        let (mut comparer, _root) = comparer(&[(FILE, &contents)], &[]);
+        let (_root, mut comparer) = comparer(&[(FILE, &contents)], &[]);
         let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
             &comparer.tree_root,
         )
@@ -1738,7 +1732,7 @@ mod tests {
         }
 
         let contents = xml("<Root/>");
-        let (mut comparer, _root) = comparer(&[("Catalogs/A.xml", &contents)], &[]);
+        let (_root, mut comparer) = comparer(&[("Catalogs/A.xml", &contents)], &[]);
         let original = MetadataSourceContext::with_original_source(Arc::new(DigestOnlyOriginal {
             root: fs::canonicalize(&comparer.tree_root).unwrap(),
             digest: Sha256::digest(&contents).into(),
@@ -1752,7 +1746,7 @@ mod tests {
     fn stage_guard_checks_an_explicit_file_under_a_directory_the_walk_skips() {
         const FILE: &str = "Catalogs/target/Ext/ObjectModule.bsl";
         let contents = b"original module";
-        let (comparer, _root) = comparer(&[(FILE, contents)], &[]);
+        let (_root, comparer) = comparer(&[(FILE, contents)], &[]);
         let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
             &comparer.tree_root,
         )
@@ -1779,7 +1773,7 @@ mod tests {
     #[test]
     fn held_selection_compares_original_bytes_not_a_reopened_source_path() {
         let relative = "CommonModules/Owner/Ext/Module.bsl";
-        let (old, _scratch) = comparer(&[(relative, b"old\n")], &[relative]);
+        let (_scratch, old) = comparer(&[(relative, b"old\n")], &[relative]);
         let held = BTreeMap::from([(relative.to_owned(), Arc::new(b"old\n".to_vec()))]);
         let checked = TreeComparer::held(
             &old.output_root,
@@ -1800,7 +1794,7 @@ mod tests {
 
     #[test]
     fn the_comparer_sorts_out_identical_changed_missing_and_extra_files() {
-        let (comparer, _root) = comparer(
+        let (_root, comparer) = comparer(
             &[
                 ("Configuration.xml", b"<a/>"),
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
@@ -1843,7 +1837,7 @@ mod tests {
 
     #[test]
     fn a_file_without_a_known_hash_is_read_and_compared() {
-        let (_, root) = comparer(
+        let (root, _) = comparer(
             &[
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
                 ("Catalogs/B.xml", b"<b/>"),
@@ -1867,7 +1861,7 @@ mod tests {
 
     #[test]
     fn a_walked_tree_is_hashed_beside_the_export_and_compared() {
-        let (_, root) = comparer(
+        let (root, _) = comparer(
             &[
                 ("Configuration.xml", b"<a/>"),
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
@@ -1905,7 +1899,7 @@ mod tests {
             ("IntegrationServices/Service.xml", b"<i/>"),
             ("Interfaces/OwnInterface.xml", b"<interface/>"),
         ];
-        let (_, root) = comparer(files, &[]);
+        let (root, _) = comparer(files, &[]);
         let walked = source_listing::walk(&root);
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         for (relative, bytes) in files {
@@ -1929,7 +1923,7 @@ mod tests {
             let changed = format!("{folder}/Changed.xml");
             let missing = format!("{folder}/Missing.xml");
             let extra = format!("{folder}/Extra.xml");
-            let (_, root) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
+            let (root, _) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
             let walked = source_listing::walk(&root);
             let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
             produce(&comparer, &changed, b"<new/>");
@@ -1963,7 +1957,7 @@ mod tests {
 
     #[test]
     fn a_path_prefix_limits_the_comparison() {
-        let (comparer, _root) = comparer(
+        let (_root, comparer) = comparer(
             &[
                 ("Catalogs/A.xml", b"<a/>"),
                 ("Catalogs/A/Ext/ObjectModule.bsl", b"old"),
