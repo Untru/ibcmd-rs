@@ -22,7 +22,15 @@ and peer preparations without changing security or tenant state.
 - **GIVEN** an exact 8.3.27.2214 or 8.5.1.1529 PostgreSQL ordinary local extension registry with the entire prepared stage empty
 - **WHEN** a named own apply validates the complete held active graphs, registry epochs and root Versions, CAS census and base under one read-only snapshot
 - **THEN** confirmed snapshot completion reports a no-op with zero consumed stage and new CAS rows
-- **AND** any qualified nonempty preparation, unclassified CAS, inconsistent registry or unconfirmed snapshot completion fails without a database write.
+- **AND** unclassified CAS, an inconsistent registry or unconfirmed snapshot completion fails without a database write.
+
+#### Scenario: PostgreSQL nonempty named preparation before lifecycle admission
+
+- **GIVEN** an exact admitted PostgreSQL profile and a nonempty prepared extension stage
+- **WHEN** named own apply inspects the held read-only main, registry, CAS and complete prepared census
+- **THEN** the shared overlay verifier checks the selected ordinary change, and an incomplete or unclassified stage is refused
+- **AND** retained prospective CAS addresses must match the expected size before their bytes are streamed for comparison
+- **AND** even a verified ordinary change is refused until independent PostgreSQL publication evidence exists, with the active and prepared state unchanged.
 
 #### Scenario: Unrepresented or stale transition
 

@@ -2,13 +2,17 @@
 //! descriptor. Only empty pending relations or exact generated ordinary
 //! Enumeration records are admitted.
 
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use ibcmd_restructure::{
     brace::parse_row_strict,
-    schema::{DbSchema, TableView, enum_main_entry, physical_tables},
+    schema::{DbSchema, TableView, enum_main_entry, external_data_source_layout, physical_tables},
     service_cache::{
         EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, MOBILE_VERSIONS, PROSPECTIVE_SERVICE_SUFFIX,
     },
@@ -163,7 +167,85 @@ fn require_mobile_clock(clock: &StoredTimestamp) -> Result<()> {
     Ok(())
 }
 
-fn project_first(raw: &FileSnapshot, idle: &ConfigurationSnapshot) -> Result<(FileSnapshot, Uuid)> {
+fn is_external_registry_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)
+        || name
+            .get(..EDS_FILE_OWNER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EDS_FILE_OWNER_PREFIX))
+}
+
+fn final_external_registry_name(name: &str, generation: Uuid) -> Result<String> {
+    if name == EDS_FILE_OWNER_VECTOR {
+        return Ok(name.to_owned());
+    }
+    let pending_name = name
+        .strip_prefix(EDS_FILE_OWNER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(PROSPECTIVE_SERVICE_SUFFIX))
+        .context("unrepresented pending Files service name")?;
+    let (owner, staged_generation) = pending_name
+        .split_once('_')
+        .context("incomplete pending external-source owner name")?;
+    let id = Uuid::parse_str(owner).context("invalid pending external-source owner")?;
+    ensure!(
+        !id.is_nil() && id.to_string() == owner && generation.to_string() == staged_generation,
+        "pending external-source owner name or staged generation differs"
+    );
+    Ok(format!("{EDS_FILE_OWNER_PREFIX}{id}_{}", Uuid::nil()))
+}
+
+/// Prospective service records removed only from the logical planning view.
+/// The original descriptor keeps its full physical preimage and lock.
+pub(super) struct PendingFiles {
+    mobile: Uuid,
+    external: BTreeMap<String, Vec<u8>>,
+}
+
+impl PendingFiles {
+    pub(super) fn require_plan(&self, plan: &PublicationPlan) -> Result<()> {
+        let rows = &plan.output().files;
+        let mut planned_by_name = BTreeMap::new();
+        for row in rows
+            .iter()
+            .filter(|row| is_external_registry_name(&row.name))
+        {
+            ensure!(
+                row.part == 0
+                    && planned_by_name
+                        .insert(row.name.as_str(), row.bytes.as_slice())
+                        .is_none(),
+                "planned external-source registry is not a complete single-part inventory"
+            );
+        }
+        ensure!(
+            planned_by_name
+                .keys()
+                .copied()
+                .eq(self.external.keys().map(String::as_str)),
+            "prospective external-source registry differs from the planned owner census"
+        );
+        // The first planner already emits the measured packed empty value and
+        // full owner vector. Byte equality proves both without interpreting
+        // any other owner payload or admitting unknown compression choices.
+        ensure!(
+            self.external.iter().all(|(name, bytes)| {
+                planned_by_name.get(name.as_str()).copied() == Some(bytes.as_slice())
+            }),
+            "prospective external-source registry bytes differ from the planned empty generation"
+        );
+        let bytes = logical_stored_row("Files", rows, MOBILE_VERSIONS)?
+            .context("planned mobile generation is absent")?;
+        ensure!(
+            mobile_identity(&bytes)? != self.mobile,
+            "continuation reuses the pending mobile generation"
+        );
+        Ok(())
+    }
+}
+
+fn project_first(
+    raw: &FileSnapshot,
+    idle: &ConfigurationSnapshot,
+) -> Result<(FileSnapshot, PendingFiles)> {
     let settled_first = matches!(classify(idle)?, Disposition::FirstCopies);
     ensure!(settled_first, "not a proved settled prepublication copy");
     require_core_schema(idle)?;
@@ -176,18 +258,6 @@ fn project_first(raw: &FileSnapshot, idle: &ConfigurationSnapshot) -> Result<(Fi
         "unrepresented pending Params service"
     );
     let name = format!("{MOBILE_VERSIONS}{PROSPECTIVE_SERVICE_SUFFIX}");
-    for row in &projected.files {
-        let lower = row.name.to_ascii_lowercase();
-        ensure!(
-            row.name == name
-                || (!row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
-                    && !lower.ends_with(&PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase())
-                    && !lower.starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
-                    && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-            "unrepresented pending Files service {}",
-            row.name
-        );
-    }
     let mobile: Vec<_> = projected
         .files
         .iter()
@@ -201,19 +271,67 @@ fn project_first(raw: &FileSnapshot, idle: &ConfigurationSnapshot) -> Result<(Fi
         "unclassified pending mobile header"
     );
     require_mobile_clock(&mobile.creation)?;
-    let generation = mobile_identity(&mobile.bytes)?;
-    projected.files.retain(|row| row.name != name);
-    Ok((raw.project(projected)?, generation))
-}
+    let pending_mobile = mobile_identity(&mobile.bytes)?;
+    let staged_generation = if projected
+        .files
+        .iter()
+        .any(|row| is_external_registry_name(&row.name))
+    {
+        Some(
+            projected
+                .validate()?
+                .staged
+                .filter(|stage| !stage.generation.is_nil())
+                .context("pending external-source stage is absent or nil")?
+                .generation,
+        )
+    } else {
+        None
+    };
+    let mut external = BTreeMap::new();
+    for row in &projected.files {
+        crate::cancel::check()?;
+        if row.name == name {
+            continue;
+        }
+        if is_external_registry_name(&row.name) {
+            ensure!(
+                row.part == 0
+                    && row.attributes == 0
+                    && row.creation == mobile.creation
+                    && row.modified == mobile.modified,
+                "unclassified pending external-source Files header"
+            );
+            let generation =
+                staged_generation.context("pending external-source stage is absent")?;
+            let final_name = final_external_registry_name(&row.name, generation)?;
+            ensure!(
+                external.insert(final_name, row.bytes.clone()).is_none(),
+                "duplicate pending external-source registry record"
+            );
+        } else {
+            ensure!(
+                !row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
+                    && !row
+                        .name
+                        .to_ascii_lowercase()
+                        .ends_with(&PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase()),
+                "unrepresented pending Files service {}",
+                row.name
+            );
+        }
+    }
+    projected
+        .files
+        .retain(|row| row.name != name && !is_external_registry_name(&row.name));
 
-pub(super) fn require_fresh_mobile(plan: &PublicationPlan, original: Uuid) -> Result<()> {
-    let bytes = logical_stored_row("Files", &plan.output().files, MOBILE_VERSIONS)?
-        .context("planned mobile generation is absent")?;
-    ensure!(
-        mobile_identity(&bytes)? != original,
-        "continuation reuses the pending mobile generation"
-    );
-    Ok(())
+    Ok((
+        raw.project(projected)?,
+        PendingFiles {
+            mobile: pending_mobile,
+            external,
+        },
+    ))
 }
 
 fn require_settled_core(session: &WriteSession, old: &DbSchema) -> Result<()> {
@@ -228,16 +346,16 @@ fn require_settled_core(session: &WriteSession, old: &DbSchema) -> Result<()> {
 pub(super) fn resume(
     session: &mut WriteSession,
     raw: FileSnapshot,
-) -> Result<(FileSnapshot, Option<Uuid>)> {
+) -> Result<(FileSnapshot, Option<PendingFiles>)> {
     if !has_clones(&raw.configuration) {
         raw.configuration.validate_for_portable_apply()?;
         return Ok((raw, None));
     }
     let old = require_core_schema(&raw.configuration)?;
-    let (source, mobile) = project_first(&raw, &raw.configuration)?;
+    let (source, files) = project_first(&raw, &raw.configuration)?;
     require_settled_core(session, &old)?;
     super::initial::require_environment(session, &raw.configuration)?;
-    Ok((source, Some(mobile)))
+    Ok((source, Some(files)))
 }
 
 /// The independently measured ordinary Enum has exactly a reference and
@@ -327,6 +445,14 @@ fn validate_pending(
             );
             let complete_indexes = actual.indexes == definition.indexes;
             let rows = session.rows(&name)?;
+            if view.name() == external_data_source_layout::PARAMETERS_TABLE_KIND {
+                ensure!(
+                    complete_indexes
+                        && rows.is_empty()
+                        && session.verify_table_indexes(&name)? == 0,
+                    "pending File external parameter relation is not the proved empty initial definition"
+                );
+            }
             if !rows.is_empty() {
                 let unrepresented = || {
                     format!(
@@ -402,7 +528,7 @@ pub(super) fn repair(path: &Path, profile: Option<BootstrapProfile>) -> Result<R
         idle.schema_storage[0].status = storage::STATUS_IDLE;
         idle.schema_storage[0].new_generation_created = storage::EMPTY_GENERATION.to_vec();
     }
-    let (projected, mobile) = project_first(&raw, &idle)?;
+    let (projected, files) = project_first(&raw, &idle)?;
     let plan = plan_first(
         &projected.configuration,
         &BootstrapOptions {
@@ -411,12 +537,19 @@ pub(super) fn repair(path: &Path, profile: Option<BootstrapProfile>) -> Result<R
         },
         &StoredTimestamp::File(Timestamp::now_local()?.0),
     )?;
-    require_fresh_mobile(&plan, mobile)?;
+    files.require_plan(&plan)?;
     let Disposition::RollbackCreated(pending) = disposition else {
         require_settled_core(&session, &old)?;
         raw.require_current(&session)?;
         return Ok(report);
     };
+    ensure!(
+        files.external.is_empty()
+            || pending
+                .position(external_data_source_layout::PARAMETERS_TABLE_KIND)
+                .is_some(),
+        "pending File external parameter relation is absent from the created generation"
+    );
     let created = validate_pending(&mut session, &old, &pending, &plan)?;
     let schemas = super::schema_storage(&session, &idle)?;
     let mut mutations = created
