@@ -182,7 +182,10 @@ fn put(edits: &mut XmlEdits<'_>, parent: usize, tag: &str, value: &str) -> Resul
             edits.replace(*child, &line);
             Ok(())
         }
-        [] => edits.insert_child(parent, tag, &line),
+        [] => {
+            edits.insert_child(parent, tag, &line)?;
+            Ok(())
+        }
         _ => bail!("<{}> writes <{tag}> twice", edits.elements[parent].tag),
     }
 }
@@ -424,7 +427,7 @@ fn down_convert_xml_2_21_form_as(
     load_choice_value_pictures(&mut edits, &mut facts, source, items_root)?;
     // The reading is 8.3.27's: its root says 2.20, so nothing takes it for a
     // 2.21 form again.
-    let mut xml20 = edits.finish()?;
+    let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
     let at = xml20
         .find("<Form")
         .ok_or_else(|| anyhow!("2.21 form XML has no <Form> root"))?;
@@ -1510,48 +1513,6 @@ pub fn up_convert_primitives_8_5_1_in_place(text: &str) -> String {
     }
     out.push_str(&text[cursor..]);
     out
-}
-
-/// The chart records of a spreadsheet template the way 8.5 stores them: the
-/// 8.3.27 `{74,...}` record (`{{11},{74,...}}`, its length set by the series
-/// and points) becomes `{75,...}` with eight automatic colours appended
-/// (8.5.1.1150 BSP, both Gantt chart templates; the exporter reads nothing
-/// else in those eight).
-pub fn up_convert_chart_records_8_5_1(text: &str) -> Result<String> {
-    const RECORD_LIMIT: usize = 16 * 1024 * 1024;
-    let mut out = String::with_capacity(text.len() + 256);
-    let mut cursor = 0;
-    let mut search = 0;
-    while let Some(relative) = text[search..].find("{11},") {
-        let at = search + relative + "{11},".len();
-        search = at;
-        let start = at + (text[at..].len() - text[at..].trim_start().len());
-        if !text[start..].starts_with("{74,") {
-            continue;
-        }
-        let end = tuple_end(text.as_bytes(), start, RECORD_LIMIT)
-            .ok_or_else(|| anyhow!("a chart record does not close"))?;
-        let Node::List(mut members) = parse_raw(&text[start..end])? else {
-            bail!("a chart record is not a tuple");
-        };
-        // The record's fixed part alone is 97 members (`ibcmd-moxel`).
-        if members.len() < 97 {
-            bail!(
-                "a chart record `{{74,...}}` carries {} members, fewer than 97",
-                members.len()
-            );
-        }
-        members[0] = Node::Leaf("75".to_owned());
-        for _ in 0..8 {
-            members.push(parse_raw("{4,4,{0},4}")?);
-        }
-        out.push_str(&text[cursor..start]);
-        emit_1c(&Node::List(members), &mut out);
-        cursor = end;
-        search = end;
-    }
-    out.push_str(&text[cursor..]);
-    Ok(out)
 }
 
 fn node_of(text: &str) -> Result<Node> {

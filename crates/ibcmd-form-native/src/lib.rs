@@ -25,13 +25,10 @@ use std::sync::Arc;
 
 use ibcmd_1c_text::{encode_base64, format_1c_string as quoted};
 use ibcmd_1c_vocab::{palette, style_item, web_color, windows_color};
+use ibcmd_format_schema::ProfileId;
 
 /// The namespace every form *item* id lives in.
-///
-/// One uuid across all 3 971 item records of the four ERP УХ 3.3.3.3 form
-/// bodies read for this module, from four unrelated families. Form attributes
-/// live in a different one, which is why this is an item-only constant.
-pub const FORM_ITEM_NAMESPACE_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
+pub const FORM_ITEM_NAMESPACE_UUID: &str = ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID;
 
 /// The palette reference every default appearance slot carries.
 const DEFAULT_APPEARANCE_UUID: &str = "48312c09-257f-4b29-b280-284dd89efc1e";
@@ -68,17 +65,26 @@ pub const fn child_kind_uuid(wrapper: u8) -> Option<&'static str> {
 ///
 /// A spelling this cannot place is refused rather than defaulted: writing the
 /// wrong colour would load a body the export reads back differently.
-pub fn format_native_color(
+/// Formats a 1C colour literal for the target platform profile:
+/// - `ProfileId::V8_3_27` writes revision-3 tuples (`{3,<kind>,<payload>}`),
+///   except `pal:<name>` which is always stored in revision-4 palette shape
+///   (`{4,5,{<index>},5}`).
+/// - `ProfileId::V8_5_1` / `ProfileId::V8_5_4` write revision-4 tuples
+///   (`{4,<kind>,<payload>,<kind>}`).
+pub fn format_native_color_for_profile(
+    profile: ProfileId,
     value: Option<&str>,
     style_item_uuid: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    let Some(value) = value else {
-        return Some("{3,4,{0}}".to_string());
+    let format_record = |kind: u8, payload: String| match profile {
+        ProfileId::V8_3_27 => format!("{{3,{kind},{payload}}}"),
+        ProfileId::V8_5_1 | ProfileId::V8_5_4 => format!("{{4,{kind},{payload},{kind}}}"),
     };
-    // `auto`, the platform's automatic colour: `{3,4,{-1}}` on every button
-    // of both corpora that spells it.
+    let Some(value) = value else {
+        return Some(format_record(4, "{0}".to_string()));
+    };
     if value == "auto" {
-        return Some("{3,4,{-1}}".to_string());
+        return Some(format_record(4, "{-1}".to_string()));
     }
     if let Some(hex) = value.strip_prefix('#') {
         if hex.len() != 6 {
@@ -87,93 +93,41 @@ pub fn format_native_color(
         let red = u32::from_str_radix(&hex[0..2], 16).ok()?;
         let green = u32::from_str_radix(&hex[2..4], 16).ok()?;
         let blue = u32::from_str_radix(&hex[4..6], 16).ok()?;
-        return Some(format!("{{3,0,{{{}}}}}", (blue << 16) | (green << 8) | red));
+        return Some(format_record(
+            0,
+            format!("{{{}}}", (blue << 16) | (green << 8) | red),
+        ));
     }
     if let Some(name) = value.strip_prefix("web:") {
         let code = web_color::by_name(name)?;
-        return Some(format!("{{3,2,{{{code}}}}}"));
+        return Some(format_record(2, format!("{{{code}}}")));
     }
-    // `pal:<name>`, a platform 8.5 palette colour: space 4 with kind 5, the
-    // index the 2.21 spelling names (`ibcmd_1c_vocab::spellings::palette`).
     if let Some(name) = value.strip_prefix("pal:") {
         return palette::encode_native_record(name);
     }
     if let Some(name) = value.strip_prefix("win:") {
         let code = windows_color::by_name(name)?;
-        return Some(format!("{{3,1,{{{code}}}}}"));
+        return Some(format_record(1, format!("{{{code}}}")));
     }
     let name = value.strip_prefix("style:")?;
     if let Some(code) = style_item::color_by_name(name).map(|item| item.code) {
-        return Some(format!("{{3,3,{{{code}}}}}"));
+        return Some(format_record(3, format!("{{{code}}}")));
     }
-    style_item_uuid(name).map(|uuid| format!("{{3,3,{{0,{uuid}}}}}"))
+    style_item_uuid(name).map(|uuid| format_record(3, format!("{{0,{uuid}}}")))
+}
+
+/// Formats a 1C colour literal in the 8.3.27 revision-3 layout.
+pub fn format_native_color(
+    value: Option<&str>,
+    style_item_uuid: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    format_native_color_for_profile(ProfileId::V8_3_27, value, style_item_uuid)
 }
 
 /// A `<Shortcut>` as a body stores it: `{0,<virtual-key code>,<modifiers>}`,
-/// Shift 4, Ctrl 8 and Alt 16 summed. The inverse of the reader's table,
-/// measured on 2 451 ERP УХ and 148 BSP command records and 112 item records:
-/// letters and digits are their upper-case ASCII, `F1`..`F12` 112..123,
-/// `Num 0`..`Num 9` 96..105, `Num *` 106, `Num +` 107, `Num -` 109, `Num .`
-/// 110, `Num /` 111, `BackSpace` 8, `Enter` 13, `Esc` 27. Public coverage
-/// form command records additionally measure `Space` 32. Any other key is refused.
+/// delegated to the shared bidirectional table in `ibcmd_format_schema::form`.
 pub fn format_native_shortcut(text: &str) -> Option<String> {
-    let text = text.trim();
-    // `Num +` ends in the separator itself, so it is split off first.
-    let (modifiers, key) = if let Some(prefix) = text.strip_suffix("Num +") {
-        (prefix.strip_suffix('+').unwrap_or(prefix), "Num +")
-    } else {
-        match text.rsplit_once('+') {
-            Some((prefix, key)) => (prefix, key),
-            None => ("", text),
-        }
-    };
-    let code: u32 = match key {
-        "BackSpace" => 8,
-        "Enter" => 13,
-        "Esc" => 27,
-        "Space" => 32,
-        "Num *" => 106,
-        "Num +" => 107,
-        "Num -" => 109,
-        "Num ." => 110,
-        "Num /" => 111,
-        _ => {
-            if let Some(digit) = key.strip_prefix("Num ") {
-                let digit: u32 = digit.parse().ok()?;
-                if digit > 9 {
-                    return None;
-                }
-                96 + digit
-            } else if let Some(number) = key.strip_prefix('F').filter(|rest| !rest.is_empty()) {
-                let number: u32 = number.parse().ok()?;
-                if !(1..=12).contains(&number) {
-                    return None;
-                }
-                111 + number
-            } else {
-                let mut chars = key.chars();
-                let single = chars.next()?;
-                if chars.next().is_some()
-                    || !(single.is_ascii_uppercase() || single.is_ascii_digit())
-                {
-                    return None;
-                }
-                u32::from(single)
-            }
-        }
-    };
-    let mut mask = 0u32;
-    if !modifiers.is_empty() {
-        for modifier in modifiers.split('+') {
-            mask |= match modifier {
-                "Shift" => 4,
-                "Ctrl" => 8,
-                "Alt" => 16,
-                _ => return None,
-            };
-        }
-    }
-    Some(format!("{{0,{code},{mask}}}"))
+    ibcmd_format_schema::form::format_shortcut_value(text)
 }
 
 /// One `<Event>` of an item, as the source names it.
@@ -1392,26 +1346,26 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
 /// Only the first two are written. The third is refused rather than guessed:
 /// 33 records of that corpus carry it, which is not enough to say what the
 /// mask counts.
-pub fn format_native_font(
+/// Formats a managed-form `<Font>` element for the target platform profile:
+/// `ProfileId::V8_3_27` emits revision `7`, while `ProfileId::V8_5_1` /
+/// `ProfileId::V8_5_4` emit revision `8`.
+pub fn format_native_font_for_profile(
+    profile: ProfileId,
     attributes: &BTreeMap<String, String>,
     style_item_uuid: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    // `{7,<kind>,<mask>[,<ref slot>],<values…>,1,<scale>}`.
-    //
-    // The mask carries one bit per optional attribute and the values follow in
-    // an order that is not the one the XML spells them in. Built from the
-    // source attributes alone this reproduces 8 660 of the 8 665 font elements
-    // of both corpora byte for byte; the five it does not are `Absolute`,
-    // which is a different shape and refuses below. An element that is absent
-    // altogether is `{7,3,0,1,100}` in 1 269 821 of 1 269 821 item slots.
+    let revision = match profile {
+        ProfileId::V8_3_27 => 7u8,
+        ProfileId::V8_5_1 | ProfileId::V8_5_4 => 8u8,
+    };
     if attributes.is_empty() {
-        return Some("{7,3,0,1,100}".to_string());
+        return Some(format!("{{{revision},3,0,1,100}}"));
     }
     let kind = match attributes.get("kind").map(String::as_str) {
         Some("WindowsFont") => "1",
         Some("StyleItem") => "2",
         Some("AutoFont") => "3",
-        Some("Absolute") => return format_native_absolute_font(attributes),
+        Some("Absolute") => return format_native_absolute_font(revision, attributes),
         _ => return None,
     };
     let reference = attributes.get("ref").map(String::as_str);
@@ -1419,8 +1373,6 @@ pub fn format_native_font(
         ("3", None) => None,
         ("1", Some("sys:DefaultGUIFont")) => Some("{0}".to_string()),
         ("1", Some("sys:ANSIFixedFont")) => Some("{2}".to_string()),
-        // The reader writes the bare `{0}`, which names no style item, as
-        // `ref="0"`.
         ("2", Some(reference)) if reference.parse::<i32>().ok() == Some(0) => {
             Some("{0}".to_string())
         }
@@ -1436,9 +1388,6 @@ pub fn format_native_font(
 
     let mut mask = 0u32;
     let mut values = Vec::new();
-    // `height` is tenths of a point, `bold` is 700 or 400, the three flags are
-    // 1 or 0, and `faceName` is quoted. `scale` sets its bit but rides in the
-    // tail rather than the value list.
     if let Some(height) = attributes.get("height") {
         mask |= 1 << 1;
         values.push((1u32, (height.trim().parse::<i64>().ok()? * 10).to_string()));
@@ -1472,7 +1421,6 @@ pub fn format_native_font(
         }
         None => "100".to_string(),
     };
-    // Every other key would be a spelling this rule has not measured.
     if attributes.keys().any(|key| {
         !matches!(
             key.as_str(),
@@ -1491,7 +1439,7 @@ pub fn format_native_font(
     }
     values.sort_by_key(|(order, _)| *order);
 
-    let mut out = format!("{{7,{kind},{mask}");
+    let mut out = format!("{{{revision},{kind},{mask}");
     if let Some(slot) = slot {
         out.push(',');
         out.push_str(&slot);
@@ -1502,6 +1450,14 @@ pub fn format_native_font(
     }
     out.push_str(&format!(",1,{scale}}}"));
     Some(out)
+}
+
+/// Formats a managed-form `<Font>` element in the 8.3.27 revision-7 layout.
+pub fn format_native_font(
+    attributes: &BTreeMap<String, String>,
+    style_item_uuid: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    format_native_font_for_profile(ProfileId::V8_3_27, attributes, style_item_uuid)
 }
 
 /// A `kind="Absolute"` font, which is a fixed nineteen-member LOGFONT rather
@@ -1522,7 +1478,10 @@ pub fn format_native_font(
 /// one is unmeasured and refuses -- and the reader would make it worse than a
 /// byte difference, because kind 0 emits all seven unconditionally and the
 /// round trip would add the missing one to the source.
-fn format_native_absolute_font(attributes: &BTreeMap<String, String>) -> Option<String> {
+fn format_native_absolute_font(
+    revision: u8,
+    attributes: &BTreeMap<String, String>,
+) -> Option<String> {
     let value = |name: &str| attributes.get(name).map(String::as_str);
     let flag = |name: &str| native_font_flag(value(name)?).map(u8::from);
     let height = value("height")?.trim().parse::<i64>().ok()? * 10;
@@ -1542,7 +1501,7 @@ fn format_native_absolute_font(attributes: &BTreeMap<String, String>) -> Option<
         return None;
     }
     Some(format!(
-        "{{7,0,575,{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
+        "{{{revision},0,575,{height},0,0,0,{weight},{italic},{underline},{strikeout},0,0,0,0,0,{},1,{scale}}}",
         quoted(face_name)
     ))
 }
@@ -10209,6 +10168,33 @@ mod tests {
         for text in ["Spacebar", "Unknown+Space", "F13", "Num 10"] {
             assert_eq!(format_native_shortcut(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn color_and_font_formatters_switch_wire_revision_by_profile() {
+        assert_eq!(
+            format_native_color_for_profile(ProfileId::V8_3_27, None, |_| None).as_deref(),
+            Some("{3,4,{0}}")
+        );
+        assert_eq!(
+            format_native_color_for_profile(ProfileId::V8_5_1, None, |_| None).as_deref(),
+            Some("{4,4,{0},4}")
+        );
+        assert_eq!(
+            format_native_color_for_profile(ProfileId::V8_5_1, Some("#112233"), |_| None)
+                .as_deref(),
+            Some("{4,0,{3351057},0}")
+        );
+        assert_eq!(
+            format_native_font_for_profile(ProfileId::V8_3_27, &BTreeMap::new(), |_| None)
+                .as_deref(),
+            Some("{7,3,0,1,100}")
+        );
+        assert_eq!(
+            format_native_font_for_profile(ProfileId::V8_5_1, &BTreeMap::new(), |_| None)
+                .as_deref(),
+            Some("{8,3,0,1,100}")
+        );
     }
 
     #[test]
