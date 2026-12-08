@@ -289,8 +289,8 @@ fn edt_context_does_not_treat_distinct_segment_boundaries_as_duplicates() {
     write(
         root,
         "src/CommonModules/OrderLabels/Module_ro.lstr",
-        r"Method.Heading.NStr.A\.B.Lines=First
-Method.Heading.NStr.A.B.Lines=Second
+        r"Method.Heading.NStr.A\.B.Lines=
+Method.Heading.NStr.a.B.Lines=Second
 ",
     );
     let projects = [DictionaryProject::read(root, "Main").unwrap()];

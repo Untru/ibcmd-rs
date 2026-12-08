@@ -347,20 +347,32 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
                     continue;
                 };
                 if native_context
-                    && matches.len() > 1
-                    && let Some(&last) = matches.last()
-                    && matches.iter().all(|&index| {
-                        project.entries[index].file == project.entries[last].file
-                            && project.key_separators[index] == project.key_separators[last]
-                    })
+                    && let Some((&last, previous)) = matches.split_last()
+                    && !previous.is_empty()
                 {
-                    // EDT loads each segmented context key in file order.
-                    let entry = &project.entries[last];
-                    if !entry.value.is_empty() {
-                        return Outcome::Translated(entry);
+                    if previous
+                        .iter()
+                        .any(|&index| project.key_separators[index] != project.key_separators[last])
+                    {
+                        return Outcome::Conflict(
+                            matches
+                                .iter()
+                                .map(|&index| &project.entries[index])
+                                .collect(),
+                        );
                     }
-                    empty.push(entry);
-                    continue;
+                    if previous
+                        .iter()
+                        .all(|&index| project.entries[index].file == project.entries[last].file)
+                    {
+                        // EDT loads each segmented context key in file order.
+                        let entry = &project.entries[last];
+                        if !entry.value.is_empty() {
+                            return Outcome::Translated(entry);
+                        }
+                        empty.push(entry);
+                        continue;
+                    }
                 }
                 let mut entries = matches.iter().map(|&index| &project.entries[index]);
                 let Some(first) = entries.find(|entry| !entry.value.is_empty()) else {
