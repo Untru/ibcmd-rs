@@ -12,6 +12,18 @@ use ibcmd_config_apply::{
     snapshot::{ActiveConfiguration, StoredTimestamp, file},
 };
 use ibcmd_filedb::{Cell, ConfigRow, FileDb, Timestamp, open_for_write};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    names::DbNames,
+    service_cache::{CACHE_C77BC206, protocol, rows},
+};
+use ibcmd_restructure_engine::{
+    restructure::caches::{
+        help_props::HelpProps, names_tables::NamesTables, type_index::TypeIndex,
+        xdto_types::XdtoModel,
+    },
+    si,
+};
 use sha2::{Digest, Sha256};
 
 struct Scratch(PathBuf);
@@ -59,12 +71,19 @@ fn check_first_empty_exchange_node(
     .join("one-empty");
     let staged = fixture_root.join("staged.1CD");
     let applied = fixture_root.join("applied.1CD");
-    let bytes = fs::read(staged).unwrap();
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_stage);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(staged).unwrap())),
+        expected_stage
+    );
     assert_eq!(
         format!("{:x}", Sha256::digest(fs::read(&applied).unwrap())),
         expected_applied
     );
+    let input = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_EMPTY_EXCHANGE_INPUT")
+            .expect("provide the freshly staged own ExchangePlan/Language projection"),
+    );
+    let bytes = fs::read(input).unwrap();
     let scratch = scratch();
     let database = scratch.0.join("1Cv8.1CD");
     fs::write(&database, &bytes).unwrap();
@@ -73,6 +92,10 @@ fn check_first_empty_exchange_node(
     assert!(baseline.config_rows("CONFIG").unwrap().is_empty());
     assert!(!baseline.config_rows("CONFIGSAVE").unwrap().is_empty());
     assert!(baseline.table("_Node53").is_none());
+    let baseline_tables = baseline
+        .tables()
+        .map(|table| table.name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
     drop(baseline);
 
     let report = apply_with_structural_build(&scratch.0, Some(profile), None, Some(build))
@@ -89,6 +112,17 @@ fn check_first_empty_exchange_node(
     let node = "_Node53";
     let native_table = expected.table(node).unwrap();
     let actual_table = actual.table(node).unwrap();
+    let actual_tables = actual
+        .tables()
+        .map(|table| table.name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        actual_tables
+            .difference(&baseline_tables)
+            .collect::<Vec<_>>(),
+        vec![&actual_table.name]
+    );
+    assert!(baseline_tables.is_subset(&actual_tables));
     assert_eq!(actual_table.fields, native_table.fields);
     assert_eq!(actual_table.indexes, native_table.indexes);
     let expected_rows = expected.rows(node).unwrap();
@@ -116,6 +150,7 @@ fn check_first_empty_exchange_node(
         "current node requires the publication clock"
     );
     assert_eq!(actual.verify_table_indexes(node).unwrap(), 4);
+    check_exchange_services(&mut actual, &mut expected);
     assert!(!actual.config_rows("CONFIG").unwrap().is_empty());
     assert!(actual.config_rows("CONFIGSAVE").unwrap().is_empty());
     drop(actual);
@@ -126,6 +161,115 @@ fn check_first_empty_exchange_node(
     assert!(repeated.nothing_to_apply);
     assert_eq!(fs::read(database).unwrap(), before_repeat);
     assert_eq!(fs::read(backup).unwrap(), bytes);
+}
+
+fn check_exchange_services(actual: &mut FileDb, oracle: &mut FileDb) {
+    const OWNER: &str = "669b0d42-64bf-5bb6-ae8c-98636030efc1";
+    let read = |database: &mut FileDb| {
+        database
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.file_name.to_lowercase(), row))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let actual = read(actual);
+    let oracle = read(oracle);
+    for service in [
+        rows::TYPE_INDEX,
+        rows::NAMES_TABLES,
+        rows::HELP_PROPS,
+        rows::XDTO,
+        rows::REGISTRY,
+        CACHE_C77BC206,
+        protocol::DB_NAMES,
+    ] {
+        let key = service.to_lowercase();
+        assert_eq!(actual[&key].part_no, 0);
+        assert_eq!(oracle[&key].part_no, 0);
+        let observed = inflate_complete_row(&actual[&key].binary).unwrap();
+        let native = inflate_complete_row(&oracle[&key].binary).unwrap();
+        match service {
+            rows::TYPE_INDEX => {
+                let find = |content: &[u8]| {
+                    TypeIndex::parse(content)
+                        .unwrap()
+                        .sections
+                        .into_iter()
+                        .flat_map(|section| section.entries)
+                        .find(|entry| entry.object == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::NAMES_TABLES => {
+                let find = |content: &[u8]| {
+                    NamesTables::parse(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.object == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::HELP_PROPS => {
+                let find = |content: &[u8]| {
+                    HelpProps::parse(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.key == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed).props, find(&native).props);
+            }
+            rows::REGISTRY => {
+                let find = |content: &[u8]| {
+                    let registry = si::parse(content).unwrap();
+                    let record = registry
+                        .records
+                        .iter()
+                        .find(|record| record.uuid == OWNER)
+                        .unwrap();
+                    (
+                        record.parent.clone(),
+                        record.name.clone(),
+                        registry.classes[record.kind].clone(),
+                    )
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            protocol::DB_NAMES => {
+                let find = |content: &[u8]| {
+                    DbNames::parse_strict(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.uuid == OWNER && entry.kind == "Node")
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::XDTO => {
+                let find = |content: &[u8]| {
+                    let xml = XdtoModel::parse(content).unwrap().xml;
+                    let reference = xml
+                        .lines()
+                        .find(|line| line.contains("ExchangePlanRef.CovTemplate"))
+                        .unwrap();
+                    let (_, tail) = xml
+                        .split_once("<objectType name=\"ExchangePlanObject.CovTemplate\">")
+                        .unwrap();
+                    let (body, _) = tail.split_once("</objectType>").unwrap();
+                    (reference.to_owned(), body.to_owned())
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            CACHE_C77BC206 => assert_eq!(observed, native),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]

@@ -1,0 +1,169 @@
+//! First File publication of a single empty ordinary exchange plan.
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    brace::{Brace, parse_row_strict},
+    export::{ExportContext, decode_object, object_names},
+    xml_names::is_ncname,
+};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    descriptor::validate_complete_member_collections,
+    initial::{
+        InitialDateTime, InitialRelation, InitialTableRows, InitialValue, reference_storage_bytes,
+    },
+    schema::{TableView, empty_exchange_node_entry, physical_tables},
+    service_cache::TYPE_SET_ORDER,
+};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::restructure::caches::{
+    facts::ObjectFacts,
+    members::Members,
+    plan::reference_type_slots,
+    slots::{RecordMap, owner_record},
+};
+
+pub(super) const KIND: &str = "ExchangePlan";
+pub(super) const TABLE_KIND: &str = "Node";
+pub(super) const CONTENT_SUFFIX: &str = "1";
+
+pub(super) struct ExchangePlan {
+    pub facts: ObjectFacts,
+    pub members: Members,
+    this_node: Uuid,
+}
+
+pub(super) fn validate_wire(tree: &Brace) -> Result<Uuid> {
+    validate_complete_member_collections(KIND, tree)?;
+    let (record, tag) = owner_record(tree)?;
+    let map = RecordMap::new(KIND, tag)?;
+    ensure!(
+        map.slot(record, "BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
+        "unmeasured ExchangePlan BasedOn service consequences"
+    );
+    let this_node = map
+        .slot(record, "ThisNode")?
+        .as_atom()
+        .context("missing ExchangePlan ThisNode")?;
+    let this_node = super::wire_uuid(this_node)?;
+    ensure!(
+        TYPE_SET_ORDER
+            .iter()
+            .all(|reserved| !reserved.eq_ignore_ascii_case(&this_node.to_string())),
+        "reserved ExchangePlan ThisNode identity"
+    );
+    Ok(this_node)
+}
+
+pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePlan> {
+    let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+    let this_node = validate_wire(&tree)?;
+    decode_object(KIND, &tree, context)?;
+    let facts = ObjectFacts::parse(KIND, &tree)?;
+    let members = Members::parse(KIND, &tree)?;
+    ensure!(
+        members.attributes.is_empty() && members.sections.is_empty() && members.others.is_empty(),
+        "initial empty File ExchangePlan cannot have owned metadata"
+    );
+    ensure!(
+        facts.number("DistributedInfoBase")? == 0
+            && facts.number("DataHistory")? == 0
+            && facts.number("IncludeConfigurationExtensions")? == 0,
+        "unmeasured distributed, history or extension ExchangePlan effects"
+    );
+    ensure!(
+        facts.number("CodeLength")? == 9
+            && facts.number("DescriptionLength")? == 25
+            && facts.number("CodeAllowedLength")? == 1,
+        "unmeasured empty File ExchangePlan field shape"
+    );
+    let slots = reference_type_slots(&facts)?;
+    let names = object_names(KIND, &tree)?;
+    ensure!(
+        slots.len() == 5
+            && slots.iter().map(|slot| slot.index).eq(0..5)
+            && names.types.len() == slots.len()
+            && names.types.iter().zip(&slots).all(|(name, slot)| {
+                is_ncname(&name.name)
+                    && name.type_id == slot.type_id
+                    && name.value_id == slot.value_id
+            }),
+        "ExchangePlan generated types differ from measured descriptor"
+    );
+    for slot in slots {
+        ensure!(
+            TYPE_SET_ORDER.iter().all(|reserved| {
+                !reserved.eq_ignore_ascii_case(&slot.type_id)
+                    && !reserved.eq_ignore_ascii_case(&slot.value_id)
+            }),
+            "reserved ExchangePlan generated type identity"
+        );
+    }
+    Ok(ExchangePlan {
+        facts,
+        members,
+        this_node,
+    })
+}
+
+pub(super) fn validate_content(blob: &[u8]) -> Result<()> {
+    let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+    let fields = tree
+        .as_list()
+        .context("ExchangePlan content is not a list")?;
+    let atoms = fields.iter().map(Brace::as_atom);
+    ensure!(
+        atoms.clone().eq([Some("1"), Some("0")]) || atoms.eq([Some("2"), Some("0"), Some("0")]),
+        "initial empty File ExchangePlan cannot have registered objects or extension content"
+    );
+    Ok(())
+}
+
+impl ExchangePlan {
+    pub(super) fn initial_node(
+        &self,
+        number: u64,
+        publication: Uuid,
+        clock: InitialDateTime,
+    ) -> Result<InitialRelation> {
+        ensure!(
+            !publication.is_nil(),
+            "ExchangePlan needs a fresh publication identity"
+        );
+        let mut hash = Sha256::new();
+        hash.update(b"ibcmd-rs/initial-exchange-current-node/v1");
+        hash.update(publication.as_bytes());
+        hash.update(self.this_node.as_bytes());
+        let bytes = hash.finalize()[..16].try_into().expect("SHA-256 prefix");
+        let generated = uuid::Builder::from_random_bytes(bytes).into_uuid();
+        ensure!(
+            generated != self.this_node,
+            "ExchangePlan node reference aliases ThisNode"
+        );
+        let schema_entry = empty_exchange_node_entry(number)?;
+        let tables = physical_tables(&TableView::new(&schema_entry)?)?;
+        let [table] = tables.as_slice() else {
+            anyhow::bail!("empty ExchangePlan did not yield one physical node");
+        };
+        let records = InitialTableRows::new(
+            table,
+            vec![vec![
+                InitialValue::reference(generated.as_bytes()),
+                InitialValue::FileRowVersion,
+                InitialValue::Boolean(false),
+                InitialValue::EmptyString,
+                InitialValue::EmptyString,
+                InitialValue::ZeroDecimal,
+                InitialValue::ZeroDecimal,
+                InitialValue::Binary16(reference_storage_bytes(self.this_node.as_bytes())),
+                InitialValue::LogicalDateTime(clock),
+            ]],
+        )?;
+        Ok(InitialRelation {
+            schema_entry,
+            records,
+        })
+    }
+}

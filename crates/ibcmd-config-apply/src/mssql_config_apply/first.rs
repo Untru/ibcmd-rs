@@ -387,6 +387,7 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
         InitialValue::Reference(bytes)
         | InitialValue::Binary16(bytes)
         | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::FileRowVersion => anyhow::bail!("File rowversion in SQL Server seed"),
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
         InitialValue::ZeroDecimal => sql.push('0'),
         InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),

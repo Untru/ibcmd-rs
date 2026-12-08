@@ -119,6 +119,24 @@ pub fn plan_first(
     plan_first_with(source, options, now, bootstrap::plan)
 }
 
+pub(crate) fn plan_first_file(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+    build: Option<ExistingStructuralBuild>,
+) -> Result<PublicationPlan> {
+    if !build.is_some_and(|build| build.profile() == options.profile) {
+        return plan_first(source, options, now);
+    }
+    let StoredTimestamp::File(bytes) = now else {
+        anyhow::bail!("exact File first publication requires the File clock");
+    };
+    let clock = ibcmd_restructure::initial::InitialDateTime::from_bcd(*bytes)?;
+    plan_first_with(source, options, now, |input, options| {
+        bootstrap::plan_file_exchange(input, options, clock)
+    })
+}
+
 pub(crate) fn plan_first_postgres_recovery(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -131,7 +149,7 @@ fn plan_first_with(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
     now: &StoredTimestamp,
-    bootstrap: fn(&BootstrapInput, &BootstrapOptions) -> Result<BootstrapPlan>,
+    bootstrap: impl FnOnce(&BootstrapInput, &BootstrapOptions) -> Result<BootstrapPlan>,
 ) -> Result<PublicationPlan> {
     let state = source.validate()?;
     ensure!(
