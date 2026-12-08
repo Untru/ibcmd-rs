@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::restructure::caches::{
     facts::ObjectFacts,
-    members::Members,
     plan::reference_type_slots,
     slots::{RecordMap, owner_record},
 };
@@ -31,7 +30,6 @@ pub(super) const CONTENT_SUFFIX: &str = "1";
 
 pub(super) struct ExchangePlan {
     pub facts: ObjectFacts,
-    pub members: Members,
     this_node: Uuid,
 }
 
@@ -64,7 +62,6 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
     let this_node = validate_wire(&tree)?;
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
-    let members = Members::parse(KIND, &tree)?;
     ensure!(
         facts.number("DistributedInfoBase")? == 0
             && facts.number("DataHistory")? == 0
@@ -99,11 +96,7 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
             "reserved ExchangePlan generated type identity"
         );
     }
-    Ok(ExchangePlan {
-        facts,
-        members,
-        this_node,
-    })
+    Ok(ExchangePlan { facts, this_node })
 }
 
 pub(super) fn validate_content(blob: &[u8]) -> Result<()> {

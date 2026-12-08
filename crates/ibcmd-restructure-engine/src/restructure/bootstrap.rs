@@ -746,12 +746,11 @@ fn plan_with(
                         exchange.facts.uuid == object,
                         "ExchangePlan identity differs from staged row"
                     );
-                    records.extend(
-                        crate::restructure::caches::registry::initial_object_records(
+                    records.push(
+                        crate::restructure::caches::registry::initial_empty_object_record(
                             &mut classes,
                             &kind,
                             &exchange.facts,
-                            &exchange.members,
                             &uuid,
                         )?,
                     );
