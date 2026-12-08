@@ -46,7 +46,7 @@ fn predefined_role(name: &str) -> bool {
 /// The measured File core has tables outside the DBMS-facing DBSchema.
 /// Require those exact names plus every relation declared by the held schema,
 /// not just the columns whose numbers resemble the proposed allocation.
-fn require_relation_inventory(session: &WriteSession, schema: &DbSchema) -> Result<()> {
+pub(super) fn require_relation_inventory(session: &WriteSession, schema: &DbSchema) -> Result<()> {
     let declared = super::repair::physical_names(schema)?;
     let core = super::repair::measured_core_catalog()?
         .into_iter()
