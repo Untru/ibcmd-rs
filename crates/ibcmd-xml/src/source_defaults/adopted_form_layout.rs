@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use super::adopted_form_commands::{Control, controls, form, rewrite, snapshot};
 use super::adopted_form_data_paths::field;
-use super::{attr, elements, scalar};
+use super::{attr, elements, namespace, scalar};
 use crate::{
     AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter, source_elements_equal,
 };
@@ -75,13 +75,6 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             layouts.insert(base as *const XmlElement, (main, properties));
         }
     }
-    let saved_items: Vec<_> = saved_controls
-        .iter()
-        .flat_map(|control| {
-            std::iter::once(control.node).chain(field(control.node, "ExtendedTooltip").flatten())
-        })
-        .filter_map(|node| Some((node, attr(node, "id")?.parse::<i64>().ok()?)))
-        .collect();
     for saved in &saved_controls {
         let Some(active) = unique_counterpart(&own_controls, saved) else {
             continue;
@@ -168,7 +161,9 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             }
         }
     }
-    reject_conflicting_identity_moves(&saved_items, &mut identity_moves);
+    if !identity_moves.is_empty() {
+        reject_conflicting_identity_moves(&saved_visual_identities(base), &mut identity_moves);
+    }
     if layouts.is_empty() && identity_moves.is_empty() && group_types.is_empty() {
         return None;
     }
@@ -256,6 +251,54 @@ struct IdentityMove<'a> {
     id: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualService {
+    ContextMenu,
+    ExtendedTooltip,
+}
+
+struct VisualIdentity<'a> {
+    node: &'a XmlElement,
+    id: i64,
+    service: Option<VisualService>,
+}
+
+fn saved_visual_identities(base: &XmlElement) -> Vec<VisualIdentity<'_>> {
+    // The visual tree also contains table/PDF additions and their services,
+    // which the normal control matcher does not visit. Count any occupied
+    // slot in those visual branches. Root Attributes and Commands use their
+    // own ID spaces and never enter this walk.
+    let mut pending: Vec<_> = elements(base)
+        .filter(|node| {
+            matches!(
+                node.name().local(),
+                "ChildItems"
+                    | "AutoCommandBar"
+                    | "ContextMenu"
+                    | "ExtendedTooltip"
+                    | "SearchStringAddition"
+                    | "ViewStatusAddition"
+                    | "SearchControlAddition"
+            )
+        })
+        .map(|node| (node, true))
+        .collect();
+    let mut identities = Vec::new();
+    while let Some((node, native_parent)) = pending.pop() {
+        let native = native_parent && node.name().prefix().is_none() && namespace(node).is_none();
+        if let Some(id) = attr(node, "id").and_then(|value| value.parse::<i64>().ok()) {
+            let service = match (native, node.name().raw()) {
+                (true, "ContextMenu") => Some(VisualService::ContextMenu),
+                (true, "ExtendedTooltip") => Some(VisualService::ExtendedTooltip),
+                _ => None,
+            };
+            identities.push(VisualIdentity { node, id, service });
+        }
+        pending.extend(elements(node).map(|child| (child, native)));
+    }
+    identities
+}
+
 fn refreshed_identity<'a>(
     saved: &XmlElement,
     active: &'a XmlElement,
@@ -285,17 +328,17 @@ fn refreshed_identity<'a>(
 }
 
 fn reject_conflicting_identity_moves(
-    saved: &[(&XmlElement, i64)],
+    saved: &[VisualIdentity<'_>],
     moves: &mut BTreeMap<*const XmlElement, IdentityMove<'_>>,
 ) {
     // Evaluate the final occupancy together. If a move fails, its old slot
     // stays occupied and may block other moves that relied on it being vacated.
     while !moves.is_empty() {
         let mut occupancy = BTreeMap::<_, Vec<_>>::new();
-        for &(node, id) in saved {
-            let key = std::ptr::from_ref(node);
-            let final_id = moves.get(&key).map_or(id, |change| change.id);
-            occupancy.entry(final_id).or_default().push(node);
+        for identity in saved {
+            let key = std::ptr::from_ref(identity.node);
+            let final_id = moves.get(&key).map_or(identity.id, |change| change.id);
+            occupancy.entry(final_id).or_default().push(identity);
         }
         let before = moves.len();
         moves.retain(|node, change| {
@@ -303,12 +346,19 @@ fn reject_conflicting_identity_moves(
                 return false;
             };
             match occupants.as_slice() {
-                [only] => std::ptr::from_ref(*only) == *node,
+                [only] => std::ptr::from_ref(only.node) == *node,
                 [left, right] => {
-                    (std::ptr::from_ref(*left) == *node || std::ptr::from_ref(*right) == *node)
+                    (std::ptr::from_ref(left.node) == *node
+                        || std::ptr::from_ref(right.node) == *node)
                         && matches!(
-                            (left.name().raw(), right.name().raw()),
-                            ("ContextMenu", "ExtendedTooltip") | ("ExtendedTooltip", "ContextMenu")
+                            (left.service, right.service),
+                            (
+                                Some(VisualService::ContextMenu),
+                                Some(VisualService::ExtendedTooltip)
+                            ) | (
+                                Some(VisualService::ExtendedTooltip),
+                                Some(VisualService::ContextMenu)
+                            )
                         )
                 }
                 _ => false,
@@ -543,6 +593,54 @@ mod tests {
             assert!(crate::equal_ignoring_source_formatting(
                 &projected,
                 form(layout(native)).as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn saved_additions_and_nested_services_keep_their_visual_ids() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let layout = |first, second, free, host, addition: &str| {
+            format!(
+                "<ChildItems><InputField name='A' id='{first}'/><InputField name='B' id='{second}'/><InputField name='Free' id='{free}'/><{host} name='Results' id='30'>{addition}</{host}></ChildItems><Attributes><Attribute name='Value' id='32'/></Attributes><Commands><Command name='Run' id='32'/></Commands>"
+            )
+        };
+        for (host, old, current) in [
+            (
+                "Table",
+                "<SearchStringAddition name='Search' id='12'/>",
+                "<SearchStringAddition name='Search' id='10'/>",
+            ),
+            (
+                "Table",
+                "<SearchControlAddition name='Search' id='10'><ContextMenu name='Menu' id='12'/></SearchControlAddition>",
+                "<SearchControlAddition name='Search' id='10'><ContextMenu name='Menu' id='13'/></SearchControlAddition>",
+            ),
+            (
+                "PDFDocumentField",
+                "<ViewStatusAddition name='Status' id='10'><ExtendedTooltip name='Tip' id='12'/></ViewStatusAddition>",
+                "<ViewStatusAddition name='Status' id='10'><ExtendedTooltip name='Tip' id='13'/></ViewStatusAddition>",
+            ),
+            (
+                "Table",
+                "<ViewStatusAddition name='Status' id='10'><ChildItems><Button name='More' id='12'/></ChildItems></ViewStatusAddition>",
+                "<ViewStatusAddition name='Status' id='10'><ChildItems><Button name='More' id='13'/></ChildItems></ViewStatusAddition>",
+            ),
+        ] {
+            let active = layout(12, 11, 32, host, current);
+            let snapshot = layout(11, 9, 31, host, old);
+            let form = |snapshot: &str| {
+                wrap(&format!(
+                    "{active}<BaseForm version='2.20'>{snapshot}</BaseForm>"
+                ))
+            };
+            let projected = project(form(&snapshot).as_bytes(), wrap(&active).as_bytes()).unwrap();
+            let expected = form(&layout(11, 9, 32, host, old));
+            assert!(crate::equal_ignoring_source_formatting(
+                &projected,
+                expected.as_bytes()
             ));
         }
     }
