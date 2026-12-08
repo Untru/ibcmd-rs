@@ -546,6 +546,20 @@ fn checked_inputs(
     })
 }
 
+/// Run the shared semantic checker on the bytes captured by the backend.
+pub(crate) fn compare_held_descriptors(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<ibcmd_apply_check::apply_check::Verdict> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    provider.validate_template_versions(&inputs)?;
+    Ok(verdict)
+}
+
 pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<bool> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;

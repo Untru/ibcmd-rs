@@ -14,6 +14,7 @@ ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
 ibcmd-core = { path = "../ibcmd-core" }
 ibcmd-form-native = { path = "../ibcmd-form-native" }
 ibcmd-form-schema = { path = "../ibcmd-form-schema" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 # The MOXCEL reader, for a spreadsheet document a form attribute holds.
 ibcmd-moxel = { path = "../ibcmd-moxel" }
 ibcmd-schema = { path = "../ibcmd-schema" }

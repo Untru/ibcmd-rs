@@ -6340,7 +6340,8 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .context("a compiled spreadsheet template is not UTF-8 text")?;
     let mut converted = plain[..text_start + 3].to_vec();
     let text = crate::mssql_dump::up_convert_primitives_8_5_1_in_place(text);
-    let text = crate::mssql_dump::up_convert_chart_records_8_5_1(&text)?;
+    let text =
+        crate::mssql_dump::up_convert_chart_records_8_5_1(&text).map_err(anyhow::Error::msg)?;
     converted.extend_from_slice(text.as_bytes());
     crate::module_blob::deflate_raw(&converted)
 }

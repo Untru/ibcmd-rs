@@ -69,74 +69,31 @@ pub fn parse_common_command_shortcut_value_with_style(
     }
     let key_code = fields.get(1)?.trim().parse::<u16>().ok()?;
     let modifier_code = fields.get(2)?.trim().parse::<u16>().ok()?;
-    const SHIFT: u16 = 4;
-    const CTRL: u16 = 8;
-    const ALT: u16 = 16;
-    if key_code == 0 || modifier_code & !(SHIFT | CTRL | ALT) != 0 {
+    let allowed = ibcmd_format_schema::form::SHORTCUT_MODIFIER_SHIFT
+        | ibcmd_format_schema::form::SHORTCUT_MODIFIER_CTRL
+        | ibcmd_format_schema::form::SHORTCUT_MODIFIER_ALT;
+    if key_code == 0 || modifier_code & !allowed != 0 {
         return None;
     }
-    let key = match key_code {
-        8 => "BackSpace".to_string(),
-        13 => "Enter".to_string(),
-        // Native-proven form command variants in corpus-owned-catalog-forms
-        // and corpus-form-facets store Space as {0,32,0} in both profiles.
-        32 => "Space".to_string(),
-        48..=57 => char::from_u32(u32::from(key_code))?.to_string(),
-        65..=90 => char::from_u32(u32::from(key_code))?.to_string(),
-        96..=105 => format!("Num {}", key_code - 96),
-        // 106..=111 continue the VK_NUMPAD0..VK_DIVIDE numpad run 96..=105
-        // already maps (VK_MULTIPLY=106, VK_ADD=107, VK_SEPARATOR=108,
-        // VK_SUBTRACT=109, VK_DECIMAL=110 already spelled `Num .`,
-        // VK_DIVIDE=111). Evidenced: `ssl`-demo's `DataProcessors/
-        // КонсольЗапросов/Forms/Форма` carries key_code 111 twice (modifier 8
-        // and 12), native `Cmd+Num /` and `Cmd+Shift+Num /`.
-        // VK_ADD=107 and VK_SUBTRACT=109, the two of the 106..=109 run the
-        // stand spells. ERP УХ 3.2.12.6 `Reports/ДеревоСебестоимостиПродукции/
-        // Forms/ФормаОтчета` and
-        // `Reports/СтруктураЗаказаНаПроизводствоДинамическая/Forms/ФормаОтчета`
-        // each carry `{0,107,12}` and `{0,109,12}` on their expand-all and
-        // collapse-all commands, and the platform writes `Cmd+Shift+Num +` and
-        // `Cmd+Shift+Num -` for them. VK_MULTIPLY=106 and VK_SEPARATOR=108
-        // occur nowhere in the eight trees and stay unread rather than guessed
-        // from the run.
-        //
-        // VK_MULTIPLY=106 does occur: the eight native stand trees spell
-        // `<Shortcut>Num *</Shortcut>` twice, on the `КнопкаУмножить` command
-        // of ERP УХ 3.2.12.6
-        // `DataProcessors/НастройкаСтруктурыОтчета/Forms/ФормаКонструктора`
-        // and of `Catalogs/БланкиОтчетов/Forms/ФормаМакета`, so the census
-        // that declared the code absent had not seen them. Seed `hg7-a`
-        // against 8.3.27.2214 measures the code itself: a form command written
-        // `<Shortcut>Num *</Shortcut>` stores `{0,106,0}` and its sibling
-        // written `<Shortcut>Num /</Shortcut>` stores `{0,111,0}`, the code
-        // this run already spells. VK_SEPARATOR=108 is spelled by no tree and
-        // no seed and stays unread.
-        106 => "Num *".to_string(),
-        107 => "Num +".to_string(),
-        109 => "Num -".to_string(),
-        110 => "Num .".to_string(),
-        111 => "Num /".to_string(),
-        112..=123 => format!("F{}", key_code - 111),
-        // VK_ESCAPE. The one unmapped key code any of the three probed
-        // configurations spells: Документооборот КОРП 3.0.21.3 carries it once
-        // with no modifier, on the very command the platform writes
-        // `<Shortcut>Esc</Shortcut>` for -- the only `Esc` in the eight native
-        // stand trees -- and УТ 11.5.27.75 spells no unmapped code at all.
-        27 => "Esc".to_string(),
-        _ => return None,
-    };
+    let key = ibcmd_format_schema::form::shortcut_key_name(key_code)?;
     let mut parts = Vec::with_capacity(4);
-    if modifier_code & CTRL != 0 {
+    if modifier_code & ibcmd_format_schema::form::SHORTCUT_MODIFIER_CTRL != 0 {
         parts.push(style.ctrl().to_string());
     }
-    if modifier_code & ALT != 0 {
+    if modifier_code & ibcmd_format_schema::form::SHORTCUT_MODIFIER_ALT != 0 {
         parts.push(style.alt().to_string());
     }
-    if modifier_code & SHIFT != 0 {
+    if modifier_code & ibcmd_format_schema::form::SHORTCUT_MODIFIER_SHIFT != 0 {
         parts.push("Shift".to_string());
     }
     parts.push(key);
     Some(parts.join("+"))
+}
+
+/// Formats a `<Shortcut>` XML spelling into its native `{0,<key>,<modifiers>}`
+/// braced representation (delegated to `ibcmd_format_schema::form`).
+pub fn format_common_command_shortcut_value(text: &str) -> Option<String> {
+    ibcmd_format_schema::form::format_shortcut_value(text)
 }
 
 // From `src/mssql_dump/mod.rs`.
@@ -384,6 +341,31 @@ mod shortcut_tests {
                     None
                 );
             }
+        }
+    }
+
+    #[test]
+    fn shortcut_parse_and_format_are_bijective() {
+        for (xml, raw) in [
+            ("Space", "{0,32,0}"),
+            ("Esc", "{0,27,0}"),
+            ("Ctrl+Shift+Num +", "{0,107,12}"),
+            ("Ctrl+Alt+Shift+F12", "{0,123,28}"),
+            ("Num *", "{0,106,0}"),
+            ("Ctrl+A", "{0,65,8}"),
+        ] {
+            assert_eq!(
+                format_common_command_shortcut_value(xml).as_deref(),
+                Some(raw)
+            );
+            assert_eq!(
+                parse_common_command_shortcut_value_with_style(raw, ShortcutModifierStyle::Windows)
+                    .as_deref(),
+                Some(xml)
+            );
+        }
+        for invalid in ["Spacebar", "Unknown+Space", "F13", "Num 10", "Cmd+A"] {
+            assert_eq!(format_common_command_shortcut_value(invalid), None);
         }
     }
 }

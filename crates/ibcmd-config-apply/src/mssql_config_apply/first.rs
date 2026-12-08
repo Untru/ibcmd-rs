@@ -123,7 +123,7 @@ pub(super) fn try_plan_existing_template_omission(
         return Ok(None);
     }
     let source = snapshot::mssql::read(client, &options.database)?;
-    require_staged_inventory(&source.staged, staged)?;
+    require_row_inventory(&source.staged, staged)?;
     let Some(omission) = portable::retained_template_omission(&source, profile)? else {
         return Ok(None);
     };
@@ -182,7 +182,8 @@ fn plan_portable(
     }
     let db = quote_ident(&options.database)?;
     super::require_settled_storage(client, &db)?;
-    require_staged_inventory(&source.staged, &staged)?;
+    require_row_inventory(&source.staged, &staged)
+        .context("first publication stage changed since inventory")?;
     let offsets = client.query_rows(&format!("SELECT Offset FROM {db}.dbo._YearOffset"), &[])?;
     ensure!(offsets.len() <= 1, "_YearOffset contains more than one row");
     let offset = offsets.first().map(|r| r.i64(0)).transpose()?;
@@ -335,9 +336,12 @@ fn plan_portable(
     })
 }
 
-fn require_staged_inventory(rows: &[StoredRow], prior: &[RowMeta]) -> Result<()> {
+pub(super) fn require_row_inventory<'a>(
+    rows: impl IntoIterator<Item = &'a StoredRow>,
+    prior: &[RowMeta],
+) -> Result<()> {
     let mut actual = rows
-        .iter()
+        .into_iter()
         .map(|row| -> Result<RowMeta> {
             let StoredTimestamp::SqlServer(creation) = &row.creation else {
                 anyhow::bail!("SQL Server first stage timestamp required")
@@ -362,7 +366,7 @@ fn require_staged_inventory(rows: &[StoredRow], prior: &[RowMeta]) -> Result<()>
     expected.sort_by_key(RowMeta::key);
     ensure!(
         actual == expected,
-        "first publication stage changed since inventory"
+        "configuration rows changed since the inventory was read"
     );
     Ok(())
 }

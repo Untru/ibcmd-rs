@@ -11,6 +11,8 @@ description = "Writer for the managed-form item records a native 8.3.27 form bod
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 # The platform's web/Windows colours, style items and 8.5 palette.
 ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
+# Declarative platform profile and managed-form wire constants.
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 
 [lints.rust]
 unsafe_code = "forbid"

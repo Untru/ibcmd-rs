@@ -27,6 +27,7 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+mod existing_catalog;
 mod first;
 #[cfg(test)]
 pub(crate) mod first_route_tests;
@@ -237,6 +238,12 @@ fn restructure_gate<'a>(
     options: &ConfigApplyOptions,
 ) -> Result<Box<dyn StructuralGate + 'a>> {
     let xml_version = Some(xml_version_of(options.platform_profile)?);
+    let name_allocation =
+        if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529 {
+            crate::restructure::plan::NameAllocation::Platform85_1529
+        } else {
+            crate::restructure::plan::NameAllocation::AppendOnly
+        };
     match kind {
         AllowRestructure::S1 => Ok(Box::new(gate::FirstThen::new(
             Box::new(ApplyCheckGate::new(sql, xml_version)),
@@ -244,7 +251,10 @@ fn restructure_gate<'a>(
                 crate::restructure::s1::S1Gate::new(
                     sql,
                     options.conservative_gate(),
-                    crate::restructure::plan::PlanOptions::default(),
+                    crate::restructure::plan::PlanOptions {
+                        name_allocation,
+                        ..Default::default()
+                    },
                     options.read_adoptions,
                 )
                 .xml_version(xml_version)
@@ -1046,23 +1056,50 @@ pub fn plan_with_gate(
         plan.report.timings = timings;
         return Ok(plan);
     }
-    // Keep general existing-generation admission distinct from the exact,
-    // complete own ordinary-module planner. An initial-only build without
-    // that separately declared capability still fails the generic gate.
-    if let Err(generic) = options.platform_profile.require_config_apply_supported() {
-        if options
+    let limited_catalog = if let Err(generic) =
+        options.platform_profile.require_config_apply_supported()
+    {
+        let catalog = if options
             .platform_profile
-            .require_portable_existing_module_supported()
-            .is_err()
+            .require_existing_catalog_apply_supported()
+            .is_ok()
         {
-            return Err(generic);
+            crate::apply_check::check_staged(
+                sql,
+                database,
+                Some(xml_version_of(options.platform_profile)?),
+            )
+            .ok()
+            .filter(existing_catalog::has_changed_catalog)
+        } else {
+            None
+        };
+        if catalog.is_none() {
+            if options
+                .platform_profile
+                .require_portable_existing_module_supported()
+                .is_err()
+            {
+                return Err(generic);
+            }
+            let mut plan = first::plan_existing_module(client, options, report, staged, &storage)?;
+            timings.inventory_ms = ms(started);
+            timings.total_ms = ms(total);
+            plan.report.timings = timings;
+            return Ok(plan);
         }
-        let mut plan = first::plan_existing_module(client, options, report, staged, &storage)?;
-        timings.inventory_ms = ms(started);
-        timings.total_ms = ms(total);
-        plan.report.timings = timings;
-        return Ok(plan);
-    }
+        true
+    } else {
+        false
+    };
+    let catalog_fingerprints = if limited_catalog {
+        Some((
+            read_fingerprint(client, &staged_source(database)?)?,
+            read_fingerprint(client, &replaced_source(database)?)?,
+        ))
+    } else {
+        None
+    };
     let replaced = read_row_metas(
         client,
         &format!(
@@ -1405,6 +1442,43 @@ pub fn plan_with_gate(
         }
     }
 
+    let limited_scope = catalog_fingerprints
+        .map(|_| {
+            ensure!(
+                !has_change_registrations
+                    && history.generations.is_empty()
+                    && special.is_empty()
+                    && removals.is_empty()
+                    && new.is_empty()
+                    && !judged_deleted
+                    && dropped_rows.is_empty()
+                    && scalar_i64(
+                        client,
+                        &format!(
+                            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ExtensionsInfo', N'U') IS NULL THEN 0 ELSE (SELECT COUNT_BIG(*) FROM {db}.dbo._ExtensionsInfo) END"
+                        )
+                    )? == 0,
+                "exact 1529 existing Catalog apply requires a settled generation without registrations, removals, new objects or extensions"
+            );
+            let source = crate::snapshot::mssql::read(client, database)?;
+            first::require_row_inventory(&source.staged, &staged)?;
+            let staged_names = staged
+                .iter()
+                .map(|row| row.name.to_lowercase())
+                .collect::<std::collections::BTreeSet<_>>();
+            let held = source
+                .active
+                .iter()
+                .filter(|row| staged_names.contains(&row.name.to_lowercase()));
+            first::require_row_inventory(held, &replaced)?;
+            let check = crate::portable::compare_held_descriptors(
+                &source,
+                ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85,
+            )?;
+            existing_catalog::admit(&check, &staged, &active, &consumed)
+        })
+        .transpose()?;
+
     // The structural gate.
     // The owners' descriptors that differ from the active ones by references only: to the new objects
     // and from the removed ones. The names the apply deletes itself (the removed objects' rows and the
@@ -1436,6 +1510,19 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    if let Some(scope) = limited_scope {
+        use crate::restructure::plan::NameAllocation;
+
+        ensure!(
+            match scope {
+                existing_catalog::ExistingCatalog::Comment => structure.is_none(),
+                existing_catalog::ExistingCatalog::AddOwnAttributes => structure
+                    .as_ref()
+                    .is_some_and(|phase| phase.name_allocation == NameAllocation::Platform85_1529),
+            },
+            "exact 1529 existing Catalog admission does not match the structural publication"
+        );
+    }
     // The catalogs and documents the structure phase creates (S1-F): the phase answers for the objects and
     // their rows (the analysis above knows a new form or template only), this apply moves the rows like any
     // staged row and registers the objects like a new form.
@@ -1485,8 +1572,13 @@ pub fn plan_with_gate(
 
     // Fingerprints the script asserts.
     let started = Instant::now();
-    let staged_fp = read_fingerprint(client, &staged_source(database)?)?;
-    let replaced_fp = read_fingerprint(client, &replaced_source(database)?)?;
+    let read_stage = read_fingerprint(client, &staged_source(database)?)?;
+    let read_active = read_fingerprint(client, &replaced_source(database)?)?;
+    let (staged_fp, replaced_fp) = catalog_fingerprints.unwrap_or((read_stage, read_active));
+    ensure!(
+        (read_stage, read_active) == (staged_fp, replaced_fp),
+        "exact 1529 Catalog stage or active preimage changed while planning"
+    );
     let special_config_fp = read_fingerprint(client, &special_config_source(database)?)?;
     let special_params_fp = read_fingerprint(client, &special_params_source(database)?)?;
     timings.fingerprints_ms = ms(started);
@@ -1766,6 +1858,11 @@ pub fn plan_with_gate(
         special_params: special_params_fp,
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
+        catalog_guard_sql: if limited_catalog {
+            existing_catalog::preimage_guard(&staged, &replaced)
+        } else {
+            String::new()
+        },
         generations: history.generations.clone(),
         reset_change_registrations: has_change_registrations,
         files_rewrites,
