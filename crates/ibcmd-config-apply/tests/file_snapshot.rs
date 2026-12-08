@@ -15,7 +15,7 @@ use ibcmd_filedb::{Cell, ConfigRow, FileDb, Timestamp, open_for_write};
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     names::DbNames,
-    service_cache::{CACHE_C77BC206, protocol, rows},
+    service_cache::{CACHE_C77BC206, DB_NAMES, rows},
 };
 use ibcmd_restructure_engine::{
     restructure::caches::{
@@ -97,6 +97,11 @@ fn check_first_empty_exchange_node(
         .map(|table| table.name.clone())
         .collect::<std::collections::BTreeSet<_>>();
     drop(baseline);
+
+    let refusal = apply_with_structural_build(&scratch.0, Some(profile), None, None).unwrap_err();
+    assert!(format!("{refusal:#}").contains("schema/service generation for ExchangePlan"));
+    assert_eq!(fs::read(&database).unwrap(), bytes);
+    assert!(!backup.exists());
 
     let report = apply_with_structural_build(&scratch.0, Some(profile), None, Some(build))
         .unwrap_or_else(|error| {
@@ -182,7 +187,7 @@ fn check_exchange_services(actual: &mut FileDb, oracle: &mut FileDb) {
         rows::XDTO,
         rows::REGISTRY,
         CACHE_C77BC206,
-        protocol::DB_NAMES,
+        DB_NAMES,
     ] {
         let key = service.to_lowercase();
         assert_eq!(actual[&key].part_no, 0);
@@ -240,7 +245,7 @@ fn check_exchange_services(actual: &mut FileDb, oracle: &mut FileDb) {
                 };
                 assert_eq!(find(&observed), find(&native));
             }
-            protocol::DB_NAMES => {
+            DB_NAMES => {
                 let find = |content: &[u8]| {
                     DbNames::parse_strict(content)
                         .unwrap()
