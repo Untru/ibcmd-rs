@@ -600,7 +600,7 @@ pub(super) fn enum_order(
             );
         }
     }
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, false)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     let bound_reason = matches!(verdict.reasons.as_slice(), [reason]
