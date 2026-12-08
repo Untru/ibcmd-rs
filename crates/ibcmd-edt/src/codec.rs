@@ -192,6 +192,8 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
     matches!(
         path,
         "README.md"
+            | ".settings/Default.cset"
+            | ".settings/com.e1c.g5.v8.dt.check.prefs"
             | ".settings/com.e1c.langtool.v8.dt.prefs"
             | ".settings/com.e1c.v8codestyle.autosort.prefs"
             | ".settings/com.e1c.v8codestyle.bsl.prefs"
@@ -1605,6 +1607,15 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 Some(("{}visible", "false"))
             } else if name == "{}items" && edt_control == Some("Button") {
                 Some(("{}representation", "Text"))
+            } else if path.len() >= 3
+                && path[path.len() - 2] == "{}items"
+                && name == "{}extInfo"
+                && edt_control == Some("UsualGroupExtInfo")
+                && attrs.len() == 1
+            {
+                // EDT FormPackageImpl declares this slot as EBoolean with
+                // its implicit false default. The XML codec may omit it.
+                Some(("{}showTitle", "false"))
             } else if path.len() == 4
                 && path[1..] == ["{}parameters", "{}valueType", "{}stringQualifiers"]
                 && attrs.is_empty()
@@ -2631,6 +2642,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn only_edt_usual_group_show_title_can_omit_false() {
+        let source = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><items xsi:type="form:FormGroup"><extInfo xsi:type="form:UsualGroupExtInfo"><group>HorizontalIfPossible</group><showTitle>false</showTitle><showLeftMargin>true</showLeftMargin></extInfo></items></form:Form>"#;
+        let sparse = source.replace("<showTitle>false</showTitle>", "");
+        let same = |left: &str, right: &str| {
+            same_body(&body("Form.form", left), &body("Form.form", right)).unwrap()
+        };
+        assert!(same(source, &sparse));
+        for changed in [
+            source.replace("<showTitle>false", "<showTitle>true"),
+            source.replace("<showTitle>", "<showTitle extra='keep'>"),
+            source.replace("<showTitle>", "<showTitle xml:space='preserve'>"),
+            source.replace("</showTitle>", "</showTitle><showTitle>false</showTitle>"),
+        ] {
+            assert!(!same(&changed, &sparse));
+        }
+        let page = source.replace("UsualGroupExtInfo", "PageGroupExtInfo");
+        assert!(!same(
+            &page,
+            &page.replace("<showTitle>false</showTitle>", "")
+        ));
     }
 
     #[test]

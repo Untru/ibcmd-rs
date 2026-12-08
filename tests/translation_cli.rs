@@ -276,6 +276,149 @@ fn edt_tlx_languages_are_in_the_built_cfe() {
 }
 
 #[test]
+fn edt_tlx_languages_and_adopted_register_build_without_archive_inputs() {
+    let scratch = crate::common::temp_dir("translation-cli-tlx-cfe");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    let base = scratch.join("base");
+    let archive = scratch.join("translated.cfe");
+    let exported = scratch.join("exported");
+    let descriptor = "src/Configuration/Configuration.mdo";
+    let original = include_str!("fixtures/translation-tlx/Configuration.mdo").replace(
+        "</mdclass:Configuration>",
+        "  <informationRegisters>InformationRegister.ProbeSparseHistory</informationRegisters>\n</mdclass:Configuration>",
+    );
+    write(&input, descriptor, &original);
+    let register_path = "src/InformationRegisters/ProbeSparseHistory/ProbeSparseHistory.mdo";
+    let sparse = include_str!(
+        "../crates/ibcmd-edt/tests/fixtures/extension-adoption/sparse-register/ProbeSparseHistory.mdo"
+    );
+    write(&input, register_path, sparse);
+    write(
+        &base,
+        descriptor,
+        include_str!("fixtures/translation-tlx/BaseConfiguration.mdo"),
+    );
+    write(
+        &base,
+        register_path,
+        include_str!("fixtures/translation-tlx/ProbeSparseHistoryBase.mdo"),
+    );
+    write(
+        &base,
+        "DT-INF/PROJECT.PMF",
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+    );
+    write(
+        &base,
+        ".project",
+        concat!(
+            "<projectDescription><name>TranslationBase</name><buildSpec>",
+            "<buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name>",
+            "<arguments/></buildCommand></buildSpec><natures>",
+            "<nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature>",
+            "<nature>org.eclipse.xtext.ui.shared.xtextNature</nature>",
+            "</natures></projectDescription>",
+        ),
+    );
+    write(
+        &base,
+        ".settings/Default.cset",
+        r#"{"version":1,"settings":{}}"#,
+    );
+    write(
+        &base,
+        ".settings/com.e1c.g5.v8.dt.check.prefs",
+        "eclipse.preferences.version=1\ndisableMassiveChecks=true\n",
+    );
+    write(
+        &input,
+        "DT-INF/PROJECT.PMF",
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: TranslationBase\n",
+    );
+    write(
+        &dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: PortableConfig\n",
+    );
+    write(
+        &dict,
+        "src/Languages/Romanian/Romanian.tlx",
+        include_str!("fixtures/translation-tlx/Romanian.tlx"),
+    );
+    write(
+        &input,
+        "src/Languages/Russian/Russian.tlx",
+        include_str!("fixtures/translation-tlx/Russian.tlx"),
+    );
+    let built = interface_command(&input, &dict, "edt")
+        .arg("--base")
+        .arg(&base)
+        .args([
+            "--target-language",
+            "ru",
+            "--platform",
+            "8.3.27.2214",
+            "--build",
+        ])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let exported_result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "export"])
+        .arg(&archive)
+        .arg(&exported)
+        .args(["--platform", "8.3.27.2214", "--fail-on-opaque"])
+        .output()
+        .unwrap();
+    assert!(
+        exported_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported_result.stderr)
+    );
+    for (file, code, expected_uuid) in [
+        ("Romanian", "ro", "593169d5-101b-423a-965b-b4c745dea4be"),
+        ("Russian", "ru", "0663bf5b-bcba-4a40-a862-a0b3baa2d884"),
+    ] {
+        let xml = fs::read_to_string(exported.join(format!("Languages/{file}.xml"))).unwrap();
+        assert!(xml.contains(&format!("<LanguageCode>{code}</LanguageCode>")));
+        assert!(xml.contains(&format!(
+            "<ExtendedConfigurationObject>{expected_uuid}</ExtendedConfigurationObject>"
+        )));
+    }
+    let register =
+        fs::read_to_string(exported.join("InformationRegisters/ProbeSparseHistory.xml")).unwrap();
+    assert_eq!(register.matches("<xr:GeneratedType ").count(), 7);
+    let generated = ["<xr:TypeId>", "<xr:ValueId>"]
+        .into_iter()
+        .flat_map(|tag| register.split(tag).skip(1))
+        .map(|tail| uuid::Uuid::parse_str(tail.split('<').next().unwrap()).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(generated.len(), 14);
+    let base_register = fs::read_to_string(base.join(register_path)).unwrap();
+    assert!(
+        generated
+            .iter()
+            .all(|id| { id.get_version_num() == 4 && !base_register.contains(&id.to_string()) })
+    );
+    assert_eq!(
+        fs::read_to_string(input.join(register_path)).unwrap(),
+        sparse
+    );
+    assert_eq!(
+        fs::read_to_string(input.join(descriptor)).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn paired_formats_preview_then_publish_in_the_original_format_offline() {
     let scratch = crate::common::temp_dir("translation-cli-paired");
     let dict = scratch.join("dictionary");

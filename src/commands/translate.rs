@@ -37,6 +37,8 @@ use crate::{
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
 };
 
+mod base_reference;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceFormat {
@@ -278,6 +280,8 @@ pub struct TranslationReport {
     pub strict: bool,
     pub published: Option<PathBuf>,
     pub inventory: Option<Inventory>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -285,6 +289,9 @@ impl fmt::Display for TranslationReport {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(inventory) = &self.inventory {
             write!(output, "{inventory}")?;
+        }
+        for warning in &self.warnings {
+            writeln!(output, "Warning: {warning}")?;
         }
         for error in &self.errors {
             writeln!(output, "{error}")?;
@@ -304,6 +311,7 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
         strict: args.strict,
         published: None,
         inventory: None,
+        warnings: Vec::new(),
         errors: Vec::new(),
     };
     match run_workflow(args, &mut report) {
@@ -517,13 +525,41 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let build_source = edt
         .as_ref()
         .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
-    super::cf::run(CfArgs {
+    let edt_base_path = input
+        .base
+        .as_deref()
+        .filter(|_| input.source_format == SourceFormat::Edt && args.build_base_source.is_none());
+    if let Some(path) = edt_base_path {
+        crate::extension::base_context::require_separate_destination(path, &destination)?;
+    }
+    let (edt_base, base_error) = match edt_base_path
+        .zip(base.as_ref())
+        .map(|(path, base)| {
+            base_reference::prepare(base, stage.path(), &input.source_profile).with_context(|| {
+                format!(
+                    "prepare compiler context from EDT project {}",
+                    path.display()
+                )
+            })
+        })
+        .transpose()
+    {
+        Ok(stage) => (stage, None),
+        // A base can be a language-only project when the CFE carries all the
+        // references needed by the compiler. Keep that route available.
+        Err(error) => (None, Some(error)),
+    };
+    let build_base_source = args
+        .build_base_source
+        .clone()
+        .or_else(|| edt_base.as_ref().map(|base| base.stage_root().to_owned()));
+    let build = super::cf::run(CfArgs {
         command: CfCommands::Bootstrap(CfBootstrapArgs {
             source_dir: build_source.to_owned(),
             output: destination,
             platform: Some(platform),
             source_version: profile.xml,
-            base_source: args.build_base_source.clone(),
+            base_source: build_base_source,
             extension_source: args.build_extension_source.clone(),
             target_profile: String::new(),
             profile_dir: None,
@@ -533,7 +569,17 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             reserved: 0,
             base_free: true,
         }),
-    })?;
+    });
+    if let Some(error) = base_error {
+        if build.is_ok() {
+            report
+                .warnings
+                .push(format!("CFE built without XML base context: {error:#}"));
+        } else {
+            report.errors.push(format!("{error:#}"));
+        }
+    }
+    build?;
     Ok(Some(output.clone()))
 }
 

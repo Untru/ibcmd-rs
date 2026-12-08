@@ -5,7 +5,7 @@
 //! or any other subprocess.
 
 mod edt;
-pub(crate) use edt::{prepare_edt_import_stage, prepare_edt_main_import_stage};
+pub(crate) use edt::{PreparedEdtImport, prepare_edt_import_stage, prepare_edt_main_import_stage};
 
 use std::{
     error::Error,

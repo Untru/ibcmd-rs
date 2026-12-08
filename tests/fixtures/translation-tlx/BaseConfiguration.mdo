@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="b1000000-0000-4000-8000-000000000001">
+  <name>TranslationBase</name>
+  <defaultRunMode>ManagedApplication</defaultRunMode>
+  <scriptVariant>English</scriptVariant>
+  <compatibilityMode>8.3.27</compatibilityMode>
+  <defaultLanguage>Language.English</defaultLanguage>
+  <languages uuid="b1000000-0000-4000-8000-000000000002">
+    <name>English</name>
+    <languageCode>en</languageCode>
+  </languages>
+  <languages uuid="593169d5-101b-423a-965b-b4c745dea4be">
+    <name>Romanian</name>
+    <languageCode>ro</languageCode>
+  </languages>
+  <languages uuid="0663bf5b-bcba-4a40-a862-a0b3baa2d884">
+    <name>Russian</name>
+    <languageCode>ru</languageCode>
+  </languages>
+  <informationRegisters>InformationRegister.ProbeSparseHistory</informationRegisters>
+</mdclass:Configuration>
