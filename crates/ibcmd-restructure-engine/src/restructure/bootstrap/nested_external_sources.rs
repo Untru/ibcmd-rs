@@ -164,6 +164,10 @@ pub(super) fn index_staged_graph(
     if cubes.is_empty() && tables.is_empty() && owner.children.is_empty() {
         return Ok(None);
     }
+    ensure!(
+        cubes.len() == 1 && tables.len() == 1 && owner.children.len() == 1,
+        "unmeasured retained external-source child census"
+    );
     let owner_name = owner
         .full_name
         .strip_prefix(root::FULL_NAME_PREFIX)
@@ -208,8 +212,13 @@ pub(super) fn index_staged_graph(
             .with_extension("")
             .join(eds::DIMENSION_TABLE_COLLECTION);
         children.push(cube);
-        for id in external_data_source_children::dimension_table_refs(std::str::from_utf8(&text)?)?
-        {
+        let dimensions =
+            external_data_source_children::dimension_table_refs(std::str::from_utf8(&text)?)?;
+        ensure!(
+            dimensions.len() == 1,
+            "unmeasured retained external-source DimensionTable census"
+        );
+        for id in dimensions {
             let dimension = staged_child_text(staged, &id)?;
             children.push(index.child(
                 eds::DIMENSION_TABLE_KIND,
@@ -1063,6 +1072,9 @@ fn record_set(d: &Descriptor) -> Result<String> {
     ))
 }
 pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()> {
+    if graphs.is_empty() {
+        return Ok(());
+    }
     let mut content = String::new();
     for g in graphs {
         for n in g

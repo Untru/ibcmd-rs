@@ -549,6 +549,15 @@ fn plan_with_retained_external_sources(
             context.names.add(&names);
         }
     }
+    if !staged_external_graphs.is_empty() {
+        ensure!(
+            root_facts
+                .children
+                .iter()
+                .any(|(kind, owners)| { kind == external_layout::KIND && owners.len() == 1 }),
+            "unmeasured retained external-source owner census"
+        );
+    }
     context.names.validate_unique_logical_names()?;
     decode_object("Configuration", &root, &context)
         .context("invalid initial configuration descriptor")?;

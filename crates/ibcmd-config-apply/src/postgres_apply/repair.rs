@@ -570,23 +570,23 @@ fn prepare(
     }
     ensure!(!models.is_empty(), "empty PostgreSQL pending declaration");
     let late = names(raw, PENDING_NAMES)?.is_some();
-    if late {
-        if plan
-            .output()
-            .files
+    if plan
+        .output()
+        .files
+        .iter()
+        .any(|row| external_registry_row(&row.name))
+    {
+        let created = plan
+            .created_tables()
             .iter()
-            .any(|row| external_registry_row(&row.name))
-        {
-            let created = plan
-                .created_tables()
-                .iter()
-                .map(|table| format!("{}ng", table.name.to_ascii_lowercase()))
-                .collect::<BTreeSet<_>>();
-            ensure!(
-                created.iter().eq(models.keys()),
-                "late PostgreSQL external-source pending relations differ from the exact stage"
-            );
-        }
+            .map(|table| format!("{}ng", table.name.to_ascii_lowercase()))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            late && created.iter().eq(models.keys()),
+            "late PostgreSQL external-source pending relations differ from the exact stage"
+        );
+    }
+    if late {
         // The exact prospective book/SI marks the measured completed
         // creation phase. Every planned Enum group must still be declared,
         // including an intentionally empty Enum; an absent model cannot
