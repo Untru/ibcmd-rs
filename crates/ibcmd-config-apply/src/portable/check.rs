@@ -12,7 +12,9 @@ use ibcmd_apply_check::apply_check::{
     Inputs, RowProvider,
     roles::{RowName, parse_row_name},
 };
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetCodec, SourceAssetRegistry, validate_help_plaintext,
+};
 use ibcmd_metadata_model::metadata_model::root::{
     export::configuration_service_facts, validate_service_version_plain,
 };
@@ -24,7 +26,7 @@ use ibcmd_restructure::{
     service_cache::{COMMON_TEMPLATE_KIND, configuration_rows as service},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, retained_scalar_template_kind, validate_module_payload,
+    BootstrapProfile, ServiceRow, retained_scalar_template_kind, validate_module_payload,
     validate_retained_scalar_template_body,
 };
 
@@ -263,6 +265,8 @@ struct Provider<'a, 'r> {
     old: &'r Rows<'a>,
     staged: &'r Rows<'a>,
     changed: RefCell<BTreeSet<String>>,
+    file_help: bool,
+    changed_help: RefCell<BTreeSet<String>>,
     template_owners: RefCell<BTreeMap<String, String>>,
     profile: BootstrapProfile,
     compatibility: u32,
@@ -279,11 +283,18 @@ fn ordinary_module(blob: &[u8]) -> Result<()> {
 }
 
 impl<'a, 'r> Provider<'a, 'r> {
-    fn new(old: &'r Rows<'a>, staged: &'r Rows<'a>, profile: BootstrapProfile) -> Result<Self> {
+    fn new(
+        old: &'r Rows<'a>,
+        staged: &'r Rows<'a>,
+        profile: BootstrapProfile,
+        file_help: bool,
+    ) -> Result<Self> {
         Ok(Self {
             old,
             staged,
             changed: RefCell::default(),
+            file_help,
+            changed_help: RefCell::default(),
             template_owners: RefCell::default(),
             profile,
             compatibility: parse_version_plain(
@@ -412,22 +423,32 @@ impl RowProvider for Provider<'_, '_> {
         if self.old.same_bytes(self.staged, name) {
             return Ok(());
         }
-        ensure!(
-            SourceAssetRegistry
-                .route_by_suffix(owner_kind, suffix)
-                .is_some_and(|route| route.codec() == SourceAssetCodec::Module),
-            "non-module body requires a typed lifecycle/service transition"
-        );
         let old = self
             .old
             .stored(name)
-            .context("existing module route has no prior body")?;
+            .context("existing body route has no prior body")?;
         let pending = self
             .staged
             .stored(name)
             .context("classified body vanished")?;
-        ordinary_module(&old).context("active module is not ordinary copy-ready source")?;
-        ordinary_module(&pending).context("staged module is not ordinary copy-ready source")?;
+        match SourceAssetRegistry
+            .route_by_suffix(owner_kind, suffix)
+            .map(|route| route.codec())
+        {
+            Some(SourceAssetCodec::Module) => {
+                ordinary_module(&old).context("active module is not ordinary copy-ready source")?;
+                ordinary_module(&pending)
+                    .context("staged module is not ordinary copy-ready source")?;
+            }
+            Some(SourceAssetCodec::Help) if self.file_help => {
+                validate_help_plaintext(&inflate_complete_row(&old)?)
+                    .context("invalid existing File Help body")?;
+                validate_help_plaintext(&inflate_complete_row(&pending)?)
+                    .context("invalid staged File Help body")?;
+                self.changed_help.borrow_mut().insert(name.to_owned());
+            }
+            _ => anyhow::bail!("non-module body requires a typed lifecycle/service transition"),
+        }
         self.changed.borrow_mut().insert(name.to_owned());
         Ok(())
     }
@@ -498,7 +519,8 @@ pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<b
 pub(super) fn check_change(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
-) -> Result<()> {
+    file_help: bool,
+) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
     let inputs = checked_inputs(&old, &staged, profile)?;
@@ -509,7 +531,7 @@ pub(super) fn check_change(
             .all(|(name, bytes)| inputs.old_descriptors.get(name) == Some(bytes)),
         "metadata descriptor changes require a typed service transition"
     );
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, file_help)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(
@@ -549,7 +571,23 @@ pub(super) fn check_change(
             "changed module {name} has no new version identity"
         );
     }
-    provider.validate_template_versions(&inputs)
+    provider.validate_template_versions(&inputs)?;
+    let changed_help = provider.changed_help.borrow();
+    if changed_help.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        *changed_help == *changed,
+        "mixed File Help and other body updates require a separate measured transition"
+    );
+    super::help_search::plan_master_invalidation(
+        &source.files,
+        &old,
+        &staged,
+        &inputs.old_versions,
+        &inputs.new_versions,
+        profile,
+    )
 }
 
 /// The narrow structural route first accounts for every byte of the retained
@@ -663,7 +701,7 @@ pub(super) fn catalog_addition(
     // The complete unrelated stage equality check above remains the rule:
     // no changed body is admitted in this structural transition. Equality
     // alone, however, is not the typed admission of a staged template.
-    let provider = Provider::new(&old, &staged, profile)?;
+    let provider = Provider::new(&old, &staged, profile, false)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     ensure!(

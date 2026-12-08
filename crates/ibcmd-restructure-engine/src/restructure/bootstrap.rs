@@ -960,6 +960,48 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the master-index Languages from the active configuration descriptor.
+pub fn help_search_language_codes(
+    root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
+    profile: BootstrapProfile,
+    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    let context = profile.context(root.compatibility)?;
+    let mut codes = BTreeSet::new();
+    for (_, identities) in root
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == LANGUAGE_KIND)
+    {
+        for identity in identities {
+            let tree = parse_row_strict(
+                &ibcmd_restructure::configuration_service::inflate_complete_row(&load(identity)?)?,
+            )?;
+            let language = decode_object(LANGUAGE_KIND, &tree, &context)?;
+            let document = write_document(&language, &context.version);
+            let document = MetadataXml::parse(document.as_bytes())?;
+            let object = document.object()?;
+            ensure!(
+                object
+                    .attr("uuid")
+                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(identity)),
+                "HelpSearch Language descriptor identity differs from the owner graph"
+            );
+            let code = object
+                .child("Properties")
+                .and_then(|properties| properties.child("LanguageCode"))
+                .map(|code| code.text.trim())
+                .filter(|code| !code.is_empty())
+                .context("declared HelpSearch Language has no code")?;
+            ensure!(
+                codes.insert(code.to_owned()),
+                "duplicate HelpSearch Language code {code}"
+            );
+        }
+    }
+    Ok(codes)
+}
+
 fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {
     let tree =
         parse_row_strict(&ibcmd_restructure::configuration_service::inflate_complete_row(blob)?)?;

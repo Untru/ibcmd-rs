@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
     check::{Rows, check_change},
-    same_backend,
+    merge_services, same_backend,
     structural::{self, StructuralFacts},
 };
 use crate::restructure::plan::NameAllocation;
@@ -151,6 +151,7 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
+    let mut help = Vec::new();
     let mut structural = if let Some(facts) = &context.structural {
         Some(structural::decide(
             source,
@@ -160,7 +161,11 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
-        check_change(source, context.profile)?;
+        help = check_change(
+            source,
+            context.profile,
+            matches!(now, StoredTimestamp::File(_)),
+        )?;
         None
     };
     for row in source
@@ -202,6 +207,7 @@ pub fn plan_change(
         warnings
             .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
     }
+    merge_services(&mut output.files, &help, now)?;
     output.validate_for_portable_apply()?;
     output.fingerprint()?;
     Ok(PublicationPlan {

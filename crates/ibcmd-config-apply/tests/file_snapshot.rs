@@ -978,9 +978,9 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
     let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514";
     let help_name = format!("{owner}.1");
     let names = [
-        "userDocs_ru.bin",
-        "userPostings_ru.bin",
-        "userVocabulary_ru.bin",
+        "userDocs_en.bin",
+        "userPostings_en.bin",
+        "userVocabulary_en.bin",
     ];
     let timestamp = Timestamp::new(2026, 12, 3, 0, 0, 0).unwrap();
     let row = |file_name: String, binary: Vec<u8>| ConfigRow {
@@ -993,7 +993,7 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
         binary,
     };
     let help = |base64: &str| {
-        deflate(format!("\u{feff}{{5,1,\"ru\",\r\n{{#base64:{base64}}},0}}").as_bytes()).unwrap()
+        deflate(format!("\u{feff}{{5,1,\"en\",\r\n{{#base64:{base64}}},0}}").as_bytes()).unwrap()
     };
     let utf16le = |text: &str| {
         text.encode_utf16()
@@ -1047,7 +1047,7 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
             .map(|(name, payload)| row(name.into(), deflate(&payload).unwrap())),
     );
     let shard = row(
-        "userDocs_ru_0123456789abcdef0123456789abcdef01234567.bin".into(),
+        "userDocs_en_0123456789abcdef0123456789abcdef01234567.bin".into(),
         vec![4, 1, 8],
     );
     files.push(shard.clone());
