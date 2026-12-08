@@ -29,10 +29,7 @@ const BASE_FORM: &str = "BaseForm";
 /// Applies queued edits using the XML 2.21 managed-form child order table.
 pub fn finish_xml_2_21_edits(edits: XmlEdits<'_>) -> Result<String> {
     edits
-        .finish_with_order(|parent| {
-            super::xml_2_21_order::child_order(parent)
-                .map(|base| ibcmd_format_schema::form::complete_xml_2_21_child_order(parent, base))
-        })
+        .finish_with_order(ibcmd_format_schema::form_xml_order::child_order_2_21)
         .map_err(Into::into)
 }
 
@@ -1001,10 +998,10 @@ fn add_simple(edits: &mut XmlEdits<'_>, parent: usize, tag: &str, value: &str) -
 /// -> `ibcmd_ir::migrate::migrate_form`), preserving fail-closed evidence checks
 /// and XML 2.21 child ordering.
 pub fn apply_xml_2_21_upgrade_defaults(xml: String) -> Result<String> {
-    ibcmd_ir::form_xml_codec::upgrade_form_xml_2_20_to_2_21(&xml, |parent| {
-        super::xml_2_21_order::child_order(parent)
-            .map(|base| ibcmd_format_schema::form::complete_xml_2_21_child_order(parent, base))
-    })
+    ibcmd_ir::form_xml_codec::upgrade_form_xml_2_20_to_2_21(
+        &xml,
+        ibcmd_format_schema::form_xml_order::child_order_2_21,
+    )
 }
 
 /// `ComplexSettingsViewMode` `Show` on a table bound to a settings
