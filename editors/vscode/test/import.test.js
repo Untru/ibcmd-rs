@@ -219,7 +219,7 @@ test("dependency expansion covers every canonical root collection", async () => 
     websocket.match(/FOLDER:.*?= "([^"]+)"/)[1],
     websocket.match(/KIND:.*?= "([^"]+)"/)[1],
   ]);
-  assert.equal(pairs.length, 47);
+  assert.equal(pairs.length, 48);
   for (const [collection, kind] of pairs) {
     const files = [
       `${collection}/Example.xml`,

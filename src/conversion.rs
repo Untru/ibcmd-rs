@@ -56,7 +56,6 @@ use crate::{
         CfCompression, CfRevision, ConversionFormat, ConversionLossPolicy, ConvertArgs,
         InfobaseConfigSourceVersion,
     },
-    compiler::bootstrap::compile_bootstrap_source_tree,
     mssql_dump::export_storage_image_to_source,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
 };
@@ -311,7 +310,7 @@ pub fn convert(args: &ConvertArgs) -> std::result::Result<ConversionReport, Conv
             convert_xml_to_xml(args, &profiles, source_profile, target_profile, report)
         }
         (ConversionFormat::Xml, ConversionFormat::Cf) => {
-            convert_xml_to_cf(args, &profiles, source_profile, target_profile, report)
+            convert_xml_to_cf(args, source_profile, target_profile, report)
         }
         (ConversionFormat::Cf, ConversionFormat::Xml) => {
             convert_cf_to_xml(args, &profiles, source_profile, target_profile, report)
@@ -812,7 +811,6 @@ fn convert_xml_to_xml(
 
 fn convert_xml_to_cf(
     args: &ConvertArgs,
-    profiles: &ProfileRegistry,
     source_profile: &EffectiveProfile,
     target_profile: &EffectiveProfile,
     mut report: ConversionReport,
@@ -826,119 +824,52 @@ fn convert_xml_to_cf(
             Some(display_path(&args.input)),
         )
     })?;
-    // The base-free compiler reads every file of the tree itself and refuses
-    // the tree on any row it cannot compile; the canonical decode below
-    // knows the metadata families of the bootstrap compiler only (a common
-    // form, `Ext/ClientApplicationInterface.xml` and the like stop it).
-    let base_free = uses_base_free_compiler(target_profile);
-    if !base_free {
-        let dialects = DialectRegistry::from_profiles(profiles).map_err(|error| {
-            failure(
-                &mut report,
-                PHASE_DECODE,
-                "conversion.xml-dialect-registry-failed",
-                error.to_string(),
-                None,
-            )
-        })?;
-        let codecs = bundled_metadata_registry();
-        let decoded = decode_xml_tree(&tree, source_profile, &dialects, &codecs).map_err(
-            |(path, message)| {
-                failure(
-                    &mut report,
-                    PHASE_DECODE,
-                    "conversion.xml-decode-failed",
-                    message,
-                    Some(path),
-                )
-            },
-        )?;
-        report.mark(PHASE_DECODE, ConversionPhaseStatus::Completed);
-        validate_decoded_xml(&decoded, false).map_err(|(path, message)| {
-            failure(
-                &mut report,
-                PHASE_VALIDATE,
-                "conversion.xml-validation-failed",
-                message,
-                path,
-            )
-        })?;
-    }
     report.mark(PHASE_DECODE, ConversionPhaseStatus::Completed);
     report.mark(PHASE_VALIDATE, ConversionPhaseStatus::Completed);
     report.plan = Some(direct_plan(
         source_profile,
         target_profile,
-        if base_free {
-            "adapter:xml-to-cf-base-free"
-        } else {
-            "adapter:xml-to-cf"
-        },
+        "adapter:xml-to-cf-base-free",
     ));
     report.mark(PHASE_PLAN, ConversionPhaseStatus::Completed);
     report.mark(PHASE_MIGRATE, ConversionPhaseStatus::Completed);
 
-    let dialect = source_profile
-        .xml_dialect
+    let selector = legacy_xml_selector(source_profile).ok_or_else(|| {
+        failure(
+            &mut report,
+            PHASE_PREFLIGHT,
+            "conversion.xml-source-adapter-missing",
+            format!(
+                "the base-free compiler has no reader for profile `{}`",
+                source_profile.id
+            ),
+            None,
+        )
+    })?;
+    let storage_profile = target_profile
+        .storage_profile
         .as_ref()
-        .expect("XML endpoint was validated")
+        .expect("CF endpoint was validated")
         .value
         .clone();
-    let (patch, source_entries, revision, storage_profile) = if base_free {
-        // A platform profile without the bootstrap compiler's layouts (8.5)
-        // is written by the base-free stage an empty infobase is loaded from,
-        // as `cf bootstrap --base-free` does: every row of the tree, compiled
-        // without a base. Always Format15, as there (`cf bootstrap
-        // --base-free`, `docs/evidence/cf-config-save.md`).
-        let selector = legacy_xml_selector(source_profile).ok_or_else(|| {
+    let (patch, _) =
+        crate::mssql::base_free_cf::base_free_patch(&args.input, selector).map_err(|error| {
             failure(
                 &mut report,
                 PHASE_PREFLIGHT,
-                "conversion.xml-source-adapter-missing",
-                format!(
-                    "the base-free compiler has no reader for profile `{}`",
-                    source_profile.id
-                ),
+                "conversion.cf-base-free-compile-failed",
+                format!("{error:#}"),
                 None,
             )
         })?;
-        let storage_profile = target_profile
-            .storage_profile
-            .as_ref()
-            .expect("CF endpoint was validated")
-            .value
-            .clone();
-        let (patch, _) = crate::mssql::base_free_cf::base_free_patch(&args.input, selector)
-            .map_err(|error| {
-                failure(
-                    &mut report,
-                    PHASE_PREFLIGHT,
-                    "conversion.cf-base-free-compile-failed",
-                    format!("{error:#}"),
-                    None,
-                )
-            })?;
-        let source_entries = tree.entries().len();
-        (patch, source_entries, Revision::Format15, storage_profile)
+    let source_entries = tree.entries().len();
+    let revision = if target_profile
+        .constants
+        .contains_key("bootstrap.root.layout")
+    {
+        cli_revision(args.target_revision)
     } else {
-        let compilation =
-            compile_bootstrap_source_tree(&tree, dialect, target_profile).map_err(|error| {
-                failure(
-                    &mut report,
-                    PHASE_PREFLIGHT,
-                    "conversion.cf-bootstrap-compile-failed",
-                    error.to_string(),
-                    None,
-                )
-            })?;
-        let source_entries = compilation.source_files();
-        let storage_profile = compilation.storage_profile().clone();
-        (
-            compilation.into_patch(),
-            source_entries,
-            cli_revision(args.target_revision),
-            storage_profile,
-        )
+        Revision::Format15
     };
     let target_entries = patch.len();
     let mut cf_profile =
@@ -1453,15 +1384,6 @@ fn metadata_family(document: &XmlDocument) -> std::result::Result<FamilyId, Stri
         return Err("MetaDataObject contains more than one metadata element".to_owned());
     }
     FamilyId::parse(family.name().local()).map_err(|error| error.to_string())
-}
-
-/// Whether XML for `target` is compiled by the base-free stage: the bootstrap
-/// compiler needs its layout constants (`profiles/platform/8.3.27.1989.json`),
-/// which no 8.5 profile carries; the base-free stage wrote the rows
-/// 8.5.1.1150 loaded (`openspec/changes/complete-native-source-load-parity/
-/// evidence/empty-database-load-20260928.md`).
-fn uses_base_free_compiler(target: &EffectiveProfile) -> bool {
-    !target.constants.contains_key("bootstrap.root.layout")
 }
 
 fn legacy_xml_selector(profile: &EffectiveProfile) -> Option<InfobaseConfigSourceVersion> {
