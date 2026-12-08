@@ -1187,7 +1187,7 @@ fn existing_file_role_rights_rejects_an_invalid_body_or_missing_security_relatio
     open_for_write(&missing.0)
         .unwrap()
         .mutate(&[Mutation::Drop {
-            table: "v8usersmatkeys",
+            table: "V8USERSMATKEYS",
         }])
         .unwrap();
     refusal_preserves_file(&missing, "v8usersmatkeys", || {

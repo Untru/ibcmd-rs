@@ -198,11 +198,18 @@ fn require_role_security_census(session: &mut WriteSession) -> Result<()> {
             ],
         ),
     ];
-    session.validate_table_layouts(&relations.map(|(table, _)| table))?;
+    let mut names = Vec::with_capacity(relations.len());
     for (name, fields) in relations {
-        let table = session
-            .table(name)
+        let mut matches = session
+            .tables()
+            .filter(|table| table.name.eq_ignore_ascii_case(name));
+        let table = matches
+            .next()
             .with_context(|| format!("missing File Role security relation {name}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous File Role security relation {name}"
+        );
         ensure!(
             table.fields.len() == fields.len()
                 && table
@@ -212,6 +219,11 @@ fn require_role_security_census(session: &mut WriteSession) -> Result<()> {
                     .all(|(field, expected)| field.name.eq_ignore_ascii_case(expected)),
             "unknown File Role security columns in {name}"
         );
+        names.push(table.name.clone());
+    }
+    let table_names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    session.validate_table_layouts(&table_names)?;
+    for name in &names {
         session.record_count(name)?;
     }
     Ok(())
