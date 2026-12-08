@@ -36,7 +36,7 @@ pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_l
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -121,7 +121,6 @@ struct IndexKey {
 pub struct DictionaryProject {
     owner: String,
     languages: Vec<edt_languages::LanguageManifest>,
-    interface_contexts: HashMap<String, HashSet<String>>,
     entries: Vec<TranslationEntry>,
     key_separators: Vec<Box<[usize]>>,
     exact: HashMap<IndexKey, Vec<usize>>,
@@ -220,16 +219,6 @@ impl DictionaryProject {
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
-                    if format.domain == Domain::Interface
-                        && format.storage == Storage::Context
-                        && let Some(resource) = &resource
-                    {
-                        project
-                            .interface_contexts
-                            .entry(language.clone())
-                            .or_default()
-                            .insert(resource.clone());
-                    }
                     for property in properties::parse(&path, &text, extension == "lstr")? {
                         let key = IndexKey {
                             domain: format.domain,
@@ -268,21 +257,6 @@ impl DictionaryProject {
     pub fn owner(&self) -> &str {
         &self.owner
     }
-}
-
-pub(crate) fn has_interface_context(
-    projects: &[DictionaryProject],
-    owners: &[&str],
-    language: &str,
-    resource: &str,
-) -> bool {
-    projects.iter().any(|project| {
-        owners.contains(&project.owner.as_str())
-            && project
-                .interface_contexts
-                .get(language)
-                .is_some_and(|resources| resources.contains(resource))
-    })
 }
 
 pub struct Lookup<'a> {

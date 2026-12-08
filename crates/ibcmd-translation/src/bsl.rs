@@ -338,7 +338,8 @@ fn plan_nstr(
                     context: Some((options.resource, assignment_key)),
                     ..request
                 };
-                if inferred
+                if matches!(options.key_case, KeyCase::LanguageToolContext { .. })
+                    || inferred
                     || !matches!(
                         resolve(
                             projects,

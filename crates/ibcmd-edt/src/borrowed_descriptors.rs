@@ -250,9 +250,6 @@ impl BorrowedDescriptors {
                                 .adopted_compound_assets
                                 .append(&mut compound.forms.consumed);
                             result
-                                .adopted_compound_assets
-                                .append(&mut compound.auxiliary);
-                            result
                                 .compounds
                                 .insert(path.to_owned(), (directory.to_owned(), compound));
                         }

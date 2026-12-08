@@ -238,6 +238,115 @@ fn compound_adoption_input() -> Project {
 }
 
 #[test]
+fn adopted_object_module_presence_extends_even_an_empty_module() {
+    const EDT_DESCRIPTOR: &str = "src/DataProcessors/ProbeProcessor/ProbeProcessor.mdo";
+    const EDT_MODULE: &str = "src/DataProcessors/ProbeProcessor/ObjectModule.bsl";
+    const XML_DESCRIPTOR: &str = "DataProcessors/ProbeProcessor.xml";
+    const XML_MODULE: &str = "DataProcessors/ProbeProcessor/Ext/ObjectModule.bsl";
+    let source = compound_adoption_input();
+    let descriptor = source
+        .tree()
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == EDT_DESCRIPTOR)
+        .unwrap();
+    let explicit_state = std::str::from_utf8(descriptor.bytes()).unwrap().replace(
+        "<extension xsi:type=\"mdclassExtension:DataProcessorExtension\">",
+        concat!(
+            "<extension xsi:type=\"mdclassExtension:DataProcessorExtension\">",
+            "<objectModule>Extended</objectModule>",
+        ),
+    );
+    for (declared, present) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut entries: Vec<_> = source
+            .tree()
+            .entries()
+            .iter()
+            .filter(|entry| entry.path().as_str() != EDT_MODULE)
+            .cloned()
+            .collect();
+        if declared {
+            let descriptor = entries
+                .iter_mut()
+                .find(|entry| entry.path().as_str() == EDT_DESCRIPTOR)
+                .unwrap();
+            *descriptor = SourceEntry::from_bytes(
+                descriptor.path().clone(),
+                explicit_state.as_bytes().to_vec(),
+            )
+            .unwrap();
+        }
+        if present {
+            entries.push(
+                SourceEntry::from_bytes(SourcePath::new(EDT_MODULE).unwrap(), vec![]).unwrap(),
+            );
+        }
+        let project = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        let result = edt_to_xml(&project, &options()).unwrap();
+        let output = |path| {
+            result
+                .tree
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str() == path)
+                .map(SourceEntry::bytes)
+        };
+        let metadata = std::str::from_utf8(output(XML_DESCRIPTOR).unwrap()).unwrap();
+        assert_eq!(
+            metadata
+                .matches("<xr:Property>ObjectModule</xr:Property>")
+                .count(),
+            usize::from(declared || present)
+        );
+        assert_eq!(
+            output(XML_MODULE),
+            present.then_some(b"\xEF\xBB\xBF".as_slice())
+        );
+    }
+}
+
+#[test]
+fn owned_form_applicability_keeps_empty_and_explicit_values() {
+    const EDT_DESCRIPTOR: &str = "src/Catalogs/ProbeCatalog/ProbeCatalog.mdo";
+    const XML_DESCRIPTOR: &str = "Catalogs/ProbeCatalog/Forms/PurposeProbe.xml";
+    const FORM_NAME: &str = "<name>PurposeProbe</name>";
+    let source = compound_adoption_input();
+    let descriptor = source
+        .tree()
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == EDT_DESCRIPTOR)
+        .unwrap();
+    let descriptor = std::str::from_utf8(descriptor.bytes()).unwrap();
+    for (values, platform, mobile) in [
+        ("", false, false),
+        ("<usePurposes>MobileDevice</usePurposes>", false, true),
+        (
+            "<usePurposes>PersonalComputer</usePurposes><usePurposes>MobileDevice</usePurposes>",
+            true,
+            true,
+        ),
+    ] {
+        let edited = descriptor.replace(FORM_NAME, &format!("{FORM_NAME}{values}"));
+        let project = replace_fixture_source(source.tree(), EDT_DESCRIPTOR, edited.as_bytes());
+        let result = edt_to_xml(&project, &options()).unwrap();
+        let output = result
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == XML_DESCRIPTOR)
+            .unwrap();
+        let xml = std::str::from_utf8(output.bytes()).unwrap();
+        assert!(xml.contains("<UsePurposes"));
+        assert_eq!(xml.contains(">PlatformApplication</v8:Value>"), platform);
+        assert_eq!(
+            xml.contains(">MobilePlatformApplication</v8:Value>"),
+            mobile
+        );
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_compound_register_children() {
     let input = compound_adoption_input();
     let memory = edt_to_xml(&input, &options()).unwrap();
@@ -353,6 +462,21 @@ fn edt_extension_adoption_retains_compound_register_children() {
         output("InformationRegisters/ProbeHistory/Forms/InheritedModule/Ext/Form/Module.bsl")
             .contains("ProbeOnlyModule")
     );
+    for form_name in ["OrphanModule", "DescriptorOnly"] {
+        let descriptor = format!("InformationRegisters/ProbeHistory/Forms/{form_name}");
+        let ext_prefix = format!("{descriptor}/Ext/");
+        assert!(
+            output(&format!("{descriptor}.xml"))
+                .contains("<ObjectBelonging>Adopted</ObjectBelonging>")
+        );
+        assert!(
+            memory
+                .tree
+                .entries()
+                .iter()
+                .all(|entry| !entry.path().as_str().starts_with(&ext_prefix))
+        );
+    }
 
     let temp = tempfile::tempdir().unwrap();
     let installed = temp.path().join("edt");

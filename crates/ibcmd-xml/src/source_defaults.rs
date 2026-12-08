@@ -6,7 +6,10 @@ use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 mod adopted_form_commands;
 mod adopted_form_data_paths;
 mod adopted_form_row_pictures;
-pub use adopted_form_row_pictures::project_inherited_form_row_pictures;
+mod adopted_form_titles;
+pub use adopted_form_row_pictures::{
+    project_inherited_form_picture_decorations, project_inherited_form_row_pictures,
+};
 mod form_choice_lists;
 pub use form_choice_lists::project_choice_list_readback;
 mod spreadsheet_readback;
@@ -16,6 +19,7 @@ pub use adopted_form_commands::{
     project_stale_base_form_commands,
 };
 pub use adopted_form_data_paths::project_inherited_form_dynamic_list_paths;
+pub use adopted_form_titles::project_inherited_base_form_titles;
 pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {

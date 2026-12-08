@@ -141,6 +141,203 @@ fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() 
 }
 
 #[test]
+fn edt_form_display_format_uses_its_own_dictionary_key() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance" xmlns:foreign="urn:foreign">
+  <items x:type="f:FormField">
+    <name>Amount</name>
+    <extInfo x:type="f:InputFieldExtInfo">
+      <format><key>en</key><value>NFD=2; NZ=0.00</value></format>
+      <editFormat><key>en</key><value>NFD=2</value></editFormat>
+      <foreign:format><key>en</key><value>Foreign</value></foreign:format>
+    </extInfo>
+  </items>
+  <items x:type="f:FormField">
+    <name>Empty</name>
+    <extInfo x:type="f:InputFieldExtInfo"/>
+  </items>
+  <items x:type="f:FormTable">
+    <name>Rows</name>
+    <extInfo><format><key>en</key><value>Table</value></format></extInfo>
+  </items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            b"Item.Amount.Format=NFD=2; NZ=0,00\nItem.Amount.EditFormat=NFD=3\nItem.Empty.Format=Missing\nItem.Rows.Format=Unsupported\n".to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains("<format><key>ro</key><value>NFD=2; NZ=0,00</value></format>"));
+    assert!(output.contains("<editFormat><key>ro</key><value>NFD=3</value></editFormat>"));
+    assert!(
+        output.contains("<foreign:format><key>en</key><value>Foreign</value></foreign:format>")
+    );
+    assert!(output.contains("<format><key>en</key><value>Table</value></format>"));
+    assert!(!output.contains("<value>Missing</value>"));
+    assert!(!output.contains("<value>Unsupported</value>"));
+    assert_eq!(result.changed.len(), 1);
+}
+
+#[test]
+fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance" xmlns:foreign="urn:foreign">
+  <items x:type="f:FormField">
+    <name>OrderCode</name>
+    <footerText><key>en</key><value>Total</value></footerText>
+    <warningOnEdit><key>en</key><value>Confirm edits</value></warningOnEdit>
+    <extendedTooltip>
+      <name>OrderCodeTooltip</name>
+      <title><key>en</key><value>Order help</value></title>
+      <foreign:title><key>en</key><value>Foreign title</value></foreign:title>
+    </extendedTooltip>
+    <extInfo x:type="f:InputFieldExtInfo">
+      <inputHint><key>en</key><value>Enter a code</value></inputHint>
+    </extInfo>
+  </items>
+  <items x:type="f:FormField">
+    <name>OrderLabel</name>
+    <extInfo x:type="f:LabelFieldExtInfo"><inputHint><key>en</key><value>Label hint</value></inputHint></extInfo>
+  </items>
+  <items x:type="f:Table">
+    <name>Rows</name>
+    <warningOnEdit><key>en</key><value>Table warning</value></warningOnEdit>
+  </items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            concat!(
+                "Item.OrderCode.FooterText=Total general\n",
+                "Item.OrderCode.WarningOnEdit=Confirmați modificările\n",
+                "Item.OrderCode.InputHint=Introduceți un cod\n",
+                "Item.OrderCodeTooltip.Title=Ajutor pentru comandă\n",
+                "Item.OrderCode.Title=Wrong tooltip address\n",
+                "Item.OrderLabel.InputHint=Unsupported hint\n",
+                "Item.Rows.WarningOnEdit=Unsupported warning\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    for (tag, expected) in [
+        ("footerText", "Total general"),
+        ("warningOnEdit", "Confirmați modificările"),
+        ("inputHint", "Introduceți un cod"),
+        ("title", "Ajutor pentru comandă"),
+    ] {
+        assert!(output.contains(&format!(
+            "<{tag}><key>ro</key><value>{expected}</value></{tag}>"
+        )));
+    }
+    for unchanged in [
+        "<foreign:title><key>en</key><value>Foreign title</value></foreign:title>",
+        "<inputHint><key>en</key><value>Label hint</value></inputHint>",
+        "<warningOnEdit><key>en</key><value>Table warning</value></warningOnEdit>",
+    ] {
+        assert!(output.contains(unchanged));
+    }
+    assert!(!output.contains("Wrong tooltip address"));
+    assert!(!output.contains("Unsupported"));
+    assert_eq!(result.changed.len(), 1);
+}
+
+#[test]
+fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:dcs="http://g5.1c.ru/v8/dt/data-composition-system/schema" xmlns:foreign="urn:foreign">
+  <attributes>
+    <name>Orders</name>
+    <extInfo x:type="f:DynamicListExtInfo">
+      <fields x:type="dcs:DataCompositionSchemaDataSetField">
+        <dataPath>NumberShown</dataPath><field>OrderNumber</field>
+        <title><localValue><content><key>en</key><value>Number</value></content></localValue></title>
+      </fields>
+      <fields x:type="foreign:DataCompositionSchemaDataSetField">
+        <field>ExternalNumber</field>
+        <title><localValue><content><key>en</key><value>External</value></content></localValue></title>
+      </fields>
+      <fields x:type="dcs:DataCompositionSchemaDataSetField">
+        <field>AbsentTitle</field>
+      </fields>
+    </extInfo>
+  </attributes>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            concat!(
+                "Attribute.Orders.Field.OrderNumber.Title.LocalValue.Content=Număr\n",
+                "Attribute.Orders.Field.NumberShown.Title.LocalValue.Content=Wrong path\n",
+                "Attribute.Orders.Field.ExternalNumber.Title.LocalValue.Content=Foreign type\n",
+                "Attribute.Orders.Field.AbsentTitle.Title.LocalValue.Content=Unexpected caption\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains("<content><key>ro</key><value>Număr</value></content>"));
+    assert!(output.contains("<dataPath>NumberShown</dataPath><field>OrderNumber</field>"));
+    assert!(output.contains("<content><key>en</key><value>External</value></content>"));
+    for unexpected in ["Wrong path", "Foreign type", "Unexpected caption"] {
+        assert!(!output.contains(unexpected));
+    }
+    assert_eq!(result.changed.len(), 1);
+}
+
+#[test]
 fn edt_captions_fill_missing_and_empty_translations_from_source() {
     let role_path = "src/Roles/ManageReasons/ManageReasons.mdo";
     let form_path = "src/CommonForms/Details/Form.form";
@@ -338,6 +535,127 @@ fn edt_captions_remove_stale_targets_without_source_text() {
         ["Item.Memo.Title", "Synonym"]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
+#[test]
+fn edt_metadata_applies_dictionary_keys_for_named_child_members() {
+    let config = CONFIG_EDT.replace(
+        "</Configuration>",
+        "<detailedInformation><key>en</key><value>Details</value></detailedInformation></Configuration>",
+    );
+    let descriptors = [
+        (
+            "src/Configuration/Configuration.mdo",
+            config.as_str(),
+            &[("DetailedInformation", "Detalii")][..],
+        ),
+        (
+            "src/DataProcessors/Example/Example.mdo",
+            r#"<DataProcessor xmlns:x="urn:extension"><name>Example</name>
+  <attributes><name>Warehouse</name><synonym><key>en</key><value>Warehouse</value></synonym>
+    <x:synonym><key>en</key><value>Opaque</value></x:synonym>
+  </attributes>
+  <commands><name>Print</name><synonym><key>en</key><value>Print</value></synonym></commands>
+  <tabularSections><name>Rows</name><synonym><key>en</key><value>Rows</value></synonym>
+    <attributes><name>Unit</name><toolTip><key>en</key><value>Unit hint</value></toolTip></attributes>
+  </tabularSections>
+</DataProcessor>"#,
+            &[
+                ("Attribute.Warehouse.Synonym", "Depozit"),
+                ("Command.Print.Synonym", "Tiparire"),
+                ("TabularSection.Rows.Synonym", "Randuri"),
+                ("TabularSection.Rows.Attribute.Unit.ToolTip", "Indiciu"),
+            ][..],
+        ),
+        (
+            "src/Enums/OrderStatus/OrderStatus.mdo",
+            r#"<Enum><name>OrderStatus</name><enumValues><name>Pending</name>
+  <synonym><key>en</key><value>Pending</value></synonym>
+</enumValues></Enum>"#,
+            &[("EnumValue.Pending.Synonym", "In asteptare")][..],
+        ),
+        (
+            "src/InformationRegisters/Prices/Prices.mdo",
+            r#"<InformationRegister><name>Prices</name>
+  <dimensions><name>Product</name><synonym><key>en</key><value>Product</value></synonym></dimensions>
+  <resources><name>Amount</name><synonym><key>en</key><value>Amount</value></synonym></resources>
+</InformationRegister>"#,
+            &[
+                ("Dimension.Product.Synonym", "Produs"),
+                ("Resource.Amount.Synonym", "Suma"),
+            ][..],
+        ),
+        (
+            "src/HTTPServices/Api/Api.mdo",
+            r#"<HTTPService><name>Api</name>
+  <urlTemplates><name>Orders</name><synonym><key>en</key><value>Orders</value></synonym>
+    <methods><name>Get</name><synonym><key>en</key><value>Get</value></synonym></methods>
+  </urlTemplates>
+</HTTPService>"#,
+            &[
+                ("URLTemplate.Orders.Synonym", "Comenzi"),
+                ("URLTemplate.Orders.Method.Get.Synonym", "Citire"),
+            ][..],
+        ),
+    ];
+    let tree = SourceTree::new(
+        descriptors
+            .iter()
+            .map(|(path, text, _)| entry(path, text))
+            .collect(),
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &descriptors
+            .iter()
+            .map(|(path, _, values)| {
+                let path = format!("{}_ro.lstr", path.trim_end_matches(".mdo"));
+                let text = values
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}\n"))
+                    .collect::<String>();
+                (path, text.into_bytes())
+            })
+            .collect(),
+        "Main",
+    )
+    .unwrap()];
+    let applied = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    assert_eq!(applied.changed.len(), descriptors.len());
+    for (path, _, values) in descriptors {
+        let file = applied
+            .tree
+            .entries()
+            .iter()
+            .find(|file| file.path().as_str() == path)
+            .unwrap();
+        let output = std::str::from_utf8(file.bytes()).unwrap();
+        if path.ends_with("Example.mdo") {
+            assert!(output.contains("<x:synonym><key>en</key><value>Opaque</value></x:synonym>"));
+        }
+        for &(key, value) in values {
+            assert!(output.contains(&format!("<key>ro</key><value>{value}</value>")));
+            assert!(applied.inventory.entries.iter().any(|edit| {
+                edit.location.source_path == path
+                    && edit.location.key.as_deref() == Some(key)
+                    && edit.value.as_deref() == Some(value)
+                    && edit.status == PreviewStatus::Translated
+            }));
+        }
+    }
+
+    let scoped = PreviewOptions {
+        scopes: &["HTTPServices/Api/URLTemplates/Orders/Methods/Get"],
+        ..options(Edt)
+    };
+    let applied = apply_xml_translations(&tree, None, &dictionaries, &scoped).unwrap();
+    assert_eq!(applied.changed.len(), 1);
+    assert_eq!(applied.inventory.entries.len(), 1);
+    assert_eq!(
+        applied.inventory.entries[0].location.key.as_deref(),
+        Some("URLTemplate.Orders.Method.Get.Synonym")
     );
 }
 

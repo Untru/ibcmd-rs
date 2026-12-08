@@ -56,17 +56,12 @@ impl Forms {
                 nodes.push(node.clone());
                 continue;
             };
-            if element.name().raw() != "forms" {
-                nodes.push(node.clone());
-                continue;
-            }
-            if child(element, "objectBelonging")?.is_none()
-                && child(element, "extension")?.is_none()
-                && attribute(element, "extendedConfigurationObject").is_none()
+            if element.name().raw() != "forms"
+                || child(element, "objectBelonging")?.is_none()
+                    && child(element, "extension")?.is_none()
+                    && attribute(element, "extendedConfigurationObject").is_none()
             {
-                nodes.push(XmlNode::Element(stage_owned_form_purposes(
-                    element, owner, inventory,
-                )?));
+                nodes.push(node.clone());
                 continue;
             }
             require_unqualified_element(&[root], element)?;
@@ -110,6 +105,8 @@ impl Forms {
             let form = format!("{owner}/Forms/{name}");
             let current = format!("{form}/Form.form");
             let sidecar = format!("{form}/Module.bsl");
+            let has_body = inventory.contains(current.as_str());
+            let has_module = inventory.contains(sidecar.as_str());
             let base_prefix = format!("{form}/BaseForm/");
             let base_items: Vec<_> = inventory
                 .iter()
@@ -117,16 +114,19 @@ impl Forms {
                 .collect();
             let base_exists = base_items.contains(&"Form.form");
 
-            let (body, module_only) = if inventory.contains(current.as_str()) && extended_form {
+            let (body, module_only) = if has_body && extended_form {
                 let raw = fs::read(source.join(&current)).map_err(EdtError::source)?;
                 let (bytes, modes) = Calls::prepare(&raw)
                     .map_err(|error| EdtError::new(format!("{current}: {error}")))?;
                 result.staged_bodies.insert(current, bytes);
                 (Some(modes), None)
-            } else if !inventory.contains(current.as_str())
-                && inventory.contains(sidecar.as_str())
-                && base_items.is_empty()
-            {
+            } else if !has_body && base_items.is_empty() && !extended_form {
+                // The EDT exporter reaches a form module through the loaded Form model.
+                if has_module {
+                    result.consumed.insert(sidecar);
+                }
+                (None, None)
+            } else if !has_body && has_module && base_items.is_empty() {
                 let module = fs::read(source.join(&sidecar)).map_err(EdtError::source)?;
                 std::str::from_utf8(&module).map_err(EdtError::source)?;
                 result.consumed.insert(sidecar);
@@ -229,30 +229,6 @@ impl Forms {
     }
 }
 
-/// A new managed form under a borrowed owner can omit its applicability in
-/// EDT. The native descriptor supplies both purposes in this case.
-fn stage_owned_form_purposes(
-    element: &XmlElement,
-    owner: &str,
-    inventory: &BTreeSet<&str>,
-) -> Result<XmlElement, EdtError> {
-    if element.children().iter().any(
-        |node| matches!(node, XmlNode::Element(member) if member.name().raw() == "usePurposes"),
-    ) {
-        return Ok(element.clone());
-    }
-    let name = required_text(element, "name")?;
-    bounded::component(&name)?;
-    if !inventory.contains(format!("{owner}/Forms/{name}/Form.form").as_str()) {
-        return Ok(element.clone());
-    }
-    let mut children = element.children().to_vec();
-    for purpose in ["PersonalComputer", "MobileDevice"] {
-        children.push(XmlNode::Element(value("usePurposes", purpose)?));
-    }
-    Ok(element.with_children(children))
-}
-
 impl AdoptedForm {
     fn write_descriptor(&self, path: &Path) -> Result<(), EdtError> {
         let bytes = fs::read(path).map_err(EdtError::source)?;
@@ -347,48 +323,5 @@ fn valid_companion(relative: &str) -> bool {
             !name.is_empty() && bounded::component(name).is_ok()
         }
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod owned_purpose_tests {
-    use super::*;
-
-    #[test]
-    fn defaults_only_missing_purposes_on_an_owned_managed_form() -> Result<(), EdtError> {
-        let owner = "Catalogs/Probe";
-        let files = BTreeSet::from(["Catalogs/Probe/Forms/Choice/Form.form"]);
-        for (xml, inventory, expected) in [
-            (
-                "<forms><name>Choice</name></forms>",
-                files.clone(),
-                vec!["PersonalComputer", "MobileDevice"],
-            ),
-            (
-                "<forms><name>Choice</name><usePurposes>PersonalComputer</usePurposes></forms>",
-                files,
-                vec!["PersonalComputer"],
-            ),
-            (
-                "<forms><name>Choice</name></forms>",
-                BTreeSet::new(),
-                vec![],
-            ),
-        ] {
-            let doc = XmlReader::from_slice(xml.as_bytes()).map_err(EdtError::source)?;
-            let staged = stage_owned_form_purposes(doc.root(), owner, &inventory)?;
-            let purposes = staged
-                .children()
-                .iter()
-                .filter_map(|node| match node {
-                    XmlNode::Element(element) if element.name().raw() == "usePurposes" => {
-                        Some(leaf_text(element))
-                    }
-                    _ => None,
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(purposes, expected);
-        }
-        Ok(())
     }
 }

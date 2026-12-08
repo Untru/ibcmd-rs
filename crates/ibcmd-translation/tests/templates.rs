@@ -403,14 +403,22 @@ fn templates_resolve_inherited_prefixes_and_leave_foreign_fields_alone() {
 }
 
 #[test]
-fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let context = temp
-        .path()
-        .join("src/CommonTemplates/Sheet/Template_ro.lstr");
-    fs::create_dir_all(context.parent().unwrap()).unwrap();
-    fs::write(context, "#Translations for: interface\n").unwrap();
-    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+fn language_tool_rebuilds_spreadsheet_targets_even_without_a_context_file() {
+    let dictionaries = [DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &BTreeMap::from([
+            (
+                "src/CommonTemplates/Sheet/Template_ro.lstr".into(),
+                b"Row.4.Cell.5.Content=From dictionary\n".to_vec(),
+            ),
+            (
+                "src/CommonTemplates/Sheet/Template_en.lstr".into(),
+                b"Row.4.Cell.3.Content=Do not override the source\n".to_vec(),
+            ),
+        ]),
+        "Main",
+    )
+    .unwrap()];
     let declared = CELL
         .replace(
             "<v8:content>Static</v8:content></v8:item></tl>",
@@ -419,6 +427,10 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
         .replace(
             "<parameter>SameName</parameter>",
             "<tl>\n <v8:item><v8:lang>ro</v8:lang><v8:content>Target only</v8:content></v8:item>\n</tl>",
+        )
+        .replace(
+            "</row>",
+            "<c><c><f>2</f><tl><v8:item><v8:lang>ro</v8:lang><v8:content>Target to update</v8:content></v8:item></tl></c></c></row>",
         );
     let unbound = "src/CommonTemplates/Unbound/Template.mxlx";
     let tree = SourceTree::new(
@@ -447,6 +459,7 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
     assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
     assert!(!content.contains("Stale"));
     assert!(!content.contains("Target only"));
+    assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>From dictionary</v8:content>"));
     assert!(
         content.contains("<tl/>") || content.contains("<tl></tl>"),
         "{content}"
@@ -458,8 +471,17 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
             .iter()
             .any(|edit| edit.status == PreviewStatus::Cleared)
     );
+    let unbound_sheet = translated
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == unbound)
+        .unwrap();
+    let unbound_content = std::str::from_utf8(unbound_sheet.bytes()).unwrap();
+    assert!(unbound_content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
+    assert!(unbound_content.contains("<languageInfo><id>ro</id>"));
     assert!(
-        !translated
+        translated
             .changed
             .iter()
             .any(|path| path.as_str() == unbound)
@@ -488,6 +510,60 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
             .iter()
             .any(|path| path.as_str() == unbound)
     );
+}
+
+#[test]
+fn edt_spreadsheet_adds_language_infos_in_native_order() {
+    let config = r#"<Configuration>
+  <languages><name>Romanian</name><languageCode>ro</languageCode>
+    <synonym><key>ro</key><value>Română</value></synonym>
+  </languages>
+  <languages><name>Russian</name><languageCode>ru</languageCode>
+    <synonym><key>en</key><value>Russian in English</value></synonym>
+  </languages>
+</Configuration>"#;
+    let options = PreviewOptions {
+        target_languages: &["ro", "ru"],
+        ..options(Edt)
+    };
+    let path = "src/CommonTemplates/Sheet/Template.mxlx";
+    for description in ["<description>English</description>", ""] {
+        let cell = CELL.replace("<description>English</description>", description);
+        let tree = SourceTree::new(vec![
+            entry("src/Configuration/Configuration.mdo", config),
+            entry(path, &cell),
+            entry(
+                ".settings/com.e1c.langtool.v8.dt.prefs",
+                "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+            ),
+        ])
+        .unwrap();
+        let translated = apply_xml_translations(&tree, None, &[], &options).unwrap();
+        let sheet = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        let applied = std::str::from_utf8(sheet.bytes()).unwrap();
+        let infos = applied.split_once("</languageSettings>").unwrap().0;
+        let english = infos.find("<id>en</id><code>English</code>").unwrap();
+        let russian_info = "<id>ru</id><code>Russian</code>";
+        let russian = infos.find(russian_info).unwrap();
+        let russian_description = &infos[russian + russian_info.len()..];
+        assert!(
+            russian_description.starts_with("<description/>")
+                || russian_description.starts_with("<description></description>")
+        );
+        let romanian = infos
+            .find("<id>ro</id><code>Romanian</code><description>Română</description>")
+            .unwrap();
+        assert!(english < russian && russian < romanian, "{infos}");
+        assert_eq!(
+            infos.contains("<description>English</description>"),
+            !description.is_empty()
+        );
+    }
 }
 
 #[test]

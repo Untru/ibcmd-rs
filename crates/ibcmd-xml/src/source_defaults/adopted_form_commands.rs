@@ -1,6 +1,6 @@
-//! EDT's detached BaseForm can retain an obsolete symbolic command name.
-//! The native adopted control then carries the empty command tuple in both
-//! snapshots, while the live button's actual binding belongs to the main form.
+//! EDT's detached BaseForm can retain a symbolic command name declared only
+//! by the main form. An adopted button can inherit that command even when
+//! neither extension layout stores the corresponding native command tuple.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -270,9 +270,8 @@ fn project_button_command_readback(
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
 }
 
-/// Surface the native zero command for an unresolved name in an embedded
-/// snapshot. The caller supplies the main form resolved by the adopted form's
-/// exact metadata UUID, never by the file name alone.
+/// Surface the native zero command for a detached snapshot button bound to
+/// a main-only form command. The caller has resolved the exact adopted UUID.
 pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
     let own = XmlReader::from_slice(expected).ok()?;
     let main = XmlReader::from_slice(inherited).ok()?;
@@ -300,24 +299,24 @@ pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Op
         let Some(current) = same_button(&main_controls, button).and_then(local_command) else {
             continue;
         };
+        let Some(&(_, command_id)) = main_commands
+            .iter()
+            .find(|&&(name, id)| name == current && id > 0)
+        else {
+            continue;
+        };
         if own_commands
             .iter()
             .chain(&snapshot_commands)
-            .chain(&main_commands)
-            .any(|&(name, _)| stale == name)
+            .any(|&(name, id)| name == stale || name == current || id == command_id)
+            || (stale != current && main_commands.iter().any(|&(name, _)| name == stale))
+            || (stale == current && attr(snapshot, "version") != Some("2.20"))
         {
             continue;
         }
-        if main_commands.iter().any(|&(name, id)| {
-            name == current
-                && id > 0
-                && own_commands
-                    .iter()
-                    .chain(&snapshot_commands)
-                    .all(|&(other_name, other_id)| other_name != name && other_id != id)
-        }) {
+        replacements.insert(button.node as *const XmlElement);
+        if stale != current {
             replacements.insert(own_button as *const XmlElement);
-            replacements.insert(button.node as *const XmlElement);
         }
     }
     if replacements.is_empty() {
@@ -421,6 +420,72 @@ mod tests {
             .unwrap()
             .replace("id=\"2\"", "id=\"8\"");
         assert!(project_implicit_button_command_names(&source, moved.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn unchanged_main_only_command_uses_zero_in_the_detached_snapshot() {
+        let outline = |content| format!("<Form xmlns='{FORM_NS}' version='2.20'>{content}</Form>");
+        let button = |binding| {
+            format!(
+                "<ChildItems><UsualGroup name='Actions' id='7'><ChildItems><Button name='AcceptButton' id='9'>{binding}</Button></ChildItems></UsualGroup></ChildItems>"
+            )
+        };
+        let binding = "<CommandName>Form.Command.Accept</CommandName>";
+        let definition = "<Commands><Command name='Accept' id='3'/></Commands>";
+        let inherited = outline(format!("{}{definition}", button(binding)));
+        let source = outline(format!(
+            "{}<BaseForm version='2.20'>{}</BaseForm>",
+            button(""),
+            button(binding),
+        ));
+        let actual = project_stale_base_form_commands(source.as_bytes(), inherited.as_bytes())
+            .expect("main-only local command belongs to the inherited button");
+        let expected = source.replace(binding, "<CommandName>0</CommandName>");
+        assert!(equal_ignoring_source_formatting(
+            &actual,
+            expected.as_bytes()
+        ));
+        assert!(project_stale_base_form_commands(&actual, inherited.as_bytes()).is_none());
+
+        for changed in [
+            source.replacen("id='9'>", &format!("id='9'>{binding}"), 1),
+            source.replacen("id='9'>", "id='9'><CommandName>0</CommandName>", 1),
+            source.replacen("<BaseForm ", &format!("{definition}<BaseForm "), 1),
+            source.replace("</BaseForm>", &format!("{definition}</BaseForm>")),
+            source.replace(
+                "</BaseForm>",
+                "<Commands><Command name='Other' id='3'/></Commands></BaseForm>",
+            ),
+            source.replacen("id='9'", "id='8'", 1),
+            source.replace("Form.Command.Accept", "Form.StandardCommand.Accept"),
+        ] {
+            assert!(
+                project_stale_base_form_commands(changed.as_bytes(), inherited.as_bytes())
+                    .is_none()
+            );
+        }
+        for changed in [
+            inherited.replace(definition, ""),
+            inherited.replace("id='3'", "id='0'"),
+            inherited.replace("id='7'", "id='6'"),
+        ] {
+            assert!(
+                project_stale_base_form_commands(source.as_bytes(), changed.as_bytes()).is_none()
+            );
+        }
+
+        let former = source.replace("Form.Command.Accept", "Form.Command.Former");
+        let reprojected = project_stale_base_form_commands(former.as_bytes(), inherited.as_bytes())
+            .expect("stale symbolic references remain supported");
+        let expected = expected.replacen(
+            "id='9'></Button>",
+            "id='9'><CommandName>0</CommandName></Button>",
+            1,
+        );
+        assert!(equal_ignoring_source_formatting(
+            &reprojected,
+            expected.as_bytes()
+        ));
     }
 
     #[test]
