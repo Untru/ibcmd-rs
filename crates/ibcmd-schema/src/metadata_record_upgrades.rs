@@ -212,8 +212,10 @@ impl LegacyMetadataRecordLayout {
     pub fn common_command_envelope(tag: &str, members: usize) -> bool {
         members == 3 && matches!(tag, "0" | "1")
     }
+    pub const COMMON_COMMAND_TARGET_REVISION: &'static str = "9";
+    pub const COMMON_COMMAND_DEFAULT_BEHAVIOR: &'static str = ",0";
     pub fn common_command_record(tag: &str, members: usize) -> bool {
-        tag == "7" && members == 12
+        matches!(tag, "7" | "8") && members == 12
     }
     pub fn form_has_nested_wrapper(tag: &str, members: usize) -> bool {
         tag == "1" && matches!(members, 2 | 3)

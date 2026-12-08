@@ -104,6 +104,15 @@ fn requested_read_preserves_independent_files_absence_and_legacy_bytes() {
                     .files
                     .get(path)
                     .cloned();
+                if matches!(scenario, Scenario::InvalidDescriptor)
+                    && path == "CommonModules/ФайловаяБазаПроверка.xml"
+                {
+                    assert!(
+                        view.read_file(path).is_err(),
+                        "{scenario:?} {path} must refuse present invalid ReturnValuesReuse"
+                    );
+                    continue;
+                }
                 let (map, normalized) = view.read_file(path).unwrap();
                 assert_eq!(
                     map.files.get(&normalized).cloned(),
