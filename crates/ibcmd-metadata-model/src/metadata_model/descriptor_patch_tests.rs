@@ -214,3 +214,164 @@ fn compiles_command_group_std_picture_and_categories() {
     );
     assert!(!inflated.contains("StdPicture.InformationRegister"));
 }
+
+#[test]
+fn descriptor_context_cache_has_no_strong_reference_cycle() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::metadata_model::DescriptorContext;
+    use ibcmd_metadata_blob::MetadataSourceContext;
+
+    let source = MetadataSourceContext::new(PathBuf::from("nonexistent-descriptor-cache-root"));
+    let weak = {
+        let cached = source
+            .cached_descriptor_context(|| DescriptorContext::from_source_context(&source, "2.20"))
+            .unwrap();
+        Arc::downgrade(&cached)
+    };
+    assert!(weak.upgrade().is_some());
+    drop(source);
+    assert!(
+        weak.upgrade().is_none(),
+        "cached DescriptorContext must drop once MetadataSourceContext is dropped"
+    );
+}
+
+#[test]
+fn common_command_preserves_base_picture_and_parameter_type_when_xml_empty() {
+    let base_picture = r#"{4,1,{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f},"",-1,-1,0,0,""}"#;
+    let base_param = r##"{"Pattern",{"#",cccccccc-cccc-4ccc-cccc-cccccccccccc}}"##;
+    let mut active = b"\xEF\xBB\xBF".to_vec();
+    active.extend_from_slice(
+        format!(
+            "{{1,\n{{2,\n{{1,\n{{2,dddddddd-dddd-4ddd-dddd-dddddddddddd,078a6af8-d22c-4248-9c33-7e90075a3d2c}},\n{{9,\n{base_picture},3,\n{{0}},1,\n{{0,0,0}},0,\n{{1,77ea1b8f-dd79-4717-9dba-5628e7f348cf}},\n{base_param},\n{{3,\n{{1,0,dddddddd-dddd-4ddd-dddd-dddddddddddd}},\"OldCommand\",\n{{1,\"ru\",\"Old synonym\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,0}}\n}}\n}},0}}"
+        )
+        .as_bytes(),
+    );
+    let base_blob = deflate_raw(&active).unwrap();
+    let xml = r#"
+<MetaDataObject xmlns:v8="urn:v8" xmlns:xr="urn:xr">
+  <CommonCommand uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd">
+    <Properties>
+      <Name>RenamedCommand</Name>
+      <Synonym/>
+      <Comment/>
+      <Group>FormCommandBarImportant</Group>
+      <Representation>Picture</Representation>
+      <ToolTip/>
+      <Picture/>
+      <Shortcut/>
+      <IncludeHelpInContents>false</IncludeHelpInContents>
+      <CommandParameterType/>
+      <ParameterUseMode>Single</ParameterUseMode>
+      <ModifiesData>false</ModifiesData>
+      <OnMainServerUnavalableBehavior>Auto</OnMainServerUnavalableBehavior>
+    </Properties>
+  </CommonCommand>
+</MetaDataObject>
+"#;
+
+    let packed = compile_or_patch_descriptor_blob(&base_blob, xml.as_bytes(), None).unwrap();
+    let inflated = compact(&String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap());
+    assert!(inflated.contains("\"RenamedCommand\""), "{inflated}");
+    assert!(inflated.contains(base_picture), "{inflated}");
+    assert!(inflated.contains(base_param), "{inflated}");
+}
+
+#[test]
+fn defined_type_retains_active_generated_ids_when_xml_internal_info_omits_value_id() {
+    let mut active = b"\xEF\xBB\xBF".to_vec();
+    active.extend_from_slice(
+        br#"{1,
+{0,11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222,
+{3,
+{1,0,dddddddd-dddd-4ddd-dddd-dddddddddddd},"OldType",
+{1,"ru","Old synonym"},"",0,0,00000000-0000-0000-0000-000000000000,0},
+{"Pattern",{"S",10,1}}
+},0}"#,
+    );
+    let base_blob = deflate_raw(&active).unwrap();
+    let xml = br#"
+<MetaDataObject xmlns:v8="urn:v8" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable">
+  <DefinedType uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd">
+    <InternalInfo>
+      <xr:GeneratedType name="DefinedType.NewType" category="DefinedType">
+        <xr:TypeId>11111111-1111-4111-8111-111111111111</xr:TypeId>
+      </xr:GeneratedType>
+    </InternalInfo>
+    <Properties>
+      <Name>NewType</Name>
+      <Synonym/>
+      <Comment/>
+      <Type>
+        <v8:Type>xs:boolean</v8:Type>
+      </Type>
+    </Properties>
+  </DefinedType>
+</MetaDataObject>
+"#;
+
+    let packed = compile_or_patch_descriptor_blob(&base_blob, xml, None).unwrap();
+    let inflated = compact(&String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap());
+    assert!(
+        inflated
+            .contains("11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222"),
+        "{inflated}"
+    );
+    assert!(inflated.contains("{\"Pattern\",{\"B\"}}"), "{inflated}");
+}
+
+#[test]
+fn constant_preserves_unrepresented_slot_11_and_handles_missing_type_by_adoption() {
+    let mut active = b"\xEF\xBB\xBF".to_vec();
+    active.extend_from_slice(
+        br#"{1,
+{16,
+{27,
+{2,
+{3,
+{1,0,cccccccc-cccc-4ccc-cccc-cccccccccccc},"OldName",
+{1,"ru","Old synonym"},"Old comment",0,0,00000000-0000-0000-0000-000000000000,0},
+{"Pattern",{"B"}}
+},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},
+aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddddd-dddd-4ddd-dddd-dddddddddddd,eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee,1,0,{0},{0},00000000-0000-0000-0000-000000000000,1,0,ffffffff-ffff-4fff-ffff-ffffffffffff,99999999-9999-4999-9999-999999999999,0,0},0}"#,
+    );
+    let base_blob = deflate_raw(&active).unwrap();
+
+    // Adopted constant without <Type> retains the active Boolean pattern and slot 11 == 1.
+    let adopted_xml = br#"
+<MetaDataObject xmlns:v8="urn:v8">
+  <Constant uuid="cccccccc-cccc-4ccc-cccc-cccccccccccc">
+    <Properties>
+      <ObjectBelonging>Adopted</ObjectBelonging>
+      <Name>AdoptedConstant</Name>
+      <Synonym/>
+      <Comment/>
+    </Properties>
+  </Constant>
+</MetaDataObject>
+"#;
+    let packed = compile_or_patch_descriptor_blob(&base_blob, adopted_xml, None).unwrap();
+    let inflated = compact(&String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap());
+    assert!(inflated.contains("\"AdoptedConstant\""), "{inflated}");
+    assert!(inflated.contains("{\"Pattern\",{\"B\"}}"), "{inflated}");
+    assert!(
+        inflated.contains("00000000-0000-0000-0000-000000000000,1,0,ffffffff"),
+        "slot 11 must be preserved: {inflated}"
+    );
+
+    // Non-adopted constant missing <Type> is rejected fail-closed.
+    let own_missing_type = br#"
+<MetaDataObject xmlns:v8="urn:v8">
+  <Constant uuid="cccccccc-cccc-4ccc-cccc-cccccccccccc">
+    <Properties>
+      <Name>MissingTypeConstant</Name>
+      <Synonym/>
+      <Comment/>
+    </Properties>
+  </Constant>
+</MetaDataObject>
+"#;
+    assert!(compile_or_patch_descriptor_blob(&base_blob, own_missing_type, None).is_err());
+}

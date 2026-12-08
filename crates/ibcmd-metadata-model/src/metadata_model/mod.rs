@@ -293,7 +293,7 @@ impl DescriptorContext {
         Ok(Self {
             root,
             index,
-            source: source.clone(),
+            source: source.clone_without_descriptor_cache(),
             version: version.to_string(),
         })
     }

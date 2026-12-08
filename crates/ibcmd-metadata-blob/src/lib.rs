@@ -450,6 +450,14 @@ impl MetadataSourceContext {
         &self.external_objects
     }
 
+    /// Clone this source context without sharing its descriptor context cache,
+    /// breaking strong reference cycles when a cached context retains a source.
+    pub fn clone_without_descriptor_cache(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.descriptor_context_cache = Arc::new(std::sync::OnceLock::new());
+        cloned
+    }
+
     pub fn cached_descriptor_context<T: Send + Sync + 'static>(
         &self,
         build: impl FnOnce() -> Result<T>,
