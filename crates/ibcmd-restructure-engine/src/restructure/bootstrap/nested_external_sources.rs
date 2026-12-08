@@ -1146,12 +1146,99 @@ pub struct ExistingEdsFieldPlan {
     pub owner_after: Vec<u8>,
 }
 
+/// One explicitly selected Table XML and its held configuration.
+pub struct ExistingEdsTableSource<'a> {
+    pub active: &'a BTreeMap<String, Vec<u8>>,
+    pub owner: uuid::Uuid,
+    pub profile: super::BootstrapProfile,
+    pub path: &'a str,
+    pub xml: &'a [u8],
+}
+
+/// A verified descriptor replacement for one existing Table.
+#[derive(Debug)]
+pub struct ExistingEdsTableEdit {
+    pub table: uuid::Uuid,
+    pub field: uuid::Uuid,
+    pub packed: Vec<u8>,
+}
+
+/// Bind and compile a single selected held Table descriptor, without writes.
+pub fn prepare_existing_eds_table_source(
+    input: &ExistingEdsTableSource<'_>,
+) -> Result<Option<ExistingEdsTableEdit>> {
+    use ibcmd_metadata_model::metadata_model::{export::decode_object, root::export::stored_shape};
+
+    let retained = bind_retained_graph(input.active, input.owner, input.profile)?;
+    let table = retained
+        .source
+        .children
+        .iter()
+        .find(|child| {
+            child.kind == eds::TABLE_KIND
+                && child.path.to_string_lossy().replace('\\', "/") == input.path
+        })
+        .context("selected path is not the declared retained EDS Table")?;
+    let export = &retained.export;
+    let anchor = Path::new("ibcmd-closed-retained-eds-source");
+    let owner = &retained.graph.root.descriptor;
+    let owner_tree = &retained.descriptors[&owner.header.uuid];
+    let document = |kind, tree| -> Result<Arc<Vec<u8>>> {
+        let xml = write_document(&decode_object(kind, tree, export)?, &export.version);
+        Ok(Arc::new(xml.into_bytes()))
+    };
+    let owner_path = anchor
+        .join(root::COLLECTION)
+        .join(format!("{}.xml", owner.header.name));
+    let mut sources = retained.source.source_files(anchor, export)?;
+    sources.push((owner_path, document(root::KIND, owner_tree)?));
+    sources.push((
+        anchor.join("Configuration.xml"),
+        document("Configuration", &retained.root_tree)?,
+    ));
+    let path = anchor.join(&table.path);
+    let (_, selected) = sources
+        .iter_mut()
+        .find(|(entry, _)| *entry == path)
+        .context("retained EDS Table is absent from the closed descriptor inventory")?;
+    *selected = Arc::new(input.xml.to_vec());
+    let compiler = DescriptorContext::with_closed_files(
+        anchor,
+        &export.version,
+        &sources,
+        stored_shape(&retained.root_tree)?,
+    )?;
+    let Some((field, compiled)) = external_data_source_children::compile_retained_table_field(
+        &path,
+        input.xml,
+        &table.tree,
+        export,
+        &compiler,
+    )?
+    else {
+        return Ok(None);
+    };
+    let source = MetadataXml::parse(input.xml)?;
+    let header = restore_projected_header(Header::of_child(source.object()?)?);
+    let table = wire_uuid(&header.uuid)?;
+    let descriptor = Descriptor::decode(eds::TABLE_KIND, input.xml, header, &compiler)?;
+    validate_appended_member(&retained, &descriptor, field)?;
+    Ok(Some(ExistingEdsTableEdit {
+        table,
+        field,
+        packed: deflate(&serialize_row(&compiled))?,
+    }))
+}
+
 struct RetainedGraph {
     configuration: String,
     root_class: String,
     graph: Graph,
     identities: BTreeSet<uuid::Uuid>,
     descriptors: BTreeMap<String, Brace>,
+    root_tree: Brace,
+    source: StagedGraph,
+    export: ExportContext,
 }
 
 impl ChildIndex<'_> {
@@ -1293,7 +1380,32 @@ fn bind_retained_graph(
         graph,
         identities,
         descriptors,
+        root_tree,
+        source: selected
+            .remove(&owner)
+            .context("retained EDS source graph is absent")?,
+        export: context,
     })
+}
+
+fn validate_appended_member(
+    retained: &RetainedGraph,
+    table: &Descriptor,
+    appended: uuid::Uuid,
+) -> Result<()> {
+    let member = table
+        .members
+        .last()
+        .context("appended EDS Field is absent")?;
+    ensure!(
+        wire_uuid(&member.header.uuid)? == appended
+            && member.nullable
+            && column(member)?.0.tag == service::STRING
+            && !member.source.is_empty()
+            && !retained.identities.contains(&appended),
+        "retained EDS append is not a new nullable String field"
+    );
+    Ok(())
 }
 
 fn measured_table_field<'a>(
@@ -1321,18 +1433,7 @@ fn measured_table_field<'a>(
                 let appended =
                     external_data_source_children::appended_table_field(before, after, id)?
                         .context("Table descriptor change is not one retained Field append")?;
-                let member = model
-                    .members
-                    .last()
-                    .context("appended EDS Field is absent")?;
-                ensure!(
-                    wire_uuid(&member.header.uuid)? == appended
-                        && member.nullable
-                        && column(member)?.0.tag == service::STRING
-                        && !member.source.is_empty()
-                        && !old.identities.contains(&appended),
-                    "retained EDS append is not a new nullable String field"
-                );
+                validate_appended_member(old, model, appended)?;
                 field = Some(appended);
             }
         } else if before != after {

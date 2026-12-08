@@ -1084,6 +1084,53 @@ pub fn verify_staged_child(
     Ok(())
 }
 
+/// Reconstruct a selected existing Table against the caller's closed source
+/// graph, keeping the complete retained descriptor except for one new Field.
+#[doc(hidden)]
+pub fn compile_retained_table_field(
+    path: &std::path::Path,
+    original: &[u8],
+    stored: &Brace,
+    export: &ExportContext,
+    context: &super::DescriptorContext,
+) -> Result<Option<(uuid::Uuid, Brace)>> {
+    use super::xml::MetadataXml;
+
+    let document = MetadataXml::parse(original)?;
+    anyhow::ensure!(
+        document.version() == Some(&export.version)
+            && context.version == export.version
+            && export.compat == super::objects::parts::compatibility(context),
+        "selected EDS Table XML dialect differs from the retained profile"
+    );
+    let entry = document.object()?;
+    let table = Row::parse(stored, schema::TABLE_KIND)?.header(schema::TABLE_KIND)?;
+    anyhow::ensure!(
+        entry.name == schema::TABLE_KIND
+            && Element::attr(entry, "uuid") == Some(&table.uuid)
+            && Element::child(entry, schema::XML_PROPERTIES)
+                .and_then(|properties| properties.child_text("Name"))
+                == Some(&table.name),
+        "selected EDS Table source identity differs from the retained descriptor"
+    );
+    let object = super::ObjectXml {
+        element: entry,
+        kind: schema::TABLE_KIND,
+        uuid: table.uuid.clone(),
+        name: table.name,
+        path,
+    };
+    let compiled = super::external_data_source_children_compile::compile_table(
+        &object, original, context, export,
+    )?;
+    if compiled == *stored {
+        return Ok(None);
+    }
+    let field = appended_table_field(stored, &compiled, &table.uuid)?
+        .ok_or_else(|| anyhow!("selected EDS Table is not one retained Field append"))?;
+    Ok(Some((field, compiled)))
+}
+
 fn child_objects(
     kind: &str,
     row: &Row<'_>,

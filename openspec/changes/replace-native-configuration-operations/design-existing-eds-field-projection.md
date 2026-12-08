@@ -39,6 +39,27 @@ physical schema validation, stage rebinding under the File writer lock,
 generation/vector preservation, repeat, and atomic publication require a
 separate executor increment.
 
+## Selected Table source
+
+The intake reconstructs a closed descriptor inventory from the retained
+configuration and the single declared external-source graph. It substitutes
+only the selected Table XML, using the canonical relative path from the
+held owner. The shared typed inverse validates that XML in the held dialect
+and verifies the complete source against the reconstructed descriptor.
+The append classifier compares the complete retained field prefix and all
+other stored tokens, and the shared service validator checks the new field's
+type, nullability, source name and identity against the retained census.
+An identical descriptor yields no replacement. A valid append returns the
+packed Table row with its Table and Field identities for the File stage
+owner to bind under its publication guard.
+
+The same retained-archive replay also checks the selected XML against two
+independent complete staged Table rows. It SHA-256 binds both the XML and
+storage snapshots and compares the full inflated Table payload. The replay
+checks repeat, path aliases, wrong owner, dialect and Table identity, prior
+property and field edits, a non-nullable field and a sibling identity alias
+on both platform profiles.
+
 ## Independent acceptance
 
 Reproduce the current refusal using a copied compact staged File control.

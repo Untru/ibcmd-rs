@@ -161,7 +161,8 @@ impl Default for BootstrapOptions {
 }
 
 pub use nested_external_sources::{
-    ExistingEdsFieldInput, ExistingEdsFieldPlan, project_existing_eds_field,
+    ExistingEdsFieldInput, ExistingEdsFieldPlan, ExistingEdsTableEdit, ExistingEdsTableSource,
+    prepare_existing_eds_table_source, project_existing_eds_field,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

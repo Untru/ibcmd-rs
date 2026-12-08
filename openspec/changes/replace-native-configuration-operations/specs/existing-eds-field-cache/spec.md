@@ -23,3 +23,25 @@ original allocated virtual relation and complete held service preimages.
 - **GIVEN** the already applied verified descriptors and held cache rows
 - **WHEN** the previously appended field is present unchanged in both descriptor inventories
 - **THEN** the read-only planner returns no cache replacement and retains the complete verified affected EDB payloads
+
+### Requirement: Selected source intake for an existing external-source Table
+
+The source intake SHALL compile exactly one selected Table descriptor against the retained graph of the declared owner for either measured platform profile. It SHALL return a compiled row only for one authored, nullable String field appended after the complete retained field list.
+
+#### Scenario: The selected descriptor adds one field to the retained Table
+
+- **GIVEN** the exact canonical Table path, its matching XML dialect and the complete active descriptor inventory of the declared external source
+- **WHEN** the selected XML appends one new nullable String field
+- **THEN** intake verifies both the full XML and the complete retained descriptor, and returns just the owning Table row with every previous token preserved
+
+#### Scenario: The changed descriptor is unbound or outside the measured append
+
+- **GIVEN** a different owner, path or dialect, a changed prior field or parent property, an aliased identity or an unrepresented new field
+- **WHEN** intake verifies the source against the retained configuration
+- **THEN** intake refuses without returning a replacement row or writing any data
+
+#### Scenario: The selected Table already contains the authored field
+
+- **GIVEN** a complete selected descriptor identical to the retained Table projection
+- **WHEN** intake validates it against the retained graph
+- **THEN** intake returns no row replacement
