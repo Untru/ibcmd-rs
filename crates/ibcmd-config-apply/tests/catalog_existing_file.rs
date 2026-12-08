@@ -12,6 +12,11 @@ use ibcmd_config_apply::{file_apply, restructure::bootstrap::BootstrapProfile, s
 use ibcmd_filedb::{Cell, ConfigRow, FieldKind, FileDb, Mutation, Timestamp, open_for_write};
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
 use ibcmd_restructure::names::{DbNames, deflate};
+use ibcmd_restructure::service_cache::rows::{NAMES_TABLES, XDTO};
+use ibcmd_restructure_engine::restructure::{
+    caches::{names_tables::NamesTables, xdto_types::reference_property},
+    xdto::Model,
+};
 use uuid::Uuid;
 
 #[path = "../../../tests/common/owner_members.rs"]
@@ -388,10 +393,44 @@ fn verify_catalog_addition(reference: Option<&str>) {
         }
         db.verify_table_indexes(&table).unwrap();
         assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let reference_table = reference.map(|target| {
+            let params = db.config_rows("PARAMS").unwrap();
+            let cache = |name| {
+                let row = params.iter().find(|row| row.file_name == name).unwrap();
+                ibcmd_restructure::names::inflate(&row.binary).unwrap()
+            };
+            let names = NamesTables::parse(&cache(NAMES_TABLES)).unwrap();
+            let binding = names
+                .entries
+                .iter()
+                .find(|entry| entry.name == format!("Catalog.{target}"))
+                .unwrap();
+            let model = Model::open(&cache(XDTO)).unwrap();
+            let field = reference_property("ExtraText", &format!("CatalogRef.{target}"), false);
+            assert!(
+                std::str::from_utf8(model.xml())
+                    .unwrap()
+                    .contains(field.trim())
+            );
+            binding.table.as_ref().unwrap().sql.clone()
+        });
         drop(db);
         let mut session = open_for_write(&scratch.0).unwrap();
         let after = file::read(&mut session).unwrap();
         assert!(after.configuration.validate().unwrap().staged.is_none());
+        if let Some(target) = reference_table {
+            use ibcmd_restructure::schema::{DbSchema, TypeEntry};
+
+            let schema = DbSchema::parse(&after.configuration.published_schema).unwrap();
+            let view = schema.named(table.trim_start_matches('_')).unwrap();
+            let fields = view.fields().unwrap();
+            let field = fields
+                .iter()
+                .find(|field| field.name == format!("Fld{added}"))
+                .unwrap();
+            assert_eq!(field.types, [TypeEntry::new("R", 0, 0, &target, 3)]);
+            assert!(!field.nullable);
+        }
         drop(session);
         let published = fs::read(&image).unwrap();
         assert!(apply_exact(&scratch.0, profile).unwrap().nothing_to_apply);
@@ -402,6 +441,43 @@ fn verify_catalog_addition(reference: Option<&str>) {
         );
         assert_eq!(fs::read(&image).unwrap(), published);
         assert_eq!(fs::read(&backup).unwrap(), before);
+    }
+}
+
+#[test]
+fn existing_catalog_refuses_duplicate_reference_target_binding() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage(&scratch.0, profile, false);
+        apply_exact(&scratch.0, profile).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut params = db.config_rows("PARAMS").unwrap();
+        drop(db);
+        let row = params
+            .iter_mut()
+            .find(|row| row.file_name == NAMES_TABLES)
+            .unwrap();
+        let mut names =
+            NamesTables::parse(&ibcmd_restructure::names::inflate(&row.binary).unwrap()).unwrap();
+        let duplicate = names
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Catalog.CovTemplate")
+            .unwrap()
+            .clone();
+        names.entries.push(duplicate);
+        row.binary = deflate(&names.render()).unwrap();
+        row.data_size = row.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        stage_catalog(&scratch.0, profile, true, false, false, Some("CovTemplate"));
+        assert_refusal(
+            &scratch.0,
+            profile,
+            "does not uniquely bind its type in NamesTables",
+        );
     }
 }
 

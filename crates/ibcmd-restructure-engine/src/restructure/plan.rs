@@ -122,6 +122,8 @@ pub struct PlanOptions {
     /// Leave the object registry (`Params` `1a621f0f-....si`) as it is, stale.
     pub skip_registry: bool,
     pub name_allocation: NameAllocation,
+    /// The one retained direct Catalog reference already bound by the File adapter.
+    pub file_catalog_reference: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1163,6 +1165,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             &main_names,
             &prepared,
             !created.is_empty(),
+            options.file_catalog_reference.as_deref(),
         )?),
     };
     let mut running = Running {

@@ -27,6 +27,7 @@ impl ReusableNames {
         names: &DbNames,
         prepared: &[Prepared],
         creates_objects: bool,
+        file_catalog_reference: Option<&str>,
     ) -> Result<Self> {
         let catalog_kind = ObjectKind::Catalog.table_kind();
         let measured_scope = !creates_objects
@@ -47,9 +48,10 @@ impl ReusableNames {
                                 attribute.uuid == *uuid
                                     && attribute.indexing == Some(0)
                                     && attribute.usage == Some(0)
-                                    && type_entries(&attribute.pattern_node)
+                                    && (file_catalog_reference == Some(attribute.uuid.as_str())
+                                        || type_entries(&attribute.pattern_node)
                                         .and_then(|entries| field_columns(&FieldEntry::new(ATTRIBUTE_FIELD_KIND, false, entries)))
-                                        .is_ok_and(|columns| matches!(columns.as_slice(), [column] if matches!(column.sql_type, SqlType::NVarChar(_))))
+                                        .is_ok_and(|columns| matches!(columns.as_slice(), [column] if matches!(column.sql_type, SqlType::NVarChar(_)))))
                             })
                         })
                 });

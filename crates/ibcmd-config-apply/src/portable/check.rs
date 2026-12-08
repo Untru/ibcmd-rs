@@ -102,7 +102,7 @@ impl<'a> Rows<'a> {
             .all(|row| row.attributes == first.attributes && row.name == first.name)
     }
 
-    fn plain(&self, name: &str) -> Result<Option<Vec<u8>>> {
+    pub(super) fn plain(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.stored(name)
             .map(|row| inflate_complete_row(&row))
             .transpose()
