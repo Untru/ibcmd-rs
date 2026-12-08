@@ -18,43 +18,22 @@ pub(crate) fn english_format_keys(value: &str) -> Cow<'_, str> {
         let Some(end) = format_value_end(&field[equals + 1..]) else {
             return Cow::Borrowed(value);
         };
-        // These pairs are FormatStringParameter locale names, as used by
-        // FormatInternalizeTokenProvider. The values are 1C format syntax.
-        let parameter = key.to_uppercase();
-        let replacement = match parameter.as_str() {
-            "Л" => Some("L"),
-            "ЧЦ" => Some("ND"),
-            "ЧДЦ" => Some("NFD"),
-            "ЧС" => Some("NS"),
-            "ЧРД" => Some("NDS"),
-            "ЧРГ" => Some("NGS"),
-            "ЧН" => Some("NZ"),
-            "ЧВН" => Some("NLZ"),
-            "ЧГ" => Some("NG"),
-            "ЧО" => Some("NN"),
-            "БЛ" => Some("BF"),
-            "БИ" => Some("BT"),
-            "ДФ" => Some("DF"),
-            "ДЛФ" => Some("DLF"),
-            _ => None,
-        };
         let start = value.len() - field.len();
-        if let Some(replacement) = replacement {
-            output.push_str(&value[copied..start]);
-            output.push_str(replacement);
-            copied = start + key.len();
-        }
-        if matches!(parameter.as_str(), "ДФ" | "DF" | "ДЛФ" | "DLF") {
-            let raw = &field[equals + 1..equals + 1 + end];
-            let raw = raw.strip_suffix(';').unwrap_or(raw);
-            let trimmed = raw.trim_start();
-            let offset = start + equals + 1 + raw.len() - trimmed.len();
-            let mask = trimmed.trim_end();
-            let local_date = matches!(parameter.as_str(), "ДЛФ" | "DLF");
-            if let Some(replacement) = english_date_value(mask, local_date) {
+        let raw = &field[equals + 1..equals + 1 + end];
+        let raw = raw.strip_suffix(';').unwrap_or(raw);
+        let trimmed = raw.trim_start();
+        let argument = trimmed.trim_end();
+        if let Some((english_name, english_value)) = english_parameter(key, argument) {
+            if english_name != key {
+                output.push_str(&value[copied..start]);
+                output.push_str(english_name);
+                copied = start + key.len();
+            }
+            if let Some(replacement) = english_value {
+                let offset = start + equals + 1 + raw.len() - trimmed.len();
                 output.push_str(&value[copied..offset]);
                 output.push_str(&replacement);
-                copied = offset + mask.len();
+                copied = offset + argument.len();
             }
         }
         remaining = &field[equals + 1 + end..];
@@ -66,7 +45,98 @@ pub(crate) fn english_format_keys(value: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
-fn english_date_value(raw: &str, local_date: bool) -> Option<String> {
+enum ValueCodec {
+    DateMask,
+    Vocabulary(&'static [(&'static str, &'static str)]),
+    Boolean,
+}
+
+fn english_parameter(key: &str, value: &str) -> Option<(&'static str, Option<String>)> {
+    use ValueCodec::{Boolean, DateMask, Vocabulary};
+    // FormatStringParameter supplies the core pairs. Language Tool's
+    // FormatInternalizeTokenProvider adds the other names and value codecs.
+    let (name, codec) = match key {
+        "Л" => ("L", None),
+        "ЧЦ" => ("ND", None),
+        "ЧДЦ" => ("NFD", None),
+        "ЧРД" => ("NDS", None),
+        "ЧРГ" => ("NGS", None),
+        "ЧН" => ("NZ", None),
+        "ЧВН" => ("NLZ", None),
+        "ЧГ" => ("NG", None),
+        "ЧО" => ("NN", None),
+        "БЛ" => ("BF", None),
+        "БИ" => ("BT", None),
+        "ЧФ" => ("NF", None),
+        "ФП" => ("FP", None),
+        "ДФ" | "DF" => ("DF", Some(DateMask)),
+        "ДЛФ" | "DLF" => (
+            "DLF",
+            Some(Vocabulary(&[
+                ("Д", "D"),
+                ("ДД", "DD"),
+                ("В", "T"),
+                ("ДВ", "DT"),
+                ("ДДВ", "DDT"),
+            ])),
+        ),
+        "ПД" => (
+            "CS",
+            Some(Vocabulary(&[
+                ("Именительный", "Nominative"),
+                ("Родительный", "Genitive"),
+                ("Дательный", "Dative"),
+                ("Винительный", "Accusative"),
+                ("Творительный", "Instrumental"),
+                ("Предложный", "Prepositional"),
+            ])),
+        ),
+        "ПЛ" => (
+            "GN",
+            Some(Vocabulary(&[
+                ("Мужской", "Masculine"),
+                ("Женский", "Feminine"),
+            ])),
+        ),
+        "ПЧ" => (
+            "NP",
+            Some(Vocabulary(&[
+                ("Число", "Number"),
+                ("ЧислоПрописью", "NumberInWords"),
+                ("ЧислоСОкончанием", "NumberWithEnding"),
+                ("Авто", "Auto"),
+            ])),
+        ),
+        "ИИ" => (
+            "AU",
+            Some(Vocabulary(&[
+                ("НеИспользовать", "DontUse"),
+                ("Использовать", "Use"),
+            ])),
+        ),
+        "ЧС" => (
+            "NS",
+            Some(Vocabulary(&[
+                ("Количественное", "Cardinal"),
+                ("Порядковое", "Ordinal"),
+            ])),
+        ),
+        "ДП" => ("DE", Some(Boolean)),
+        "НП" => ("SN", Some(Boolean)),
+        "НД" => ("FN", Some(Boolean)),
+        _ => return None,
+    };
+    let translated = codec.and_then(|codec| english_format_value(value, codec));
+    // These overloaded names only change meaning when the value is recognized.
+    let name = match (key, translated.is_some()) {
+        ("ЧС", true) => "NM",
+        ("ДП", true) => "FS",
+        _ => name,
+    };
+    Some((name, translated))
+}
+
+fn english_format_value(raw: &str, codec: ValueCodec) -> Option<String> {
     let quote = raw.chars().next().filter(|c| matches!(c, '\'' | '"'));
     let value = if let Some(quote) = quote {
         let doubled = format!("{quote}{quote}");
@@ -74,18 +144,17 @@ fn english_date_value(raw: &str, local_date: bool) -> Option<String> {
     } else {
         Cow::Borrowed(raw)
     };
-    let translated = if local_date {
-        match value.as_ref() {
-            "Д" => "D",
-            "ДД" => "DD",
-            "В" => "T",
-            "ДВ" => "DT",
-            "ДДВ" => "DDT",
+    let translated = match codec {
+        ValueCodec::DateMask => english_date_mask(&value),
+        ValueCodec::Vocabulary(words) => words
+            .iter()
+            .find_map(|&(source, target)| (value.as_ref() == source).then_some(target))?
+            .to_owned(),
+        ValueCodec::Boolean => match value.to_lowercase().as_str() {
+            "истина" => "True".to_owned(),
+            "ложь" => "False".to_owned(),
             _ => return None,
-        }
-        .to_owned()
-    } else {
-        english_date_mask(&value)
+        },
     };
     if translated == value.as_ref() {
         return None;
@@ -138,7 +207,7 @@ fn english_date_mask(value: &str) -> String {
 }
 
 /// Include the separator in the consumed range. Quoted values can contain
-/// semicolons and doubled quote escapes, and are copied byte for byte.
+/// semicolons and doubled quote escapes.
 fn format_value_end(value: &str) -> Option<usize> {
     let trimmed = value.trim_start();
     let Some(quote @ (b'\'' | b'"')) = trimmed.as_bytes().first().copied() else {
@@ -189,6 +258,40 @@ mod tests {
             (r#"ДФ="дд ""мм"" ММ""#, r#"DF="dd ""мм"" MM""#),
             ("DF=д/М/к/г ч:м:с в", "DF=d/M/q/y h:m:s t"),
             ("  ДЛФ = 'ДВ' ; ЧДЦ=2", "  DLF = 'DT' ; NFD=2"),
+        ] {
+            assert_eq!(english_format_keys(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn internalizes_enumerated_format_values_only_for_their_parameter() {
+        for (input, expected) in [
+            ("ПД=Именительный; ПЛ=Мужской", "CS=Nominative; GN=Masculine"),
+            ("ПД=Родительный; ПЛ='Женский'", "CS=Genitive; GN='Feminine'"),
+            ("ПД=Дательный; ПЧ=Число", "CS=Dative; NP=Number"),
+            (
+                "ПД=Винительный; ПЧ=ЧислоПрописью",
+                "CS=Accusative; NP=NumberInWords",
+            ),
+            (
+                "ПД=Творительный; ПЧ=ЧислоСОкончанием",
+                "CS=Instrumental; NP=NumberWithEnding",
+            ),
+            ("ПД=Предложный; ПЧ=Авто", "CS=Prepositional; NP=Auto"),
+            ("ИИ=Использовать; ЧС=Количественное", "AU=Use; NM=Cardinal"),
+            ("ИИ=НеИспользовать; ЧС=Порядковое", "AU=DontUse; NM=Ordinal"),
+            ("ЧС=2; ДП=ИСТИНА", "NS=2; FS=True"),
+            ("ДП=ложь", "FS=False"),
+            ("ДП=—; НП=Истина; НД='ЛОЖЬ'", "DE=—; SN=True; FN='False'"),
+            ("НП=????", "SN=????"),
+            (
+                "ЧФ=Порядковое; ФП='Формат'; БЛ=Истина",
+                "NF=Порядковое; FP='Формат'; BF=Истина",
+            ),
+            (
+                "ПД=родительный; ПЛ=Неизвестно; Unknown=ложь; NM=Порядковое; DE=истина; чдц=2",
+                "CS=родительный; GN=Неизвестно; Unknown=ложь; NM=Порядковое; DE=истина; чдц=2",
+            ),
         ] {
             assert_eq!(english_format_keys(input), expected, "{input}");
         }

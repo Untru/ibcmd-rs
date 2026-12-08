@@ -859,46 +859,17 @@ fn form_source_roundtrip_matches(
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
     {
         let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
+        if super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
+            && let Some(projected) =
+                source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
+        {
+            expected = Cow::Owned(projected);
+        }
         if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
             && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
         {
             if let Some(projected) =
-                source_defaults::project_stale_base_form_commands(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_table_command_sets(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_dynamic_list_paths(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_bindings(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_row_pictures(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_picture_decorations(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_base_form_titles(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_layout(&expected, &main)
+                source_defaults::project_adopted_form_inheritance(&expected, &main)
             {
                 expected = Cow::Owned(projected);
             }

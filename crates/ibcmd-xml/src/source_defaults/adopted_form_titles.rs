@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::adopted_form_commands::{controls, form, matching_control, rewrite, snapshot};
 use super::adopted_form_data_paths::field;
 use super::{attr, elements, scalar};
+use crate::source_comparison::source_elements_equal;
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const LOCALIZED_NS: &str = "http://v8.1c.ru/8.1/data/core";
@@ -16,8 +17,17 @@ const LOCALIZED_PROPERTIES: &[&str] = &[
     "FooterText",
     "Format",
     "EditFormat",
+    "CollapsedRepresentationTitle",
 ];
-const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &["Title", "ToolTip", "WarningOnEdit"];
+const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &[
+    "Title",
+    "ToolTip",
+    "WarningOnEdit",
+    "InputHint",
+    "Format",
+    "EditFormat",
+    "CollapsedRepresentationTitle",
+];
 
 /// The caller has resolved the main form by the exact adopted metadata UUID.
 /// Only matching controls can inherit localized properties from that form.
@@ -46,19 +56,27 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         let Some(parent) = matching_control(&main_controls, saved) else {
             continue;
         };
-        let properties: Vec<_> = LOCALIZED_PROPERTIES
-            .iter()
-            .filter_map(|name| inherited_property(saved.node, live.node, parent.node, name))
-            .collect();
-        if !properties.is_empty() {
-            updates.insert(saved.node as *const XmlElement, (properties, live.node));
-        }
-        let properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
-            .iter()
-            .filter_map(|name| inherited_active_property(saved.node, live.node, parent.node, name))
-            .collect();
-        if !properties.is_empty() {
-            updates.insert(live.node as *const XmlElement, (properties, live.node));
+        let layers = std::iter::once((saved.node, live.node, parent.node)).chain(
+            matching_extended_tooltips(saved.node, live.node, parent.node),
+        );
+        for (saved, live, parent) in layers {
+            let choice_list = inherited_choice_captions(saved, live, parent);
+            let base_properties: Vec<_> = LOCALIZED_PROPERTIES
+                .iter()
+                .filter_map(|name| inherited_property(saved, live, parent, name))
+                .chain(choice_list.iter().cloned())
+                .collect();
+            if !base_properties.is_empty() {
+                updates.insert(saved as *const XmlElement, (base_properties, live));
+            }
+            let active_properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
+                .iter()
+                .filter_map(|name| inherited_active_property(saved, live, parent, name))
+                .chain(choice_list)
+                .collect();
+            if !active_properties.is_empty() {
+                updates.insert(live as *const XmlElement, (active_properties, live));
+            }
         }
     }
     if updates.is_empty() {
@@ -72,6 +90,100 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+fn matching_extended_tooltips<'a>(
+    saved: &'a XmlElement,
+    live: &'a XmlElement,
+    parent: &'a XmlElement,
+) -> Option<(&'a XmlElement, &'a XmlElement, &'a XmlElement)> {
+    let saved = field(saved, "ExtendedTooltip")??;
+    let live = field(live, "ExtendedTooltip")??;
+    let parent = field(parent, "ExtendedTooltip")??;
+    let name = attr(parent, "name")?;
+    (attr(saved, "name") == Some(name) && attr(live, "name") == Some(name))
+        .then_some((saved, live, parent))
+}
+
+/// ChoiceList is one ordered property in the model. Its typed values and
+/// every saved locale must match before any caption inherits another value.
+fn inherited_choice_captions(
+    saved: &XmlElement,
+    live: &XmlElement,
+    main: &XmlElement,
+) -> Option<XmlElement> {
+    let saved = field(saved, "ChoiceList")??;
+    let live = field(live, "ChoiceList")??;
+    let main = field(main, "ChoiceList")??;
+    let saved_items: Vec<_> = elements(saved).collect();
+    let live_items: Vec<_> = elements(live).collect();
+    let main_items: Vec<_> = elements(main).collect();
+    if !is_plain_container(saved)
+        || !is_plain_container(live)
+        || !is_plain_container(main)
+        || saved_items.len() != live_items.len()
+        || main_items.len() != live_items.len()
+    {
+        return None;
+    }
+    let mut changes = BTreeMap::new();
+    for ((saved, live), main) in saved_items.into_iter().zip(live_items).zip(main_items) {
+        let (saved_info, saved_title) = choice_item(saved)?;
+        let (live_info, live_title) = choice_item(live)?;
+        let (main_info, main_title) = choice_item(main)?;
+        if !source_elements_equal(&live_info, &saved_info)
+            || !source_elements_equal(&live_info, &main_info)
+        {
+            return None;
+        }
+        match (saved_title, live_title, main_title) {
+            (None, None, None) => (),
+            (Some(saved), Some(live), Some(main)) => {
+                let (saved_map, live_map, main_map) = (
+                    localized_variants(saved)?,
+                    localized_variants(live)?,
+                    localized_variants(main)?,
+                );
+                if !same_localized_variants(&saved_map, &live_map)
+                    || !shares_first_translation(&live_map, main_map.first()?)
+                {
+                    return None;
+                }
+                if let Some(replacement) = merge_translations(live, &live_map, &main_map) {
+                    changes.insert(live as *const XmlElement, replacement);
+                }
+            }
+            _ => return None,
+        }
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    Some(rewrite(live, &|parent, children| {
+        for (child, original) in children.iter_mut().zip(parent.children()) {
+            if let XmlNode::Element(original) = original
+                && let Some(replacement) = changes.get(&(original as *const XmlElement))
+            {
+                *child = XmlNode::Element(replacement.clone());
+            }
+        }
+    }))
+}
+
+fn choice_item(item: &XmlElement) -> Option<(XmlElement, Option<&XmlElement>)> {
+    if item.name().raw() != "xr:Item" || !is_plain_container(item) {
+        return None;
+    }
+    let value = elements(item).find(|child| child.name().raw() == "xr:Value")?;
+    let title = field(value, "Presentation")?;
+    let nonlocalized = rewrite(item, &|node, children| {
+        if std::ptr::eq(node, value) {
+            children.retain(|child| {
+                !matches!(child, XmlNode::Element(element) if element.name().raw() == "Presentation")
+            });
+        }
+    });
+    Some((nonlocalized, title))
 }
 
 fn inherited_active_property(
@@ -91,12 +203,13 @@ fn inherited_active_property(
     {
         return None;
     }
-    if name == "Title" {
+    if matches!(
+        name,
+        "Title" | "InputHint" | "Format" | "EditFormat" | "CollapsedRepresentationTitle"
+    ) {
         // EDT tracks a change to the entire localized map. Compare the saved
         // snapshot before it receives translations from the current main form.
-        if live.name().raw() == "ExtendedTooltip"
-            || !same_localized_variants(&live_variants, &saved_variants)
-        {
+        if !same_localized_variants(&live_variants, &saved_variants) {
             return None;
         }
         main_variants.retain(|main| {
@@ -216,7 +329,11 @@ fn merge_translations(
 }
 
 fn localized_variants(property: &XmlElement) -> Option<Vec<LocalizedVariant<'_>>> {
-    if !is_plain_container(property) {
+    let plain_title = property.name().raw() == "Title"
+        && property.attributes().len() == 1
+        && attr(property, "formatted") == Some("false")
+        && has_only_element_children(property);
+    if !is_plain_container(property) && !plain_title {
         return None;
     }
     let mut languages = BTreeSet::new();
@@ -246,11 +363,14 @@ fn localized_variants(property: &XmlElement) -> Option<Vec<LocalizedVariant<'_>>
 }
 
 fn is_plain_container(node: &XmlElement) -> bool {
-    node.attributes().is_empty()
-        && node.children().iter().all(|child| {
-            matches!(child, XmlNode::Element(_))
-                || matches!(child, XmlNode::Text(text) if text.value().trim().is_empty())
-        })
+    node.attributes().is_empty() && has_only_element_children(node)
+}
+
+fn has_only_element_children(node: &XmlElement) -> bool {
+    node.children().iter().all(|child| {
+        matches!(child, XmlNode::Element(_))
+            || matches!(child, XmlNode::Text(text) if text.value().trim().is_empty())
+    })
 }
 
 fn has_localized_prefix(root: &XmlElement) -> bool {
@@ -290,6 +410,29 @@ fn write_property(children: &mut Vec<XmlNode>, property: &XmlElement, live: &Xml
         })
         .unwrap_or(children.len());
     children.insert(offset, XmlNode::Element(property.clone()));
+}
+
+#[cfg(test)]
+#[test]
+fn adopts_choice_captions_only_when_every_saved_choice_is_unchanged() {
+    let choice = |value: &str, ro: &str| {
+        format!(
+            r#"<InputField xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema"><ChoiceList><xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation><v8:item><v8:lang>en</v8:lang><v8:content>Ready</v8:content></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>{ro}</v8:content></v8:item></Presentation><Value xsi:type="xs:string">{value}</Value></xr:Value></xr:Item></ChoiceList></InputField>"#,
+        )
+    };
+    let saved = XmlReader::from_slice(choice("ready", "Old caption").as_bytes()).unwrap();
+    let current = XmlReader::from_slice(choice("ready", "Main caption").as_bytes()).unwrap();
+    let replacement =
+        inherited_choice_captions(saved.root(), saved.root(), current.root()).unwrap();
+    let (value, caption) = choice_item(elements(&replacement).next().unwrap()).unwrap();
+    assert!(!elements(&value).any(|part| part.name().raw() == "Presentation"));
+    let entries = localized_variants(caption.unwrap()).unwrap();
+    assert!(entries.iter().any(|value| value.text == "Main caption"));
+
+    let changed = XmlReader::from_slice(choice("different", "Old caption").as_bytes()).unwrap();
+    assert!(inherited_choice_captions(saved.root(), changed.root(), current.root()).is_none());
+    let changed = XmlReader::from_slice(choice("ready", "Own caption").as_bytes()).unwrap();
+    assert!(inherited_choice_captions(saved.root(), changed.root(), current.root()).is_none());
 }
 
 #[cfg(test)]

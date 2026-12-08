@@ -202,18 +202,29 @@ impl Forms {
             item.write_descriptor(&path)?;
             let form = owner_path.join("Forms").join(&item.name).join("Ext");
             if let Some(calls) = &item.body {
+                let form_xml = form.join("Form.xml");
                 borrowed_form::attach_nested(
-                    &form.join("Form.xml"),
+                    &form_xml,
                     item.inherited.as_ref(),
                     item.own,
                     version,
                     calls,
                 )?;
-                if let Some(base_forms) = base_forms
-                    && item.inherited.is_some()
-                    && version == FormatVersion::new(2, 20)
-                {
-                    omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
+                if version == FormatVersion::new(2, 20) {
+                    if item.inherited.is_none() && !form.join("Form/Items").exists() {
+                        let original = fs::read(&form_xml).map_err(EdtError::source)?;
+                        if let Some(projected) =
+                            ibcmd_xml::source_defaults::project_adopted_form_without_snapshot(
+                                &original, true,
+                            )
+                        {
+                            fs::write(&form_xml, projected).map_err(EdtError::source)?;
+                        }
+                    } else if item.inherited.is_some()
+                        && let Some(base_forms) = base_forms
+                    {
+                        omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
+                    }
                 }
             } else if let Some(module) = &item.module_only {
                 let parent = form.join("Form");

@@ -25445,34 +25445,9 @@ pub fn pack_native_adopted_form_with_bindings(
     validate_form_xml_document(inherited_xml)?;
     let inherited = parse_form_xml_body_properties(inherited_xml)?;
     let projected =
-        ibcmd_xml::source_defaults::project_stale_base_form_commands(form_xml, inherited_xml);
-    let form_xml = projected.as_deref().unwrap_or(form_xml);
-    let command_sets =
-        ibcmd_xml::source_defaults::project_inherited_table_command_sets(form_xml, inherited_xml);
-    let form_xml = command_sets.as_deref().unwrap_or(form_xml);
-    let inherited_paths = ibcmd_xml::source_defaults::project_inherited_form_dynamic_list_paths(
-        form_xml,
-        inherited_xml,
-    );
-    let form_xml = inherited_paths.as_deref().unwrap_or(form_xml);
-    let inherited_bindings =
-        ibcmd_xml::source_defaults::project_inherited_form_bindings(form_xml, inherited_xml);
-    let form_xml = inherited_bindings.as_deref().unwrap_or(form_xml);
-    let row_pictures =
-        ibcmd_xml::source_defaults::project_inherited_form_row_pictures(form_xml, inherited_xml);
-    let form_xml = row_pictures.as_deref().unwrap_or(form_xml);
-    let picture_decorations =
-        ibcmd_xml::source_defaults::project_inherited_form_picture_decorations(
-            form_xml,
-            inherited_xml,
-        );
-    let form_xml = picture_decorations.as_deref().unwrap_or(form_xml);
-    let titles =
-        ibcmd_xml::source_defaults::project_inherited_base_form_titles(form_xml, inherited_xml);
-    let form_xml = titles.as_deref().unwrap_or(form_xml);
-    let layout = ibcmd_xml::source_defaults::project_inherited_form_layout(form_xml, inherited_xml);
+        ibcmd_xml::source_defaults::project_adopted_form_inheritance(form_xml, inherited_xml);
     let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
-        layout.as_deref().unwrap_or(form_xml),
+        projected.as_deref().unwrap_or(form_xml),
         module_text,
         source,
         items_root,

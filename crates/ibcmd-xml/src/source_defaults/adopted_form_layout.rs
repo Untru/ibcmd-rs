@@ -1,9 +1,9 @@
 //! Refresh model-backed layout properties of a detached adopted form.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::adopted_form_commands::{Control, controls, form, rewrite, snapshot};
 use super::adopted_form_data_paths::field;
-use super::{elements, scalar};
+use super::{attr, elements, scalar};
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const LAYOUT_PROPERTIES: &[&str] = &[
@@ -41,6 +41,15 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
     let main_controls = controls(main)?;
     let mut layouts = BTreeMap::new();
     let mut identities = BTreeMap::new();
+    let mut saved_ids: BTreeSet<_> = saved_controls
+        .iter()
+        .filter_map(|control| attr(control.node, "id"))
+        .collect();
+    saved_ids.extend(
+        saved_controls
+            .iter()
+            .filter_map(|control| attr(field(control.node, "ExtendedTooltip")??, "id")),
+    );
     for saved in &saved_controls {
         let Some(active) = unique_counterpart(&own_controls, saved) else {
             continue;
@@ -65,20 +74,18 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
         if !properties.is_empty() {
             layouts.insert(saved.node as *const XmlElement, (active.node, properties));
         }
-        // Both current models have the same ID. Keep a snapshot ID if that
-        // current ID is already in use, including by another detached item.
-        if saved_id != active_id
-            && saved_controls.iter().all(|entry| {
-                entry.path.last().is_none_or(|(_, id, _)| *id != active_id)
-            })
-            && active.node.attributes().iter().all(|attr| {
-                matches!(attr.kind(), AttributeKind::Ordinary(name) if matches!(name.raw(), "id" | "name"))
-            })
-            && saved.node.attributes().iter().all(|attr| {
-                matches!(attr.kind(), AttributeKind::Ordinary(name) if matches!(name.raw(), "id" | "name"))
-            })
+        if let Some(identity) = refreshed_identity(saved.node, active.node, main.node, &saved_ids) {
+            identities.insert(saved.node as *const XmlElement, identity);
+        }
+        // ExtendedTooltip is contained by its visual item in EDT. Refresh a
+        // service ID only with matching identities from both current models.
+        if let (Some(Some(saved)), Some(Some(active)), Some(Some(main))) = (
+            field(saved.node, "ExtendedTooltip"),
+            field(active.node, "ExtendedTooltip"),
+            field(main.node, "ExtendedTooltip"),
+        ) && let Some(identity) = refreshed_identity(saved, active, main, &saved_ids)
         {
-            identities.insert(saved.node as *const XmlElement, active.node);
+            identities.insert(saved as *const XmlElement, identity);
         }
     }
     if layouts.is_empty() && identities.is_empty() {
@@ -118,6 +125,32 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
         LexicalPolicy::Preserve,
     )
     .ok()
+}
+
+fn refreshed_identity<'a>(
+    saved: &XmlElement,
+    active: &'a XmlElement,
+    main: &XmlElement,
+    occupied: &BTreeSet<&str>,
+) -> Option<&'a XmlElement> {
+    let proposed = attr(active, "id")?;
+    let name = attr(main, "name")?;
+    let identity_only = |element: &XmlElement| {
+        element.attributes().iter().all(|attr| {
+            matches!(attr.kind(), AttributeKind::Ordinary(name) if matches!(name.raw(), "id" | "name"))
+        })
+    };
+    (attr(main, "id") == Some(proposed)
+        && attr(saved, "id").is_some_and(|id| id != proposed)
+        && attr(saved, "name") == Some(name)
+        && attr(active, "name") == Some(name)
+        && proposed
+            .parse::<i64>()
+            .is_ok_and(|id| id > 0 && id < 1_000_000)
+        && !occupied.contains(proposed)
+        && identity_only(saved)
+        && identity_only(active))
+    .then_some(active)
 }
 
 fn unique_counterpart<'a, 'xml>(
@@ -196,28 +229,33 @@ mod tests {
                 "<ChildItems><InputField name='Probe' id='{id}'><Width>{width}</Width><Enabled>{enabled}</Enabled>{tip}</InputField></ChildItems>"
             )
         };
-        let active = fields(
-            15,
-            7,
+        let current_tooltip = "<ToolTipRepresentation>Button</ToolTipRepresentation><ExtendedTooltip name='ProbeExtendedTooltip' id='16'/>";
+        let active = fields(15, 7, true, current_tooltip);
+        let old = fields(
+            13,
+            4,
             true,
-            "<ToolTipRepresentation>Button</ToolTipRepresentation>",
+            "<ExtendedTooltip name='ProbeExtendedTooltip' id='14'/>",
         );
-        let old = fields(13, 4, true, "");
-        let main = wrap(&fields(
-            15,
-            7,
-            false,
-            "<ToolTipRepresentation>Button</ToolTipRepresentation>",
-        ));
+        let main = wrap(&fields(15, 7, false, current_tooltip));
         let original = wrap(&format!(
             "{active}<BaseForm version='2.20'>{old}</BaseForm>"
         ));
         let result = project(original.as_bytes(), main.as_bytes()).unwrap();
-        let output = String::from_utf8(result).unwrap();
-        let (_, base) = output.split_once("<BaseForm").unwrap();
-        assert!(base.contains("id='15'"));
-        assert!(base.contains("<Width>7</Width>"));
-        assert!(base.contains("<Enabled>true</Enabled>"));
-        assert!(base.contains("<ToolTipRepresentation>Button</ToolTipRepresentation>"));
+        let output = crate::XmlReader::from_slice(&result).unwrap();
+        let base = super::snapshot(output.root()).unwrap().unwrap();
+        let saved = super::controls(base).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, vec![("InputField", 15, "Probe")]);
+        assert_eq!(super::scalar(saved[0].node, "Width"), Some("7"));
+        assert_eq!(super::scalar(saved[0].node, "Enabled"), Some("true"));
+        assert_eq!(
+            super::scalar(saved[0].node, "ToolTipRepresentation"),
+            Some("Button")
+        );
+        let tooltip = super::field(saved[0].node, "ExtendedTooltip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(super::attr(tooltip, "id"), Some("16"));
     }
 }
