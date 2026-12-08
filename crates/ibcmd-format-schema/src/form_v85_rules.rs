@@ -1,0 +1,605 @@
+//! Single-source bidirectional 8.5.1 (XML 2.21) managed-form fact rules.
+//!
+//! Shared between forward export (`ibcmd-form-writer::xml_2_21_writer`: 8.5.1
+//! body -> XML 2.21) and reverse compilation (`ibcmd-form-writer::load_8_5_1`:
+//! XML 2.21 -> 8.5.1 facts), eliminating hand-duplicated forward/reverse rule
+//! tables and keeping both directions guaranteed symmetric.
+
+use crate::form::{
+    self as form_schema, FormRootChildItemsTitleLocationSchema,
+    FormTableHierarchyPanelLocationSchema, FormTableMarkRequiredCompleteSchema,
+};
+use crate::{EnumEntry, ValueMap};
+
+/// All managed-form field XML tags served by the rev-37 / rev-48 field record.
+pub const FORM_FIELD_TAGS: &[&str] = &[
+    "InputField",
+    "LabelField",
+    "CheckBoxField",
+    "PictureField",
+    "RadioButtonField",
+    "SpreadSheetDocumentField",
+    "TextDocumentField",
+    "FormattedDocumentField",
+    "HTMLDocumentField",
+    "CalendarField",
+    "GraphicalSchemaField",
+    "GeographicalSchemaField",
+    "ProgressBarField",
+    "TrackBarField",
+    "ChartField",
+    "PlannerField",
+    "PeriodField",
+    "PDFDocumentField",
+];
+
+/// The type of the enumeration value an 8.5 table keeps in member 58 when it
+/// shows a settings composer's user settings (`ComplexSettingsViewMode`).
+pub const COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID: &str = "2eb62aaa-e6c1-48b6-a047-435354d5ae82";
+
+/// Whether `tag` is a `CheckBoxField` (8.5.1 has no `Auto` check box).
+pub fn is_checkbox_field_tag(tag: &str) -> bool {
+    tag == "CheckBoxField"
+}
+
+/// Whether `tag` stores `EditMode` in record slot 26 (`ProgressBarField`,
+/// `TrackBarField`, `ChartField`).
+pub fn is_bar_like_edit_mode_field_tag(tag: &str) -> bool {
+    matches!(tag, "ProgressBarField" | "TrackBarField" | "ChartField")
+}
+
+/// Where an 8.5.1-appended or remapped form member lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactSource {
+    /// A member the root trailer appends.
+    Root(usize),
+    /// A member an item record appends, under the 8.5 record revision.
+    Item(&'static str, usize),
+    /// A member an item's property bag appends, under the 8.5 bag revision.
+    Bag(&'static str, usize),
+    /// Any member of an item's 8.5 property bag, where 8.5 kept a member but
+    /// changed what its codes spell.
+    BagMember(&'static str, usize),
+    /// A member a form command appends.
+    Command(usize),
+    /// Two members an item record appends, read together as `a|b`.
+    ItemPair(&'static str, usize, usize),
+    /// A member 8.5 kept in the item record (past the optional prefix), where
+    /// the 8.3.27 reader skips the item kind.
+    ItemMember(&'static str, usize),
+}
+
+/// What an appended member holds when it is not a scalar code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactObject {
+    /// A colour tuple; the unset `{3,4,{0}}` writes nothing.
+    Color,
+    /// A picture tuple; the empty `{4,0,{0},...}` writes nothing.
+    Picture,
+    /// A localized string; the empty `{1,0}` writes nothing.
+    Localized,
+}
+
+/// A property whose appended member is a colour, picture or localized string.
+#[derive(Debug, Clone, Copy)]
+pub struct FactObjectRule {
+    pub tags: &'static [&'static str],
+    pub source: FactSource,
+    pub element: &'static str,
+    pub object: FactObject,
+}
+
+/// Every object-valued 8.5.1 fact rule (total function over the 8.5.1 corpus).
+pub const FACT_OBJECT_RULES: &[FactObjectRule] = &[
+    FactObjectRule {
+        tags: &["Form"],
+        source: FactSource::Root(0),
+        element: "CreateButtonsGroupTitle",
+        object: FactObject::Localized,
+    },
+    FactObjectRule {
+        tags: &["InputField"],
+        source: FactSource::Bag("38", 0),
+        element: "DropListHint",
+        object: FactObject::Localized,
+    },
+    FactObjectRule {
+        tags: &["InputField"],
+        source: FactSource::Bag("38", 1),
+        element: "Picture",
+        object: FactObject::Picture,
+    },
+    FactObjectRule {
+        tags: &["InputField"],
+        source: FactSource::Bag("38", 2),
+        element: "ChoiceButtonTitle",
+        object: FactObject::Localized,
+    },
+    FactObjectRule {
+        tags: &["PictureDecoration"],
+        source: FactSource::Bag("6", 1),
+        element: "PictureColor",
+        object: FactObject::Color,
+    },
+    FactObjectRule {
+        tags: &["PictureField"],
+        source: FactSource::Bag("12", 1),
+        element: "PictureColor",
+        object: FactObject::Color,
+    },
+];
+
+/// How `load_8_5_1` (XML 2.21 -> 8.5.1 facts + 8.3.27 XML) handles a scalar
+/// [`FactRule`] in the reverse direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactLoadBehavior {
+    /// Take the element from XML 2.21, map via `rule.values_for(tag)`, and
+    /// store into the `FactSource` slot (no 8.3.27 projection needed).
+    Take,
+    /// Same as `Take`, plus reject when compiling into the 8.3 layout if present.
+    TakeDisallowV83,
+    /// Peek the element, map via `rule.values_for(tag)` into the `FactSource`
+    /// slot, and keep the element in 8.3.27 XML only when its value is in this list.
+    KeepOnly(&'static [&'static str]),
+    /// Handled by a custom multi-slot / cross-field hook in `load_8_5_1`.
+    Custom,
+}
+
+/// One scalar/pair property mapped bidirectionally between an 8.5.1 stored
+/// member and XML 2.21.
+#[derive(Debug, Clone, Copy)]
+pub struct FactRule {
+    pub tags: &'static [&'static str],
+    pub source: FactSource,
+    pub element: &'static str,
+    pub replaces: &'static [&'static str],
+    pub values: &'static ValueMap,
+    pub load: FactLoadBehavior,
+}
+
+impl FactRule {
+    /// Returns the measured value entries valid for `tag`.
+    pub fn values_for(&self, tag: &str) -> &'static [EnumEntry] {
+        // Only the named classes have measurements for the final code in these tables.
+        match self.element {
+            "WidthInCard" if tag != "InputField" => &self.values.entries[..2],
+            "CellHyperlinkRepresentation" if !matches!(tag, "InputField" | "LabelField") => {
+                &self.values.entries[..2]
+            }
+            _ => self.values.entries,
+        }
+    }
+}
+
+pub const WIDTH_IN_CARD: FactRule = FactRule {
+    tags: FORM_FIELD_TAGS,
+    source: FactSource::Item("48", 8),
+    element: "WidthInCard",
+    replaces: &[],
+    values: &form_schema::WIDTH_IN_CARD_VALUES,
+    load: FactLoadBehavior::Take,
+};
+
+pub const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
+    tags: FORM_FIELD_TAGS,
+    source: FactSource::Item("48", 13),
+    element: "CellHyperlinkRepresentation",
+    replaces: &[],
+    values: &form_schema::CELL_HYPERLINK_REPRESENTATION_VALUES,
+    load: FactLoadBehavior::Take,
+};
+
+/// Complete declarative table of scalar/pair 8.5.1 <-> XML 2.21 fact rules.
+pub const FACT_RULES: &[FactRule] = &[
+    // Form root: appended trailer members.
+    FactRule {
+        tags: &["Form"],
+        source: FactSource::Root(4),
+        element: "WindowOpeningMode",
+        replaces: &[],
+        values: &form_schema::WINDOW_OPENING_MODE_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Form"],
+        source: FactSource::Root(5),
+        element: "WindowViewMode",
+        replaces: &[],
+        values: &form_schema::WINDOW_VIEW_MODE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Form"],
+        source: FactSource::Root(6),
+        element: "ShowCommandBar",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Form"],
+        source: FactSource::Root(7),
+        element: "Group",
+        replaces: &[],
+        values: &form_schema::GROUPING_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &[FormRootChildItemsTitleLocationSchema::FORM_XML_NAME],
+        source: FactSource::Root(FormRootChildItemsTitleLocationSchema::tail_slot()),
+        element: FormRootChildItemsTitleLocationSchema::XML_NAME,
+        replaces: &[],
+        values: &form_schema::CHILD_ITEMS_TITLE_LOCATION_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &["Form"],
+        source: FactSource::Root(10),
+        element: "ShowTitle",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["false"]),
+    },
+    // Fields: members the `48` record appends.
+    FactRule {
+        tags: FORM_FIELD_TAGS,
+        source: FactSource::Item("48", 0),
+        element: "MarkRequiredComplete",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: FORM_FIELD_TAGS,
+        source: FactSource::Item("48", 2),
+        element: "AutoEditMode",
+        replaces: &[],
+        values: &form_schema::AUTO_EDIT_MODE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    WIDTH_IN_CARD,
+    FactRule {
+        tags: FORM_FIELD_TAGS,
+        source: FactSource::Item("48", 12),
+        element: "AutoWidthInTable",
+        replaces: &[],
+        values: &form_schema::AUTO_WIDTH_IN_TABLE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    CELL_HYPERLINK_REPRESENTATION,
+    FactRule {
+        tags: FORM_FIELD_TAGS,
+        source: FactSource::Item("48", 14),
+        element: "CellHyperlinkDisplayVariant",
+        replaces: &[],
+        values: &form_schema::CELL_HYPERLINK_DISPLAY_VARIANT_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["InputField"],
+        source: FactSource::Bag("38", 3),
+        element: "TextSize",
+        replaces: &[],
+        values: &form_schema::TEXT_SIZE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["LabelField"],
+        source: FactSource::Bag("12", 0),
+        element: "UseCopy",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["CheckBoxField"],
+        source: FactSource::BagMember("13", 12),
+        element: "CheckBoxType",
+        replaces: &[],
+        values: &form_schema::CHECK_BOX_TYPE_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["RadioButtonField"],
+        source: FactSource::Bag("11", 2),
+        element: "HorizontalStretch",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["ProgressBarField", "TrackBarField", "ChartField"],
+        source: FactSource::ItemMember("48", 26),
+        element: "EditMode",
+        replaces: &[],
+        values: &form_schema::FIELD_EDIT_MODE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: FORM_FIELD_TAGS,
+        source: FactSource::Item("48", 7),
+        element: "ShowTitleInCard",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Button"],
+        source: FactSource::ItemMember("34", 51),
+        element: "OnMainServerUnavalableBehavior",
+        replaces: &[],
+        values: &form_schema::ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["RadioButtonField"],
+        source: FactSource::Bag("11", 1),
+        element: "Orientation",
+        replaces: &[],
+        values: &form_schema::RADIO_ORIENTATION_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item(
+            FormTableHierarchyPanelLocationSchema::REVISION,
+            FormTableHierarchyPanelLocationSchema::tail_slot(),
+        ),
+        element: FormTableHierarchyPanelLocationSchema::XML_NAME,
+        replaces: &[],
+        values: &form_schema::HIERARCHY_PANEL_LOCATION_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    FactRule {
+        tags: &[FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME],
+        source: FactSource::Item(
+            FormTableMarkRequiredCompleteSchema::REVISION,
+            FormTableMarkRequiredCompleteSchema::tail_slot(),
+        ),
+        element: FormTableMarkRequiredCompleteSchema::XML_NAME,
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
+    // Tables: members the `73` record appends.
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 0),
+        element: "HorizontalLinesBWA",
+        replaces: &["HorizontalLines"],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 1),
+        element: "VerticalLinesBWA",
+        replaces: &["VerticalLines"],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 6),
+        element: "InitialRowActivation",
+        replaces: &[],
+        values: &form_schema::INITIAL_ROW_ACTIVATION_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 9),
+        element: "RowActionsShowType",
+        replaces: &[],
+        values: &form_schema::ROW_ACTIONS_SHOW_TYPE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 10),
+        element: "UseAlternationRowColorBWA",
+        replaces: &["UseAlternationRowColor"],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::ItemPair("73", 11, 12),
+        element: "ShowCommandBar",
+        replaces: &[],
+        values: &form_schema::TABLE_SHOW_COMMAND_BAR_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 17),
+        element: "RowSelectionMode",
+        replaces: &[],
+        values: &form_schema::ROW_SELECTION_MODE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["Row"]),
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 18),
+        element: "AutoMaxCardHeight",
+        replaces: &[],
+        values: &form_schema::AUTO_MAX_CARD_HEIGHT_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 23),
+        element: "CellHyperlinksRepresentation",
+        replaces: &[],
+        values: &form_schema::CELL_HYPERLINKS_REPRESENTATION_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    // Buttons: members the `34` record appends.
+    FactRule {
+        tags: &["Button"],
+        source: FactSource::Item("34", 5),
+        element: "ButtonImportance",
+        replaces: &[],
+        values: &form_schema::BUTTON_IMPORTANCE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    // Groups: members their property bags append.
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 0),
+        element: "ShowAsCard",
+        replaces: &[],
+        values: &form_schema::BOOL_TRUE_ONLY_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::BagMember("38", 11),
+        element: "ControlRepresentation",
+        replaces: &[],
+        values: &form_schema::CONTROL_REPRESENTATION_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 2),
+        element: "Hyperlink",
+        replaces: &[],
+        values: &form_schema::BOOL_TRUE_ONLY_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 6),
+        element: "Representation",
+        replaces: &[],
+        values: &form_schema::USUAL_GROUP_REPRESENTATION_2_21_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["None", "StrongSeparation", "NormalSeparation"]),
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 7),
+        element: "Group",
+        replaces: &[],
+        values: &form_schema::GROUPING_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 9),
+        element: "ScrollOnCompress",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 12),
+        element: "ShowTitle",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["false"]),
+    },
+    FactRule {
+        tags: &["Page"],
+        source: FactSource::Bag("22", 0),
+        element: "Group",
+        replaces: &[],
+        values: &form_schema::GROUPING_2_21_VALUES,
+        load: FactLoadBehavior::Custom,
+    },
+    FactRule {
+        tags: &["Page"],
+        source: FactSource::Bag("22", 1),
+        element: "ScrollOnCompress",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["true"]),
+    },
+    FactRule {
+        tags: &["Page"],
+        source: FactSource::Bag("22", 3),
+        element: "ShowTitle",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["false"]),
+    },
+    FactRule {
+        tags: &["ColumnGroup"],
+        source: FactSource::Bag("5", 2),
+        element: "ShowTitleInCard",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["ColumnGroup"],
+        source: FactSource::Bag("5", 3),
+        element: "ShowTitle",
+        replaces: &[],
+        values: &form_schema::TRI_STATE_VALUES,
+        load: FactLoadBehavior::KeepOnly(&["false"]),
+    },
+    FactRule {
+        tags: &["CommandBar"],
+        source: FactSource::Bag("2", 0),
+        element: "AppearanceMode",
+        replaces: &[],
+        values: &form_schema::COMMAND_BAR_APPEARANCE_MODE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Popup"],
+        source: FactSource::Bag("8", 0),
+        element: "Importance",
+        replaces: &[],
+        values: &form_schema::BUTTON_IMPORTANCE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    // Form commands: members the `11` record appends.
+    FactRule {
+        tags: &["Command"],
+        source: FactSource::Command(0),
+        element: "ActionPurpose",
+        replaces: &[],
+        values: &form_schema::ACTION_PURPOSE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+    FactRule {
+        tags: &["Command"],
+        source: FactSource::Command(1),
+        element: "SelectedRowsUse",
+        replaces: &[],
+        values: &form_schema::SELECTED_ROWS_USE_VALUES,
+        load: FactLoadBehavior::Take,
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form::is_canonical_uuid;
+
+    #[test]
+    fn v85_fact_rules_are_well_formed() {
+        assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
+        assert_eq!(FACT_OBJECT_RULES.len(), 6);
+        assert_eq!(FACT_RULES.len(), 48);
+        assert_eq!(WIDTH_IN_CARD.values_for("InputField").len(), 3);
+        assert_eq!(WIDTH_IN_CARD.values_for("LabelField").len(), 2);
+        assert_eq!(
+            CELL_HYPERLINK_REPRESENTATION.values_for("InputField").len(),
+            3
+        );
+        assert_eq!(
+            CELL_HYPERLINK_REPRESENTATION.values_for("LabelField").len(),
+            3
+        );
+        assert_eq!(
+            CELL_HYPERLINK_REPRESENTATION
+                .values_for("CheckBoxField")
+                .len(),
+            2
+        );
+    }
+}

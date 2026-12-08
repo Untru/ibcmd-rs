@@ -16,26 +16,7 @@ use crate::migrate::migrate_form;
 const BASE_FORM_TAG: &str = "BaseForm";
 
 /// All managed-form field XML tags served by the rev-37 / rev-48 field record.
-pub const FORM_FIELD_TAGS: &[&str] = &[
-    "InputField",
-    "LabelField",
-    "CheckBoxField",
-    "PictureField",
-    "RadioButtonField",
-    "SpreadSheetDocumentField",
-    "TextDocumentField",
-    "FormattedDocumentField",
-    "HTMLDocumentField",
-    "CalendarField",
-    "GraphicalSchemaField",
-    "GeographicalSchemaField",
-    "ProgressBarField",
-    "TrackBarField",
-    "ChartField",
-    "PlannerField",
-    "PeriodField",
-    "PDFDocumentField",
-];
+pub const FORM_FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;
 
 /// Maps a managed-form XML element `(tag, is_root, is_item)` to its canonical
 /// [`ObjectKind`] when modeled by `ibcmd-format-schema`.
