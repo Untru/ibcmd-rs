@@ -7439,7 +7439,7 @@ fn collect_root_family_kinds(text: &str, kinds: &mut BTreeMap<String, &'static s
     };
     if fields.len() >= 2
         && let Some(kind) =
-            ibcmd_compiler::compiler::root::configuration_family_kind(fields[0].trim())
+            ibcmd_metadata_model::metadata_model::export::names::root_class_kind(fields[0].trim())
         && fields[1].trim().parse::<usize>().ok() == Some(fields.len() - 2)
     {
         for child in &fields[2..] {
