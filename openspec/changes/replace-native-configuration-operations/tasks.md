@@ -293,6 +293,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   unchanged physical storage and settled repeat, and refusal on drift.
   [Design](design-existing-eds-field-projection.md#inverse-of-one-retained-tail-field),
   [evidence](evidence/retained-eds-file-inverse-7aw.md).
+- [ ] 7-file-enum-value-removal (#817). Remove one retained File EnumValue
+  on both exact profiles. Verify typed empty and Undefined conversion,
+  unrelated values, physical indexes, exact staged backup and settled
+  repeat. [Design](design-existing-file-enum-value-removal.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
