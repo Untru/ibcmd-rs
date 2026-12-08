@@ -92,6 +92,7 @@ mod platform_probes;
 mod portable_root_smoke;
 mod postgres_export;
 mod postgres_import;
+mod postgres_retained_enum;
 mod record_upgrade;
 mod register_main_filter;
 mod role_rights;
