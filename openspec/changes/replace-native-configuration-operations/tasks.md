@@ -86,10 +86,11 @@ and `verify-change` / `review-change` to each integrated increment.
 - [x] 7e (#875). Read the checked effective main configuration generation
   identifier on File, PostgreSQL and MSSQL without export or modification.
   Preserve complete physical admission and complete real SQL acceptance.
-- [ ] 7f (#882). Implement the documented declarative separator inventory on
+- [x] 7f (#882). Implement the documented declarative separator inventory on
   all three backends and both profiles with protected read-only admission,
   exact metadata identity and refusal tests. Native stdout serialization
   and wider state acceptance remain separate. [Design](design-data-separation-list.md).
+  [Live SQL reader controls](evidence/sql-separator-reader-controls-882-20261208.md).
 - [x] 7g (#880). Publish changes of existing ordinary modules on File and
   PostgreSQL with exact held snapshots and retained application records.
   Measured native counted-prefix inventory compatibility and live PostgreSQL
