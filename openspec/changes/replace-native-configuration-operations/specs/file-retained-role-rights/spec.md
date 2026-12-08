@@ -19,7 +19,7 @@ The tool SHALL publish a selected edit of an existing ordinary Role Rights body 
 
 ### Requirement: Optional Rights Body of an Existing File Role
 
-The tool SHALL publish the addition or removal of exactly one optional Rights body belonging to a declared existing Role under the File writer lock. The stage SHALL preserve the owner descriptor, root and ordered default Roles, unrelated version identities, security records and application data. The complete body and version membership delta SHALL identify the selected Rights asset. A removal SHALL name only that physical body in the deletion marker.
+The tool SHALL publish the addition or removal of exactly one optional Rights body belonging to a declared existing Role under the File writer lock, using the measured ordinary Rights defaults. The stage SHALL preserve the owner descriptor, root and ordered default Roles, unrelated version identities, security records and application data. The complete body and version membership delta SHALL identify the selected Rights asset. A removal SHALL name only that physical body in the deletion marker.
 
 #### Scenario: Remove and restore the Rights body of a Role with assignments
 
