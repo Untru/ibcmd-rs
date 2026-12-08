@@ -880,7 +880,7 @@ fn convert_values_and_commands(node: Node, facts: &mut FormFactsV8_5_1) -> Resul
 /// The events 8.5 lets a usual group handle, by the identifier its event
 /// record stores (8.5.1.1150 BSP: three `Click` handlers).
 pub fn group_event_name_8_5_1(id: &str) -> Option<&'static str> {
-    (id == form_schema::GROUP_CLICK_EVENT_UUID).then_some("Click")
+    ibcmd_format_schema::form_events::group_event_name_8_5_1(id)
 }
 
 #[cfg(test)]

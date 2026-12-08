@@ -279,6 +279,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   service rows, held physical identity, sealed inverse and drift refusal.
   [Evidence](evidence/postgres-existing-enum-order.md).
   [Design](design-postgres-existing-enum-order.md).
+- [ ] 7av (#817). Transfer the verified 8.5.1.1529 SQL Server retained
+  Catalog comment and additive string-field route. Verify exact physical
+  allocation, records, recovery and refusal on a disposable database.
+  [Design](design-mssql-retained-catalog-1529.md).
+  [Evidence](evidence/mssql-retained-catalog-1529.md).
 - [ ] 7az (#817). Publish declared base ScheduledJob tables and predefined rows on both exact profiles.
   Verify the File and SQL adapters against the measured typed source and the unchanged repeat.
   [Design](design-first-scheduled-jobs.md).
