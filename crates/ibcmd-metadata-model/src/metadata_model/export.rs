@@ -346,6 +346,31 @@ pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result
     }
 }
 
+/// Decodes a standalone `Form` or `CommonForm` descriptor row without requiring
+/// a full configuration index, verifying the decoded descriptor UUID matches
+/// `expected_uuid`.
+pub fn export_standalone_form_descriptor(
+    kind: &str,
+    expected_uuid: &str,
+    inflated_row: &[u8],
+    version: &str,
+    compat: Compat,
+) -> Result<Vec<u8>> {
+    let tree = super::brace::parse_row(inflated_row)?;
+    let (decoded_uuid, _) =
+        names::own_header(&tree).ok_or_else(|| anyhow!("{kind} descriptor missing header"))?;
+    if !decoded_uuid.eq_ignore_ascii_case(expected_uuid) {
+        bail!("{kind} descriptor uuid mismatch: expected {expected_uuid}, got {decoded_uuid}");
+    }
+    let context = ExportContext {
+        names: NameIndex::default(),
+        version: version.to_owned(),
+        compat,
+    };
+    let object = super::common::forms_export::decode(kind, &tree, &context)?;
+    Ok(write_document(&object, version).into_bytes())
+}
+
 /// What one stored row contributes to a name index.
 pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     match kind {

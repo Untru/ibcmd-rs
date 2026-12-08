@@ -17,7 +17,7 @@
 //!
 //! Keys of the CONFIG-family tables (`FILENAME` NVC(128) case-insensitive,
 //! `PARTNO` N(10)) are 392 bytes: an ICU-style sort key of the file name under
-//! the infobase collation (`en_US_POSIX` or `ru_RU`, see [`Collation`]) at
+//! the infobase collation (`en_US_POSIX`, `en_US` or `ru_RU`, see [`Collation`]) at
 //! secondary strength, then the packed
 //! decimal of `PARTNO`, zero padded. See [`config_key`] for the measured
 //! encoding and its limits.
@@ -52,6 +52,8 @@ const ENTRY_BYTES: u16 = 8;
 pub enum Collation {
     /// `en_US_POSIX`: printable ASCII in code-point order, upper case apart.
     Posix,
+    /// `en_US`: the measured native Latin weights.
+    English,
     /// `ru_RU` (the default of a Russian platform): Latin letters without
     /// case, digits before letters.
     Russian,
@@ -62,6 +64,7 @@ impl Collation {
     pub fn for_locale(locale: &str) -> Option<Collation> {
         match locale {
             "en_US_POSIX" => Some(Collation::Posix),
+            "en_US" => Some(Collation::English),
             "ru_RU" => Some(Collation::Russian),
             _ => None,
         }
@@ -70,6 +73,7 @@ impl Collation {
     pub fn locale(self) -> &'static str {
         match self {
             Collation::Posix => "en_US_POSIX",
+            Collation::English => "en_US",
             Collation::Russian => "ru_RU",
         }
     }
@@ -81,12 +85,15 @@ impl Collation {
     /// one more byte (`c - 0x1C`), characters 0x5B–0x7E two (`0x3F`,
     /// `c - 0x57`).
     ///
-    /// `ru_RU`: a digit is `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
+    /// `en_US` and `ru_RU` share the measured Latin weights: digits use
+    /// `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
     /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`.
-    /// Braced names in actual ru_RU FILES indexes use `{` `0A B7` and
+    /// Braced names in both observed collations use `{` `0A B7` and
     /// `}` `0A B9` on both measured builds.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
-        if !(verified_char(c) || self == Collation::Russian && matches!(c, '{' | '}')) {
+        let measured_brace =
+            matches!(self, Collation::English | Collation::Russian) && matches!(c, '{' | '}');
+        if !verified_char(c) && !measured_brace {
             return false;
         }
         let code = c as u32;
@@ -100,7 +107,7 @@ impl Collation {
                     key.push((code - 0x57) as u8);
                 }
             }
-            Collation::Russian => match c {
+            Collation::English | Collation::Russian => match c {
                 '0'..='9' => key.push(0x12 + 2 * (code - '0' as u32) as u8),
                 'a'..='z' | 'A'..='Z' => {
                     key.push(0x27 + 2 * (c.to_ascii_lowercase() as u32 - 'a' as u32) as u8)
@@ -660,6 +667,8 @@ mod tests {
             config_key(Collation::Russian, &name.to_ascii_lowercase(), 0).unwrap(),
             expected
         );
+        assert_eq!(config_key(Collation::English, name, 0).unwrap(), expected);
+        assert!(config_key(Collation::English, "unrepresented@", 0).is_err());
         assert!(config_key(Collation::Posix, name, 0).is_err());
         assert!(config_key(Collation::Russian, "unrepresented@", 0).is_err());
     }
