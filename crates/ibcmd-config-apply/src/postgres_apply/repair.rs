@@ -7,11 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     brace::parse_row_strict,
-    configuration_service::inflate_complete_row,
+    configuration_service::{inflate_complete_row, inflate_complete_row_bounded},
     initial::InitialTableRows,
-    names::{DbNames, parse_version},
+    names::{DbNames, deflate, parse_version},
     postgres::Renderer,
-    schema::{DbSchema, PhysicalTable, SqlType, TableView, enum_main_entry, physical_tables},
+    schema::{
+        DbSchema, PhysicalTable, SqlType, TableView, enum_main_entry, external_data_source_layout,
+        physical_tables,
+    },
     service_cache::{
         DB_NAMES, DB_NAMES_VERSION, EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, MOBILE_VERSIONS,
         PROSPECTIVE_SERVICE_SUFFIX, SI_SUFFIX,
@@ -26,7 +29,7 @@ use uuid::Uuid;
 
 use super::{catalog, physical};
 use crate::{
-    portable::{PublicationPlan, plan_first},
+    portable::{PublicationPlan, plan_first, plan_first_postgres_recovery},
     snapshot::{
         ConfigurationSnapshot, StoredTimestamp,
         repair::{Disposition, classify, logical_stored_row},
@@ -49,6 +52,11 @@ const CORE_DIGESTS: &str = include_str!(
 );
 const PENDING_NAMES: &str = "DBNames.New";
 const PENDING_SI: &str = ".sinew";
+const VIRTUAL_NAME_PREFIX_MISMATCH: &str =
+    "PostgreSQL reserved external-source name prefix differs from the prospective book";
+const VIRTUAL_NAME_ENTRY_INVALID: &str =
+    "invalid PostgreSQL reserved external-source name prefix entry";
+const PROSPECTIVE_FILE_UNCLASSIFIED: &str = "unclassified PostgreSQL pending Files record";
 // pg_constraint.contype wire discriminants, not application metadata names.
 const PRIMARY_CONSTRAINT: &str = "p";
 const NOT_NULL_CONSTRAINT: &str = "n";
@@ -136,10 +144,244 @@ fn names(source: &ConfigurationSnapshot, name: &str) -> Result<Option<DbNames>> 
         .transpose()
 }
 
+fn external_registry_row(name: &str) -> bool {
+    name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)
+        || name
+            .get(..EDS_FILE_OWNER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EDS_FILE_OWNER_PREFIX))
+}
+
+fn final_external_registry_name(name: &str, generation: Uuid) -> Result<String> {
+    if name == EDS_FILE_OWNER_VECTOR {
+        return Ok(name.to_owned());
+    }
+    let (owner, staged) = name
+        .strip_prefix(EDS_FILE_OWNER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(PROSPECTIVE_SERVICE_SUFFIX))
+        .and_then(|rest| rest.split_once('_'))
+        .context("unrepresented PostgreSQL prospective external-source owner name")?;
+    let id = Uuid::parse_str(owner)?;
+    ensure!(
+        !id.is_nil() && id.to_string() == owner && generation.to_string() == staged,
+        "PostgreSQL prospective external-source owner differs from the held generation"
+    );
+    Ok(format!("{EDS_FILE_OWNER_PREFIX}{id}_{}", Uuid::nil()))
+}
+
+struct PendingFiles {
+    mobile: Uuid,
+    external: BTreeMap<String, Vec<u8>>,
+}
+
+impl PendingFiles {
+    fn project(projected: &mut ConfigurationSnapshot) -> Result<Self> {
+        let pending_name = format!("{MOBILE_VERSIONS}{PROSPECTIVE_SERVICE_SUFFIX}");
+        let mut mobile_parts = projected
+            .files
+            .iter()
+            .filter(|row| row.name == pending_name);
+        let mobile = mobile_parts
+            .next()
+            .context("missing single prospective mobile record")?;
+        let backend_clock = matches!(&mobile.creation, StoredTimestamp::PostgreSql(_));
+        ensure!(
+            mobile_parts.next().is_none()
+                && mobile.part == 0
+                && mobile.attributes == 0
+                && mobile.creation == mobile.modified
+                && backend_clock,
+            "unclassified prospective mobile header"
+        );
+        let previous_mobile = mobile_identity(&mobile.bytes)?;
+        let mut external = BTreeMap::new();
+        let suffix = PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase();
+        let generation = if projected
+            .files
+            .iter()
+            .any(|row| external_registry_row(&row.name))
+        {
+            Some(
+                projected
+                    .validate()?
+                    .staged
+                    .filter(|stage| !stage.generation.is_nil())
+                    .context("pending PostgreSQL external-source stage is absent or nil")?
+                    .generation,
+            )
+        } else {
+            None
+        };
+        for row in &projected.files {
+            crate::cancel::check()?;
+            if row.name == pending_name {
+                continue;
+            }
+            if external_registry_row(&row.name) {
+                ensure!(
+                    row.part == 0
+                        && row.attributes == 0
+                        && row.creation == mobile.creation
+                        && row.modified == mobile.modified,
+                    "unclassified PostgreSQL external-source Files header"
+                );
+                let generation =
+                    generation.context("missing PostgreSQL external-source generation")?;
+                let name = final_external_registry_name(&row.name, generation)?;
+                let bytes = logical_stored_row("Files", &projected.files, &row.name)?
+                    .context("missing PostgreSQL prospective external-source record")?;
+                ensure!(
+                    external.insert(name, bytes).is_none(),
+                    "duplicate PostgreSQL prospective external-source record"
+                );
+            } else {
+                ensure!(
+                    !row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
+                        && !row.name.to_ascii_lowercase().ends_with(&suffix),
+                    "{PROSPECTIVE_FILE_UNCLASSIFIED} {}",
+                    row.name
+                );
+            }
+        }
+        ensure!(
+            external.is_empty()
+                || (external.len() > 1 && external.contains_key(EDS_FILE_OWNER_VECTOR)),
+            "{PROSPECTIVE_FILE_UNCLASSIFIED} inventory"
+        );
+        projected
+            .files
+            .retain(|row| row.name != pending_name && !external_registry_row(&row.name));
+        Ok(Self {
+            mobile: previous_mobile,
+            external,
+        })
+    }
+
+    fn require_plan(&self, plan: &PublicationPlan) -> Result<()> {
+        let rows = &plan.output().files;
+        let mut planned = BTreeSet::new();
+        for row in rows.iter().filter(|row| external_registry_row(&row.name)) {
+            ensure!(
+                row.part == 0 && planned.insert(row.name.as_str()),
+                "planned PostgreSQL external-source registry is not a complete single-part inventory"
+            );
+        }
+        ensure!(
+            planned
+                .iter()
+                .copied()
+                .eq(self.external.keys().map(String::as_str)),
+            "prospective PostgreSQL external-source registry differs from the exact owner census"
+        );
+        for (name, retained) in &self.external {
+            let expected = logical_stored_row("Files", rows, name)?
+                .context("planned PostgreSQL external-source record is absent")?;
+            let matches = if name == EDS_FILE_OWNER_VECTOR {
+                &expected == retained
+            } else {
+                let expected = inflate_complete_row(&expected)?;
+                inflate_complete_row_bounded(retained, expected.len())? == expected
+            };
+            ensure!(
+                matches,
+                "prospective PostgreSQL external-source record differs from the held plan"
+            );
+        }
+        let final_mobile = logical_stored_row("Files", rows, MOBILE_VERSIONS)?
+            .context("planned mobile generation missing")?;
+        ensure!(
+            mobile_identity(&final_mobile)? != self.mobile,
+            "continuation reuses pending mobile generation"
+        );
+        Ok(())
+    }
+}
+
+/// A late native EDS preparation can reserve only virtual external relations
+/// in its current book. Hide that reservation from the logical starting
+/// book after proving it is a prefix of the prospective allocation. The
+/// caller still requires that complete allocation to equal the held plan.
+fn project_core_names(
+    projected: &mut ConfigurationSnapshot,
+    prospective: Option<&DbNames>,
+) -> Result<()> {
+    let retained = logical_stored_row("Params", &projected.params, DB_NAMES)?
+        .context("missing original PostgreSQL name book")?;
+    let retained = inflate_complete_row(&retained)?;
+    if retained == CORE_NAMES {
+        return Ok(());
+    }
+    let core = DbNames::parse_strict(CORE_NAMES)?;
+    let current = DbNames::parse_strict(&retained)?;
+    let prospective = prospective.context("reserved PostgreSQL names have no prospective book")?;
+    let reserved = current
+        .entries
+        .strip_prefix(core.entries.as_slice())
+        .context("PostgreSQL reserved external-source name prefix changes the core")?;
+    let expected_max = core
+        .max
+        .checked_add(u64::try_from(reserved.len())?)
+        .context("PostgreSQL reserved name counter overflows")?;
+    ensure!(
+        !reserved.is_empty()
+            && current.max == expected_max
+            && prospective.max > current.max
+            && prospective.entries.len() > current.entries.len()
+            && prospective.entries.starts_with(&current.entries),
+        "{VIRTUAL_NAME_PREFIX_MISMATCH}"
+    );
+    let mut identities = BTreeSet::new();
+    for (number, entry) in (core.max + 1..=expected_max).zip(reserved) {
+        let owner = Uuid::parse_str(&entry.uuid)
+            .context("invalid PostgreSQL reserved external-source name UUID")?;
+        ensure!(
+            entry.kind == external_data_source_layout::VIRTUAL_TABLE_KIND
+                && entry.number == number
+                && !owner.is_nil()
+                && owner.to_string() == entry.uuid
+                && identities.insert(owner)
+                && !core
+                    .entries
+                    .iter()
+                    .any(|core_entry| core_entry.uuid == entry.uuid),
+            "{VIRTUAL_NAME_ENTRY_INVALID}"
+        );
+    }
+
+    let mut original_part = None;
+    for name in [DB_NAMES, PENDING_NAMES] {
+        let mut parts = projected
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.name.eq_ignore_ascii_case(name));
+        let (index, part) = parts
+            .next()
+            .context("missing physical PostgreSQL DBNames")?;
+        let pg_clock = matches!(part.creation, StoredTimestamp::PostgreSql(_));
+        ensure!(
+            parts.next().is_none()
+                && part.name == name
+                && part.part == 0
+                && part.attributes == 0
+                && part.creation == part.modified
+                && pg_clock,
+            "unclassified PostgreSQL reserved DBNames header"
+        );
+        if name == DB_NAMES {
+            original_part = Some(index);
+        }
+    }
+    let index = original_part.context("missing physical PostgreSQL DBNames")?;
+    let part = &mut projected.params[index];
+    part.bytes = deflate(CORE_NAMES)?;
+    part.data_size = u64::try_from(part.bytes.len())?;
+    Ok(())
+}
+
 /// Exact preparation projection. Late prospective DBNames/SI must describe
 /// the same deterministic allocation and all planned per-object SI bytes.
-/// Native reserved EDS names, owner vectors and unmeasured seed-bearing
-/// cohorts remain outside this write boundary.
+/// A prospective registry must also match every complete planned owner
+/// payload and the raw vector before the held write path can proceed.
 pub(super) fn project_plan(
     raw: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -162,12 +404,6 @@ pub(super) fn project_plan(
             }
         }
     }
-    let original = logical_stored_row("Params", &raw.params, DB_NAMES)?
-        .context("missing original PostgreSQL name book")?;
-    ensure!(
-        inflate_complete_row(&original)? == CORE_NAMES,
-        "PostgreSQL original name book differs from retained creation"
-    );
     let version = logical_stored_row("Params", &raw.params, DB_NAMES_VERSION)?
         .context("missing original PostgreSQL name book version")?;
     parse_row_strict(&version)?;
@@ -178,6 +414,7 @@ pub(super) fn project_plan(
     let mut projected = raw.clone();
     projected.active.clear();
     let prospective_names = names(raw, PENDING_NAMES)?;
+    project_core_names(&mut projected, prospective_names.as_ref())?;
     let prospective_suffix = PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase();
     let mut si = BTreeMap::new();
     let mut excluded = BTreeSet::new();
@@ -216,53 +453,14 @@ pub(super) fn project_plan(
         "partial prospective PostgreSQL SI"
     );
     projected.params.retain(|row| !excluded.contains(&row.name));
-    let pending_name = format!("{MOBILE_VERSIONS}{PROSPECTIVE_SERVICE_SUFFIX}");
-    for row in &raw.files {
-        let lower = row.name.to_ascii_lowercase();
-        ensure!(
-            row.name == pending_name
-                || (!row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
-                    && !lower.ends_with(&prospective_suffix)
-                    && !lower.starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
-                    && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-            "unclassified PostgreSQL pending Files record {}",
-            row.name
-        );
-    }
-    let pending: Vec<_> = raw
-        .files
-        .iter()
-        .filter(|row| row.name == pending_name)
-        .collect();
-    let [mobile] = pending.as_slice() else {
-        anyhow::bail!("missing single prospective mobile record");
+    let files = PendingFiles::project(&mut projected)?;
+    let plan = if files.external.is_empty() {
+        plan_first(&projected, options, clock)?
+    } else {
+        plan_first_postgres_recovery(&projected, options, clock)?
     };
-    let backend_clock = matches!(&mobile.creation, StoredTimestamp::PostgreSql(_));
-    ensure!(
-        mobile.part == 0
-            && mobile.attributes == 0
-            && mobile.creation == mobile.modified
-            && backend_clock,
-        "unclassified prospective mobile header"
-    );
-    let previous_mobile = mobile_identity(&mobile.bytes)?;
-    projected.files.retain(|row| row.name != pending_name);
-    let plan = plan_first(&projected, options, clock)?;
     require_enumeration_seed_cohort(&plan)?;
-    ensure!(
-        plan.output().files.iter().all(|row| !row
-            .name
-            .to_ascii_lowercase()
-            .starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
-            && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-        "unrepresented PostgreSQL external-source preparation"
-    );
-    let final_mobile = logical_stored_row("Files", &plan.output().files, MOBILE_VERSIONS)?
-        .context("planned mobile generation missing")?;
-    ensure!(
-        mobile_identity(&final_mobile)? != previous_mobile,
-        "continuation reuses pending mobile generation"
-    );
+    files.require_plan(&plan)?;
     if let Some(prospective_names) = prospective_names {
         ensure!(
             names(plan.output(), DB_NAMES)? == Some(prospective_names),
@@ -372,6 +570,22 @@ fn prepare(
     }
     ensure!(!models.is_empty(), "empty PostgreSQL pending declaration");
     let late = names(raw, PENDING_NAMES)?.is_some();
+    if plan
+        .output()
+        .files
+        .iter()
+        .any(|row| external_registry_row(&row.name))
+    {
+        let created = plan
+            .created_tables()
+            .iter()
+            .map(|table| format!("{}ng", table.name.to_ascii_lowercase()))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            late && created.iter().eq(models.keys()),
+            "late PostgreSQL external-source pending relations differ from the exact stage"
+        );
+    }
     if late {
         // The exact prospective book/SI marks the measured completed
         // creation phase. Every planned Enum group must still be declared,
@@ -667,10 +881,14 @@ fn verify_pending(
                 .get(name)
                 .context("missing pending catalog definition")?,
             model,
-        )?;
+        )
+        .with_context(|| format!("unclassified retained PostgreSQL pending definition: {name}"))?;
         // The schema renderer is the independent typed witness. Probe DDL
         // and its removal are in the same transaction, under the same locks.
-        let prefix = format!("_ibcmdw_{}", Uuid::new_v4().simple());
+        // Keep the full random identity while leaving room for PostgreSQL's
+        // generated column-based NOT NULL names. A longer relation prefix
+        // truncates the prefix in those names at NAMEDATALEN.
+        let prefix = format!("_w_{}", Uuid::new_v4().simple());
         let mut witness = model.clone();
         witness.name = prefix.clone();
         for (position, index) in witness.indexes.iter_mut().enumerate() {
@@ -690,7 +908,10 @@ fn verify_pending(
                 .get(&probe)
                 .context("missing pending witness catalog")?,
             &witness,
-        )?;
+        )
+        .with_context(|| {
+            format!("unclassified independently rendered PostgreSQL definition: {name}")
+        })?;
         if populated && profile == BootstrapProfile::Platform85 {
             normalize_populated_enum_storage(&mut observed, &expected, model)?;
         }
@@ -1017,6 +1238,134 @@ mod tests {
             let mut bad = raw.clone();
             bad.params.push(row("unrepresented.sinew", vec![0], &clock));
             assert!(prepare(&bad, &options, &clock).is_err());
+        }
+    }
+
+    #[test]
+    fn external_files_projection_binds_the_generation_and_complete_plan() {
+        let (raw, options, clock) = interrupted(BootstrapProfile::Platform83);
+        let mut idle = prepare(&raw, &options, &clock).unwrap().idle;
+        let (_, ordinary) = project_plan(&idle, &options, &clock).unwrap();
+        idle.active.clear();
+        let generation = idle.validate().unwrap().staged.unwrap().generation;
+        let owner = Uuid::new_v4();
+        let name =
+            format!("{EDS_FILE_OWNER_PREFIX}{owner}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}");
+        idle.files
+            .push(row(&name, deflate(b"complete owner").unwrap(), &clock));
+        idle.files.push(row(EDS_FILE_OWNER_VECTOR, vec![0], &clock));
+        let original = idle.clone();
+        let projected = PendingFiles::project(&mut idle).unwrap();
+        let final_name = format!("{EDS_FILE_OWNER_PREFIX}{owner}_{}", Uuid::nil());
+        assert_eq!(
+            projected
+                .external
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([EDS_FILE_OWNER_VECTOR, final_name.as_str()])
+        );
+        assert!(projected.require_plan(&ordinary).is_err());
+        assert!(
+            !idle
+                .files
+                .iter()
+                .any(|row| external_registry_row(&row.name))
+        );
+        for replacement in [
+            format!(
+                "{EDS_FILE_OWNER_PREFIX}{owner}_{}{PROSPECTIVE_SERVICE_SUFFIX}",
+                Uuid::nil()
+            ),
+            format!(
+                "{EDS_FILE_OWNER_PREFIX}{}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}",
+                Uuid::nil()
+            ),
+            name.to_ascii_lowercase(),
+        ] {
+            let mut changed = original.clone();
+            changed
+                .files
+                .iter_mut()
+                .find(|row| row.name == name)
+                .unwrap()
+                .name = replacement;
+            assert!(PendingFiles::project(&mut changed).is_err());
+        }
+        let mut changed = original.clone();
+        changed
+            .files
+            .iter_mut()
+            .find(|row| row.name == name)
+            .unwrap()
+            .attributes = 1;
+        assert!(PendingFiles::project(&mut changed).is_err());
+        let mut changed = original.clone();
+        changed.files.push(changed.files.last().unwrap().clone());
+        assert!(PendingFiles::project(&mut changed).is_err());
+    }
+
+    #[test]
+    fn reserved_external_names_are_proved_before_pending_files() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (mut source, options, clock) = interrupted(profile);
+            let mut current = DbNames::parse_strict(CORE_NAMES).unwrap();
+            for number in 53..=55 {
+                current.entries.push(ibcmd_restructure::names::NameEntry {
+                    uuid: Uuid::from_u128(number.into()).to_string(),
+                    kind: external_data_source_layout::VIRTUAL_TABLE_KIND.into(),
+                    number,
+                });
+            }
+            current.max = 55;
+            let mut intended = current.clone();
+            intended.entries.push(ibcmd_restructure::names::NameEntry {
+                uuid: Uuid::from_u128(56).to_string(),
+                kind: "Reference".into(),
+                number: 56,
+            });
+            intended.max = 56;
+            source.params.retain(|row| row.name != DB_NAMES);
+            source
+                .params
+                .push(row(DB_NAMES, current.to_row().unwrap(), &clock));
+            source
+                .params
+                .push(row(PENDING_NAMES, intended.to_row().unwrap(), &clock));
+            source
+                .files
+                .push(row(EDS_FILE_OWNER_VECTOR, vec![0], &clock));
+
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert!(
+                format!("{error:#}").contains(PROSPECTIVE_FILE_UNCLASSIFIED),
+                "{error:#}"
+            );
+
+            let mut changed = current.clone();
+            changed.entries.last_mut().unwrap().kind = "Reference".into();
+            source.params.retain(|row| row.name != DB_NAMES);
+            source
+                .params
+                .push(row(DB_NAMES, changed.to_row().unwrap(), &clock));
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert!(
+                format!("{error:#}").contains(VIRTUAL_NAME_PREFIX_MISMATCH),
+                "{error:#}"
+            );
+
+            intended
+                .entries
+                .iter_mut()
+                .find(|entry| entry.number == current.max)
+                .unwrap()
+                .kind = changed.entries.last().unwrap().kind.clone();
+            source.params.retain(|row| row.name != PENDING_NAMES);
+            source
+                .params
+                .push(row(PENDING_NAMES, intended.to_row().unwrap(), &clock));
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert_eq!(format!("{error:#}"), VIRTUAL_NAME_ENTRY_INVALID);
         }
     }
 

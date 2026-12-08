@@ -13,6 +13,131 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Designer tags and qualified names of the measured child descriptors.
+pub use crate::metadata_kind::{FORM_KIND, TEMPLATE_KIND};
+pub const FIELD_KIND: &str = "Field";
+pub const DIMENSION_KIND: &str = "Dimension";
+pub const RESOURCE_KIND: &str = "Resource";
+pub const XML_PROPERTIES: &str = "Properties";
+pub const XML_INTERNAL_INFO: &str = "InternalInfo";
+pub const XML_TYPE_NAME: &str = "Type";
+pub const XML_TYPE_ATTRIBUTE: &str = "type";
+pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+pub const XML_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+
+pub const TABLE_DATA_TYPE_PROPERTY: &str = "TableDataType";
+pub const TABLE_DATA_TYPE_OBJECT: &str = "ObjectData";
+pub const TABLE_DATA_TYPE_RECORD: &str = "NonobjectData";
+pub const TABLE_DATA_TYPE_CODES: &[(&str, i64)] =
+    &[(TABLE_DATA_TYPE_RECORD, 1), (TABLE_DATA_TYPE_OBJECT, 0)];
+
+/// Native object-data storage requires exactly one key field.
+pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
+    if source == TABLE_DATA_TYPE_OBJECT && key_count != 1 {
+        TABLE_DATA_TYPE_RECORD
+    } else {
+        source
+    }
+}
+
+/// Service-cache projection measured on the 2214 and 1529 compact EDS
+/// controls. These are class/type vocabulary and wire-format rules, not
+/// exceptions for individual source metadata names.
+pub mod initial_service {
+    pub const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+    pub const AUTO_ISOLATION: &str = "Auto";
+    pub const REFERENCE_PATTERN: &str = "#";
+    pub const BINARY_PATTERN: &str = "R";
+    pub const STRING: &str = "S";
+    pub const NUMBER: &str = "N";
+    pub const BOOLEAN: &str = "L";
+    pub const DATE: &str = "T";
+    pub const BINARY: &str = "B";
+    pub const STRING_TYPE: &str = "StringType";
+    pub const NUMERIC_TYPE: &str = "NumericType";
+    pub const BOOLEAN_TYPE: &str = "BooleanType";
+    pub const DATETIME_TYPE: &str = "DateTimeType";
+    pub const BINARY_TYPE: &str = "BinaryType";
+
+    pub fn russian_kind(kind: &str) -> &str {
+        match kind {
+            super::super::external_data_source::KIND => "ВнешнийИсточникДанных",
+            super::TABLE_KIND => "Таблица",
+            super::CUBE_KIND => "Куб",
+            super::DIMENSION_TABLE_KIND => "ТаблицаИзмерения",
+            other => other,
+        }
+    }
+
+    pub fn type_index(kind: &str, object: bool) -> Option<&'static [(&'static str, u32)]> {
+        Some(match kind {
+            super::TABLE_KIND if object => &[("Manager", 5), ("Object", 0), ("Ref", 1)],
+            super::TABLE_KIND => &[
+                ("Manager", 5),
+                ("Record", 4),
+                ("RecordSet", 2),
+                ("RecordKey", 3),
+                ("RecordManager", 7),
+            ],
+            super::CUBE_KIND => &[
+                ("Manager", 3),
+                ("Record", 2),
+                ("RecordSet", 0),
+                ("RecordKey", 1),
+                ("RecordManager", 4),
+                ("DimensionTables", 6),
+            ],
+            super::DIMENSION_TABLE_KIND => &[("Manager", 2), ("Ref", 1), ("Object", 0)],
+            _ => return None,
+        })
+    }
+
+    /// The builder's names are validated NCNames before entering these
+    /// exact native XDTO service serializers.
+    pub mod xdto {
+        pub const FIRST_OBJECT_TYPE: &str = "\t\t<objectType";
+        pub const END_PACKAGE: &str = "\t</package>";
+
+        pub fn uuid_property(name: &str) -> String {
+            format!(
+                "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/core\" name=\"{name}\" type=\"d4p1:UUID\"/>\r\n"
+            )
+        }
+
+        pub fn nillable_property(escaped_name: &str, optional: bool) -> String {
+            let lower = if optional { " lowerBound=\"0\"" } else { "" };
+            format!("\t\t\t<property name=\"{escaped_name}\"{lower} nillable=\"true\"/>\r\n")
+        }
+
+        pub fn block(name: &str, lines: Vec<String>) -> String {
+            if lines.is_empty() {
+                format!("\t\t<objectType name=\"{name}\"/>\r\n")
+            } else {
+                format!(
+                    "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+                    lines.concat()
+                )
+            }
+        }
+
+        pub fn record_set(name: &str, record: &str) -> String {
+            block(name, vec!["\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n".into(),format!("\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" name=\"Record\" type=\"d4p1:{record}\" lowerBound=\"0\" upperBound=\"999999999\"/>\r\n")])
+        }
+    }
+}
+
+/// Inline member wrappers around the shared attribute body.
+pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
+pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;
+pub const INLINE_RESOURCE_RECORD_CODE: i64 = 0;
+
+/// Hidden native dimension fields.
+pub const DIMENSION_MEMBER_BUILTIN_NAME: &str = "MEMBER_UNIQUE_NAME";
+pub const DIMENSION_PARENT_BUILTIN_NAME: &str = "PARENT_UNIQUE_NAME";
+pub const DIMENSION_MEMBER_BUILTIN_LENGTH: u32 = 1000;
+pub const DIMENSION_REFERENCE_TYPE_SLOT: usize = 6;
+
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;
 pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
@@ -21,6 +146,8 @@ pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
 pub const CUBE_RECORD_CODE: &str = "0";
 pub const TABLE_RECORD_CODE: &str = "11";
 pub const DIMENSION_TABLE_RECORD_CODE: &str = "0";
+pub const BODY_RECORD_CODE_SLOT: usize = 0;
+pub const BODY_HEADER_SLOT: usize = 1;
 
 /// One generated-type category of a child descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,6 +468,7 @@ pub const DIMENSION_EXPLANATION_SLOT: usize = 23;
 pub const DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT: usize = 24;
 pub const DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT: usize = 26;
 pub const DIMENSION_LEVEL_NUMBER_SLOT: usize = 27;
+pub const DIMENSION_PARENT_FIELD_REF_SLOT: usize = 28;
 pub const DIMENSION_HIERARCHICAL_SLOT: usize = 30;
 pub const DIMENSION_UNFILLED_PARENT_VALUE_SLOT: usize = 29;
 

@@ -245,7 +245,13 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [evidence](evidence/existing-catalog-postgres-817-20261207.md).
   Other structural cohorts and universal host-crash recovery remain out
   of scope; this does not complete #817.
-- [ ] 7ao (#817). Invalidate stale master HelpSearch entries in the measured
+- [x] 7ao (#817). Publish an isolated permutation of existing EnumValue
+  identities in a closed File database on 8.3.27.2214 and 8.5.1.1529.
+  Verify the generated ordinal relation, Registry and XDTO, the previous
+  generation backup, the inverse and the settled repeat.
+  [Design](design-existing-file-enum-order.md).
+  [Evidence](evidence/existing-file-enum-order.md).
+- [ ] 7ap (#817). Invalidate stale master HelpSearch entries in the measured
   selected existing File Help apply on both exact profiles, with atomic
   publication and retained document, shard, recovery and refusal evidence.
   [Design](design-file-help-index.md),

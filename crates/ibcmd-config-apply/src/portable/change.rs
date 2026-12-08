@@ -60,6 +60,7 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
+    file_enum_order: bool,
 }
 
 impl ChangeContext {
@@ -77,6 +78,7 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural: None,
             structural_build: None,
+            file_enum_order: false,
         })
     }
 
@@ -86,6 +88,11 @@ impl ChangeContext {
     }
     pub(crate) fn with_structural_build(mut self, build: Option<ExistingStructuralBuild>) -> Self {
         self.structural_build = build;
+        self
+    }
+
+    pub(crate) fn with_file_enum_order(mut self) -> Self {
+        self.file_enum_order = true;
         self
     }
 }
@@ -151,8 +158,21 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
+    let enum_order = if context.file_enum_order && context.structural.is_some() {
+        super::check::enum_order(source, context.profile)?
+    } else {
+        None
+    };
+    if enum_order.is_some() {
+        context
+            .structural_build
+            .context("File Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
+            .name_allocation(context.profile)?;
+    }
     let mut help = Vec::new();
-    let mut structural = if let Some(facts) = &context.structural {
+    let mut structural = if enum_order.is_some() {
+        None
+    } else if let Some(facts) = &context.structural {
         Some(structural::decide(
             source,
             &context.publication_binding,
@@ -197,6 +217,11 @@ pub fn plan_change(
     if let Some(plan) = &mut structural {
         structural::publish(source, &mut output, plan, now)?;
     }
+    if let Some(order) = &enum_order {
+        for row in &order.params {
+            structural::replace(&mut output.params, &row.name, &row.bytes, true, now)?;
+        }
+    }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
             &mobile,
@@ -216,6 +241,7 @@ pub fn plan_change(
         created_tables: Vec::new(),
         initial_rows: Vec::new(),
         structural,
+        enum_order: enum_order.map(|order| order.transition),
         preserved_platform_state: vec!["application and extension records"],
         generation: staged,
         context: Some(context.publication_binding.clone()),
