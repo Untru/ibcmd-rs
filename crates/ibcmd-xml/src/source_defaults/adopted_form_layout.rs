@@ -1,5 +1,5 @@
 //! Refresh model-backed layout properties of a detached adopted form.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::adopted_form_commands::{Control, controls, form, rewrite, snapshot};
 use super::adopted_form_data_paths::field;
@@ -67,7 +67,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
     let own_controls = controls(own)?;
     let main_controls = controls(main)?;
     let mut layouts = BTreeMap::new();
-    let mut identities = BTreeMap::new();
+    let mut identity_moves = BTreeMap::new();
     let mut group_types = BTreeMap::new();
     if scalar(own, "UseForFoldersAndItems") == Some("Items") {
         let properties = shared_layout(base, own, main, std::iter::once("UseForFoldersAndItems"));
@@ -75,23 +75,12 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             layouts.insert(base as *const XmlElement, (main, properties));
         }
     }
-    let tooltip_ids = saved_controls.iter().filter_map(|control| {
-        attr(field(control.node, "ExtendedTooltip")??, "id")?
-            .parse::<i64>()
-            .ok()
-    });
-    let item_id = |control: &Control<'_>| attr(control.node, "id")?.parse::<i64>().ok();
-    let mut occupied_item_ids: BTreeSet<_> = saved_controls
+    let saved_items: Vec<_> = saved_controls
         .iter()
-        .filter_map(item_id)
-        .chain(tooltip_ids.clone())
-        .collect();
-    // A native snapshot can use the same ID for a tooltip and a context menu.
-    let mut occupied_tooltip_ids: BTreeSet<_> = saved_controls
-        .iter()
-        .filter(|control| control.node.name().raw() != "ContextMenu")
-        .filter_map(item_id)
-        .chain(tooltip_ids)
+        .flat_map(|control| {
+            std::iter::once(control.node).chain(field(control.node, "ExtendedTooltip").flatten())
+        })
+        .filter_map(|node| Some((node, attr(node, "id")?.parse::<i64>().ok()?)))
         .collect();
     for saved in &saved_controls {
         let Some(active) = unique_counterpart(&own_controls, saved) else {
@@ -101,7 +90,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             continue;
         };
         let &(_, saved_id, _) = saved.path.last()?;
-        let &(kind, active_id, _) = active.path.last()?;
+        let &(kind, _, _) = active.path.last()?;
         if !(1..1_000_000).contains(&saved_id)
             || matching_main_form_item(&own_controls, active).is_none()
         {
@@ -157,13 +146,8 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
         if !properties.is_empty() {
             layouts.insert(saved.node as *const XmlElement, (main.node, properties));
         }
-        if let Some((identity, _)) =
-            refreshed_identity(saved.node, active.node, main.node, &mut occupied_item_ids)
-        {
-            identities.insert(saved.node as *const XmlElement, identity);
-            if kind != "ContextMenu" {
-                occupied_tooltip_ids.insert(active_id);
-            }
+        if let Some(identity_move) = refreshed_identity(saved.node, active.node, main.node) {
+            identity_moves.insert(std::ptr::from_ref(saved.node), identity_move);
         }
         // ExtendedTooltip is contained by its visual item in EDT. Refresh a
         // service ID only with matching identities from both current models.
@@ -175,11 +159,8 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             attr(active, "name") == Some(name) && attr(main, "name") == Some(name)
         }) && attr(active, "id").is_some_and(|id| attr(main, "id") == Some(id))
         {
-            if let Some((identity, id)) =
-                refreshed_identity(saved, active, main, &mut occupied_tooltip_ids)
-            {
-                identities.insert(saved as *const XmlElement, identity);
-                occupied_item_ids.insert(id);
+            if let Some(identity_move) = refreshed_identity(saved, active, main) {
+                identity_moves.insert(std::ptr::from_ref(saved), identity_move);
             }
             let properties = shared_layout(saved, active, main, LAYOUT_PROPERTIES.iter().copied());
             if !properties.is_empty() {
@@ -187,7 +168,8 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             }
         }
     }
-    if layouts.is_empty() && identities.is_empty() && group_types.is_empty() {
+    reject_conflicting_identity_moves(&saved_items, &mut identity_moves);
+    if layouts.is_empty() && identity_moves.is_empty() && group_types.is_empty() {
         return None;
     }
     let projected_base = rewrite(base, &|node, children| {
@@ -196,7 +178,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
                 continue;
             };
             let item = original as *const XmlElement;
-            let identity = identities.get(&item).copied();
+            let identity = identity_moves.get(&item).map(|change| change.active);
             let kind = group_types.get(&item).copied();
             if identity.is_some() || kind.is_some() {
                 *element = XmlElement::with_parts(
@@ -269,14 +251,19 @@ fn shared_layout<'a>(
     .collect()
 }
 
+struct IdentityMove<'a> {
+    active: &'a XmlElement,
+    id: i64,
+}
+
 fn refreshed_identity<'a>(
     saved: &XmlElement,
     active: &'a XmlElement,
     main: &XmlElement,
-    occupied: &mut BTreeSet<i64>,
-) -> Option<(&'a XmlElement, i64)> {
+) -> Option<IdentityMove<'a>> {
     let proposed = attr(active, "id")?;
     let proposed_id = proposed.parse::<i64>().ok()?;
+    let saved_id = attr(saved, "id")?.parse::<i64>().ok()?;
     let name = attr(main, "name")?;
     let identity_only = |element: &XmlElement| {
         element.attributes().iter().all(|attr| {
@@ -284,14 +271,53 @@ fn refreshed_identity<'a>(
         })
     };
     (attr(main, "id") == Some(proposed)
-        && attr(saved, "id").is_some_and(|id| id != proposed)
+        && saved_id != proposed_id
         && attr(saved, "name") == Some(name)
         && attr(active, "name") == Some(name)
         && (1..1_000_000).contains(&proposed_id)
+        && (1..1_000_000).contains(&saved_id)
         && identity_only(saved)
-        && identity_only(active)
-        && occupied.insert(proposed_id))
-    .then_some((active, proposed_id))
+        && identity_only(active))
+    .then_some(IdentityMove {
+        active,
+        id: proposed_id,
+    })
+}
+
+fn reject_conflicting_identity_moves(
+    saved: &[(&XmlElement, i64)],
+    moves: &mut BTreeMap<*const XmlElement, IdentityMove<'_>>,
+) {
+    // Evaluate the final occupancy together. If a move fails, its old slot
+    // stays occupied and may block other moves that relied on it being vacated.
+    while !moves.is_empty() {
+        let mut occupancy = BTreeMap::<_, Vec<_>>::new();
+        for &(node, id) in saved {
+            let key = std::ptr::from_ref(node);
+            let final_id = moves.get(&key).map_or(id, |change| change.id);
+            occupancy.entry(final_id).or_default().push(node);
+        }
+        let before = moves.len();
+        moves.retain(|node, change| {
+            let Some(occupants) = occupancy.get(&change.id) else {
+                return false;
+            };
+            match occupants.as_slice() {
+                [only] => std::ptr::from_ref(*only) == *node,
+                [left, right] => {
+                    (std::ptr::from_ref(*left) == *node || std::ptr::from_ref(*right) == *node)
+                        && matches!(
+                            (left.name().raw(), right.name().raw()),
+                            ("ContextMenu", "ExtendedTooltip") | ("ExtendedTooltip", "ContextMenu")
+                        )
+                }
+                _ => false,
+            }
+        });
+        if moves.len() == before {
+            break;
+        }
+    }
 }
 
 fn unique_counterpart<'a, 'xml>(
@@ -475,6 +501,85 @@ mod tests {
         ));
         let different = main.replace("id='21'", "id='31'");
         assert!(project(borrowed.as_bytes(), different.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn refreshes_simultaneous_id_chains_and_swaps_without_taking_blocked_slots() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let layout = |items: &[(&str, i32)]| {
+            let fields: String = items
+                .iter()
+                .map(|(name, id)| format!("<InputField name='{name}' id='{id}'/>"))
+                .collect();
+            format!("<ChildItems>{fields}</ChildItems>")
+        };
+        for (before, active, native) in [
+            (
+                &[("A", 1), ("B", 2), ("C", 3)][..],
+                &[("A", 2), ("B", 3), ("C", 4)][..],
+                &[("A", 2), ("B", 3), ("C", 4)][..],
+            ),
+            (
+                &[("A", 1), ("B", 2)][..],
+                &[("A", 2), ("B", 1)][..],
+                &[("A", 2), ("B", 1)][..],
+            ),
+            (
+                &[("A", 1), ("B", 2), ("Owned", 3), ("C", 5)][..],
+                &[("A", 2), ("B", 3), ("C", 6)][..],
+                &[("A", 1), ("B", 2), ("Owned", 3), ("C", 6)][..],
+            ),
+        ] {
+            let active = layout(active);
+            let main = wrap(&active);
+            let form = |snapshot| {
+                wrap(&format!(
+                    "{active}<BaseForm version='2.20'>{snapshot}</BaseForm>"
+                ))
+            };
+            let projected = project(form(layout(before)).as_bytes(), main.as_bytes()).unwrap();
+            assert!(crate::equal_ignoring_source_formatting(
+                &projected,
+                form(layout(native)).as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn allows_only_the_native_context_menu_and_tooltip_pair_to_share_an_id() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let layout = |first_tip, menu, second_tip| {
+            format!(
+                "<ChildItems><InputField name='A' id='1'><ExtendedTooltip name='HelpA' id='{first_tip}'/></InputField><InputField name='B' id='2'><ContextMenu name='MenuB' id='{menu}'/><ExtendedTooltip name='HelpB' id='{second_tip}'/></InputField></ChildItems>"
+            )
+        };
+        let before = layout(11, 22, 12);
+        let active = layout(12, 12, 14);
+        let form = |current: &str, saved: &str| {
+            wrap(&format!(
+                "{current}<BaseForm version='2.20'>{saved}</BaseForm>"
+            ))
+        };
+        let projected =
+            project(form(&active, &before).as_bytes(), wrap(&active).as_bytes()).unwrap();
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            form(&active, &active).as_bytes()
+        ));
+
+        let before = layout(11, 22, 14);
+        let conflicting = layout(12, 22, 12);
+        assert!(
+            project(
+                form(&conflicting, &before).as_bytes(),
+                wrap(&conflicting).as_bytes()
+            )
+            .is_none()
+        );
     }
 
     #[test]

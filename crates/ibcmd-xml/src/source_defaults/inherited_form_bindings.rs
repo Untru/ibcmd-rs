@@ -365,6 +365,57 @@ fn type_link(node: &XmlElement) -> Option<Binding<'_>> {
     })
 }
 
+fn refreshed_choice_links<'a>(
+    scope: &AdoptedForm<'_>,
+    layouts: [(&'a XmlElement, &[Binding<'a>]); 3],
+) -> Option<(&'a XmlElement, &'a XmlElement, Vec<XmlNode>)> {
+    let [(saved, [old]), (active, [current]), (main, [latest])] = layouts else {
+        return None;
+    };
+    let path = text(old.path)?;
+    let filter_property = |name: &str| {
+        name.strip_prefix("Filter.")
+            .is_some_and(|name| !name.contains('.') && symbolic_path(name))
+    };
+    if old.name == latest.name
+        || !filter_property(old.name)
+        || !filter_property(latest.name)
+        || current.name != latest.name
+        || text(latest.path) != Some(path)
+        || !scope.is_main_only_path(path)
+    {
+        return None;
+    }
+    let saved = field(saved, "ChoiceParameterLinks")??;
+    let active = field(active, "ChoiceParameterLinks")??;
+    let main = field(main, "ChoiceParameterLinks")??;
+    if [saved, active, main]
+        .iter()
+        .any(|node| !node.attributes().is_empty())
+        || !source_elements_equal(active, main)
+    {
+        return None;
+    }
+    // EDT refreshes this containment list as one feature. The old filter
+    // key is the only permitted difference when the live form and main
+    // independently agree on the whole list and its unreachable path.
+    let old_name = xr_field(elements(saved).next()?, "Name")?;
+    let renamed = rewrite(saved, &|node, children| {
+        if std::ptr::eq(node, old_name) {
+            *children = vec![XmlNode::text(latest.name)];
+        }
+    });
+    if !source_elements_equal(&renamed, main) {
+        return None;
+    }
+    let refreshed = rewrite(main, &|node, children| {
+        if std::ptr::eq(node, latest.path) {
+            *children = vec![XmlNode::text("0")];
+        }
+    });
+    Some((saved, current.path, refreshed.children().to_vec()))
+}
+
 fn clear_inherited_links(
     scope: &AdoptedForm<'_>,
     binding: &Binding<'_>,
@@ -502,6 +553,7 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
     let mut zero = HashSet::new();
     let mut restore_data = HashMap::new();
     let mut restore_rows = HashMap::new();
+    let mut refresh_links = HashMap::new();
     for control in &scope.base.controls {
         let Some(active) = scope.active.same(control).map(|item| item.node) else {
             continue;
@@ -622,13 +674,25 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
         if !project_links || control.node.name().raw() != "InputField" {
             continue;
         }
-        if let (Some(base), Some(active), Some(main)) = (
+        if let (Some(saved_links), Some(active_links), Some(main_links)) = (
             choice_links(control.node),
             choice_links(active),
             choice_links(main),
         ) {
-            for binding in &base {
-                clear_inherited_links(&scope, binding, &active, &main, &mut zero);
+            if let Some((saved, active_path, replacement)) = refreshed_choice_links(
+                &scope,
+                [
+                    (control.node, &saved_links),
+                    (active, &active_links),
+                    (main, &main_links),
+                ],
+            ) {
+                refresh_links.insert(saved as *const XmlElement, replacement);
+                zero.insert(active_path);
+            } else {
+                for binding in &saved_links {
+                    clear_inherited_links(&scope, binding, &active_links, &main_links, &mut zero);
+                }
             }
         }
         if let (Some(base), Some(main)) = (type_link(control.node), type_link(main)) {
@@ -647,6 +711,10 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
         return None;
     }
     let root = rewrite(expected.root(), &|node, children| {
+        if let Some(replacement) = refresh_links.get(&(node as *const XmlElement)) {
+            children.clone_from(replacement);
+            return;
+        }
         if zero.contains(&(node as *const XmlElement)) {
             *children = vec![XmlNode::text("0")];
             return;
@@ -833,6 +901,53 @@ mod tests {
             r#"<xr:Link xmlns:xr="http://example.com/foreign">"#,
         );
         assert!(project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn refreshes_only_the_saved_filter_key_and_serializes_unreachable_links_as_zero() {
+        let links = |name: &str, path: &str| {
+            format!(
+                "<ChoiceParameterLinks>{}</ChoiceParameterLinks>",
+                link(name, path)
+            )
+            .replace(">Clear<", ">DontChange<")
+        };
+        let path = "BusinessTransaction";
+        let current_name = "Filter.BusinessOperation";
+        let current = field_with("", &links(current_name, path));
+        let snapshot = field_with("", &links("Filter.Currency", path));
+        let main = root(
+            &format!(
+                "{current}{}",
+                attribute(path, 51, "cfg:EnumRef.BusinessTransactions")
+            ),
+            "",
+        );
+        let source = root(&current, &snapshot_of(&snapshot));
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        let refreshed = field_with("", &links(current_name, "0"));
+        let expected = root(&refreshed, &snapshot_of(&refreshed));
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+
+        for edited in [
+            current.replace(current_name, "Filter.Authored"),
+            current.replace(path, "AnotherAttribute"),
+            current.replace("DontChange", "Clear"),
+            current.replace(
+                "</ChoiceParameterLinks>",
+                &format!("{}</ChoiceParameterLinks>", link("Filter.Additional", path)),
+            ),
+        ] {
+            let changed = root(&edited, &snapshot_of(&snapshot));
+            assert!(project_inherited_form_bindings(changed.as_bytes(), main.as_bytes()).is_none());
+        }
+        let edited_snapshot = snapshot.replace("DontChange", "Clear");
+        let changed = root(&current, &snapshot_of(&edited_snapshot));
+        assert!(project_inherited_form_bindings(changed.as_bytes(), main.as_bytes()).is_none());
     }
 
     #[test]
