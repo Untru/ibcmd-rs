@@ -24,7 +24,7 @@ use crate::restructure::caches::{
     slots::{RecordMap, owner_record},
 };
 
-pub(super) const KIND: &str = "ExchangePlan";
+pub(super) use crate::restructure::caches::root::EXCHANGE_PLAN_KIND as KIND;
 pub(super) const TABLE_KIND: &str = "Node";
 pub(super) const CONTENT_SUFFIX: &str = "1";
 
