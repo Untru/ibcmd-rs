@@ -3427,10 +3427,7 @@ mod tests {
             let base = patch_fixture(&format!("{id}.baseline.bin"));
             let old_own = patch_fixture(&format!("{id}.OWN.bin"));
             let xml = patch_fixture(&format!("{id}.xml"));
-            let packed = ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml_with_source(
-                &base, &xml, None,
-            )
-            .unwrap();
+            let packed = ibcmd_metadata_blob::patch_metadata_header_blob(&base, &xml).unwrap();
             // RED: the old writer re-deflated an unchanged descriptor.
             assert_ne!(old_own, base);
             assert_eq!(
@@ -3445,12 +3442,8 @@ mod tests {
             let changed = String::from_utf8(xml)
                 .unwrap()
                 .replace("<Comment/>", "<Comment>edited</Comment>");
-            let packed = ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml_with_source(
-                &base,
-                changed.as_bytes(),
-                None,
-            )
-            .unwrap();
+            let packed =
+                ibcmd_metadata_blob::patch_metadata_header_blob(&base, changed.as_bytes()).unwrap();
             assert_ne!(
                 inflate_template_patch(&packed.blob).unwrap(),
                 inflate_template_patch(&base).unwrap()

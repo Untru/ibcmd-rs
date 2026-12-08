@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod brace;
+pub mod descriptor_patch;
 pub mod export;
 pub mod index;
 // The metadata XML element tree is `ibcmd-metadata-blob`'s, beside the
@@ -49,6 +50,8 @@ pub mod standard_pictures {
     pub use ibcmd_1c_vocab::{standard_picture_name, standard_picture_uuid};
 }
 
+#[cfg(test)]
+mod descriptor_patch_tests;
 #[cfg(test)]
 mod slot_evidence_tests;
 
@@ -255,6 +258,46 @@ fn closed_context_layout_does_not_depend_on_reused_virtual_path() {
 }
 
 impl DescriptorContext {
+    /// Self-contained context with an empty index (for kinds such as
+    /// `CommonModule` or sparse patches without a configuration tree).
+    pub fn standalone(version: &str) -> Self {
+        Self {
+            root: PathBuf::from("."),
+            index: ConfigIndex::default(),
+            source: MetadataSourceContext::new(PathBuf::from(".")),
+            version: version.to_string(),
+        }
+    }
+
+    /// Build a context backed by an existing `MetadataSourceContext`, inheriting
+    /// its source root and any extension external reference maps.
+    pub fn from_source_context(source: &MetadataSourceContext, version: &str) -> Result<Self> {
+        let root = source.source_root().to_path_buf();
+        let mut index = if root.is_dir() {
+            ConfigIndex::build(&root).context("failed to index the source tree")?
+        } else {
+            ConfigIndex::default()
+        };
+        index.external_types.extend(
+            source
+                .external_types()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        index.external_objects.extend(
+            source
+                .external_objects()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Ok(Self {
+            root,
+            index,
+            source: source.clone(),
+            version: version.to_string(),
+        })
+    }
+
     pub fn new(root: &Path, version: &str) -> Result<Self> {
         Ok(Self {
             root: root.to_path_buf(),
