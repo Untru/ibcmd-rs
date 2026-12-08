@@ -454,6 +454,11 @@ const SECTIONS: [Section; 7] = [
     },
 ];
 
+/// The seven section class UUIDs in canonical Configuration row order.
+pub fn section_class_ids() -> [&'static str; 7] {
+    std::array::from_fn(|i| SECTIONS[i].class_id)
+}
+
 /// The class uuid of the section that holds the configuration's own
 /// properties; its contained object is the managed-application module group
 /// that the configuration's modules, help and interface assets are stored
@@ -469,7 +474,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
     let properties = object.properties()?;
     let compatibility = compatibility_of(properties)?;
     let shape = configuration_shape(object, context)?;
-    let contained = contained_objects(object.element)?;
+    let contained = contained_objects(object.element, &object.uuid);
     let children = child_objects(object, context)?;
 
     // Every child kind must have a slot in this shape.
@@ -560,27 +565,42 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
 }
 
 /// `<xr:ContainedObject>` pairs: (class id, object id).
-fn contained_objects(element: &Element) -> Result<Vec<(String, String)>> {
-    let info = element
-        .child("InternalInfo")
-        .ok_or_else(|| anyhow!("Configuration has no <InternalInfo>"))?;
-    Ok(info
-        .children_named("ContainedObject")
-        .map(|contained| {
-            (
-                contained
-                    .child_text("ClassId")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase(),
-                contained
-                    .child_text("ObjectId")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase(),
-            )
+///
+/// When `<InternalInfo>` is present, its `<xr:ContainedObject>` entries are
+/// used verbatim and every section class must appear there. When a minimal
+/// hand-authored `Configuration.xml` omits `<InternalInfo>`, deterministic
+/// section identities are derived from the configuration UUID and section class
+/// UUID so base-free bootstrap remains reproducible.
+fn contained_objects(element: &Element, config_uuid: &str) -> Vec<(String, String)> {
+    if let Some(info) = element.child("InternalInfo") {
+        return info
+            .children_named("ContainedObject")
+            .map(|contained| {
+                (
+                    contained
+                        .child_text("ClassId")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase(),
+                    contained
+                        .child_text("ObjectId")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase(),
+                )
+            })
+            .collect();
+    }
+    SECTIONS
+        .iter()
+        .map(|section| {
+            let derived = ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+                b"configuration-contained-object",
+                &[config_uuid.as_bytes(), section.class_id.as_bytes()],
+            );
+            (section.class_id.to_owned(), derived.to_string())
         })
-        .collect())
+        .collect()
 }
 
 /// `<ChildObjects>` by kind, uuids in document order.
