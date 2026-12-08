@@ -1,14 +1,14 @@
 //! The independently evidenced exact-1529 existing-configuration subset.
 //! This is an admission proof, not a second planner or executor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use ibcmd_restructure::service_cache::CATALOG_KIND;
 
 use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, Verdict, s1};
 
-use super::model::{RowMeta, RowName, classify_name};
+use super::model::{RowMeta, RowName, classify_name, quote_string};
 
 const CATALOG_COMMENT_PATH: [&str; 2] = ["Properties", "Comment"];
 
@@ -23,6 +23,43 @@ pub(super) fn has_changed_catalog(check: &Verdict) -> bool {
         .objects
         .iter()
         .any(|object| object.kind == CATALOG_KIND && object.op == ObjectOp::Changed)
+}
+
+pub(super) fn preimage_guard(staged: &[RowMeta], active: &[RowMeta]) -> Result<String> {
+    let held = active
+        .iter()
+        .map(|row| (row.key(), row))
+        .collect::<HashMap<_, _>>();
+    let selected = staged
+        .iter()
+        .filter(|row| {
+            held.get(&row.key()).is_none_or(|prior| {
+                prior.sha256 != row.sha256
+                    || prior.data_size != row.data_size
+                    || prior.attributes != row.attributes
+            })
+        })
+        .map(|row| row.name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    ensure!(!selected.is_empty(), "missing Catalog preimage rows");
+    let names = selected
+        .iter()
+        .map(|name| format!("N'{}'", quote_string(name)))
+        .collect::<Vec<_>>();
+    let filter = format!("FileName IN ({})", names.join(", "));
+    let select = |rows: &[RowMeta]| {
+        rows.iter()
+            .filter(|row| selected.contains(&row.name.to_lowercase()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut sql = super::dynamic_overlay::guard("ConfigSave", &filter, &select(staged));
+    sql.push_str(&super::dynamic_overlay::guard(
+        "Config",
+        &filter,
+        &select(active),
+    ));
+    Ok(sql)
 }
 
 /// Require a complete semantic check and matching raw inventory. Harmless

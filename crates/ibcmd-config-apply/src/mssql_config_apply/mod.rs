@@ -1080,7 +1080,15 @@ pub fn plan_with_gate(
             plan.report.timings = timings;
             return Ok(plan);
         }
-        catalog
+        true
+    } else {
+        false
+    };
+    let catalog_fingerprints = if limited_catalog {
+        Some((
+            read_fingerprint(client, &staged_source(database)?)?,
+            read_fingerprint(client, &replaced_source(database)?)?,
+        ))
     } else {
         None
     };
@@ -1426,9 +1434,8 @@ pub fn plan_with_gate(
         }
     }
 
-    let limited_scope = limited_catalog
-        .as_ref()
-        .map(|check| {
+    let limited_scope = catalog_fingerprints
+        .map(|_| {
             ensure!(
                 !has_change_registrations
                     && history.generations.is_empty()
@@ -1445,7 +1452,22 @@ pub fn plan_with_gate(
                     )? == 0,
                 "exact 1529 existing Catalog apply requires a settled generation without registrations, removals, new objects or extensions"
             );
-            existing_catalog::admit(check, &staged, &active, &consumed)
+            let source = crate::snapshot::mssql::read(client, database)?;
+            first::require_row_inventory(&source.staged, &staged)?;
+            let staged_names = staged
+                .iter()
+                .map(|row| row.name.to_lowercase())
+                .collect::<std::collections::BTreeSet<_>>();
+            let held = source
+                .active
+                .iter()
+                .filter(|row| staged_names.contains(&row.name.to_lowercase()));
+            first::require_row_inventory(held, &replaced)?;
+            let check = crate::portable::compare_held_descriptors(
+                &source,
+                ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85,
+            )?;
+            existing_catalog::admit(&check, &staged, &active, &consumed)
         })
         .transpose()?;
 
@@ -1542,8 +1564,13 @@ pub fn plan_with_gate(
 
     // Fingerprints the script asserts.
     let started = Instant::now();
-    let staged_fp = read_fingerprint(client, &staged_source(database)?)?;
-    let replaced_fp = read_fingerprint(client, &replaced_source(database)?)?;
+    let read_stage = read_fingerprint(client, &staged_source(database)?)?;
+    let read_active = read_fingerprint(client, &replaced_source(database)?)?;
+    let (staged_fp, replaced_fp) = catalog_fingerprints.unwrap_or((read_stage, read_active));
+    ensure!(
+        (read_stage, read_active) == (staged_fp, replaced_fp),
+        "exact 1529 Catalog stage or active preimage changed while planning"
+    );
     let special_config_fp = read_fingerprint(client, &special_config_source(database)?)?;
     let special_params_fp = read_fingerprint(client, &special_params_source(database)?)?;
     timings.fingerprints_ms = ms(started);
@@ -1823,6 +1850,11 @@ pub fn plan_with_gate(
         special_params: special_params_fp,
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
+        catalog_guard_sql: if limited_catalog {
+            existing_catalog::preimage_guard(&staged, &replaced)?
+        } else {
+            String::new()
+        },
         generations: history.generations.clone(),
         reset_change_registrations: has_change_registrations,
         files_rewrites,

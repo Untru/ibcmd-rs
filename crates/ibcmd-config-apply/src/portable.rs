@@ -11,7 +11,7 @@ mod structural;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
 pub(crate) use check::validate_native_inventory_bindings;
-pub(crate) use check::{has_descriptor_changes, retained_role_rights};
+pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retained_role_rights};
 pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;
