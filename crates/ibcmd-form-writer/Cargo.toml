@@ -16,6 +16,7 @@ ibcmd-form-body = { path = "../ibcmd-form-body" }
 ibcmd-form-native = { path = "../ibcmd-form-native" }
 ibcmd-form-schema = { path = "../ibcmd-form-schema" }
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-ir = { path = "../ibcmd-ir" }
 # The seam the writer reads the configuration's source tree through.
 ibcmd-metadata-source = { path = "../ibcmd-metadata-source" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
