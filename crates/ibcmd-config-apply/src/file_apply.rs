@@ -375,8 +375,10 @@ pub fn apply_plan(
             rows: &rewritten.rows,
         });
     }
-    if let Some((table, rows)) = &reordered {
-        mutations.push(Mutation::Rows { table, rows });
+    if let Some(reordered) = &reordered {
+        for (table, rows) in reordered {
+            mutations.push(Mutation::Rows { table, rows });
+        }
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

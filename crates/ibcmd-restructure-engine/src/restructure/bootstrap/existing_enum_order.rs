@@ -19,6 +19,13 @@ use crate::{
     si,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnumValueChange {
+    Reorder,
+    Add,
+    Remove,
+}
+
 pub struct EnumOrderRequest<'a> {
     pub profile: BootstrapProfile,
     pub compatibility: u32,
@@ -26,7 +33,7 @@ pub struct EnumOrderRequest<'a> {
     pub owner: &'a str,
     pub active: &'a [u8],
     pub staged: &'a [u8],
-    pub adding_value: bool,
+    pub value_change: EnumValueChange,
     pub schema: &'a DbSchema,
     pub db_names: &'a [u8],
     pub registry: &'a [u8],
@@ -37,6 +44,7 @@ pub struct EnumOrderRequest<'a> {
 pub struct EnumOrderTransition {
     pub before: InitialTableRows,
     pub after: InitialTableRows,
+    pub removed: Option<Uuid>,
 }
 
 pub struct EnumOrderProjection {
@@ -67,6 +75,7 @@ fn registry(
     old: &enumerations::Enumeration,
     new: &enumerations::Enumeration,
     added: Option<Uuid>,
+    removed: Option<Uuid>,
 ) -> Result<Vec<u8>> {
     let text = inflate_complete_row(packed)?;
     let main = si::parse(&text)?;
@@ -93,7 +102,23 @@ fn registry(
             }),
         "retained Enum Registry records or order differ"
     );
-    let (text, main) = if let Some(added) = added {
+    let (text, main) = if let Some(removed) = removed {
+        let identity = removed.to_string();
+        let index = main
+            .index_of(&identity)
+            .context("removed Enum value missing from Registry")?;
+        ensure!(
+            index > owner && index < end && main.subtree_end(index) == index + 1,
+            "removed Enum value is not a retained Registry leaf"
+        );
+        let next = si::edit_records(&text, &main, &[], &[index])?;
+        let parsed = si::parse(&next)?;
+        ensure!(
+            parsed.index_of(&identity).is_none(),
+            "removed Enum value survived Registry update"
+        );
+        (next, parsed)
+    } else if let Some(added) = added {
         let identity = added.to_string();
         ensure!(
             main.index_of(&identity).is_none(),
@@ -209,15 +234,20 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
     let mut expected = parse_row_strict(&inflate_complete_row(input.active)?)?;
     let staged = parse_row_strict(&inflate_complete_row(input.staged)?)?;
     let layout = layout(ENUM_KIND).context("missing enumeration layout")?;
-    let added = if input.adding_value {
-        Some(layout.insert_existing_enumeration_value(
-            &mut expected,
-            &staged,
-            context.compat.since_8_5_1(),
-        )?)
-    } else {
-        layout.permute_existing_enumeration_values(&mut expected, &new_ids)?;
-        None
+    let color = context.compat.since_8_5_1();
+    let (added, removed) = match input.value_change {
+        EnumValueChange::Add => (
+            Some(layout.insert_existing_enumeration_value(&mut expected, &staged, color)?),
+            None,
+        ),
+        EnumValueChange::Remove => (
+            None,
+            Some(layout.remove_existing_enumeration_value(&mut expected, &new_ids, color)?),
+        ),
+        EnumValueChange::Reorder => {
+            layout.permute_existing_enumeration_values(&mut expected, &new_ids)?;
+            (None, None)
+        }
     };
     ensure!(
         old_ids != new_ids && expected == staged,
@@ -260,11 +290,12 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
         transition: EnumOrderTransition {
             before: old_rows.records,
             after: new_rows.records,
+            removed,
         },
         params: [
             ServiceRow {
                 name: rows::REGISTRY.into(),
-                bytes: registry(input.registry, input.root, &old, &new, added)?,
+                bytes: registry(input.registry, input.root, &old, &new, added, removed)?,
             },
             ServiceRow {
                 name: rows::XDTO.into(),
