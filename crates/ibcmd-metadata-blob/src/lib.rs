@@ -363,6 +363,7 @@ pub struct MetadataSourceContext {
     external_types: Arc<HashMap<String, String>>,
     external_objects: Arc<HashMap<String, String>>,
     external_form_sources: Arc<BTreeMap<String, PathBuf>>,
+    edt_form_projection: bool,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -424,6 +425,7 @@ impl MetadataSourceContext {
             external_types: Arc::default(),
             external_objects: Arc::default(),
             external_form_sources: Arc::default(),
+            edt_form_projection: false,
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -491,6 +493,15 @@ impl MetadataSourceContext {
 
     pub fn has_external_form_sources(&self) -> bool {
         !self.external_form_sources.is_empty()
+    }
+
+    /// Enable EDT form rules for a verified private conversion stage.
+    pub fn enable_edt_form_projection(&mut self) {
+        self.edt_form_projection = true;
+    }
+
+    pub fn uses_edt_form_projection(&self) -> bool {
+        self.edt_form_projection
     }
 
     pub fn external_form_source(&self, uuid: &str) -> std::io::Result<Option<Vec<u8>>> {

@@ -68,7 +68,7 @@ pub(crate) struct Compilation {
 }
 #[cfg(test)]
 fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_context(root, version, None, None)
+    patch_with_context(root, version, None, None, false)
 }
 
 pub(crate) fn patch_with_context(
@@ -76,8 +76,16 @@ pub(crate) fn patch_with_context(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
+    edt_stage: bool,
 ) -> Result<Compilation> {
-    patch_with_context_in(root, version, base_source, extension_source, None)
+    patch_with_source_origin(
+        root,
+        version,
+        base_source,
+        extension_source,
+        None,
+        edt_stage,
+    )
 }
 
 pub(crate) fn patch_with_context_in(
@@ -86,6 +94,24 @@ pub(crate) fn patch_with_context_in(
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
     scratch_parent: Option<&Path>,
+) -> Result<Compilation> {
+    patch_with_source_origin(
+        root,
+        version,
+        base_source,
+        extension_source,
+        scratch_parent,
+        false,
+    )
+}
+
+fn patch_with_source_origin(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+    extension_source: Option<&Path>,
+    scratch_parent: Option<&Path>,
+    edt_stage: bool,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
@@ -105,11 +131,12 @@ pub(crate) fn patch_with_context_in(
             message: error.clone(),
         })
         .collect::<Vec<_>>();
-    let stage = match crate::mssql::empty_stage::prepare_empty_stage_with_base(
+    let stage = match crate::mssql::empty_stage::prepare_empty_stage_with_source_origin(
         root,
         Some(version.as_str()),
         base.as_ref(),
         Some(&overrides),
+        edt_stage,
     ) {
         Ok(stage) => stage,
         Err(error) if issues.is_empty() => return Err(error),
@@ -928,17 +955,19 @@ fn project_form_readback<'a>(
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
     {
         let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
-        if super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
-            && let Some(projected) =
-                source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
-        {
-            expected = Cow::Owned(projected);
-        }
         if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
             && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
         {
+            let edt_stage = descriptors.source.uses_edt_form_projection();
+            if edt_stage
+                && super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
+                && let Some(projected) =
+                    source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
+            {
+                expected = Cow::Owned(projected);
+            }
             if let Some(projected) =
-                source_defaults::project_adopted_form_inheritance(&expected, &main)
+                source_defaults::project_adopted_form_inheritance(&expected, &main, edt_stage)
             {
                 expected = Cow::Owned(projected);
             }
@@ -1023,6 +1052,60 @@ mod tests {
         assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
         assert!(!compare(&native.replace(">0<", ">1<")));
         assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
+
+    #[test]
+    fn cfe_readback_omits_borrowed_pictures_only_for_edt_stages() -> Result<()> {
+        const BASE_UUID: &str = "10000000-0000-4000-8000-000000000002";
+        const RELATIVE: &str = "CommonForms/Example/Ext/Form.xml";
+        let root = source_fixture();
+        let mut context = DescriptorContext::new(&root.0, "2.21")?;
+        std::fs::create_dir_all(root.0.join("CommonForms"))?;
+        std::fs::write(
+            root.0.join("CommonForms/Example.xml"),
+            format!(
+                r#"<MetaDataObject version="2.20"><CommonForm uuid="10000000-0000-4000-8000-000000000003"><Properties><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{BASE_UUID}</ExtendedConfigurationObject><FormType>Managed</FormType></Properties><InternalInfo><PropertyState><Property>Form</Property><State>Extended</State></PropertyState></InternalInfo></CommonForm></MetaDataObject>"#
+            ),
+        )?;
+        let form = |body: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">{body}</Form>"#
+            )
+        };
+        let item = |picture: &str| {
+            format!(
+                r#"<ChildItems><PictureDecoration id="1" name="Logo">{picture}</PictureDecoration></ChildItems>"#
+            )
+        };
+        let original = "<Picture><xr:Ref>CommonPicture.Logo</xr:Ref><xr:LoadTransparent>false</xr:LoadTransparent></Picture>";
+        let edited = original.replace("CommonPicture.Logo", "StdPicture.Information");
+        let main = root.0.join("main-form.xml");
+        std::fs::write(&main, form(&item(original)))?;
+        context
+            .source
+            .set_external_form_sources(BTreeMap::from([(BASE_UUID.to_owned(), main)]));
+        let layout = |active, base| {
+            format!(
+                r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+                item(active),
+                item(base)
+            )
+        };
+        let authored = form(&layout(&edited, original));
+        let readback = form(&layout("", ""));
+        let compare = |context: &DescriptorContext| {
+            form_source_roundtrip_matches(
+                &root.0,
+                RELATIVE,
+                authored.as_bytes(),
+                readback.as_bytes(),
+                context,
+            )
+        };
+        assert!(!compare(&context)?);
+        context.source.enable_edt_form_projection();
+        assert!(compare(&context)?);
+        Ok(())
     }
 
     #[test]

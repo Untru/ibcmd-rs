@@ -10,22 +10,40 @@ use crate::{LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const COMMAND_SET: &str = "CommandSet";
 
-/// The stock form inferrer contributes these commands without a main
-/// attribute. Other root commands depend on the effective main attribute.
-const BASIC_FORM_COMMANDS: &[&str] = &[
-    "Help",
-    "Close",
-    "Yes",
-    "No",
-    "OK",
-    "Cancel",
-    "Abort",
-    "Ignore",
-    "Retry",
-    "SaveValues",
-    "RestoreValues",
-    "OpenFromMainServer",
-    "OpenFromStandaloneServer",
+/// Verified root exclusions from the dynamic-list command grid. EDT's
+/// FormStandardCommandHelper maps these names and the form inferrer only
+/// promotes them for an eligible main attribute. Unrecognized spellings
+/// still reach the normal compiler validation.
+const PROMOTED_DYNAMIC_LIST_COMMANDS: &[&str] = &[
+    "CancelSearch",
+    "Change",
+    "ChangeHistory",
+    "Choose",
+    "Copy",
+    "Create",
+    "CreateByParameter",
+    "CreateFolder",
+    "Delete",
+    "DynamicListStandardSettings",
+    "Find",
+    "FindByCurrentValue",
+    "GetURL",
+    "HierarchicalList",
+    "LevelDown",
+    "LevelUp",
+    "List",
+    "ListSettings",
+    "LoadDynamicListSettings",
+    "MoveItem",
+    "OutputList",
+    "Post",
+    "Refresh",
+    "SaveDynamicListSettings",
+    "SetDateInterval",
+    "SetDeletionMark",
+    "ShowMultipleSelection",
+    "Tree",
+    "UndoPosting",
 ];
 
 #[derive(Clone, Copy)]
@@ -48,13 +66,6 @@ fn main_declaration<'a>(
         }
     }
     Some(marked)
-}
-
-fn available_without_an_owned_list(name: &str) -> bool {
-    BASIC_FORM_COMMANDS.contains(&name)
-        // EDT checks allowFormCustomize, which the Designer XML loses.
-        // Keep its explicit exclusion when that switch is unavailable.
-        || name == "CustomizeForm"
 }
 
 /// The EDT inferrer creates an auto-adopted main declaration with adopted
@@ -110,10 +121,8 @@ fn filter_root_set(scope: &XmlElement, children: &mut Vec<XmlNode>) -> bool {
     let Some(names) = command_set(scope) else {
         return false;
     };
-    if names
-        .iter()
-        .all(|name| available_without_an_owned_list(name))
-    {
+    let inherited = |name: &&str| PROMOTED_DYNAMIC_LIST_COMMANDS.contains(name);
+    if !names.iter().any(inherited) {
         return false;
     }
     let Some(index) = children.iter().position(
@@ -121,10 +130,7 @@ fn filter_root_set(scope: &XmlElement, children: &mut Vec<XmlNode>) -> bool {
     ) else {
         return false;
     };
-    if !names
-        .iter()
-        .any(|name| available_without_an_owned_list(name))
-    {
+    if names.iter().all(inherited) {
         remove_command_set(children, index);
         return true;
     }
@@ -132,7 +138,7 @@ fn filter_root_set(scope: &XmlElement, children: &mut Vec<XmlNode>) -> bool {
         let mut members = set.children().to_vec();
         members.retain(|child| {
             !matches!(child, XmlNode::Element(item)
-                if matches!(item.children(), [XmlNode::Text(name)] if !available_without_an_owned_list(name.value())))
+                if matches!(item.children(), [XmlNode::Text(name)] if PROMOTED_DYNAMIC_LIST_COMMANDS.contains(&name.value())))
         });
         *set = set.with_children(members);
     }
@@ -276,6 +282,23 @@ fn inherited_dynamic_list_only_excludes_available_root_commands() {
         &projected,
         expected.as_bytes()
     ));
+
+    let mixed = commands(&["Find", "TypoOrFutureCommand"]);
+    let unknown = commands(&["TypoOrFutureCommand"]);
+    let source_with_unknown = form(&format!(
+        "{mixed}<BaseForm version='2.20'>{mixed}</BaseForm>"
+    ));
+    let expected = form(&format!(
+        "{unknown}<BaseForm version='2.20'>{unknown}</BaseForm>"
+    ));
+    let projected =
+        project_inherited_root_command_sets(source_with_unknown.as_bytes(), main.as_bytes())
+            .unwrap();
+    assert!(equal_ignoring_source_formatting(
+        &projected,
+        expected.as_bytes()
+    ));
+    assert!(project_inherited_root_command_sets(expected.as_bytes(), main.as_bytes()).is_none());
 
     let local = form(&format!("{attribute}{active}"));
     let rebound = form(&active.replace(

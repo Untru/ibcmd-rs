@@ -25486,17 +25486,19 @@ pub fn pack_native_adopted_form_with_bindings(
         items_root,
         inherited_xml,
         false,
+        false,
     )
 }
 
-/// Permit the implicit service records of a detached EDT form when the
-/// caller has verified the descriptor's adopted, managed, extended state.
+/// Apply EDT inheritance rules for a verified conversion stage. Detached
+/// service records also require an adopted, managed, extended descriptor.
 pub fn pack_native_adopted_form_with_bindings_options(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
     inherited_xml: &[u8],
+    edt_stage: bool,
     adopted_extended: bool,
 ) -> Result<PackedRawDeflatedBlob> {
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
@@ -25506,14 +25508,17 @@ pub fn pack_native_adopted_form_with_bindings_options(
     let inherited = parse_form_xml_body_properties(inherited_xml)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity
     // `{0}`. A normal item identity with ID zero is omitted on export.
-    let anonymous_skeleton_services =
-        ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_readback(
+    let anonymous_skeleton_services = edt_stage
+        && ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_readback(
             form_xml,
             adopted_extended,
         )
         .is_some();
-    let projected =
-        ibcmd_xml::source_defaults::project_adopted_form_inheritance(form_xml, inherited_xml);
+    let projected = ibcmd_xml::source_defaults::project_adopted_form_inheritance(
+        form_xml,
+        inherited_xml,
+        edt_stage,
+    );
     let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
         projected.as_deref().unwrap_or(form_xml),
         module_text,

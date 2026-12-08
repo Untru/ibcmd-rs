@@ -31,7 +31,7 @@ use ibcmd_xml::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    cli::{CfArgs, CfBootstrapArgs, CfCommands, CfRevision},
+    cli::{CfBootstrapArgs, CfRevision},
     conversion::{TemporaryDirectory, prepare_edt_import_stage_with_base},
     legacy_version::InfobaseConfigSourceVersion,
     platform::PlatformSpec,
@@ -558,12 +558,9 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     } else {
         None
     };
-    let build_source = edt
-        .as_ref()
-        .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
-    let build = super::cf::run(CfArgs {
-        command: CfCommands::Bootstrap(CfBootstrapArgs {
-            source_dir: build_source.to_owned(),
+    let build = super::cf::run_bootstrap(
+        CfBootstrapArgs {
+            source_dir: staged_source,
             output: destination,
             platform: Some(platform),
             source_version: profile.xml,
@@ -576,8 +573,9 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             page_size: None,
             reserved: 0,
             base_free: true,
-        }),
-    });
+        },
+        edt.as_ref(),
+    );
     if let Some(error) = base_error {
         if build.is_ok() {
             report

@@ -666,13 +666,14 @@ mod tests {
         .unwrap();
         let main =
             format!(r#"{HEAD}<AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/></Form>"#);
-        let pack = |xml: &[u8], adopted_extended| -> anyhow::Result<String> {
+        let pack = |xml: &[u8], edt_stage, adopted_extended| -> anyhow::Result<String> {
             let packed = crate::pack_native_adopted_form_with_bindings_options(
                 xml,
                 None,
                 None,
                 None,
                 main.as_bytes(),
+                edt_stage,
                 adopted_extended,
             )?;
             let raw = ibcmd_module_blob::inflate_raw(&packed.blob)?;
@@ -687,8 +688,10 @@ mod tests {
             ("12", "0", "OrganizationExtendedTooltip"),
             ("12", "0", "MainPagesExtendedTooltip"),
         ];
-        let layout = pack(&staged, true)?;
-        let ordinary = pack(&staged, false)?;
+        let layout = pack(&staged, true, true)?;
+        let ordinary = pack(&staged, false, true)?;
+        let edt_without_adoption = pack(&staged, true, false)?;
+        assert_eq!(edt_without_adoption, ordinary);
         let numbered = ibcmd_form_body::form_body::with_unidentified_form_items_numbered(&layout)
             .expect("the reader numbers the anonymous service records");
         let identity_class = ibcmd_form_native::FORM_ITEM_NAMESPACE_UUID;

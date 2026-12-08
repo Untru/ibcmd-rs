@@ -7180,6 +7180,7 @@ fn prepare_form_body_row(
         read_config_blob(sql, database, &body_id)
             .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
     };
+    let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
         source.filter(|source| source.has_external_form_sources())
         && !form_xml.is_empty()
@@ -7189,7 +7190,8 @@ fn prepare_form_body_row(
             .map(|uuid| source.external_form_source(&uuid))
             .transpose()?
             .flatten();
-        let adopted_extended = inherited.is_some()
+        let adopted_extended = edt_stage
+            && inherited.is_some()
             && crate::extension::inherited_form_body::is_adopted_extended_managed_form(&xml)?;
         (inherited, adopted_extended)
     } else {
@@ -7203,6 +7205,7 @@ fn prepare_form_body_row(
                 source.map(|source| source as &dyn MetadataSource),
                 Some(native_items_root.as_path()),
                 inherited,
+                edt_stage,
                 adopted_extended,
             )
         } else {

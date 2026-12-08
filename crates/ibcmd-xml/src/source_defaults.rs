@@ -36,20 +36,34 @@ pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 
 /// Apply the matching main form's native adoption rules in compile order.
-pub fn project_adopted_form_inheritance(expected: &[u8], main: &[u8]) -> Option<Vec<u8>> {
-    let mut projection = None;
-    for project in [
-        project_stale_base_form_commands,
-        project_inherited_form_dynamic_list_paths,
-        project_inherited_form_bindings,
-        project_inherited_table_command_sets,
-        adopted_form_command_sets::project_inherited_root_command_sets,
-        project_inherited_form_row_pictures,
-        project_inherited_form_picture_decorations,
-        project_inherited_base_form_titles,
-        project_inherited_form_layout,
-        adopted_report_form::project_adopted_report_form,
-    ] {
+/// The additional EDT rules apply only to a verified conversion stage.
+pub fn project_adopted_form_inheritance(
+    expected: &[u8],
+    main: &[u8],
+    edt_stage: bool,
+) -> Option<Vec<u8>> {
+    type Project = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
+    let mut projection =
+        adopted_form_commands::project_base_form_commands(expected, main, edt_stage);
+    let rules: [(bool, Project); 9] = [
+        (false, project_inherited_form_dynamic_list_paths),
+        (true, project_inherited_form_bindings),
+        (true, project_inherited_table_command_sets),
+        (
+            true,
+            adopted_form_command_sets::project_inherited_root_command_sets,
+        ),
+        (false, project_inherited_form_row_pictures),
+        (true, project_inherited_form_picture_decorations),
+        (true, project_inherited_base_form_titles),
+        (true, project_inherited_form_layout),
+        (true, adopted_report_form::project_adopted_report_form),
+    ];
+    for (_, project) in rules
+        .into_iter()
+        .filter(|(edt_only, _)| !edt_only || edt_stage)
+    {
         if let Some(updated) = project(projection.as_deref().unwrap_or(expected), main) {
             projection = Some(updated);
         }

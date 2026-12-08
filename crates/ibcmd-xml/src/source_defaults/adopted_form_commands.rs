@@ -272,9 +272,17 @@ fn project_button_command_readback(
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
 }
 
-/// Surface the native zero command for a detached snapshot button bound to
-/// a main-only command. The caller has resolved the exact adopted UUID.
+/// Surface the native zero command for an unresolved name in an embedded
+/// snapshot. The caller has resolved the exact adopted UUID.
 pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
+    project_base_form_commands(expected, inherited, false)
+}
+
+pub(super) fn project_base_form_commands(
+    expected: &[u8],
+    inherited: &[u8],
+    edt_stage: bool,
+) -> Option<Vec<u8>> {
     let own = XmlReader::from_slice(expected).ok()?;
     let main = XmlReader::from_slice(inherited).ok()?;
     if !form(own.root()) || !form(main.root()) {
@@ -302,7 +310,8 @@ pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Op
             continue;
         };
         let button_type = scalar(button.node, "Type");
-        if attr(snapshot, "version") == Some("2.20")
+        if edt_stage
+            && attr(snapshot, "version") == Some("2.20")
             && command_value(main_button) == Some(binding)
             && scalar(own_button, "Type") == button_type
             && scalar(main_button, "Type") == button_type
@@ -330,7 +339,7 @@ pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Op
             .chain(&snapshot_commands)
             .any(|&(name, id)| name == stale || name == current || id == command_id)
             || (stale != current && main_commands.iter().any(|&(name, _)| name == stale))
-            || (stale == current && attr(snapshot, "version") != Some("2.20"))
+            || (stale == current && (!edt_stage || attr(snapshot, "version") != Some("2.20")))
         {
             continue;
         }
@@ -497,14 +506,20 @@ mod tests {
             button(""),
             button(binding),
         ));
-        let actual = project_stale_base_form_commands(source.as_bytes(), inherited.as_bytes())
+        let project = |source: &str, main: &str| {
+            project_base_form_commands(source.as_bytes(), main.as_bytes(), true)
+        };
+        assert!(
+            project_stale_base_form_commands(source.as_bytes(), inherited.as_bytes()).is_none()
+        );
+        let actual = project(&source, &inherited)
             .expect("main-only local command belongs to the inherited button");
         let expected = source.replace(binding, "<CommandName>0</CommandName>");
         assert!(equal_ignoring_source_formatting(
             &actual,
             expected.as_bytes()
         ));
-        assert!(project_stale_base_form_commands(&actual, inherited.as_bytes()).is_none());
+        assert!(project_base_form_commands(&actual, inherited.as_bytes(), true).is_none());
 
         for changed in [
             source.replacen("id='9'>", &format!("id='9'>{binding}"), 1),
@@ -518,19 +533,14 @@ mod tests {
             source.replacen("id='9'", "id='8'", 1),
             source.replace("Form.Command.Accept", "Form.StandardCommand.Accept"),
         ] {
-            assert!(
-                project_stale_base_form_commands(changed.as_bytes(), inherited.as_bytes())
-                    .is_none()
-            );
+            assert!(project(&changed, &inherited).is_none());
         }
         for changed in [
             inherited.replace(definition, ""),
             inherited.replace("id='3'", "id='0'"),
             inherited.replace("id='7'", "id='6'"),
         ] {
-            assert!(
-                project_stale_base_form_commands(source.as_bytes(), changed.as_bytes()).is_none()
-            );
+            assert!(project(&source, &changed).is_none());
         }
 
         let former = source.replace("Form.Command.Accept", "Form.Command.Former");
@@ -567,8 +577,18 @@ mod tests {
                 layout(&binding),
             ));
             let expected = source.replace(&binding, "<CommandName>0</CommandName>");
-            let projected =
-                project_stale_base_form_commands(source.as_bytes(), inherited.as_bytes()).unwrap();
+            assert!(
+                super::super::project_adopted_form_inheritance(
+                    source.as_bytes(),
+                    inherited.as_bytes(),
+                    false,
+                )
+                .is_none()
+            );
+            let project = |source: &str, main: &str| {
+                project_base_form_commands(source.as_bytes(), main.as_bytes(), true)
+            };
+            let projected = project(&source, &inherited).unwrap();
             assert!(equal_ignoring_source_formatting(
                 &projected,
                 expected.as_bytes()
@@ -593,17 +613,11 @@ mod tests {
                     inherited.replace("id='9'><Type>", "id='8'><Type>"),
                 ),
             ] {
-                assert!(
-                    project_stale_base_form_commands(extension.as_bytes(), main.as_bytes())
-                        .is_none()
-                );
+                assert!(project(&extension, &main).is_none());
             }
             if command.starts_with("Form.Item.") {
                 let moved_target = source.replacen("name='Rows' id='7'", "name='Rows' id='6'", 1);
-                assert!(
-                    project_stale_base_form_commands(moved_target.as_bytes(), inherited.as_bytes())
-                        .is_none()
-                );
+                assert!(project(&moved_target, &inherited).is_none());
             }
         }
     }
