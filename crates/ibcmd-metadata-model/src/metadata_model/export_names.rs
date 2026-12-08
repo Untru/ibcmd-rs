@@ -388,15 +388,32 @@ const OWNED_CLASSES: &[(&str, &str)] = &[
     ("00867c40-06b1-11d6-a3c7-0050bae0a776", "Form"),
 ];
 
+fn all_owned_classes() -> impl Iterator<Item = (&'static str, &'static str)> {
+    OWNED_CLASSES.iter().copied().chain([
+        (
+            ibcmd_schema::external_data_source_children::CUBE_FORMS_COLLECTION,
+            "Form",
+        ),
+        (
+            ibcmd_schema::external_data_source_children::TABLE_FORMS_COLLECTION,
+            "Form",
+        ),
+        (
+            ibcmd_schema::external_data_source_children::DIMENSION_TABLE_FORMS_COLLECTION,
+            "Form",
+        ),
+    ])
+}
+
 /// Whether a stored row's text lists any owned object (a cheap test before
 /// parsing it).
 pub fn may_own_objects(text: &str) -> bool {
-    OWNED_CLASSES.iter().any(|(class, _)| text.contains(class))
+    all_owned_classes().any(|(class, _)| text.contains(class))
 }
 
 /// The objects a row owns that have rows of their own, as (kind, uuid).
 pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
-    let classes = OWNED_CLASSES.iter().copied().collect::<HashMap<_, _>>();
+    let classes = all_owned_classes().collect::<HashMap<_, _>>();
     let mut out = Vec::new();
     collect_owned(row, &classes, &mut out);
     out
@@ -420,23 +437,7 @@ pub fn owned_objects_with_classes_strict(
 ) -> Result<Vec<(&'static str, &'static str, String)>> {
     static CLASSES: OnceLock<HashMap<uuid::Uuid, (&'static str, &'static str)>> = OnceLock::new();
     let classes = CLASSES.get_or_init(|| {
-        OWNED_CLASSES
-            .iter()
-            .copied()
-            .chain([
-                (
-                    ibcmd_schema::external_data_source_children::CUBE_FORMS_COLLECTION,
-                    "Form",
-                ),
-                (
-                    ibcmd_schema::external_data_source_children::TABLE_FORMS_COLLECTION,
-                    "Form",
-                ),
-                (
-                    ibcmd_schema::external_data_source_children::DIMENSION_TABLE_FORMS_COLLECTION,
-                    "Form",
-                ),
-            ])
+        all_owned_classes()
             .map(|(class, kind)| {
                 (
                     uuid::Uuid::parse_str(class).expect("schema class UUID"),
@@ -1031,5 +1032,36 @@ mod tests {
         assert_eq!(comparison.names.missing, 1);
         assert_eq!(comparison.names.extra, 1);
         assert!(!comparison.is_equal());
+    }
+
+    #[test]
+    fn owned_classes_include_eds_child_forms_and_palette_color_is_a_root_collection() {
+        use ibcmd_schema::external_data_source_children::{
+            CUBE_FORMS_COLLECTION, DIMENSION_TABLE_FORMS_COLLECTION, TABLE_FORMS_COLLECTION,
+        };
+        for class_id in [
+            CUBE_FORMS_COLLECTION,
+            TABLE_FORMS_COLLECTION,
+            DIMENSION_TABLE_FORMS_COLLECTION,
+        ] {
+            assert!(
+                may_own_objects(class_id),
+                "may_own_objects must recognize EDS child form class {class_id}"
+            );
+            let raw = format!("{{1,{{{class_id},1,11111111-1111-1111-1111-111111111111}}}}");
+            let tree = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
+            assert_eq!(
+                owned_objects(&tree),
+                vec![("Form", "11111111-1111-1111-1111-111111111111".to_owned())]
+            );
+        }
+        assert_eq!(
+            crate::metadata_model::index::collection_of_kind("PaletteColor"),
+            Some("PaletteColors")
+        );
+        assert_eq!(
+            crate::metadata_model::index::kind_of_collection("PaletteColors"),
+            Some("PaletteColor")
+        );
     }
 }

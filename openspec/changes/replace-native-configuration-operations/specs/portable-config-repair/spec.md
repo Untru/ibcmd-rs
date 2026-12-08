@@ -41,6 +41,15 @@ refuse before any write.
 - **AND** it SHALL discard only that proved pending generation, preserving the retained preparation and all unrelated state, so subsequent own first apply recreates the same complete generated records
 - **AND** extra, missing (within a populated relation), changed, duplicated or unclassified record cells, differing indexes or non-Enumeration populated relations SHALL refuse without modifying the preimage or its existing backup.
 
+#### Scenario: Interrupted ordinary first File publication with empty external-source declarations
+
+- **GIVEN** the complete held first prepublication copies, the measured core and a first-stage plan for ordinary empty external-source declarations on an exact supported profile
+- **WHEN** repair or continuation encounters prospective Files owner records and vector
+- **THEN** each owner name SHALL bind a canonical declared owner and the exact staged generation, each row SHALL have the measured complete single-part header and initial clock, and the entire owner census and packed bytes SHALL equal the independently planned registry, including the full vector
+- **AND** status-200 rollback SHALL require the declared initial parameter relation to be empty with its complete expected physical index inventory, roll back only the proved pending relations and idle markers, and preserve all stored temporary Files rows and preparation
+- **AND** status-100 repair SHALL leave the entire preimage unchanged, and own first apply SHALL prove the same inventory before publishing the planned final registry and fresh mobile generation
+- **AND** missing or extra owner records, alternate clocks, aliases, different bytes, nonempty parameter rows, an unmeasured metadata cohort or an incomplete relation inventory SHALL refuse before a persistent write.
+
 #### Scenario: Recovery cannot be proved
 
 - **GIVEN** inconsistent copies, unknown or unrepresented populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope
@@ -72,5 +81,5 @@ refuse before any write.
 Settled SQL no-op support SHALL certify the held complete core storage and
 transaction completion. The bounded PostgreSQL first-publication extension
 and own SQL Server rollback do not claim recovery of durable legacy SQL
-Server pending generations, other populated seed cohorts, EDS handling,
+Server pending generations, other populated seed cohorts, SQL EDS handling,
 later File/SQL phases or full #884 acceptance.
