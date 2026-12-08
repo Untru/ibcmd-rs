@@ -30,10 +30,13 @@ use crate::{
             facts::ObjectFacts as CacheFacts,
             names_tables::{NamesTables, kind_names},
         },
-        catalog::CatalogFacts,
+        catalog::{CatalogFacts, direct_reference_type, retained_catalog_table},
         extensions::ExtensionInputs,
         object::ObjectKind,
-        plan::{CacheUpdate, Inputs, Method, NameAllocation, Plan, PlanOptions, StagedImage},
+        plan::{
+            CacheUpdate, FileCatalogReference, Inputs, Method, NameAllocation, Plan, PlanOptions,
+            StagedImage,
+        },
         storage,
     },
     snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp, repair::logical_stored_row},
@@ -159,33 +162,11 @@ fn validate_declared_allocations(schema: &DbSchema, names: &DbNames) -> Result<(
     Ok(())
 }
 
-struct CatalogReference {
-    attribute: String,
-    table: String,
-}
-
 fn catalog_descriptor(rows: &Rows<'_>, id: &str) -> Result<Brace> {
     let plain = rows
         .plain(id)?
         .context("missing held metadata descriptor")?;
     parse_row_strict(&plain)
-}
-
-fn direct_reference_type(pattern: &Brace) -> Option<Uuid> {
-    let [header, target] = pattern.as_list()? else {
-        return None;
-    };
-    let [marker, id] = target.as_list()? else {
-        return None;
-    };
-    if header.as_str() != Some("Pattern") || marker.as_str() != Some("#") {
-        return None;
-    }
-    let text = id.as_atom()?;
-    if !crate::mssql_config_apply::model::is_uuid_text(text) {
-        return None;
-    }
-    Uuid::parse_str(text).ok().filter(|id| !id.is_nil())
 }
 
 fn bind_catalog_reference(
@@ -195,7 +176,7 @@ fn bind_catalog_reference(
     names: &DbNames,
     schema: &DbSchema,
     owner: &str,
-) -> Result<Option<CatalogReference>> {
+) -> Result<Option<FileCatalogReference>> {
     let old = CatalogFacts::parse(&catalog_descriptor(active, owner)?)?;
     let new = CatalogFacts::parse(&catalog_descriptor(staged, owner)?)?;
     let retained = old
@@ -219,44 +200,8 @@ fn bind_catalog_reference(
         .context("missing held NamesTables")?;
     parse_row_strict(&cache)?;
     let cache = NamesTables::parse(&cache)?;
-    let references = cache
-        .entries
-        .iter()
-        .filter_map(|entry| entry.table.as_ref().map(|table| (entry, table)))
-        .filter(|(_, table)| Uuid::parse_str(&table.type_id).ok() == Some(type_id))
-        .collect::<Vec<_>>();
-    let [(entry, table)] = references.as_slice() else {
-        anyhow::bail!("File Catalog reference does not uniquely bind its type in NamesTables");
-    };
-    let (russian, kind) = kind_names(CATALOG_KIND).context("missing Catalog table kind")?;
-    ensure!(
-        entry.a == 1
-            && entry.b == 0
-            && table.number > 0
-            && cache
-                .entries
-                .iter()
-                .filter(|candidate| candidate.object.eq_ignore_ascii_case(&entry.object))
-                .count()
-                == 1
-            && cache
-                .entries
-                .iter()
-                .filter(|candidate| candidate
-                    .table
-                    .as_ref()
-                    .is_some_and(|candidate| candidate.sql.eq_ignore_ascii_case(&table.sql)))
-                .count()
-                == 1
-            && names.number_of(&entry.object, kind) == Some(table.number)
-            && table.sql == format!("{kind}{}", table.number)
-            && schema
-                .named(&table.sql)
-                .context("missing retained reference table")?
-                .number()?
-                == table.number,
-        "File Catalog reference differs between NamesTables, DBNames and DBSchema"
-    );
+    let (entry, table) = retained_catalog_table(type_id, &cache, names, schema)?;
+    let (russian, _) = kind_names(CATALOG_KIND).context("missing Catalog table kind")?;
 
     let root = active.plain(service::ROOT)?.context("missing held root")?;
     let root = parse_root_plain(&root)?;
@@ -287,7 +232,7 @@ fn bind_catalog_reference(
             && Uuid::parse_str(&effective.generated_type("Ref")?.type_id)? == type_id,
         "File Catalog reference differs from its retained descriptor"
     );
-    Ok(Some(CatalogReference {
+    Ok(Some(FileCatalogReference {
         attribute: attribute.uuid.clone(),
         table: table.sql.clone(),
     }))
@@ -387,9 +332,7 @@ pub(super) fn decide(
         &PlanOptions {
             names_version: Some(facts.names_version.to_string()),
             name_allocation,
-            file_catalog_reference: reference
-                .as_ref()
-                .map(|reference| reference.attribute.clone()),
+            file_catalog_reference: reference.clone(),
             ..Default::default()
         },
     );

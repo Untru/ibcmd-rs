@@ -123,7 +123,13 @@ pub struct PlanOptions {
     pub skip_registry: bool,
     pub name_allocation: NameAllocation,
     /// The one retained direct Catalog reference already bound by the File adapter.
-    pub file_catalog_reference: Option<String>,
+    pub file_catalog_reference: Option<FileCatalogReference>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileCatalogReference {
+    pub attribute: String,
+    pub table: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1154,24 +1160,6 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         prepared = keyed.into_iter().map(|(_, item)| item).collect();
     }
 
-    // Numbers come from the counter shared with the extensions.
-    let mut counter_sources: Vec<&DbNames> = extension_names.iter().collect();
-    counter_sources.push(&main_names);
-    let mut reusable = match options.name_allocation {
-        NameAllocation::AppendOnly => None,
-        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_catalog_scope(
-            inputs,
-            &schema,
-            &main_names,
-            &prepared,
-            !created.is_empty(),
-            options.file_catalog_reference.as_deref(),
-        )?),
-    };
-    let mut running = Running {
-        next: next_number(counter_sources.iter().copied()),
-        names_after: main_names.clone(),
-    };
     let names_tables = inputs
         .cache_rows
         .iter()
@@ -1185,6 +1173,25 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
                 .or_else(|error| NamesTables::parse(row).map_err(|_| error))
         })
         .transpose()?;
+    // Numbers come from the counter shared with the extensions.
+    let mut counter_sources: Vec<&DbNames> = extension_names.iter().collect();
+    counter_sources.push(&main_names);
+    let mut reusable = match options.name_allocation {
+        NameAllocation::AppendOnly => None,
+        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_catalog_scope(
+            inputs,
+            &schema,
+            &main_names,
+            &prepared,
+            !created.is_empty(),
+            names_tables.as_ref(),
+            options.file_catalog_reference.as_ref(),
+        )?),
+    };
+    let mut running = Running {
+        next: next_number(counter_sources.iter().copied()),
+        names_after: main_names.clone(),
+    };
     let stored = Stored {
         schema: &schema,
         main_names: &main_names,
