@@ -877,6 +877,8 @@ version = "0.1.0"
 dependencies = [
  "formats-xml",
  "ibcmd-core",
+ "ibcmd-format-schema",
+ "ibcmd-ir",
  "ibcmd-xml",
  "morph1c-core",
  "morph1c-pipeline",

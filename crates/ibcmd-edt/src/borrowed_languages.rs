@@ -1,11 +1,11 @@
 //! Typed transport for EDT language adoption fields beyond the pinned codec.
 use crate::{EdtError, bounded};
 use ibcmd_core::{identity::ObjectUuid, source_policy::SourceOperationPolicy};
+use ibcmd_format_schema::configuration::EXTENSION_WITNESSED_FLAGS;
 use ibcmd_xml::{
     AttributeKind, LexicalPolicy, QName, XmlDocument, XmlElement, XmlNode, XmlReader, XmlText,
     XmlWriter,
 };
-use morph1c_core::spec::metadata::configuration::EXTENSION_WITNESSED_FLAGS;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
