@@ -968,13 +968,65 @@ fn duplicate_schema_ids_pending_state_and_multiple_published_rows_are_refused() 
     }
 }
 
-#[test]
-fn existing_file_role_rights_replaces_only_the_retained_body() {
+fn staged_role_rights() -> (Scratch, Vec<ConfigRow>, [ConfigRow; 2]) {
     use ibcmd_config_apply::restructure::names::deflate;
+    use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
     use std::{collections::BTreeMap, path::Path, sync::Arc};
 
     let scratch = fixture("tiny");
+    // The tiny control omits security storage. Build inert, ordered relations
+    // here with synthetic cells. The actual File layouts and populated indexes
+    // are checked by the separate exact-platform fixtures.
+    let security_columns: [(&str, &[&str]); 4] = [
+        (
+            "V8USERS",
+            &[
+                "ID", "NAME", "DESCR", "OSNAME", "CHANGED", "ROLESID", "SHOW", "DATA", "EAUTH",
+                "ADMROLE", "USSPRH", "EMAIL",
+            ],
+        ),
+        ("V8USERPWDPLCS", &["NAME", "DATA"]),
+        ("V8USERSMATKEYS", &["ID", "PROVIDERSH", "MATKEYSH", "DATA"]),
+        (
+            "_USERSWORKHISTORY",
+            &[
+                "_ID",
+                "_USERID",
+                "_URL",
+                "_DATE",
+                "_URLHASH",
+                "_ECSACTIVITY",
+            ],
+        ),
+    ];
+    let definitions = security_columns.map(|(name, columns)| TableDefinition {
+        name: name.into(),
+        fields: columns
+            .iter()
+            .map(|name| Field {
+                name: (*name).into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 1,
+                precision: 0,
+                case_insensitive: false,
+            })
+            .collect(),
+        indexes: Vec::new(),
+    });
+    let records = definitions
+        .each_ref()
+        .map(|definition| [vec![Cell::Binary(vec![42]); definition.fields.len()]]);
+    let mutations = definitions
+        .iter()
+        .zip(&records)
+        .map(|(definition, rows)| Mutation::Define { definition, rows })
+        .collect::<Vec<_>>();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&mutations)
+        .unwrap();
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
     let configuration = fs::read_to_string(fixture_root.join("Configuration.xml"))
@@ -1075,20 +1127,29 @@ fn existing_file_role_rights_replaces_only_the_retained_body() {
         .unwrap()
         .replace("CONFIGSAVE", &stage)
         .unwrap();
+    (scratch, active, stage)
+}
 
-    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+#[test]
+fn existing_file_role_rights_replaces_only_the_retained_body() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, active, stage) = staged_role_rights();
+    let image = scratch.0.join("1Cv8.1CD");
+    let staged_image = fs::read(&image).unwrap();
+    let report = file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    assert_eq!(fs::read(report.backup.unwrap()).unwrap(), staged_image);
+    let rights_name = &stage[0].file_name;
     let mut db = FileDb::open(&scratch.0).unwrap();
     let observed = db.config_rows("CONFIG").unwrap();
     assert_eq!(
         observed
             .iter()
-            .find(|record| record.file_name == rights_name)
-            .unwrap()
-            .binary,
-        expected_rights,
+            .find(|record| &record.file_name == rights_name),
+        Some(&stage[0]),
     );
     for record in active {
-        if record.file_name != rights_name && record.file_name != "versions" {
+        if &record.file_name != rights_name && record.file_name != "versions" {
             assert!(
                 observed.contains(&record),
                 "unrelated configuration row changed"
@@ -1096,4 +1157,40 @@ fn existing_file_role_rights_replaces_only_the_retained_body() {
         }
     }
     assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(db);
+    let applied = fs::read(&image).unwrap();
+    assert!(
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(image).unwrap(), applied);
+}
+
+#[test]
+fn existing_file_role_rights_rejects_an_invalid_body_or_missing_security_relation() {
+    use ibcmd_config_apply::{file_apply, restructure::names::deflate};
+    use ibcmd_filedb::Mutation;
+
+    let (invalid, _, mut stage) = staged_role_rights();
+    stage[0].binary = deflate(b"invalid Rights body").unwrap();
+    stage[0].data_size = stage[0].binary.len() as u64;
+    open_for_write(&invalid.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    refusal_preserves_file(&invalid, "invalid staged Role Rights", || {
+        file_apply::apply(&invalid.0, Some(FIXTURE_PROFILE))
+    });
+
+    let (missing, _, _) = staged_role_rights();
+    open_for_write(&missing.0)
+        .unwrap()
+        .mutate(&[Mutation::Drop {
+            table: "v8usersmatkeys",
+        }])
+        .unwrap();
+    refusal_preserves_file(&missing, "v8usersmatkeys", || {
+        file_apply::apply(&missing.0, Some(FIXTURE_PROFILE))
+    });
 }

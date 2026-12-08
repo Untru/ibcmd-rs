@@ -686,6 +686,13 @@ impl WriteSession {
         general::read(&mut self.pager(&self.file)?, table)
     }
 
+    /// Count physical live records without decoding cells or blob contents.
+    pub fn record_count(&mut self, table: &str) -> Result<usize> {
+        let table = find_table(&self.tables, table)?
+            .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
+        general::count(&mut self.pager(&self.file)?, table)
+    }
+
     /// Verify the native indexes while holding the same descriptor as publication.
     pub fn verify_table_indexes(&mut self, table: &str) -> Result<usize> {
         let table = find_table(&self.tables, table)?

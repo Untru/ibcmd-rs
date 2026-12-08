@@ -60,6 +60,7 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
+    file_role_rights: Option<String>,
 }
 
 impl ChangeContext {
@@ -77,6 +78,7 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural: None,
             structural_build: None,
+            file_role_rights: None,
         })
     }
 
@@ -86,6 +88,10 @@ impl ChangeContext {
     }
     pub(crate) fn with_structural_build(mut self, build: Option<ExistingStructuralBuild>) -> Self {
         self.structural_build = build;
+        self
+    }
+    pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
+        self.file_role_rights = Some(body);
         self
     }
 }
@@ -160,7 +166,7 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
-        check_change(source, context.profile)?;
+        check_change(source, context.profile, context.file_role_rights.as_deref())?;
         None
     };
     for row in source
@@ -176,6 +182,14 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(body) = context.file_role_rights.as_deref() {
+        // The complete stage has been checked. Keep the preimage of any
+        // unrelated rows carried again by the loader.
+        output.staged.retain(|row| {
+            row.name.eq_ignore_ascii_case(body)
+                || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)
+        });
+    }
     let replaced = output
         .staged
         .iter()
