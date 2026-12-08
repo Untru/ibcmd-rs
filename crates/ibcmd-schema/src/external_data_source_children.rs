@@ -13,6 +13,45 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Designer tags and qualified names of the measured child descriptors.
+pub use crate::metadata_kind::{FORM_KIND, TEMPLATE_KIND};
+pub const FIELD_KIND: &str = "Field";
+pub const DIMENSION_KIND: &str = "Dimension";
+pub const RESOURCE_KIND: &str = "Resource";
+pub const XML_PROPERTIES: &str = "Properties";
+pub const XML_INTERNAL_INFO: &str = "InternalInfo";
+pub const XML_TYPE_NAME: &str = "Type";
+pub const XML_TYPE_ATTRIBUTE: &str = "type";
+pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+pub const XML_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+
+pub const TABLE_DATA_TYPE_PROPERTY: &str = "TableDataType";
+pub const TABLE_DATA_TYPE_OBJECT: &str = "ObjectData";
+pub const TABLE_DATA_TYPE_RECORD: &str = "NonobjectData";
+pub const TABLE_DATA_TYPE_CODES: &[(&str, i64)] =
+    &[(TABLE_DATA_TYPE_RECORD, 1), (TABLE_DATA_TYPE_OBJECT, 0)];
+
+/// Native object-data storage requires exactly one key field.
+pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
+    if source == TABLE_DATA_TYPE_OBJECT && key_count != 1 {
+        TABLE_DATA_TYPE_RECORD
+    } else {
+        source
+    }
+}
+
+/// Inline member wrappers around the shared attribute body.
+pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
+pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;
+pub const INLINE_RESOURCE_RECORD_CODE: i64 = 0;
+
+/// Hidden native dimension fields.
+pub const DIMENSION_MEMBER_BUILTIN_NAME: &str = "MEMBER_UNIQUE_NAME";
+pub const DIMENSION_PARENT_BUILTIN_NAME: &str = "PARENT_UNIQUE_NAME";
+pub const DIMENSION_MEMBER_BUILTIN_LENGTH: u32 = 1000;
+pub const DIMENSION_REFERENCE_TYPE_SLOT: usize = 6;
+
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;
 pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
@@ -21,6 +60,8 @@ pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
 pub const CUBE_RECORD_CODE: &str = "0";
 pub const TABLE_RECORD_CODE: &str = "11";
 pub const DIMENSION_TABLE_RECORD_CODE: &str = "0";
+pub const BODY_RECORD_CODE_SLOT: usize = 0;
+pub const BODY_HEADER_SLOT: usize = 1;
 
 /// One generated-type category of a child descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,6 +382,7 @@ pub const DIMENSION_EXPLANATION_SLOT: usize = 23;
 pub const DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT: usize = 24;
 pub const DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT: usize = 26;
 pub const DIMENSION_LEVEL_NUMBER_SLOT: usize = 27;
+pub const DIMENSION_PARENT_FIELD_REF_SLOT: usize = 28;
 pub const DIMENSION_HIERARCHICAL_SLOT: usize = 30;
 pub const DIMENSION_UNFILLED_PARENT_VALUE_SLOT: usize = 29;
 

@@ -1035,6 +1035,55 @@ pub fn decode_row(kind: &str, row: &Brace, context: &ExportContext) -> Result<El
         .child(children))
 }
 
+/// Reconstruct one retained child from its full typed projection and compare
+/// its complete AST. The original dimension field pair stays tied to this
+/// stored descriptor. The caller verifies the closed owner graph.
+#[doc(hidden)]
+pub fn verify_staged_child(
+    kind: &str,
+    path: &std::path::Path,
+    stored: &Brace,
+    export: &ExportContext,
+    context: &super::DescriptorContext,
+) -> Result<()> {
+    use super::external_data_source_children_compile as inverse;
+    if export.version != context.version
+        || export.compat != super::objects::parts::compatibility(context)
+    {
+        bail!("retained external-source child context differs from the decoded profile");
+    }
+    let element = decode_row(kind, stored, export)?;
+    let object = super::ObjectXml {
+        element: &element,
+        kind,
+        uuid: Element::attr(&element, "uuid")
+            .ok_or_else(|| anyhow!("missing retained external-source child UUID"))?
+            .to_owned(),
+        name: Element::child(&element, schema::XML_PROPERTIES)
+            .and_then(|properties| properties.child_text("Name"))
+            .ok_or_else(|| anyhow!("missing retained external-source child name"))?
+            .to_owned(),
+        path,
+    };
+    let xml = super::export::write_document(&element, &export.version);
+    let reconstructed = match kind {
+        schema::TABLE_KIND => inverse::compile_table(&object, xml.as_bytes(), context, export)?,
+        schema::CUBE_KIND => inverse::compile_cube(&object, xml.as_bytes(), context, export)?,
+        schema::DIMENSION_TABLE_KIND => inverse::compile_dimension_table(
+            &object,
+            xml.as_bytes(),
+            context,
+            export,
+            dimension_field_ids(stored)?,
+        )?,
+        _ => bail!("unrepresented staged external-source child kind {kind}"),
+    };
+    if reconstructed != *stored {
+        bail!("stored {kind} differs from the complete staged EDS child projection");
+    }
+    Ok(())
+}
+
 fn child_objects(
     kind: &str,
     row: &Row<'_>,
@@ -1203,8 +1252,11 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
 /// IDs of the two built-in fields stored inside a dimension table payload.
 #[doc(hidden)]
 pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
-    let tree = parse_row(text.as_bytes())?;
-    let row = Row::parse(&tree, schema::DIMENSION_TABLE_KIND)?;
+    dimension_field_ids(&parse_row(text.as_bytes())?)
+}
+
+fn dimension_field_ids(stored: &Brace) -> Result<[String; 2]> {
+    let row = Row::parse(stored, schema::DIMENSION_TABLE_KIND)?;
     let field_id = |slot| -> Result<String> {
         let wrapper = list(item(row.payload, slot)?)?;
         let field = list(item(wrapper, 0)?)?;
@@ -1349,6 +1401,144 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the independently captured compact child descriptors on both profiles"]
+    fn captured_children_reconstruct_with_the_held_dimension_fields() -> Result<()> {
+        use super::super::{DescriptorContext, export::write_document, external_data_source};
+        use super::super::{objects::parts::Compat, root::ConfigurationShape};
+        use std::{path::PathBuf, sync::Arc};
+
+        let captures = PathBuf::from(
+            std::env::var_os("IBCMD_TEST_EDS_CHILDREN_CAPTURE")
+                .ok_or_else(|| anyhow!("missing compact child fixture path"))?,
+        );
+        for (profile, dialect, compat, shape, fixture_folder) in [
+            (
+                "27",
+                "2.20",
+                Compat(8, 3, 27),
+                ConfigurationShape::V68,
+                "empty-xml-8.3.27",
+            ),
+            (
+                "85",
+                "2.21",
+                Compat(8, 5, 1),
+                ConfigurationShape::V76,
+                "empty-xml-8.5.1",
+            ),
+        ] {
+            let read = |part: &str| -> Result<Brace> {
+                let bytes = std::fs::read(captures.join(profile).join(format!("eds-{part}.row")))?;
+                ibcmd_restructure::brace::parse_row_strict(&bytes)
+            };
+            let root = read("root")?;
+            let table = read("table")?;
+            let cube = read("cube")?;
+            let dimension = read("dimension")?;
+
+            let root_names = external_data_source::names(&root)?;
+            let table_names = owned_names(schema::TABLE_KIND, &table, &root_names.full_name)?;
+            let cube_names = owned_names(schema::CUBE_KIND, &cube, &root_names.full_name)?;
+            let dimension_names = owned_names(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension,
+                &cube_names.full_name,
+            )?;
+            let mut names = NameIndex::default();
+            for identities in [&root_names, &table_names, &cube_names, &dimension_names] {
+                names.add(identities);
+            }
+            let export = ExportContext {
+                names,
+                version: dialect.into(),
+                compat,
+            };
+
+            fn short_name(names: &ObjectNames) -> &str {
+                names.full_name.rsplit('.').next().unwrap()
+            }
+            let virtual_root = PathBuf::from("compact-retained-eds-graph");
+            let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/file-infobase")
+                .join(fixture_folder);
+            let eds_dir = virtual_root.join(ibcmd_schema::external_data_source::COLLECTION);
+            let eds_name = short_name(&root_names);
+            let owner_dir = eds_dir.join(eds_name);
+            let cube_dir = owner_dir.join(schema::CUBE_COLLECTION);
+            let cube_name = short_name(&cube_names);
+            let dimension_path = cube_dir
+                .join(cube_name)
+                .join(schema::DIMENSION_TABLE_COLLECTION)
+                .join(format!("{}.xml", short_name(&dimension_names)));
+            let children = [
+                (
+                    schema::TABLE_KIND,
+                    owner_dir
+                        .join(schema::TABLE_COLLECTION)
+                        .join(format!("{}.xml", short_name(&table_names))),
+                    &table,
+                ),
+                (
+                    schema::CUBE_KIND,
+                    cube_dir.join(format!("{cube_name}.xml")),
+                    &cube,
+                ),
+                (
+                    schema::DIMENSION_TABLE_KIND,
+                    dimension_path.clone(),
+                    &dimension,
+                ),
+            ];
+            let root_xml = external_data_source::decode(&root, &export.names)?;
+            let mut files = vec![
+                (
+                    virtual_root.join("Configuration.xml"),
+                    Arc::new(std::fs::read(fixtures.join("Configuration.xml"))?),
+                ),
+                (
+                    eds_dir.join(format!("{eds_name}.xml")),
+                    Arc::new(write_document(&root_xml, dialect).into_bytes()),
+                ),
+            ];
+            for (kind, path, stored) in &children {
+                let element = decode_row(kind, stored, &export)?;
+                files.push((
+                    path.clone(),
+                    Arc::new(write_document(&element, dialect).into_bytes()),
+                ));
+            }
+            let context =
+                DescriptorContext::with_closed_files(&virtual_root, dialect, &files, shape)?;
+            for (kind, path, stored) in &children {
+                verify_staged_child(kind, path, stored, &export, &context)
+                    .map_err(|error| anyhow!("{profile} {kind}: {error:#}"))?;
+            }
+
+            let mut changed_dimension = dimension.clone();
+            let Brace::List(outer) = &mut changed_dimension else {
+                unreachable!()
+            };
+            let Brace::List(payload) = &mut outer[1] else {
+                unreachable!()
+            };
+            payload[schema::DIMENSION_PARENT_FIELD_REF_SLOT] =
+                Brace::uuid(&uuid::Uuid::from_u128(1).to_string());
+            assert!(
+                verify_staged_child(
+                    schema::DIMENSION_TABLE_KIND,
+                    &dimension_path,
+                    &changed_dimension,
+                    &export,
+                    &context,
+                )
+                .is_err(),
+                "changed hidden parent field reference must be refused",
+            );
+        }
+        Ok(())
+    }
 
     // ServiceDesk 3.10.28 / 8.5.1.1529 row, independently documented by
     // `feat/rea-form-property-inventory-20261022`

@@ -90,3 +90,12 @@ an altered inline-function presentation even when the rendered function
 expression is unchanged. The actual captured representations are kept
 outside source control. This prerequisite still needs complete bound child
 descriptor validation and the derived graph before enabling publication.
+
+The retained child test also checks all three child descriptors on both
+profiles, using the full closed descriptor context and exact AST comparison.
+For the two DimensionTable inputs the complete records match after changing
+only two independently stored UUIDs, at four occurrences. The private child
+inverse keeps the pair supplied by the descriptor and rejects a changed
+bare parent reference. The measured order of virtual names is Table,
+DimensionTable, then Cube. Linking this verified graph to the complete
+publication plan and held PostgreSQL repair still requires its own gate.
