@@ -26,6 +26,7 @@ mod directory;
 mod disk;
 mod extensions;
 mod interfaces;
+mod ir_pipeline;
 mod project_intent;
 mod provenance;
 mod translation_context;

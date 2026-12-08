@@ -320,11 +320,8 @@ fn xml_to_edt(
     }
     let owner = stage()?;
     let config = read_config(Format::Designer, &source.inventory, version)?;
-    let iface_files = interfaces::collect_from_inventory(
-        &source.inventory,
-        interfaces::DESIGNER_PREFIX,
-        &config,
-    )?;
+    let iface_files =
+        interfaces::collect_from_inventory(&source.inventory, interfaces::DESIGNER_PREFIX)?;
     let rebuilt = render_with_interfaces(
         Format::Designer,
         &config,
@@ -470,7 +467,7 @@ fn edt_to_xml(
     let mut config = read_config(Format::Edt, &typed_source, version)?;
     codec::validate_project_root(base, nature, &config)?;
     let iface_files =
-        interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
+        interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX)?;
     let rebuilt = render_with_interfaces(
         Format::Edt,
         &config,
@@ -516,11 +513,8 @@ fn edt_to_xml(
                 ));
             }
             let original_config = read_config(Format::Designer, &original, version)?;
-            let original_ifaces = interfaces::collect_from_inventory(
-                &original,
-                interfaces::DESIGNER_PREFIX,
-                &original_config,
-            )?;
+            let original_ifaces =
+                interfaces::collect_from_inventory(&original, interfaces::DESIGNER_PREFIX)?;
             let original_rebuilt = render_with_interfaces(
                 Format::Designer,
                 &original_config,
