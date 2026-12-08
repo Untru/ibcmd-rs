@@ -214,7 +214,7 @@ pub fn dynamic_generation_history(payload: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let count = fields.get(1)?.parse::<usize>().ok()?;
-    if count == 0 || fields.len() != count + 2 {
+    if count == 0 || fields.len() - 2 != count {
         return None;
     }
     let history = fields[2..]

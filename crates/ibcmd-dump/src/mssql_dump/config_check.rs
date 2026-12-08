@@ -90,9 +90,8 @@ fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
     check_dynamic_spelling(&active)?;
     check_dynamic_spelling(&staged)?;
     if active.contains_key(super::DYNAMIC_UPDATE_MARKER_ROW) {
-        let plain = inflate_complete_row(&active[super::DYNAMIC_UPDATE_MARKER_ROW])?;
-        // Verify complete packed framing before the existing history resolver.
-        ibcmd_restructure::brace::parse_row_strict(&plain)?;
+        // The history marker is stored as plain braced text. The shared
+        // storage resolver validates the complete marker before choosing aliases.
         active = memory(active)
             .with_staged(Vec::<(String, Arc<Vec<u8>>)>::new(), &[])?
             .into_rows()?;
@@ -620,6 +619,42 @@ mod tests {
         let partial = Rows::from([(service::ROOT.to_owned(), vec![1])]);
         assert!(effective(Rows::new(), partial.clone()).is_err());
         assert!(effective(partial, Rows::new()).is_err());
+    }
+
+    #[test]
+    fn effective_check_uses_plain_dynamic_history_and_ignores_unlisted_aliases() {
+        let generation = uuid::Uuid::from_u128(1);
+        let historical = uuid::Uuid::from_u128(2);
+        let versions = format!(r#"{{1,2,"",{generation},"root",{generation}}}"#);
+        let settled = Rows::from([
+            (service::ROOT.into(), vec![1]),
+            (service::VERSION.into(), vec![2]),
+            (
+                service::VERSIONS.into(),
+                ibcmd_restructure::names::deflate(versions.as_bytes()).unwrap(),
+            ),
+        ]);
+        let with_history = |history: Vec<u8>| {
+            let mut rows = settled.clone();
+            rows.insert(super::super::DYNAMIC_UPDATE_MARKER_ROW.into(), history);
+            rows
+        };
+        let history = format!("{{1,1,{generation}}}").into_bytes();
+        assert_eq!(
+            effective(with_history(history.clone()), Rows::new()).unwrap(),
+            settled
+        );
+        let mut rows = with_history(history);
+        rows.insert(format!("root_dynupdate_{historical}"), vec![3]);
+        assert_eq!(effective(rows, Rows::new()).unwrap(), settled);
+
+        for malformed in [
+            format!("{{1,2,{generation}}}"),
+            format!("{{1,{},{generation}}}", usize::MAX),
+            format!("{{1,1,{generation}}} extra"),
+        ] {
+            assert!(effective(with_history(malformed.into_bytes()), Rows::new()).is_err());
+        }
     }
 
     #[test]
