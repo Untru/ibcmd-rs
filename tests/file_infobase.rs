@@ -2241,7 +2241,8 @@ fn own_file_first_ordinary_job_allocates_an_empty_table_on_both_profiles() {
     use sha2::{Digest, Sha256};
 
     let oracle = PathBuf::from(
-        std::env::var_os("IBCMD_TEST_FIRST_ORDINARY_JOB_ORACLES").expect("explicit oracle directory"),
+        std::env::var_os("IBCMD_TEST_FIRST_ORDINARY_JOB_ORACLES")
+            .expect("explicit oracle directory"),
     );
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(oracle.join("manifest.json")).unwrap()).unwrap();
