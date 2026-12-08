@@ -671,10 +671,11 @@ fn validate_file_role_rights(
     let removed = after.is_none();
     let deleted = role_deletions(inputs.staged_deleted.as_deref())?;
     if removed {
+        let exact_deletion = matches!(deleted.as_slice(), [(name, flag)]
+            if name.eq_ignore_ascii_case(body)
+                && DeletedEntryKind::from_wire(*flag) == Some(DeletedEntryKind::PhysicalRow));
         ensure!(
-            matches!(deleted.as_slice(), [(name, flag)]
-                if name.eq_ignore_ascii_case(body)
-                    && DeletedEntryKind::from_wire(*flag) == Some(DeletedEntryKind::PhysicalRow)),
+            exact_deletion,
             "retained Role Rights removal requires one matching physical deletion"
         );
         // Only this proved marker is consumed before the ordinary copy checker.
