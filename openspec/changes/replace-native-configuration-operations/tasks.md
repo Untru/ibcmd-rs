@@ -316,6 +316,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   schema and table identity, rehearsal, drift refusal and settled repeat.
   [Design](design-mssql-retained-enum-order.md).
   [Evidence](evidence/mssql-retained-enum-order.md).
+- [ ] 7bf.1 (#884). Restore a committed retained MSSQL Enum permutation from
+  a same-session seal via the built-in client. Verify the exact original
+  stage and ordinals plus tamper, drift and repeated recovery refusals.
+  [Design](design-mssql-retained-enum-recovery.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
