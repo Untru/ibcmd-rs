@@ -17,6 +17,40 @@ Use `javap -p -c -constants -classpath <core-bundle.jar> <class>` locally to
 reproduce these observations. The command uses the installed reference
 bundle. The repository stores the observations and fixture expectations.
 
+## Localized literals and template properties
+
+The installed BSL bundle's `BslUtils.getNlsLocalStrings` produces an empty
+map when the platform's parameter-string parser rejects a literal.
+`NstrContentProcessor` leaves that literal intact. Its
+`NstrContentTypeComputer` can also recognize localized literals without a
+builtin call. The translator uses contextual dictionary keys to identify
+these literals, including `Method.<method>.Var.<name>.NStr.<text>.Lines`
+for the measured assignment cases.
+
+`DcsFeatureKeyComputer` derives a field folder's key from its
+`dataPath` under `DataSet.<dataset>.Folder` and a calculated field's
+key from its `dataPath` under `Calc`. A saved native 8.3.27.2214
+configuration confirmed that identical local strings at one duplicated
+dataset-field key receive the same translations.
+
+The measured Moxel dictionary uses one-based `Formats.<index>.Content`
+keys. A format with identical input and display strings receives the same
+translation in both properties. The pipeline's
+`translationProperties/fillEmptyInterfaceTranslationFromSource` preference
+fills missing template translations using the source language.
+
+The EDT `V8MoxelSerializer.writeColumnsMerge` writes the whole-column
+sentinel, column start, optional width and optional column-set identifier.
+Its output has no height property. The 8.3.27.2214 archive confirmed this
+for a merge whose EDT source supplied a redundant height. The compiler
+fixture also checks that the cell-range merge retains its height.
+
+The EDT 2025.2.3 rights UI leaves out the default attribute-rights
+control for adopted roles. In the measured 8.3.27.2214 archive, such a
+role stored the false default even when the EDT rights source contained
+true. Compilation applies that rule to the role's flag and preserves the
+explicit grants.
+
 | Class in `com.e1c.langtool` | Observed behavior or constant |
 | --- | --- |
 | `internal.storage.DictionaryFileStorageProvider` | Uses the `common` segment and the `.dict` extension. |

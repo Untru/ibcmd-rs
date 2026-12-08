@@ -114,6 +114,19 @@ fn spreadsheet_fields<'a>(
                 .ok_or_else(|| "spreadsheet column index overflow".to_owned())?;
         }
     }
+    for (index, format) in root
+        .children(MXL_NAMESPACE)
+        .filter(|item| item.element.name().local() == "format")
+        .enumerate()
+    {
+        // The format table is one-based. Language Tool uses the same context
+        // key for displaying and editing a value with this format.
+        for name in ["format", "editFormat"] {
+            if let Some(value) = localized_value(&format, MXL_NAMESPACE, name) {
+                fields.push((format!("Formats.{}.Content", index + 1), value));
+            }
+        }
+    }
     Ok(fields)
 }
 
@@ -149,11 +162,20 @@ fn composition_fields<'a>(
                     .children(DCS_NAMESPACE)
                     .filter(|item| item.element.name().local() == "field")
                 {
+                    let (kind, identifier) =
+                        if field
+                            .scope
+                            .has_type(field.element, DCS_NAMESPACE, "DataSetFieldFolder")
+                        {
+                            ("Folder", "dataPath")
+                        } else {
+                            ("Field", "field")
+                        };
                     if let Some((name, title)) =
-                        named_property(&field, DCS_NAMESPACE, "field", "title")?
+                        named_property(&field, DCS_NAMESPACE, identifier, "title")?
                     {
                         fields.push((
-                            format!("DataSet.{dataset}.Field.{name}.Title.Content"),
+                            format!("DataSet.{dataset}.{kind}.{name}.Title.Content"),
                             title,
                         ));
                     }
@@ -164,6 +186,13 @@ fn composition_fields<'a>(
                     named_property(&element, DCS_NAMESPACE, "name", "title")?
                 {
                     fields.push((format!("Parameter.{name}.Title.Content"), title));
+                }
+            }
+            "calculatedField" => {
+                if let Some((name, title)) =
+                    named_property(&element, DCS_NAMESPACE, "dataPath", "title")?
+                {
+                    fields.push((format!("Calc.{name}.Title.Content"), title));
                 }
             }
             "settingsVariant" => {

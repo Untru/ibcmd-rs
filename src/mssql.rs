@@ -67,7 +67,7 @@ use crate::module_blob::{
     pack_common_module_metadata_blob_from_xml, pack_exchange_plan_content_blob_from_xml,
     pack_ext_picture_blob_from_xml_and_bytes, pack_form_body_blob_from_form_xml_base_free,
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_help_blob_from_parts,
-    pack_interface_asset_blob, pack_module_blob_container_bytes, pack_role_rights_blob_base_free,
+    pack_interface_asset_blob, pack_module_blob_container_bytes,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
     pack_simple_metadata_blob_from_xml_with_source, pack_style_body_blob_from_xml,
     parse_common_module_xml_properties, parse_ext_picture_file_name_from_xml,
@@ -7396,6 +7396,8 @@ fn prepare_role_rights_body_row(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    use crate::compiler::bodies::role_rights_writer::role_source_is_adopted;
+
     let body_path = infer_role_rights_body_path(xml_path);
     if !source_listing::exists(&body_path) {
         return Ok(Vec::new());
@@ -7403,10 +7405,16 @@ fn prepare_role_rights_body_row(
     let body_id = format!("{}.0", properties.uuid);
     let xml = fs::read(&body_path)
         .with_context(|| format!("failed to read Role rights XML {}", body_path.display()))?;
+    let adopted_role = role_source_is_adopted(&fs::read(xml_path)?)
+        .with_context(|| format!("cannot determine Role adoption from {}", xml_path.display()))?;
     // The base-free writer compiles the row from the source alone and is the
     // first choice; a role it refuses falls back to patching the active row.
     if let Some(source) = source
-        && let Ok(packed) = pack_role_rights_blob_base_free(&xml, source)
+        && let Ok(packed) = crate::module_blob::pack_role_rights_blob_base_free_with_adoption(
+            &xml,
+            source,
+            adopted_role,
+        )
     {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
@@ -7417,10 +7425,16 @@ fn prepare_role_rights_body_row(
     }
     if base_free(sql) {
         let refusal = match source {
-            Some(source) => match pack_role_rights_blob_base_free(&xml, source) {
-                Ok(_) => "the writer accepted it on a second run".to_string(),
-                Err(error) => format!("{error:#}"),
-            },
+            Some(source) => {
+                match crate::module_blob::pack_role_rights_blob_base_free_with_adoption(
+                    &xml,
+                    source,
+                    adopted_role,
+                ) {
+                    Ok(_) => "the writer accepted it on a second run".to_string(),
+                    Err(error) => format!("{error:#}"),
+                }
+            }
             None => "no source tree to resolve names against".to_string(),
         };
         bail!(

@@ -1,4 +1,5 @@
-use crate::{DictionaryError, Domain, Storage, dictionary_text, read_text};
+use crate::{DictionaryError, Domain, Storage, dictionary_text, properties, read_text};
+use ibcmd_xml::source_tree::SourceTree;
 use serde::Deserialize;
 use std::fs;
 use std::io;
@@ -14,6 +15,25 @@ pub struct StoragePreferences {
 #[derive(Deserialize)]
 struct SettingsFile {
     read: Option<Vec<String>>,
+}
+
+pub(crate) fn fills_empty_interface_translations(tree: &SourceTree) -> Result<bool, String> {
+    const PREFS: &str = ".settings/com.e1c.langtool.v8.dt.prefs";
+    const FILL_FROM_SOURCE: &str = "translationProperties/fillEmptyInterfaceTranslationFromSource";
+    let Ok(index) = tree
+        .entries()
+        .binary_search_by(|entry| entry.path().as_str().cmp(PREFS))
+    else {
+        return Ok(false);
+    };
+    let path = Path::new(PREFS);
+    let text =
+        dictionary_text(path, tree.entries()[index].bytes()).map_err(|err| err.to_string())?;
+    let values = properties::parse(path, &text, false).map_err(|err| err.to_string())?;
+    Ok(values
+        .iter()
+        .rfind(|property| property.key == FILL_FROM_SOURCE)
+        .is_some_and(|property| property.value.trim().eq_ignore_ascii_case("true")))
 }
 
 impl StoragePreferences {

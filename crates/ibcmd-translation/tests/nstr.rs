@@ -270,6 +270,82 @@ fn comments_qualified_calls_and_computed_arguments_do_not_change() {
 }
 
 #[test]
+fn malformed_nstr_keeps_its_literal_and_allows_other_calls_to_translate() {
+    let source = concat!(
+        "Procedure Heading()\n",
+        "    Message(NStr(\"en = 'Broken' ro = 'Vechi'\"));\n",
+        "    Message(NStr(\"en = 'Ready'\"));\n",
+        "EndProcedure\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Broken.Lines=Never applied\nMethod.Heading.NStr.Ready.Lines=Gata\n",
+    )];
+
+    let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(report.len(), 2);
+    assert_eq!(report[0].status, NstrStatus::Unsupported);
+    assert_eq!(report[0].line, 2);
+    assert_eq!(report[1].status, NstrStatus::Translated);
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(result.text.lines().nth(1), source.lines().nth(1));
+    assert!(result.text.contains("ro = 'Gata'"));
+}
+
+#[test]
+fn contextual_nstr_literals_are_translated_outside_the_builtin_call() {
+    let source = concat!(
+        "Procedure Heading()\n",
+        "    FillDescription(Item, Describe(Kind, Code), \"en = 'Export'\"); // @НСтр-2\n",
+        "    Description = StrTemplate(\"en = '%1'\", Percent);\n",
+        "    Pattern = \"en = 'Saved %1'\"; // @NStr\n",
+        "    Other = \"en = 'Saved %1'\";\n",
+        "    Ignored = \"en = 'Export'\" + Suffix;\n",
+        "EndProcedure\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        concat!(
+            "Method.Heading.NStr.Export.Lines=Exportat\n",
+            "Method.Heading.Var.Description.NStr.%1.Lines=%1\n",
+            "Method.Heading.Var.Pattern.NStr.Saved\\ %1.Lines=Salvat %1\n",
+        ),
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(result.findings.len(), 3);
+    assert!(result.text.contains("ro = 'Exportat'"));
+    assert!(result.text.contains("ro = '%1'"));
+    assert!(result.text.contains("ro = 'Salvat %1'\"; // @NStr"));
+    assert!(result.text.contains("Other = \"en = 'Saved %1'\";"));
+    assert!(
+        result
+            .text
+            .contains("Ignored = \"en = 'Export'\" + Suffix;")
+    );
+    assert_eq!(
+        translate_nstr(&result.text, &dictionaries, &options())
+            .unwrap()
+            .text,
+        result.text
+    );
+
+    fs::write(
+        temp.path().join("src/common_ro.lsdict"),
+        "#Translations for: common-interface\nExport=Traducere comună\nSaved\\ %1=Șablon comun %1\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let mut settings = options();
+    settings.storages = &[Storage::Common, Storage::Context];
+    let result = translate_nstr(source, &dictionaries, &settings).unwrap();
+    assert!(result.text.contains("ro = 'Traducere comună'"));
+    assert!(result.text.contains("ro = 'Șablon comun %1'"));
+    assert!(result.text.contains("Other = \"en = 'Saved %1'\";"));
+}
+
+#[test]
 fn changed_placeholder_refuses_a_module_plan() {
     let source = "Function Heading()\n\tReturn NStr(\"en = '%%3 %1 %2'\");\nEndFunction\n";
     let temp = tempfile::tempdir().unwrap();

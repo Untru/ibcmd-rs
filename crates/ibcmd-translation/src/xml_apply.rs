@@ -316,9 +316,10 @@ fn apply_template(
     } else {
         BTreeSet::new()
     };
-    rewrite(root, |node, _, output| {
+    let mut applied = BTreeSet::new();
+    let translated = rewrite(root, |node, _, output| {
         if let Some((key, scope)) = fields.get(&std::ptr::from_ref(node))
-            && let Some(targets) = edits.remove(key.as_str())
+            && let Some(targets) = edits.get(key.as_str())
         {
             update_pairs(
                 output,
@@ -327,8 +328,9 @@ fn apply_template(
                 },
                 ("lang", "content"),
                 options.source_language,
-                &targets,
+                targets,
             )?;
+            applied.insert(key.as_str());
         }
         if !missing_languages.is_empty()
             && let Some(settings) = &settings
@@ -369,7 +371,9 @@ fn apply_template(
             }
         }
         Ok(())
-    })
+    })?;
+    edits.retain(|key, _| !applied.contains(key));
+    Ok(translated)
 }
 
 pub(crate) fn rewrite(

@@ -206,6 +206,10 @@ pub(crate) fn preview_selected(
     };
     let caption_targets = selected_targets(InterfacePart::Captions);
     let nstr_targets = selected_targets(InterfacePart::Nstr);
+    let fill_from_source = options.domain == Domain::Interface
+        && options.format == TranslationSourceFormat::Edt
+        && !caption_targets.is_empty()
+        && crate::settings::fills_empty_interface_translations(tree)?;
     let nstr_options = PreviewOptions {
         target_languages: &nstr_targets,
         ..*options
@@ -347,6 +351,33 @@ pub(crate) fn preview_selected(
                                 source,
                             };
                             apply_lookup(&mut entry, resolve(projects, &request));
+                            if fill_from_source
+                                && resource.kind == TranslationResourceKind::Template
+                                && matches!(
+                                    entry.status,
+                                    PreviewStatus::Missing | PreviewStatus::Empty
+                                )
+                                && entry.previous.as_deref().is_none_or(str::is_empty)
+                            {
+                                match resolve(
+                                    projects,
+                                    &Lookup {
+                                        language: &source_language,
+                                        ..request
+                                    },
+                                ) {
+                                    Outcome::Translated(translation) => {
+                                        apply_lookup(&mut entry, Outcome::Translated(translation));
+                                    }
+                                    Outcome::Conflict(origins) => {
+                                        apply_lookup(&mut entry, Outcome::Conflict(origins));
+                                    }
+                                    Outcome::Empty(_) | Outcome::Missing => {
+                                        entry.value = Some(source.clone());
+                                        entry.status = PreviewStatus::Translated;
+                                    }
+                                }
+                            }
                         }
                         entries.push(entry);
                     }
@@ -599,7 +630,7 @@ impl<'a> NamespaceScope<'a> {
         uri == expected && (expected.is_some() || prefix.is_none())
     }
 
-    fn has_type(&self, element: &XmlElement, namespace: &str, local: &str) -> bool {
+    pub(crate) fn has_type(&self, element: &XmlElement, namespace: &str, local: &str) -> bool {
         element.attributes().iter().any(|attribute| {
             let AttributeKind::Ordinary(name) = attribute.kind() else {
                 return false;
@@ -742,8 +773,19 @@ fn read_fields(
             for (key, property) in template::fields(root)?.fields {
                 let mut variants = BTreeMap::new();
                 read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
-                if !variants.is_empty() && fields.insert(key.clone(), variants).is_some() {
-                    return Err(format!("multiple localized template properties for {key}").into());
+                if variants.is_empty() {
+                    continue;
+                }
+                if let Some(previous) = fields.get(&key) {
+                    if previous != &variants
+                        || !(key.starts_with("DataSet.") || key.starts_with("Formats."))
+                    {
+                        return Err(
+                            format!("multiple localized template properties for {key}").into()
+                        );
+                    }
+                } else {
+                    fields.insert(key, variants);
                 }
             }
         }

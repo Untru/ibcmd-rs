@@ -232,9 +232,19 @@ pub fn pack_role_rights_blob_base_free(
     xml: &[u8],
     source: &MetadataSourceContext,
 ) -> Result<PackedRawDeflatedBlob> {
-    use crate::compiler::bodies::role_rights_writer::{source_input_matches, write_role_rights};
+    pack_role_rights_blob_base_free_with_adoption(xml, source, false)
+}
 
-    let written = write_role_rights(xml, source.role_rights_source())
+pub(crate) fn pack_role_rights_blob_base_free_with_adoption(
+    xml: &[u8],
+    source: &MetadataSourceContext,
+    adopted_role: bool,
+) -> Result<PackedRawDeflatedBlob> {
+    use crate::compiler::bodies::role_rights_writer::{
+        source_input_matches_with_adoption, write_role_rights_with_adoption,
+    };
+
+    let written = write_role_rights_with_adoption(xml, source.role_rights_source(), adopted_role)
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
     let blob = deflate_raw(&written.plain)?;
     let exported = crate::mssql_dump::role_rights_xml_from_blob(
@@ -243,8 +253,13 @@ pub fn pack_role_rights_blob_base_free(
         &written.field_refs,
     )
     .ok_or_else(|| anyhow!("Role rights writer: the written row does not read back"))?;
-    let matches = source_input_matches(xml, exported.as_bytes(), source.role_rights_source())
-        .map_err(|refusal| anyhow!("Role rights writer: cannot compare the readback: {refusal}"))?;
+    let matches = source_input_matches_with_adoption(
+        xml,
+        exported.as_bytes(),
+        source.role_rights_source(),
+        adopted_role,
+    )
+    .map_err(|refusal| anyhow!("Role rights writer: cannot compare the readback: {refusal}"))?;
     if !matches {
         return Err(anyhow!(
             "Role rights writer: the written row reads back into a different Rights.xml"
