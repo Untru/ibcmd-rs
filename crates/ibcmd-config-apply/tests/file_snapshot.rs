@@ -1129,13 +1129,18 @@ fn check_existing_file_help_index(case: FileHelpIndexCase) {
         _ => None,
     };
     let file = scratch.0.join("1Cv8.1CD");
-    let before = refusal.map(|_| fs::read(&file).unwrap());
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    let read_backup = || match fs::read(&backup) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read File backup: {error}"),
+    };
+    let before = refusal.map(|_| (fs::read(&file).unwrap(), read_backup()));
     let result = ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
     if let Some(reason) = refusal {
         let error = result.unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
-        assert_eq!(fs::read(&file).unwrap(), before.unwrap());
-        assert!(!ibcmd_filedb::backup_file(&scratch.0).exists());
+        assert_eq!((fs::read(&file).unwrap(), read_backup()), before.unwrap());
         return;
     }
     result.unwrap();
