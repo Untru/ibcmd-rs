@@ -96,6 +96,17 @@ fn profile_name(profile: BootstrapProfile) -> &'static str {
 }
 
 impl Record {
+    pub(super) fn build(&self) -> ExistingStructuralBuild {
+        match self.build {
+            ResidentBuild::Platform83_2214 => ExistingStructuralBuild::Platform83_2214,
+            ResidentBuild::Platform85_1529 => ExistingStructuralBuild::Platform85_1529,
+        }
+    }
+
+    pub(super) fn profile(&self) -> BootstrapProfile {
+        self.build.profile()
+    }
+
     pub(super) fn binding(&self, source: &ConfigurationSnapshot) -> Result<String> {
         let mut digest = Sha256::new();
         digest.update(source.fingerprint()?);

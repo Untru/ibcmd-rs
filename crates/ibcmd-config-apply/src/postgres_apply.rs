@@ -337,6 +337,16 @@ pub fn apply_with_structural_build(
         // sealed before the commit attempt, with checked Unix directory flush.
         let mut recovery = if let Some(structure)=&prepared {
             recovery::save_resident(&options.recovery_root,transaction.snapshot(),&plan,context.as_ref().context("structural context missing")?.record()?,structure)?
+        } else if permutation.is_some() {
+            recovery::save_enum(
+                &options.recovery_root,
+                transaction.snapshot(),
+                &plan,
+                context.as_ref().context("PostgreSQL Enum context missing")?.record()?,
+                &admitted,
+                &clock,
+                mobile_generation.context("PostgreSQL Enum mobile version missing")?,
+            )?
         } else { recovery::save(
             &options.recovery_root,
             transaction.snapshot(),
@@ -388,12 +398,16 @@ pub fn apply_with_structural_build(
                 }
                 if let Some(permutation) = &permutation {
                     permutation.verify(connection, &renderer, true)?;
+                    context.as_ref().context("PostgreSQL Enum context missing")?
+                        .require_database(connection)?;
+                    let postimage = physical::state(connection, permutation.name())?;
                     enum_preimage.context("missing PostgreSQL Enum table preimage")?
-                        .require_same_layout(&physical::state(connection, permutation.name())?)?;
+                        .require_same_layout(&postimage)?;
                     ensure!(
                         crate::snapshot::postgres::ordinary_public_relation_ids(connection, TransactionStatus::InTransaction)? == admitted,
                         "PostgreSQL Enum publication changed physical relation identities"
                     );
+                    return recovery.seal_enum(&postimage);
                 }
                 if let Some(context) = &context {
                     context.require_database(connection)?;
@@ -470,9 +484,11 @@ fn ddl_tag(statement: &str) -> Result<&'static str> {
     anyhow::bail!("unknown PostgreSQL first-publication DDL")
 }
 
-/// Restore the original resident physical generation and exact held staged
-/// service preimage. An artifact is not SQL and never fabricates heap rows.
+/// Restore an exact staged service preimage and its bound physical image.
 pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
+    if artifact.join(recovery::ENUM_POSTIMAGE).try_exists()? {
+        return enum_order::recover(client, artifact);
+    }
     resident(client, artifact, false)
 }
 

@@ -638,8 +638,9 @@ pub(super) fn enum_order(
     if owners.is_empty() {
         return Ok(None);
     }
+    let backend = if allow_addition { "File" } else { "PostgreSQL" };
     let [owner] = owners.as_slice() else {
-        anyhow::bail!("File Enum order requires a single retained Enum");
+        anyhow::bail!("{backend} Enum order requires a single retained Enum");
     };
     let inputs = checked_inputs(&old, &staged, profile)?;
     ensure!(
@@ -659,7 +660,10 @@ pub(super) fn enum_order(
             && (old.same_bytes(&staged, name)
                 || name == root_id
                     && staged.plain(name)?.as_deref() == Some(root_bytes.as_slice()));
-        ensure!(unchanged, "File Enum order changes unrelated row {name}");
+        ensure!(
+            unchanged,
+            "{backend} Enum order changes unrelated row {name}"
+        );
     }
     let before = inputs
         .old_versions
@@ -680,7 +684,7 @@ pub(super) fn enum_order(
             let unchanged = inputs.new_versions.get(name) == Some(version);
             ensure!(
                 unchanged,
-                "File Enum order changes unrelated version {name}"
+                "{backend} Enum order changes unrelated version {name}"
             );
         }
     }
@@ -696,7 +700,7 @@ pub(super) fn enum_order(
                     && reason.kind == ENUM_KIND
                     && reason.file_name.eq_ignore_ascii_case(owner)
             }),
-        "File Enum transition requires the bound owner and no unrelated changes: {:?}",
+        "{backend} Enum transition requires the bound owner and no unrelated changes: {:?}",
         verdict.reasons
     );
     let mut adding_value = false;
@@ -713,8 +717,12 @@ pub(super) fn enum_order(
             (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
                 reordered = true;
             }
-            _ => anyhow::bail!(
+            _ if allow_addition => anyhow::bail!(
                 "File Enum transition requires one addition or a retained reorder: {:?}",
+                verdict.reasons
+            ),
+            _ => anyhow::bail!(
+                "PostgreSQL Enum order requires a retained permutation: {:?}",
                 verdict.reasons
             ),
         }

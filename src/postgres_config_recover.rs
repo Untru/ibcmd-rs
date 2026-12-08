@@ -9,7 +9,7 @@ use crate::sql::postgres::PgClient;
 
 #[derive(Debug, Args)]
 pub struct PostgresConfigRecoverArgs {
-    /// Immutable artifact directory of an own existing Catalog publication.
+    /// Immutable artifact directory of an own Catalog rebuild or retained Enum reorder.
     pub artifact: PathBuf,
     #[arg(long)]
     pub settings: Option<PathBuf>,

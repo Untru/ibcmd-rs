@@ -1,5 +1,6 @@
 //! Exact ordinal update of one retained generated Enum with no DDL.
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_restructure::{
@@ -9,14 +10,99 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
 
-use super::{PgConnection, physical};
-use crate::{portable::PublicationPlan, snapshot::ConfigurationSnapshot, sql::SqlParam};
+use super::{PgConnection, context, physical, populated, recovery};
+use crate::{
+    portable::{self, PublicationPlan},
+    snapshot::{
+        ConfigurationSnapshot, StoredTimestamp,
+        postgres::{LockedSnapshot, ordinary_public_relation_ids, read},
+    },
+    sql::{
+        SqlParam,
+        postgres::{PgClient, TransactionStatus},
+    },
+};
 
 pub(super) struct Permutation<'a> {
     transition: &'a EnumOrderTransition,
     name: String,
     before: Ordinals,
     after: Ordinals,
+}
+
+pub(super) fn recover(client: &PgClient, artifact: &Path) -> Result<()> {
+    let saved = recovery::load_enum(artifact)?;
+    client.with_session(|connection| {
+        saved.context.require_database(connection)?;
+        let admitted = ordinary_public_relation_ids(connection, TransactionStatus::Idle)?;
+        ensure!(
+            admitted == saved.admission.relations,
+            "PostgreSQL Enum recovery relation identities changed"
+        );
+        let mut transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
+        let (current, connection) = transaction.source_and_connection()?;
+        saved.context.require_database(connection)?;
+        physical::canonical_output(connection)?;
+        physical::require_initial_extensions(connection)?;
+        populated::require_resolved_generation(connection)?;
+        ensure!(
+            physical::require_core_layout(connection)? == saved.context.core,
+            "PostgreSQL Enum recovery core layout changed"
+        );
+        let context = context::PhysicalContext::read(
+            connection,
+            saved.context.profile(),
+            &saved.context.inventory,
+            &saved.context.core,
+            &saved.context.preserved,
+        )?
+        .with_build(saved.context.build())?;
+        let change = context
+            .change(connection, &saved.source)?
+            .with_structural_build(Some(saved.context.build()))
+            .with_postgres_enum_order(saved.admission.mobile_generation);
+        let clock = StoredTimestamp::PostgreSql(saved.admission.clock);
+        let plan = portable::plan_change(&saved.source, &change, &clock)?;
+        plan.require_context_binding(&saved.context.binding(&saved.source)?)?;
+        ensure!(
+            plan.output().fingerprint()? == saved.output_fingerprint
+                && current.fingerprint()? == saved.output_fingerprint,
+            "PostgreSQL Enum recovery configuration postimage changed"
+        );
+        let permutation = Permutation::from_plan(&saved.source, &plan)?
+            .context("PostgreSQL Enum artifact has no retained permutation")?;
+        let mut expected = saved.context.preserved.clone();
+        let projected = expected
+            .iter_mut()
+            .find(|table| table.name == permutation.name())
+            .context("PostgreSQL Enum artifact is missing the preserved table")?;
+        projected.require_same_layout(&saved.postimage)?;
+        *projected = saved.postimage;
+        ensure!(
+            physical::preserved(connection, &saved.context.inventory)? == expected,
+            "PostgreSQL Enum recovery physical postimage changed"
+        );
+        let renderer = Renderer::new(physical::identifier_bound(connection)?)?;
+        permutation.verify(connection, &renderer, true)?;
+        physical::validate_write(current, &saved.source)?;
+        permutation.execute(connection, &renderer, true)?;
+        physical::write(connection, current, &saved.source)?;
+        transaction.commit(|connection, _| {
+            ensure!(
+                read(connection)? == saved.source,
+                "PostgreSQL Enum recovery differs from the exact staged preimage"
+            );
+            saved.context.require_database(connection)?;
+            ensure!(
+                physical::require_core_layout(connection)? == saved.context.core
+                    && ordinary_public_relation_ids(connection, TransactionStatus::InTransaction)?
+                        == admitted,
+                "PostgreSQL Enum recovery changed physical layout or relation identities"
+            );
+            physical::verify_preserved(connection, &saved.context.preserved)?;
+            permutation.verify(connection, &renderer, false)
+        })
+    })
 }
 
 type Ordinals = BTreeMap<[u8; 16], u64>;

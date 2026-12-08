@@ -1,9 +1,15 @@
 //! Opt-in public CLI roundtrip on two disposable loopback databases.
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_config_apply::snapshot::{ConfigurationSnapshot, postgres::read};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    initial::{enumeration, reference_storage_bytes},
+    names::DbNames,
+    service_cache::ENUM_KIND,
+};
 use ibcmd_sql::sql::{
     SqlClient, SqlParam, SqlValue,
-    postgres::{PgClient, PgTarget},
+    postgres::{PgClient, PgTarget, query_on_with_tag},
 };
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use uuid::Uuid;
@@ -147,6 +153,125 @@ impl Cli<'_> {
     fn snapshot(&self) -> Result<ConfigurationSnapshot> {
         PgClient::new(self.target.clone()).with_session(read)
     }
+
+    fn refuse(&self, args: &[&str], source: Option<&Path>, reason: &str) -> Result<()> {
+        let error = self
+            .invoke(args, source)
+            .expect_err("unproven operation succeeded");
+        ensure!(
+            error.to_string().contains(reason),
+            "unexpected refusal: {error:#}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EnumState {
+    oid: i64,
+    rows: Vec<([u8; 16], i64)>,
+}
+
+struct EnumTable {
+    name: String,
+    reference: String,
+    ordinal: String,
+}
+
+impl EnumTable {
+    fn from_owner(source: &ConfigurationSnapshot, owner: u128) -> Result<Self> {
+        let owner = Uuid::from_u128(owner).to_string();
+        let packed = source
+            .params
+            .iter()
+            .filter(|row| row.name.eq_ignore_ascii_case("DBNames"))
+            .flat_map(|row| row.bytes.iter().copied())
+            .collect::<Vec<_>>();
+        let names = DbNames::parse_strict(&inflate_complete_row(&packed)?)?;
+        let mut matches = names
+            .entries_of(&owner)
+            .filter(|entry| entry.kind == ENUM_KIND);
+        let number = matches
+            .next()
+            .context("missing generated Enum table binding")?
+            .number;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous generated Enum table binding"
+        );
+        let table = enumeration(number, &[])?.records;
+        let [reference, ordinal] = table.columns() else {
+            bail!("generated Enum columns differ");
+        };
+        Ok(Self {
+            name: table.table().to_ascii_lowercase(),
+            reference: reference.name.to_ascii_lowercase(),
+            ordinal: ordinal.name.to_ascii_lowercase(),
+        })
+    }
+
+    fn state(&self, cli: &Cli<'_>) -> Result<EnumState> {
+        let client = PgClient::new(cli.target.clone());
+        let name = format!("public.{}", self.name);
+        let Some(SqlValue::Int(oid)) = client.query_scalar(
+            "SELECT pg_catalog.to_regclass($1)::oid::bigint",
+            &[SqlParam::Text(&name)],
+        )?
+        else {
+            bail!("generated Enum relation identity is absent")
+        };
+        let mut rows = Vec::new();
+        client.with_session(|connection| {
+            let (reference, ordinal) = (&self.reference, &self.ordinal);
+            let (_, tag) = query_on_with_tag(connection, &format!(
+                "SELECT {reference},{ordinal}::bigint FROM {name} ORDER BY {ordinal},{reference}"
+            ), &[], &mut |mut row| {
+                let reference = row.take_binary(0)?.try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid test Enum reference width"))?;
+                rows.push((reference, row.i64(1)?));
+                Ok(())
+            })?;
+            ensure!(tag.as_deref() == Some(format!("SELECT {}", rows.len()).as_str()));
+            Ok(())
+        })?;
+        Ok(EnumState { oid, rows })
+    }
+
+    fn adjust_fixture_ordinal(&self, cli: &Cli<'_>, value: u128, delta: i64) -> Result<()> {
+        let id = reference_storage_bytes(Uuid::from_u128(value).as_bytes());
+        let delta = delta.to_string();
+        PgClient::new(cli.target.clone()).with_session(|connection| {
+            let (_, tag) = query_on_with_tag(
+                connection,
+                &format!(
+                    "UPDATE public.{} SET {}={}+$1::numeric WHERE {}=$2",
+                    self.name, self.ordinal, self.ordinal, self.reference
+                ),
+                &[SqlParam::Text(&delta), SqlParam::Binary(&id)],
+                &mut |_| bail!("unexpected ordinal adjustment row"),
+            )?;
+            ensure!(tag.as_deref() == Some("UPDATE 1"));
+            Ok(())
+        })
+    }
+}
+
+fn assert_ordinals(state: &EnumState, values: &[u128]) -> Result<()> {
+    let order = values
+        .iter()
+        .enumerate()
+        .map(|(ordinal, id)| {
+            Ok((
+                reference_storage_bytes(Uuid::from_u128(*id).as_bytes()),
+                i64::try_from(ordinal)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        state.rows == order,
+        "physical Enum references or ordinals differ"
+    );
+    Ok(())
 }
 
 fn write_source(root: &Path, source: BTreeMap<String, Vec<u8>>) -> Result<()> {
@@ -269,6 +394,13 @@ fn own_postgres_retained_enum_permutation_roundtrip() -> Result<()> {
             ];
             cli.invoke(&import, Some(&initial))?;
             cli.invoke(&apply, None)?;
+            let active = cli.snapshot()?;
+            let peer = EnumTable::from_owner(&active, initial_enums::OWNER_IDS[0])?;
+            let selected = EnumTable::from_owner(&active, initial_enums::OWNER_IDS[1])?;
+            let original = selected.state(&cli)?;
+            let peer_before = peer.state(&cli)?;
+            assert_ordinals(&original, &initial_enums::VALUE_IDS)?;
+            assert_ordinals(&peer_before, &[])?;
             let baseline = scratch.join("baseline");
             let export = ["infobase", "config", "export"];
             cli.invoke(&export, Some(&baseline))?;
@@ -280,16 +412,84 @@ fn own_postgres_retained_enum_permutation_roundtrip() -> Result<()> {
             cli.invoke(&import, Some(&next))?;
             let staged = cli.snapshot()?;
             ensure!(!staged.staged.is_empty());
-            cli.invoke(&apply, None)?;
+            ensure!(selected.state(&cli)? == original);
+            let report = scratch.join("apply.json");
+            let report_arg = format!("--report={}", report.display());
+            let mut apply_report = apply.to_vec();
+            apply_report.push(&report_arg);
+            cli.invoke(&apply_report, None)?;
             let postimage = cli.snapshot()?;
             ensure!(postimage.staged.is_empty());
             ensure!(postimage.published_schema == staged.published_schema);
+            let applied = selected.state(&cli)?;
+            ensure!(applied.oid == original.oid && peer.state(&cli)? == peer_before);
+            assert_ordinals(&applied, &[0xc001, 0xc002, 0xc003])?;
+            let report: serde_json::Value = serde_json::from_slice(&fs::read(report)?)?;
+            let artifact = Path::new(
+                report["apply"]["recovery_dir"]
+                    .as_str()
+                    .context("missing Enum artifact receipt")?,
+            );
+            ensure!(
+                artifact.parent() == Some(scratch.join("data/config-apply-recovery").as_path())
+            );
+            ensure!(artifact.join("enum-postimage.json").is_file());
             let after = scratch.join("after");
             cli.invoke(&export, Some(&after))?;
             let mut actual = files(&after);
             actual.remove("ConfigDumpInfo.xml");
             ensure!(actual == expected, "retained source after apply differs");
-            println!("Public PostgreSQL retained Enum permutation passed on {profile}");
+
+            let recover = ["postgres-config-recover"];
+            selected.adjust_fixture_ordinal(&cli, 0xc001, 10)?;
+            let drift = selected.state(&cli)?;
+            cli.refuse(
+                &recover,
+                Some(artifact),
+                "PostgreSQL Enum recovery physical postimage changed",
+            )?;
+            ensure!(selected.state(&cli)? == drift && cli.snapshot()? == postimage);
+            selected.adjust_fixture_ordinal(&cli, 0xc001, -10)?;
+            ensure!(selected.state(&cli)? == applied);
+
+            cli.invoke(&recover, Some(artifact))?;
+            ensure!(cli.snapshot()? == staged);
+            ensure!(selected.state(&cli)? == original && peer.state(&cli)? == peer_before);
+            cli.refuse(
+                &recover,
+                Some(artifact),
+                "PostgreSQL Enum recovery configuration postimage changed",
+            )?;
+            ensure!(cli.snapshot()? == staged);
+            cli.invoke(&apply, None)?;
+            ensure!(selected.state(&cli)? == applied && peer.state(&cli)? == peer_before);
+            let settled = cli.snapshot()?;
+            cli.invoke(&apply, None)?;
+            ensure!(cli.snapshot()? == settled && selected.state(&cli)? == applied);
+            let mut augmentation = expected;
+            let xml = std::str::from_utf8(&augmentation[OWNER])?;
+            let closing = "</ChildObjects>";
+            ensure!(xml.matches(closing).count() == 1);
+            let added = format!(
+                "<EnumValue uuid=\"{}\"><Properties><Name>FourthValue</Name><Synonym/><Comment/>{}</Properties></EnumValue>{closing}",
+                Uuid::from_u128(0xc004),
+                if modern { "<Color>pal:Red</Color>" } else { "" }
+            );
+            augmentation.insert(OWNER.to_owned(), xml.replace(closing, &added).into_bytes());
+            let added = scratch.join("augmented");
+            write_source(&added, augmentation)?;
+            cli.invoke(&import, Some(&added))?;
+            let unsupported = cli.snapshot()?;
+            cli.refuse(
+                &apply,
+                None,
+                "PostgreSQL Enum order requires retained membership",
+            )?;
+            ensure!(cli.snapshot()? == unsupported && selected.state(&cli)? == applied);
+            ensure!(peer.state(&cli)? == peer_before);
+            println!(
+                "Public PostgreSQL retained Enum apply/recover/reapply, postimage guard and membership refusal passed on {profile}"
+            );
             Ok(())
         })();
         let cleaned = database.cleanup();
