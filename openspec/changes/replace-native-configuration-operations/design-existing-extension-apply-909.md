@@ -45,6 +45,15 @@ Require the exact platform profile, ordinary complete registry identities,
 their held physical epochs and matching root Versions, every active graph,
 the full ordinary CAS multipart census, and the same held base graph.
 Report success only after confirmed snapshot completion. No stage row is
-consumed and no marker or registry/content transition is generated. Any
-prepared state still refuses before publication; the SQL Server marker
-rule is not projected onto an unmeasured backend.
+consumed and no marker or registry/content transition is generated.
+
+For a nonempty stage, use the same protected read-only PostgreSQL scope
+to bind ordinary settled main state, every active registry member, the
+complete physical prepared census and the selected logical overlay. Use
+the shared activation verifier for profile, identity, content and
+unselected namespace checks. Process held members one at a time. For each
+prospective address that already exists, confirm its physical size before
+streaming retained slices against the expected bytes. A malformed or incomplete preparation is
+reported at the failing check. A verified preparation still requires
+the independent PostgreSQL publication witness before any write is
+admitted. The SQL Server marker rule is not projected onto this backend.

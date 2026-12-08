@@ -10,6 +10,10 @@ use ibcmd_schema::extension_registry::ExtensionRegistryLayout as Registry;
 enum Fault {
     None,
     Prepared,
+    PreparedVerified,
+    PreparedRetainedSize,
+    PreparedRetainedChanged,
+    PreparedWrongOwner,
     Truncated,
     ChangedOid,
     Commit,
@@ -32,6 +36,7 @@ struct Fixture {
     blob: Vec<u8>,
     peer: Option<Vec<u8>>,
     base: BTreeMap<String, Vec<u8>>,
+    prepared: BTreeMap<String, Vec<u8>>,
     fault: Fault,
 }
 impl Fixture {
@@ -45,6 +50,7 @@ impl Fixture {
                 blob,
                 peer: None,
                 base: BTreeMap::new(),
+                prepared: BTreeMap::new(),
                 fault,
             },
             expected,
@@ -399,8 +405,11 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
         ]);
     } else if (query.starts_with("SELECT count(*) FROM ONLY public.") || query.starts_with("SELECT count(*)::bigint FROM ONLY public.")) && !query.contains("WHERE") {
         result.push(vec![
-            usize::from(fixture.fault == Fault::Prepared && query.ends_with(".configcassave"))
-                .to_string(),
+            if query.ends_with(".configcassave") {
+                (fixture.prepared.len() + usize::from(fixture.fault == Fault::Prepared)).to_string()
+            } else {
+                "0".into()
+            },
         ]);
     } else if query.starts_with("SELECT count(*),coalesce") {
         let entries = fixture.registry();
@@ -468,6 +477,18 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             hex(EMPTY_GENERATION),
             hex(EMPTY_GENERATION),
         ]);
+    } else if query == "SELECT filename::text,partno::bigint,creation::text,modified::text,attributes::bigint,datasize::bigint,octet_length(binarydata)::bigint FROM ONLY public.configcassave" {
+        let clock = "2026-12-06 12:00:00";
+        for (name, payload) in &fixture.prepared {
+            let len = payload.len().to_string();
+            result.push(vec![
+                name.clone(), "0".into(), clock.into(), clock.into(), "0".into(), len.clone(), len,
+            ]);
+        }
+    } else if query == "SELECT filename::text,encode(binarydata,'hex') FROM ONLY public.configcassave" {
+        for (name, payload) in &fixture.prepared {
+            result.push(vec![name.clone(), hex(payload)]);
+        }
     } else if query.starts_with("SELECT filename::text,partno::bigint,creation::text,modified::text") {
         let mut add = |name: &str, part: usize, total: usize, payload: &[u8]| {
             result.push(vec![name.into(),part.to_string(),"2026-12-06 12:00:00".into(),"2026-12-06 12:00:00".into(),"0".into(),total.to_string(),hex(payload),payload.len().to_string()]);
@@ -496,7 +517,9 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
         && query.ends_with("FROM ONLY public.config")
     {
         result = fixture.base_parts(false);
-    } else if query.contains("FROM ONLY public.configcas WHERE") {
+    } else if query.contains("FROM ONLY public.configcas WHERE")
+        || query.starts_with("SELECT encode(substring")
+    {
         let name = fixture
             .packed
             .keys()
@@ -509,7 +532,22 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             })
             .context("unknown fixture address")?;
         let parts = fixture.parts(&name)?;
-        if query.starts_with("SELECT count(*)") {
+        if query.starts_with("SELECT COALESCE(sum(octet_length(binarydata))") {
+            let size: usize = parts.iter().map(|part| part.bytes.len()).sum();
+            result.push(vec![
+                (size + usize::from(fixture.fault == Fault::PreparedRetainedSize)).to_string(),
+            ]);
+        } else if query.starts_with("SELECT encode(substring") {
+            for part in parts {
+                for chunk in part.bytes.chunks(64 * 1024) {
+                    let mut bytes = chunk.to_vec();
+                    if fixture.fault == Fault::PreparedRetainedChanged {
+                        bytes[0] ^= 1;
+                    }
+                    result.push(vec![hex(&bytes)]);
+                }
+            }
+        } else if query.starts_with("SELECT count(*)") {
             result.push(vec![parts.len().to_string()]);
         } else {
             for part in parts {
@@ -756,6 +794,37 @@ fn ordinary_registry_fixture(format: u32, fault: Fault) -> Fixture {
             .blob
             .splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
     }
+    if matches!(
+        fault,
+        Fault::PreparedVerified
+            | Fault::PreparedWrongOwner
+            | Fault::PreparedRetainedSize
+            | Fault::PreparedRetainedChanged
+    ) {
+        let root = CasHash::parse_hex(&hex(
+            &fixture.blob[Registry::MAGIC.len()..Registry::PREFIX_BYTES]
+        ))
+        .unwrap();
+        let active = read_archive(root, None, |hashes| {
+            hashes
+                .iter()
+                .map(|&hash| Ok((hash, fixture.parts(&hash.to_hex())?)))
+                .collect()
+        })
+        .unwrap();
+        let owner = if fault == Fault::PreparedWrongOwner {
+            [127u8; 16]
+        } else {
+            [1u8; 16]
+        };
+        let prefix =
+            ibcmd_mssql_extensions::mssql_extension_stage::extension_namespace_prefix(owner);
+        fixture.prepared = active
+            .rows
+            .into_iter()
+            .map(|(name, bytes)| (format!("{prefix}__{name}"), bytes))
+            .collect();
+    }
     fixture
 }
 
@@ -869,6 +938,10 @@ fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
         for fault in [
             Fault::None,
             Fault::Prepared,
+            Fault::PreparedVerified,
+            Fault::PreparedRetainedSize,
+            Fault::PreparedRetainedChanged,
+            Fault::PreparedWrongOwner,
             Fault::BadEpoch,
             Fault::BadVersion,
             Fault::UnknownCas,
@@ -937,10 +1010,50 @@ fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
                         value["error"]
                             .as_str()
                             .unwrap()
-                            .contains("independent lifecycle storage evidence")
+                            .contains("incomplete held PostgreSQL prepared stage census")
                     );
                 }
-                if fault != Fault::Commit {
+                if fault == Fault::PreparedWrongOwner {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("unclassified existing extension stage row"),
+                        "{platform} {value}"
+                    );
+                }
+                if fault == Fault::PreparedRetainedSize {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("immutable retained PostgreSQL CAS size differs"),
+                        "{platform} {value}"
+                    );
+                    assert!(
+                        !log.iter()
+                            .any(|query| query.starts_with("SELECT encode(substring"))
+                    );
+                }
+                if fault == Fault::PreparedRetainedChanged {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("immutable retained PostgreSQL CAS content collision"),
+                        "{platform} {value}"
+                    );
+                }
+                if fault == Fault::PreparedVerified {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("independent lifecycle storage evidence"),
+                        "{platform} {value}"
+                    );
+                    assert_eq!(log.last().unwrap(), "COMMIT");
+                } else if fault != Fault::Commit {
                     assert_eq!(log.last().unwrap(), "ROLLBACK");
                 }
             }
@@ -1236,6 +1349,7 @@ fn named_export_fixture_with(
         blob,
         peer: None,
         base,
+        prepared: BTreeMap::new(),
         fault,
     }
 }
