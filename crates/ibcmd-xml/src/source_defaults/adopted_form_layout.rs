@@ -41,15 +41,16 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
     let main_controls = controls(main)?;
     let mut layouts = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    let mut saved_ids: BTreeSet<_> = saved_controls
+    let control_ids = saved_controls
         .iter()
-        .filter_map(|control| attr(control.node, "id"))
+        .filter_map(|control| attr(control.node, "id"));
+    let tooltip_ids = saved_controls
+        .iter()
+        .filter_map(|control| attr(field(control.node, "ExtendedTooltip")??, "id"));
+    let mut saved_ids: BTreeSet<_> = control_ids
+        .chain(tooltip_ids)
+        .filter_map(|id| id.parse::<i64>().ok())
         .collect();
-    saved_ids.extend(
-        saved_controls
-            .iter()
-            .filter_map(|control| attr(field(control.node, "ExtendedTooltip")??, "id")),
-    );
     for saved in &saved_controls {
         let Some(active) = unique_counterpart(&own_controls, saved) else {
             continue;
@@ -74,7 +75,9 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
         if !properties.is_empty() {
             layouts.insert(saved.node as *const XmlElement, (active.node, properties));
         }
-        if let Some(identity) = refreshed_identity(saved.node, active.node, main.node, &saved_ids) {
+        if let Some(identity) =
+            refreshed_identity(saved.node, active.node, main.node, &mut saved_ids)
+        {
             identities.insert(saved.node as *const XmlElement, identity);
         }
         // ExtendedTooltip is contained by its visual item in EDT. Refresh a
@@ -83,7 +86,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             field(saved.node, "ExtendedTooltip"),
             field(active.node, "ExtendedTooltip"),
             field(main.node, "ExtendedTooltip"),
-        ) && let Some(identity) = refreshed_identity(saved, active, main, &saved_ids)
+        ) && let Some(identity) = refreshed_identity(saved, active, main, &mut saved_ids)
         {
             identities.insert(saved as *const XmlElement, identity);
         }
@@ -131,9 +134,10 @@ fn refreshed_identity<'a>(
     saved: &XmlElement,
     active: &'a XmlElement,
     main: &XmlElement,
-    occupied: &BTreeSet<&str>,
+    occupied: &mut BTreeSet<i64>,
 ) -> Option<&'a XmlElement> {
     let proposed = attr(active, "id")?;
+    let proposed_id = proposed.parse::<i64>().ok()?;
     let name = attr(main, "name")?;
     let identity_only = |element: &XmlElement| {
         element.attributes().iter().all(|attr| {
@@ -144,12 +148,10 @@ fn refreshed_identity<'a>(
         && attr(saved, "id").is_some_and(|id| id != proposed)
         && attr(saved, "name") == Some(name)
         && attr(active, "name") == Some(name)
-        && proposed
-            .parse::<i64>()
-            .is_ok_and(|id| id > 0 && id < 1_000_000)
-        && !occupied.contains(proposed)
+        && (1..1_000_000).contains(&proposed_id)
         && identity_only(saved)
-        && identity_only(active))
+        && identity_only(active)
+        && occupied.insert(proposed_id))
     .then_some(active)
 }
 

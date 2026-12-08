@@ -63,29 +63,6 @@ pub(crate) fn adopted_form_base_uuid(metadata_xml: &[u8]) -> Result<Option<Strin
     Ok(Some(base.to_string()))
 }
 
-pub(crate) fn is_adopted_extended_managed_form(metadata_xml: &[u8]) -> Result<bool> {
-    if adopted_form_base_uuid(metadata_xml)?.is_none() {
-        return Ok(false);
-    }
-    let document = MetadataXml::parse(metadata_xml)?;
-    let object = document.object()?;
-    let properties = object
-        .child("Properties")
-        .context("form lacks Properties")?;
-    if property(properties, "FormType")? != Some("Managed") {
-        return Ok(false);
-    }
-    let Some(info) = object.child("InternalInfo") else {
-        return Ok(false);
-    };
-    for entry in info.children_named("PropertyState") {
-        if property(entry, "Property")? == Some("Form") {
-            return Ok(property(entry, "State")? == Some("Extended"));
-        }
-    }
-    Ok(false)
-}
-
 fn requires_projection(descriptor: &Path) -> Result<bool> {
     let body_dir = descriptor.with_extension("").join("Ext");
     Ok(

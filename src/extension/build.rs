@@ -825,10 +825,19 @@ pub(crate) fn verify_source(
                 "unexpected file in the exported source",
             ),
         };
+        let message = if path.ends_with("/Ext/Form.xml")
+            && let (Some(expected), Some(actual)) = (expected.get(path), actual.get(path))
+        {
+            form_readback_diagnostic(root, path, expected, actual, descriptors)
+                .map(|detail| format!("{message} ({detail})"))
+                .unwrap_or_else(|| message.to_owned())
+        } else {
+            message.to_owned()
+        };
         issues.push(BuildIssue {
             code,
             element: path.clone(),
-            message: message.into(),
+            message,
         });
     }
     if !issues.is_empty() {
@@ -849,22 +858,76 @@ fn form_source_roundtrip_matches(
     descriptors: &DescriptorContext,
 ) -> Result<bool> {
     use ibcmd_xml::{equal_ignoring_source_formatting, source_defaults};
-    use std::borrow::Cow;
 
     if equal_ignoring_source_formatting(expected, actual) {
         return Ok(true);
     }
+    let expected = project_form_readback(root, relative, expected, actual, descriptors)?;
+    let exact_form = |expected: &[u8]| {
+        equal_ignoring_source_formatting(expected, actual)
+            || source_defaults::form_source_input_equal(expected, actual)
+    };
+    Ok(exact_form(&expected)
+        || source_defaults::project_implicit_form_control_services(&expected)
+            .is_some_and(|projected| exact_form(&projected)))
+}
+
+fn form_readback_diagnostic(
+    root: &Path,
+    relative: &str,
+    expected: &[u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Option<String> {
+    let projected = project_form_readback(root, relative, expected, actual, descriptors).ok()?;
+    let projected = ibcmd_xml::source_defaults::project_implicit_form_control_services(&projected)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(projected);
+    let expected = crate::plan::parse_indexed_xml_values(&projected).ok()?;
+    let actual = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let describe = |value: Option<&str>| {
+        value.map_or_else(
+            || "absent".to_string(),
+            |text| {
+                let sample: String = text.chars().take(100).collect();
+                format!("{sample:?}")
+            },
+        )
+    };
+    let details = crate::plan::diff_indexed_xml_values(&expected, &actual, &[])
+        .into_iter()
+        .take(6)
+        .map(|diff| {
+            format!(
+                "{}: expected {}, exported {}",
+                diff.path,
+                describe(diff.left.as_deref()),
+                describe(diff.right.as_deref()),
+            )
+        })
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        Some("XML element order or markup differs".into())
+    } else {
+        Some(details.join(" | "))
+    }
+}
+
+fn project_form_readback<'a>(
+    root: &Path,
+    relative: &str,
+    expected: &'a [u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    use ibcmd_xml::source_defaults;
+    use std::borrow::Cow;
+
     let mut expected = Cow::Borrowed(expected);
     if descriptors.source.has_external_form_sources()
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
     {
         let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
-        if super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
-            && let Some(projected) =
-                source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
-        {
-            expected = Cow::Owned(projected);
-        }
         if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
             && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
         {
@@ -913,13 +976,7 @@ fn form_source_roundtrip_matches(
     ) {
         expected = Cow::Owned(projected);
     }
-    let exact_form = |expected: &[u8]| {
-        equal_ignoring_source_formatting(expected, actual)
-            || source_defaults::form_source_input_equal(expected, actual)
-    };
-    Ok(exact_form(&expected)
-        || source_defaults::project_implicit_form_control_services(&expected)
-            .is_some_and(|projected| exact_form(&projected)))
+    Ok(expected)
 }
 
 #[cfg(test)]
