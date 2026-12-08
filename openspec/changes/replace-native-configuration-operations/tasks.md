@@ -251,6 +251,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   generation backup, the inverse and the settled repeat.
   [Design](design-existing-file-enum-order.md).
   [Evidence](evidence/existing-file-enum-order.md).
+- [ ] 7aq (#817). Add one scalar value to an existing ordinary File Enum on
+  8.3.27.2214 and 8.5.1.1529. Verify retained identity and records, exact
+  generated ordinals and cache insertion, backup reopening and replay,
+  settled repeat, and refusal before a File write.
+  [Design](design-existing-file-enum-value-addition.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
