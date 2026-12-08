@@ -1199,6 +1199,139 @@ fn existing_file_role_rights_replaces_only_the_retained_body() {
     assert_eq!(fs::read(image).unwrap(), applied);
 }
 
+fn stage_role_rights_removal(stage: &mut Vec<ConfigRow>) -> String {
+    use ibcmd_config_apply::restructure::names::deflate;
+    use ibcmd_metadata_model::metadata_model::root;
+    use ibcmd_restructure::configuration_service::parse_versions_plain;
+
+    let rights_name = stage.remove(0).file_name;
+    let versions = &mut stage[0];
+    let mut map =
+        parse_versions_plain(&ibcmd_module_blob::inflate_raw(&versions.binary).unwrap()).unwrap();
+    assert!(map.entries.remove(&rights_name).is_some());
+    let names = map.entries.keys().cloned().collect::<Vec<_>>();
+    let mut ids = std::iter::once(map.generation).chain(map.entries.into_values());
+    versions.binary = deflate(&root::versions_row(&names, || ids.next().unwrap())).unwrap();
+    versions.data_size = versions.binary.len() as u64;
+    let mut deleted = versions.clone();
+    deleted.file_name = "deleted".into();
+    deleted.binary = ibcmd_module_blob::deleted_row(std::slice::from_ref(&rights_name)).unwrap();
+    deleted.data_size = deleted.binary.len() as u64;
+    stage.push(deleted);
+    rights_name
+}
+
+#[test]
+fn existing_file_role_toggles_optional_rights_body() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, active, mut stage) = staged_role_rights(false);
+    let rights = active
+        .iter()
+        .find(|row| row.file_name == stage[0].file_name)
+        .unwrap();
+    let rights_name = &rights.file_name;
+    let image = scratch.0.join("1Cv8.1CD");
+    assert_eq!(&stage_role_rights_removal(&mut stage), rights_name);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+
+    let staged_image = fs::read(&image).unwrap();
+    let report = file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        .expect("publish a deletion of the existing Role Rights body");
+    assert_eq!(fs::read(report.backup.unwrap()).unwrap(), staged_image);
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let removed = db.config_rows("CONFIG").unwrap();
+    assert!(!removed.iter().any(|row| row.file_name == *rights_name));
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(db);
+
+    let versions = stage
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    versions.binary = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+        &versions.binary,
+        std::slice::from_ref(rights_name),
+        true,
+    )
+    .unwrap()
+    .blob;
+    versions.data_size = versions.binary.len() as u64;
+    stage.retain(|row| row.file_name != "deleted");
+    stage.push(rights.clone());
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+
+    let staged_image = fs::read(&image).unwrap();
+    let report = file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        .expect("restore the Rights body of the same existing Role");
+    assert_eq!(fs::read(report.backup.unwrap()).unwrap(), staged_image);
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let restored = db.config_rows("CONFIG").unwrap();
+    assert!(
+        active
+            .iter()
+            .filter(|row| row.file_name != "versions")
+            .all(|row| restored.contains(row))
+    );
+    assert_eq!(restored.len(), active.len());
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(db);
+    let settled = fs::read(&image).unwrap();
+    assert!(
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(image).unwrap(), settled);
+}
+
+#[test]
+fn optional_file_role_rights_refuses_unbound_deletion_and_missing_census() {
+    use ibcmd_config_apply::{file_apply, restructure::names::deflate};
+    use ibcmd_filedb::Mutation;
+
+    for (flag, count) in [(1, 1), (0, 2)] {
+        let (scratch, _, mut stage) = staged_role_rights(false);
+        let name = stage_role_rights_removal(&mut stage);
+        let deleted = stage
+            .iter_mut()
+            .find(|row| row.file_name == "deleted")
+            .unwrap();
+        let markers = vec![format!("\"{name}\",{flag}"); count].join(",");
+        deleted.binary = deflate(format!("{count},{markers}").as_bytes()).unwrap();
+        deleted.data_size = deleted.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &stage)
+            .unwrap();
+        refusal_preserves_file(&scratch, "matching physical deletion", || {
+            file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        });
+    }
+
+    let (scratch, _, mut stage) = staged_role_rights(false);
+    stage_role_rights_removal(&mut stage);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Drop {
+            table: "V8USERSMATKEYS",
+        }])
+        .unwrap();
+    refusal_preserves_file(&scratch, "v8usersmatkeys", || {
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+    });
+}
+
 #[test]
 fn existing_file_role_rights_rejects_an_invalid_body_or_missing_security_relation() {
     use ibcmd_config_apply::{file_apply, restructure::names::deflate};

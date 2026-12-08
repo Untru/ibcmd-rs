@@ -39,17 +39,10 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
     path.trim() == "{0}"
 }
 
-mod root_child_items_title_location;
-pub use root_child_items_title_location::FormRootChildItemsTitleLocationSchema;
-
-mod root_v85_trailer;
-pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
-
-mod table_hierarchy;
-pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
-
-mod table_mark_required_complete;
-pub use table_mark_required_complete::FormTableMarkRequiredCompleteSchema;
+pub use ibcmd_format_schema::form::{
+    FormRootChildItemsTitleLocationSchema, FormRootV85TrailerMember, FormRootV85TrailerSchema,
+    FormTableHierarchyPanelLocationSchema, FormTableMarkRequiredCompleteSchema,
+};
 
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.

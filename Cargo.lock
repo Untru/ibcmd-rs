@@ -674,6 +674,7 @@ dependencies = [
  "flate2",
  "ibcmd-1c-text",
  "ibcmd-form-schema",
+ "ibcmd-format-schema",
  "ibcmd-module-blob",
  "ibcmd-schema",
  "ibcmd-xml",
@@ -906,6 +907,7 @@ dependencies = [
  "ibcmd-core",
  "ibcmd-form-native",
  "ibcmd-form-schema",
+ "ibcmd-format-schema",
  "ibcmd-moxel",
  "ibcmd-schema",
  "ibcmd-xml",
@@ -922,12 +924,14 @@ version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
  "ibcmd-1c-vocab",
+ "ibcmd-format-schema",
 ]
 
 [[package]]
 name = "ibcmd-form-schema"
 version = "0.1.0"
 dependencies = [
+ "ibcmd-format-schema",
  "uuid",
 ]
 
@@ -942,6 +946,7 @@ dependencies = [
  "ibcmd-form-body",
  "ibcmd-form-native",
  "ibcmd-form-schema",
+ "ibcmd-format-schema",
  "ibcmd-metadata-source",
  "ibcmd-module-blob",
  "ibcmd-schema",

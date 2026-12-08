@@ -254,6 +254,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-role-rights (#817). Publish selected retained File Role Rights
   body edits on both exact profiles with locked security census and
   unchanged user assignments. [Design](design-file-retained-role-rights.md).
+- [ ] 7-role-optional-rights (#817). Add and remove one optional Rights body
+  of an unchanged existing File Role with a locked security census. Verify
+  the exact body identity, unchanged assignments and effective authenticated
+  Read/View before, after and on reversal on both supported profiles.
+  [Design](design-file-retained-role-rights.md).
 - [ ] 7ap (#817). Invalidate stale master HelpSearch entries in the measured
   selected existing File Help apply on both exact profiles, with atomic
   publication and retained document, shard, recovery and refusal evidence.
@@ -269,6 +274,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   measured existing File Catalog transition on both exact profiles.
   [Design](design-existing-file-catalog-reference.md).
   [Evidence](evidence/existing-file-catalog-reference.md).
+- [x] 7at (#817). Apply and recover one retained PostgreSQL EnumValue
+  permutation on 8.3.27.2214 and 8.5.1.1529. Verify exact ordinal and
+  service rows, held physical identity, sealed inverse and drift refusal.
+  [Evidence](evidence/postgres-existing-enum-order.md).
+  [Design](design-postgres-existing-enum-order.md).
 - [x] 7aw (#817). Reverse one retained last nullable String field in an
   existing external-source Table on File 8.3.27.2214 and 8.5.1.1529.
   Prove isolated descriptor and cache restoration, prior-image backup,

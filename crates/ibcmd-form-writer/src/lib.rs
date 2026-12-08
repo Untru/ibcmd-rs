@@ -1038,20 +1038,13 @@ pub fn format_style_body_color_value(
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if hex.len() != 6 {
-            return Err(anyhow!("unsupported Style color literal: {value}"));
-        }
-        let red = u32::from_str_radix(&hex[0..2], 16)?;
-        let green = u32::from_str_radix(&hex[2..4], 16)?;
-        let blue = u32::from_str_radix(&hex[4..6], 16)?;
-        let packed = red | (green << 8) | (blue << 16);
-        return Ok(format!("{{4,0,{{{packed}}},0}}"));
-    }
-    if let Some(name) = value.strip_prefix("web:") {
-        let code = ibcmd_1c_vocab::web_color::by_name(name)
-            .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
-        return Ok(format!("{{4,2,{{{code}}},2}}"));
+    if value.strip_prefix('#').is_some() || value.strip_prefix("web:").is_some() {
+        return ibcmd_form_native::format_native_color_for_profile(
+            ibcmd_format_schema::ProfileId::V8_5_1,
+            Some(value),
+            |_| None,
+        )
+        .ok_or_else(|| anyhow!("unsupported Style color value: {value}"));
     }
     if value.starts_with("style:") {
         let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
@@ -7529,23 +7522,6 @@ fn format_native_form_body_with_bindings(
 /// the XML dialect; a load onto a database leaves this off.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// The 8.3.27 (dialect 2.20) native form writer.
-pub fn compile_native_form_body_8_3(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        None,
-        RootPatchDefaults::default(),
-    )
-}
 
 fn compile_native_form_body_8_3_with_bindings(
     form_xml: &[u8],
