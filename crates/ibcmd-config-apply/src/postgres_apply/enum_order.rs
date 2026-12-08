@@ -9,6 +9,7 @@ use ibcmd_restructure::{
     schema::SqlType,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
+use uuid::Uuid;
 
 use super::{PgConnection, context, physical, populated, recovery};
 use crate::{
@@ -60,7 +61,7 @@ pub(super) fn recover(client: &PgClient, artifact: &Path) -> Result<()> {
         let change = context
             .change(connection, &saved.source)?
             .with_structural_build(Some(saved.context.build()))
-            .with_postgres_enum_order(saved.admission.mobile_generation);
+            .with_postgres_enum_order(Uuid::from_bytes(saved.admission.mobile_generation));
         let clock = StoredTimestamp::PostgreSql(saved.admission.clock);
         let plan = portable::plan_change(&saved.source, &change, &clock)?;
         plan.require_context_binding(&saved.context.binding(&saved.source)?)?;

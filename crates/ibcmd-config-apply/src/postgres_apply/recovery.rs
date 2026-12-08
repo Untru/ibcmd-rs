@@ -164,7 +164,7 @@ pub(super) const ENUM_POSTIMAGE: &str = "enum-postimage.json";
 pub(super) struct EnumAdmission {
     pub relations: BTreeMap<String, u32>,
     pub clock: String,
-    pub mobile_generation: Uuid,
+    pub mobile_generation: [u8; 16],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -211,7 +211,7 @@ pub(super) fn save_enum(
         admission: EnumAdmission {
             relations: relations.clone(),
             clock: timestamp(clock)?,
-            mobile_generation,
+            mobile_generation: *mobile_generation.as_bytes(),
         },
         active: rows(&mut pack, &source.active.iter().collect::<Vec<_>>())?,
         staged: rows(&mut pack, &source.staged.iter().collect::<Vec<_>>())?,
@@ -247,6 +247,7 @@ pub(super) fn load_enum(dir: &Path) -> Result<EnumImage> {
     let manifest: EnumManifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     ensure!(
         manifest.format == ENUM_FORMAT
+            && manifest.admission.mobile_generation != [0; 16]
             && manifest
                 .context
                 .inventory
