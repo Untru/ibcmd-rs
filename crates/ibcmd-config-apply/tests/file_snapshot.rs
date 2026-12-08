@@ -6,10 +6,13 @@ use std::{
 };
 
 use ibcmd_config_apply::{
+    file_apply::apply_with_structural_build,
+    portable::ExistingStructuralBuild,
     restructure::bootstrap::BootstrapProfile,
     snapshot::{ActiveConfiguration, StoredTimestamp, file},
 };
-use ibcmd_filedb::{ConfigRow, FileDb, Timestamp, open_for_write};
+use ibcmd_filedb::{Cell, ConfigRow, FileDb, Timestamp, open_for_write};
+use sha2::{Digest, Sha256};
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -18,7 +21,7 @@ impl Drop for Scratch {
     }
 }
 
-fn fixture(name: &str) -> Scratch {
+fn scratch() -> Scratch {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ibcmd-file-snapshot-{}-{}",
@@ -26,7 +29,11 @@ fn fixture(name: &str) -> Scratch {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&path).unwrap();
-    let scratch = Scratch(path);
+    Scratch(path)
+}
+
+fn fixture(name: &str) -> Scratch {
+    let scratch = scratch();
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../tests/fixtures/file-infobase/{name}.1CD.gz"));
     let mut bytes = Vec::new();
@@ -35,6 +42,114 @@ fn fixture(name: &str) -> Scratch {
         .unwrap();
     fs::write(scratch.0.join("1Cv8.1CD"), bytes).unwrap();
     scratch
+}
+
+fn check_first_empty_exchange_node(
+    profile: BootstrapProfile,
+    build: ExistingStructuralBuild,
+    fixture_version: &str,
+    expected_stage: &str,
+    expected_applied: &str,
+) {
+    let fixture_root = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_EMPTY_EXCHANGE_ORACLE")
+            .expect("point IBCMD_TEST_EMPTY_EXCHANGE_ORACLE to the checked first-exchange corpus"),
+    )
+    .join(fixture_version)
+    .join("one-empty");
+    let staged = fixture_root.join("staged.1CD");
+    let applied = fixture_root.join("applied.1CD");
+    let bytes = fs::read(staged).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_stage);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&applied).unwrap())),
+        expected_applied
+    );
+    let scratch = scratch();
+    let database = scratch.0.join("1Cv8.1CD");
+    fs::write(&database, &bytes).unwrap();
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    let mut baseline = FileDb::open(&database).unwrap();
+    assert!(baseline.config_rows("CONFIG").unwrap().is_empty());
+    assert!(!baseline.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(baseline.table("_Node53").is_none());
+    drop(baseline);
+
+    let report = apply_with_structural_build(&scratch.0, Some(profile), None, Some(build))
+        .unwrap_or_else(|error| {
+            assert_eq!(fs::read(&database).unwrap(), bytes);
+            assert!(!backup.exists());
+            panic!("first ExchangePlan publication refused before writing: {error:#}");
+        });
+    assert!(!report.nothing_to_apply && report.created_tables == 1);
+    assert_eq!(fs::read(&backup).unwrap(), bytes);
+
+    let mut expected = FileDb::open(&applied).unwrap();
+    let mut actual = FileDb::open(&database).unwrap();
+    let node = "_Node53";
+    let native_table = expected.table(node).unwrap();
+    let actual_table = actual.table(node).unwrap();
+    assert_eq!(actual_table.fields, native_table.fields);
+    assert_eq!(actual_table.indexes, native_table.indexes);
+    let expected_rows = expected.rows(node).unwrap();
+    let actual_rows = actual.rows(node).unwrap();
+    let [native] = expected_rows.as_slice() else {
+        panic!("expected one native current node");
+    };
+    let [row] = actual_rows.as_slice() else {
+        panic!("expected one published current node");
+    };
+    assert_eq!(row.len(), 9);
+    assert_eq!(row[1..8], native[1..8]);
+    let Cell::Binary(reference) = &row[0] else {
+        panic!("expected stored current node reference");
+    };
+    assert!(reference.len() == 16 && reference.iter().any(|byte| *byte != 0));
+    assert_ne!(row[0], native[0], "current node requires a new identity");
+    assert_ne!(
+        row[0], row[7],
+        "physical reference must differ from ThisNode"
+    );
+    assert!(matches!(&row[8], Cell::DateTime(time) if time.0 != [0; 7]));
+    assert_ne!(
+        row[8], native[8],
+        "current node requires the publication clock"
+    );
+    assert_eq!(actual.verify_table_indexes(node).unwrap(), 4);
+    assert!(!actual.config_rows("CONFIG").unwrap().is_empty());
+    assert!(actual.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(actual);
+
+    let before_repeat = fs::read(&database).unwrap();
+    let repeated =
+        apply_with_structural_build(&scratch.0, Some(profile), None, Some(build)).unwrap();
+    assert!(repeated.nothing_to_apply);
+    assert_eq!(fs::read(database).unwrap(), before_repeat);
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+}
+
+#[test]
+#[ignore = "requires the explicit frozen 8.3.27.2214 exchange-plan oracle"]
+fn first_empty_exchange_node_file_83() {
+    check_first_empty_exchange_node(
+        BootstrapProfile::Platform83,
+        ExistingStructuralBuild::Platform83_2214,
+        "8.3.27.2214",
+        "bb29b5832eb6f756b998e609aed21b78b1ddf0c0f1d32928f4aa33880ec1d5b1",
+        "0233a294caeeedd5c153aaf639f5f60f8eee0ce146c1c14ab4f40d21e4b91ab0",
+    );
+}
+
+#[test]
+#[ignore = "requires the explicit frozen 8.5.1.1529 exchange-plan oracle"]
+fn first_empty_exchange_node_file_85() {
+    check_first_empty_exchange_node(
+        BootstrapProfile::Platform85,
+        ExistingStructuralBuild::Platform85_1529,
+        "8.5.1.1529",
+        "41c7f15a001e5ef7f861c13e93bd5ca274b1fde7c961731174ae52873b0db935",
+        "ef758bcabb42d37ef6ed281fc65d79c43d7bcb80188a8108bb356b0184979f67",
+    );
 }
 
 fn staged_tiny() -> Scratch {
