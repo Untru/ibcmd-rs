@@ -1977,6 +1977,137 @@ fn own_file_existing_enum_value_order_roundtrip() {
         let before_repeat = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&apply());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_repeat);
+
+        let added_id = uuid::Uuid::from_u128(0xee4);
+        let added = xml[ranges[0].clone()]
+            .replace(
+                &uuid::Uuid::from_u128(0xee3).to_string(),
+                &added_id.to_string(),
+            )
+            .replace("Третий", "Четвертый");
+        let addition = format!(
+            "{}{}{gap}{added}{gap}{}{gap}{}{}",
+            &xml[..positions[0]],
+            &xml[ranges[1].clone()],
+            &xml[ranges[2].clone()],
+            &xml[ranges[0].clone()],
+            &xml[end..]
+        );
+        let added_source = dir.join("added-source");
+        let mut added_expected = initial.clone();
+        added_expected.insert(ENUM.into(), addition.into_bytes());
+        for (name, bytes) in &added_expected {
+            write(&added_source, name, bytes);
+        }
+        ok(&import(&added_source));
+        replace(&stale);
+        let rejected_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let rejected_backup = fs::read(&recovery_file).unwrap();
+        let rejected = apply();
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("complete active preimage"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), rejected_file);
+        assert_eq!(fs::read(&recovery_file).unwrap(), rejected_backup);
+        replace(&before);
+        let addition_stage = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(&recovery_file).unwrap(), addition_stage);
+
+        let addition_export = dir.join("added-export");
+        ok(&export(&addition_export));
+        let mut actual = files(&addition_export);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, added_expected);
+        let mut expected_manifest = identities(&baseline);
+        let owner = expected_manifest
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == "Enum.CovTemplate")
+            .unwrap();
+        owner.children.push(ibcmd_xml::config_dump_info::Part {
+            name: "Enum.CovTemplate.EnumValue.Четвертый".into(),
+            id: added_id.to_string(),
+        });
+        owner.children.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(identities(&addition_export), expected_manifest);
+
+        let mut reader = FileDb::open(&db).unwrap();
+        let added_reference =
+            ibcmd_restructure::initial::reference_storage_bytes(added_id.as_bytes());
+        let expected_rows = [
+            before[1][0].clone(),
+            Cell::Binary(added_reference.to_vec()),
+            before[2][0].clone(),
+            before[0][0].clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(at, reference)| vec![reference, Cell::Number(at.to_string())])
+        .collect::<Vec<_>>();
+        assert_eq!(ordered(&mut reader), expected_rows);
+        reader.verify_table_indexes(table).unwrap();
+        assert_eq!(unrelated(&mut reader), old_unrelated);
+        let next_cache = cache(&mut reader);
+        assert_ne!(next_cache[0], old_cache[0]);
+        assert_ne!(next_cache[1], old_cache[1]);
+        assert_eq!(next_cache[2..], old_cache[2..]);
+        drop(reader);
+
+        let addition_recovery = scratch("enum-value-addition-recovery");
+        let recovered = addition_recovery.join("db");
+        fs::create_dir(&recovered).unwrap();
+        fs::copy(&recovery_file, recovered.join("1Cv8.1CD")).unwrap();
+        let mut recovered_reader = FileDb::open(&recovered).unwrap();
+        assert_eq!(ordered(&mut recovered_reader), before);
+        assert_eq!(cache(&mut recovered_reader), old_cache);
+        assert_eq!(unrelated(&mut recovered_reader), old_unrelated);
+        assert!(
+            !recovered_reader
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .is_empty()
+        );
+        drop(recovered_reader);
+        let mut recovery_data = std::ffi::OsString::from("--data=");
+        recovery_data.push(addition_recovery.join("data"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            "--dynamic=disable".into(),
+            "--force".into(),
+            db_path(&recovered),
+            platform.clone(),
+            recovery_data,
+        ]));
+        let mut recovered_reader = FileDb::open(&recovered).unwrap();
+        assert_eq!(ordered(&mut recovered_reader), expected_rows);
+        assert_eq!(cache(&mut recovered_reader), next_cache);
+        drop(recovered_reader);
+        let recovered_scratch = addition_recovery.0.clone();
+        drop(addition_recovery);
+        assert!(!recovered_scratch.exists());
+        let added_image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), added_image);
+
+        ok(&import(&baseline));
+        let reduction_stage = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let retained_backup = fs::read(&recovery_file).unwrap();
+        let rejected = apply();
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("File Enum transition requires one addition or a retained reorder"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), reduction_stage);
+        assert_eq!(fs::read(&recovery_file).unwrap(), retained_backup);
         let own = dir.0.clone();
         drop(dir);
         assert!(!own.exists(), "{profile}: enum case cleanup failed");
