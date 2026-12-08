@@ -377,6 +377,20 @@ values remained available in the dictionaries. This probe establishes
 resource addressing and extraction. Reapplying the values and rebuilding
 CF/CFE are separate checks.
 
+The BSL key calculator also addresses calls by the variable on the left of
+an assignment. A call in a nested argument uses the same
+`Method.<name>.Var.<variable>.NStr.<text>.Lines` context. For a property
+assignment, the variable is the root of the property path. A method-level
+key remains eligible when the assignment key is absent for that language.
+
+In a spreadsheet with a matching context dictionary, including a dictionary
+with no entries, `fill-from-source` rebuilds the selected target variants.
+A missing cell translation uses the source text, and a target-only variant
+is removed when the cell has no source text. A spreadsheet with no matching
+context dictionary retains its embedded variants. A parameter-filled cell
+can carry editor text in the EDT model. The packed cell stores the parameter
+and has no localized static label.
+
 ## Paired measurement cases
 
 Start with an EDT project and a Designer XML dump of the same configuration

@@ -162,7 +162,9 @@ fn plan_nstr(
                 match name.to_lowercase().as_str() {
                     "procedure" | "function" | "процедура" | "функция" => {
                         method = match tokens.get(index + 1).map(|token| &token.kind) {
-                            Some(TokenKind::Identifier(name)) => Some(*name),
+                            Some(TokenKind::Identifier(name)) => {
+                                Some((*name, method_body_start(&tokens, index + 2)))
+                            }
                             _ => None,
                         };
                         continue;
@@ -236,7 +238,7 @@ fn plan_nstr(
             }
             _ => continue,
         };
-        let Some(method) = method else {
+        let Some((method, body_start)) = method else {
             continue;
         };
         let TokenKind::String(value) = &literal.kind else {
@@ -264,25 +266,54 @@ fn plan_nstr(
             }
             continue;
         };
-        // Language Tool also inventories typed and inferred NStr literals
-        // outside the builtin. Require their exact contextual dictionary entry.
-        let assignment = inferred
-            .then(|| literal_assignment(&tokens, index))
+        // Language Tool can address a literal by the variable that receives
+        // the expression, including an NStr nested inside another call.
+        let literal_index = if inferred { index } else { index + 2 };
+        let assignment_key = options
+            .storages
+            .contains(&Storage::Context)
+            .then(|| {
+                body_start
+                    .filter(|start| *start <= literal_index)
+                    .and_then(|start| literal_assignment(module, &tokens[start..literal_index]))
+            })
             .flatten()
-            .map_or_else(String::new, |name| format!(".Var.{name}"));
-        let key = format!("Method.{method}{assignment}.NStr.{source}.Lines");
+            .map(|name| format!("Method.{method}.Var.{name}.NStr.{source}.Lines"));
+        let method_key = format!("Method.{method}.NStr.{source}.Lines");
         let expected = placeholders(&source);
         let mut changed = false;
         for target in &targets {
-            let request = Lookup {
+            let mut request = Lookup {
                 domain: Domain::Interface,
                 language: target,
                 owners: options.owners,
                 storages: options.storages,
                 key_case: options.key_case,
-                context: Some((options.resource, &key)),
+                context: Some((options.resource, &method_key)),
                 source: &source,
             };
+            let mut key = &method_key;
+            if let Some(assignment_key) = &assignment_key {
+                let assignment = Lookup {
+                    context: Some((options.resource, assignment_key)),
+                    ..request
+                };
+                if inferred
+                    || !matches!(
+                        resolve(
+                            projects,
+                            &Lookup {
+                                storages: &[Storage::Context],
+                                ..assignment
+                            },
+                        ),
+                        Outcome::Missing
+                    )
+                {
+                    request = assignment;
+                    key = assignment_key;
+                }
+            }
             if inferred
                 && matches!(
                     resolve(
@@ -414,21 +445,65 @@ fn contextual_literal(tokens: &[Token<'_>], index: usize) -> bool {
     whole_expression && !builtin_argument
 }
 
-fn literal_assignment<'a>(tokens: &[Token<'a>], index: usize) -> Option<&'a str> {
-    let before = &tokens[..index];
-    let (target, equals) = match before {
-        [.., target, equals, invocation, open]
-            if open.is_punctuation('(') && matches!(invocation.kind, TokenKind::Identifier(_)) =>
-        {
-            (target, equals)
-        }
-        [.., target, equals] => (target, equals),
-        _ => return None,
-    };
-    match target.kind {
-        TokenKind::Identifier(name) if equals.is_punctuation('=') => Some(name),
-        _ => None,
+fn method_body_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+    if !tokens.get(open)?.is_punctuation('(') {
+        return None;
     }
+    let mut depth = 0usize;
+    for (position, token) in tokens.iter().enumerate().skip(open) {
+        match token.kind {
+            TokenKind::Punctuation('(') => depth += 1,
+            TokenKind::Punctuation(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    let body = position + 1;
+                    let exported = tokens.get(body).is_some_and(|token| {
+                        matches!(token.kind, TokenKind::Identifier(word)
+                            if matches!(word.to_lowercase().as_str(), "export" | "экспорт"))
+                    });
+                    return Some(body + usize::from(exported));
+                }
+            }
+            _ => (),
+        }
+    }
+    None
+}
+
+fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<&'a str> {
+    let start = tokens
+        .iter()
+        .enumerate()
+        .rfind(|(index, token)| {
+            token.is_punctuation(';')
+                || (index
+                    .checked_sub(1)
+                    .is_none_or(|previous| !tokens[previous].is_punctuation('.'))
+                    && matches!(token.kind, TokenKind::Identifier(word)
+                        if matches!(word.to_lowercase().as_str(),
+                            "then" | "else" | "do" | "try" | "except"
+                            | "тогда" | "иначе" | "цикл" | "попытка" | "исключение")))
+        })
+        .map_or(0, |(position, _)| position + 1);
+    let mut statement = &tokens[start..];
+    while let Some(token) = statement.first().filter(|token| token.is_punctuation('#')) {
+        let directive_end = token.span.start + module[token.span.start..].find(['\r', '\n'])?;
+        statement =
+            &statement[statement.partition_point(|token| token.span.start < directive_end)..];
+    }
+    let (first, mut rest) = statement.split_first()?;
+    let TokenKind::Identifier(name) = first.kind else {
+        return None;
+    };
+    while let [dot, field, tail @ ..] = rest
+        && dot.is_punctuation('.')
+        && matches!(field.kind, TokenKind::Identifier(_))
+    {
+        rest = tail;
+    }
+    rest.first()
+        .is_some_and(|token| token.is_punctuation('='))
+        .then_some(name)
 }
 
 fn unsupported(line: usize, reason: &str) -> NstrFinding {

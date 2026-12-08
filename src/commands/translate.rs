@@ -625,6 +625,7 @@ fn check_inventory(
                     entry.status,
                     PreviewStatus::Missing
                         | PreviewStatus::MissingSource
+                        | PreviewStatus::Cleared
                         | PreviewStatus::Empty
                         | PreviewStatus::Unsupported
                 )

@@ -346,6 +346,52 @@ fn contextual_nstr_literals_are_translated_outside_the_builtin_call() {
 }
 
 #[test]
+fn builtin_nstr_uses_the_enclosing_assignment_for_context_keys() {
+    let source = concat!(
+        "Procedure Heading()\n",
+        "    Info.Presentation = NStr(\"en = 'Revenue'\", LanguageCode);\n",
+        "    Message = Text.Substitute(\n",
+        "        NStr(\"en = 'Incorrect type (%1)'\"), Kind);\n",
+        "    If AnotherFlag And\n",
+        "        Kind = NStr(\"en = 'Other'\") Then\n",
+        "        Return;\n",
+        "    EndIf;\n",
+        "    Try\n",
+        "        Primary = NStr(\"en = 'Trying'\");\n",
+        "    Except\n",
+        "        Secondary = NStr(\"en = 'Retry'\");\n",
+        "    EndTry;\n",
+        "    Return NStr(\"en = 'Done'\");\n",
+        "EndProcedure\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        concat!(
+            "Method.Heading.Var.Info.NStr.Revenue.Lines=Venit\n",
+            "Method.Heading.Var.Message.NStr.Incorrect\\ type\\ (%1).Lines=Tip incorect (%1)\n",
+            "Method.Heading.Var.Kind.NStr.Other.Lines=Valoare atribuită\n",
+            "Method.Heading.NStr.Other.Lines=Altă valoare\n",
+            "Method.Heading.Var.Primary.NStr.Trying.Lines=Se încearcă\n",
+            "Method.Heading.Var.Secondary.NStr.Retry.Lines=Reîncercați\n",
+            "Method.Heading.NStr.Done.Lines=Gata\n",
+        ),
+    )];
+    let translated = translate_nstr(source, &dictionaries, &options()).unwrap();
+    for text in [
+        "Venit",
+        "Tip incorect (%1)",
+        "Altă valoare",
+        "Se încearcă",
+        "Reîncercați",
+        "Gata",
+    ] {
+        assert!(translated.text.contains(&format!("ro = '{text}'")));
+    }
+    assert!(!translated.text.contains("Valoare atribuită"));
+}
+
+#[test]
 fn changed_placeholder_refuses_a_module_plan() {
     let source = "Function Heading()\n\tReturn NStr(\"en = '%%3 %1 %2'\");\nEndFunction\n";
     let temp = tempfile::tempdir().unwrap();

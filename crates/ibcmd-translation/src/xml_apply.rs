@@ -16,7 +16,8 @@ pub struct XmlTranslation {
     pub inventory: Inventory,
 }
 
-type FieldEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a str)>>;
+type LocalizedEdits<'a> = Vec<(&'a str, Option<&'a str>)>;
+type FieldEdits<'a> = BTreeMap<&'a str, LocalizedEdits<'a>>;
 
 /// Plans and validates supported XML property edits before returning a complete
 /// translated tree. An extension can supply its owning base configuration in
@@ -38,14 +39,17 @@ pub fn apply_xml_translations(
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
         match edit.status {
-            PreviewStatus::Translated => {
-                let (Some(key), Some(lang), Some(value)) = (
+            PreviewStatus::Translated | PreviewStatus::Cleared => {
+                let (Some(key), Some(lang)) = (
                     edit.location.key.as_deref(),
                     edit.target_language.as_deref(),
-                    edit.value.as_deref(),
                 ) else {
                     return Err("incomplete translation plan".into());
                 };
+                let value = edit.value.as_deref();
+                if (edit.status == PreviewStatus::Translated) != value.is_some() {
+                    return Err("inconsistent translation plan action".into());
+                }
                 plans
                     .entry(&edit.location.source_path)
                     .or_default()
@@ -310,7 +314,7 @@ fn apply_template(
         edits
             .values()
             .flatten()
-            .map(|(language, _)| *language)
+            .filter_map(|(language, value)| value.map(|_| *language))
             .filter(|language| !registered.contains(*language))
             .collect::<BTreeSet<_>>()
     } else {
@@ -424,7 +428,7 @@ fn update_field(
     nodes: &mut Vec<XmlNode>,
     name: &str,
     options: &PreviewOptions<'_>,
-    edits: &[(&str, &str)],
+    edits: &[(&str, Option<&str>)],
 ) -> Result<(), String> {
     let matches = |element: &XmlElement| canonical_field(element.name().local()) == Some(name);
     match options.format {
@@ -460,7 +464,7 @@ fn update_pairs(
     is_pair: impl Fn(&XmlElement) -> bool,
     (lang_tag, text_tag): (&str, &str),
     source: &str,
-    edits: &[(&str, &str)],
+    edits: &[(&str, Option<&str>)],
 ) -> Result<(), String> {
     let mut positions = BTreeMap::new();
     let mut last = None;
@@ -479,27 +483,35 @@ fn update_pairs(
     };
     let prototype = positions
         .get(&source.to_ascii_lowercase())
-        .ok_or("missing original language entry")?;
-    let prototype = as_element_mut(&mut nodes[*prototype])
-        .expect("language entry index points to an element")
-        .clone();
+        .and_then(|index| as_element_mut(&mut nodes[*index]))
+        .cloned();
     let mut additions = Vec::new();
+    let mut removals = Vec::new();
     for &(lang, value) in edits {
-        if let Some(index) = positions.get(lang) {
-            let pair = as_element_mut(&mut nodes[*index]).expect("language entry index");
-            *pair = replace_pair_text(pair, None, lang_tag, text_tag, value);
-        } else {
-            additions.push(replace_pair_text(
-                &prototype,
+        match (positions.get(lang), value) {
+            (Some(index), Some(value)) => {
+                let pair = as_element_mut(&mut nodes[*index]).expect("language entry index");
+                *pair = replace_pair_text(pair, None, lang_tag, text_tag, value);
+            }
+            (Some(index), None) => removals.push(*index),
+            (None, Some(value)) => additions.push(replace_pair_text(
+                prototype
+                    .as_ref()
+                    .ok_or("missing original language entry")?,
                 Some(lang),
                 lang_tag,
                 text_tag,
                 value,
-            ));
+            )),
+            (None, None) => (),
         }
     }
     for pair in additions {
         last = insert_after(nodes, last, pair);
+    }
+    removals.sort_unstable_by(|left, right| right.cmp(left));
+    for index in removals {
+        nodes.remove(index);
     }
     Ok(())
 }

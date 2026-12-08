@@ -10,7 +10,7 @@ use ibcmd_edt::{
 use ibcmd_xml::source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -37,6 +37,7 @@ pub struct PreviewOptions<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum PreviewStatus {
     Translated,
+    Cleared,
     Unchanged,
     Missing,
     MissingSource,
@@ -305,6 +306,22 @@ pub(crate) fn preview_selected(
         }
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok((fields, unsupported_commands)) => {
+                let spreadsheet = options.format == TranslationSourceFormat::Edt
+                    && file.path().as_str().ends_with(".mxlx");
+                let spreadsheet_targets: BTreeSet<&str> = if fill_from_source
+                    && spreadsheet
+                    && options.storages.contains(&Storage::Context)
+                {
+                    caption_targets
+                        .iter()
+                        .copied()
+                        .filter(|target| {
+                            crate::has_interface_context(projects, options.owners, target, context)
+                        })
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 for command in unsupported_commands {
                     for &target in &caption_targets {
                         let mut diagnostic = file_diagnostic(
@@ -351,13 +368,18 @@ pub(crate) fn preview_selected(
                                 source,
                             };
                             apply_lookup(&mut entry, resolve(projects, &request));
+                            let fallback = if spreadsheet {
+                                spreadsheet_targets.contains(target)
+                            } else {
+                                resource.kind == TranslationResourceKind::Template
+                                    && entry.previous.as_deref().is_none_or(str::is_empty)
+                            };
                             if fill_from_source
-                                && resource.kind == TranslationResourceKind::Template
+                                && fallback
                                 && matches!(
                                     entry.status,
                                     PreviewStatus::Missing | PreviewStatus::Empty
                                 )
-                                && entry.previous.as_deref().is_none_or(str::is_empty)
                             {
                                 match resolve(
                                     projects,
@@ -374,10 +396,17 @@ pub(crate) fn preview_selected(
                                     }
                                     Outcome::Empty(_) | Outcome::Missing => {
                                         entry.value = Some(source.clone());
-                                        entry.status = PreviewStatus::Translated;
+                                        entry.status = if entry.previous.as_deref() == Some(source)
+                                        {
+                                            PreviewStatus::Unchanged
+                                        } else {
+                                            PreviewStatus::Translated
+                                        };
                                     }
                                 }
                             }
+                        } else if spreadsheet_targets.contains(target) && entry.previous.is_some() {
+                            entry.status = PreviewStatus::Cleared;
                         }
                         entries.push(entry);
                     }

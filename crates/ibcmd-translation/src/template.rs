@@ -101,7 +101,11 @@ fn spreadsheet_fields<'a>(
             let cell = outer
                 .child(MXL_NAMESPACE, "c")
                 .ok_or_else(|| "spreadsheet cell is missing".to_owned())?;
-            if let Some(text) = cell.child(MXL_NAMESPACE, "tl") {
+            // Parameter fill publishes the parameter reference. EDT may
+            // retain a localized editor placeholder that never reaches CFE.
+            if cell.child(MXL_NAMESPACE, "parameter").is_none()
+                && let Some(text) = cell.child(MXL_NAMESPACE, "tl")
+            {
                 if last != row_index {
                     return Err(TemplateProblem::Unsupported(
                         "repeated spreadsheet rows with translatable text require individual row addresses",
