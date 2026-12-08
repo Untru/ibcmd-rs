@@ -7,10 +7,11 @@ the value record and generated reference encoding. Use those contracts for
 adding one ordinary scalar EnumValue to an existing ordinary Enum whose
 children are values.
 
-Retained XML compilation preserves every existing value record and takes the
-new record from the existing enumeration compiler. The stage must retain the
-old owner properties and each old value record, declare one fresh identity,
-and explain the insertion and any change of order for the retained values.
+The existing enumeration compiler supplies the staged descriptor. The File
+plan reconstructs the expected descriptor with the active owner and complete
+retained values, and takes only the new record from the compiled stage. The
+stage must match that description and explain the insertion and any change
+of order for the retained values.
 The publisher verifies the new Registry record, XDTO entry, and typed reference
 and ordinal pairs, then uses the same locked File replacement and prior
 generation backup as #959. DBNames, DBSchema and unrelated application rows

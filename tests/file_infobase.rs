@@ -2092,6 +2092,20 @@ fn own_file_existing_enum_value_order_roundtrip() {
         let added_image = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&apply());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), added_image);
+
+        ok(&import(&baseline));
+        let reduction_stage = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let retained_backup = fs::read(&recovery_file).unwrap();
+        let rejected = apply();
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("File Enum transition requires one addition or a retained reorder"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), reduction_stage);
+        assert_eq!(fs::read(&recovery_file).unwrap(), retained_backup);
         let own = dir.0.clone();
         drop(dir);
         assert!(!own.exists(), "{profile}: enum case cleanup failed");
