@@ -60,6 +60,7 @@ fn replay(removal: bool) {
         std::env::var_os("IBCMD_TEST_RETAINED_REPORT_SCHEMA_ORACLES")
             .expect("missing Report schema oracle archive"),
     );
+    let mut refusals = Vec::new();
     for (platform, plain, composed) in CONTROLS {
         let (initial, expected) = if removal {
             (&composed, &plain)
@@ -111,10 +112,21 @@ fn replay(removal: bool) {
             .collect::<BTreeSet<_>>();
         assert_eq!(changed, BTreeSet::from(REPORT_PATHS));
 
-        ok(&config(&target, "import", &[source.clone().into()]));
         let image = target.join("1Cv8.1CD");
-        let staged = fs::read(&image).unwrap();
         let backup = ibcmd_filedb::backup_file(&target);
+        let initial_bytes = fs::read(&image).unwrap();
+        let imported = config(&target, "import", &[source.clone().into()]);
+        if !imported.status.success() {
+            assert!(fs::read(&image).unwrap() == initial_bytes);
+            assert!(!backup.exists());
+            refusals.push(format!(
+                "{platform} {} import: {}",
+                expected.state,
+                String::from_utf8_lossy(&imported.stderr)
+            ));
+            continue;
+        }
+        let staged = fs::read(&image).unwrap();
         let backed_up = fs::read(&backup).unwrap();
         let applied = config(
             &target,
@@ -130,8 +142,13 @@ fn replay(removal: bool) {
                 fs::read(&backup).unwrap() == backed_up,
                 "refusal rewrote File backup"
             );
+            refusals.push(format!(
+                "{platform} {} apply: {}",
+                expected.state,
+                String::from_utf8_lossy(&applied.stderr)
+            ));
+            continue;
         }
-        ok(&applied);
 
         let published = lab.join("published");
         ok(&config(&target, "export", &[published.clone().into()]));
@@ -145,6 +162,7 @@ fn replay(removal: bool) {
             "{platform} retained a staged Report change"
         );
     }
+    assert!(refusals.is_empty(), "{}", refusals.join("\n"));
 }
 
 #[test]
