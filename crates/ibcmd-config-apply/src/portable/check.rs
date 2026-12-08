@@ -712,7 +712,7 @@ pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
-    use ibcmd_apply_check::apply_check::{ReasonClass, RuleId};
+    use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
         schema::DbSchema,
         service_cache::{DB_NAMES, ENUM_KIND, rows},
@@ -795,16 +795,34 @@ pub(super) fn enum_order(
     let provider = Provider::new(&old, &staged, profile, false, None)?;
     provider.validate_staged_templates(&inputs)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
-    let bound_reason = matches!(verdict.reasons.as_slice(), [reason]
-        if reason.rule == RuleId::EnumValuesReordered
-            && reason.class == ReasonClass::Data
-            && reason.kind == ENUM_KIND
-            && reason.file_name.eq_ignore_ascii_case(owner));
     ensure!(
-        !verdict.incomplete && provider.changed.borrow().is_empty() && bound_reason,
-        "File Enum order requires only the bound EnumValuesReordered transition: {:?}",
+        !verdict.incomplete
+            && provider.changed.borrow().is_empty()
+            && !verdict.reasons.is_empty()
+            && verdict.reasons.iter().all(|reason| {
+                reason.class == ReasonClass::Data
+                    && reason.kind == ENUM_KIND
+                    && reason.file_name.eq_ignore_ascii_case(owner)
+            }),
+        "File Enum transition requires the bound owner and no unrelated changes: {:?}",
         verdict.reasons
     );
+    let mut adding_value = false;
+    let mut reordered = false;
+    for reason in &verdict.reasons {
+        match (reason.rule, &reason.op) {
+            (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added)) if !adding_value => {
+                adding_value = true;
+            }
+            (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
+                reordered = true;
+            }
+            _ => anyhow::bail!(
+                "File Enum transition requires one addition or a retained reorder: {:?}",
+                verdict.reasons
+            ),
+        }
+    }
     provider.validate_template_versions(&inputs)?;
     let params = Rows::new(&source.params)?;
     let param = |name| {
@@ -823,6 +841,7 @@ pub(super) fn enum_order(
         staged: &staged
             .stored(owner)
             .context("missing staged Enum descriptor")?,
+        adding_value,
         schema: &DbSchema::parse_strict(&source.published_schema)?,
         db_names: &param(DB_NAMES)?,
         registry: &param(rows::REGISTRY)?,
