@@ -526,7 +526,7 @@ pub(super) struct FactRule {
     source: FactSource,
     element: &'static str,
     replaces: &'static [&'static str],
-    values: &'static [(&'static str, Option<&'static str>)],
+    values: &'static ibcmd_format_schema::ValueMap,
 }
 
 pub const FIELD_TAGS: &[&str] = &[
@@ -550,28 +550,15 @@ pub const FIELD_TAGS: &[&str] = &[
     "PDFDocumentField",
 ];
 
-pub const GROUPING: &[(&str, Option<&str>)] = &[
-    ("0", Some("Vertical")),
-    ("1", Some("Horizontal")),
-    ("2", Some("HorizontalIfPossible")),
-    ("3", Some("AlwaysHorizontal")),
-    ("4", None),
-    ("5", Some("AutoScreenTypeSensitive")),
-];
-
-/// `0` false, `1` true, `2` unset.
-pub const TRI_STATE: &[(&str, Option<&str>)] =
-    &[("0", Some("false")), ("1", Some("true")), ("2", None)];
-
 impl FactRule {
-    pub(super) fn values_for(&self, tag: &str) -> &[(&str, Option<&str>)] {
+    pub(super) fn values_for(&self, tag: &str) -> &'static [ibcmd_format_schema::EnumEntry] {
         // Only the named classes have measurements for the final code in these tables.
         match self.element {
-            "WidthInCard" if tag != "InputField" => &self.values[..2],
+            "WidthInCard" if tag != "InputField" => &self.values.entries[..2],
             "CellHyperlinkRepresentation" if !matches!(tag, "InputField" | "LabelField") => {
-                &self.values[..2]
+                &self.values.entries[..2]
             }
-            _ => self.values,
+            _ => self.values.entries,
         }
     }
 }
@@ -581,7 +568,7 @@ pub(super) const WIDTH_IN_CARD: FactRule = FactRule {
     source: FactSource::Item("48", 8),
     element: "WidthInCard",
     replaces: &[],
-    values: &[("0", None), ("2", Some("Half")), ("1", Some("Full"))],
+    values: &ibcmd_format_schema::form::WIDTH_IN_CARD_VALUES,
 };
 
 pub(super) const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
@@ -589,7 +576,7 @@ pub(super) const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
     source: FactSource::Item("48", 13),
     element: "CellHyperlinkRepresentation",
     replaces: &[],
-    values: &[("0", None), ("1", Some("Show")), ("2", Some("DontShow"))],
+    values: &ibcmd_format_schema::form::CELL_HYPERLINK_REPRESENTATION_VALUES,
 };
 
 const FACT_RULES: &[FactRule] = &[
@@ -601,51 +588,42 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Root(4),
         element: "WindowOpeningMode",
         replaces: &[],
-        values: &[
-            ("0", Some("DontBlock")),
-            ("1", Some("LockOwner")),
-            ("2", Some("LockWholeInterface")),
-            ("3", None),
-        ],
+        values: &ibcmd_format_schema::form::WINDOW_OPENING_MODE_2_21_VALUES,
     },
     FactRule {
         tags: &["Form"],
         source: FactSource::Root(5),
         element: "WindowViewMode",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("InMainWindow")),
-            ("2", Some("InDialogWindow")),
-        ],
+        values: &ibcmd_format_schema::form::WINDOW_VIEW_MODE_VALUES,
     },
     FactRule {
         tags: &["Form"],
         source: FactSource::Root(6),
         element: "ShowCommandBar",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["Form"],
         source: FactSource::Root(7),
         element: "Group",
         replaces: &[],
-        values: GROUPING,
+        values: &ibcmd_format_schema::form::GROUPING_2_21_VALUES,
     },
     FactRule {
         tags: &[FormRootChildItemsTitleLocationSchema::FORM_XML_NAME],
         source: FactSource::Root(FormRootChildItemsTitleLocationSchema::tail_slot()),
         element: FormRootChildItemsTitleLocationSchema::XML_NAME,
         replaces: &[],
-        values: FormRootChildItemsTitleLocationSchema::VALUES,
+        values: &ibcmd_format_schema::form::CHILD_ITEMS_TITLE_LOCATION_VALUES,
     },
     FactRule {
         tags: &["Form"],
         source: FactSource::Root(10),
         element: "ShowTitle",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // Fields: members the `48` record appends.
     FactRule {
@@ -653,14 +631,14 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("48", 0),
         element: "MarkRequiredComplete",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: FIELD_TAGS,
         source: FactSource::Item("48", 2),
         element: "AutoEditMode",
         replaces: &[],
-        values: &[("0", None), ("1", None), ("2", None), ("3", Some("true"))],
+        values: &ibcmd_format_schema::form::AUTO_EDIT_MODE_VALUES,
     },
     WIDTH_IN_CARD,
     FactRule {
@@ -668,12 +646,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("48", 12),
         element: "AutoWidthInTable",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("ByData")),
-            ("2", Some("None")),
-            ("3", Some("ByDataAndTitle")),
-        ],
+        values: &ibcmd_format_schema::form::AUTO_WIDTH_IN_TABLE_VALUES,
     },
     // In the 8.5.1.1529 DontShow probes only member 13 changes.
     CELL_HYPERLINK_REPRESENTATION,
@@ -682,21 +655,21 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("48", 14),
         element: "CellHyperlinkDisplayVariant",
         replaces: &[],
-        values: &[("0", None), ("1", Some("Always"))],
+        values: &ibcmd_format_schema::form::CELL_HYPERLINK_DISPLAY_VARIANT_VALUES,
     },
     FactRule {
         tags: &["InputField"],
         source: FactSource::Bag("38", 3),
         element: "TextSize",
         replaces: &[],
-        values: &[("0", Some("Enlarged")), ("1", None), ("2", Some("Reduced"))],
+        values: &ibcmd_format_schema::form::TEXT_SIZE_VALUES,
     },
     FactRule {
         tags: &["LabelField"],
         source: FactSource::Bag("12", 0),
         element: "UseCopy",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // 8.5 has no `Auto` check box: the kind member reads `0` where 8.3.27
     // needed its set flag, and every BSP check box with a `0` writes nothing.
@@ -705,19 +678,14 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::BagMember("13", 12),
         element: "CheckBoxType",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("CheckBox")),
-            ("2", Some("Tumbler")),
-            ("3", Some("Switcher")),
-        ],
+        values: &ibcmd_format_schema::form::CHECK_BOX_TYPE_2_21_VALUES,
     },
     FactRule {
         tags: &["RadioButtonField"],
         source: FactSource::Bag("11", 2),
         element: "HorizontalStretch",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // The 8.3.27 reader reads `EditMode` for every field kind but these; the
     // member is the same on every 8.5 BSP field of any kind (0 `Directly`, 1
@@ -727,11 +695,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::ItemMember("48", 26),
         element: "EditMode",
         replaces: &[],
-        values: &[
-            ("0", Some("Directly")),
-            ("1", None),
-            ("2", Some("EnterOnInput")),
-        ],
+        values: &ibcmd_format_schema::form::FIELD_EDIT_MODE_VALUES,
     },
     // Field member 7: `0` on the one BSP check box written `false`, `1` on
     // the one input field written `true`, `2` on the 8 145 others.
@@ -740,7 +704,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("48", 7),
         element: "ShowTitleInCard",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // The last member of the 8.3.27 button record: `2` on the one BSP button
     // written `DontChangeBehavior`; `0` and `1` on the others, which write
@@ -750,14 +714,14 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::ItemMember("34", 51),
         element: "OnMainServerUnavalableBehavior",
         replaces: &[],
-        values: &[("0", None), ("1", None), ("2", Some("DontChangeBehavior"))],
+        values: &ibcmd_format_schema::form::ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES,
     },
     FactRule {
         tags: &["RadioButtonField"],
         source: FactSource::Bag("11", 1),
         element: "Orientation",
         replaces: &[],
-        values: &[("1", None), ("2", Some("HorizontalIfPossible"))],
+        values: &ibcmd_format_schema::form::RADIO_ORIENTATION_VALUES,
     },
     FactRule {
         tags: &["Table"],
@@ -767,7 +731,7 @@ const FACT_RULES: &[FactRule] = &[
         ),
         element: FormTableHierarchyPanelLocationSchema::XML_NAME,
         replaces: &[],
-        values: FormTableHierarchyPanelLocationSchema::VALUES,
+        values: &ibcmd_format_schema::form::HIERARCHY_PANEL_LOCATION_VALUES,
     },
     FactRule {
         tags: &[FormTableMarkRequiredCompleteSchema::TABLE_XML_NAME],
@@ -777,7 +741,7 @@ const FACT_RULES: &[FactRule] = &[
         ),
         element: FormTableMarkRequiredCompleteSchema::XML_NAME,
         replaces: &[],
-        values: FormTableMarkRequiredCompleteSchema::VALUES,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // Tables: members the `73` record appends. The line and alternation
     // flags moved: 2.21 names them `...BWA` and reads them here, while the
@@ -787,43 +751,35 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("73", 0),
         element: "HorizontalLinesBWA",
         replaces: &["HorizontalLines"],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 1),
         element: "VerticalLinesBWA",
         replaces: &["VerticalLines"],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 6),
         element: "InitialRowActivation",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("Activate")),
-            ("2", Some("NoActivate")),
-        ],
+        values: &ibcmd_format_schema::form::INITIAL_ROW_ACTIVATION_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 9),
         element: "RowActionsShowType",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("DontShow")),
-            ("2", Some("ShowOnHover")),
-        ],
+        values: &ibcmd_format_schema::form::ROW_ACTIONS_SHOW_TYPE_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 10),
         element: "UseAlternationRowColorBWA",
         replaces: &["UseAlternationRowColor"],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     // Member 11 says whether the table sets its own command bar visibility,
     // member 12 which (`2` is `auto`); unset writes nothing whatever 12 holds.
@@ -832,35 +788,28 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::ItemPair("73", 11, 12),
         element: "ShowCommandBar",
         replaces: &[],
-        values: &[
-            ("0|0", None),
-            ("0|1", None),
-            ("0|2", None),
-            ("1|0", Some("false")),
-            ("1|1", Some("true")),
-            ("1|2", Some("auto")),
-        ],
+        values: &ibcmd_format_schema::form::TABLE_SHOW_COMMAND_BAR_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 17),
         element: "RowSelectionMode",
         replaces: &[],
-        values: &[("0", Some("Cell")), ("1", Some("Row")), ("2", None)],
+        values: &ibcmd_format_schema::form::ROW_SELECTION_MODE_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 18),
         element: "AutoMaxCardHeight",
         replaces: &[],
-        values: &[("0", Some("false")), ("1", None)],
+        values: &ibcmd_format_schema::form::AUTO_MAX_CARD_HEIGHT_VALUES,
     },
     FactRule {
         tags: &["Table"],
         source: FactSource::Item("73", 23),
         element: "CellHyperlinksRepresentation",
         replaces: &[],
-        values: &[("0", None), ("3", Some("DontShow"))],
+        values: &ibcmd_format_schema::form::CELL_HYPERLINKS_REPRESENTATION_VALUES,
     },
     // Buttons: members the `34` record appends.
     FactRule {
@@ -868,11 +817,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Item("34", 5),
         element: "ButtonImportance",
         replaces: &[],
-        values: &[
-            ("0", Some("Main")),
-            ("1", None),
-            ("2", Some("Supplementary")),
-        ],
+        values: &ibcmd_format_schema::form::BUTTON_IMPORTANCE_VALUES,
     },
     // Groups: members their property bags append. `Group`, `Representation`
     // and `ShowTitle` moved here; the 8.3.27 slots cannot spell the new
@@ -882,7 +827,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Bag("38", 0),
         element: "ShowAsCard",
         replaces: &[],
-        values: &[("0", None), ("1", Some("true"))],
+        values: &ibcmd_format_schema::form::BOOL_TRUE_ONLY_VALUES,
     },
     // 8.3.27 spelled code `1` of this member `Picture`; every BSP group that
     // carries it writes `Button` under 2.21.
@@ -891,109 +836,91 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::BagMember("38", 11),
         element: "ControlRepresentation",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("Button")),
-            ("2", Some("ButtonInParentElement")),
-        ],
+        values: &ibcmd_format_schema::form::CONTROL_REPRESENTATION_2_21_VALUES,
     },
     FactRule {
         tags: &["UsualGroup"],
         source: FactSource::Bag("38", 2),
         element: "Hyperlink",
         replaces: &[],
-        values: &[("0", None), ("1", Some("true"))],
+        values: &ibcmd_format_schema::form::BOOL_TRUE_ONLY_VALUES,
     },
     FactRule {
         tags: &["UsualGroup"],
         source: FactSource::Bag("38", 6),
         element: "Representation",
         replaces: &[],
-        values: &[
-            ("0", Some("None")),
-            ("1", Some("StrongSeparation")),
-            ("2", Some("WeakSeparation")),
-            ("3", Some("NormalSeparation")),
-            ("4", None),
-        ],
+        values: &ibcmd_format_schema::form::USUAL_GROUP_REPRESENTATION_2_21_VALUES,
     },
     FactRule {
         tags: &["UsualGroup"],
         source: FactSource::Bag("38", 7),
         element: "Group",
         replaces: &[],
-        values: GROUPING,
+        values: &ibcmd_format_schema::form::GROUPING_2_21_VALUES,
     },
     FactRule {
         tags: &["UsualGroup"],
         source: FactSource::Bag("38", 9),
         element: "ScrollOnCompress",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["UsualGroup"],
         source: FactSource::Bag("38", 12),
         element: "ShowTitle",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["Page"],
         source: FactSource::Bag("22", 0),
         element: "Group",
         replaces: &[],
-        values: GROUPING,
+        values: &ibcmd_format_schema::form::GROUPING_2_21_VALUES,
     },
     FactRule {
         tags: &["Page"],
         source: FactSource::Bag("22", 1),
         element: "ScrollOnCompress",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["Page"],
         source: FactSource::Bag("22", 3),
         element: "ShowTitle",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["ColumnGroup"],
         source: FactSource::Bag("5", 2),
         element: "ShowTitleInCard",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["ColumnGroup"],
         source: FactSource::Bag("5", 3),
         element: "ShowTitle",
         replaces: &[],
-        values: TRI_STATE,
+        values: &ibcmd_format_schema::form::TRI_STATE_VALUES,
     },
     FactRule {
         tags: &["CommandBar"],
         source: FactSource::Bag("2", 0),
         element: "AppearanceMode",
         replaces: &[],
-        values: &[
-            ("0", None),
-            ("1", Some("CommandBar")),
-            ("2", Some("UsualGroup")),
-        ],
+        values: &ibcmd_format_schema::form::COMMAND_BAR_APPEARANCE_MODE_VALUES,
     },
     FactRule {
         tags: &["Popup"],
         source: FactSource::Bag("8", 0),
         element: "Importance",
         replaces: &[],
-        values: &[
-            ("0", Some("Main")),
-            ("1", None),
-            ("2", Some("Supplementary")),
-        ],
+        values: &ibcmd_format_schema::form::BUTTON_IMPORTANCE_VALUES,
     },
     // Form commands: members the `11` record appends.
     FactRule {
@@ -1001,14 +928,14 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Command(0),
         element: "ActionPurpose",
         replaces: &[],
-        values: &[("0", None), ("1", Some("Create")), ("2", Some("Finish"))],
+        values: &ibcmd_format_schema::form::ACTION_PURPOSE_VALUES,
     },
     FactRule {
         tags: &["Command"],
         source: FactSource::Command(1),
         element: "SelectedRowsUse",
         replaces: &[],
-        values: &[("0", None), ("1", Some("Use")), ("2", Some("DontUse"))],
+        values: &ibcmd_format_schema::form::SELECTED_ROWS_USE_VALUES,
     },
 ];
 
@@ -1339,8 +1266,8 @@ fn apply_rules(
         let value = rule
             .values_for(&tag)
             .iter()
-            .find(|(known, _)| *known == code)
-            .map(|(_, value)| *value)
+            .find(|entry| entry.brace == code)
+            .map(|entry| entry.xml)
             .ok_or_else(|| anyhow!("<{tag}> {}: unknown 8.5 code {code}", rule.element))?;
         for old in std::iter::once(rule.element).chain(rule.replaces.iter().copied()) {
             for child in edits.direct_children(element, old) {

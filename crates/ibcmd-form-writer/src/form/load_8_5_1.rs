@@ -24,33 +24,37 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_1c_text::is_uuid_text as is_uuid;
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 
 use super::xml_2_21_writer::{
-    CELL_HYPERLINK_REPRESENTATION, FIELD_TAGS, GROUPING, TRI_STATE, WIDTH_IN_CARD, XmlEdits,
-    child_text, element_name, simple_text,
+    CELL_HYPERLINK_REPRESENTATION, FIELD_TAGS, WIDTH_IN_CARD, XmlEdits, child_text, element_name,
+    simple_text,
 };
 use ibcmd_form_body::FormLayout;
-use ibcmd_form_body::layout_8_5_1::{Node, is_height_only_auto_font_tuple};
+use ibcmd_form_body::layout_8_5_1::{
+    Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
+};
 use ibcmd_form_schema::{
     FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema,
 };
+use ibcmd_format_schema::form as form_schema;
 use ibcmd_metadata_source::MetadataSource;
 
-const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
-const FORM_COMMAND_CLASS_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
-const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
+const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
+const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
+const FORM_CHOICE_LIST_VALUE_UUID: &str = form_schema::FORM_CHOICE_LIST_VALUE_UUID;
 /// The event a usual group handles in 8.5 (`Click`), as its record names it.
-const GROUP_CLICK_EVENT_UUID: &str = "a3da1388-983a-4d28-87f2-5096d7e3a4ef";
+const GROUP_CLICK_EVENT_UUID: &str = form_schema::GROUP_CLICK_EVENT_UUID;
 
 /// The picture member of a record that names none.
-const EMPTY_PICTURE: &str = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
+const EMPTY_PICTURE: &str = form_schema::EMPTY_PICTURE_BRACE;
 /// The colour member of a record that names none (8.3.27 spelling; the
 /// primitive pass spells it the 8.5 way).
-const UNSET_COLOR: &str = "{3,4,{0}}";
+const UNSET_COLOR: &str = form_schema::UNSET_COLOR_8_3_BRACE;
 /// The control border an HTML document field appends.
-const DEFAULT_BORDER: &str = "{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
+const DEFAULT_BORDER: &str = form_schema::DEFAULT_BORDER_8_3_BRACE;
 
 /// Whether a `Form.xml` is written in dialect 2.21 (platform 8.5).
 pub fn is_xml_2_21_form(xml: &[u8]) -> bool {
@@ -116,17 +120,29 @@ struct ItemFacts {
 
 /// The code a value table gives a 2.21 spelling (`None` = absent). A value the
 /// table does not list, or an absence several codes share, is refused.
-fn code_of(table: &[(&str, Option<&str>)], value: Option<&str>, what: &str) -> Result<String> {
+fn code_of(
+    table: &[ibcmd_format_schema::EnumEntry],
+    value: Option<&str>,
+    what: &str,
+) -> Result<String> {
     let found: Vec<&str> = table
         .iter()
-        .filter(|(_, spelled)| *spelled == value)
-        .map(|(code, _)| *code)
+        .filter(|entry| entry.xml == value)
+        .map(|entry| entry.brace)
         .collect();
     match found.as_slice() {
         [code] => Ok((*code).to_owned()),
         [] => bail!("{what}: the 2.21 value {value:?} has no 8.5 code"),
         _ => bail!("{what}: the 2.21 value {value:?} maps to several 8.5 codes"),
     }
+}
+
+fn code_of_map(
+    map: &ibcmd_format_schema::ValueMap,
+    value: Option<&str>,
+    what: &str,
+) -> Result<String> {
+    code_of(map.entries, value, what)
 }
 
 /// Reads a one-line child element's value.
@@ -389,8 +405,8 @@ fn down_convert_xml_2_21_form_as(
         let purpose = take(&mut edits, element, "ActionPurpose")?;
         tail.insert(
             0,
-            code_of(
-                &[("0", None), ("1", Some("Create")), ("2", Some("Finish"))],
+            code_of_map(
+                &form_schema::ACTION_PURPOSE_VALUES,
                 purpose.as_deref(),
                 "<Command> ActionPurpose",
             )?,
@@ -398,8 +414,8 @@ fn down_convert_xml_2_21_form_as(
         let rows = take(&mut edits, element, "SelectedRowsUse")?;
         tail.insert(
             1,
-            code_of(
-                &[("0", None), ("1", Some("Use")), ("2", Some("DontUse"))],
+            code_of_map(
+                &form_schema::SELECTED_ROWS_USE_VALUES,
                 rows.as_deref(),
                 "<Command> SelectedRowsUse",
             )?,
@@ -508,13 +524,8 @@ fn load_root(
     let mode = peek(edits, root, "WindowOpeningMode")?;
     facts.root_tail.insert(
         4,
-        code_of(
-            &[
-                ("0", Some("DontBlock")),
-                ("1", Some("LockOwner")),
-                ("2", Some("LockWholeInterface")),
-                ("3", None),
-            ],
+        code_of_map(
+            &form_schema::WINDOW_OPENING_MODE_2_21_VALUES,
             mode.as_deref(),
             "<Form> WindowOpeningMode",
         )?,
@@ -529,12 +540,8 @@ fn load_root(
     let view = take(edits, root, "WindowViewMode")?;
     facts.root_tail.insert(
         5,
-        code_of(
-            &[
-                ("0", None),
-                ("1", Some("InMainWindow")),
-                ("2", Some("InDialogWindow")),
-            ],
+        code_of_map(
+            &form_schema::WINDOW_VIEW_MODE_VALUES,
             view.as_deref(),
             "<Form> WindowViewMode",
         )?,
@@ -551,10 +558,18 @@ fn load_root(
     });
     facts.root_tail.insert(
         6,
-        code_of(TRI_STATE, bar.as_deref(), "<Form> ShowCommandBar")?,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            bar.as_deref(),
+            "<Form> ShowCommandBar",
+        )?,
     );
     let group = peek(edits, root, "Group")?;
-    let group_code = code_of(GROUPING, group.as_deref(), "<Form> Group")?;
+    let group_code = code_of_map(
+        &form_schema::GROUPING_2_21_VALUES,
+        group.as_deref(),
+        "<Form> Group",
+    )?;
     facts.root_group_horizontal = matches!(group_code.as_str(), "4" | "5");
     facts.root_tail.insert(7, group_code);
     keep_only(
@@ -573,8 +588,8 @@ fn load_root(
     }
     facts.root_tail.insert(
         FormRootChildItemsTitleLocationSchema::tail_slot(),
-        code_of(
-            FormRootChildItemsTitleLocationSchema::VALUES,
+        code_of_map(
+            &form_schema::CHILD_ITEMS_TITLE_LOCATION_VALUES,
             title_location.as_deref(),
             FormRootChildItemsTitleLocationSchema::XML_NAME,
         )?,
@@ -582,7 +597,11 @@ fn load_root(
     let title = peek(edits, root, "ShowTitle")?;
     facts.root_tail.insert(
         10,
-        code_of(TRI_STATE, title.as_deref(), "<Form> ShowTitle")?,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            title.as_deref(),
+            "<Form> ShowTitle",
+        )?,
     );
     keep_only(edits, root, "ShowTitle", &["false"])?;
     if let Some(element) = take_subtree(edits, root, "CreateButtonsGroupTitle")? {
@@ -611,12 +630,8 @@ fn load_item(
             let importance = take(edits, element, "ButtonImportance")?;
             item.tail.insert(
                 5,
-                code_of(
-                    &[
-                        ("0", Some("Main")),
-                        ("1", None),
-                        ("2", Some("Supplementary")),
-                    ],
+                code_of_map(
+                    &form_schema::BUTTON_IMPORTANCE_VALUES,
                     importance.as_deref(),
                     "ButtonImportance",
                 )?,
@@ -674,7 +689,11 @@ fn load_item(
         }
         "Page" => {
             let group = peek(edits, element, "Group")?;
-            let group_code = code_of(GROUPING, group.as_deref(), "Group")?;
+            let group_code = code_of_map(
+                &form_schema::GROUPING_2_21_VALUES,
+                group.as_deref(),
+                "Group",
+            )?;
             // Unset or AutoScreenTypeSensitive: 8.5 keeps both 8.3.27 group
             // members of the page bag at 1 (184 of 184 BSP pages).
             if matches!(group_code.as_str(), "4" | "5") {
@@ -693,33 +712,51 @@ fn load_item(
             let scroll = peek(edits, element, "ScrollOnCompress")?;
             item.bag_tail.insert(
                 1,
-                code_of(TRI_STATE, scroll.as_deref(), "ScrollOnCompress")?,
+                code_of_map(
+                    &form_schema::TRI_STATE_VALUES,
+                    scroll.as_deref(),
+                    "ScrollOnCompress",
+                )?,
             );
             keep_only(edits, element, "ScrollOnCompress", &["true"])?;
             let title = peek(edits, element, "ShowTitle")?;
-            item.bag_tail
-                .insert(3, code_of(TRI_STATE, title.as_deref(), "ShowTitle")?);
+            item.bag_tail.insert(
+                3,
+                code_of_map(
+                    &form_schema::TRI_STATE_VALUES,
+                    title.as_deref(),
+                    "ShowTitle",
+                )?,
+            );
             keep_only(edits, element, "ShowTitle", &["false"])?;
         }
         "ColumnGroup" => {
             let card = take(edits, element, "ShowTitleInCard")?;
-            item.bag_tail
-                .insert(2, code_of(TRI_STATE, card.as_deref(), "ShowTitleInCard")?);
+            item.bag_tail.insert(
+                2,
+                code_of_map(
+                    &form_schema::TRI_STATE_VALUES,
+                    card.as_deref(),
+                    "ShowTitleInCard",
+                )?,
+            );
             let title = peek(edits, element, "ShowTitle")?;
-            item.bag_tail
-                .insert(3, code_of(TRI_STATE, title.as_deref(), "ShowTitle")?);
+            item.bag_tail.insert(
+                3,
+                code_of_map(
+                    &form_schema::TRI_STATE_VALUES,
+                    title.as_deref(),
+                    "ShowTitle",
+                )?,
+            );
             keep_only(edits, element, "ShowTitle", &["false"])?;
         }
         "CommandBar" => {
             let mode = take(edits, element, "AppearanceMode")?;
             item.bag_tail.insert(
                 0,
-                code_of(
-                    &[
-                        ("0", None),
-                        ("1", Some("CommandBar")),
-                        ("2", Some("UsualGroup")),
-                    ],
+                code_of_map(
+                    &form_schema::COMMAND_BAR_APPEARANCE_MODE_VALUES,
                     mode.as_deref(),
                     "AppearanceMode",
                 )?,
@@ -729,12 +766,8 @@ fn load_item(
             let importance = take(edits, element, "Importance")?;
             item.bag_tail.insert(
                 0,
-                code_of(
-                    &[
-                        ("0", Some("Main")),
-                        ("1", None),
-                        ("2", Some("Supplementary")),
-                    ],
+                code_of_map(
+                    &form_schema::BUTTON_IMPORTANCE_VALUES,
                     importance.as_deref(),
                     "Importance",
                 )?,
@@ -764,7 +797,11 @@ fn load_field(
     let mark = take(edits, element, "MarkRequiredComplete")?;
     item.tail.insert(
         0,
-        code_of(TRI_STATE, mark.as_deref(), "MarkRequiredComplete")?,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            mark.as_deref(),
+            "MarkRequiredComplete",
+        )?,
     );
     // AutoEditMode reads together with EditMode: `true` over EnterOnInput is
     // 3; without it the member is EditMode's own code (Directly 0, unset 1,
@@ -777,12 +814,8 @@ fn load_field(
     } else {
         peek(edits, element, "EditMode")?
     };
-    let edit_code = code_of(
-        &[
-            ("0", Some("Directly")),
-            ("1", None),
-            ("2", Some("EnterOnInput")),
-        ],
+    let edit_code = code_of_map(
+        &form_schema::FIELD_EDIT_MODE_VALUES,
         edit_mode.as_deref(),
         "EditMode",
     )?;
@@ -796,8 +829,14 @@ fn load_field(
         item.record.insert(26, edit_code);
     }
     let card = take(edits, element, "ShowTitleInCard")?;
-    item.tail
-        .insert(7, code_of(TRI_STATE, card.as_deref(), "ShowTitleInCard")?);
+    item.tail.insert(
+        7,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            card.as_deref(),
+            "ShowTitleInCard",
+        )?,
+    );
     let width = take(edits, element, "WidthInCard")?;
     item.tail.insert(
         8,
@@ -810,13 +849,8 @@ fn load_field(
     let auto_width = take(edits, element, "AutoWidthInTable")?;
     item.tail.insert(
         12,
-        code_of(
-            &[
-                ("0", None),
-                ("1", Some("ByData")),
-                ("2", Some("None")),
-                ("3", Some("ByDataAndTitle")),
-            ],
+        code_of_map(
+            &form_schema::AUTO_WIDTH_IN_TABLE_VALUES,
             auto_width.as_deref(),
             "AutoWidthInTable",
         )?,
@@ -833,8 +867,8 @@ fn load_field(
     let variant = take(edits, element, "CellHyperlinkDisplayVariant")?;
     item.tail.insert(
         14,
-        code_of(
-            &[("0", None), ("1", Some("Always"))],
+        code_of_map(
+            &form_schema::CELL_HYPERLINK_DISPLAY_VARIANT_VALUES,
             variant.as_deref(),
             "CellHyperlinkDisplayVariant",
         )?,
@@ -856,17 +890,15 @@ fn load_field(
             let size = take(edits, element, "TextSize")?;
             item.bag_tail.insert(
                 3,
-                code_of(
-                    &[("0", Some("Enlarged")), ("1", None), ("2", Some("Reduced"))],
-                    size.as_deref(),
-                    "TextSize",
-                )?,
+                code_of_map(&form_schema::TEXT_SIZE_VALUES, size.as_deref(), "TextSize")?,
             );
         }
         "LabelField" => {
             let copy = take(edits, element, "UseCopy")?;
-            item.bag_tail
-                .insert(0, code_of(TRI_STATE, copy.as_deref(), "UseCopy")?);
+            item.bag_tail.insert(
+                0,
+                code_of_map(&form_schema::TRI_STATE_VALUES, copy.as_deref(), "UseCopy")?,
+            );
         }
         "CheckBoxField" => {
             // 8.5 has no `Auto` check box: an unset type is 8.3.27's `Auto`
@@ -881,8 +913,8 @@ fn load_field(
             let orientation = take(edits, element, "Orientation")?;
             item.bag_tail.insert(
                 1,
-                code_of(
-                    &[("1", None), ("2", Some("HorizontalIfPossible"))],
+                code_of_map(
+                    &form_schema::RADIO_ORIENTATION_VALUES,
                     orientation.as_deref(),
                     "Orientation",
                 )?,
@@ -890,7 +922,11 @@ fn load_field(
             let stretch = take(edits, element, "HorizontalStretch")?;
             item.bag_tail.insert(
                 2,
-                code_of(TRI_STATE, stretch.as_deref(), "HorizontalStretch")?,
+                code_of_map(
+                    &form_schema::TRI_STATE_VALUES,
+                    stretch.as_deref(),
+                    "HorizontalStretch",
+                )?,
             );
         }
         "PictureField" => {
@@ -976,8 +1012,10 @@ fn load_table(
         ),
     ] {
         let value = take(edits, element, bwa)?;
-        item.tail
-            .insert(index, code_of(TRI_STATE, value.as_deref(), bwa)?);
+        item.tail.insert(
+            index,
+            code_of_map(&form_schema::TRI_STATE_VALUES, value.as_deref(), bwa)?,
+        );
         if let Some(stale) = take(edits, element, old)? {
             bail!("<Table> writes the 8.3.27 <{old}>{stale} under 2.21");
         }
@@ -1005,8 +1043,8 @@ fn load_table(
     }
     item.tail.insert(
         FormTableHierarchyPanelLocationSchema::tail_slot(),
-        code_of(
-            FormTableHierarchyPanelLocationSchema::VALUES,
+        code_of_map(
+            &form_schema::HIERARCHY_PANEL_LOCATION_VALUES,
             hierarchy.as_deref(),
             FormTableHierarchyPanelLocationSchema::XML_NAME,
         )?,
@@ -1014,12 +1052,8 @@ fn load_table(
     let activation = take(edits, element, "InitialRowActivation")?;
     item.tail.insert(
         6,
-        code_of(
-            &[
-                ("0", None),
-                ("1", Some("Activate")),
-                ("2", Some("NoActivate")),
-            ],
+        code_of_map(
+            &form_schema::INITIAL_ROW_ACTIVATION_VALUES,
             activation.as_deref(),
             "InitialRowActivation",
         )?,
@@ -1027,12 +1061,8 @@ fn load_table(
     let actions = take(edits, element, "RowActionsShowType")?;
     item.tail.insert(
         9,
-        code_of(
-            &[
-                ("0", None),
-                ("1", Some("DontShow")),
-                ("2", Some("ShowOnHover")),
-            ],
+        code_of_map(
+            &form_schema::ROW_ACTIONS_SHOW_TYPE_VALUES,
             actions.as_deref(),
             "RowActionsShowType",
         )?,
@@ -1073,8 +1103,8 @@ fn load_table(
     }
     item.tail.insert(
         FormTableMarkRequiredCompleteSchema::tail_slot(),
-        code_of(
-            FormTableMarkRequiredCompleteSchema::VALUES,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
             mark_required.as_deref(),
             FormTableMarkRequiredCompleteSchema::XML_NAME,
         )?,
@@ -1082,8 +1112,8 @@ fn load_table(
     let selection = peek(edits, element, "RowSelectionMode")?;
     item.tail.insert(
         17,
-        code_of(
-            &[("0", Some("Cell")), ("1", Some("Row")), ("2", None)],
+        code_of_map(
+            &form_schema::ROW_SELECTION_MODE_VALUES,
             selection.as_deref(),
             "RowSelectionMode",
         )?,
@@ -1092,8 +1122,8 @@ fn load_table(
     let card = take(edits, element, "AutoMaxCardHeight")?;
     item.tail.insert(
         18,
-        code_of(
-            &[("0", Some("false")), ("1", None)],
+        code_of_map(
+            &form_schema::AUTO_MAX_CARD_HEIGHT_VALUES,
             card.as_deref(),
             "AutoMaxCardHeight",
         )?,
@@ -1101,8 +1131,8 @@ fn load_table(
     let links = take(edits, element, "CellHyperlinksRepresentation")?;
     item.tail.insert(
         23,
-        code_of(
-            &[("0", None), ("3", Some("DontShow"))],
+        code_of_map(
+            &form_schema::CELL_HYPERLINKS_REPRESENTATION_VALUES,
             links.as_deref(),
             "CellHyperlinksRepresentation",
         )?,
@@ -1119,8 +1149,8 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     let card = take(edits, element, "ShowAsCard")?;
     item.bag_tail.insert(
         0,
-        code_of(
-            &[("0", None), ("1", Some("true"))],
+        code_of_map(
+            &form_schema::BOOL_TRUE_ONLY_VALUES,
             card.as_deref(),
             "ShowAsCard",
         )?,
@@ -1128,8 +1158,8 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     let link = take(edits, element, "Hyperlink")?;
     item.bag_tail.insert(
         2,
-        code_of(
-            &[("0", None), ("1", Some("true"))],
+        code_of_map(
+            &form_schema::BOOL_TRUE_ONLY_VALUES,
             link.as_deref(),
             "Hyperlink",
         )?,
@@ -1167,14 +1197,8 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     let representation = peek(edits, element, "Representation")?;
     item.bag_tail.insert(
         6,
-        code_of(
-            &[
-                ("0", Some("None")),
-                ("1", Some("StrongSeparation")),
-                ("2", Some("WeakSeparation")),
-                ("3", Some("NormalSeparation")),
-                ("4", None),
-            ],
+        code_of_map(
+            &form_schema::USUAL_GROUP_REPRESENTATION_2_21_VALUES,
             representation.as_deref(),
             "Representation",
         )?,
@@ -1187,7 +1211,11 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     )?;
     // A usual group's 8.3.27 default is HorizontalIfPossible.
     let group = peek(edits, element, "Group")?;
-    let group_code = code_of(GROUPING, group.as_deref(), "Group")?;
+    let group_code = code_of_map(
+        &form_schema::GROUPING_2_21_VALUES,
+        group.as_deref(),
+        "Group",
+    )?;
     // Unset or AutoScreenTypeSensitive: 8.5 keeps the 8.3.27 group member of
     // the bag at 1 (858 of 858 BSP usual groups).
     if matches!(group_code.as_str(), "4" | "5") {
@@ -1212,11 +1240,21 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     );
     item.bag_tail.insert(
         9,
-        code_of(TRI_STATE, scroll.as_deref(), "ScrollOnCompress")?,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            scroll.as_deref(),
+            "ScrollOnCompress",
+        )?,
     );
     let title = peek(edits, element, "ShowTitle")?;
-    item.bag_tail
-        .insert(12, code_of(TRI_STATE, title.as_deref(), "ShowTitle")?);
+    item.bag_tail.insert(
+        12,
+        code_of_map(
+            &form_schema::TRI_STATE_VALUES,
+            title.as_deref(),
+            "ShowTitle",
+        )?,
+    );
     keep_only(edits, element, "ShowTitle", &["false"])?;
     // 8.3.27 spelled the button representation `Picture`.
     match peek(edits, element, "ControlRepresentation")?.as_deref() {
@@ -1262,85 +1300,7 @@ fn load_choice_value_pictures(
 }
 
 // ---------------------------------------------------------------------------
-// The body side.
-
-/// Parses a brace tuple keeping every leaf as written, save the whitespace
-/// around it -- except a base64 leaf, which keeps its own trailing line breaks.
-fn parse_raw(text: &str) -> Result<Node> {
-    let start = text
-        .find('{')
-        .ok_or_else(|| anyhow!("form body has no opening brace"))?;
-    let (node, end) = parse_raw_list(text, start)?;
-    if !text[end..].trim().is_empty() {
-        bail!("form body has text after its closing brace");
-    }
-    Ok(node)
-}
-
-fn raw_leaf(text: &str) -> String {
-    let text = text.trim_start();
-    if text.starts_with("#base64:") {
-        text.to_owned()
-    } else {
-        text.trim_end().to_owned()
-    }
-}
-
-fn parse_raw_list(text: &str, start: usize) -> Result<(Node, usize)> {
-    let bytes = text.as_bytes();
-    let mut items = Vec::new();
-    let mut index = start + 1;
-    let mut leaf_start = index;
-    let mut pending_leaf = true;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index += 1;
-                loop {
-                    match bytes.get(index) {
-                        Some(b'"') if bytes.get(index + 1) == Some(&b'"') => index += 2,
-                        Some(b'"') => {
-                            index += 1;
-                            break;
-                        }
-                        Some(_) => index += 1,
-                        None => bail!("form body has an unterminated string"),
-                    }
-                }
-            }
-            b'{' => {
-                let (node, end) = parse_raw_list(text, index)?;
-                items.push(node);
-                pending_leaf = false;
-                index = end;
-                leaf_start = index;
-            }
-            b',' => {
-                if pending_leaf {
-                    items.push(Node::Leaf(raw_leaf(&text[leaf_start..index])));
-                } else if !text[leaf_start..index].trim().is_empty() {
-                    bail!("form body has text between a tuple and its separator");
-                }
-                index += 1;
-                leaf_start = index;
-                pending_leaf = true;
-            }
-            b'}' => {
-                if pending_leaf {
-                    let leaf = raw_leaf(&text[leaf_start..index]);
-                    if !leaf.is_empty() || !items.is_empty() {
-                        items.push(Node::Leaf(leaf));
-                    }
-                } else if !text[leaf_start..index].trim().is_empty() {
-                    bail!("form body has text between a tuple and its closing brace");
-                }
-                return Ok((Node::List(items), index + 1));
-            }
-            _ => index += 1,
-        }
-    }
-    bail!("form body has an unterminated tuple")
-}
+// The body side (reuses `ibcmd_form_body::layout_8_5_1::parse_raw_node`).
 
 /// Lays a tuple out as the platform writes a form body: a line break before
 /// every nested tuple, and before the closing brace of a tuple whose last
@@ -1407,15 +1367,6 @@ fn leaf(node: &Node) -> Option<&str> {
 fn is_int(text: &str) -> bool {
     let digits = text.strip_prefix('-').unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn is_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 /// `{3,<space>,{<payload>}}`, an 8.3.27 colour.
@@ -1604,41 +1555,6 @@ pub fn up_convert_chart_records_8_5_1(text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The end of the brace tuple that opens at `start`, if it closes within
-/// `limit` bytes.
-fn tuple_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = start;
-    let end = bytes.len().min(start.saturating_add(limit));
-    while index < end {
-        match bytes[index] {
-            b'"' => {
-                index += 1;
-                while index < end {
-                    if bytes[index] == b'"' {
-                        if bytes.get(index + 1) == Some(&b'"') {
-                            index += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    index += 1;
-                }
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(index + 1);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
 fn node_of(text: &str) -> Result<Node> {
     let mut node = if text.trim_start().starts_with('{') {
         parse_raw(text)?
@@ -1692,67 +1608,14 @@ fn generated_search_panel(table: &str, table_id: &str, kind: u8) -> String {
     )
 }
 
-/// The inverse of `layout_8_5_1::bag_revision`: (8.3.27 owner revision, item
-/// kind, 8.3.27 bag revision, 8.3.27 bag length) -> (8.5 bag revision, the
-/// defaults of the members 8.5 appends).
+/// The inverse of `layout_8_5_1::bag_revision`, delegated to `ibcmd_format_schema::form`.
 fn up_bag(
     owner: &str,
     kind: &str,
     revision: &str,
     len: usize,
-) -> Option<(&'static str, Vec<&'static str>)> {
-    Some(match (owner, kind, revision, len) {
-        ("22", "0", "1", 3) => ("2", vec!["0"]),
-        ("22", "1", "7", 9) => ("8", vec!["1"]),
-        ("22", "2", "2", 12) => ("5", vec!["1", "2", "2", "2"]),
-        ("22", "3", "4", 6) => ("4", vec![]),
-        ("22", "4", "18", 20) => ("22", vec!["4", "2", "0", "2"]),
-        ("22", "5", "29", 29) => (
-            "38",
-            vec![
-                "0",
-                "0",
-                "0",
-                EMPTY_PICTURE,
-                "{0,1,0}",
-                "0",
-                "4",
-                "4",
-                "0",
-                "2",
-                "0",
-                "0",
-                "2",
-            ],
-        ),
-        ("22", "6", "2", 4) => ("2", vec![]),
-        ("22", "8", "1", 2) => ("1", vec![]),
-        ("22", "9", "0", 3) => ("1", vec!["0"]),
-        ("37", "1", "11", 20) => ("12", vec!["2"]),
-        ("37", "2", "36", 66) => ("38", vec!["{1,0}", EMPTY_PICTURE, "{1,0}", "1", "0"]),
-        ("37", "3", "11", 13) => ("13", vec!["0", "2"]),
-        ("37", "4", "10", 24) => ("12", vec!["0", UNSET_COLOR]),
-        ("37", "5", "8", 12) => ("11", vec!["0", "1", "2"]),
-        ("37", "6", "13", 32) => ("15", vec!["0", "0"]),
-        ("37", "7", "5", 16) => ("5", vec![]),
-        ("37", "8", "6", 24) => ("6", vec![]),
-        ("37", "9", "4", 16) => ("4", vec![]),
-        ("37", "10", "2", 18) => ("2", vec![]),
-        ("37", "11", "1", 11) => ("1", vec![]),
-        ("37", "14", "3", 14) => ("3", vec![]),
-        ("37", "15", "3", 13) => ("4", vec![DEFAULT_BORDER]),
-        ("37", "17", "1", 16) => ("1", vec![]),
-        ("37", "18", "2", 14) => ("2", vec![]),
-        // A planner field: the same bag in both layouts (see `layout_8_5_1::bag_revision`).
-        ("37", "19", "1", 11) => ("1", vec![]),
-        // Unmeasured under 8.5 (see `layout_8_5_1::bag_revision`): kept as is.
-        ("37", "12", "3", 16) => ("3", vec![]),
-        ("37", "16", "2", 13) => ("2", vec![]),
-        ("37", "20", "1", 14) => ("1", vec![]),
-        ("12", "0", "5", 9) => ("5", vec![]),
-        ("12", "1", "4", 13) => ("6", vec!["0", UNSET_COLOR]),
-        _ => return None,
-    })
+) -> Option<(&'static str, &'static [&'static str])> {
+    form_schema::up_bag_revision(owner, kind, revision, len)
 }
 
 struct UpConversion<'f> {
@@ -2053,12 +1916,7 @@ impl UpConversion<'_> {
             }
         }
         // The property bag, for the records that carry one.
-        let bag_slot = match revision.as_str() {
-            "22" => Some(20),
-            "37" => Some(39),
-            "12" => Some(18),
-            _ => None,
-        };
+        let bag_slot = form_schema::bag_base_slot(&revision);
         if let Some(base) = bag_slot {
             let kind = members
                 .get(5 + prefix)
@@ -2285,44 +2143,6 @@ fn command_identity(members: &[Node]) -> Option<String> {
         },
         Node::Leaf(_) => None,
     }
-}
-
-/// A 2.21 `Form.xml` through the 8.3.27 native writer, stored as 8.5 stores
-/// it.
-pub fn compile_native_form_body_8_5_1(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_xml_2_21_form_body_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        FormLayout::V8_5_1,
-        Default::default(),
-    )
-}
-
-/// A 2.21 Form.xml stored in the 8.3.27 layout: its 8.3.27 reading through
-/// the 8.3.27 writer, without the 8.5 up-conversion -- what a configuration
-/// kept in an 8.3 compatibility mode stores under 8.5 (every form of the
-/// ERP УХ 8.5 clone).
-pub fn compile_xml_2_21_form_body_in_layout_8_3(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_xml_2_21_form_body_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        FormLayout::V8_3,
-        Default::default(),
-    )
 }
 
 pub(crate) fn compile_xml_2_21_form_body_with_defaults(
