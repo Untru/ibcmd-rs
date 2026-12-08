@@ -13,6 +13,7 @@ use ibcmd_schema::common_attribute::{
     SessionParameterLayout,
 };
 use ibcmd_schema::defined_type::DefinedTypeLayout;
+use ibcmd_schema::extension_schema::ScheduledJobDescriptorLayout as JobDescriptor;
 use ibcmd_schema::metadata_child_storage_facts::FILTER_CRITERION_FORM_COLLECTION;
 
 use crate::metadata_model::brace::Brace;
@@ -563,12 +564,35 @@ fn event_subscription(payload: &Brace, context: &ExportContext) -> Result<Elemen
     ))
 }
 
-/// `{2,<md base>,"<Key>","<Description>",<Use>,<Predefined>,<module>,
-/// "<method>",<RestartCountOnFailure>,<RestartIntervalOnFailure>}`
+fn scheduled_job_text(fields: &[Brace]) -> Result<(String, String)> {
+    Ok((
+        xml_text(string(item(fields, JobDescriptor::DESCRIPTION)?)?),
+        xml_text(string(item(fields, JobDescriptor::KEY)?)?),
+    ))
+}
+
+/// Initial job creation removes one CR before each LF in the stored descriptor,
+/// retaining additional CRs. Use the same projection as metadata export.
+pub fn scheduled_job_runtime_text(row: &Brace) -> Result<(String, String)> {
+    let root = list(row)?;
+    if number(item(root, JobDescriptor::ROW_TAG)?)? != 1 {
+        bail!("not a scheduled job descriptor row");
+    }
+    let fields = record(
+        item(root, JobDescriptor::ROW_PAYLOAD)?,
+        JobDescriptor::RECORD_TAG,
+        ibcmd_schema::metadata_kind::SCHEDULED_JOB_KIND,
+    )?;
+    scheduled_job_text(fields)
+}
+
+/// {2,<md base>, "<Key>", "<Description>", <Use>, <Predefined>, <module>,
+/// "<method>", <RestartCountOnFailure>, <RestartIntervalOnFailure>}
 fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
-    let fields = record(payload, "2", "ScheduledJob")?;
+    let fields = record(payload, JobDescriptor::RECORD_TAG, "ScheduledJob")?;
     let head = header(item(fields, 1)?)?;
     let [name, synonym, comment] = header_elements(&head)?;
+    let (description, key) = scheduled_job_text(fields)?;
     Ok(object(
         "ScheduledJob",
         &head.uuid,
@@ -580,8 +604,8 @@ fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
                 "MethodName",
                 handler_text(item(fields, 6)?, item(fields, 7)?, &context.names)?,
             ))
-            .child(leaf("Description", xml_text(string(item(fields, 3)?)?)))
-            .child(leaf("Key", xml_text(string(item(fields, 2)?)?)))
+            .child(leaf("Description", description))
+            .child(leaf("Key", key))
             .child(leaf("Use", bool_text(item(fields, 4)?)?))
             .child(leaf("Predefined", bool_text(item(fields, 5)?)?))
             .child(leaf("RestartCountOnFailure", atom(item(fields, 8)?)?))

@@ -542,7 +542,14 @@ pub(super) fn verify(
             .then(|| subsystems::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
         let scheduled_job = (candidate.kind == super::scheduled_jobs::KIND)
-            .then(|| super::scheduled_jobs::decode(&candidate.xml, &candidate.header))
+            .then(|| {
+                super::scheduled_jobs::decode(
+                    &candidate.tree,
+                    &candidate.xml,
+                    &candidate.header,
+                    &compiler,
+                )
+            })
             .transpose()?;
         let header = candidate.header;
         ensure!(

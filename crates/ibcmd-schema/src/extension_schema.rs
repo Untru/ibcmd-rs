@@ -60,6 +60,17 @@ impl ExtensionCatalogRegistrationLayout {
 }
 
 /// The scheduled-job service record and the table definition it names.
+/// Stored base ScheduledJob descriptor fields used to instantiate runtime rows.
+pub struct ScheduledJobDescriptorLayout;
+
+impl ScheduledJobDescriptorLayout {
+    pub const ROW_TAG: usize = 0;
+    pub const ROW_PAYLOAD: usize = 1;
+    pub const RECORD_TAG: &str = "2";
+    pub const KEY: usize = 2;
+    pub const DESCRIPTION: usize = 3;
+}
+
 pub struct ExtensionScheduledJobsLayout;
 
 impl ExtensionScheduledJobsLayout {

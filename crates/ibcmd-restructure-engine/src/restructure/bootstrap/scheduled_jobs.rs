@@ -1,7 +1,10 @@
 //! Base-configuration ScheduledJob tables and predefined instance records.
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_metadata_model::metadata_model::{common::Header, xml::MetadataXml};
+use ibcmd_metadata_model::metadata_model::{
+    DescriptorContext, brace::Brace, common::Header, simple::export::scheduled_job_runtime_text,
+    xml::MetadataXml,
+};
 use ibcmd_module_blob::v8_container::{V8Element, build_v8_container, make_v8_element_header};
 use ibcmd_restructure::{
     initial::{InitialTableRows, InitialValue, reference_storage_bytes},
@@ -29,7 +32,12 @@ pub(super) struct Job {
 
 /// The caller has independently proved exact reconstruction of the entire
 /// descriptor in the closed compiler context, including its method owner.
-pub(super) fn decode(xml: &[u8], header: &Header) -> Result<Job> {
+pub(super) fn decode(
+    row: &Brace,
+    xml: &[u8],
+    header: &Header,
+    compiler: &DescriptorContext,
+) -> Result<Job> {
     let doc = MetadataXml::parse(xml)?;
     let props = doc
         .object()?
@@ -40,8 +48,7 @@ pub(super) fn decode(xml: &[u8], header: &Header) -> Result<Job> {
             .child_text(name)
             .with_context(|| format!("missing scheduled job {name}"))
     };
-    let description = text("Description")?.to_owned();
-    let key = text("Key")?.to_owned();
+    let (description, key) = scheduled_job_runtime_text(row)?;
     ensure!(
         [&description, &key]
             .iter()
@@ -54,9 +61,18 @@ pub(super) fn decode(xml: &[u8], header: &Header) -> Result<Job> {
         restart_count <= 999_999_999 && restart_period <= 999_999_999,
         "scheduled job retry values exceed native width"
     );
+    let (owner, method) = text("MethodName")?
+        .rsplit_once('.')
+        .context("scheduled job has no declared method owner")?;
     ensure!(
-        !text("MethodName")?.is_empty(),
-        "scheduled job has no declared method"
+        !method.is_empty()
+            && !method
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+            && compiler.index.objects.get(owner).is_some_and(|entry| {
+                entry.kind == ibcmd_restructure::service_cache::COMMON_MODULE_KIND
+            }),
+        "scheduled job method must name a handler in a declared common module"
     );
     Ok(Job {
         uuid: header.uuid.clone(),
