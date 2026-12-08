@@ -17,9 +17,14 @@ const CORE_NS: &str = "http://g5.1c.ru/v8/dt/mcore";
 const ROOT_TITLE: &str = "Title";
 
 type Localized = BTreeMap<String, String>;
-type Authority = BTreeMap<String, Localized>;
+type Authority = BTreeMap<String, InheritedProperty>;
 type CaptionEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, Option<&'a str>)>>;
 type PlannedCaptions<'a> = BTreeMap<&'a str, CaptionEdits<'a>>;
+
+struct InheritedProperty {
+    values: Localized,
+    update_saved: bool,
+}
 
 pub(super) fn apply(
     active: &SourceTree,
@@ -36,22 +41,30 @@ pub(super) fn apply(
         // Both counterparts must be evaluated with the original Language Tool
         // plans, before any inventory row acquires the owning form's value.
         let captions = planned_captions(&inventory.entries);
-        for entry in inventory.entries.iter().filter(|entry| eligible(entry)) {
-            let path = &entry.location.source_path;
-            plans
-                .entry(path.clone())
-                .or_insert_with(|| form_authority(active, main, path, &source_language, &captions));
+        for (directory, _) in inventory
+            .entries
+            .iter()
+            .filter(|entry| eligible(entry))
+            .filter_map(|entry| form_location(&entry.location.source_path))
+        {
+            plans.entry(directory.to_owned()).or_insert_with(|| {
+                form_authority(active, main, directory, &source_language, &captions)
+            });
         }
     }
     for entry in inventory.entries.iter_mut().filter(|entry| eligible(entry)) {
         let (Some(key), Some(language)) = (&entry.location.key, &entry.target_language) else {
             continue;
         };
+        let Some((directory, saved)) = form_location(&entry.location.source_path) else {
+            continue;
+        };
         let Some(value) = plans
-            .get(&entry.location.source_path)
+            .get(directory)
             .and_then(Option::as_ref)
             .and_then(|plan| plan.get(key))
-            .and_then(|variants| variants.get(language))
+            .filter(|property| !saved || property.update_saved)
+            .and_then(|property| property.values.get(language))
             .filter(|value| !value.trim().is_empty())
         else {
             continue;
@@ -67,21 +80,26 @@ pub(super) fn apply(
     }
 }
 
-fn guarded_caption(key: &str) -> bool {
-    key == ROOT_TITLE
-        || (key.starts_with("Item.")
-            && key
-                .rsplit_once('.')
-                .is_some_and(|(_, property)| matches!(property, "Title" | "ToolTip")))
+fn form_location(source: &str) -> Option<(&str, bool)> {
+    let directory = source.strip_suffix("/Form.form")?;
+    Some(
+        directory
+            .strip_suffix("/BaseForm")
+            .map_or((directory, false), |active| (active, true)),
+    )
+}
+
+fn requires_matching_caption_plans(key: &str) -> bool {
+    key == ROOT_TITLE || (key.starts_with("Item.") && key.ends_with(".Title"))
 }
 
 fn eligible(entry: &PreviewEntry) -> bool {
     entry.location.key.as_deref().is_some_and(|key| {
         key.contains(".ChoiceList.")
-            || guarded_caption(key)
+            || requires_matching_caption_plans(key)
             || key.strip_prefix("Item.").is_some_and(|key| {
                 key.rsplit_once('.').is_some_and(|(_, property)| {
-                    matches!(property, "Format" | "InputHint" | "EditFormat")
+                    matches!(property, "ToolTip" | "Format" | "InputHint" | "EditFormat")
                 })
             })
     }) && matches!(
@@ -103,7 +121,7 @@ fn planned_captions(entries: &[PreviewEntry]) -> PlannedCaptions<'_> {
         ) else {
             continue;
         };
-        if !guarded_caption(key) {
+        if !requires_matching_caption_plans(key) {
             continue;
         }
         let value = match entry.status {
@@ -124,11 +142,10 @@ fn planned_captions(entries: &[PreviewEntry]) -> PlannedCaptions<'_> {
 fn form_authority(
     extension: &SourceTree,
     main: &SourceTree,
-    active_path: &str,
+    directory: &str,
     source_language: &str,
     captions: &PlannedCaptions<'_>,
 ) -> Option<Authority> {
-    let directory = active_path.strip_suffix("/Form.form")?;
     let parts: Vec<_> = directory.split('/').collect();
     let (descriptor, name, nested) = match parts.as_slice() {
         ["src", "CommonForms", name] => (format!("{directory}/{name}.mdo"), *name, false),
@@ -154,16 +171,17 @@ fn form_authority(
         return None;
     }
 
-    let active = read(extension, active_path)?;
+    let active_path = format!("{directory}/Form.form");
+    let active = read(extension, &active_path)?;
     let saved_path = format!("{directory}/BaseForm/Form.form");
     let saved = read(extension, &saved_path)?;
-    let translated_main = read(main, active_path)?;
+    let translated_main = read(main, &active_path)?;
     property_authority(
         active.root(),
         saved.root(),
         translated_main.root(),
         source_language,
-        captions.get(active_path),
+        captions.get(active_path.as_str()),
         captions.get(saved_path.as_str()),
     )
 }
@@ -265,15 +283,26 @@ fn property_authority(
     for (key, active) in active.simple {
         if let (Some(saved), Some(main)) = (saved.simple.get(&key), main.simple.get(&key))
             && active.path == saved.path
-            && active.path == main.path
             && active.values == saved.values
             && active.formatted == saved.formatted
             && active.formatted == main.formatted
             && same_source(&active.values, &main.values, source_language)
-            && (!guarded_caption(&key)
+            // FormObjectCounterpartComparer ignores TooltipContainer.toolTip
+            // when detecting changes. Raw authored overrides still belong to the extension.
+            && (!requires_matching_caption_plans(&key)
                 || same_planned_caption(&active.values, active_edits, saved_edits, &key))
         {
-            authority.insert(key, main.values.clone());
+            let update_saved = key.ends_with(".EditFormat")
+                && input_field_in_added_main_groups(&active.path, &main.path);
+            if active.path == main.path || update_saved {
+                authority.insert(
+                    key,
+                    InheritedProperty {
+                        values: main.values.clone(),
+                        update_saved,
+                    },
+                );
+            }
         }
     }
     for (name, active) in active.choices {
@@ -298,11 +327,52 @@ fn property_authority(
         }
         for ((active, _), main) in choices {
             if let Some(key) = &active.key {
-                authority.insert(key.clone(), main.captions.clone());
+                authority.insert(
+                    key.clone(),
+                    InheritedProperty {
+                        values: main.captions.clone(),
+                        update_saved: false,
+                    },
+                );
             }
         }
     }
     Some(authority)
+}
+
+/// EDT matches a form item by model class and name across the whole form.
+/// For a moved edit format also retain the exact identity and parent chain,
+/// allowing a contiguous run of new usual groups in the main form.
+fn input_field_in_added_main_groups(active: &[ItemIdentity], main: &[ItemIdentity]) -> bool {
+    let Some(added) = main
+        .len()
+        .checked_sub(active.len())
+        .filter(|count| *count > 0)
+    else {
+        return false;
+    };
+    if !active.last().is_some_and(|field| {
+        field.model_class == "FormField" && field.kind.as_deref() == Some("InputField")
+    }) {
+        return false;
+    }
+    let Some(start) = active
+        .iter()
+        .zip(main)
+        .position(|(active, main)| active != main)
+    else {
+        return false;
+    };
+    let groups = &main[start..start + added];
+    active[start..] == main[start + added..]
+        && groups.iter().enumerate().all(|(index, group)| {
+            group.model_class == "FormGroup"
+                && group.kind.as_deref() == Some("UsualGroup")
+                && active
+                    .iter()
+                    .chain(&groups[..index])
+                    .all(|known| known.id != group.id && known.name != group.name)
+        })
 }
 
 fn same_planned_caption(
@@ -388,6 +458,22 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
             (child.name().raw() == "items" && scope.matches(child, None))
                 .then(|| (child, scope.with_element(child), path.clone()))
         }));
+        if item.name().raw() == "items" || std::ptr::eq(item, root) {
+            for tag in ["autoCommandBar", "contextMenu"] {
+                if let Some(container) = one_child(item, tag)
+                    && scope.matches(container, None)
+                    && let Some(path) = &path
+                    && let Some(identity) = menu_identity(container, path.is_empty())
+                {
+                    let mut menu_path = path.clone();
+                    menu_path.push(identity);
+                    items.push((container, scope.with_element(container), Some(menu_path)));
+                }
+            }
+        }
+        if item.name().raw() != "items" {
+            continue;
+        }
         let Some(Some(name)) = text(item, "name") else {
             continue;
         };
@@ -507,14 +593,58 @@ fn tooltip_identity(item: &XmlElement) -> Option<ItemIdentity> {
 }
 
 fn item_identity(item: &XmlElement, scope: &NamespaceScope<'_>) -> Option<ItemIdentity> {
-    let model_class = ["FormField", "FormGroup", "Table", "Decoration", "Button"]
-        .into_iter()
-        .find(|class| scope.has_type(item, FORM_NS, class))?;
+    let model_class = [
+        "FormField",
+        "FormGroup",
+        "Table",
+        "Decoration",
+        "Button",
+        "Addition",
+    ]
+    .into_iter()
+    .find(|class| scope.has_type(item, FORM_NS, class))?;
+    if model_class == "Addition" {
+        let extension = one_child(item, "extInfo")?;
+        if !scope.matches(extension, None)
+            || !scope.with_element(extension).has_type(
+                extension,
+                FORM_NS,
+                "SearchStringAdditionExtInfo",
+            )
+        {
+            return None;
+        }
+    }
     Some(ItemIdentity {
         model_class,
         kind: text(item, "type")?,
         id: text(item, "id")??.parse().ok().filter(|id| *id > 0)?,
         name: text(item, "name")??,
+    })
+}
+
+fn menu_identity(container: &XmlElement, root: bool) -> Option<ItemIdentity> {
+    if !container.attributes().is_empty() {
+        return None;
+    }
+    let model_class = match container.name().raw() {
+        "autoCommandBar" => "AutoCommandBar",
+        "contextMenu" if !root => "ContextMenu",
+        _ => return None,
+    };
+    let name = text(container, "name")??;
+    let raw_id = text(container, "id")??;
+    let id = if root && raw_id == "-1" {
+        // The root auto command bar has the native implicit ID -1.
+        0
+    } else {
+        raw_id.parse().ok().filter(|id| *id > 0)?
+    };
+    Some(ItemIdentity {
+        model_class,
+        kind: text(container, "type")?,
+        id,
+        name,
     })
 }
 
@@ -844,6 +974,45 @@ mod tests {
     }
 
     #[test]
+    fn direct_tooltips_inherit_across_dictionary_differences_but_respect_raw_edits() {
+        let raw = caption_form("", "", "");
+        let authored = caption_form(
+            "",
+            "<toolTip><key>ro</key><value>Authored tooltip</value></toolTip>",
+            "",
+        );
+        let main = main_caption_form();
+        let sources = BTreeMap::from([
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
+                b"Item.Amount.ToolTip=Extension tooltip\nItem.Amount.Title=Extension title\nItem.AmountHelp.Title=Extension help title\n".to_vec(),
+            ),
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form_ro.lstr".into(),
+                b"Item.Amount.ToolTip=Saved tooltip\nItem.Amount.Title=Saved title\nItem.AmountHelp.Title=Saved help title\n".to_vec(),
+            ),
+        ]);
+        for (active, expected_tooltip) in [(&raw, "Main tooltip"), (&authored, "Extension tooltip")]
+        {
+            let translated = translate_with(active, &raw, &main, MAIN, &["ro"], &sources);
+            let active = read(&translated, PATH).unwrap();
+            let props = form_properties(active.root()).unwrap();
+            assert_eq!(
+                props.simple["Item.Amount.ToolTip"].values["ro"],
+                expected_tooltip
+            );
+            assert_eq!(
+                props.simple["Item.Amount.Title"].values["ro"],
+                "Extension title"
+            );
+            assert_eq!(
+                props.simple["Item.AmountHelp.Title"].values["ro"],
+                "Extension help title"
+            );
+        }
+    }
+
+    #[test]
     fn root_title_requires_unchanged_raw_captions_and_matching_dictionary_plans() {
         let form = |extra: &str| {
             format!(
@@ -879,6 +1048,79 @@ mod tests {
                 form_properties(saved.root()).unwrap().simple[ROOT_TITLE].values["ro"],
                 saved_dictionary
             );
+        }
+    }
+
+    #[test]
+    fn inherits_captions_inside_exact_edt_command_bars_and_context_menus() {
+        let form = |caption: &str| {
+            format!(
+                r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                  <autoCommandBar><name>FormCommandBar</name><id>-1</id>
+                    <items xsi:type="form:Button"><name>NewOrder</name><id>21</id>
+                      <title><key>en</key><value>New</value></title>{caption}
+                    </items>
+                    <items xsi:type="form:Addition"><name>Search</name><id>23</id>
+                      <title><key>en</key><value>Search</value></title>{caption}
+                      <extInfo xsi:type="form:SearchStringAdditionExtInfo"/>
+                    </items>
+                  </autoCommandBar>
+                  <items xsi:type="form:Table"><name>Lines</name><id>30</id>
+                    <contextMenu><name>LinesMenu</name><id>31</id>
+                      <items xsi:type="form:Button"><name>NewLine</name><id>33</id>
+                        <title><key>en</key><value>New line</value></title>{caption}
+                      </items>
+                    </contextMenu>
+                  </items>
+                </form:Form>"#,
+            )
+        };
+        let raw = form("");
+        let main = form("<title><key>ro</key><value>Main caption</value></title>");
+        let dictionary = concat!(
+            "Item.NewOrder.Title=Extension caption\n",
+            "Item.Search.Title=Extension caption\n",
+            "Item.NewLine.Title=Extension caption\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let sources = BTreeMap::from([
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
+                dictionary.clone(),
+            ),
+            (
+                "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form_ro.lstr".into(),
+                dictionary,
+            ),
+        ]);
+        let changed_main = main.replace("<id>31</id>", "<id>32</id>").replace(
+            "SearchStringAdditionExtInfo",
+            "SearchControlAdditionExtInfo",
+        );
+        let authored = form("<title><key>ro</key><value>Authored caption</value></title>");
+        for (active, main, expected) in [
+            (&raw, &main, ["Main caption"; 3]),
+            (
+                &raw,
+                &changed_main,
+                ["Main caption", "Extension caption", "Extension caption"],
+            ),
+            (&authored, &main, ["Extension caption"; 3]),
+        ] {
+            let translated = translate_with(active, &raw, main, MAIN, &["ro"], &sources);
+            let active = read(&translated, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            for (key, caption) in [
+                "Item.NewOrder.Title",
+                "Item.NewLine.Title",
+                "Item.Search.Title",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(properties.simple[key].values["ro"], caption, "{key}");
+            }
         }
     }
 
@@ -998,6 +1240,87 @@ mod tests {
         let props = form_properties(doc.root()).unwrap();
         for (key, _, extension) in CHECKS {
             assert_eq!(props.simple[key].values["ro"], extension);
+        }
+    }
+
+    #[test]
+    fn inherits_edit_format_in_both_layouts_through_groups_added_to_main() {
+        fn group(name: &str, id: u32, kind: &str, contents: &str) -> String {
+            format!(
+                r#"<items xsi:type="form:FormGroup"><name>{name}</name><id>{id}</id><type>{kind}</type>{contents}</items>"#
+            )
+        }
+
+        let layout = |wrapped: &str| {
+            format!(
+                r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{}</form:Form>"#,
+                group("Details", 10, "UsualGroup", wrapped)
+            )
+        };
+        let field = |localized| {
+            let romanian = if localized {
+                "<editFormat><key>ro</key><value>BF=Nu; BT=Da</value></editFormat>"
+            } else {
+                ""
+            };
+            group(
+                "Inner",
+                11,
+                "UsualGroup",
+                &format!(
+                    r#"<items xsi:type="form:FormField"><name>Enabled</name><id>12</id><type>InputField</type><extInfo xsi:type="form:InputFieldExtInfo">
+                    <editFormat><key>en</key><value>BF=No; BT=Yes</value></editFormat>{romanian}
+                    </extInfo></items>"#
+                ),
+            )
+        };
+        let raw = layout(&field(false));
+        let added = group("Wrapper2", 22, "UsualGroup", &field(true));
+        let main = layout(&group("Wrapper1", 21, "UsualGroup", &added));
+        let dictionary = BTreeMap::from([
+            (
+                PATH.replace("Form.form", "Form_ro.lstr"),
+                b"Item.Enabled.EditFormat=BF=Active; BT=Active\n".to_vec(),
+            ),
+            (
+                SNAPSHOT.replace("Form.form", "Form_ro.lstr"),
+                b"Item.Enabled.EditFormat=BF=Saved; BT=Saved\n".to_vec(),
+            ),
+        ]);
+        let unchanged = translate_with(&raw, &raw, &main, MAIN, &["ro"], &dictionary);
+        for path in [PATH, SNAPSHOT] {
+            let doc = read(&unchanged, path).unwrap();
+            let properties = form_properties(doc.root()).unwrap();
+            assert_eq!(
+                properties.simple["Item.Enabled.EditFormat"].values["ro"],
+                "BF=Nu; BT=Da"
+            );
+        }
+
+        let wrong_id = main.replace("<id>12</id>", "<id>13</id>");
+        let duplicate_id = main.replace("<id>22</id>", "<id>11</id>");
+        let wrong_type = layout(&group("Wrapper1", 21, "Pages", &added));
+        let different_ancestor = main.replace("<id>10</id>", "<id>40</id>");
+        let edited = raw.replace("BF=No; BT=Yes", "BF=Changed; BT=Changed");
+        for (active, main) in [
+            (&raw, &wrong_id),
+            (&raw, &duplicate_id),
+            (&raw, &wrong_type),
+            (&raw, &different_ancestor),
+            (&edited, &main),
+        ] {
+            let tree = translate_with(active, &raw, main, MAIN, &["ro"], &dictionary);
+            for (path, expected) in [
+                (PATH, "BF=Active; BT=Active"),
+                (SNAPSHOT, "BF=Saved; BT=Saved"),
+            ] {
+                let doc = read(&tree, path).unwrap();
+                let properties = form_properties(doc.root()).unwrap();
+                assert_eq!(
+                    properties.simple["Item.Enabled.EditFormat"].values["ro"],
+                    expected
+                );
+            }
         }
     }
 

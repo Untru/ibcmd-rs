@@ -58,8 +58,8 @@ pub fn project_adopted_form_inheritance(
         ),
         (false, project_inherited_form_row_pictures),
         (true, project_inherited_form_picture_decorations),
-        (true, adopted_form_titles::project_edt_form_titles),
         (true, project_refreshed_form_layout),
+        (true, adopted_form_titles::project_edt_form_titles),
         (
             true,
             adopted_form_commands::project_refreshed_base_form_commands,

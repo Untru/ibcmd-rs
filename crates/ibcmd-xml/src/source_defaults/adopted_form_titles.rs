@@ -68,7 +68,7 @@ fn project_titles(
     let mut updates = BTreeMap::new();
     // The exact adopted form UUID also identifies the root caption. The root
     // is not part of ChildItems, so compare its two layouts directly.
-    if let Some(property) = inherited_property(base, own, main, "Title") {
+    if let Some(property) = inherited_property(base, own, main, "Title", false) {
         updates.insert(base as *const XmlElement, (vec![property], own));
     }
     if project_legacy_active_captions
@@ -82,49 +82,74 @@ fn project_titles(
         }
         let exact =
             matching_control(&own_controls, saved).zip(matching_control(&main_controls, saved));
-        let (live, parent, update_active) = if let Some((live, parent)) = exact {
-            (live.node, parent.node, true)
+        let (live, parent, update_active, captions_only) = if let Some((live, parent)) = exact {
+            (live.node, parent.node, true, false)
+        } else if let (Some(_), Some(live), Some(parent)) = (
+            relocated_caption_control(&base_controls, saved),
+            relocated_caption_control(&own_controls, saved),
+            relocated_caption_control(&main_controls, saved),
+        ) {
+            (live, parent, false, false)
+        } else if !project_legacy_active_captions
+            && let (Some(_), Some(live), Some(parent)) = (
+                unique_caption_leaf(&base_controls, saved),
+                unique_caption_leaf(&own_controls, saved),
+                unique_caption_leaf(&main_controls, saved),
+            )
+        {
+            (live, parent, false, true)
         } else {
-            let (Some(_), Some(live), Some(parent)) = (
-                relocated_caption_control(&base_controls, saved),
-                relocated_caption_control(&own_controls, saved),
-                relocated_caption_control(&main_controls, saved),
-            ) else {
-                if let Some((property, live)) =
-                    saved_choices_in_added_group(saved, &own_controls, &main_controls)
-                {
-                    updates.insert(saved.node as *const XmlElement, (vec![property], live));
-                }
-                continue;
-            };
-            (live, parent, false)
+            if let Some((property, live)) =
+                saved_choices_in_added_group(saved, &own_controls, &main_controls)
+            {
+                updates.insert(saved.node as *const XmlElement, (vec![property], live));
+            }
+            continue;
         };
-        let layers = std::iter::once((saved.node, live, parent))
-            .chain(matching_extended_tooltips(saved.node, live, parent));
-        for (saved, live, parent) in layers {
-            let base_properties: Vec<_> = LOCALIZED_PROPERTIES
+        let tooltip =
+            matching_extended_tooltips(saved.node, live, parent).filter(|(saved, live, parent)| {
+                !captions_only
+                    || attr(saved, "id").is_some_and(|id| {
+                        id.parse::<i64>().is_ok_and(|id| id > 0)
+                            && attr(live, "id") == Some(id)
+                            && attr(parent, "id") == Some(id)
+                    })
+            });
+        let layers = std::iter::once((saved.node, live, parent)).chain(tooltip);
+        let names = if captions_only {
+            &["Title", "ToolTip"][..]
+        } else {
+            LOCALIZED_PROPERTIES
+        };
+        for (saved_node, live, parent) in layers {
+            let choices = if !captions_only {
+                inherited_choice_captions(saved_node, live, parent, ChoiceScope::Saved)
+            } else if std::ptr::eq(saved_node, saved.node) {
+                saved_choices_in_added_group(saved, &own_controls, &main_controls)
+                    .map(|(property, _)| property)
+            } else {
+                None
+            };
+            let base_properties: Vec<_> = names
                 .iter()
-                .filter_map(|name| inherited_property(saved, live, parent, name))
-                .chain(inherited_choice_captions(
-                    saved,
-                    live,
-                    parent,
-                    ChoiceScope::Saved,
-                ))
+                .filter_map(|name| {
+                    inherited_property(saved_node, live, parent, name, captions_only)
+                })
+                .chain(choices)
                 .collect();
             if !base_properties.is_empty() {
-                updates.insert(saved as *const XmlElement, (base_properties, live));
+                updates.insert(saved_node as *const XmlElement, (base_properties, live));
             }
             if !update_active {
                 continue;
             }
             let mut active_properties: Vec<_> = active_localized_properties
                 .iter()
-                .filter_map(|name| inherited_active_property(saved, live, parent, name))
+                .filter_map(|name| inherited_active_property(saved_node, live, parent, name))
                 .collect();
             if project_legacy_active_captions {
                 active_properties.extend(inherited_choice_captions(
-                    saved,
+                    saved_node,
                     live,
                     parent,
                     ChoiceScope::Active,
@@ -146,6 +171,22 @@ fn project_titles(
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+/// EDT locates inherited controls by model class and name across the form.
+/// Detached saved captions also require the same unambiguous native ID.
+fn unique_caption_leaf<'a>(
+    controls: &[Control<'a>],
+    saved: &Control<'_>,
+) -> Option<&'a XmlElement> {
+    let identity @ &(_, id, name) = saved.path.last()?;
+    let mut candidates = controls.iter().filter(|item| {
+        item.path
+            .last()
+            .is_some_and(|&(_, other_id, other_name)| id == other_id || name == other_name)
+    });
+    let item = candidates.next()?;
+    (candidates.next().is_none() && item.path.last() == Some(identity)).then_some(item.node)
 }
 
 fn saved_choices_in_added_group<'a>(
@@ -372,7 +413,7 @@ fn is_uncaptioned_enum_choice(item: &XmlElement) -> bool {
             .is_some_and(|(kind, value)| !kind.is_empty() && !value.is_empty())
 }
 
-fn choice_item(item: &XmlElement) -> Option<(XmlElement, Option<&XmlElement>)> {
+pub(super) fn choice_item(item: &XmlElement) -> Option<(XmlElement, Option<&XmlElement>)> {
     if item.name().raw() != "xr:Item" || !is_plain_container(item) {
         return None;
     }
@@ -441,6 +482,7 @@ fn inherited_property(
     live: &XmlElement,
     main: &XmlElement,
     name: &str,
+    require_current_source: bool,
 ) -> Option<XmlElement> {
     let main_property = field(main, name)??;
     let kind = saved.name().raw();
@@ -462,6 +504,9 @@ fn inherited_property(
             .and_then(|property| localized_variants_with_rich_title(property, rich_title))
             .is_some_and(|variants| shares_first_translation(&variants, source))
     };
+    if require_current_source && !shares_current_source() {
+        return None;
+    }
     let Some(saved_property) = field(saved, name)? else {
         let supported =
             refreshable_saved_caption(name, kind) || (name, kind) == ("Format", "LabelField");
@@ -490,6 +535,7 @@ fn refreshable_saved_caption(property: &str, kind: &str) -> bool {
         (
             "Title",
             "Button"
+                | "ButtonGroup"
                 | "CheckBoxField"
                 | "ExtendedTooltip"
                 | "InputField"
@@ -1020,6 +1066,86 @@ mod tests {
         ] {
             assert!(project(source.as_bytes(), different.as_bytes()).is_none());
         }
+    }
+
+    #[test]
+    fn edt_refreshes_only_saved_captions_of_a_uniquely_relocated_control() {
+        let control = |parent: &str, id: i64, translation: &str| {
+            let title = title(&[("en", "Item code"), ("ro", translation)]);
+            let tooltip = localized("ToolTip", &[("en", "Enter the code"), ("ro", translation)]);
+            let footer = localized("FooterText", &[("en", "Code footer"), ("ro", parent)]);
+            format!(
+                "<ChildItems><UsualGroup name='{parent}' id='{id}'><ChildItems><InputField name='Code' id='51'>{title}{tooltip}{footer}</InputField></ChildItems></UsualGroup></ChildItems>"
+            )
+        };
+        let saved = control("SnapshotGroup", 1, "Snapshot translation");
+        let live = control("ActiveGroup", 2, "Extension translation");
+        let parent = control("MainGroup", 3, "Main translation");
+        let source = form(&live, Some(&saved));
+        let main = form(&parent, None);
+        let expected_saved = control("SnapshotGroup", 1, "Main translation");
+        let expected = form(&live, Some(&expected_saved));
+        let result = super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
+        assert!(project(source.as_bytes(), main.as_bytes()).is_none());
+
+        let same_name = main.replacen(
+            "<ChildItems>",
+            "<ChildItems><InputField name='Code' id='52'/>",
+            1,
+        );
+        let same_id = main.replacen(
+            "<ChildItems>",
+            "<ChildItems><InputField name='Other' id='51'/>",
+            1,
+        );
+        for different in [
+            same_name,
+            same_id,
+            main.replace("id='51'", "id='52'"),
+            main.replace("InputField", "LabelField"),
+            main.replace("Item code", "Main code")
+                .replace("Enter the code", "Enter a different code"),
+        ] {
+            assert!(
+                super::project_edt_form_titles(source.as_bytes(), different.as_bytes()).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn edt_refreshes_a_stale_group_caption_after_restoring_the_native_group_kind() {
+        let group = |kind, properties: &str, title: &str| {
+            format!(
+                "<ChildItems><{kind} name='Export' id='63'>{title}{properties}</{kind}></ChildItems>"
+            )
+        };
+        let old_caption = title(&[("en", "Send"), ("ro", "Trimite")]);
+        let live_caption = title(&[("en", "Export"), ("ro", "Export local")]);
+        let main_caption = title(&[("en", "Export"), ("ro", "Export din configuratie")]);
+        let saved = group(
+            "Popup",
+            "<Picture/><Representation>Picture</Representation>",
+            &old_caption,
+        );
+        let live = group("ButtonGroup", "", &live_caption);
+        let main_layout = group("ButtonGroup", "", &main_caption);
+        let source = form(&live, Some(&saved));
+        let main = form(&main_layout, None);
+        let expected = form(&live, Some(&main_layout));
+        let result = super::super::project_adopted_form_inheritance(
+            source.as_bytes(),
+            main.as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
     }
 
     #[test]

@@ -1282,27 +1282,36 @@ pub(crate) fn edt_form_nested_properties(
             let item_scope = scope.with_element(item);
             let field = item_scope.has_type(item, FORM_NS, "FormField");
             let group = item_scope.has_type(item, FORM_NS, "FormGroup");
+            let table = item_scope.has_type(item, FORM_NS, "Table");
+            if table {
+                for addition in unqualified_children(item, &item_scope, "searchControlAddition") {
+                    let addition_scope = item_scope.with_element(addition);
+                    let kind = unqualified_children(addition, &addition_scope, "type")
+                        .next()
+                        .map(leaf_text)
+                        .transpose()?;
+                    if kind.as_deref() == Some("SearchControlAddition") {
+                        add_edt_form_item_title(addition, addition_scope, &mut properties)?;
+                    }
+                }
+                pending.extend(
+                    unqualified_children(item, &item_scope, "autoCommandBar")
+                        .map(|bar| (bar, item_scope.with_element(bar))),
+                );
+            }
             if field
                 || group
-                || ["Button", "Decoration", "Table"]
+                || table
+                || ["Button", "Decoration"]
                     .iter()
                     .any(|kind| item_scope.has_type(item, FORM_NS, kind))
             {
                 for tooltip in unqualified_children(item, &item_scope, "extendedTooltip") {
-                    let tooltip_scope = item_scope.with_element(tooltip);
-                    if unqualified_children(tooltip, &tooltip_scope, "title")
-                        .next()
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let name = edt_form_node_name(tooltip, &tooltip_scope)?;
-                    properties.push(EdtFormProperty {
-                        key: format!("Item.{name}.Title"),
-                        parent: tooltip,
-                        tag: "title",
-                        scope: tooltip_scope,
-                    });
+                    add_edt_form_item_title(
+                        tooltip,
+                        item_scope.with_element(tooltip),
+                        &mut properties,
+                    )?;
                 }
             }
             if field {
@@ -1401,6 +1410,23 @@ pub(crate) fn edt_form_nested_properties(
         }
     }
     Ok(properties)
+}
+
+fn add_edt_form_item_title<'a>(
+    item: &'a XmlElement,
+    scope: NamespaceScope<'a>,
+    properties: &mut Vec<EdtFormProperty<'a>>,
+) -> Result<(), String> {
+    if unqualified_children(item, &scope, "title").next().is_some() {
+        let name = edt_form_node_name(item, &scope)?;
+        properties.push(EdtFormProperty {
+            key: format!("Item.{name}.Title"),
+            parent: item,
+            tag: "title",
+            scope,
+        });
+    }
+    Ok(())
 }
 
 fn add_edt_dynamic_list_titles<'a>(

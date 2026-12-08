@@ -228,6 +228,26 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
   <items x:type="f:Table">
     <name>Rows</name>
     <warningOnEdit><key>en</key><value>Table warning</value></warningOnEdit>
+    <searchControlAddition>
+      <name>RowsSearch</name><type>SearchControlAddition</type>
+      <title><key>en</key><value>Search</value></title>
+    </searchControlAddition>
+    <autoCommandBar>
+      <items x:type="f:Button">
+        <name>FillRows</name>
+        <extendedTooltip>
+          <name>FillRowsHelp</name>
+          <title><key>en</key><value>Fill the rows</value></title>
+        </extendedTooltip>
+      </items>
+    </autoCommandBar>
+  </items>
+  <items x:type="f:FormGroup">
+    <name>OtherGroup</name>
+    <searchControlAddition>
+      <name>OtherSearch</name><type>SearchControlAddition</type>
+      <title><key>en</key><value>Other search</value></title>
+    </searchControlAddition>
   </items>
 </f:Form>"#;
     let tree = SourceTree::new(vec![
@@ -247,6 +267,9 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
                 "Item.OrderCode.Title=Wrong tooltip address\n",
                 "Item.OrderLabel.InputHint=Unsupported hint\n",
                 "Item.Rows.WarningOnEdit=Unsupported warning\n",
+                "Item.RowsSearch.Title=Căutare\n",
+                "Item.FillRowsHelp.Title=Completează rândurile\n",
+                "Item.OtherSearch.Title=Unsupported addition\n",
             )
             .as_bytes()
             .to_vec(),
@@ -267,6 +290,8 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
         ("warningOnEdit", "Confirmați modificările"),
         ("inputHint", "Introduceți un cod"),
         ("title", "Ajutor pentru comandă"),
+        ("title", "Căutare"),
+        ("title", "Completează rândurile"),
     ] {
         assert!(output.contains(&format!(
             "<{tag}><key>ro</key><value>{expected}</value></{tag}>"
@@ -276,6 +301,7 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
         "<foreign:title><key>en</key><value>Foreign title</value></foreign:title>",
         "<inputHint><key>en</key><value>Label hint</value></inputHint>",
         "<warningOnEdit><key>en</key><value>Table warning</value></warningOnEdit>",
+        "<title><key>en</key><value>Other search</value></title>",
     ] {
         assert!(output.contains(unchanged));
     }
