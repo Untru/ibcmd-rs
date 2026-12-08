@@ -1461,49 +1461,7 @@ fn parse_uuid_tree(xml: &[u8]) -> Option<UuidNode> {
 
 /// The folder a top-level metadata kind's files live in.
 fn metadata_family_folder(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "AccountingRegister" => "AccountingRegisters",
-        "AccumulationRegister" => "AccumulationRegisters",
-        "Bot" => "Bots",
-        "BusinessProcess" => "BusinessProcesses",
-        "CalculationRegister" => "CalculationRegisters",
-        "Catalog" => "Catalogs",
-        "ChartOfAccounts" => "ChartsOfAccounts",
-        "ChartOfCalculationTypes" => "ChartsOfCalculationTypes",
-        "ChartOfCharacteristicTypes" => "ChartsOfCharacteristicTypes",
-        "CommandGroup" => "CommandGroups",
-        "CommonAttribute" => "CommonAttributes",
-        "CommonCommand" => "CommonCommands",
-        "CommonForm" => "CommonForms",
-        "CommonModule" => "CommonModules",
-        "CommonPicture" => "CommonPictures",
-        "CommonTemplate" => "CommonTemplates",
-        "Constant" => "Constants",
-        "DataProcessor" => "DataProcessors",
-        "DefinedType" => "DefinedTypes",
-        "Document" => "Documents",
-        "DocumentJournal" => "DocumentJournals",
-        "DocumentNumerator" => "DocumentNumerators",
-        "Enum" => "Enums",
-        "EventSubscription" => "EventSubscriptions",
-        "ExchangePlan" => "ExchangePlans",
-        "ExternalDataSource" => "ExternalDataSources",
-        "FilterCriterion" => "FilterCriteria",
-        "FunctionalOption" => "FunctionalOptions",
-        "FunctionalOptionsParameter" => "FunctionalOptionsParameters",
-        "HTTPService" => "HTTPServices",
-        "InformationRegister" => "InformationRegisters",
-        "IntegrationService" => "IntegrationServices",
-        "Report" => "Reports",
-        "ScheduledJob" => "ScheduledJobs",
-        "Sequence" => "Sequences",
-        "SessionParameter" => "SessionParameters",
-        "SettingsStorage" => "SettingsStorages",
-        "Task" => "Tasks",
-        "WebService" => "WebServices",
-        "WSReference" => "WSReferences",
-        _ => return None,
-    })
+    ibcmd_format_schema::metadata_kind::role_rights_metadata_family_folder(kind)
 }
 
 #[cfg(test)]

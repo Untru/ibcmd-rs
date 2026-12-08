@@ -49,6 +49,17 @@ pub const SHORTCUT_MODIFIER_SHIFT: u16 = 4;
 pub const SHORTCUT_MODIFIER_CTRL: u16 = 8;
 pub const SHORTCUT_MODIFIER_ALT: u16 = 16;
 
+/// Which subset of named virtual keys a shortcut codec accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutKeySet {
+    /// Register commands: `BackSpace`/`Enter`/`Esc`/`Num *+-./`, no `Space` or nav keys.
+    BasicNoSpace,
+    /// Common commands & form shortcuts: adds `Space`.
+    Standard,
+    /// Object commands: adds `Tab`, `PageUp`..`Delete`.
+    Extended,
+}
+
 const SHORTCUT_NAMED_KEYS: &[(u16, &str)] = &[
     (8, "BackSpace"),
     (13, "Enter"),
@@ -61,11 +72,40 @@ const SHORTCUT_NAMED_KEYS: &[(u16, &str)] = &[
     (111, "Num /"),
 ];
 
+const SHORTCUT_EXTENDED_NAMED_KEYS: &[(u16, &str)] = &[
+    (9, "Tab"),
+    (33, "PageUp"),
+    (34, "PageDown"),
+    (35, "End"),
+    (36, "Home"),
+    (37, "Left"),
+    (38, "Up"),
+    (39, "Right"),
+    (40, "Down"),
+    (45, "Insert"),
+    (46, "Delete"),
+];
+
 /// Maps a native virtual-key code from `{0,<vk>,<modifiers>}` to its XML name.
 pub fn shortcut_key_name(key_code: u16) -> Option<String> {
+    shortcut_key_name_in(key_code, ShortcutKeySet::Standard)
+}
+
+/// Maps a native virtual-key code to its XML name under the requested key set.
+pub fn shortcut_key_name_in(key_code: u16, key_set: ShortcutKeySet) -> Option<String> {
+    if key_code == 32 && key_set == ShortcutKeySet::BasicNoSpace {
+        return None;
+    }
     if let Some((_, name)) = SHORTCUT_NAMED_KEYS
         .iter()
         .find(|(code, _)| *code == key_code)
+    {
+        return Some((*name).to_owned());
+    }
+    if key_set == ShortcutKeySet::Extended
+        && let Some((_, name)) = SHORTCUT_EXTENDED_NAMED_KEYS
+            .iter()
+            .find(|(code, _)| *code == key_code)
     {
         return Some((*name).to_owned());
     }
@@ -79,7 +119,22 @@ pub fn shortcut_key_name(key_code: u16) -> Option<String> {
 
 /// Maps an XML shortcut key name to its native virtual-key code.
 pub fn shortcut_key_code(key: &str) -> Option<u16> {
+    shortcut_key_code_in(key, ShortcutKeySet::Standard)
+}
+
+/// Maps an XML shortcut key name to its native virtual-key code under the requested key set.
+pub fn shortcut_key_code_in(key: &str, key_set: ShortcutKeySet) -> Option<u16> {
+    if key == "Space" && key_set == ShortcutKeySet::BasicNoSpace {
+        return None;
+    }
     if let Some((code, _)) = SHORTCUT_NAMED_KEYS.iter().find(|(_, name)| *name == key) {
+        return Some(*code);
+    }
+    if key_set == ShortcutKeySet::Extended
+        && let Some((code, _)) = SHORTCUT_EXTENDED_NAMED_KEYS
+            .iter()
+            .find(|(_, name)| *name == key)
+    {
         return Some(*code);
     }
     if let Some(digit) = key.strip_prefix("Num ") {
@@ -98,10 +153,16 @@ pub fn shortcut_key_code(key: &str) -> Option<u16> {
     u16::try_from(u32::from(single)).ok()
 }
 
-/// Formats an XML `<Shortcut>` spelling into its native `{0,<vk>,<modifiers>}`
-/// braced representation (accepts Windows modifier names `Ctrl`/`Alt`/`Shift`).
-pub fn format_shortcut_value(text: &str) -> Option<String> {
+/// Parses an XML `<Shortcut>` spelling into `(key_code, modifier_mask)`.
+pub fn parse_shortcut_tuple(
+    text: &str,
+    accept_cmd: bool,
+    key_set: ShortcutKeySet,
+) -> Result<(u16, u16), String> {
     let text = text.trim();
+    if text.is_empty() {
+        return Ok((0, 0));
+    }
     let (modifiers, key) = if let Some(prefix) = text.strip_suffix("Num +") {
         (prefix.strip_suffix('+').unwrap_or(prefix), "Num +")
     } else {
@@ -110,19 +171,48 @@ pub fn format_shortcut_value(text: &str) -> Option<String> {
             None => ("", text),
         }
     };
-    let code = shortcut_key_code(key)?;
+    let code =
+        shortcut_key_code_in(key, key_set).ok_or_else(|| format!("unknown shortcut key {key}"))?;
     let mut mask = 0u16;
     if !modifiers.is_empty() {
         for modifier in modifiers.split('+') {
             mask |= match modifier {
                 "Shift" => SHORTCUT_MODIFIER_SHIFT,
                 "Ctrl" => SHORTCUT_MODIFIER_CTRL,
+                "Cmd" if accept_cmd => SHORTCUT_MODIFIER_CTRL,
                 "Alt" => SHORTCUT_MODIFIER_ALT,
-                _ => return None,
+                other => return Err(format!("unknown shortcut modifier {other}")),
             };
         }
     }
-    Some(format!("{{0,{code},{mask}}}"))
+    Ok((code, mask))
+}
+
+/// Formats `(key_code, modifier_mask)` into a Windows-style `Ctrl+Alt+Shift+Key` string.
+pub fn format_shortcut_tuple(key_code: u16, mask: u16, key_set: ShortcutKeySet) -> Option<String> {
+    if key_code == 0 {
+        return Some(String::new());
+    }
+    let key = shortcut_key_name_in(key_code, key_set)?;
+    let mut parts = Vec::with_capacity(4);
+    if mask & SHORTCUT_MODIFIER_CTRL != 0 {
+        parts.push("Ctrl".to_owned());
+    }
+    if mask & SHORTCUT_MODIFIER_ALT != 0 {
+        parts.push("Alt".to_owned());
+    }
+    if mask & SHORTCUT_MODIFIER_SHIFT != 0 {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(key);
+    Some(parts.join("+"))
+}
+
+/// Formats an XML `<Shortcut>` spelling into its native `{0,<vk>,<modifiers>}`
+/// braced representation (accepts Windows modifier names `Ctrl`/`Alt`/`Shift`).
+pub fn format_shortcut_value(text: &str) -> Option<String> {
+    let (code, mask) = parse_shortcut_tuple(text, false, ShortcutKeySet::Standard).ok()?;
+    (code != 0).then(|| format!("{{0,{code},{mask}}}"))
 }
 
 /// Logical 12-member root trailer panel slots in rev-59 Forms.
