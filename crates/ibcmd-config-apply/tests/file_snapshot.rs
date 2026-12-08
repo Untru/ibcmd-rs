@@ -968,8 +968,35 @@ fn duplicate_schema_ids_pending_state_and_multiple_published_rows_are_refused() 
     }
 }
 
+#[derive(Clone, Copy)]
+enum FileHelpIndexCase {
+    Stale,
+    FormVersionAlias,
+    IncompleteMaster,
+    ReusedHelpVersion,
+}
+
 #[test]
 fn existing_help_index_discards_only_documents_with_stale_help_versions() {
+    check_existing_file_help_index(FileHelpIndexCase::Stale);
+}
+
+#[test]
+fn existing_help_index_does_not_bind_a_stale_version_to_the_form_body() {
+    check_existing_file_help_index(FileHelpIndexCase::FormVersionAlias);
+}
+
+#[test]
+fn existing_help_index_refuses_an_incomplete_master_without_writes() {
+    check_existing_file_help_index(FileHelpIndexCase::IncompleteMaster);
+}
+
+#[test]
+fn existing_help_index_refuses_changed_help_with_a_reused_version() {
+    check_existing_file_help_index(FileHelpIndexCase::ReusedHelpVersion);
+}
+
+fn check_existing_file_help_index(case: FileHelpIndexCase) {
     use ibcmd_config_apply::restructure::names::deflate;
     use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
     use std::fmt::Write as _;
@@ -1026,7 +1053,11 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
     );
     let version_map =
         parse_versions_plain(&inflate_complete_row(&versions.binary).unwrap()).unwrap();
-    let version = uuid::Uuid::parse_str(&version_map.entries[&help_name]).unwrap();
+    let version_name = match case {
+        FileHelpIndexCase::FormVersionAlias => format!("{owner}.0"),
+        _ => help_name.clone(),
+    };
+    let version = uuid::Uuid::parse_str(&version_map.entries[&version_name]).unwrap();
     let mut fingerprint = String::new();
     for byte in version.to_bytes_le() {
         write!(&mut fingerprint, "{byte:02x}").unwrap();
@@ -1046,6 +1077,9 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
             .zip(indexed)
             .map(|(name, payload)| row(name.into(), deflate(&payload).unwrap())),
     );
+    if matches!(case, FileHelpIndexCase::IncompleteMaster) {
+        files.retain(|row| row.file_name != "userPostings_en.bin");
+    }
     let shard = row(
         "userDocs_en_0123456789abcdef0123456789abcdef01234567.bin".into(),
         vec![4, 1, 8],
@@ -1073,9 +1107,14 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
         .iter_mut()
         .find(|row| row.file_name == "versions")
         .unwrap();
+    let changed = if matches!(case, FileHelpIndexCase::ReusedHelpVersion) {
+        Vec::new()
+    } else {
+        vec![help_name]
+    };
     *versions = row(
         "versions".into(),
-        ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &[help_name], false)
+        ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &changed, false)
             .unwrap()
             .blob,
     );
@@ -1084,7 +1123,22 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
         .replace("CONFIGSAVE", &active)
         .unwrap();
 
-    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    let refusal = match case {
+        FileHelpIndexCase::IncompleteMaster => Some("HelpSearch posting stream missing"),
+        FileHelpIndexCase::ReusedHelpVersion => Some("has no new version identity"),
+        _ => None,
+    };
+    let file = scratch.0.join("1Cv8.1CD");
+    let before = refusal.map(|_| fs::read(&file).unwrap());
+    let result = ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE));
+    if let Some(reason) = refusal {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(fs::read(&file).unwrap(), before.unwrap());
+        assert!(!ibcmd_filedb::backup_file(&scratch.0).exists());
+        return;
+    }
+    result.unwrap();
     let mut after = FileDb::open(&scratch.0).unwrap();
     let files = after.config_rows("FILES").unwrap();
     for name in names {
@@ -1099,4 +1153,9 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
         "the per-SHA HelpSearch shard changed"
     );
     assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(after);
+    let before_repeat = fs::read(&file).unwrap();
+    let repeat = ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    assert!(repeat.nothing_to_apply);
+    assert_eq!(fs::read(&file).unwrap(), before_repeat);
 }
