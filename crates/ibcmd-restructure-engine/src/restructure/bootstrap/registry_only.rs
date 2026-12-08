@@ -37,6 +37,7 @@ use super::{
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
     information_registers::{self, InformationRegister},
+    nested_external_sources::{Graph, StagedGraph},
     subsystems,
 };
 
@@ -75,6 +76,7 @@ pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<Generated>,
     pub external: Option<external_sources::Owner>,
+    pub external_graph: Option<Graph>,
     pub constant: Option<Constant>,
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
@@ -192,6 +194,7 @@ pub(super) fn verify(
     root: &Brace,
     children: &[(String, Vec<String>)],
     staged: &BTreeMap<String, &Vec<u8>>,
+    external_graphs: &BTreeMap<String, StagedGraph>,
     context: &ExportContext,
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
@@ -332,7 +335,7 @@ pub(super) fn verify(
                     "palette StyleItem requires its measured modern stored configuration shape"
                 );
             }
-            let identities = object_names(kind, &tree)?;
+            let mut identities = object_names(kind, &tree)?;
             ensure!(
                 identities.uuid == *object
                     && identities.full_name == format!("{kind}.{}", header.name),
@@ -340,9 +343,16 @@ pub(super) fn verify(
             );
             let mut register_names = None;
             let mut external = None;
+            let external_graph = external_graphs.get(object);
             let generated = if kind == DEFINED_TYPE_KIND {
                 Some(Generated::decode(identities)?)
             } else if kind == ibcmd_restructure::schema::external_data_source_layout::KIND {
+                if let Some(graph) = external_graph {
+                    files.extend(graph.source_files(&anchor, context)?);
+                    // The closed semantic graph below separately verifies
+                    // every inline function and named child of this owner.
+                    identities.children.clear();
+                }
                 external = Some(external_sources::Owner::decode(identities)?);
                 None
             } else if kind == CONSTANT_KIND {
@@ -371,7 +381,7 @@ pub(super) fn verify(
                         .all(|child| child.name == SUBSYSTEM_KIND)),
                     "registry-only descriptor has unrepresented child objects"
                 );
-            } else if register_names.is_none() {
+            } else if register_names.is_none() && external_graph.is_none() {
                 ensure!(
                     element
                         .child("ChildObjects")
@@ -447,25 +457,39 @@ pub(super) fn verify(
                 "functional options parameter reference does not name an ordinary document"
             );
         }
-        let encoded =
-            compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
-                .with_context(|| {
-                    format!(
-                        "registry-only {} descriptor cannot be reconstructed",
-                        candidate.kind
-                    )
-                })?;
-        let rebuilt = parse_row_strict(&encoded)?;
-        let matches = if candidate.kind == information_registers::KIND {
-            ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
-        } else {
-            rebuilt == candidate.tree
-        };
-        ensure!(
-            matches,
-            "registry-only {} has an unrepresented stored descriptor field or layout",
-            candidate.kind
-        );
+        let external_graph = external_graphs
+            .get(&candidate.header.uuid)
+            .map(|graph| {
+                graph.verify(
+                    &candidate.tree,
+                    &candidate.xml,
+                    candidate.header.clone(),
+                    context,
+                    &compiler,
+                )
+            })
+            .transpose()?;
+        if external_graph.is_none() {
+            let encoded =
+                compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
+                    .with_context(|| {
+                        format!(
+                            "registry-only {} descriptor cannot be reconstructed",
+                            candidate.kind
+                        )
+                    })?;
+            let rebuilt = parse_row_strict(&encoded)?;
+            let matches = if candidate.kind == information_registers::KIND {
+                ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(&candidate.tree, &rebuilt, context)?
+            } else {
+                rebuilt == candidate.tree
+            };
+            ensure!(
+                matches,
+                "registry-only {} has an unrepresented stored descriptor field or layout",
+                candidate.kind
+            );
+        }
         let constant = if candidate.kind == CONSTANT_KIND {
             Some(constants::decode(
                 &candidate.xml,
@@ -524,6 +548,7 @@ pub(super) fn verify(
                         header,
                         generated: candidate.generated,
                         external: candidate.external,
+                        external_graph,
                         constant,
                         functional_option,
                         information_register,

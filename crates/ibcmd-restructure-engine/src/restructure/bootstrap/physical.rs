@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 
 use super::{
     accumulation_registers, constants, external_sources, generated_types, information_registers,
-    type_dependencies::Dependencies,
+    nested_external_sources, type_dependencies::Dependencies,
 };
 
 pub(super) struct PhysicalBootstrap {
@@ -78,6 +78,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
     pub command_group_help: &'a [HelpEntry],
     pub external_owners: &'a [external_sources::Owner],
+    pub external_graphs: &'a [nested_external_sources::Graph],
     pub subsystem_help: &'a [HelpEntry],
     pub subsystem_explanations: &'a [(String, Vec<(String, String)>)],
 }
@@ -101,10 +102,16 @@ pub(super) fn build(
         accumulation_registers,
         command_group_help,
         external_owners,
+        external_graphs,
         subsystem_help,
         subsystem_explanations,
     } = input;
     let has_external_parameters = !external_owners.is_empty();
+    let external_allocations = external_graphs.iter().try_fold(0usize, |count, graph| {
+        count
+            .checked_add(graph.allocation_count())
+            .context("external-source virtual allocation count overflow")
+    })?;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -163,12 +170,16 @@ pub(super) fn build(
                 .checked_add(1)
                 .context("DBNames counter exhausted")?;
             next.checked_add(1 + u64::from(has_external_parameters))
+                .and_then(|end| end.checked_add(u64::try_from(external_allocations).ok()?))
                 .filter(|end| *end <= i64::MAX as u64)
                 .context("initial DBNames counter overflow")?;
             let mut running = Running {
                 next,
                 names_after: names,
             };
+            for graph in external_graphs {
+                graph.allocate(&mut running)?;
+            }
             if has_external_parameters {
                 external_sources::allocate_parameters(&mut running)?;
             }
@@ -181,6 +192,7 @@ pub(super) fn build(
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             external_sources::append_index(external_owners, &all, &mut sections)?;
+            nested_external_sources::append_types(external_graphs, &mut sections)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
@@ -204,6 +216,7 @@ pub(super) fn build(
             service.insert(rows::SYNONYMS, synonyms.render());
         }
         let mut tables = Vec::new();
+        nested_external_sources::append_no_physical(external_graphs, &names, service)?;
         if has_external_parameters {
             external_sources::append_parameters(&names, &mut schema, &mut tables)?;
         }
@@ -312,6 +325,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(accumulation_allocations))
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
+        .and_then(|count| count.checked_add(external_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -324,6 +338,9 @@ pub(super) fn build(
         next,
         names_after: names,
     };
+    for graph in external_graphs {
+        graph.allocate(&mut running)?;
+    }
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
     for item in &created {
@@ -442,6 +459,15 @@ pub(super) fn build(
         &running.names_after,
         configuration_uuid,
         &mut table_names,
+    )?;
+    let mut external_help = HelpProps {
+        entries: Vec::new(),
+    };
+    nested_external_sources::append_names_help(
+        external_graphs,
+        &running.names_after,
+        &mut table_names,
+        &mut external_help,
     )?;
     service.insert(rows::NAMES_TABLES, table_names.render());
     // Validate every definition even when it has no consumer. Reference-only
@@ -815,6 +841,8 @@ pub(super) fn build(
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     external_sources::append_index(external_owners, &all, &mut sections)?;
+    nested_external_sources::append_types(external_graphs, &mut sections)?;
+    help.entries.extend(external_help.entries);
     let index = ordered_type_index(sections)?;
     // Native inserts the declared-use dependency tail after the metadata walk.
     let [global] = <[_; 1]>::try_from(global_help)
@@ -864,6 +892,7 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    nested_external_sources::append_xdto(external_graphs, &mut model)?;
     for register in information_registers {
         register.append_xdto(&created, &refs, &context.common, &mut model)?;
     }
