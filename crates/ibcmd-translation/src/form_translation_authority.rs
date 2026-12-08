@@ -519,7 +519,15 @@ fn same_planned_caption(
     };
     edits(active)
         .zip(edits(saved))
-        .is_some_and(|(active, saved)| active == saved)
+        .is_some_and(|(active, saved)| {
+            // EDT ExtensionEqualityHelper compares equally sized maps by
+            // checking each active key and each active value independently
+            // against the saved map. A repeated value can match another locale.
+            active.len() == saved.len()
+                && active.iter().all(|(language, value)| {
+                    saved.contains_key(language) && saved.values().any(|saved| saved == value)
+                })
+        })
 }
 
 fn localized_after_edits(raw: &Localized, edits: &[(&str, Option<&str>)]) -> Option<Localized> {
@@ -1139,6 +1147,41 @@ mod tests {
                 props.simple["Item.AmountHelp.Title"].values["ro"],
                 "Main extended help"
             );
+        }
+    }
+
+    #[test]
+    fn edt_title_comparison_matches_copied_locale_values_in_the_saved_map() {
+        let raw = caption_form("", "", "");
+        let main = main_caption_form();
+        let form_path = "src/Documents/TransferOrder/Forms/DocumentForm";
+        let title = |value| format!("Item.Amount.Title={value}\n").into_bytes();
+        for (active_ro, saved_ro, expected_ro) in [
+            ("Amount", "Saved Romanian title", "Main title"),
+            ("Russian title", "Saved Romanian title", "Main title"),
+            (
+                "New Romanian title",
+                "Saved Romanian title",
+                "New Romanian title",
+            ),
+            ("New Romanian title", "Amount", "New Romanian title"),
+        ] {
+            let sources = BTreeMap::from([
+                (format!("{form_path}/Form_ro.lstr"), title(active_ro)),
+                (
+                    format!("{form_path}/BaseForm/Form_ro.lstr"),
+                    title(saved_ro),
+                ),
+                (format!("{form_path}/Form_ru.lstr"), title("Russian title")),
+                (
+                    format!("{form_path}/BaseForm/Form_ru.lstr"),
+                    title("Russian title"),
+                ),
+            ]);
+            let translated = translate_with(&raw, &raw, &main, MAIN, &["ro", "ru"], &sources);
+            let active = read(&translated, PATH).unwrap();
+            let props = form_properties(active.root()).unwrap();
+            assert_eq!(props.simple["Item.Amount.Title"].values["ro"], expected_ro);
         }
     }
 

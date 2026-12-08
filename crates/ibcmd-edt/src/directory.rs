@@ -549,6 +549,7 @@ fn edt_to_xml(
         }
         None => {
             codec::project_designer_script_default(&mut config);
+            codec::project_designer_root_event_order(&mut config);
             let destination = owner.path().join("rendered");
             let rendered = render_with_interfaces(
                 Format::Designer,
