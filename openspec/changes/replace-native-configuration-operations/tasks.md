@@ -254,6 +254,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7-role-rights (#817). Publish selected retained File Role Rights
   body edits on both exact profiles with locked security census and
   unchanged user assignments. [Design](design-file-retained-role-rights.md).
+- [ ] 7-role-optional-rights (#817). Add and remove one optional Rights body
+  of an unchanged existing File Role with a locked security census. Verify
+  the exact body identity, unchanged assignments and effective authenticated
+  Read/View before, after and on reversal on both supported profiles.
+  [Design](design-file-retained-role-rights.md).
 - [ ] 7ap (#817). Invalidate stale master HelpSearch entries in the measured
   selected existing File Help apply on both exact profiles, with atomic
   publication and retained document, shard, recovery and refusal evidence.

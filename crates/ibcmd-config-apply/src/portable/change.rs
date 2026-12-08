@@ -230,11 +230,13 @@ pub fn plan_change(
             .staged
             .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
     }
-    let replaced = output
+    let mut replaced = output
         .staged
         .iter()
         .map(|row| row.name.to_lowercase())
         .collect::<BTreeSet<_>>();
+    // A proved Role body omission also removes its old physical parts.
+    replaced.extend(context.file_role_rights.iter().cloned());
     output
         .active
         .retain(|row| !replaced.contains(&row.name.to_lowercase()));
