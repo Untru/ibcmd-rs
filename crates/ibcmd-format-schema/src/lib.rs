@@ -17,6 +17,7 @@
 pub mod catalog;
 pub mod configuration;
 pub mod form;
+pub mod form_events;
 pub mod profiles;
 pub mod subsystem;
 

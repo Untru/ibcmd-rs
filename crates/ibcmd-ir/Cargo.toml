@@ -10,6 +10,7 @@ description = "Canonical semantic IR and schema-driven single-pass codecs (CF br
 anyhow = "1.0"
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 ibcmd-restructure = { path = "../ibcmd-restructure" }
+ibcmd-xml = { path = "../ibcmd-xml" }
 quick-xml = "0.38"
 
 [dev-dependencies]

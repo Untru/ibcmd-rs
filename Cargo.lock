@@ -947,6 +947,7 @@ dependencies = [
  "ibcmd-form-native",
  "ibcmd-form-schema",
  "ibcmd-format-schema",
+ "ibcmd-ir",
  "ibcmd-metadata-source",
  "ibcmd-module-blob",
  "ibcmd-schema",
@@ -972,6 +973,7 @@ dependencies = [
  "ibcmd-format-schema",
  "ibcmd-restructure",
  "ibcmd-v8",
+ "ibcmd-xml",
  "quick-xml 0.38.4",
 ]
 
