@@ -1333,7 +1333,49 @@ fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
 fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
     let value = parse_without_bom(&plain).map_err(native_error)?;
-    let fields = required_list(&value, "Help body").map_err(native_error)?;
+    let mut pages = Vec::new();
+    let mut files = Vec::new();
+    visit_help(&value, |is_page, name, body| {
+        let asset = NamedAsset::new(
+            name,
+            Asset::new(decode_base64_field(body)?, MediaKind::octet_stream())?,
+        )?;
+        if is_page {
+            pages.push(asset);
+        } else {
+            files.push(asset);
+        }
+        Ok(())
+    })?;
+    HelpAssets::new(pages, files)
+}
+
+/// Validate an inflated stored Help body for source publication. The caller
+/// retains its bytes, so this route does not materialize neutral Asset objects.
+pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
+    let value = parse_source_body(plain, 2, usize::MAX).map_err(native_error)?;
+    let mut names = BTreeSet::new();
+    visit_help(&value, |_, name, body| {
+        validate_asset_name(name)?;
+        if !names.insert(name.to_owned()) {
+            return Err(AssetCodecError::InvalidModel(
+                "Help page/file name is duplicated".into(),
+            ));
+        }
+        let fields = exact_list(body, 1, "base64 field").map_err(native_error)?;
+        let payload = required_token(&fields[0], "base64 token")
+            .map_err(native_error)?
+            .strip_prefix("#base64:")
+            .ok_or_else(|| AssetCodecError::InvalidModel("base64 field has no marker".into()))?;
+        canonical_base64(payload, true, |_| {})
+    })
+}
+
+fn visit_help(
+    value: &NativeValue,
+    mut visit: impl FnMut(bool, &str, &NativeValue) -> Result<(), AssetCodecError>,
+) -> Result<(), AssetCodecError> {
+    let fields = required_list(value, "Help body").map_err(native_error)?;
     if fields.len() < 3 {
         return Err(AssetCodecError::InvalidModel(
             "Help body is truncated".into(),
@@ -1341,8 +1383,12 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     }
     exact_token(&fields[0], "5", "Help marker").map_err(native_error)?;
     let page_count = parse_count(&fields[1], "Help page count")?;
+    if page_count == 0 {
+        return Err(AssetCodecError::InvalidModel(
+            "Help must contain at least one page".into(),
+        ));
+    }
     let mut index = 2usize;
-    let mut pages = Vec::with_capacity(page_count);
     for _ in 0..page_count {
         let name = required_text(
             fields
@@ -1352,15 +1398,14 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         )
         .map_err(native_error)?;
         index += 1;
-        let bytes =
-            decode_base64_field(fields.get(index).ok_or_else(|| {
-                AssetCodecError::InvalidModel("Help page body is missing".into())
-            })?)?;
-        index += 1;
-        pages.push(NamedAsset::new(
+        visit(
+            true,
             name,
-            Asset::new(bytes, MediaKind::octet_stream())?,
-        )?);
+            fields
+                .get(index)
+                .ok_or_else(|| AssetCodecError::InvalidModel("Help page body is missing".into()))?,
+        )?;
+        index += 1;
     }
     let file_count = parse_count(
         fields
@@ -1369,7 +1414,6 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         "Help file count",
     )?;
     index += 1;
-    let mut files = Vec::with_capacity(file_count);
     for _ in 0..file_count {
         let name = required_text(
             fields
@@ -1388,22 +1432,21 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         )
         .map_err(native_error)?;
         index += 1;
-        let bytes =
-            decode_base64_field(fields.get(index).ok_or_else(|| {
-                AssetCodecError::InvalidModel("Help file body is missing".into())
-            })?)?;
-        index += 1;
-        files.push(NamedAsset::new(
+        visit(
+            false,
             name,
-            Asset::new(bytes, MediaKind::octet_stream())?,
-        )?);
+            fields
+                .get(index)
+                .ok_or_else(|| AssetCodecError::InvalidModel("Help file body is missing".into()))?,
+        )?;
+        index += 1;
     }
     if index != fields.len() {
         return Err(AssetCodecError::InvalidModel(
             "Help body has trailing fields".into(),
         ));
     }
-    HelpAssets::new(pages, files)
+    Ok(())
 }
 
 fn decode_base64_field(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> {

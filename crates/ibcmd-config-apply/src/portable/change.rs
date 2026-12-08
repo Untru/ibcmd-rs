@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
-    check::{Rows, check_change},
-    same_backend,
+    check::{Rows, check_change, is_service},
+    merge_services, same_backend,
     structural::{self, StructuralFacts},
 };
 use crate::restructure::plan::NameAllocation;
@@ -61,6 +61,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     file_enum_order: bool,
+    file_role_rights: Option<String>,
 }
 
 impl ChangeContext {
@@ -79,6 +80,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             file_enum_order: false,
+            file_role_rights: None,
         })
     }
 
@@ -93,6 +95,11 @@ impl ChangeContext {
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
         self.file_enum_order = true;
+        self
+    }
+
+    pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
+        self.file_role_rights = Some(body);
         self
     }
 }
@@ -169,6 +176,7 @@ pub fn plan_change(
             .context("File Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
+    let mut help = Vec::new();
     let mut structural = if enum_order.is_some() {
         None
     } else if let Some(facts) = &context.structural {
@@ -180,7 +188,12 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
-        check_change(source, context.profile)?;
+        help = check_change(
+            source,
+            context.profile,
+            matches!(now, StoredTimestamp::File(_)) && context.file_role_rights.is_none(),
+            context.file_role_rights.as_deref(),
+        )?;
         None
     };
     for row in source
@@ -196,6 +209,13 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(body) = context.file_role_rights.as_deref() {
+        // Keep unrelated preimages. The ordinary generation's checked
+        // service rows travel with the new Rights body and versions map.
+        output
+            .staged
+            .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
+    }
     let replaced = output
         .staged
         .iter()
@@ -227,6 +247,7 @@ pub fn plan_change(
         warnings
             .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
     }
+    merge_services(&mut output.files, &help, now)?;
     output.validate_for_portable_apply()?;
     output.fingerprint()?;
     Ok(PublicationPlan {

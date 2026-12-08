@@ -251,6 +251,14 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   generation backup, the inverse and the settled repeat.
   [Design](design-existing-file-enum-order.md).
   [Evidence](evidence/existing-file-enum-order.md).
+- [ ] 7-role-rights (#817). Publish selected retained File Role Rights
+  body edits on both exact profiles with locked security census and
+  unchanged user assignments. [Design](design-file-retained-role-rights.md).
+- [ ] 7ap (#817). Invalidate stale master HelpSearch entries in the measured
+  selected existing File Help apply on both exact profiles, with atomic
+  publication and retained document, shard, recovery and refusal evidence.
+  [Design](design-file-help-index.md),
+  [evidence](evidence/file-help-search-invalidation-817.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

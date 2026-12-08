@@ -166,9 +166,69 @@ pub fn read_change_context_with_build(
     .with_file_enum_order();
     if crate::portable::has_descriptor_changes(&source.configuration)? {
         Ok(context.with_structural_facts(structural::facts(session, source)?))
+    } else if let Some(body) = crate::portable::retained_role_rights(&source.configuration)? {
+        require_role_security_census(session)?;
+        Ok(context.with_file_role_rights(body))
     } else {
         Ok(context)
     }
+}
+
+/// This census is bound by the File source identity under the writer lock.
+/// Only the ordered relation layout and record slots are read.
+fn require_role_security_census(session: &mut WriteSession) -> Result<()> {
+    // Ordered fields measured on both retained File role controls.
+    let relations: [(&str, &[&str]); 4] = [
+        (
+            "v8users",
+            &[
+                "id", "name", "descr", "osname", "changed", "rolesid", "show", "data", "eauth",
+                "admrole", "ussprh", "email",
+            ],
+        ),
+        ("v8userpwdplcs", &["name", "data"]),
+        ("v8usersmatkeys", &["id", "providersh", "matkeysh", "data"]),
+        (
+            "_usersworkhistory",
+            &[
+                "_id",
+                "_userid",
+                "_url",
+                "_date",
+                "_urlhash",
+                "_ecsactivity",
+            ],
+        ),
+    ];
+    let mut names = Vec::with_capacity(relations.len());
+    for (name, fields) in relations {
+        let mut matches = session
+            .tables()
+            .filter(|table| table.name.eq_ignore_ascii_case(name));
+        let table = matches
+            .next()
+            .with_context(|| format!("missing File Role security relation {name}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous File Role security relation {name}"
+        );
+        ensure!(
+            table.fields.len() == fields.len()
+                && table
+                    .fields
+                    .iter()
+                    .zip(fields)
+                    .all(|(field, expected)| field.name.eq_ignore_ascii_case(expected)),
+            "unknown File Role security columns in {name}"
+        );
+        names.push(table.name.clone());
+    }
+    let table_names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    session.validate_table_layouts(&table_names)?;
+    for name in &names {
+        session.record_count(name)?;
+    }
+    Ok(())
 }
 
 /// The backend consumes a shared semantic plan; it does not manufacture schema
