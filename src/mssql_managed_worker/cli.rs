@@ -36,7 +36,7 @@ pub(crate) fn selects_fresh(group: &ManagedWorkerCliArgs) -> Result<bool> {
         group.managed_infobase_user.is_some(),
         group.managed_infobase_pwd_env.is_some(),
     ];
-    if present.iter().all(|value| !value) {
+    if present.iter().all(|value| !value) && group.managed_startup_timeout_seconds.is_none() {
         return Ok(false);
     }
     if !present.iter().all(|value| *value) {
@@ -84,7 +84,15 @@ fn password_slot(
     nonempty(value, "credential value")
 }
 
+#[derive(Clone, Copy)]
+enum ManagedOperation {
+    ApplySource,
+    ActivateStage,
+    ActivateOnlineUndo,
+}
+
 fn validate_policy(
+    operation: ManagedOperation,
     profile: MssqlNativePlatformProfile,
     mode: MssqlMainActivationModeArg,
     dry_run: bool,
@@ -100,10 +108,25 @@ fn validate_policy(
     old_user: Option<&str>,
     old_password: Option<&str>,
 ) -> Result<()> {
-    if profile != MssqlNativePlatformProfile::Platform8_3_27_2214
-        || mode != MssqlMainActivationModeArg::Worker
-    {
-        bail!("fresh managed worker requires platform-8.3.27.2214 and --mode worker");
+    if matches!(operation, ManagedOperation::ActivateOnlineUndo) {
+        if mode != MssqlMainActivationModeArg::Online
+            || profile != MssqlNativePlatformProfile::Platform8_3_27_2342
+        {
+            bail!("guarded ONLINE undo requires platform-8.3.27.2342 and --mode online");
+        }
+    } else if mode != MssqlMainActivationModeArg::Worker {
+        bail!("fresh managed worker requires --mode worker");
+    }
+    match operation {
+        ManagedOperation::ApplySource => {
+            if profile != MssqlNativePlatformProfile::Platform8_3_27_2214 {
+                bail!("fresh managed source apply requires platform-8.3.27.2214");
+            }
+        }
+        ManagedOperation::ActivateStage => {
+            profile.require_managed_staged_main_worker_supported()?
+        }
+        ManagedOperation::ActivateOnlineUndo => {}
     }
     if dry_run {
         bail!(
@@ -180,6 +203,12 @@ fn resolve_inputs_with(
         bail!(
             "managed timeout must be 1..120 seconds and worker range must contain 1..128 nonzero ports"
         );
+    }
+    if group
+        .managed_startup_timeout_seconds
+        .is_some_and(|s| !(1..=900).contains(&s))
+    {
+        bail!("managed startup timeout must be 1..900 seconds");
     }
     let ports = [agent_port, cluster_port, ras_port];
     if ports.contains(&0)
@@ -266,9 +295,25 @@ pub(crate) fn require_completed(outcome: &ManagedOutcome) -> Result<()> {
 // These values are deliberately never formatted or serialized as authority.
 struct Failure {
     phase: &'static str,
-    _error: Option<anyhow::Error>,
+    error: Option<anyhow::Error>,
     _panic: Option<Box<dyn Any + Send>>,
 }
+impl Failure {
+    fn public_reason(&self) -> String {
+        match &self.error {
+            Some(error) => super::retained_diagnostic(error)
+                .or_else(|| {
+                    error
+                        .downcast_ref::<tiberius::error::Error>()?
+                        .code()
+                        .map(|code| format!("SQL Server error {code}; outcome unproved"))
+                })
+                .unwrap_or_else(|| "outcome unproved".into()),
+            None => "internal panic; outcome unproved".into(),
+        }
+    }
+}
+
 fn guarded<T>(
     phase: &'static str,
     operation: impl FnOnce() -> Result<T>,
@@ -277,12 +322,12 @@ fn guarded<T>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(Failure {
             phase,
-            _error: Some(error),
+            error: Some(error),
             _panic: None,
         }),
         Err(payload) => Err(Failure {
             phase,
-            _error: None,
+            error: None,
             _panic: Some(payload),
         }),
     }
@@ -347,21 +392,30 @@ fn drive<O, R, T>(
 struct CreatorRetained {
     _runtime: NativeRuntime,
     journal: Journal,
-    _diagnostic: String,
+    diagnostic: String,
 }
-fn fresh(options: CreatorOptions) -> Result<Fresh<NativeManagedWorker, CreatorRetained>> {
-    Ok(match super::create(options)? {
-        Creation::Ready(owner) => Fresh::Ready(owner),
-        Creation::Retained {
-            runtime,
-            journal,
-            diagnostic,
-        } => Fresh::Retained(CreatorRetained {
-            _runtime: runtime,
-            journal,
-            _diagnostic: diagnostic,
-        }),
-    })
+fn fresh(
+    profile: MssqlNativePlatformProfile,
+    options: CreatorOptions,
+    startup_seconds: Option<u64>,
+) -> Result<Fresh<NativeManagedWorker, CreatorRetained>> {
+    let startup_budget = startup_seconds
+        .map(Duration::from_secs)
+        .unwrap_or(options.timeout);
+    Ok(
+        match super::create_with_startup_budget(profile, options, startup_budget)? {
+            Creation::Ready(owner) => Fresh::Ready(owner),
+            Creation::Retained {
+                runtime,
+                journal,
+                diagnostic,
+            } => Fresh::Retained(CreatorRetained {
+                _runtime: runtime,
+                journal,
+                diagnostic,
+            }),
+        },
+    )
 }
 
 fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) -> Result<T> {
@@ -370,8 +424,10 @@ fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) ->
         Completion::Unknown(retained) => {
             let _ = catch_unwind(AssertUnwindSafe(|| match &retained {
                 Retained::Ready { owner, failure, .. } => eprintln!(
-                    "managed UNKNOWN: phase={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
+                    "managed UNKNOWN: phase={}; last_event={}; reason={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
                     failure.phase,
+                    owner.journal().last_event().unwrap_or("none"),
+                    failure.public_reason(),
                     owner.binding().root.display(),
                     owner.binding().nonce,
                     owner.journal().path().display(),
@@ -379,7 +435,9 @@ fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) ->
                     owner.binding().infobase
                 ),
                 Retained::Creation(owner) => eprintln!(
-                    "managed UNKNOWN: phase=creation; root={}; nonce={}; journal={}; retaining ORIGINAL runtime and pipes; no retry/adoption/cleanup",
+                    "managed UNKNOWN: phase=creation; last_event={}; reason={}; root={}; nonce={}; journal={}; retaining ORIGINAL runtime and pipes; no retry/adoption/cleanup",
+                    owner.journal.last_event().unwrap_or("none"),
+                    owner.diagnostic,
                     owner
                         .journal
                         .path()
@@ -491,6 +549,7 @@ pub(crate) fn apply(
         bail!("fresh managed source apply supports main configuration only");
     }
     validate_policy(
+        ManagedOperation::ApplySource,
         args.platform_profile,
         args.mode,
         args.dry_run,
@@ -519,7 +578,11 @@ pub(crate) fn apply(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(resolved.creator.clone())?;
+    let created = fresh(
+        args.platform_profile,
+        resolved.creator.clone(),
+        args.managed_worker.managed_startup_timeout_seconds,
+    )?;
     finish(drive(
         created,
         NativeManagedWorker::register_and_load,
@@ -536,6 +599,9 @@ pub(crate) fn activate(
     args: &MssqlActivateStagedMainArgs,
 ) -> Result<crate::mssql::MssqlActivateStagedMainReport> {
     require_fresh_selection(&args.managed_worker)?;
+    if args.retain_for_undo && args.managed_observe_thin_client {
+        bail!("guarded ONLINE undo cannot observe a WORKER handoff");
+    }
     if args.tail_log_output.is_some() {
         bail!(
             "--tail-log-output is only valid for live activation; fresh managed worker refused before creator effects"
@@ -545,6 +611,11 @@ pub(crate) fn activate(
         bail!("fresh managed worker does not support live recovery");
     }
     validate_policy(
+        if args.retain_for_undo {
+            ManagedOperation::ActivateOnlineUndo
+        } else {
+            ManagedOperation::ActivateStage
+        },
         args.platform_profile,
         args.mode,
         args.dry_run,
@@ -571,16 +642,41 @@ pub(crate) fn activate(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(resolved.creator.clone())?;
+    if args.retain_for_undo {
+        let sql = crate::mssql::guarded_online_undo_sql(
+            &args.server,
+            Some(&resolved.sql_user),
+            Some(&resolved.sql_password),
+            args.sqlcmd_trust_cert,
+        )?;
+        super::preflight_online_undo(&sql)?;
+    }
+    let created = fresh(
+        args.platform_profile,
+        resolved.creator.clone(),
+        args.managed_worker.managed_startup_timeout_seconds,
+    )?;
     finish(drive(
         created,
-        NativeManagedWorker::register_and_load,
+        |owner| {
+            owner.register_and_load()?;
+            if args.managed_observe_thin_client {
+                owner.enable_thin_client_observation()?;
+            }
+            Ok(())
+        },
         |owner| {
             let generated = GeneratedTarget::from_owner(owner, &resolved)?;
             let target = bind_activation(&generated, args, &resolved);
             crate::mssql::activate_staged_main_managed(&target, owner)
         },
-        cold,
+        |owner| {
+            if args.retain_for_undo {
+                Ok(()) // The guarded ONLINE operation proved cold before returning.
+            } else {
+                cold(owner)
+            }
+        },
     ))
 }
 
@@ -589,6 +685,7 @@ impl MssqlApplySourceChangeArgs {
     pub(crate) fn managed_target(&self) -> ManagedTarget<'_> {
         ManagedTarget {
             worker_mode: self.mode == MssqlMainActivationModeArg::Worker,
+            guarded_online_undo: false,
             sqlcmd: self.sqlcmd.is_some(),
             bcp_executable: self.bcp_executable.is_some(),
             extension: self.extension.is_some(),
@@ -608,6 +705,8 @@ impl MssqlActivateStagedMainArgs {
     pub(crate) fn managed_target(&self) -> ManagedTarget<'_> {
         ManagedTarget {
             worker_mode: self.mode == MssqlMainActivationModeArg::Worker,
+            guarded_online_undo: self.retain_for_undo
+                && self.mode == MssqlMainActivationModeArg::Online,
             sqlcmd: self.sqlcmd.is_some(),
             bcp_executable: self.bcp_executable.is_some(),
             extension: false,
@@ -617,6 +716,51 @@ impl MssqlActivateStagedMainArgs {
             rac: &self.rac,
             ras_endpoint: &self.ras_endpoint,
             server: &self.server,
+        }
+    }
+}
+
+pub(crate) fn choose_online_undo(operation: &str) -> Result<bool> {
+    use std::io::{self, Write};
+
+    let mut prompt = io::stderr().lock();
+    writeln!(
+        prompt,
+        "ONLINE publication {operation} verified. Enter undo or keep. EOF keeps the publication."
+    )?;
+    prompt.flush()?;
+    drop(prompt);
+    read_online_undo_choice(io::stdin().lock(), || {
+        let mut prompt = io::stderr().lock();
+        writeln!(
+            prompt,
+            "Enter undo or keep on its own line. EOF keeps the publication."
+        )?;
+        prompt.flush()?;
+        Ok(())
+    })
+}
+
+fn read_online_undo_choice(
+    input: impl std::io::Read,
+    mut report_invalid: impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    use std::io::{BufRead, Read};
+
+    let mut input = std::io::BufReader::new(input);
+    let mut line = Vec::with_capacity(7);
+    loop {
+        line.clear();
+        (&mut input).take(7).read_until(b'\n', &mut line)?;
+        match line.as_slice() {
+            b"undo\n" | b"undo\r\n" => return Ok(true),
+            b"keep\n" | b"keep\r\n" | b"" => return Ok(false),
+            _ => {
+                if line.len() == 7 && !line.ends_with(b"\n") {
+                    input.skip_until(b'\n')?;
+                }
+                report_invalid()?;
+            }
         }
     }
 }

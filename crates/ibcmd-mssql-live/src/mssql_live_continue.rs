@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -12,10 +12,40 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mssql_main_activation::{MainActivationRecoverySnapshot, quote_string};
+use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 use crate::sql::{SqlBackend, SqlClient, SqlExec, SqlOptions};
 
 pub const LIVE_SQL_VERSION: &str = "17.0.1135.8";
+const CURRENT_LIVE_SQL_VERSION: &str = "17.0.1155.3";
+const SQL_2022_RTM_LIVE_VERSION: &str = "16.0.1000.6";
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const CHECKPOINT_PROFILES: [(MssqlNativePlatformProfile, &str); 3] = [
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2214,
+        LIVE_SQL_VERSION,
+    ),
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        CURRENT_LIVE_SQL_VERSION,
+    ),
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        SQL_2022_RTM_LIVE_VERSION,
+    ),
+];
+
+fn checkpoint_profile(profile: &str, engine: &str) -> Result<MssqlNativePlatformProfile> {
+    let Some((selected, _)) = CHECKPOINT_PROFILES
+        .into_iter()
+        .find(|(candidate, version)| candidate.id() == profile && *version == engine)
+    else {
+        bail!("unsupported live checkpoint platform/SQL engine pair: {profile} / {engine}");
+    };
+    if selected == MssqlNativePlatformProfile::Platform8_3_27_2342 {
+        selected.require_live_checkpoint_supported()?;
+    }
+    Ok(selected)
+}
 
 #[derive(Debug, Args)]
 pub struct LiveContinueArgs {
@@ -31,6 +61,9 @@ pub struct LiveContinueArgs {
     pub sql_pwd: Option<String>,
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server certificate without validating its chain.
+    #[arg(long)]
+    pub sqlcmd_trust_cert: bool,
     #[arg(long)]
     pub allow_non_lab: bool,
     /// Accept rollback of SQL work which starts before the second recovery.
@@ -78,6 +111,9 @@ pub struct LiveContinueReport {
     pub cycle_2_executed: Option<bool>,
     pub identity_source: &'static str,
     pub physical_database_binding_verified: bool,
+    /// Time spent on both bounded idle observations before cycle 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_check_ms: Option<u128>,
     /// Warm clients need a restart to refresh client-side code; no zero-error promise.
     pub client_restart_required: bool,
     pub detail: String,
@@ -95,6 +131,19 @@ fn serialize_artifact_with_limit(artifact: &LiveArtifact, limit: usize) -> Resul
         "serialized live artifact exceeds the continuation reader limit; promotion/cycle 1 was not started"
     );
     Ok(bytes)
+}
+
+pub(crate) fn guard_pending_live_in_transaction(database: &str) -> String {
+    let db = quote_string(database);
+    let pending = pending_operation_query(database);
+    format!(
+        "DECLARE @LiveUndoResource nvarchar(255), @LiveUndoLock int;\n\
+         SELECT @LiveUndoResource=N'ibcmd-rs:live:'+LOWER(CONVERT(nvarchar(36),database_guid)) FROM sys.database_recovery_status WHERE database_id=DB_ID(N'{db}');\n\
+         IF @LiveUndoResource IS NULL THROW 57262,'live guard database identity is unavailable',1;\n\
+         EXEC [master].sys.sp_executesql N'EXEC @result=sys.sp_getapplock @Resource=@resource,@LockMode=\'\'Exclusive\'\',@LockOwner=\'\'Transaction\'\',@LockTimeout=0;',N'@resource nvarchar(255),@result int OUTPUT',@resource=@LiveUndoResource,@result=@LiveUndoLock OUTPUT;\n\
+         IF @LiveUndoLock<0 THROW 57260,'live switch is already running',1;\n\
+         IF EXISTS ({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; publication refused before any target write',1;\n"
+    )
 }
 
 pub fn pending_operation_query(database: &str) -> String {
@@ -115,7 +164,11 @@ pub fn guard_pending_live(database: &str, body: &str) -> String {
     )
 }
 
-pub fn preflight_backend(sql: &SqlExec, database: &str) -> Result<()> {
+pub fn preflight_backend(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+) -> Result<String> {
     let SqlBackend::Client(client) = sql.backend() else {
         bail!(
             "live phase splitting requires the built-in SQL client; --sqlcmd is refused before staging"
@@ -125,17 +178,40 @@ pub fn preflight_backend(sql: &SqlExec, database: &str) -> Result<()> {
         "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))",
         &[],
     )?;
-    ensure!(
-        version.as_ref().and_then(|v| v.as_str()) == Some(LIVE_SQL_VERSION),
-        "live checkpoint is measured on SQL Server 17.0.1135.8 only; nothing was staged or promoted"
-    );
+    let version = version
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .context("SQL Server ProductVersion is unavailable")?;
+    checkpoint_profile(profile.id(), version)?;
     ensure!(
         client
             .query_scalar(&pending_operation_query(database), &[])?
             .is_none(),
         "an earlier live cycle 1 is unfinished; use its saved mssql-live-continue artifact before another live activation"
     );
-    Ok(())
+    client.query_scalar(
+        &format!("{}SELECT 1;", checkpoint_fork_guard(database)),
+        &[],
+    )?;
+    Ok(version.to_owned())
+}
+
+/// A restored database can have a FULL backup on the current fork while its
+/// next log backup still spans the parent fork. Continuation requires a
+/// single-fork tail, so prove that this boundary has already been backed up.
+pub fn checkpoint_fork_guard(database: &str) -> String {
+    let database = quote_string(database);
+    format!(
+        "IF NOT EXISTS (SELECT 1 FROM master.sys.database_recovery_status r \
+         WHERE r.database_id=DB_ID(N'{database}') AND r.recovery_fork_guid IS NOT NULL AND (\
+         (r.fork_point_lsn IS NULL AND (r.first_recovery_fork_guid IS NULL \
+         OR r.first_recovery_fork_guid=r.recovery_fork_guid)) OR EXISTS (SELECT 1 FROM msdb.dbo.backupset b \
+         WHERE b.database_name=N'{database}' AND b.type='L' AND b.is_copy_only=0 \
+         AND b.database_guid=r.database_guid AND b.family_guid=r.family_guid \
+         AND b.last_recovery_fork_guid=r.recovery_fork_guid AND b.last_lsn=r.last_log_backup_lsn \
+         AND b.last_lsn>r.fork_point_lsn AND b.backup_finish_date IS NOT NULL))) \
+         THROW 57271,'live checkpoint needs a regular log backup on the current recovery fork before promotion',1;\n"
+    )
 }
 
 pub fn identity(client: &dyn SqlClient, database: &str) -> Result<DatabaseIdentity> {
@@ -165,14 +241,7 @@ pub fn identity(client: &dyn SqlClient, database: &str) -> Result<DatabaseIdenti
 impl LiveArtifact {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.format == 1, "unsupported live artifact format");
-        ensure!(
-            self.sql_engine_version == LIVE_SQL_VERSION,
-            "unsupported saved live SQL engine version"
-        );
-        ensure!(
-            self.verified_platform_profile == "platform-8.3.27.2214",
-            "unsupported saved live platform profile"
-        );
+        checkpoint_profile(&self.verified_platform_profile, &self.sql_engine_version)?;
         ensure!(
             self.storage_schema_sha256.len() == 64
                 && self
@@ -225,7 +294,7 @@ impl LiveArtifact {
     }
 }
 
-/// All 59 HEADERONLY columns measured on SQL Server 17.0.1135.8. Other builds refuse.
+/// All 59 HEADERONLY columns measured on the exact checkpoint SQL builds.
 /// Source: Microsoft RESTORE HEADERONLY result-set contract; see the evidence document.
 pub(crate) fn header_table() -> &'static str {
     "DROP TABLE IF EXISTS #LiveHeader; CREATE TABLE #LiveHeader (BackupName nvarchar(128), BackupDescription nvarchar(255), BackupType tinyint, ExpirationDate datetime, Compressed tinyint, Position smallint, DeviceType tinyint, UserName nvarchar(128), ServerName nvarchar(128), DatabaseName nvarchar(128), DatabaseVersion int, DatabaseCreationDate datetime, BackupSize bigint, FirstLSN numeric(25,0), LastLSN numeric(25,0), CheckpointLSN numeric(25,0), DatabaseBackupLSN numeric(25,0), BackupStartDate datetime, BackupFinishDate datetime, SortOrder smallint, CodePage smallint, UnicodeLocaleId int, UnicodeComparisonStyle int, CompatibilityLevel tinyint, SoftwareVendorId int, SoftwareVersionMajor int, SoftwareVersionMinor int, SoftwareVersionBuild int, MachineName nvarchar(128), Flags int, BindingID uniqueidentifier, RecoveryForkID uniqueidentifier, Collation nvarchar(128), FamilyGUID uniqueidentifier, HasBulkLoggedData bit, IsSnapshot bit, IsReadOnly bit, IsSingleUser bit, HasBackupChecksums bit, IsDamaged bit, BeginsLogChain bit, HasIncompleteMetaData bit, IsForceOffline bit, IsCopyOnly bit, FirstRecoveryForkID uniqueidentifier, ForkPointLSN numeric(25,0), RecoveryModel nvarchar(60), DifferentialBaseLSN numeric(25,0), DifferentialBaseGUID uniqueidentifier, BackupTypeDescription nvarchar(60), BackupSetGUID uniqueidentifier, CompressedBackupSize bigint, Containment tinyint, KeyAlgorithm nvarchar(32), EncryptorThumbprint varbinary(20), EncryptorType nvarchar(32), LastValidRestoreTime datetime, TimeZone smallint, CompressionAlgorithm nvarchar(32));\n"
@@ -261,8 +330,9 @@ fn render_continue_with_binding(
         "ibcmd-rs:live:{}",
         Uuid::parse_str(&artifact.identity.database_guid)?
     );
+    let engine = &artifact.sql_engine_version;
     let mut sql = format!(
-        "USE [master]; SET NOCOUNT ON; SET XACT_ABORT ON;\nDECLARE @LiveLock int; EXEC @LiveLock=sys.sp_getapplock @Resource=N'{resource}', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0; IF @LiveLock<0 THROW 57260, 'live continuation is already running',1;\nDECLARE @LiveAccessChanged bit=0, @LiveExecuted bit=0;\nBEGIN TRY\nIF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'17.0.1135.8' THROW 57261,'live continuation HEADERONLY schema is measured on SQL Server 17.0.1135.8 only',1;\nIF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{name}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND d.recovery_model IN (1,2) AND r.last_log_backup_lsn IS NOT NULL AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live continuation database identity/state changed',1;\n",
+        "USE [master]; SET NOCOUNT ON; SET XACT_ABORT ON;\nDECLARE @LiveLock int; EXEC @LiveLock=sys.sp_getapplock @Resource=N'{resource}', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0; IF @LiveLock<0 THROW 57260, 'live continuation is already running',1;\nDECLARE @LiveAccessChanged bit=0, @LiveExecuted bit=0;\nBEGIN TRY\nIF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'{engine}' THROW 57261,'live continuation SQL Server version changed',1;\nIF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{name}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND d.recovery_model IN (1,2) AND r.last_log_backup_lsn IS NOT NULL AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live continuation database identity/state changed',1;\n",
         quote_string(&artifact.identity.server),
         artifact.identity.database_guid,
         artifact.identity.family_guid,
@@ -307,53 +377,116 @@ pub fn require_idle_ras(
     _user: Option<&str>,
     _pwd: Option<&str>,
 ) -> Result<()> {
-    let version = rac_bounded(rac, &["agent", "version", endpoint], Duration::from_secs(5))?;
+    match ras_readiness(rac, endpoint, artifact, None)? {
+        RasReadiness::Idle => Ok(()),
+        RasReadiness::Busy => bail!(
+            "RAS lists sessions; cycle 1 is retained, cycle 2 was not started. End the owned sessions and run mssql-live-continue"
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasReadiness {
+    Idle,
+    Busy,
+}
+
+fn ras_readiness(
+    rac: &Path,
+    endpoint: &str,
+    artifact: &LiveArtifact,
+    deadline: Option<Instant>,
+) -> Result<RasReadiness> {
+    let timeout = || -> Result<Duration> {
+        let limit = Duration::from_secs(5);
+        if let Some(deadline) = deadline {
+            let time = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !time.is_zero(),
+                "live readiness deadline reached; cycle 1 is retained"
+            );
+            return Ok(time.min(limit));
+        }
+        Ok(limit)
+    };
+    let version = rac_bounded(rac, &["agent", "version", endpoint], timeout()?)?;
     let build = crate::mssql_platform_profile::parse_rac_agent_build(&version)?;
     require_saved_build(&artifact.verified_platform_profile, &build)?;
     let cluster = format!("--cluster={}", artifact.cluster_id);
     let ib = format!("--infobase={}", artifact.infobase_id);
     let registration = rac_bounded(
         rac,
-        &[
-            "infobase",
-            "summary",
-            "info",
-            cluster.as_str(),
-            ib.as_str(),
-            endpoint,
-        ],
-        Duration::from_secs(5),
+        &["infobase", "summary", "info", &cluster, &ib, endpoint],
+        timeout()?,
     )?;
-    crate::mssql_platform_profile::require_infobase_summary(
-        &registration,
-        Uuid::parse_str(&artifact.infobase_id)?,
-    )?;
+    let expected_ib = Uuid::parse_str(&artifact.infobase_id)?;
+    crate::mssql_platform_profile::require_infobase_summary(&registration, expected_ib)?;
     let text = rac_bounded_bytes(
         rac,
-        &[
-            "session",
-            "list",
-            &format!("--cluster={}", artifact.cluster_id),
-            &format!("--infobase={}", artifact.infobase_id),
-            endpoint,
-        ],
-        Duration::from_secs(5),
+        &["session", "list", &cluster, &ib, endpoint],
+        timeout()?,
     )?;
-    idle_session_inventory(&text)
+    session_readiness(&text, expected_ib)
+}
+
+fn session_readiness(text: &[u8], expected: Uuid) -> Result<RasReadiness> {
+    if text.iter().all(u8::is_ascii_whitespace) {
+        return Ok(RasReadiness::Idle);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut session = None;
+    let mut infobase = None;
+    let mut fields = false;
+    for line in text.split(|&byte| byte == b'\n').chain([&[][..]]) {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            if fields {
+                let id = session
+                    .take()
+                    .context("RAS readiness session UUID missing")?;
+                ensure!(
+                    infobase.take() == Some(expected) && ids.insert(id),
+                    "RAS readiness session belongs to another registration or is duplicated"
+                );
+                fields = false;
+            }
+            continue;
+        }
+        let separator = line
+            .iter()
+            .position(|&byte| byte == b':')
+            .context("unrecognized RAS readiness session row")?;
+        let key = line[..separator].trim_ascii();
+        ensure!(
+            !key.is_empty()
+                && key
+                    .iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-'),
+            "unrecognized RAS readiness session field"
+        );
+        fields = true;
+        let slot = match key {
+            b"session" => &mut session,
+            b"infobase" => &mut infobase,
+            _ => continue,
+        };
+        let value = std::str::from_utf8(line[separator + 1..].trim_ascii())?;
+        let value = Uuid::parse_str(value)?;
+        ensure!(
+            !value.is_nil() && slot.replace(value).is_none(),
+            "invalid or repeated RAS readiness identity"
+        );
+    }
+    Ok(RasReadiness::Busy)
 }
 
 fn require_saved_build(profile: &str, build: &str) -> Result<()> {
     ensure!(
-        profile == "platform-8.3.27.2214" && build == "8.3.27.2214",
+        CHECKPOINT_PROFILES
+            .iter()
+            .any(|(candidate, _)| candidate.id() == profile)
+            && profile.strip_prefix("platform-") == Some(build),
         "live continuation platform changed or is unsupported; cycle 2 was not started"
-    );
-    Ok(())
-}
-
-fn idle_session_inventory(text: &[u8]) -> Result<()> {
-    ensure!(
-        text.iter().all(u8::is_ascii_whitespace),
-        "warm/session readiness is not yet measured: RAS lists sessions; cycle 1 is retained, cycle 2 was not started. End the owned sessions and run mssql-live-continue"
     );
     Ok(())
 }
@@ -392,7 +525,7 @@ pub fn finish(
     interrupt: bool,
 ) -> Result<LiveContinueReport> {
     finish_with_binding(
-        client, artifact, path, rac, endpoint, user, pwd, interrupt, false,
+        client, artifact, path, rac, endpoint, user, pwd, interrupt, false, true,
     )
 }
 #[doc(hidden)]
@@ -418,6 +551,7 @@ pub fn finish_verified(
         pwd,
         interrupt,
         verification.physical_database_binding_verified,
+        false,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -427,10 +561,11 @@ fn finish_with_binding(
     path: &Path,
     rac: &Path,
     endpoint: &str,
-    user: Option<&str>,
-    pwd: Option<&str>,
+    _user: Option<&str>,
+    _pwd: Option<&str>,
     interrupt: bool,
     physical_database_binding_verified: bool,
+    wait: bool,
 ) -> Result<LiveContinueReport> {
     finish_with_readiness(
         client,
@@ -439,18 +574,71 @@ fn finish_with_binding(
         interrupt,
         physical_database_binding_verified,
         || {
-            let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-                crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2214,
-                client,
-                &artifact.identity.database,
+            let profile = checkpoint_profile(
+                &artifact.verified_platform_profile,
+                &artifact.sql_engine_version,
             )?;
-            ensure!(
-                storage.storage_schema_sha256 == artifact.storage_schema_sha256,
-                "live continuation storage profile changed; cycle 2 was not started"
-            );
-            require_idle_ras(rac, endpoint, artifact, user, pwd)
+            let deadline = wait.then(|| Instant::now() + Duration::from_secs(30));
+            await_idle_pair(deadline, |deadline| {
+                ensure!(
+                    identity(client, &artifact.identity.database)? == artifact.identity,
+                    "live continuation SQL identity changed; cycle 2 was not started"
+                );
+                let storage = crate::mssql_platform_profile::observe_mssql_storage_profile(
+                    profile,
+                    client,
+                    &artifact.identity.database,
+                )?;
+                ensure!(
+                    storage.storage_schema_sha256 == artifact.storage_schema_sha256,
+                    "live continuation storage profile changed; cycle 2 was not started"
+                );
+                ras_readiness(rac, endpoint, artifact, deadline)
+            })
         },
     )
+}
+
+fn await_idle_pair(
+    deadline: Option<Instant>,
+    mut observe: impl FnMut(Option<Instant>) -> Result<RasReadiness>,
+) -> Result<()> {
+    let remaining = |deadline: Instant| -> Result<Duration> {
+        let duration = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !duration.is_zero(),
+            "live readiness deadline reached; cycle 1 is retained"
+        );
+        Ok(duration)
+    };
+    let mut confirmed_idle = false;
+    let mut waiting_reported = false;
+    let mut poll_delay = Duration::from_millis(100);
+    loop {
+        if let Some(deadline) = deadline {
+            remaining(deadline)?;
+        }
+        let observation = observe(deadline)?;
+        let time = deadline.map(remaining).transpose()?;
+        match observation {
+            RasReadiness::Idle if confirmed_idle => return Ok(()),
+            RasReadiness::Idle => confirmed_idle = true,
+            RasReadiness::Busy => {
+                let time = time.context(
+                    "RAS lists sessions; end the owned sessions and run mssql-live-continue",
+                )?;
+                if !waiting_reported {
+                    eprintln!(
+                        "LIVE continuation is waiting for the operator to close the owned RAS sessions."
+                    );
+                    waiting_reported = true;
+                }
+                confirmed_idle = false;
+                std::thread::sleep(poll_delay.min(time));
+                poll_delay = (poll_delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 fn finish_with_readiness(
@@ -476,9 +664,14 @@ fn finish_with_readiness(
             physical_database_binding_verified,
         ));
     }
-    idle()?;
-    // Recheck the real RAS inventory immediately before the atomic header/append guard.
-    idle()?;
+    let readiness_started = Instant::now();
+    idle().with_context(|| {
+        format!(
+            "live idle readiness refused after {} ms",
+            readiness_started.elapsed().as_millis()
+        )
+    })?;
+    let readiness_check_ms = readiness_started.elapsed().as_millis();
     let state = validated_state(
         client,
         artifact,
@@ -497,7 +690,7 @@ fn finish_with_readiness(
         final_state.0 == 2,
         "cycle 2 completion is ambiguous; inspect retained artifact"
     );
-    Ok(report_with_binding(
+    let mut report = report_with_binding(
         path,
         if state.1 {
             "complete"
@@ -506,7 +699,9 @@ fn finish_with_readiness(
         },
         state.1,
         physical_database_binding_verified,
-    ))
+    );
+    report.readiness_check_ms = Some(readiness_check_ms);
+    Ok(report)
 }
 
 fn validated_state(
@@ -562,6 +757,7 @@ fn report_with_binding(
         cycle_2_executed: Some(executed),
         identity_source,
         physical_database_binding_verified,
+        readiness_check_ms: None,
         client_restart_required: true,
         detail: detail.to_owned(),
     }
@@ -574,6 +770,7 @@ pub fn unresolved(path: &Path, error: &anyhow::Error) -> LiveContinueReport {
         cycle_2_executed: None,
         identity_source: "rac_cluster_summary_plus_saved_sql_checkpoint",
         physical_database_binding_verified: false,
+        readiness_check_ms: None,
         client_restart_required: true,
         detail: format!(
             "completion not established; inspect retained artifact before retry: {error:#}"
@@ -602,7 +799,7 @@ pub fn run(args: &LiveContinueArgs) -> Result<LiveContinueReport> {
         user: args.sql_user.as_deref(),
         password: password.as_deref(),
         password_env: &args.sql_pwd_env,
-        trust_server_certificate: true,
+        trust_server_certificate: args.sqlcmd_trust_cert,
     })?;
     let SqlBackend::Client(client) = sql.backend() else {
         bail!("live continuation requires the built-in SQL client");
@@ -629,6 +826,88 @@ mod tests {
     use crate::mssql_main_activation::MainStorageRow;
     use crate::sql::{Dbms, ScriptVariables, SqlParam, SqlRow, SqlValue};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn temporary_busy_resets_idle_pair_and_identity_failure_aborts() {
+        let mut sequence = [
+            RasReadiness::Idle,
+            RasReadiness::Busy,
+            RasReadiness::Idle,
+            RasReadiness::Idle,
+        ]
+        .into_iter();
+        await_idle_pair(Some(Instant::now() + Duration::from_secs(2)), |_| {
+            Ok(sequence.next().unwrap())
+        })
+        .unwrap();
+        assert!(sequence.next().is_none());
+
+        let mut checks = 0;
+        let error = await_idle_pair(Some(Instant::now() + Duration::from_secs(2)), |_| {
+            checks += 1;
+            if checks == 1 {
+                return Ok(RasReadiness::Busy);
+            }
+            bail!("changed SQL identity")
+        })
+        .unwrap_err();
+        assert_eq!(checks, 2);
+        assert!(error.to_string().contains("changed SQL identity"));
+    }
+
+    #[test]
+    fn expired_readiness_attempt_cannot_accept_a_late_idle_sample() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let mut observations = 0;
+        let result = await_idle_pair(Some(deadline), |_| {
+            observations += 1;
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(RasReadiness::Idle)
+        });
+        assert!(result.unwrap_err().to_string().contains("deadline"));
+        assert!(observations <= 1);
+    }
+
+    #[test]
+    fn valid_busy_inventory_requires_exact_ib_and_distinct_sessions() {
+        let target = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let row = format!(
+            "session : {}\r\ninfobase : {target}\r\nuser-name : ",
+            Uuid::new_v4()
+        );
+        let mut oem = row.into_bytes();
+        oem.extend([0x90, 0x80, b'\r', b'\n']);
+        assert!(matches!(
+            session_readiness(&oem, target),
+            Ok(RasReadiness::Busy)
+        ));
+        assert!(session_readiness(&oem, other).is_err());
+        let mut duplicate = oem.clone();
+        duplicate.push(b'\n');
+        duplicate.extend(oem);
+        assert!(session_readiness(&duplicate, target).is_err());
+    }
+
+    #[test]
+    fn continuation_requires_explicit_sql_certificate_trust() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: LiveContinueArgs,
+        }
+
+        let base = ["continue", "--artifact", "saved.json", "--database", "lab"];
+        assert!(!Cli::try_parse_from(base).unwrap().args.sqlcmd_trust_cert);
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--sqlcmd-trust-cert"]))
+                .unwrap()
+                .args
+                .sqlcmd_trust_cert
+        );
+    }
 
     fn fixture() -> LiveArtifact {
         let recovery = MainActivationRecoverySnapshot {
@@ -766,8 +1045,10 @@ mod tests {
     #[test]
     fn delayed_runtime_upgrade_refuses_and_the_saved_build_is_mandatory() {
         assert!(require_saved_build("platform-8.3.27.2214", "8.3.27.2214").is_ok());
+        assert!(require_saved_build("platform-8.3.27.2342", "8.3.27.2342").is_ok());
         for (saved, actual) in [
             ("platform-8.3.27.2214", "8.5.1.1150"),
+            ("platform-8.3.27.2214", "8.3.27.2342"),
             ("platform-8.5.1.1150", "8.3.27.2214"),
             ("", "8.3.27.2214"),
         ] {
@@ -790,6 +1071,41 @@ mod tests {
                 .to_string()
                 .contains("SQL engine")
         );
+    }
+
+    #[test]
+    fn the_checkpoint_sql_layout_is_bound_to_the_exact_saved_pair() {
+        let mut saved = fixture();
+        saved.verified_platform_profile = "platform-8.3.27.2342".into();
+        assert!(saved.validate().is_err());
+        for version in [CURRENT_LIVE_SQL_VERSION, SQL_2022_RTM_LIVE_VERSION] {
+            saved.sql_engine_version = version.into();
+            assert!(saved.validate().is_ok());
+            assert!(
+                render_continue(&saved, false, false)
+                    .unwrap()
+                    .contains(version)
+            );
+        }
+        saved.verified_platform_profile = "platform-8.3.27.2214".into();
+        assert!(saved.validate().is_err());
+    }
+
+    #[test]
+    fn restored_fork_guard_requires_the_same_database_and_log_end_after_the_fork() {
+        let sql = checkpoint_fork_guard("restored'db");
+        for fragment in [
+            "DB_ID(N'restored''db')",
+            "b.database_name=N'restored''db'",
+            "b.database_guid=r.database_guid AND b.family_guid=r.family_guid",
+            "b.type='L' AND b.is_copy_only=0",
+            "b.last_recovery_fork_guid=r.recovery_fork_guid",
+            "b.last_lsn=r.last_log_backup_lsn",
+            "b.last_lsn>r.fork_point_lsn",
+            "THROW 57271",
+        ] {
+            assert!(sql.contains(fragment), "missing {fragment}");
+        }
     }
 
     #[test]
@@ -835,13 +1151,17 @@ mod tests {
 
     #[test]
     fn idle_inventory_refuses_every_nonempty_or_unrecognized_ras_response() {
-        idle_session_inventory(b"\r\n \t").unwrap();
+        let expected = Uuid::new_v4();
+        assert!(matches!(
+            session_readiness(b"\r\n \t", expected),
+            Ok(RasReadiness::Idle)
+        ));
         for response in [
             "session : 123\napp-id : 1CV8\nlast-active-at : 2026-10-01T12:00:00",
             "ERROR",
             "app-id : RAS",
         ] {
-            assert!(idle_session_inventory(response.as_bytes()).is_err());
+            assert!(session_readiness(response.as_bytes(), expected).is_err());
         }
     }
 
@@ -851,13 +1171,9 @@ mod tests {
         // wave2 service83 fixture; decoding this CP866 row as UTF-8 fails.
         let oem = b"user-name : \x80\xA4\xAC\xA8\xAD\xA8\xE1\xE2\xE0\xA0\xE2\xAE\xE0\r\n".to_vec();
         assert!(std::str::from_utf8(&oem).is_err());
+        let expected = Uuid::new_v4();
         for response in [oem.as_slice(), b"\0", b"\xFF", b"\xC2\xA0"] {
-            assert!(
-                idle_session_inventory(response)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cycle 2 was not started")
-            );
+            assert!(session_readiness(response, expected).is_err());
         }
     }
 
@@ -872,7 +1188,10 @@ mod tests {
                 Duration::from_secs(20),
             )
         };
-        idle_session_inventory(&call("exit 0").unwrap()).unwrap();
+        assert!(matches!(
+            session_readiness(&call("exit 0").unwrap(), Uuid::new_v4()),
+            Ok(RasReadiness::Idle)
+        ));
         for command in [
             "exit 7",
             "[Console]::Error.Write('fixture failure'); exit 0",
@@ -1127,6 +1446,13 @@ mod tests {
             .unwrap();
             assert_eq!(report.state, "already_complete");
             assert_eq!(report.cycle_2_executed, Some(false));
+            assert!(report.readiness_check_ms.is_none());
+            assert!(
+                serde_json::to_value(report)
+                    .unwrap()
+                    .get("readiness_check_ms")
+                    .is_none()
+            );
         }
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
@@ -1176,7 +1502,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(checks, 2);
+        assert_eq!(checks, 1);
         assert_eq!(client.calls.load(Ordering::SeqCst), 3);
         assert!(error.to_string().contains("post-append verification"));
         let report = unresolved(Path::new("saved.json"), &error);
@@ -1208,6 +1534,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(checks, 1);
         assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-        assert!(error.to_string().contains("cycle 2 was not started"));
+        let detail = format!("{error:#}");
+        assert!(detail.contains("live idle readiness refused after"));
+        assert!(detail.contains("cycle 2 was not started"));
     }
 }
