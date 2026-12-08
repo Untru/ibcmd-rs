@@ -1,16 +1,20 @@
-//! Independent read-only replay of the frozen compact File Table Field append.
+//! Independent read-only replay of frozen compact File Table Field changes.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
+    names::deflate,
     schema::external_data_source_layout as eds,
     service_cache::{DB_NAMES, configuration_rows, rows},
 };
-use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ExistingEdsFieldInput, ExistingEdsTableSource,
-    prepare_existing_eds_table_source, project_existing_eds_field,
+use ibcmd_restructure_engine::{
+    restructure::bootstrap::{
+        BootstrapProfile, ExistingEdsFieldInput, ExistingEdsTableSource,
+        prepare_existing_eds_table_source, project_existing_eds_field,
+    },
+    si::{self, Insertion, NewRecord},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -88,13 +92,14 @@ fn selected_eds_table_source_matches_independent_retained_table_row() -> Result<
     let other_owner = Uuid::parse_str("499a2129-4d7a-51d5-81cf-b3f35b2384f6")?;
     let table = Uuid::parse_str("2f441b89-e78b-5f9b-9082-d752312c92bb")?;
     let field = Uuid::parse_str("56908d43-12c1-500a-9880-d9a9c61ed429")?;
-    for (profile, build, before_hash, staged_hash, source_hash) in [
+    for (profile, build, before_hash, staged_hash, source_hash, inverse_hash) in [
         (
             BootstrapProfile::Platform83,
             "8.3.27.2214",
             "ef5cf6af4f334a21db18252d99bf4edff294175f0015e73d453b3cf2f48b7b5e",
             "080dd82fdbe5c9260c662aaef9328b70d70165474ea936adb60109b69aa86be8",
             "ad1387d898164ea085ba105cf93b7938505b9bc70b5363cbba7ac94f1204275a",
+            "a0b02a2731df2094bf5db14f7935f35099db37cf200b92e6e503a4b1a3965e50",
         ),
         (
             BootstrapProfile::Platform85,
@@ -102,6 +107,7 @@ fn selected_eds_table_source_matches_independent_retained_table_row() -> Result<
             "2fa204e8c4810a685de63d7ab7160b0758ae489dafdb70763ae53dec4590a1a6",
             "19bee63ce28f1443689d0a5a3814e1639df92536c643ff33c86b986d614a2f25",
             "59a1edd6d5238a83a7ec459d8030cc57cc16283c7da4012a12bdb9faa9d0c0da",
+            "35a4d807f62ad5de0716e70ffc673b8b7d45578549149a65c33ac0a92e1321e8",
         ),
     ] {
         let folder = Path::new(&path).join(build).join("extra-field");
@@ -130,6 +136,22 @@ fn selected_eds_table_source_matches_independent_retained_table_row() -> Result<
         let mut retained = active.clone();
         retained.insert(table.to_string(), edit.packed);
         assert!(prepare(&retained, owner, SOURCE, &xml)?.is_none());
+        let inverse_xml = std::fs::read(
+            Path::new(&path)
+                .join(build)
+                .join("root-comment/source")
+                .join(SOURCE),
+        )?;
+        assert_eq!(format!("{:x}", Sha256::digest(&inverse_xml)), inverse_hash);
+        let inverse = prepare(&retained, owner, SOURCE, &inverse_xml)
+            .with_context(|| format!("{build} selected retained Table inverse from XML"))?
+            .context("independent inverse source yielded no row replacement")?;
+        assert_eq!((inverse.table, inverse.field), (table, field));
+        assert_eq!(
+            inflate_complete_row(&inverse.packed)?,
+            inflate_complete_row(&active[&table.to_string()])?
+        );
+        assert!(prepare(&active, owner, SOURCE, &inverse_xml)?.is_none());
         assert!(prepare(&active, other_owner, SOURCE, &xml).is_err());
         assert!(prepare(&active, owner, &SOURCE.to_lowercase(), &xml).is_err());
         assert!(prepare(&active, owner, &SOURCE.replace('/', "\\"), &xml).is_err());
@@ -178,7 +200,7 @@ fn selected_eds_table_source_matches_independent_retained_table_row() -> Result<
                 "{build} accepted {case}"
             );
         }
-        println!("{build}: selected Table matches entire independent row, repeat and 9 refusals");
+        println!("{build}: selected Table append and inverse match independent rows");
     }
     Ok(())
 }
@@ -190,6 +212,7 @@ fn retained_eds_field_matches_frozen_file_cache_transition() -> Result<()> {
         .context("missing retained EDS oracle directory")?;
     let owner = Uuid::parse_str("aec490cd-e283-58f4-817b-202c949beef1")?;
     let field = Uuid::parse_str("56908d43-12c1-500a-9880-d9a9c61ed429")?;
+    let table = "2f441b89-e78b-5f9b-9082-d752312c92bb";
     let other = Uuid::parse_str("499a2129-4d7a-51d5-81cf-b3f35b2384f6")?;
     let owner_file =
         |id: Uuid| format!("{}{id}_{}", eds::FILE_OWNER_PREFIX, Uuid::nil()).to_ascii_lowercase();
@@ -302,6 +325,132 @@ fn retained_eds_field_matches_frozen_file_cache_transition() -> Result<()> {
             error
                 .to_string()
                 .contains("held EDB owner preimage differs"),
+            "{error:#}"
+        );
+
+        let mut restored = final_config.clone();
+        restored.insert(table.to_owned(), active[table].clone());
+        let inverse = project_existing_eds_field(&ExistingEdsFieldInput {
+            before: &final_config,
+            effective: &restored,
+            params: &final_params,
+            files: &final_files,
+            owner,
+            profile,
+        })
+        .with_context(|| format!("{build} inverse retained Field archive projection"))?;
+        assert_eq!(inverse.field, Some(field));
+        let names: BTreeSet<_> = inverse.params.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from([rows::REGISTRY, rows::XDTO]));
+        for cache in inverse.params {
+            assert_eq!(
+                inflate_complete_row(&cache.bytes)?,
+                inflate_complete_row(&old_params[&cache.name.to_ascii_lowercase()])?,
+                "{build} restored {}",
+                cache.name,
+            );
+        }
+        assert_eq!(inverse.owner_before, final_owners[&changed_name]);
+        assert_eq!(inverse.owner_after, old_owners[&changed_name]);
+        let stale_inverse = project_existing_eds_field(&ExistingEdsFieldInput {
+            before: &final_config,
+            effective: &restored,
+            params: &final_params,
+            files: &old_files,
+            owner,
+            profile,
+        })
+        .expect_err("prior-generation EDB cannot authorize inverse");
+        assert!(
+            stale_inverse
+                .to_string()
+                .contains("held EDB owner preimage differs")
+        );
+        let other_id = other.to_string();
+        let peer = String::from_utf8(inflate_complete_row(&restored[&other_id])?)?;
+        let referring = peer.replacen(
+            "{0},\"\",0,0,",
+            &format!("{{0}},\"{}\",0,0,", field.to_string().to_ascii_uppercase()),
+            1,
+        );
+        assert_ne!(referring, peer);
+        let mut active_with_reference = final_config.clone();
+        let mut effective_with_reference = restored.clone();
+        let referencing_peer = deflate(referring.as_bytes())?;
+        active_with_reference.insert(other_id.clone(), referencing_peer.clone());
+        effective_with_reference.insert(other_id, referencing_peer);
+        let error = project_existing_eds_field(&ExistingEdsFieldInput {
+            before: &active_with_reference,
+            effective: &effective_with_reference,
+            params: &final_params,
+            files: &final_files,
+            owner,
+            profile,
+        })
+        .expect_err("a held peer descriptor may still reference the removed Field");
+        assert!(
+            error.to_string().contains("references removed EDS Field"),
+            "{error:#}"
+        );
+
+        let mut active_with_asset = final_config.clone();
+        let mut effective_with_asset = restored.clone();
+        let asset_name = format!("{table}.unrepresented");
+        active_with_asset.insert(
+            asset_name.clone(),
+            deflate(b"unrepresented retained asset")?,
+        );
+        effective_with_asset.insert(asset_name, deflate(b"unrepresented retained asset")?);
+        let error = project_existing_eds_field(&ExistingEdsFieldInput {
+            before: &active_with_asset,
+            effective: &effective_with_asset,
+            params: &final_params,
+            files: &final_files,
+            owner,
+            profile,
+        })
+        .expect_err("an unrepresented retained row must block removal");
+        assert!(
+            error
+                .to_string()
+                .contains("unrepresented retained EDS descriptor row"),
+            "{error:#}"
+        );
+        let registry_name = rows::REGISTRY.to_ascii_lowercase();
+        let registry = inflate_complete_row(&final_params[&registry_name])?;
+        let parsed = si::parse(&registry)?;
+        let field_id = field.to_string();
+        let field_index = parsed.index_of(&field_id).context("held Field missing")?;
+        let orphaned_record = NewRecord {
+            uuid: "4a0c7b9f-9c15-4b20-97f4-c69ee5cddb27".to_owned(),
+            parent: field_id,
+            kind: parsed.records[field_index].kind,
+            name: "NoncontiguousChild".to_owned(),
+            synonyms: Vec::new(),
+            flags: (0, 0),
+        };
+        let aliased_registry = si::insert_records(
+            &registry,
+            &parsed,
+            &[Insertion {
+                at: 0,
+                records: vec![orphaned_record],
+            }],
+        )?;
+        let mut aliased_params = final_params.clone();
+        aliased_params.insert(registry_name, deflate(&aliased_registry)?);
+        let Err(error) = project_existing_eds_field(&ExistingEdsFieldInput {
+            before: &final_config,
+            effective: &restored,
+            params: &aliased_params,
+            files: &final_files,
+            owner,
+            profile,
+        }) else {
+            panic!("a retained Registry record cannot be orphaned by field removal");
+        };
+        assert!(
+            error.to_string().contains("bound Registry leaf"),
             "{error:#}"
         );
 

@@ -1085,7 +1085,7 @@ pub fn verify_staged_child(
 }
 
 /// Reconstruct a selected existing Table against the caller's closed source
-/// graph, keeping the complete retained descriptor except for one new Field.
+/// graph, keeping the complete retained descriptor except for one tail Field.
 #[doc(hidden)]
 pub fn compile_retained_table_field(
     path: &std::path::Path,
@@ -1093,7 +1093,7 @@ pub fn compile_retained_table_field(
     stored: &Brace,
     export: &ExportContext,
     context: &super::DescriptorContext,
-) -> Result<Option<(uuid::Uuid, Brace)>> {
+) -> Result<Option<(RetainedTableFieldChange, Brace)>> {
     use super::xml::MetadataXml;
 
     let document = MetadataXml::parse(original)?;
@@ -1126,8 +1126,8 @@ pub fn compile_retained_table_field(
     if compiled == *stored {
         return Ok(None);
     }
-    let field = appended_table_field(stored, &compiled, &table.uuid)?
-        .ok_or_else(|| anyhow!("selected EDS Table is not one retained Field append"))?;
+    let field = retained_table_field_change(stored, &compiled, &table.uuid)?
+        .ok_or_else(|| anyhow!("selected EDS Table is not one measured retained Field change"))?;
     Ok(Some((field, compiled)))
 }
 
@@ -1309,14 +1309,44 @@ pub fn is_retained_table_descriptor(stored: &Brace, table: &str) -> bool {
         && row.items(schema::FIELDS_COLLECTION).is_ok()
 }
 
-/// Read the measured append-only transition of one inline Field on a retained
-/// Table descriptor. The caller must still bind the enclosing owner and its
-/// stored cache preimages before authorizing service publication.
-pub fn appended_table_field(
+/// Direction and identity of a single change at the end of the field list.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedTableFieldChange {
+    Append(uuid::Uuid),
+    Remove(uuid::Uuid),
+}
+
+impl RetainedTableFieldChange {
+    pub fn field(self) -> uuid::Uuid {
+        match self {
+            Self::Append(id) | Self::Remove(id) => id,
+        }
+    }
+}
+
+/// Verify one appended or removed tail member with all prior tokens retained.
+/// The caller binds the field type, enclosing owner and service preimages.
+#[doc(hidden)]
+pub fn retained_table_field_change(
     before: &Brace,
     after: &Brace,
     table: &str,
-) -> Result<Option<uuid::Uuid>> {
+) -> Result<Option<RetainedTableFieldChange>> {
+    if let Some(field) = appended_table_field(before, after, table)? {
+        return Ok(Some(RetainedTableFieldChange::Append(field)));
+    }
+    if let Some(field) = appended_table_field(after, before, table)?
+        && !Row::parse(after, schema::TABLE_KIND)?
+            .items(schema::FIELDS_COLLECTION)?
+            .is_empty()
+    {
+        return Ok(Some(RetainedTableFieldChange::Remove(field)));
+    }
+    Ok(None)
+}
+
+fn appended_table_field(before: &Brace, after: &Brace, table: &str) -> Result<Option<uuid::Uuid>> {
     let old = Row::parse(before, schema::TABLE_KIND)?;
     let new = Row::parse(after, schema::TABLE_KIND)?;
     anyhow::ensure!(
@@ -1683,6 +1713,14 @@ mod tests {
         fields[schema::COLLECTION_COUNT_SLOT] =
             Brace::atom(fields.len() - schema::COLLECTION_ITEMS_START);
         assert_eq!(appended_table_field(&before, &after, &table)?, Some(id));
+        assert_eq!(
+            retained_table_field_change(&before, &after, &table)?,
+            Some(RetainedTableFieldChange::Append(id))
+        );
+        assert_eq!(
+            retained_table_field_change(&after, &before, &table)?,
+            Some(RetainedTableFieldChange::Remove(id))
+        );
 
         let mut altered = after.clone();
         let fields = altered.as_list_mut().unwrap()[collection]
@@ -1692,7 +1730,20 @@ mod tests {
             Brace::str("Changed state before append");
         assert_eq!(appended_table_field(&before, &altered, &table)?, None);
         assert_eq!(appended_table_field(&after, &before, &table)?, None);
+        assert_eq!(
+            retained_table_field_change(&altered, &before, &table)?,
+            None
+        );
         assert!(appended_table_field(&before, &after, &Uuid::new_v4().to_string()).is_err());
+
+        let mut empty = before.clone();
+        let fields = empty.as_list_mut().unwrap()[collection]
+            .as_list_mut()
+            .unwrap();
+        fields.truncate(schema::COLLECTION_ITEMS_START);
+        fields[schema::COLLECTION_COUNT_SLOT] = Brace::atom(0);
+        assert_eq!(retained_table_field_change(&before, &empty, &table)?, None);
+        assert_eq!(retained_table_field_change(&after, &empty, &table)?, None);
 
         let mut aliased = after;
         let fields = aliased.as_list_mut().unwrap()[collection]
