@@ -15,8 +15,6 @@ use ibcmd_metadata_model::metadata_model::{
 )]
 mod fixture {
     mod product {
-        pub(super) use ibcmd_compiler::compiler;
-        pub(super) use ibcmd_compiler_families::profile_registry;
         pub(super) use ibcmd_metadata_model::metadata_model;
     }
 
