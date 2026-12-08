@@ -606,14 +606,13 @@ mod tests {
         };
         let local = controls("");
         let declared = r#"<Attributes><Attribute name="Caption" id="4"/></Attributes>"#;
-        let main = wrap(&format!(
-            "{declared}{}",
-            controls("<DataPath>Caption</DataPath>")
-        ));
-        let source = wrap(&format!(
-            "{local}<BaseForm version='2.20'>{local}</BaseForm>"
-        ));
-        let inherited = project(source.as_bytes(), main.as_bytes()).unwrap();
+        let main = root(
+            &format!("{declared}{}", controls("<DataPath>Caption</DataPath>")),
+            "",
+        );
+        let source = root(&local, &snapshot_of(&local));
+        let inherited =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
         let expected = source.replace(title, "").replace(choice, "");
         assert!(crate::equal_ignoring_source_formatting(
             &inherited,
@@ -621,10 +620,8 @@ mod tests {
         ));
 
         let bound = controls("<DataPath>Caption</DataPath>");
-        let own = wrap(&format!(
-            "{declared}{bound}<BaseForm version='2.20'>{bound}</BaseForm>"
-        ));
-        assert!(project(own.as_bytes(), main.as_bytes()).is_none());
+        let own = root(&format!("{declared}{bound}"), &snapshot_of(&bound));
+        assert!(project_inherited_form_bindings(own.as_bytes(), main.as_bytes()).is_none());
     }
 
     #[test]
