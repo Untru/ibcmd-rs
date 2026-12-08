@@ -11,6 +11,7 @@ description = "Vocabularies of the 1C native records: platform types and type pa
 anyhow = "1.0"
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 ibcmd-form-schema = { path = "../ibcmd-form-schema" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 # The raw inflater `inflate_raw_deflate` wraps.
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 ibcmd-schema = { path = "../ibcmd-schema" }

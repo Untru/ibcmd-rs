@@ -10,6 +10,7 @@ pub mod dcs_schema;
 pub mod dcs_storage;
 pub mod dcs_template;
 mod dialect;
+pub mod edits;
 pub mod extension_root;
 mod form_choice_parameters;
 pub mod import_forms;
@@ -85,6 +86,7 @@ pub use dialect::{
     NamespaceMatcher, ParseDialectIdError, PropertyOrderRule, RootSignature, RuleProvenance,
     XmlEncoding, bundled_dialect_registry,
 };
+pub use edits::{XmlEditElement, XmlEditError, XmlEdits};
 pub use form_choice_parameters::{
     FormChoiceParametersEmitError, emit_form_choice_parameter_links, emit_form_choice_parameters,
 };

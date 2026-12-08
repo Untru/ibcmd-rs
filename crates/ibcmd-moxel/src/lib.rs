@@ -22,9 +22,11 @@ use ibcmd_1c_text::{
 };
 use serde::Serialize;
 
+mod chart_v85;
 mod mxl_ir;
 mod root_helpers;
 
+pub use chart_v85::up_convert_chart_records_8_5_1;
 pub use mxl_ir::{MxlDiagnostic, MxlDiagnosticStage};
 use mxl_ir::{MxlFormatReferenceMap, MxlPaletteProvenance, MxlSpreadsheetWritePlan};
 use root_helpers::{STD_PICTURE_INFORMATION_UUID, STD_PICTURE_SAVE_FILE_UUID};

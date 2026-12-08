@@ -44,6 +44,87 @@ pub fn is_canonical_uuid(text: &str) -> bool {
         })
 }
 
+/// Bitmask flags stored in native shortcut tuples `{0,<vk>,<modifiers>}`.
+pub const SHORTCUT_MODIFIER_SHIFT: u16 = 4;
+pub const SHORTCUT_MODIFIER_CTRL: u16 = 8;
+pub const SHORTCUT_MODIFIER_ALT: u16 = 16;
+
+const SHORTCUT_NAMED_KEYS: &[(u16, &str)] = &[
+    (8, "BackSpace"),
+    (13, "Enter"),
+    (27, "Esc"),
+    (32, "Space"),
+    (106, "Num *"),
+    (107, "Num +"),
+    (109, "Num -"),
+    (110, "Num ."),
+    (111, "Num /"),
+];
+
+/// Maps a native virtual-key code from `{0,<vk>,<modifiers>}` to its XML name.
+pub fn shortcut_key_name(key_code: u16) -> Option<String> {
+    if let Some((_, name)) = SHORTCUT_NAMED_KEYS
+        .iter()
+        .find(|(code, _)| *code == key_code)
+    {
+        return Some((*name).to_owned());
+    }
+    match key_code {
+        48..=57 | 65..=90 => Some(char::from_u32(u32::from(key_code))?.to_string()),
+        96..=105 => Some(format!("Num {}", key_code - 96)),
+        112..=123 => Some(format!("F{}", key_code - 111)),
+        _ => None,
+    }
+}
+
+/// Maps an XML shortcut key name to its native virtual-key code.
+pub fn shortcut_key_code(key: &str) -> Option<u16> {
+    if let Some((code, _)) = SHORTCUT_NAMED_KEYS.iter().find(|(_, name)| *name == key) {
+        return Some(*code);
+    }
+    if let Some(digit) = key.strip_prefix("Num ") {
+        let digit: u16 = digit.parse().ok()?;
+        return (digit <= 9).then_some(96 + digit);
+    }
+    if let Some(number) = key.strip_prefix('F').filter(|rest| !rest.is_empty()) {
+        let number: u16 = number.parse().ok()?;
+        return (1..=12).contains(&number).then_some(111 + number);
+    }
+    let mut chars = key.chars();
+    let single = chars.next()?;
+    if chars.next().is_some() || !(single.is_ascii_uppercase() || single.is_ascii_digit()) {
+        return None;
+    }
+    u16::try_from(u32::from(single)).ok()
+}
+
+/// Formats an XML `<Shortcut>` spelling into its native `{0,<vk>,<modifiers>}`
+/// braced representation (accepts Windows modifier names `Ctrl`/`Alt`/`Shift`).
+pub fn format_shortcut_value(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (modifiers, key) = if let Some(prefix) = text.strip_suffix("Num +") {
+        (prefix.strip_suffix('+').unwrap_or(prefix), "Num +")
+    } else {
+        match text.rsplit_once('+') {
+            Some((prefix, key)) => (prefix, key),
+            None => ("", text),
+        }
+    };
+    let code = shortcut_key_code(key)?;
+    let mut mask = 0u16;
+    if !modifiers.is_empty() {
+        for modifier in modifiers.split('+') {
+            mask |= match modifier {
+                "Shift" => SHORTCUT_MODIFIER_SHIFT,
+                "Ctrl" => SHORTCUT_MODIFIER_CTRL,
+                "Alt" => SHORTCUT_MODIFIER_ALT,
+                _ => return None,
+            };
+        }
+    }
+    Some(format!("{{0,{code},{mask}}}"))
+}
+
 /// Logical 12-member root trailer panel slots in rev-59 Forms.
 pub const FORM_V59_PANEL_SLOTS: &[usize] = &[2, 3, 9];
 pub const FORM_V59_TRAILER_LEN: usize = 12;
@@ -974,12 +1055,466 @@ pub static SELECTED_ROWS_USE_VALUES: ValueMap = ValueMap::new(&[
 ]);
 
 // ---------------------------------------------------------------------------
+// Single-source 8.5.1 root trailer & delta member helper schemas
+// (previously duplicated as 4 standalone micro-schema files in ibcmd-form-schema)
+// ---------------------------------------------------------------------------
+
+/// Classification of one member inside a native revision-59 form root trailer.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormRootV85TrailerMember {
+    Absent,
+    Present,
+    Revision,
+    GeneratedPanel(usize),
+    Other,
+}
+
+impl FormRootV85TrailerMember {
+    pub fn scalar(raw: &str) -> Self {
+        match raw.trim() {
+            "0" => Self::Absent,
+            "1" => Self::Present,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn record(fields: &[&str]) -> Self {
+        if fields.len() >= 2
+            && fields.first().map(|value| value.trim()) == Some(FORM_ROOT_REVISION_8_5_1)
+        {
+            return Self::Revision;
+        }
+        // An empty native revision-22 auto command bar has no child pairs.
+        // All scalar/primitive defaults are checked; a styled or configured
+        // payload is outside this profile, even if its first field is 22.
+        const EMPTY: [&str; 29] = [
+            "22",
+            "",
+            "1",
+            "0",
+            "0",
+            "9",
+            "",
+            "{1,0}",
+            "{1,0}",
+            "0",
+            "1",
+            "0",
+            "0",
+            "0",
+            "2",
+            "2",
+            "{4,4,{0},4}",
+            "{8,3,0,1,100}",
+            "{0,0,0}",
+            "1",
+            "{1,0,1,0}",
+            "0",
+            "1",
+            "0",
+            "0",
+            "0",
+            "3",
+            "3",
+            "0",
+        ];
+        if fields.len() != EMPTY.len() {
+            return Self::Other;
+        }
+        for (index, expected) in EMPTY.iter().enumerate() {
+            if expected.is_empty() {
+                continue;
+            }
+            let compact = fields[index]
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace())
+                .collect::<String>();
+            if compact != *expected {
+                return Self::Other;
+            }
+        }
+        let name = fields[6].trim();
+        if name.len() < 2 || !name.starts_with('"') || !name.ends_with('"') {
+            return Self::Other;
+        }
+        let mut chars = name[1..name.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '"' && chars.next() != Some('"') {
+                return Self::Other;
+            }
+        }
+        let Some(identity) = fields[1]
+            .trim()
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+        else {
+            return Self::Other;
+        };
+        let Some((id, class)) = identity.split_once(',') else {
+            return Self::Other;
+        };
+        let class = class.trim();
+        if !is_canonical_uuid(class) || !class.eq_ignore_ascii_case(FORM_ITEM_CLASS_UUID) {
+            return Self::Other;
+        }
+        match id.trim() {
+            "-2" => Self::GeneratedPanel(0),
+            "-3" => Self::GeneratedPanel(1),
+            "-4" => Self::GeneratedPanel(2),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Unique physical boundary and the twelve logical appended members of a rev-59 form root.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FormRootV85TrailerSchema {
+    revision_index: usize,
+    appended_start: usize,
+    logical: [usize; Self::LOGICAL_MEMBERS],
+    panels: Vec<usize>,
+}
+
+impl FormRootV85TrailerSchema {
+    pub const REVISION: &'static str = FORM_ROOT_REVISION_8_5_1;
+    pub const LOGICAL_MEMBERS: usize = FORM_V59_TRAILER_LEN;
+    const RETAINED_PREFIX: usize = 2;
+    const PANEL_SLOTS: [usize; 3] = [2, 3, 9];
+
+    pub fn from_raw_layout(
+        revision: Option<&str>,
+        member_count: usize,
+        mut classify: impl FnMut(usize) -> FormRootV85TrailerMember,
+    ) -> Option<Self> {
+        if revision.map(str::trim) != Some(Self::REVISION) {
+            return None;
+        }
+        let mut found = None;
+        for panel_count in 0..=Self::PANEL_SLOTS.len() {
+            let Some(revision_index) = member_count
+                .checked_sub(Self::LOGICAL_MEMBERS + Self::RETAINED_PREFIX + panel_count)
+            else {
+                continue;
+            };
+            if classify(revision_index) != FormRootV85TrailerMember::Revision {
+                continue;
+            }
+            let appended_start = revision_index + Self::RETAINED_PREFIX;
+            let mut cursor = appended_start;
+            let mut logical = [0; Self::LOGICAL_MEMBERS];
+            let mut panels = Vec::new();
+            let mut valid = true;
+            for (slot, physical) in logical.iter_mut().enumerate() {
+                if cursor >= member_count {
+                    valid = false;
+                    break;
+                }
+                *physical = cursor - appended_start;
+                let member = classify(cursor);
+                cursor += 1;
+                if let Some(role) = Self::PANEL_SLOTS.iter().position(|known| *known == slot) {
+                    match member {
+                        FormRootV85TrailerMember::Absent => {}
+                        FormRootV85TrailerMember::Present
+                            if cursor < member_count
+                                && classify(cursor)
+                                    == FormRootV85TrailerMember::GeneratedPanel(role) =>
+                        {
+                            panels.push(cursor - appended_start);
+                            cursor += 1;
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid || cursor != member_count || panels.len() != panel_count {
+                continue;
+            }
+            let profile = Self {
+                revision_index,
+                appended_start,
+                logical,
+                panels,
+            };
+            if found.replace(profile).is_some() {
+                return None;
+            }
+        }
+        found
+    }
+
+    pub const fn revision_index(&self) -> usize {
+        self.revision_index
+    }
+    pub const fn appended_start(&self) -> usize {
+        self.appended_start
+    }
+    pub const fn logical_members(&self) -> &[usize; Self::LOGICAL_MEMBERS] {
+        &self.logical
+    }
+    pub fn generated_panels(&self) -> &[usize] {
+        &self.panels
+    }
+}
+
+/// Helper descriptor for `Form.ChildItemsTitleLocation` backed by [`FORM_DELTAS`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct FormRootChildItemsTitleLocationSchema;
+
+impl FormRootChildItemsTitleLocationSchema {
+    pub const FORM_XML_NAME: &'static str = "Form";
+    pub const REVISION: &'static str = FORM_ROOT_REVISION_8_5_1;
+    pub const XML_NAME: &'static str = F_FORM_CHILD_ITEMS_TITLE_LOCATION.0;
+    pub const XML_NAMESPACE: &'static str = FORM_LOGFORM_NS;
+    pub const VALUES: &'static [(&'static str, Option<&'static str>)] = &[
+        ("0", None),
+        ("1", Some("Left")),
+        ("2", Some("LeftIfPossible")),
+        ("3", Some("Top")),
+    ];
+
+    pub const fn tail_slot() -> usize {
+        8
+    }
+
+    pub fn from_raw_layout(tail_members: usize) -> Option<Self> {
+        (tail_members == FORM_V59_TRAILER_LEN).then_some(Self)
+    }
+
+    pub fn complete_xml_child_order<'a>(
+        parent: &str,
+        existing: &'a [&'static str],
+    ) -> std::borrow::Cow<'a, [&'static str]> {
+        if parent != Self::FORM_XML_NAME || existing.contains(&Self::XML_NAME) {
+            return std::borrow::Cow::Borrowed(existing);
+        }
+        let Some(anchor) = existing.iter().position(|name| *name == "AutoFillCheck") else {
+            return std::borrow::Cow::Borrowed(existing);
+        };
+        let mut order = existing.to_vec();
+        order.insert(anchor, Self::XML_NAME);
+        std::borrow::Cow::Owned(order)
+    }
+}
+
+/// Helper descriptor for `Table.HierarchyPanelLocation` backed by [`TABLE_DELTAS`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct FormTableHierarchyPanelLocationSchema;
+
+impl FormTableHierarchyPanelLocationSchema {
+    pub const TABLE_XML_NAME: &'static str = "Table";
+    pub const REVISION: &'static str = "73";
+    pub const XML_NAME: &'static str = F_TABLE_HIERARCHY_PANEL_LOCATION.0;
+    pub const XML_NAMESPACE: &'static str = FORM_LOGFORM_NS;
+    pub const VALUES: &'static [(&'static str, Option<&'static str>)] =
+        &[("0", None), ("1", Some("None"))];
+
+    pub const fn tail_slot() -> usize {
+        2
+    }
+
+    pub fn from_raw_layout(revision: &str, tail_members: usize) -> Option<Self> {
+        (revision == Self::REVISION && tail_members == TABLE_V73_TAIL_LEN).then_some(Self)
+    }
+
+    pub fn complete_xml_child_order<'a>(
+        parent: &str,
+        existing: &'a [&'static str],
+    ) -> std::borrow::Cow<'a, [&'static str]> {
+        if parent != Self::TABLE_XML_NAME || existing.contains(&Self::XML_NAME) {
+            return std::borrow::Cow::Borrowed(existing);
+        }
+        let Some(anchor) = existing
+            .iter()
+            .position(|name| *name == "SearchControlLocation")
+        else {
+            return std::borrow::Cow::Borrowed(existing);
+        };
+        let mut order = existing.to_vec();
+        order.insert(anchor + 1, Self::XML_NAME);
+        std::borrow::Cow::Owned(order)
+    }
+}
+
+/// Helper descriptor for `Table.MarkRequiredComplete` backed by [`TABLE_DELTAS`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct FormTableMarkRequiredCompleteSchema;
+
+impl FormTableMarkRequiredCompleteSchema {
+    pub const TABLE_XML_NAME: &'static str = "Table";
+    pub const REVISION: &'static str = "73";
+    pub const XML_NAME: &'static str = F_TABLE_MARK_REQUIRED_COMPLETE.0;
+    pub const XML_NAMESPACE: &'static str = FORM_LOGFORM_NS;
+    pub const VALUES: &'static [(&'static str, Option<&'static str>)] =
+        &[("0", Some("false")), ("1", Some("true")), ("2", None)];
+
+    pub const fn tail_slot() -> usize {
+        15
+    }
+
+    pub fn from_raw_layout(revision: &str, tail_members: usize) -> Option<Self> {
+        (revision == Self::REVISION && tail_members == TABLE_V73_TAIL_LEN).then_some(Self)
+    }
+
+    pub fn complete_xml_child_order<'a>(
+        parent: &str,
+        existing: &'a [&'static str],
+    ) -> std::borrow::Cow<'a, [&'static str]> {
+        if parent != Self::TABLE_XML_NAME || existing.contains(&Self::XML_NAME) {
+            return std::borrow::Cow::Borrowed(existing);
+        }
+        let Some(anchor) = existing
+            .iter()
+            .position(|name| *name == "AutoMarkIncomplete")
+        else {
+            return std::borrow::Cow::Borrowed(existing);
+        };
+        let mut order = existing.to_vec();
+        order.insert(anchor + 1, Self::XML_NAME);
+        std::borrow::Cow::Owned(order)
+    }
+}
+
+/// Applies all schema-declared 8.5.1 XML child-order deltas to a base order list.
+pub fn complete_xml_2_21_child_order(
+    parent_tag: &str,
+    base: &'static [&'static str],
+) -> std::borrow::Cow<'static, [&'static str]> {
+    let order = FormRootChildItemsTitleLocationSchema::complete_xml_child_order(parent_tag, base);
+    let order = FormTableHierarchyPanelLocationSchema::complete_xml_child_order(parent_tag, &order);
+    let order = FormTableMarkRequiredCompleteSchema::complete_xml_child_order(parent_tag, &order);
+    std::borrow::Cow::Owned(order.into_owned())
+}
+
+// ---------------------------------------------------------------------------
 // Form root fields
 // ---------------------------------------------------------------------------
 
+pub const F_FORM_GROUP: FieldId = FieldId("Group");
+pub const F_FORM_WINDOW_OPENING_MODE: FieldId = FieldId("WindowOpeningMode");
+pub const F_FORM_COMMAND_BAR_LOCATION: FieldId = FieldId("CommandBarLocation");
+pub const F_FORM_SHOW_COMMAND_BAR: FieldId = FieldId("ShowCommandBar");
 pub const F_FORM_CHILD_ITEMS_WIDTH: FieldId = FieldId("ChildItemsWidth");
 pub const F_FORM_CHILD_ITEMS_TITLE_LOCATION: FieldId = FieldId("ChildItemsTitleLocation");
 pub const F_FORM_AUTO_FILL_CHECK: FieldId = FieldId("AutoFillCheck");
+
+pub static WINDOW_OPENING_MODE_ALL_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("DontBlock"),
+        edt: Some("DontBlock"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("LockOwner"),
+        edt: Some("LockOwner"),
+    },
+    EnumEntry {
+        brace: "1_83",
+        xml: Some("LockOwnerWindow"),
+        edt: Some("LockOwnerWindow"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("LockWholeInterface"),
+        edt: Some("LockWholeInterface"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: None,
+        edt: None,
+    },
+]);
+
+pub static COMMAND_BAR_LOCATION_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Top"),
+        edt: Some("Top"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Bottom"),
+        edt: Some("Bottom"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("None"),
+        edt: Some("None"),
+    },
+]);
+
+pub static COMPLEX_SETTINGS_VIEW_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Show"),
+        edt: Some("Show"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: None,
+        edt: None,
+    },
+]);
+
+pub static CONTROL_REPRESENTATION_ALL_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Button"),
+        edt: Some("Button"),
+    },
+    EnumEntry {
+        brace: "1_83",
+        xml: Some("Picture"),
+        edt: Some("Picture"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("ButtonInParentElement"),
+        edt: Some("ButtonInParentElement"),
+    },
+]);
+
+pub static CHECK_BOX_TYPE_ALL_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "0_83",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("CheckBox"),
+        edt: Some("CheckBox"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Tumbler"),
+        edt: Some("Tumbler"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("Switcher"),
+        edt: Some("Switcher"),
+    },
+]);
 
 pub static CHILD_ITEMS_TITLE_LOCATION_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
@@ -1030,6 +1565,60 @@ pub static CHILD_ITEMS_WIDTH_VALUES: ValueMap = ValueMap::new(&[
 const FORM_SLOTS_V50: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
 const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_FORM_GROUP,
+        value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "Group",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "group",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_FORM_WINDOW_OPENING_MODE,
+        value_kind: ValueKind::Enum(&WINDOW_OPENING_MODE_ALL_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "WindowOpeningMode",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "windowOpeningMode",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_FORM_COMMAND_BAR_LOCATION,
+        value_kind: ValueKind::Enum(&COMMAND_BAR_LOCATION_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "CommandBarLocation",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "commandBarLocation",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
     FieldSpec {
         id: F_FORM_CHILD_ITEMS_WIDTH,
         value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
@@ -1097,32 +1686,56 @@ const FORM_SLOTS_V59_TRAILER: &[SlotAccounting] = &[
     SlotAccounting::ConstDefault("0"),                        // 11
 ];
 
-const FORM_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
-    spec: FieldSpec {
-        id: F_FORM_CHILD_ITEMS_TITLE_LOCATION,
-        value_kind: ValueKind::Enum(&CHILD_ITEMS_TITLE_LOCATION_VALUES),
-        min_profile: ProfileId::V8_5_1,
-        brace: BraceSlot::FormRootTrailer {
-            slot: 8,
-            logical_len: FORM_V59_TRAILER_LEN,
-            panel_slots: FORM_V59_PANEL_SLOTS,
+const FORM_DELTA_V8_5_1: &[DeltaField] = &[
+    DeltaField {
+        spec: FieldSpec {
+            id: F_FORM_CHILD_ITEMS_TITLE_LOCATION,
+            value_kind: ValueKind::Enum(&CHILD_ITEMS_TITLE_LOCATION_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::FormRootTrailer {
+                slot: 8,
+                logical_len: FORM_V59_TRAILER_LEN,
+                panel_slots: FORM_V59_PANEL_SLOTS,
+            },
+            xml: XmlBinding {
+                tag: "ChildItemsTitleLocation",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "childItemsTitleLocation",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
         },
-        xml: XmlBinding {
-            tag: "ChildItemsTitleLocation",
-            namespace: Some(FORM_LOGFORM_NS),
-            empty_style: XmlEmptyStyle::OmitWhenDefault,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "childItemsTitleLocation",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
+        xml_anchor: OrderAnchor::Before("AutoFillCheck"),
+        edt_anchor: Some(OrderAnchor::Before("autoFillCheck")),
     },
-    xml_anchor: OrderAnchor::Before("AutoFillCheck"),
-    edt_anchor: Some(OrderAnchor::Before("autoFillCheck")),
-}];
+    DeltaField {
+        spec: FieldSpec {
+            id: F_FORM_SHOW_COMMAND_BAR,
+            value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::Absent,
+            xml: XmlBinding {
+                tag: "ShowCommandBar",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "showCommandBar",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
+];
 
 pub const FORM_DELTAS: &[ProfileDelta] = &[ProfileDelta {
     profile: ProfileId::V8_5_1,
@@ -1140,9 +1753,18 @@ pub const FORM_DELTAS: &[ProfileDelta] = &[ProfileDelta {
 // Form Table fields (rev 55 -> rev 73, 28-slot appended tail)
 // ---------------------------------------------------------------------------
 
+pub const F_TABLE_DATA_PATH: FieldId = FieldId("DataPath");
 pub const F_TABLE_AUTO_MARK_INCOMPLETE: FieldId = FieldId("AutoMarkIncomplete");
 pub const F_TABLE_MARK_REQUIRED_COMPLETE: FieldId = FieldId("MarkRequiredComplete");
 pub const F_TABLE_SEARCH_ON_INPUT: FieldId = FieldId("SearchOnInput");
+pub const F_TABLE_USE_ALTERNATION_ROW_COLOR: FieldId = FieldId("UseAlternationRowColor");
+pub const F_TABLE_USE_ALTERNATION_ROW_COLOR_BWA: FieldId = FieldId("UseAlternationRowColorBWA");
+pub const F_TABLE_HORIZONTAL_LINES: FieldId = FieldId("HorizontalLines");
+pub const F_TABLE_HORIZONTAL_LINES_BWA: FieldId = FieldId("HorizontalLinesBWA");
+pub const F_TABLE_VERTICAL_LINES: FieldId = FieldId("VerticalLines");
+pub const F_TABLE_VERTICAL_LINES_BWA: FieldId = FieldId("VerticalLinesBWA");
+pub const F_TABLE_ROW_SELECTION_MODE: FieldId = FieldId("RowSelectionMode");
+pub const F_TABLE_COMPLEX_SETTINGS_VIEW_MODE: FieldId = FieldId("ComplexSettingsViewMode");
 pub const F_TABLE_HIERARCHY_PANEL_LOCATION: FieldId = FieldId("HierarchyPanelLocation");
 pub const F_TABLE_CELL_HYPERLINKS_REPRESENTATION: FieldId = FieldId("CellHyperlinksRepresentation");
 
@@ -1180,6 +1802,78 @@ pub static HIERARCHY_PANEL_LOCATION_VALUES: ValueMap = ValueMap::new(&[
 const TABLE_SLOTS_V55: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
 const TABLE_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_TABLE_DATA_PATH,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "DataPath",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "dataPath",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_TABLE_USE_ALTERNATION_ROW_COLOR,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "UseAlternationRowColor",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "useAlternationRowColor",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_TABLE_HORIZONTAL_LINES,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "HorizontalLines",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("true"),
+        },
+        edt: Some(EdtBinding {
+            tag: "horizontalLines",
+            implicit_default: Some("true"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_TABLE_VERTICAL_LINES,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "VerticalLines",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("true"),
+        },
+        edt: Some(EdtBinding {
+            tag: "verticalLines",
+            implicit_default: Some("true"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
     FieldSpec {
         id: F_TABLE_AUTO_MARK_INCOMPLETE,
         value_kind: ValueKind::Bool,
@@ -1233,29 +1927,29 @@ pub const TABLE_BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
-    SlotAccounting::DeferredUnmodeled, // 0: HorizontalLinesBWA
-    SlotAccounting::DeferredUnmodeled, // 1: VerticalLinesBWA
+    SlotAccounting::Field(F_TABLE_HORIZONTAL_LINES_BWA), // 0: HorizontalLinesBWA
+    SlotAccounting::Field(F_TABLE_VERTICAL_LINES_BWA),   // 1: VerticalLinesBWA
     SlotAccounting::Field(F_TABLE_HIERARCHY_PANEL_LOCATION), // 2: HierarchyPanelLocation
-    SlotAccounting::ConstDefault("0"), // 3
-    SlotAccounting::DeferredUnmodeled, // 4
-    SlotAccounting::DeferredUnmodeled, // 5
-    SlotAccounting::DeferredUnmodeled, // 6: InitialRowActivation
-    SlotAccounting::DeferredUnmodeled, // 7
-    SlotAccounting::DeferredUnmodeled, // 8: generated selected-rows panel
-    SlotAccounting::DeferredUnmodeled, // 9: RowActionsShowType
-    SlotAccounting::DeferredUnmodeled, // 10: UseAlternationRowColorBWA
-    SlotAccounting::DeferredUnmodeled, // 11: ShowCommandBar set flag
-    SlotAccounting::DeferredUnmodeled, // 12: ShowCommandBar value
-    SlotAccounting::DeferredUnmodeled, // 13
-    SlotAccounting::DeferredUnmodeled, // 14: generated row-actions panel
+    SlotAccounting::ConstDefault("0"),                   // 3
+    SlotAccounting::DeferredUnmodeled,                   // 4
+    SlotAccounting::DeferredUnmodeled,                   // 5
+    SlotAccounting::DeferredUnmodeled,                   // 6: InitialRowActivation
+    SlotAccounting::DeferredUnmodeled,                   // 7
+    SlotAccounting::DeferredUnmodeled,                   // 8: generated selected-rows panel
+    SlotAccounting::DeferredUnmodeled,                   // 9: RowActionsShowType
+    SlotAccounting::Field(F_TABLE_USE_ALTERNATION_ROW_COLOR_BWA), // 10: UseAlternationRowColorBWA
+    SlotAccounting::DeferredUnmodeled,                   // 11: ShowCommandBar set flag
+    SlotAccounting::DeferredUnmodeled,                   // 12: ShowCommandBar value
+    SlotAccounting::DeferredUnmodeled,                   // 13
+    SlotAccounting::DeferredUnmodeled,                   // 14: generated row-actions panel
     SlotAccounting::Field(F_TABLE_MARK_REQUIRED_COMPLETE), // 15: MarkRequiredComplete
-    SlotAccounting::ConstDefault("0"), // 16
-    SlotAccounting::DeferredUnmodeled, // 17: RowSelectionMode
-    SlotAccounting::DeferredUnmodeled, // 18: AutoMaxCardHeight
-    SlotAccounting::ConstDefault("0"), // 19
-    SlotAccounting::ConstDefault("0"), // 20
-    SlotAccounting::ConstDefault("0"), // 21
-    SlotAccounting::ConstDefault("0"), // 22
+    SlotAccounting::ConstDefault("0"),                   // 16
+    SlotAccounting::Field(F_TABLE_ROW_SELECTION_MODE),   // 17: RowSelectionMode
+    SlotAccounting::DeferredUnmodeled,                   // 18: AutoMaxCardHeight
+    SlotAccounting::ConstDefault("0"),                   // 19
+    SlotAccounting::ConstDefault("0"),                   // 20
+    SlotAccounting::ConstDefault("0"),                   // 21
+    SlotAccounting::ConstDefault("0"),                   // 22
     SlotAccounting::Field(F_TABLE_CELL_HYPERLINKS_REPRESENTATION), // 23: CellHyperlinksRepresentation
     SlotAccounting::DeferredUnmodeled,                             // 24
     SlotAccounting::DeferredUnmodeled,                             // 25: generated search string
@@ -1264,6 +1958,132 @@ const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
 ];
 
 const TABLE_DELTA_V8_5_1: &[DeltaField] = &[
+    DeltaField {
+        spec: FieldSpec {
+            id: F_TABLE_HORIZONTAL_LINES_BWA,
+            value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::FormItemTail {
+                revision: "73",
+                slot: 0,
+                tail_len: TABLE_V73_TAIL_LEN,
+            },
+            xml: XmlBinding {
+                tag: "HorizontalLinesBWA",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "horizontalLinesBWA",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
+    DeltaField {
+        spec: FieldSpec {
+            id: F_TABLE_VERTICAL_LINES_BWA,
+            value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::FormItemTail {
+                revision: "73",
+                slot: 1,
+                tail_len: TABLE_V73_TAIL_LEN,
+            },
+            xml: XmlBinding {
+                tag: "VerticalLinesBWA",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "verticalLinesBWA",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
+    DeltaField {
+        spec: FieldSpec {
+            id: F_TABLE_USE_ALTERNATION_ROW_COLOR_BWA,
+            value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::FormItemTail {
+                revision: "73",
+                slot: 10,
+                tail_len: TABLE_V73_TAIL_LEN,
+            },
+            xml: XmlBinding {
+                tag: "UseAlternationRowColorBWA",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "useAlternationRowColorBWA",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
+    DeltaField {
+        spec: FieldSpec {
+            id: F_TABLE_ROW_SELECTION_MODE,
+            value_kind: ValueKind::Enum(&ROW_SELECTION_MODE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::FormItemTail {
+                revision: "73",
+                slot: 17,
+                tail_len: TABLE_V73_TAIL_LEN,
+            },
+            xml: XmlBinding {
+                tag: "RowSelectionMode",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "rowSelectionMode",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
+    DeltaField {
+        spec: FieldSpec {
+            id: F_TABLE_COMPLEX_SETTINGS_VIEW_MODE,
+            value_kind: ValueKind::Enum(&COMPLEX_SETTINGS_VIEW_MODE_VALUES),
+            min_profile: ProfileId::V8_5_1,
+            brace: BraceSlot::Absent,
+            xml: XmlBinding {
+                tag: "ComplexSettingsViewMode",
+                namespace: Some(FORM_LOGFORM_NS),
+                empty_style: XmlEmptyStyle::OmitWhenDefault,
+                default_xml: None,
+            },
+            edt: Some(EdtBinding {
+                tag: "complexSettingsViewMode",
+                implicit_default: None,
+                list_mode: EdtListMode::None,
+            }),
+            si: None,
+        },
+        xml_anchor: OrderAnchor::AtEnd,
+        edt_anchor: Some(OrderAnchor::AtEnd),
+    },
     DeltaField {
         spec: FieldSpec {
             id: F_TABLE_MARK_REQUIRED_COMPLETE,
@@ -1368,27 +2188,71 @@ pub const F_INPUT_WIDTH_IN_CARD: FieldId = FieldId("WidthInCard");
 pub const F_INPUT_AUTO_WIDTH_IN_TABLE: FieldId = FieldId("AutoWidthInTable");
 pub const F_INPUT_CELL_HYPERLINK_REPRESENTATION: FieldId = FieldId("CellHyperlinkRepresentation");
 pub const F_INPUT_CELL_HYPERLINK_DISPLAY_VARIANT: FieldId = FieldId("CellHyperlinkDisplayVariant");
+pub const F_FIELD_EDIT_MODE: FieldId = FieldId("EditMode");
+pub const F_FIELD_CELL_HYPERLINK: FieldId = FieldId("CellHyperlink");
+pub const F_FIELD_CHECK_BOX_TYPE: FieldId = FieldId("CheckBoxType");
+pub const F_ITEM_TEXT_COLOR: FieldId = FieldId("TextColor");
+pub const F_ITEM_PICTURE_COLOR: FieldId = FieldId("PictureColor");
+pub const F_ITEM_BACK_COLOR: FieldId = FieldId("BackColor");
 
 const INPUT_SLOTS_V37: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
-const INPUT_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
-    id: F_INPUT_AUTO_MARK_INCOMPLETE,
-    value_kind: ValueKind::Bool,
-    min_profile: ProfileId::V8_3_27,
-    brace: BraceSlot::Absent,
-    xml: XmlBinding {
-        tag: "AutoMarkIncomplete",
-        namespace: Some(FORM_LOGFORM_NS),
-        empty_style: XmlEmptyStyle::OmitWhenDefault,
-        default_xml: Some("false"),
+const INPUT_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_INPUT_AUTO_MARK_INCOMPLETE,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "AutoMarkIncomplete",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "autoMarkIncomplete",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
     },
-    edt: Some(EdtBinding {
-        tag: "autoMarkIncomplete",
-        implicit_default: Some("false"),
-        list_mode: EdtListMode::None,
-    }),
-    si: None,
-}];
+    FieldSpec {
+        id: F_FIELD_EDIT_MODE,
+        value_kind: ValueKind::Enum(&FIELD_EDIT_MODE_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "EditMode",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "editMode",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_FIELD_CELL_HYPERLINK,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "CellHyperlink",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "cellHyperlink",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
 
 pub const INPUT_FIELD_BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::FormInputField,
@@ -1619,6 +2483,460 @@ pub const INPUT_FIELD_DELTAS: &[ProfileDelta] = &[ProfileDelta {
     compatibility_rules: &[],
 }];
 
+// ---------------------------------------------------------------------------
+// Generic Field, CheckBoxField, PictureField (rev 37 -> rev 48)
+// ---------------------------------------------------------------------------
+
+pub const FIELD_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormField,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "37",
+        arity: 1,
+        slots: INPUT_SLOTS_V37,
+    },
+    fields: INPUT_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const FIELD_DELTAS: &[ProfileDelta] = INPUT_FIELD_DELTAS;
+
+const CHECK_BOX_FIELDS_V8_3_27: &[FieldSpec] = &[
+    INPUT_FIELDS_V8_3_27[0],
+    INPUT_FIELDS_V8_3_27[1],
+    INPUT_FIELDS_V8_3_27[2],
+    FieldSpec {
+        id: F_FIELD_CHECK_BOX_TYPE,
+        value_kind: ValueKind::Enum(&CHECK_BOX_TYPE_ALL_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "CheckBoxType",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "checkBoxType",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
+
+pub const CHECK_BOX_FIELD_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormCheckBoxField,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "37",
+        arity: 1,
+        slots: INPUT_SLOTS_V37,
+    },
+    fields: CHECK_BOX_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const CHECK_BOX_FIELD_DELTAS: &[ProfileDelta] = INPUT_FIELD_DELTAS;
+
+const PICTURE_FIELD_FIELDS_V8_3_27: &[FieldSpec] = &[
+    INPUT_FIELDS_V8_3_27[0],
+    INPUT_FIELDS_V8_3_27[1],
+    INPUT_FIELDS_V8_3_27[2],
+    FieldSpec {
+        id: F_ITEM_TEXT_COLOR,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "TextColor",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "textColor",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
+
+const PICTURE_FIELD_EXTRA_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
+    spec: FieldSpec {
+        id: F_ITEM_PICTURE_COLOR,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_5_1,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "PictureColor",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "pictureColor",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    xml_anchor: OrderAnchor::AtEnd,
+    edt_anchor: Some(OrderAnchor::AtEnd),
+}];
+
+pub const PICTURE_FIELD_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormPictureField,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "37",
+        arity: 1,
+        slots: INPUT_SLOTS_V37,
+    },
+    fields: PICTURE_FIELD_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const PICTURE_FIELD_DELTAS: &[ProfileDelta] = &[
+    INPUT_FIELD_DELTAS[0],
+    ProfileDelta {
+        profile: ProfileId::V8_5_1,
+        revision_override: None,
+        added_fields: PICTURE_FIELD_EXTRA_DELTA_V8_5_1,
+        override_fields: &[],
+        compatibility_rules: &[],
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Form Button (rev 31 -> rev 34, 7-slot appended tail)
+// ---------------------------------------------------------------------------
+
+pub const F_BUTTON_DEFAULT_BUTTON: FieldId = FieldId("DefaultButton");
+pub const F_BUTTON_SHAPE_REPRESENTATION: FieldId = FieldId("ShapeRepresentation");
+pub const F_BUTTON_IMPORTANCE: FieldId = FieldId("ButtonImportance");
+
+const BUTTON_SLOTS_V31: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
+
+const BUTTON_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_BUTTON_DEFAULT_BUTTON,
+        value_kind: ValueKind::Bool,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "DefaultButton",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: Some("false"),
+        },
+        edt: Some(EdtBinding {
+            tag: "defaultButton",
+            implicit_default: Some("false"),
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_BUTTON_SHAPE_REPRESENTATION,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "ShapeRepresentation",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "shapeRepresentation",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_ITEM_BACK_COLOR,
+        value_kind: ValueKind::Str,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "BackColor",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "backColor",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
+
+pub const BUTTON_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormButton,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "31",
+        arity: 1,
+        slots: BUTTON_SLOTS_V31,
+    },
+    fields: BUTTON_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+const BUTTON_SLOTS_V34_TAIL: &[SlotAccounting] = &[
+    SlotAccounting::ConstDefault("0"),          // 0
+    SlotAccounting::ConstDefault("0"),          // 1
+    SlotAccounting::ConstDefault("0"),          // 2
+    SlotAccounting::DeferredUnmodeled,          // 3: picture/color
+    SlotAccounting::DeferredUnmodeled,          // 4
+    SlotAccounting::Field(F_BUTTON_IMPORTANCE), // 5: ButtonImportance
+    SlotAccounting::ConstDefault("0"),          // 6
+];
+
+const BUTTON_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
+    spec: FieldSpec {
+        id: F_BUTTON_IMPORTANCE,
+        value_kind: ValueKind::Enum(&BUTTON_IMPORTANCE_VALUES),
+        min_profile: ProfileId::V8_5_1,
+        brace: BraceSlot::FormItemTail {
+            revision: "34",
+            slot: 5,
+            tail_len: BUTTON_V34_TAIL_LEN,
+        },
+        xml: XmlBinding {
+            tag: "ButtonImportance",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "buttonImportance",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    xml_anchor: OrderAnchor::AtEnd,
+    edt_anchor: Some(OrderAnchor::AtEnd),
+}];
+
+pub const BUTTON_DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_1,
+    revision_override: Some(RevisionSpec {
+        revision_tag: "34",
+        arity: BUTTON_V34_TAIL_LEN,
+        slots: BUTTON_SLOTS_V34_TAIL,
+    }),
+    added_fields: BUTTON_DELTA_V8_5_1,
+    override_fields: &[],
+    compatibility_rules: &[],
+}];
+
+// ---------------------------------------------------------------------------
+// Form Page (rev 22) & UsualGroup (rev 22) & PictureDecoration (rev 12)
+// ---------------------------------------------------------------------------
+
+pub const F_PAGE_GROUP: FieldId = FieldId("Group");
+pub const F_PAGE_SCROLL_ON_COMPRESS: FieldId = FieldId("ScrollOnCompress");
+pub const F_USUAL_GROUP_GROUP: FieldId = FieldId("Group");
+pub const F_USUAL_GROUP_REPRESENTATION: FieldId = FieldId("Representation");
+pub const F_USUAL_GROUP_CONTROL_REPRESENTATION: FieldId = FieldId("ControlRepresentation");
+
+const GROUP_SLOTS_V22: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
+
+const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
+    id: F_PAGE_GROUP,
+    value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::Absent,
+    xml: XmlBinding {
+        tag: "Group",
+        namespace: Some(FORM_LOGFORM_NS),
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "group",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+}];
+
+const PAGE_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
+    spec: FieldSpec {
+        id: F_PAGE_SCROLL_ON_COMPRESS,
+        value_kind: ValueKind::Enum(&TRI_STATE_VALUES),
+        min_profile: ProfileId::V8_5_1,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "ScrollOnCompress",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "scrollOnCompress",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    xml_anchor: OrderAnchor::AtEnd,
+    edt_anchor: Some(OrderAnchor::AtEnd),
+}];
+
+pub const PAGE_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormPage,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "22",
+        arity: 1,
+        slots: GROUP_SLOTS_V22,
+    },
+    fields: PAGE_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const PAGE_DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_1,
+    revision_override: None,
+    added_fields: PAGE_DELTA_V8_5_1,
+    override_fields: &[],
+    compatibility_rules: &[],
+}];
+
+const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_USUAL_GROUP_GROUP,
+        value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "Group",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "group",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_USUAL_GROUP_REPRESENTATION,
+        value_kind: ValueKind::Enum(&USUAL_GROUP_REPRESENTATION_2_21_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "Representation",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "representation",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+    FieldSpec {
+        id: F_USUAL_GROUP_CONTROL_REPRESENTATION,
+        value_kind: ValueKind::Enum(&CONTROL_REPRESENTATION_ALL_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "ControlRepresentation",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "controlRepresentation",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
+    },
+];
+
+pub const USUAL_GROUP_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormUsualGroup,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "22",
+        arity: 1,
+        slots: GROUP_SLOTS_V22,
+    },
+    fields: USUAL_GROUP_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const USUAL_GROUP_DELTAS: &[ProfileDelta] = &[];
+
+const DECORATION_SLOTS_V12: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
+
+const PICTURE_DECORATION_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
+    id: F_ITEM_TEXT_COLOR,
+    value_kind: ValueKind::Str,
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::Absent,
+    xml: XmlBinding {
+        tag: "TextColor",
+        namespace: Some(FORM_LOGFORM_NS),
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "textColor",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+}];
+
+pub const PICTURE_DECORATION_BASE: BaseObjectSchema = BaseObjectSchema {
+    kind: ObjectKind::FormPictureDecoration,
+    base_profile: ProfileId::V8_3_27,
+    revision: RevisionSpec {
+        revision_tag: "12",
+        arity: 1,
+        slots: DECORATION_SLOTS_V12,
+    },
+    fields: PICTURE_DECORATION_FIELDS_V8_3_27,
+    child_collection_class: None,
+    child_xml_tag: None,
+    child_edt_tag: None,
+};
+
+pub const PICTURE_DECORATION_DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_1,
+    revision_override: None,
+    added_fields: PICTURE_FIELD_EXTRA_DELTA_V8_5_1,
+    override_fields: &[],
+    compatibility_rules: &[],
+}];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1665,5 +2983,24 @@ mod tests {
             assert_eq!(item_revision_from_8_3(spec.v8_3_rev), Some(*spec));
             assert_eq!(bag_base_slot(spec.v8_3_rev), spec.bag_base_slot);
         }
+    }
+
+    #[test]
+    fn micro_schema_value_tables_match_single_source_value_maps() {
+        let pairs = |map: &ValueMap| -> Vec<(&'static str, Option<&'static str>)> {
+            map.entries.iter().map(|e| (e.brace, e.xml)).collect()
+        };
+        assert_eq!(
+            FormRootChildItemsTitleLocationSchema::VALUES,
+            pairs(&CHILD_ITEMS_TITLE_LOCATION_VALUES).as_slice()
+        );
+        assert_eq!(
+            FormTableHierarchyPanelLocationSchema::VALUES,
+            pairs(&HIERARCHY_PANEL_LOCATION_VALUES).as_slice()
+        );
+        assert_eq!(
+            FormTableMarkRequiredCompleteSchema::VALUES,
+            pairs(&TRI_STATE_VALUES).as_slice()
+        );
     }
 }

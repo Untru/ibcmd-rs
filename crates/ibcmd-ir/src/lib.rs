@@ -9,6 +9,7 @@
 
 pub mod brace_codec;
 pub mod edt_codec;
+pub mod form_xml_codec;
 pub mod ir;
 pub mod migrate;
 pub mod si_project;

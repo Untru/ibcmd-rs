@@ -26,6 +26,8 @@ pub const CAPABILITY_MAIN_WRITE: &str = "mssql.main.write";
 pub const CAPABILITY_CONFIG_APPLY: &str = "mssql.config.apply";
 /// First publication into an explicitly uninitialized database only.
 pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
+/// Exact-profile publication of a measured retained Catalog transition.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG: &str = "mssql.config.apply.existing-catalog";
 /// Exact-profile own ordinary-module route, not a generic native-parity gate.
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_MODULE_PORTABLE: &str =
     "mssql.config.apply.existing-module.portable";
@@ -135,6 +137,10 @@ impl MssqlNativePlatformProfile {
     pub fn require_initial_config_apply_supported(self) -> Result<()> {
         self.require_config_apply_supported()
             .or_else(|_| self.require_capability(CAPABILITY_CONFIG_APPLY_INITIAL))
+    }
+
+    pub fn require_existing_catalog_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG)
     }
 
     /// The shared, complete portable module planner has a separate functional
@@ -2184,6 +2190,13 @@ esac
         initial
             .require_portable_existing_module_supported()
             .unwrap();
+        initial.require_existing_catalog_apply_supported().unwrap();
+        assert!(exact.require_existing_catalog_apply_supported().is_err());
+        assert!(
+            MssqlNativePlatformProfile::Platform8_5_1_1150
+                .require_existing_catalog_apply_supported()
+                .is_err()
+        );
         assert_ne!(initial, exact);
         assert!(initial.require_config_apply_supported().is_err());
         assert!(initial.require_config_apply_dynamic_supported().is_err());
