@@ -19,6 +19,8 @@ mod defined_type_source;
 mod information_register_source;
 #[path = "support/retained_eds_selected_file.rs"]
 mod retained_eds_selected_file;
+#[path = "support/retained_report_main_schema.rs"]
+mod retained_report_main_schema;
 #[path = "support/selected_postgres.rs"]
 mod selected_postgres;
 #[path = "common/selected_scalar_templates.rs"]

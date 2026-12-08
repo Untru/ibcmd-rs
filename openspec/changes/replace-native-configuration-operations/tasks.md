@@ -269,6 +269,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   measured existing File Catalog transition on both exact profiles.
   [Design](design-existing-file-catalog-reference.md).
   [Evidence](evidence/existing-file-catalog-reference.md).
+- [ ] 7ax (#817). Add and reverse one primary DataCompositionSchema
+  Template in an existing Report on File 8.3.27.2214 and 8.5.1.1529.
+  Bind the retained owner, exact descriptor/body and cache state, and
+  verify prior-image recovery, unchanged physical storage and repeat.
+  [Design](design-existing-file-report-main-schema.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
