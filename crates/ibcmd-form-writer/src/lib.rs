@@ -114,9 +114,12 @@ use ibcmd_form_body::{
 use ibcmd_form_body::FormBodyRevision;
 
 #[doc(hidden)]
-pub const FORM_DYNAMIC_LIST_TYPE_UUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
-const FORM_UPDATE_ON_DATA_CHANGE_UUID: &str = "eac7bfa0-10b4-4369-996c-d258871ad519";
-const FORM_STANDARD_PERIOD_UUID: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
+pub const FORM_DYNAMIC_LIST_TYPE_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_DYNAMIC_LIST_TYPE_UUID;
+const FORM_UPDATE_ON_DATA_CHANGE_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_UPDATE_ON_DATA_CHANGE_UUID;
+const FORM_STANDARD_PERIOD_UUID: &str =
+    ibcmd_format_schema::form_commands::FORM_STANDARD_PERIOD_UUID;
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 #[doc(hidden)]
@@ -14206,43 +14209,7 @@ fn parse_form_extended_tooltip_xml(
 }
 
 fn is_form_child_item_xml_tag(tag: &str) -> bool {
-    FormFieldSchema::supports_item_tag(tag)
-        || matches!(
-            tag,
-            "UsualGroup"
-                | "CommandBar"
-                | "AutoCommandBar"
-                | "ColumnGroup"
-                | "Popup"
-                | "Pages"
-                | "Page"
-                | "ButtonGroup"
-                | "ContextMenu"
-                | "Button"
-                | "Table"
-                | "LabelDecoration"
-                | "PictureDecoration"
-                | "SearchStringAddition"
-                | "ViewStatusAddition"
-                | "SearchControlAddition"
-                | "ProgressBarField"
-                | "TrackBarField"
-                // Field kinds with no payload writer yet: recognised so that
-                // the form is refused rather than written without them.
-                | "ChartField"
-                | "GanttChartField"
-                | "PDFDocumentField"
-                | "DendrogramField"
-                | "PlannerField"
-                | "GeographicalSchemaField"
-                | "GraphicalSchemaField"
-                | "PeriodField"
-                | "CalendarField"
-                | "FormattedDocumentField"
-                | "TextDocumentField"
-                | "HTMLDocumentField"
-                | "SpreadSheetDocumentField"
-        )
+    ibcmd_format_schema::form::is_form_child_item_xml_tag(tag)
 }
 
 fn finalize_form_xml_child_item(mut item: FormXmlChildItem) -> FormXmlChildItem {
@@ -15077,41 +15044,11 @@ pub fn native_object_standard_command(
             "{reference} carries a field, which is only measured on an information register"
         ));
     }
-    let ordinal = OBJECT_STANDARD_COMMAND_ORDINALS
-        .iter()
-        .find_map(|(candidate, command, ordinal)| {
-            (*candidate == kind && *command == name).then_some(*ordinal)
-        })
-        .ok_or_else(|| anyhow!("no measured ordinal for {kind}.StandardCommand.{name}"))?;
+    let ordinal =
+        ibcmd_format_schema::form_commands::object_standard_command_ordinal(kind, name)
+            .ok_or_else(|| anyhow!("no measured ordinal for {kind}.StandardCommand.{name}"))?;
     Ok(format!("{{{ordinal},{uuid}}}"))
 }
-
-/// `(owner kind, standard command, ordinal)`, each a constant over every owner
-/// the corpora name. The uuid beside it is the plain object lookup and is
-/// never in doubt: over 552 distinct owners not one stores two uuids.
-const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
-    ("AccountingRegister", "OpenByRecorder", 1),
-    ("AccountingRegister", "OpenList", 0),
-    ("ChartOfAccounts", "OpenList", 0),
-    ("AccumulationRegister", "OpenByRecorder", 1),
-    ("BusinessProcess", "CreateBasedOn", 2),
-    ("CalculationRegister", "OpenByRecorder", 1),
-    ("Catalog", "Create", 1),
-    ("Catalog", "CreateBasedOn", 3),
-    ("Catalog", "OpenByValue", 4),
-    ("Catalog", "OpenList", 0),
-    ("CommonForm", "Open", 100),
-    ("DataProcessor", "Open", 0),
-    ("Document", "Create", 1),
-    ("Document", "CreateBasedOn", 2),
-    ("ExchangePlan", "CreateBasedOn", 2),
-    ("Document", "OpenList", 0),
-    ("DocumentJournal", "OpenList", 0),
-    ("FilterCriterion", "OpenByValue", 0),
-    ("InformationRegister", "OpenByRecorder", 2),
-    ("InformationRegister", "OpenList", 0),
-    ("Report", "Open", 0),
-];
 
 /// Whether a path sits under a command interface panel, either of the two.
 ///
@@ -15957,97 +15894,8 @@ fn parse_form_excluded_command_xml(value: &str) -> Result<FormXmlExcludedCommand
 /// `form_standard_excluded_command_uuid_round_trips` keeps this table and the
 /// export's in step.
 fn form_standard_excluded_command_uuid(name: &str) -> Option<&'static str> {
-    FORM_STANDARD_EXCLUDED_COMMAND_UUIDS
-        .iter()
-        .find_map(|(candidate, uuid)| (*candidate == name).then_some(*uuid))
+    ibcmd_format_schema::form_commands::form_standard_excluded_command_uuid(name)
 }
-
-const FORM_STANDARD_EXCLUDED_COMMAND_UUIDS: &[(&str, &str)] = &[
-    ("Abort", "3f01ed62-97f8-465b-b4f7-6517ac2bc994"),
-    ("Activate", "6f959e83-23ec-4991-901d-575d7ea98868"),
-    ("Cancel", "679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
-    ("CancelEdit", "8149a06a-dbf3-4d4d-a275-5385a4196fc7"),
-    ("CancelSearch", "96e0bc70-f8ff-4732-8119-060923203629"),
-    ("Change", "6886601d-276c-4d3f-af0a-05c586025608"),
-    (
-        "ChangeSettingsStructure",
-        "3ea8bf45-5f33-4545-a3bb-29f80666b627",
-    ),
-    ("ChangeVariant", "fb9d7977-258a-440a-9b59-0a650c86f6a2"),
-    ("Choose", "8e2b82cf-d1ea-46b2-afdf-a8d64e66ea2b"),
-    (
-        "ClearChartAppearance",
-        "77fe7401-0b78-44e2-be82-9a5b2b760070",
-    ),
-    ("Close", "3772996b-41f4-4c47-a5a8-ea397db424ae"),
-    ("CompactViewMode", "45bea91e-d9e5-4756-b5e6-375ab84b6903"),
-    ("Create", "4f834c38-add1-45e4-a9f3-cefe3efac5c9"),
-    ("CreateByParameter", "0ce53bd5-a3c5-43e0-b051-54c835a87be5"),
-    ("CreateFolder", "d8772fd1-a3bf-417d-8334-c49968dbb45e"),
-    ("CustomizeForm", "198ea630-fda2-4cda-8a23-f999f4c67ee6"),
-    (
-        "DynamicListStandardSettings",
-        "d603a249-6eb3-4e38-bb2d-a8a86a8ab156",
-    ),
-    ("EndEdit", "74c1abd6-b274-4654-baf0-7b8418b792ea"),
-    ("Execute", "2cacadf7-8fb3-4ec6-ae2b-0ca3fd311c9e"),
-    ("Find", "bdefa701-6685-453e-a02a-3683d0cc16d3"),
-    ("FindByCurrentValue", "b520ca45-d8db-4982-b128-bb42a6afd911"),
-    ("Generate", "b5e6da6b-cec4-450c-876a-6a5f0837f6cc"),
-    ("GetURL", "9885f4b6-d830-435f-a0e3-6b70ffe0f85c"),
-    ("Help", "39bb0fe9-771d-4dd5-8a6e-2d16984523af"),
-    ("HierarchicalList", "ffc5e8d5-40a7-4893-a590-49bd588f9466"),
-    ("Ignore", "d7e9e72c-8fa7-430c-a3e9-aeadfd57dfc7"),
-    ("LevelDown", "aa042316-63ba-4f10-8d39-3935474562d0"),
-    ("LevelUp", "e44f9b41-bf53-4837-b4d4-f0ff9cdf0feb"),
-    ("List", "a2b927a1-35af-43e3-af73-4af22ac2c0fa"),
-    ("ListSettings", "1c00edb8-a826-4855-9bde-94dbc5f620e5"),
-    (
-        "LoadDynamicListSettings",
-        "952c2984-9955-415a-8235-5c710aabe732",
-    ),
-    ("LoadReportSettings", "b0c9afb6-320c-4e36-be21-8f6d48116415"),
-    ("LoadVariant", "b08b7a35-583a-4756-b814-0436ff9139c0"),
-    ("MoveItem", "39c6a2fb-45cc-41b1-853f-967fb68aa1df"),
-    ("NewWindow", "03df6ee5-883c-4cc6-b319-d886d1a9b2c8"),
-    ("No", "06ee6a21-061e-47f8-81c5-92ae8b8f3b5d"),
-    ("OK", "f3613d5c-20c6-46e5-b4d5-7d712ece1296"),
-    ("OpenFromMainServer", "573e81b7-57eb-45f0-ba4d-ada7c2537a2d"),
-    (
-        "OpenFromStandaloneServer",
-        "0ea1a92b-3477-44dd-b152-ea7d411f1c5d",
-    ),
-    ("OutputList", "9758d344-4b1d-4dc9-80bd-81060bc18b2a"),
-    ("PostAndClose", "87317f86-057f-477e-9045-2da4e4980199"),
-    ("Print", "a11fe36e-0b45-4c07-80b3-2346b660a51e"),
-    ("Refresh", "fd8f031f-c168-4e1b-8b0c-15eb3057e688"),
-    ("ReportSettings", "0fb774df-ec1c-4e23-9ed1-e089974f74bf"),
-    ("Reread", "1f317795-c420-4a30-b594-c492abc55f7a"),
-    ("RestoreValues", "71e0226e-ebb2-4e33-8745-0a94a01bbf15"),
-    ("Retry", "5174ad3f-0569-42fd-8adf-011d8206db6c"),
-    ("Save", "a6d73055-3730-42e7-8934-3145ee987141"),
-    (
-        "SaveDynamicListSettings",
-        "d5c3842d-7252-4370-9174-756a6cc553e5",
-    ),
-    ("SaveReportSettings", "7910bb04-ddcc-4e5d-89f0-104c6ad0f187"),
-    ("SaveValues", "239f0103-8de9-4fdf-b485-eb5531da7e51"),
-    ("SaveVariant", "9bffcf73-7b1d-4a8d-bf23-5e051af3ee29"),
-    ("SetDateInterval", "eb880cb2-a91f-4ad6-afb7-f0e6d7a1b111"),
-    ("ShowInList", "3a17e914-ec6a-4280-b4df-78914f40522b"),
-    (
-        "ShowMultipleSelection",
-        "9fea4ba9-7d33-47d4-a271-cb54df4a9b74",
-    ),
-    ("StandardSettings", "c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3"),
-    ("Start", "8d7bcd38-1bbb-4dc1-a9ad-cc9d5966ca8e"),
-    ("StartAndClose", "e6a9041f-4d43-4f06-8e17-e95753531565"),
-    ("SwitchActivity", "f4613f71-5449-48ed-aea5-de005b272a1d"),
-    ("Tree", "0b83270d-7f95-4cdd-93c3-342d7991fed5"),
-    ("Write", "fe558fde-99b3-45d0-a060-9fc2905309f6"),
-    ("WriteAndClose", "32df4349-2607-4c2b-a4b9-bca4a1a28bd7"),
-    ("Yes", "5d41082e-9619-42ec-b96f-98b082b3a2f0"),
-];
 
 fn parse_form_use_for_folders_and_items_xml(value: &str) -> Result<FormXmlUseForFoldersAndItems> {
     match value {
@@ -16399,16 +16247,13 @@ fn patch_form_layout_properties(
     Ok(())
 }
 
-// Platform-level 1C form property and standard command IDs, not DB object IDs.
-const FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID: &str = "59ef2b80-c86b-11d5-a3c1-0050bae0a776";
-const FORM_AUTO_TIME_UUID: &str = "adeb08a0-415c-11d6-b9d1-0050bae0a95d";
-const FORM_USE_POSTING_MODE_UUID: &str = "20d89b09-bd04-4304-a8c7-4d07fac6338a";
-const FORM_CONVERSATIONS_REPRESENTATION_UUID: &str = "f26c3706-a6ca-45cb-869a-e6ad38cd5f78";
-const FORM_REPORT_FORM_TYPE_UUID: &str = "acbc2eeb-2efb-48e4-b78a-661fd09fcf80";
-const FORM_REPORT_RESULT_VIEW_MODE_UUID: &str = "b9311bea-b26b-4ae0-8b5d-7b64048fd2df";
-const FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID: &str =
-    "874260df-7e23-4f02-9e10-5794914b5adf";
-const FORM_REPORT_ATTRIBUTE_REF_UUID: &str = "11cfd3e0-86f8-4480-aaa5-dc6a6ccac689";
+// Platform-level 1C form property and standard command IDs, shared via `ibcmd-format-schema`.
+use ibcmd_format_schema::form_commands::{
+    FORM_AUTO_SHOW_STATE_UUID as FORM_CONVERSATIONS_REPRESENTATION_UUID, FORM_AUTO_TIME_UUID,
+    FORM_REPORT_ATTRIBUTE_REF_UUID, FORM_REPORT_FORM_TYPE_UUID, FORM_REPORT_RESULT_VIEW_MODE_UUID,
+    FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID, FORM_USE_POSTING_MODE_UUID,
+    FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+};
 
 fn replace_form_auto_url(layout: &mut String, value: bool) -> Result<()> {
     let fields = scan_braced_fields(layout, 0)?;
@@ -18088,28 +17933,7 @@ fn form_layout_root_child_items_span(
 }
 
 fn is_form_layout_creatable_top_level_item(item: &FormXmlChildItem) -> bool {
-    matches!(
-        item.tag.as_str(),
-        "Button"
-            | "CommandBar"
-            | "AutoCommandBar"
-            | "UsualGroup"
-            | "ColumnGroup"
-            | "Popup"
-            | "Pages"
-            | "Page"
-            | "ButtonGroup"
-            | "ContextMenu"
-            | "Table"
-            | "InputField"
-            | "LabelField"
-            | "CheckBoxField"
-            | "TextDocumentField"
-            | "PictureDecoration"
-            | "SearchStringAddition"
-            | "ViewStatusAddition"
-            | "SearchControlAddition"
-    )
+    ibcmd_format_schema::form::is_form_layout_creatable_item_tag(&item.tag)
 }
 
 fn form_child_item_strict_properties_require_existing_layout(item: &FormXmlChildItem) -> bool {
@@ -19377,28 +19201,7 @@ fn form_new_extended_group_options(item: &FormXmlChildItem) -> Result<String> {
 }
 
 fn is_form_layout_creatable_nested_item(item: &FormXmlChildItem) -> bool {
-    matches!(
-        item.tag.as_str(),
-        "Button"
-            | "CommandBar"
-            | "AutoCommandBar"
-            | "UsualGroup"
-            | "ColumnGroup"
-            | "Popup"
-            | "Pages"
-            | "Page"
-            | "ButtonGroup"
-            | "ContextMenu"
-            | "Table"
-            | "InputField"
-            | "LabelField"
-            | "CheckBoxField"
-            | "TextDocumentField"
-            | "PictureDecoration"
-            | "SearchStringAddition"
-            | "ViewStatusAddition"
-            | "SearchControlAddition"
-    )
+    ibcmd_format_schema::form::is_form_layout_creatable_item_tag(&item.tag)
 }
 
 fn format_form_layout_events_tail(events: &[FormXmlEvent]) -> String {
@@ -19413,18 +19216,7 @@ fn format_form_layout_events_tail(events: &[FormXmlEvent]) -> String {
 }
 
 fn form_group_child_item_type_code(tag: &str) -> Option<&'static str> {
-    match tag {
-        "CommandBar" => Some("0"),
-        "AutoCommandBar" => Some("9"),
-        "Popup" => Some("1"),
-        "ColumnGroup" => Some("2"),
-        "Pages" => Some("3"),
-        "Page" => Some("4"),
-        "UsualGroup" => Some("5"),
-        "ButtonGroup" => Some("6"),
-        "ContextMenu" => Some("8"),
-        _ => None,
-    }
+    ibcmd_format_schema::form::form_group_code_from_tag(tag)
 }
 
 fn form_child_group_code(value: FormXmlGroup) -> Option<&'static str> {
@@ -22130,12 +21922,7 @@ fn format_form_button_command_reference(
 }
 
 fn form_standard_command_uuid(command_name: &str) -> Option<&'static str> {
-    match command_name {
-        "Form.StandardCommand.Create" => Some("4f834c38-add1-45e4-a9f3-cefe3efac5c9"),
-        "Form.StandardCommand.Help" => Some("39bb0fe9-771d-4dd5-8a6e-2d16984523af"),
-        "Form.StandardCommand.Cancel" => Some("679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_base_free_standard_command_uuid(command_name)
 }
 
 fn form_layout_child_item_tag(
@@ -22143,26 +21930,22 @@ fn form_layout_child_item_tag(
     text: &str,
     fields: &[Range<usize>],
 ) -> Option<&'static str> {
-    match wrapper {
-        "22" => match fields.get(5).map(|range| text[range.clone()].trim())? {
-            "0" => Some("CommandBar"),
-            "9" => Some("AutoCommandBar"),
-            "1" => Some("Popup"),
-            "2" => Some("ColumnGroup"),
-            "3" => Some("Pages"),
-            "4" => Some("Page"),
-            "5" => Some("UsualGroup"),
-            "6" => Some("ButtonGroup"),
-            "8" => Some("ContextMenu"),
-            _ => None,
-        },
-        "12" => match fields.get(5).map(|range| text[range.clone()].trim())? {
-            "0" if fields.len() == 36 => Some("LabelDecoration"),
-            "1" => Some("PictureDecoration"),
-            _ => None,
-        },
-        "31" | "34" => Some("Button"),
-        "37" if matches!(fields.len(), 59 | 60) => {
+    use ibcmd_format_schema::form::FormWrapperKind;
+    let wrapper_kind = ibcmd_format_schema::form::form_wrapper_kind(wrapper)?;
+    match wrapper_kind {
+        FormWrapperKind::Group => {
+            let code = fields.get(5).map(|range| text[range.clone()].trim())?;
+            ibcmd_format_schema::form::form_group_tag_from_code(code)
+        }
+        FormWrapperKind::Decoration => {
+            match fields.get(5).map(|range| text[range.clone()].trim())? {
+                "0" if fields.len() == 36 => Some("LabelDecoration"),
+                "1" => Some("PictureDecoration"),
+                _ => None,
+            }
+        }
+        FormWrapperKind::Button | FormWrapperKind::Table => wrapper_kind.single_tag(),
+        FormWrapperKind::FieldV37 if matches!(fields.len(), 59 | 60) => {
             let top_level_offset = fields.len() - 59;
             let discriminator = fields
                 .get(5 + top_level_offset)
@@ -22170,25 +21953,18 @@ fn form_layout_child_item_tag(
             let item_tag = FormFieldSchema::item_tag_from_discriminator(discriminator)?;
             form_layout_field_schema(text, fields, item_tag).map(|_| item_tag)
         }
-        "48" => match fields
-            .get(5 + form_layout_input_field_top_level_offset(text, fields))
-            .map(|range| text[range.clone()].trim())?
-        {
-            "1" => Some("LabelField"),
-            "2" => Some("InputField"),
-            "3" => Some("CheckBoxField"),
-            "7" => Some("TextDocumentField"),
-            _ => None,
-        },
-        "6" => match fields.get(5).map(|range| text[range.clone()].trim())? {
-            "0" => Some("SearchStringAddition"),
-            "1" => Some("ViewStatusAddition"),
-            "2" => Some("SearchControlAddition"),
-            _ => None,
-        },
-        "73" => Some("Table"),
-        "55" => Some("Table"),
-        _ => None,
+        FormWrapperKind::FieldV48 => {
+            let slot = 5 + form_layout_input_field_top_level_offset(text, fields);
+            let code = fields.get(slot).map(|range| text[range.clone()].trim())?;
+            ibcmd_format_schema::form::form_v48_layout_field_tag_from_discriminator(code)
+        }
+        FormWrapperKind::ListAdditionV6 => {
+            let code = fields.get(5).map(|range| text[range.clone()].trim())?;
+            ibcmd_format_schema::form::form_list_addition_tag_from_code(code)
+        }
+        FormWrapperKind::FieldV35 | FormWrapperKind::FieldV37 | FormWrapperKind::ListAdditionV5 => {
+            None
+        }
     }
 }
 
@@ -24628,116 +24404,23 @@ fn parse_metadata_type_pattern_element(
 
 /// The uuid of a platform document or chart type, by its local name.
 fn platform_document_type_id(local: &str) -> Option<&'static str> {
-    Some(match local {
-        "TextDocument" => "ebf766b1-f32c-11d3-9851-008048da1252",
-        "FormattedDocument" => "151f8778-e2d0-496a-9f02-d9ffd93b57ec",
-        "Chart" => "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5",
-        "GanttChart" => "3a6e63bf-16aa-42eb-b48c-2fff9670ad2f",
-        "GeographicalSchema" => "95de81b0-81c3-4936-9dbb-6400e5c90378",
-        _ => return None,
-    })
+    ibcmd_format_schema::form_commands::platform_document_type_id(local)
 }
 
 /// The uuid a platform type is stored under.
-///
-/// Each of the three below was measured over every attribute of ERP УХ that
-/// declares it, with one uuid each and no exception.
 fn builtin_v8_type_id(type_name: &str) -> Option<&'static str> {
-    // A `d5p1:` or `d4p1:` prefix is a serialiser artefact, not a namespace:
-    // `d5p1` is bound to five different URIs across one corpus. These nine
-    // are keyed on the local name because no two of the measured spellings
-    // share one; the rest keep their well-known prefix, which is stable.
-    if let Some((_, local)) = type_name.trim().split_once(':') {
-        let generated = match local {
-            "TextDocument" => Some("ebf766b1-f32c-11d3-9851-008048da1252"),
-            "FormattedDocument" => Some("151f8778-e2d0-496a-9f02-d9ffd93b57ec"),
-            "GanttChart" => Some("3a6e63bf-16aa-42eb-b48c-2fff9670ad2f"),
-            "Chart" => Some("3543ef08-3316-4f7e-9447-0cd0a1cbf1d5"),
-            "FlowchartContextType" => Some("4af83795-fc2a-48cd-9bea-ce665789a62c"),
-            "DataAnalysisTimeIntervalUnitType" => Some("77a01c71-e9b2-4617-af07-c95a4b74548a"),
-            "PDFDocument" => Some("48510817-200c-48c2-9973-06cf90840514"),
-            "GeographicalSchema" => Some("95de81b0-81c3-4936-9dbb-6400e5c90378"),
-            "AccountingRecordType" => Some("741ae838-6e42-4ac0-b6a4-17e5604b0669"),
-            // `d7p1:` bound to the entext namespace (1 of 1).
-            "ConditionalAppearance" => Some("7dd764b6-b22f-4712-8edc-c0d634340e60"),
-            _ => None,
-        };
-        if generated.is_some() {
-            return generated;
-        }
+    let trimmed = type_name.trim();
+    if let Some((_, local)) = trimmed.split_once(':')
+        && let Some(id) = ibcmd_format_schema::form_commands::form_builtin_local_type_id(local)
+    {
+        return Some(id);
     }
-    match type_name.trim() {
-        // The data-composition and interface types, whose prefixes the
-        // exporter does keep stable. Each maps to one stored value over both
-        // corpora, none impure.
-        "dcsset:DataCompositionComparisonType" => Some("dcbf2698-3c1f-4a22-997f-48070ae9bd64"),
-        "dcsset:Filter" => Some("f6841c6b-6c71-4c82-ae9e-d08b49db326c"),
-        "dcsset:DataCompositionFieldPlacement" => Some("a090004e-b706-453f-aa10-090a77b53757"),
-        "dcsset:ConditionalAppearance" => Some("7dd764b6-b22f-4712-8edc-c0d634340e60"),
-        "dcscor:DataCompositionGroupType" => Some("0e0850cf-0634-414e-85ba-9a88a8bd44c4"),
-        "ent:ComparisonType" => Some("b1b064f3-ae38-49bf-8c6d-390c65fd94af"),
-        "dcscor:Field" => Some("913e8016-6e90-47a0-b2a0-4513f4edad61"),
-        "dcscor:DataCompositionPeriodAdditionType" => Some("c6a52555-d20f-452c-bfc2-1b53e9a56063"),
-        "dcscor:DataCompositionSortDirection" => Some("af4a19b5-da3d-406f-be0c-81143e400452"),
-        "v8ui:VerticalAlign" => Some("52616226-8ccf-4d1d-a3da-827eeb4f9cf9"),
-        "v8ui:HorizontalAlign" => Some("43f9c095-40e8-441a-8fad-20a45798c71b"),
-        "v8:FillChecking" => Some("98ea8e5a-b586-442b-b944-6e3447734aa7"),
-        // Three bare `cfg:` references that never occur alone, so they could
-        // only be read off a multi-entry pattern.
-        "cfg:TaskRef" => Some("6291e9b3-8df5-44e1-b6b2-d9fe008016c0"),
-        "cfg:ChartOfCalculationTypesRef" => Some("593cd424-0877-470d-91f9-b90a982059b4"),
-        "cfg:ChartOfCharacteristicTypesRef" => Some("99892482-ed55-4fb5-a7f7-20888820a758"),
-        "v8:ValueStorage" => Some("e199ca70-93cf-46ce-a54b-6edc88c3a296"),
-        "v8:ValueTable" => Some("acf6192e-81ca-46ef-93a6-5a6968b78663"),
-        "v8:ValueTree" => Some("e603c0f2-92fb-4d47-8f38-a44a381cf235"),
-        "v8:ValueListType" => Some("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3"),
-        "mxl:SpreadsheetDocument" => Some("e603103e-a318-4edc-a014-b1c6cf94d49f"),
-        "v8:UUID" => Some("fc01b5df-97fe-449b-83d4-218a090e681e"),
-        "v8ui:FormattedString" => Some("140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f"),
-        "v8ui:Color" => Some("9cd510c7-abfc-11d4-9434-004095e12fc7"),
-        "v8ui:Font" => Some("9cd510c8-abfc-11d4-9434-004095e12fc7"),
-        "v8ui:Picture" => Some("e6f51714-91cb-4dce-94fe-90ae3e3e1ad1"),
-        "dcsset:SettingsComposer" => Some("cab0d12b-3c88-4993-8edc-8c3827cadc7d"),
-        "v8:StandardPeriod" => Some("2fdc88ec-7c9b-43cd-8ba5-873f043bdd88"),
-        "v8:StandardBeginningDate" => Some("0387f3a2-7df5-4804-948b-4580a51e4a15"),
-        "v8:TypeDescription" => Some("f5c65050-3bbb-11d5-b988-0050bae0a95d"),
-        // `cfg:` with nothing after it: a reference to any object of a kind,
-        // which is a platform type rather than one a configuration declares.
-        "cfg:DynamicList" => Some("65abad24-838b-4987-8b35-ed9e2bd4d9c8"),
-        "cfg:CatalogRef" => Some("e61ef7b8-f3e1-4f4b-8ac7-676e90524997"),
-        "cfg:DocumentRef" => Some("38bfd075-3e63-4aaa-a93e-94521380d579"),
-        "cfg:AnyIBRef" => Some("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63"),
-        // The same type, as the export spells it under older compatibility
-        // modes (`mssql_dump::respell_any_ib_ref_by_compatibility`).
-        "cfg:AnyRef" => Some("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63"),
-        "cfg:ConstantsSet" => Some("dcfc3784-a14f-4786-ac7b-c82db5ba275f"),
-        "cfg:ExchangePlanRef" => Some("0a52f9de-73ea-4507-81e8-66217bead73a"),
-        "cfg:EnumRef" => Some("474c3bf6-08b5-4ddc-a2ad-989cedf11583"),
-        "cfg:ReportObject" => Some("1dd6fdb9-553d-40d4-b2d1-c7fc31f497bb"),
-        "cfg:ChartOfAccountsRef" => Some("ac606d60-0209-4159-8e4c-794bc091ce38"),
-        "cfg:BusinessProcessRef" => Some("214fa4d8-6ba4-4748-a5e1-6332b5887780"),
-        // Every other platform type the metadata descriptors already name
-        // (`cfg:BusinessProcessRoutePointRef` and the rest of that table).
-        other => ibcmd_1c_vocab::builtin_type_id(other),
-    }
+    ibcmd_1c_vocab::builtin_type_id(trimmed)
 }
 
 #[doc(hidden)]
 pub fn common_command_group_uuid(reference: &str) -> Option<String> {
-    match reference.trim() {
-        "NavigationPanelOrdinary" => Some("77ea1b8f-dd79-4717-9dba-5628e7f348cf".to_string()),
-        "NavigationPanelSeeAlso" => Some("bc80566a-86a5-4e87-acd4-872239385a2e".to_string()),
-        "NavigationPanelImportant" => Some("1af6d528-0b86-4fba-ab95-bd7475db03ba".to_string()),
-        "ActionsPanelCreate" => Some("4f499c31-050b-47c5-aa84-d0366c0a0da8".to_string()),
-        "ActionsPanelReports" => Some("5b360bff-01a1-49b6-93d2-26e7e8e3a038".to_string()),
-        "ActionsPanelTools" => Some("aabb34e1-98c1-4bd0-bf7f-243f95437b44".to_string()),
-        "FormCommandBarCreateBasedOn" => Some("dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0".to_string()),
-        "FormCommandBarImportant" => Some("cb50f5c0-8013-4262-93a2-f0db379d6b6b".to_string()),
-        "FormNavigationPanelGoTo" => Some("eacad741-96b9-4b3a-bf79-dde9ecead1a1".to_string()),
-        "FormNavigationPanelSeeAlso" => Some("8ab1540c-0bfa-4fa6-a1e1-5d5069efc7d8".to_string()),
-        "FormNavigationPanelImportant" => Some("dc11a6be-de1f-4b64-a7a5-9b17bf4ec9f2".to_string()),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::common_command_group_uuid(reference).map(str::to_owned)
 }
 
 fn parse_optional_u32(name: &str, value: Option<&str>) -> Result<Option<u32>> {
@@ -25741,7 +25424,8 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut names_by_uuid = BTreeMap::<&str, &str>::new();
-        for (name, uuid) in super::FORM_STANDARD_EXCLUDED_COMMAND_UUIDS {
+        for (name, uuid) in ibcmd_format_schema::form_commands::FORM_STANDARD_EXCLUDED_COMMAND_UUIDS
+        {
             assert_eq!(
                 ibcmd_form_body::form_body::form_standard_command_suffix(uuid),
                 Some(*name),

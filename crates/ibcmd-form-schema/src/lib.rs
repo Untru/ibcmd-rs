@@ -10519,11 +10519,7 @@ impl FormStandardBindingMember {
 /// Planner standard commands are an item-scoped registry, independent of the
 /// actual form name or item id. The dated planner corpus records Preview.
 pub fn form_planner_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "2c75e90f-36f0-48c8-913d-0d92afdb4b93" => Some("Preview"),
-        "8e2632b7-adee-4525-9254-7c4d971944de" => Some("Back"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_planner_standard_command_suffix(uuid)
 }
 
 /// XML element for a chart or chart component border.

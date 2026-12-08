@@ -16,26 +16,7 @@ use crate::migrate::migrate_form;
 const BASE_FORM_TAG: &str = "BaseForm";
 
 /// All managed-form field XML tags served by the rev-37 / rev-48 field record.
-pub const FORM_FIELD_TAGS: &[&str] = &[
-    "InputField",
-    "LabelField",
-    "CheckBoxField",
-    "PictureField",
-    "RadioButtonField",
-    "SpreadSheetDocumentField",
-    "TextDocumentField",
-    "FormattedDocumentField",
-    "HTMLDocumentField",
-    "CalendarField",
-    "GraphicalSchemaField",
-    "GeographicalSchemaField",
-    "ProgressBarField",
-    "TrackBarField",
-    "ChartField",
-    "PlannerField",
-    "PeriodField",
-    "PDFDocumentField",
-];
+pub const FORM_FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;
 
 /// Maps a managed-form XML element `(tag, is_root, is_item)` to its canonical
 /// [`ObjectKind`] when modeled by `ibcmd-format-schema`.
@@ -260,53 +241,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_order(parent: &str) -> Option<Cow<'static, [&'static str]>> {
-        let slice: &'static [&'static str] = match parent {
-            "Form" => &[
-                "Group",
-                "WindowOpeningMode",
-                "CommandBarLocation",
-                "ShowCommandBar",
-                "ChildItems",
-            ],
-            "Table" => &[
-                "DataPath",
-                "RowSelectionMode",
-                "UseAlternationRowColor",
-                "UseAlternationRowColorBWA",
-                "HorizontalLines",
-                "HorizontalLinesBWA",
-                "VerticalLines",
-                "VerticalLinesBWA",
-                "AutoMarkIncomplete",
-                "ComplexSettingsViewMode",
-            ],
-            "Button" => &[
-                "DefaultButton",
-                "ShapeRepresentation",
-                "ButtonImportance",
-                "BackColor",
-            ],
-            "Page" => &["Group", "ScrollOnCompress"],
-            "UsualGroup" => &["Group", "Representation", "ControlRepresentation"],
-            "PictureDecoration" => &["TextColor", "PictureColor"],
-            "InputField" => &[
-                "DataPath",
-                "EditMode",
-                "AutoEditMode",
-                "AutoMarkIncomplete",
-                "MarkRequiredComplete",
-                "CellHyperlink",
-                "CellHyperlinkRepresentation",
-                "CellHyperlinkDisplayVariant",
-            ],
-            "CheckBoxField" => &["CheckBoxType"],
-            "PictureField" => &["TextColor", "PictureColor"],
-            _ => return None,
-        };
-        Some(Cow::Borrowed(slice))
-    }
+    use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
     #[test]
     fn upgrades_all_seven_managed_form_families_via_form_ir_migration() {
@@ -347,7 +282,7 @@ mod tests {
             "</Form>\r\n",
         );
 
-        let actual = upgrade_form_xml_2_20_to_2_21(input, test_order).expect("upgrade");
+        let actual = upgrade_form_xml_2_20_to_2_21(input, child_order_2_21).expect("upgrade");
 
         assert!(actual.contains("<Group>Vertical</Group>"));
         assert!(actual.contains("<WindowOpeningMode>LockOwner</WindowOpeningMode>"));
@@ -391,7 +326,7 @@ mod tests {
             "\t</BaseForm>\r\n",
             "</Form>\r\n",
         );
-        let actual = upgrade_form_xml_2_20_to_2_21(input, test_order).expect("upgrade");
+        let actual = upgrade_form_xml_2_20_to_2_21(input, child_order_2_21).expect("upgrade");
         let base_start = actual.find("<BaseForm>").unwrap();
         let base_end = actual.find("</BaseForm>").unwrap();
         assert!(!actual[base_start..base_end].contains("ButtonImportance"));

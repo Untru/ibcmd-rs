@@ -17,7 +17,10 @@
 pub mod catalog;
 pub mod configuration;
 pub mod form;
+pub mod form_commands;
 pub mod form_events;
+pub mod form_v85_rules;
+pub mod form_xml_order;
 pub mod profiles;
 pub mod subsystem;
 
