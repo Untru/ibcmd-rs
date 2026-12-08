@@ -1,0 +1,10 @@
+[package]
+name = "ibcmd-format-schema"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Declarative versioned format schemas (8.3.27 / 8.5.1 / 8.5.4+) for 1C CF brace, Designer XML, EDT, and service-cache projections"
+
+[lints.rust]
+unsafe_code = "forbid"

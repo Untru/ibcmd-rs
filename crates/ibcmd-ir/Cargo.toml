@@ -1,0 +1,22 @@
+[package]
+name = "ibcmd-ir"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Canonical semantic IR and schema-driven single-pass codecs (CF brace, Designer XML, EDT, migrations, .si projections)"
+
+[dependencies]
+anyhow = "1.0"
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-restructure = { path = "../ibcmd-restructure" }
+quick-xml = "0.38"
+
+[dev-dependencies]
+base64 = "0.21"
+flate2 = "1.1"
+ibcmd-core = { path = "../ibcmd-core" }
+ibcmd-v8 = { path = "../ibcmd-v8" }
+
+[lints.rust]
+unsafe_code = "forbid"

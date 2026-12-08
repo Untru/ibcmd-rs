@@ -1,0 +1,689 @@
+//! Declarative, versioned format schemas for 1C:Enterprise metadata and forms.
+//!
+//! Architectural boundary (see issue #953):
+//! - **One semantic domain model (`ibcmd-ir`)** holds the union of concepts across
+//!   platform versions (`8.3.27`, `8.5.1`, `8.5.4`, ...).
+//! - **Separate declarative version profiles (`ProfileId` + `ProfileDelta`)**
+//!   describe each platform release's exact wire revisions, brace tuple slots,
+//!   Designer XML tags/orders, EDT `.mdo`/`.form` tags/implicit defaults, and
+//!   service-cache (`.si`) projections.
+//!
+//! Adding a new scalar/enum/reference property requires a single [`FieldSpec`]
+//! entry here; every codec (`Brace`, `Designer XML`, `EDT`, `.si` projection,
+//! and fail-closed cross-profile loss checking) consumes the resolved schema.
+
+#![forbid(unsafe_code)]
+
+pub mod catalog;
+pub mod configuration;
+pub mod form;
+pub mod profiles;
+pub mod subsystem;
+
+use std::collections::BTreeSet;
+
+/// Supported platform format profiles.
+///
+/// Each newer profile extends its parent via an explicit [`ProfileDelta`]
+/// rather than duplicating unchanged schemas or chaining down-convert passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProfileId {
+    /// 1C:Enterprise 8.3.27 (Designer XML 2.20).
+    V8_3_27,
+    /// 1C:Enterprise 8.5.1 (Designer XML 2.21).
+    V8_5_1,
+    /// 1C:Enterprise 8.5.4 (Designer XML 2.22, scalability delta over 8.5.1).
+    V8_5_4,
+}
+
+impl ProfileId {
+    /// All declared profiles in ascending inheritance order.
+    pub const ALL: &'static [ProfileId] =
+        &[ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4];
+
+    /// Parent profile this profile inherits from, if any.
+    pub const fn parent(self) -> Option<ProfileId> {
+        match self {
+            Self::V8_3_27 => None,
+            Self::V8_5_1 => Some(Self::V8_3_27),
+            Self::V8_5_4 => Some(Self::V8_5_1),
+        }
+    }
+
+    /// Designer XML `version="..."` attribute for this profile.
+    pub const fn xml_version(self) -> &'static str {
+        match self {
+            Self::V8_3_27 => "2.20",
+            Self::V8_5_1 => "2.21",
+            Self::V8_5_4 => "2.22",
+        }
+    }
+
+    /// Whether Designer XML `<MetaDataObject>` declares `xmlns:pal`.
+    pub const fn has_palette_namespace(self) -> bool {
+        matches!(self, Self::V8_5_1 | Self::V8_5_4)
+    }
+
+    /// Walks the inheritance chain from root ancestor down to `self`.
+    pub fn lineage(self) -> Vec<ProfileId> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(profile) = cursor {
+            chain.push(profile);
+            cursor = profile.parent();
+        }
+        chain.reverse();
+        chain
+    }
+}
+
+/// Canonical object or form-element kinds modeled by this schema crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectKind {
+    Configuration,
+    Subsystem,
+    Catalog,
+    Form,
+    FormTable,
+    FormInputField,
+}
+
+impl ObjectKind {
+    pub const ALL: &'static [ObjectKind] = &[
+        ObjectKind::Configuration,
+        ObjectKind::Subsystem,
+        ObjectKind::Catalog,
+        ObjectKind::Form,
+        ObjectKind::FormTable,
+        ObjectKind::FormInputField,
+    ];
+
+    /// Canonical Designer XML element name.
+    pub const fn xml_name(self) -> &'static str {
+        match self {
+            Self::Configuration => "Configuration",
+            Self::Subsystem => "Subsystem",
+            Self::Catalog => "Catalog",
+            Self::Form => "Form",
+            Self::FormTable => "Table",
+            Self::FormInputField => "InputField",
+        }
+    }
+
+    /// Canonical EDT `.mdo` root element name (for metadata objects).
+    pub const fn edt_mdo_root(self) -> Option<&'static str> {
+        match self {
+            Self::Configuration => Some("mdclass:Configuration"),
+            Self::Subsystem => Some("mdclass:Subsystem"),
+            Self::Catalog => Some("mdclass:Catalog"),
+            Self::Form | Self::FormTable | Self::FormInputField => None,
+        }
+    }
+}
+
+/// Stable semantic identifier of one property within an [`ObjectKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldId(pub &'static str);
+
+/// One entry of a closed 1C enumeration mapping brace wire code <-> XML <-> EDT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnumEntry {
+    /// Raw brace atom stored in CF/1CD/SQL (e.g. `"0"`, `"1"`, `"2"`).
+    pub brace: &'static str,
+    /// Designer XML text; `None` means the default is omitted in XML.
+    pub xml: Option<&'static str>,
+    /// EDT `.mdo`/`.form` text; `None` means the default is omitted in EDT.
+    pub edt: Option<&'static str>,
+}
+
+/// Closed lookup table for a 1C enum or tri-state value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueMap {
+    pub entries: &'static [EnumEntry],
+}
+
+impl ValueMap {
+    pub const fn new(entries: &'static [EnumEntry]) -> Self {
+        Self { entries }
+    }
+
+    pub fn from_brace(&self, code: &str) -> Option<EnumEntry> {
+        self.entries.iter().copied().find(|e| e.brace == code)
+    }
+
+    pub fn from_xml(&self, xml: Option<&str>) -> Option<EnumEntry> {
+        self.entries.iter().copied().find(|e| e.xml == xml)
+    }
+
+    pub fn from_edt(&self, edt: Option<&str>) -> Option<EnumEntry> {
+        self.entries.iter().copied().find(|e| e.edt == edt)
+    }
+}
+
+/// Semantic value type carried in `ibcmd-ir`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    Bool,
+    Int,
+    Str,
+    Localized,
+    Uuid,
+    DesignTimeRef { expected_kind: Option<&'static str> },
+    DesignTimeRefList { expected_kind: Option<&'static str> },
+    Picture,
+    Enum(&'static ValueMap),
+    VersionToken,
+}
+
+/// Coordinate of a property inside a native 1C brace record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BraceSlot {
+    /// Direct top-level slot index in the properties tuple (e.g. Configuration field 17).
+    Tuple(usize),
+    /// Paired coordinate across two top-level tuple slots (e.g. Configuration rev-76
+    /// `InterfaceCompatibilityMode` stored across `(38, 62)`).
+    TuplePair(usize, usize),
+    /// Inside the standard `{3,{1,0,<uuid>},"Name",<synonym>,"Comment",...}` header at slot 1.
+    HeaderName,
+    HeaderSynonym,
+    HeaderComment,
+    /// Logical slot in a rev-59 Form 12-member root trailer (skipping optional panel slots).
+    FormRootTrailer {
+        slot: usize,
+        logical_len: usize,
+        panel_slots: &'static [usize],
+    },
+    /// Slot in an appended form-item tail (e.g. rev-73 Table 28-member tail slot 15).
+    FormItemTail {
+        revision: &'static str,
+        slot: usize,
+        tail_len: usize,
+    },
+    /// Not stored directly in the brace tuple for this profile (e.g. XML-only / EDT-only).
+    Absent,
+}
+
+/// How Designer XML formats an empty or default value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmlEmptyStyle {
+    /// Always emit `<Tag/>` when empty (standard for Metadata `<Properties>`).
+    SelfClosing,
+    /// Omit `<Tag>` completely when the value equals `default_xml` (standard for Forms).
+    OmitWhenDefault,
+    /// Omit `<Tag>` when empty.
+    OmitWhenEmpty,
+}
+
+/// Designer XML representation of a [`FieldSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XmlBinding {
+    pub tag: &'static str,
+    pub namespace: Option<&'static str>,
+    pub empty_style: XmlEmptyStyle,
+    pub default_xml: Option<&'static str>,
+}
+
+/// How EDT represents a list property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdtListMode {
+    None,
+    /// Repeated flat sibling elements (`<content>Catalog.X</content>`).
+    RepeatedSibling,
+}
+
+/// EDT `.mdo` / `.form` representation of a [`FieldSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdtBinding {
+    pub tag: &'static str,
+    /// Value that EDT omits on write and restores implicitly on read.
+    pub implicit_default: Option<&'static str>,
+    pub list_mode: EdtListMode,
+}
+
+/// Service-cache (`.si`) projection role of a property for `ibcmd-restructure-engine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiProjection {
+    /// Flag bit (`0` or `1`) in `1a621f0f-5568-4183-bd9f-f6ef670e7090.si`.
+    RegistryFlag { bit: u8 },
+    /// Typed property entry in `c4629235-4823-4320-b8b5-1d08f4c6d612.si`.
+    HelpProperty {
+        id: &'static str,
+        class_uuid: &'static str,
+    },
+    /// Reversed content UUID list in `c40aafd6-c889-4229-807a-851d0bc5bc97.si` list 1.
+    SubsystemContentReversed,
+    /// Sorted `UseOneCommand=true` UUID list in `c40aafd6-c889-4229-807a-851d0bc5bc97.si` list 2.
+    SubsystemUseOneCommand,
+    /// Section 7 localized explanation in `facbfffe-feb2-4d30-8930-a557b185e5c4.si`.
+    SynonymsExplanation,
+}
+
+/// Complete single-source-of-truth specification of one property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldSpec {
+    pub id: FieldId,
+    pub value_kind: ValueKind,
+    pub min_profile: ProfileId,
+    pub brace: BraceSlot,
+    pub xml: XmlBinding,
+    pub edt: Option<EdtBinding>,
+    pub si: Option<SiProjection>,
+}
+
+/// Explicit accounting for every positional slot `0..arity` of a brace revision.
+///
+/// Guarantees no slot silently falls through between decoded fields and
+/// fail-closed default verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotAccounting {
+    /// Revision tag at slot 0 (e.g. `"22"`, `"68"`, `"76"`).
+    RevisionTag,
+    /// Standard `{3,{1,0,<uuid>},...}` metadata header.
+    Header,
+    /// Decoded by the named [`FieldSpec`].
+    Field(FieldId),
+    /// Secondary coordinate of a [`BraceSlot::TuplePair`] field (primary slot holds `Field(id)`).
+    FieldPairSecond(FieldId),
+    /// Proven constant default verified fail-closed on decode.
+    ConstDefault(&'static str),
+    /// Field observed to vary without driving `<Properties>` output (explicitly audited).
+    IgnoredWithoutOutput,
+    /// Still-unmodeled default slot verified against reference bytes fail-closed.
+    UnmodeledDefault,
+}
+
+/// Wire revision header and complete per-slot accounting for a brace tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisionSpec {
+    pub revision_tag: &'static str,
+    pub arity: usize,
+    pub slots: &'static [SlotAccounting],
+}
+
+/// Anchor for inserting a delta field into an inherited XML or EDT order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderAnchor {
+    AtEnd,
+    After(&'static str),
+    Before(&'static str),
+}
+
+/// One declarative delta entry added by a newer [`ProfileId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaField {
+    pub spec: FieldSpec,
+    pub xml_anchor: OrderAnchor,
+    pub edt_anchor: Option<OrderAnchor>,
+}
+
+/// Profile-level semantic validation rule (e.g. 8.5.4 forbidding `Version8_1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompatibilityRule {
+    /// Refuse a specific XML enum/version value on the given field in this profile.
+    ForbidFieldValue {
+        field: FieldId,
+        forbidden_value: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Base schema for an [`ObjectKind`] at its earliest supported profile.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseObjectSchema {
+    pub kind: ObjectKind,
+    pub base_profile: ProfileId,
+    pub revision: RevisionSpec,
+    pub fields: &'static [FieldSpec],
+    pub child_collection_class: Option<&'static str>,
+    pub child_xml_tag: Option<&'static str>,
+    pub child_edt_tag: Option<&'static str>,
+}
+
+/// Declarative per-profile delta extending a parent [`ProfileId`].
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileDelta {
+    pub profile: ProfileId,
+    pub revision_override: Option<RevisionSpec>,
+    pub added_fields: &'static [DeltaField],
+    pub override_fields: &'static [FieldSpec],
+    pub compatibility_rules: &'static [CompatibilityRule],
+}
+
+/// Materialized schema for a concrete `(ObjectKind, ProfileId)` pair.
+#[derive(Clone, Debug)]
+pub struct ResolvedSchema {
+    pub kind: ObjectKind,
+    pub profile: ProfileId,
+    pub revision: RevisionSpec,
+    pub fields: Vec<FieldSpec>,
+    pub xml_order: Vec<FieldId>,
+    pub edt_order: Vec<FieldId>,
+    pub compatibility_rules: Vec<CompatibilityRule>,
+    pub child_collection_class: Option<&'static str>,
+    pub child_xml_tag: Option<&'static str>,
+    pub child_edt_tag: Option<&'static str>,
+}
+
+impl ResolvedSchema {
+    /// Resolves `kind` for `profile` by applying all deltas along `profile.lineage()`.
+    pub fn resolve(kind: ObjectKind, profile: ProfileId) -> Self {
+        let (base, deltas) = schema_definition(kind);
+        let mut revision = base.revision;
+        let mut fields: Vec<FieldSpec> = base.fields.to_vec();
+        let mut xml_order: Vec<FieldId> = base.fields.iter().map(|f| f.id).collect();
+        let mut edt_order: Vec<FieldId> = base
+            .fields
+            .iter()
+            .filter(|f| f.edt.is_some())
+            .map(|f| f.id)
+            .collect();
+        let mut compatibility_rules = Vec::new();
+
+        for step in profile.lineage() {
+            if step == base.base_profile {
+                continue;
+            }
+            for delta in deltas.iter().filter(|d| d.profile == step) {
+                if let Some(rev) = delta.revision_override {
+                    revision = rev;
+                }
+                for added in delta.added_fields {
+                    fields.push(added.spec);
+                    insert_at_anchor(
+                        &mut xml_order,
+                        &fields,
+                        added.spec.id,
+                        added.xml_anchor,
+                        true,
+                    );
+                    if added.spec.edt.is_some() {
+                        let anchor = added.edt_anchor.unwrap_or(OrderAnchor::AtEnd);
+                        insert_at_anchor(&mut edt_order, &fields, added.spec.id, anchor, false);
+                    }
+                }
+                for overridden in delta.override_fields {
+                    if let Some(existing) = fields.iter_mut().find(|f| f.id == overridden.id) {
+                        *existing = *overridden;
+                    } else {
+                        fields.push(*overridden);
+                    }
+                }
+                compatibility_rules.extend_from_slice(delta.compatibility_rules);
+            }
+        }
+
+        Self {
+            kind,
+            profile,
+            revision,
+            fields,
+            xml_order,
+            edt_order,
+            compatibility_rules,
+            child_collection_class: base.child_collection_class,
+            child_xml_tag: base.child_xml_tag,
+            child_edt_tag: base.child_edt_tag,
+        }
+    }
+
+    pub fn field(&self, id: FieldId) -> Option<&FieldSpec> {
+        self.fields.iter().find(|f| f.id == id)
+    }
+
+    pub fn field_by_xml(&self, tag: &str) -> Option<&FieldSpec> {
+        self.fields.iter().find(|f| f.xml.tag == tag)
+    }
+
+    pub fn field_by_edt(&self, tag: &str) -> Option<&FieldSpec> {
+        self.fields
+            .iter()
+            .find(|f| f.edt.is_some_and(|e| e.tag == tag))
+    }
+
+    pub fn xml_fields_in_order(&self) -> Vec<&FieldSpec> {
+        self.xml_order
+            .iter()
+            .filter_map(|id| self.field(*id))
+            .collect()
+    }
+
+    pub fn edt_fields_in_order(&self) -> Vec<&FieldSpec> {
+        self.edt_order
+            .iter()
+            .filter_map(|id| self.field(*id))
+            .collect()
+    }
+
+    /// Structural self-check: verifies slot arity, uniqueness of IDs/XML/EDT tags,
+    /// and that every `SlotAccounting::Field(id)` resolves to a declared field.
+    pub fn validate_completeness(&self) -> Result<(), String> {
+        if self.revision.slots.len() != self.revision.arity {
+            return Err(format!(
+                "{:?}@{:?}: revision {} declares arity {} but {} slot entries",
+                self.kind,
+                self.profile,
+                self.revision.revision_tag,
+                self.revision.arity,
+                self.revision.slots.len()
+            ));
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_xml = BTreeSet::new();
+        let mut seen_edt = BTreeSet::new();
+        for f in &self.fields {
+            if !seen_ids.insert(f.id.0) {
+                return Err(format!(
+                    "{:?}@{:?}: duplicate FieldId {}",
+                    self.kind, self.profile, f.id.0
+                ));
+            }
+            if !seen_xml.insert(f.xml.tag) {
+                return Err(format!(
+                    "{:?}@{:?}: duplicate XML tag {}",
+                    self.kind, self.profile, f.xml.tag
+                ));
+            }
+            if let Some(edt) = f.edt
+                && !seen_edt.insert(edt.tag)
+            {
+                return Err(format!(
+                    "{:?}@{:?}: duplicate EDT tag {}",
+                    self.kind, self.profile, edt.tag
+                ));
+            }
+        }
+
+        for (index, slot) in self.revision.slots.iter().enumerate() {
+            match slot {
+                SlotAccounting::Field(id) => {
+                    let Some(spec) = self.field(*id) else {
+                        return Err(format!(
+                            "{:?}@{:?}: slot {index} references undeclared FieldId {}",
+                            self.kind, self.profile, id.0
+                        ));
+                    };
+                    match spec.brace {
+                        BraceSlot::Tuple(declared_index) if declared_index != index => {
+                            return Err(format!(
+                                "{:?}@{:?}: slot {index} maps to {} whose BraceSlot is Tuple({declared_index})",
+                                self.kind, self.profile, id.0
+                            ));
+                        }
+                        BraceSlot::TuplePair(first, _) if first != index => {
+                            return Err(format!(
+                                "{:?}@{:?}: slot {index} maps to {} whose BraceSlot primary is {first}",
+                                self.kind, self.profile, id.0
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                SlotAccounting::FieldPairSecond(id) => {
+                    let Some(spec) = self.field(*id) else {
+                        return Err(format!(
+                            "{:?}@{:?}: pair-second slot {index} references undeclared FieldId {}",
+                            self.kind, self.profile, id.0
+                        ));
+                    };
+                    match spec.brace {
+                        BraceSlot::TuplePair(_, second) if second == index => {}
+                        other => {
+                            return Err(format!(
+                                "{:?}@{:?}: pair-second slot {index} maps to {} whose BraceSlot is {other:?}",
+                                self.kind, self.profile, id.0
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn insert_at_anchor(
+    order: &mut Vec<FieldId>,
+    fields: &[FieldSpec],
+    new_id: FieldId,
+    anchor: OrderAnchor,
+    is_xml: bool,
+) {
+    let find_pos = |tag: &str| -> Option<usize> {
+        order.iter().position(|id| {
+            fields.iter().find(|f| f.id == *id).is_some_and(|f| {
+                if is_xml {
+                    f.xml.tag == tag
+                } else {
+                    f.edt.is_some_and(|e| e.tag == tag)
+                }
+            })
+        })
+    };
+
+    match anchor {
+        OrderAnchor::AtEnd => order.push(new_id),
+        OrderAnchor::After(tag) => {
+            if let Some(pos) = find_pos(tag) {
+                order.insert(pos + 1, new_id);
+            } else {
+                order.push(new_id);
+            }
+        }
+        OrderAnchor::Before(tag) => {
+            if let Some(pos) = find_pos(tag) {
+                order.insert(pos, new_id);
+            } else {
+                order.push(new_id);
+            }
+        }
+    }
+}
+
+fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [ProfileDelta]) {
+    match kind {
+        ObjectKind::Configuration => (&configuration::BASE, configuration::DELTAS),
+        ObjectKind::Subsystem => (&subsystem::BASE, subsystem::DELTAS),
+        ObjectKind::Catalog => (&catalog::BASE, catalog::DELTAS),
+        ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
+        ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),
+        ObjectKind::FormInputField => (&form::INPUT_FIELD_BASE, form::INPUT_FIELD_DELTAS),
+    }
+}
+
+/// Shared design-time metadata reference class UUID (`{"#", <id>, {1, <uuid>}}`).
+pub const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+
+/// Shared picture class UUID in `c4629235.si`.
+pub const HELP_PICTURE_CLASS_ID: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
+
+/// Nested subsystem child collection UUID.
+pub const SUBSYSTEM_CHILD_COLLECTION_ID: &str = "37f2fa9a-b276-11d4-9435-004095e12fc7";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_object_and_profile_passes_completeness_invariant() {
+        for &kind in ObjectKind::ALL {
+            for &profile in ProfileId::ALL {
+                let schema = ResolvedSchema::resolve(kind, profile);
+                schema.validate_completeness().unwrap_or_else(|err| {
+                    panic!("schema completeness failed for {kind:?}@{profile:?}: {err}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn profile_lineage_is_strict_and_ordered() {
+        assert_eq!(ProfileId::V8_3_27.lineage(), vec![ProfileId::V8_3_27]);
+        assert_eq!(
+            ProfileId::V8_5_1.lineage(),
+            vec![ProfileId::V8_3_27, ProfileId::V8_5_1]
+        );
+        assert_eq!(
+            ProfileId::V8_5_4.lineage(),
+            vec![ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4]
+        );
+    }
+
+    #[test]
+    fn v851_form_and_table_deltas_place_fields_at_exact_xml_anchors() {
+        let form_220 = ResolvedSchema::resolve(ObjectKind::Form, ProfileId::V8_3_27);
+        assert!(form_220.field_by_xml("ChildItemsTitleLocation").is_none());
+
+        let form_221 = ResolvedSchema::resolve(ObjectKind::Form, ProfileId::V8_5_1);
+        let tags: Vec<&str> = form_221
+            .xml_fields_in_order()
+            .into_iter()
+            .map(|f| f.xml.tag)
+            .collect();
+        let loc = tags
+            .iter()
+            .position(|&t| t == "ChildItemsTitleLocation")
+            .unwrap();
+        let fill = tags.iter().position(|&t| t == "AutoFillCheck").unwrap();
+        assert!(
+            loc < fill,
+            "ChildItemsTitleLocation must precede AutoFillCheck: {tags:?}"
+        );
+
+        let table_221 = ResolvedSchema::resolve(ObjectKind::FormTable, ProfileId::V8_5_1);
+        let ttags: Vec<&str> = table_221
+            .xml_fields_in_order()
+            .into_iter()
+            .map(|f| f.xml.tag)
+            .collect();
+        let auto_mark = ttags
+            .iter()
+            .position(|&t| t == "AutoMarkIncomplete")
+            .unwrap();
+        let mark_req = ttags
+            .iter()
+            .position(|&t| t == "MarkRequiredComplete")
+            .unwrap();
+        let search = ttags.iter().position(|&t| t == "SearchOnInput").unwrap();
+        assert_eq!(mark_req, auto_mark + 1);
+        assert!(mark_req < search);
+    }
+
+    #[test]
+    fn v854_delta_inherits_v851_and_adds_version8_1_compatibility_refusal() {
+        let cfg_222 = ResolvedSchema::resolve(ObjectKind::Configuration, ProfileId::V8_5_4);
+        assert_eq!(cfg_222.profile.xml_version(), "2.22");
+        assert!(cfg_222.field_by_xml("Caption").is_some());
+        assert!(cfg_222.field_by_xml("DataLockControlMode").is_some());
+        assert!(cfg_222.compatibility_rules.iter().any(|rule| matches!(
+            rule,
+            CompatibilityRule::ForbidFieldValue {
+                field,
+                forbidden_value: "Version8_1",
+                ..
+            } if *field == configuration::F_COMPATIBILITY_MODE
+        )));
+    }
+}
