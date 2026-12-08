@@ -265,6 +265,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   settled repeat, and refusal before a File write.
   [Design](design-existing-file-enum-value-addition.md).
   [Evidence](evidence/existing-file-enum-value-addition.md).
+- [ ] 7ar (#817). Add one direct reference to a retained Catalog in the
+  measured existing File Catalog transition on both exact profiles.
+  [Design](design-existing-file-catalog-reference.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
