@@ -9,7 +9,7 @@ use super::{attr, elements, namespace};
 use crate::{Attribute, LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 /// `adopted_extended` comes from the managed form's metadata descriptor.
-/// The native exporter will number services stored with a zero identity.
+/// Staging uses zero as the placeholder for an anonymous native service.
 pub fn project_adopted_form_without_snapshot(
     expected: &[u8],
     adopted_extended: bool,
@@ -222,5 +222,9 @@ mod tests {
         assert!(project_adopted_form_without_snapshot(form.as_bytes(), true).is_none());
         let unsupported = std::str::from_utf8(OWN).unwrap().replace("Pages", "Table");
         assert!(project_adopted_form_without_snapshot(unsupported.as_bytes(), true).is_none());
+        let display = std::str::from_utf8(OWN)
+            .unwrap()
+            .replace(r#"id="72""#, r#"id="72" DisplayImportance="High""#);
+        assert!(project_adopted_form_without_snapshot(display.as_bytes(), true).is_none());
     }
 }

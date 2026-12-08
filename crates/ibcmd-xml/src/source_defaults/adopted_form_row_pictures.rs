@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::adopted_form_commands::{controls, form, matching_control, rewrite, snapshot};
+use super::adopted_form_commands::{Control, controls, form, matching_control, rewrite, snapshot};
 use super::adopted_form_data_paths::{
     attributes, data_path, field, has_native_type_prefixes, is_dynamic_list,
 };
@@ -99,8 +99,8 @@ pub fn project_inherited_form_row_pictures(expected: &[u8], inherited: &[u8]) ->
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
 }
 
-/// A borrowed picture decoration can keep a standard or common picture on
-/// the main form. Omit it only when all three layouts prove the same value.
+/// EDT omits standard and common picture references on borrowed decorations.
+/// Establish ownership through the current and saved main form controls.
 pub fn project_inherited_form_picture_decorations(
     expected: &[u8],
     inherited: &[u8],
@@ -119,29 +119,33 @@ pub fn project_inherited_form_picture_decorations(
     let base_controls = controls(base)?;
     let main_controls = controls(main)?;
     let mut removals = BTreeSet::new();
-    for saved in &base_controls {
-        if saved.node.name().raw() != "PictureDecoration"
-            || matching_control(&base_controls, saved).is_none()
+    for live in &own_controls {
+        let &(kind, id, _) = live.path.last()?;
+        if kind != "PictureDecoration"
+            || !(1..1_000_000).contains(&id)
+            || matching_control(&own_controls, live).is_none()
         {
             continue;
         }
-        let Some(live) = matching_control(&own_controls, saved) else {
+        let Some(parent) = matching_control(&main_controls, live) else {
             continue;
         };
-        let Some(parent) = matching_control(&main_controls, saved) else {
+        let Some(saved) = matching_control(&base_controls, live)
+            .or_else(|| renumbered_decoration(&base_controls, live, parent))
+        else {
             continue;
         };
-        let Some(picture) = decoration_picture(saved.node) else {
+        let pictures = [saved.node, live.node].map(|node| (node, decoration_picture(node)));
+        if pictures.iter().any(|&(node, picture)| {
+            picture.is_none() && !matches!(field(node, "Picture"), Some(None))
+        }) {
             continue;
-        };
-        if decoration_picture(live.node) == Some(picture)
-            && decoration_picture(parent.node) == Some(picture)
-        {
-            removals.extend([
-                saved.node as *const XmlElement,
-                live.node as *const XmlElement,
-            ]);
         }
+        removals.extend(
+            pictures
+                .into_iter()
+                .filter_map(|(node, picture)| picture.map(|_| std::ptr::from_ref(node))),
+        );
     }
     if removals.is_empty() {
         return None;
@@ -154,6 +158,35 @@ pub fn project_inherited_form_picture_decorations(
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+fn renumbered_decoration<'scope, 'xml>(
+    saved_controls: &'scope [Control<'xml>],
+    live: &Control<'_>,
+    main: &Control<'_>,
+) -> Option<&'scope Control<'xml>> {
+    let &(_, _, name) = live.path.last()?;
+    let mut matches = saved_controls
+        .iter()
+        .filter(|saved| saved.path.last().is_some_and(|&(_, _, item)| item == name));
+    let saved = matches.next()?;
+    if matches.next().is_some()
+        || matching_control(saved_controls, saved).is_none()
+        || saved.path.len() != live.path.len()
+        || !saved.path.iter().zip(&live.path).all(
+            |(&(saved_kind, saved_id, saved_name), &(live_kind, _, live_name))| {
+                (1..1_000_000).contains(&saved_id)
+                    && saved_kind == live_kind
+                    && saved_name == live_name
+            },
+        )
+    {
+        return None;
+    }
+    let picture = decoration_picture(live.node)?;
+    (decoration_picture(saved.node) == Some(picture)
+        && decoration_picture(main.node) == Some(picture))
+    .then_some(saved)
 }
 
 fn has_readable_prefix(root: &XmlElement) -> bool {
@@ -268,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_decoration_inherits_only_the_unchanged_typed_picture_from_main() {
+    fn borrowed_picture_decoration_omits_only_recognized_references() {
         let project = super::project_inherited_form_picture_decorations;
         let wrap = |body| {
             format!(
@@ -295,13 +328,33 @@ mod tests {
         let standard = own.replace("CommonPicture.Guide", "StdPicture.Question");
         let standard_parent = parent.replace("CommonPicture.Guide", "StdPicture.Question");
         assert!(project(standard.as_bytes(), standard_parent.as_bytes()).is_some());
+        let snapshot_without_picture = own.replacen(
+            &format!("<BaseForm version='2.20'>{}", control(picture)),
+            &format!("<BaseForm version='2.20'>{}", control("")),
+            1,
+        );
+        let changed_reference = picture.replace("CommonPicture.Guide", "StdPicture.Information");
+        let mixed = own.replacen(picture, &changed_reference, 1);
+        let renumbered = own.replacen(
+            "<BaseForm version='2.20'><ChildItems><PictureDecoration id='1'",
+            "<BaseForm version='2.20'><ChildItems><PictureDecoration id='12'",
+            1,
+        );
+        for candidate in [&snapshot_without_picture, &mixed, &renumbered] {
+            let output = project(candidate.as_bytes(), parent.as_bytes()).unwrap();
+            let clean = candidate
+                .replace(picture, "")
+                .replace(&changed_reference, "");
+            assert!(crate::equal_ignoring_source_formatting(
+                &output,
+                clean.as_bytes()
+            ));
+        }
         for changed in [
-            own.replacen("CommonPicture.Guide", "CommonPicture.Other", 1),
-            own.replacen(">false</", ">true</", 1),
             own.replacen("id='1'", "id='2'", 1),
-            own.replacen(picture, "", 1),
             own.replacen("<BaseForm", "<BaseForm xmlns:xr='urn:wrong'", 1),
             own.replace("<Picture>", "<Picture flag='true'>"),
+            renumbered.replacen(picture, &changed_reference, 1),
             own.replacen(
                 "</Picture>",
                 "<xr:LoadTransparent>false</xr:LoadTransparent></Picture>",
@@ -312,7 +365,7 @@ mod tests {
         }
         assert!(
             project(
-                own.as_bytes(),
+                renumbered.as_bytes(),
                 parent
                     .replace("CommonPicture.Guide", "CommonPicture.Other")
                     .as_bytes()
@@ -322,6 +375,15 @@ mod tests {
         let custom = own.replace("CommonPicture.Guide", "FormPicture.Guide");
         let custom_parent = parent.replace("CommonPicture.Guide", "FormPicture.Guide");
         assert!(project(custom.as_bytes(), custom_parent.as_bytes()).is_none());
+        let own_range = own.replace("id='1'", "id='1000001'");
+        let own_range_parent = parent.replace("id='1'", "id='1000001'");
+        assert!(project(own_range.as_bytes(), own_range_parent.as_bytes()).is_none());
+        let duplicate = own.replacen(
+            "</ChildItems>",
+            "<LabelDecoration id='2' name='Guide'/></ChildItems>",
+            1,
+        );
+        assert!(project(duplicate.as_bytes(), parent.as_bytes()).is_none());
         let added = wrap(control(picture));
         assert!(project(added.as_bytes(), parent.as_bytes()).is_none());
     }

@@ -441,6 +441,48 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
             // separate map entry keyed by its original field value's owner.
             restore_rows.insert(control.node as *const XmlElement, (active, main));
         }
+        if matches!(control.node.name().raw(), "Page" | "UsualGroup")
+            && let Some(main_path) = field(main, "TitleDataPath").flatten().and_then(text)
+        {
+            let inherited_attribute = if let Ok(id) = main_path.parse::<i64>() {
+                scope
+                    .main
+                    .attributes
+                    .iter()
+                    .find_map(|&(name, candidate, _)| (id == candidate && id > 0).then_some(name))
+            } else {
+                symbolic_path(main_path).then_some(main_path)
+            };
+            if let Some(attribute) = inherited_attribute
+                && !attribute.contains('.')
+                && scope.is_main_only_path(attribute)
+            {
+                for current in [active, control.node] {
+                    if let Some(candidate) = field(current, "TitleDataPath").flatten()
+                        && text(candidate) == Some(main_path)
+                    {
+                        omit.insert(candidate as *const XmlElement);
+                    }
+                }
+            }
+        }
+        if control.node.name().raw() == "InputField"
+            && data_path(active) == Some(None)
+            && data_path(control.node) == Some(None)
+            && data_path(main).is_some_and(|path| path.is_some())
+            && let Some(main_choice) = field(main, "ChoiceForm").flatten().and_then(text)
+            && symbolic_path(main_choice)
+        {
+            // An inherited choice form on an unbound input cannot resolve
+            // through the field's local data item in the extension model.
+            for current in [active, control.node] {
+                if let Some(candidate) = field(current, "ChoiceForm").flatten()
+                    && text(candidate) == Some(main_choice)
+                {
+                    omit.insert(candidate as *const XmlElement);
+                }
+            }
+        }
         if control.node.name().raw() == "Button" {
             clear_inherited_command(&scope, control.node, active, main, &mut zero);
         }
@@ -551,6 +593,38 @@ mod tests {
 
     fn snapshot_of(children: &str) -> String {
         format!("<BaseForm>{children}</BaseForm>")
+    }
+
+    #[test]
+    fn omits_unreachable_borrowed_title_and_choice_bindings() {
+        let title = "<TitleDataPath>4</TitleDataPath>";
+        let choice = "<ChoiceForm>Catalog.Probe.Form.ChoiceForm</ChoiceForm>";
+        let controls = |path: &str| {
+            format!(
+                r#"<ChildItems><Pages name="Pages" id="10"><ChildItems><Page name="Details" id="11">{title}</Page></ChildItems></Pages><InputField name="Filter" id="12">{path}{choice}</InputField></ChildItems>"#
+            )
+        };
+        let local = controls("");
+        let declared = r#"<Attributes><Attribute name="Caption" id="4"/></Attributes>"#;
+        let main = wrap(&format!(
+            "{declared}{}",
+            controls("<DataPath>Caption</DataPath>")
+        ));
+        let source = wrap(&format!(
+            "{local}<BaseForm version='2.20'>{local}</BaseForm>"
+        ));
+        let inherited = project(source.as_bytes(), main.as_bytes()).unwrap();
+        let expected = source.replace(title, "").replace(choice, "");
+        assert!(crate::equal_ignoring_source_formatting(
+            &inherited,
+            expected.as_bytes()
+        ));
+
+        let bound = controls("<DataPath>Caption</DataPath>");
+        let own = wrap(&format!(
+            "{declared}{bound}<BaseForm version='2.20'>{bound}</BaseForm>"
+        ));
+        assert!(project(own.as_bytes(), main.as_bytes()).is_none());
     }
 
     #[test]

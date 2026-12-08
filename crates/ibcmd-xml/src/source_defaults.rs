@@ -40,9 +40,10 @@ pub fn project_adopted_form_inheritance(expected: &[u8], main: &[u8]) -> Option<
     let mut projection = None;
     for project in [
         project_stale_base_form_commands,
-        project_inherited_table_command_sets,
         project_inherited_form_dynamic_list_paths,
         project_inherited_form_bindings,
+        project_inherited_table_command_sets,
+        adopted_form_command_sets::project_inherited_root_command_sets,
         project_inherited_form_row_pictures,
         project_inherited_form_picture_decorations,
         project_inherited_base_form_titles,

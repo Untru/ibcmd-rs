@@ -61,8 +61,8 @@ fn report_properties(root: &XmlElement) -> Option<()> {
             let [XmlNode::Text(_)] = reference.children() else {
                 return None;
             };
-            if !reference.attributes().is_empty()
-                && !(reference.attributes().len() == 1
+            if !(reference.attributes().is_empty()
+                || reference.attributes().len() == 1
                     && attr(reference, "xsi:type") == Some("xs:decimal"))
             {
                 return None;

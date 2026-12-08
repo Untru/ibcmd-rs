@@ -7180,26 +7180,30 @@ fn prepare_form_body_row(
         read_config_blob(sql, database, &body_id)
             .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
     };
-    let inherited_form = if let Some(source) =
+    let (inherited_form, adopted_extended) = if let Some(source) =
         source.filter(|source| source.has_external_form_sources())
         && !form_xml.is_empty()
     {
         let xml = read_stage_source(Some(source), xml_path)?;
-        crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
+        let inherited = crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
             .map(|uuid| source.external_form_source(&uuid))
             .transpose()?
-            .flatten()
+            .flatten();
+        let adopted_extended = inherited.is_some()
+            && crate::extension::inherited_form_body::is_adopted_extended_managed_form(&xml)?;
+        (inherited, adopted_extended)
     } else {
-        None
+        (None, false)
     };
     let pack_from_source = || {
         if let Some(inherited) = inherited_form.as_deref() {
-            ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+            ibcmd_form_writer::pack_native_adopted_form_with_bindings_options(
                 &form_xml,
                 module_text.as_deref(),
                 source.map(|source| source as &dyn MetadataSource),
                 Some(native_items_root.as_path()),
                 inherited,
+                adopted_extended,
             )
         } else {
             ibcmd_form_writer::pack_native_form_body_blob_for_patch(
