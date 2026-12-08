@@ -488,7 +488,7 @@ fn relative_inside(root: &Path, canonical_root: &Path, given: &str) -> Option<St
 /// `mssql-apply-source-change` hands over). Reads the directory only:
 /// nothing here reaches a database.
 pub fn select(root: &Path, files: &[String]) -> Result<FilesSelection, FilesRefused> {
-    select_with(root, files, None)
+    select_with(root, files, None, false)
 }
 
 /// [`select`] by the rules of the platform's `import files` (see the module
@@ -499,13 +499,47 @@ pub fn select_native(
     files: &[String],
     partial: bool,
 ) -> Result<FilesSelection, FilesRefused> {
-    select_with(root, files, Some(partial))
+    select_with(root, files, Some(partial), false)
+}
+
+pub(crate) fn select_native_file(
+    root: &Path,
+    files: &[String],
+    partial: bool,
+) -> Result<FilesSelection, FilesRefused> {
+    select_with(root, files, Some(partial), true)
+}
+
+/// A syntactically selected Table. The held owner compiler checks the exact
+/// stored spelling, path and UUID.
+pub(crate) fn file_eds_table_root(path: &str) -> Option<&str> {
+    use ibcmd_restructure::schema::{
+        external_data_source_child_layout as eds, external_data_source_layout as root,
+    };
+    let mut parts = path.split('/');
+    let (Some(collection), Some(owner), Some(tables), Some(file), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    (collection.eq_ignore_ascii_case(root::COLLECTION)
+        && !owner.is_empty()
+        && tables.eq_ignore_ascii_case(eds::TABLE_COLLECTION)
+        && Path::new(file)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")))
+    .then_some(owner)
 }
 
 fn select_with(
     root: &Path,
     files: &[String],
     native: Option<bool>,
+    file_eds: bool,
 ) -> Result<FilesSelection, FilesRefused> {
     if files.is_empty() {
         return Err(failed(
@@ -579,7 +613,12 @@ fn select_with(
         {
             continue;
         }
-        owners.push(owner_of(root, &relative)?);
+        let selected_eds = file_eds && file_eds_table_root(&relative).is_some();
+        owners.push(if selected_eds {
+            relative.clone()
+        } else {
+            owner_of(root, &relative)?
+        });
         // A metadata file loads its object whole: the files of its folder
         // the directory holds, nested objects' too (8.5.1.1529).
         let loads_object = native.is_some() && is_owner_xml(&relative);

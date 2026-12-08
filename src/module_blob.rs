@@ -31,19 +31,19 @@ pub use ibcmd_metadata_blob::{
     business_process_flowchart_base_free_blockers, common_module_metadata_base_free_blockers,
     metadata_xml_base_free_blockers, pack_additional_indexes_blob_from_xml,
     pack_base64_payload_blob_from_bytes, pack_business_process_flowchart_blob_from_xml,
-    pack_common_module_metadata_blob_from_xml, pack_exchange_plan_content_blob_from_xml,
-    pack_ext_picture_blob_from_bytes, pack_ext_picture_blob_from_bytes_with_base,
-    pack_ext_picture_blob_from_xml_and_bytes, pack_form_body_blob_from_form_xml,
-    pack_form_body_blob_from_form_xml_base_free, pack_form_body_blob_from_form_xml_with_source,
+    pack_exchange_plan_content_blob_from_xml, pack_ext_picture_blob_from_bytes,
+    pack_ext_picture_blob_from_bytes_with_base, pack_ext_picture_blob_from_xml_and_bytes,
+    pack_form_body_blob_from_form_xml, pack_form_body_blob_from_form_xml_base_free,
+    pack_form_body_blob_from_form_xml_with_source,
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_form_body_blob_from_module_text,
     pack_help_blob_from_parts, pack_predefined_data_blob_from_xml, pack_role_rights_blob_from_xml,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
-    pack_simple_metadata_blob_from_xml, pack_simple_metadata_blob_from_xml_with_source,
     pack_style_body_blob_from_xml, pack_style_body_blob_from_xml_with_base,
     parse_common_module_xml_properties, parse_ext_picture_file_name_from_xml, parse_form_body_blob,
     parse_help_pages_from_xml, parse_simple_metadata_xml_properties, parse_template_type_from_xml,
-    patch_predefined_data_blob_from_xml, predefined_data_base_free_blockers,
-    raw_deflated_help_content_sha256, raw_deflated_looks_like_help_blob,
+    patch_metadata_header_blob, patch_predefined_data_blob_from_xml,
+    predefined_data_base_free_blockers, raw_deflated_help_content_sha256,
+    raw_deflated_looks_like_help_blob,
 };
 
 // The rest of the root reaches these by their `module_blob` paths.
@@ -1188,7 +1188,12 @@ mod tests {
                     "<MetaDataObject version=\"{dialect}\"><Configuration uuid=\"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Extension</Name><Synonym/><Comment/>{version_xml}</Properties></Configuration></MetaDataObject>"
                 );
                 let packed =
-                    super::pack_simple_metadata_blob_from_xml(&base, xml.as_bytes()).unwrap();
+                    crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+                        &base,
+                        xml.as_bytes(),
+                        None,
+                    )
+                    .unwrap();
                 let back = brace::parse_row(&inflate_raw(&packed.blob).unwrap()).unwrap();
                 let mut expected = row.clone();
                 if let Some(version) = version {
@@ -1241,7 +1246,9 @@ mod tests {
             );
             let base_blob = deflate_raw(&active)?;
 
-            let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, &xml)?;
+            let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+                &base_blob, &xml, None,
+            )?;
             let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
 
             assert_eq!(packed.properties.kind, kind);
@@ -1296,7 +1303,9 @@ mod tests {
             );
             let base_blob = deflate_raw(&active)?;
 
-            let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, &xml)?;
+            let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+                &base_blob, &xml, None,
+            )?;
             let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
 
             assert_eq!(packed.properties.kind, kind);
@@ -1366,9 +1375,15 @@ mod tests {
 "#;
         let source = super::MetadataSourceContext::new(root.clone());
 
-        let packed =
-            super::pack_simple_metadata_blob_from_xml_with_source(&base_blob, xml, Some(&source))?;
-        let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
+        let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+            &base_blob,
+            xml,
+            Some(&source),
+        )?;
+        let inflated: String = String::from_utf8(inflate_raw(&packed.blob)?)?
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect();
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(packed.properties.kind, "DefinedType");
@@ -1426,9 +1441,15 @@ mod tests {
 "#
         .as_bytes();
 
-        let packed =
-            super::pack_simple_metadata_blob_from_xml_with_source(&base_blob, xml, Some(&source))?;
-        let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
+        let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+            &base_blob,
+            xml,
+            Some(&source),
+        )?;
+        let inflated: String = String::from_utf8(inflate_raw(&packed.blob)?)?
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect();
 
         assert_eq!(packed.properties.kind, "CommandGroup");
         assert!(inflated.contains("\"Органайзер\""), "{inflated}");
@@ -1550,9 +1571,15 @@ mod tests {
         .as_bytes();
         let source = super::MetadataSourceContext::new(root.clone());
 
-        let packed =
-            super::pack_simple_metadata_blob_from_xml_with_source(&base_blob, xml, Some(&source))?;
-        let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
+        let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+            &base_blob,
+            xml,
+            Some(&source),
+        )?;
+        let inflated: String = String::from_utf8(inflate_raw(&packed.blob)?)?
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect();
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(packed.properties.kind, "CommonCommand");
@@ -3075,9 +3102,15 @@ mod tests {
 "#
         .as_bytes();
 
-        let packed =
-            super::pack_simple_metadata_blob_from_xml_with_source(&base_blob, xml, Some(&source))?;
-        let inflated = String::from_utf8(inflate_raw(&packed.blob)?)?;
+        let packed = crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob(
+            &base_blob,
+            xml,
+            Some(&source),
+        )?;
+        let inflated: String = String::from_utf8(inflate_raw(&packed.blob)?)?
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect();
 
         assert_eq!(packed.properties.kind, "CommonCommand");
         assert!(inflated.contains("\"ДополнительныеСведенияКоманднаяПанель\""));

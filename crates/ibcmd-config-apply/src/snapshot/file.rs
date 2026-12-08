@@ -38,6 +38,21 @@ impl FileSnapshot {
     /// descriptor identity of the interrupted physical source.
     pub(crate) fn project(&self, configuration: ConfigurationSnapshot) -> Result<Self> {
         configuration.validate()?;
+        self.with_configuration(configuration)
+    }
+
+    pub(crate) fn prospective_selected_stage(&self, rows: &[ConfigRow]) -> Result<Self> {
+        ensure!(
+            self.configuration.staged.is_empty(),
+            "File already has a stage"
+        );
+        let mut configuration = self.configuration.clone();
+        configuration.staged = rows.iter().cloned().map(stored).collect();
+        configuration.validate_for_portable_apply()?;
+        self.with_configuration(configuration)
+    }
+
+    fn with_configuration(&self, configuration: ConfigurationSnapshot) -> Result<Self> {
         let configuration_fingerprint = configuration.fingerprint()?;
         Ok(Self {
             configuration,
