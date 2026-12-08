@@ -6,7 +6,7 @@
 
 use crate::metadata_model::xml::Element;
 
-use super::model::{Note, ObjectChange, ObjectOp, Reason, ReasonClass, Verdict};
+use super::model::{Note, NoteEvidence, ObjectChange, ObjectOp, Reason, ReasonClass, Verdict};
 use super::rule_id::RuleId;
 use super::rules::{self, Class};
 use super::tree_diff::{self, Change, ChangeOp};
@@ -49,6 +49,11 @@ fn record(object: &ObjectRef<'_>, change: &Change, verdict: &mut Verdict) -> Opt
             file_name: object.file_name.to_string(),
             property: change.display_path(),
             change: change.describe(),
+            evidence: NoteEvidence::Descriptor {
+                kind: object.kind.to_owned(),
+                path: change.path.clone(),
+                op: change.op.clone(),
+            },
         }),
         Some(class) => verdict.push_reason(Reason {
             class,
@@ -119,6 +124,7 @@ pub fn lifecycle(object: &ObjectRef<'_>, added: bool, verdict: &mut Verdict) {
             file_name: object.file_name.to_string(),
             property: String::new(),
             change: format!("{what} ({})", object.kind),
+            evidence: NoteEvidence::Other,
         }),
         Some(class) => verdict.push_reason(Reason {
             class,
