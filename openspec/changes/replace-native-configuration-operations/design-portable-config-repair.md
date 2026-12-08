@@ -30,10 +30,31 @@ bundled clean-room creation seed in memory; the raw old schema definitions
 match the core reference (numbers may differ as historically measured).
 Every declared pending table must have an exact intended logical definition,
 an exact physical field definition and the measured ordered index prefix;
-the observed pending census must be exactly that declared set. Any data in
-an NG table is currently outside scope and refuses. Only the proved pending
+the observed pending census must be exactly that declared set. A populated
+NG table requires the existing complete ordinary Enumeration proof. Only the proved pending
 tables and SchemaStorage marker update are sent to one locked atomic File
 mutation, retaining all other pages and the prior image as the backup.
+
+### Prospective empty external-source Files records
+
+The first-file planner now has a measured empty ExternalDataSource cohort
+from #939. A prospective owner row is admissible only when its canonical
+owner and staged generation agree with the complete held ConfigSave copy.
+Its single unflagged part shares the validated initial File clock. Compare
+the exact packed empty bytes and the complete owner vector with the ordinary
+first planner's output. This uses the same byte-level first-publication proof
+on both profiles and leaves the raw held descriptor responsible for the
+entire preimage. Prospective names are omitted only in the planning view.
+
+On status 200 the declared pending parameter relation must exist with its
+exact definition, no rows and a verified empty native index. Rollback retains
+the temporary owner/vector and other Files records physically; the later
+first apply independently verifies them and publishes the final registry.
+The compact historical interrupted Catalog/Document/EDS examples carry
+272-byte owner payloads and do not represent this empty contract. The retained
+full mixed Coverage interruptions still require their own family and
+generated-record proofs. The new physical rollback/resume fixture assembles
+only the measured empty family from an independently applied disposable donor.
 
 The initial SQL slice owned only genuinely settled no-op. SQL Server uses the
 existing dedicated transaction/precommit receipt and the complete guarded
@@ -121,9 +142,8 @@ all historical work merely to expose repair.
 | `f44c13cbb` CLI | Earlier broad SQL/File profile inference from XML dialect is not used: File and PostgreSQL interrupted planners require an explicitly named target profile. SQL Server interrupted routes remain refused until their own admission is ported. |
 
 The compact current tests are generated native-shaped interruptions from
-the own represented stage and separately applied donor, not a fresh native
-interruption measurement. Populated generations, EDS, unrepresented
-prospective service records, later 400/500 states, active dynamic generation,
-and SQL Server interruption remain outside the safe write scope. Keep #884 open
-until the independent native-equivalent SQL and complete File recovery gates
-are proven; the settled no-op is not that acceptance.
+the represented stage and a separately applied donor. They establish the
+bounded recovery rule for ordinary empty File EDS and the earlier generated
+records. Other populated generations, nested EDS, unrepresented prospective
+service records, later 400/500 states, active dynamic generation, and SQL
+Server interruption require separate evidence and recovery rules for #884.
