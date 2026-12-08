@@ -93,9 +93,11 @@ pub fn apply_edt_languages<'a>(
         insert_at = index + 1;
         if let Some(name) = child(element, "name").map(leaf_text).transpose()?
             && let Some(replacement) = languages.remove(&name)
-            && !ibcmd_xml::source_elements_equal(element, &replacement)
         {
-            *element = replacement;
+            let merged = merge_language(element, &replacement);
+            if !ibcmd_xml::source_elements_equal(element, &merged) {
+                *element = merged;
+            }
         }
     }
     let indent = if configuration
@@ -143,6 +145,50 @@ pub fn apply_edt_languages<'a>(
     SourceTree::new(entries)
         .map(Cow::Owned)
         .map_err(|error| error.to_string())
+}
+
+fn merge_language(existing: &XmlElement, manifest: &XmlElement) -> XmlElement {
+    let mut attributes = existing.attributes().to_vec();
+    for attribute in manifest.attributes() {
+        if let Some(previous) = attributes
+            .iter_mut()
+            .find(|previous| previous.kind() == attribute.kind())
+        {
+            *previous = attribute.clone();
+        } else {
+            attributes.push(attribute.clone());
+        }
+    }
+
+    // TLX is often partial. Replace only explicitly supplied fields (including
+    // every synonym when present), and keep omitted configuration metadata.
+    let mut fields = BTreeMap::<_, Vec<XmlNode>>::new();
+    for field in children(manifest) {
+        fields
+            .entry(field.name().raw())
+            .or_default()
+            .push(XmlNode::Element(field.clone()));
+    }
+    let mut merged = Vec::new();
+    for node in existing.children() {
+        if let XmlNode::Element(field) = node
+            && let Some(replacements) = fields.get_mut(field.name().raw())
+        {
+            merged.append(replacements);
+        } else {
+            merged.push(node.clone());
+        }
+    }
+    for field in children(manifest) {
+        if let Some(mut replacements) = fields.remove(field.name().raw()) {
+            merged.append(&mut replacements);
+        }
+    }
+    if attributes == existing.attributes() {
+        existing.with_children(merged)
+    } else {
+        XmlElement::with_parts(existing.name().clone(), attributes, merged)
+    }
 }
 
 fn language_element(bytes: &[u8]) -> Result<(String, XmlElement), String> {
@@ -226,4 +272,58 @@ fn validate_language_ids(root: &XmlElement) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_xml::source_tree::SourcePath;
+
+    #[test]
+    fn matching_tlx_preserves_unspecified_configuration_language_metadata() {
+        const CONFIGURATION: &str = "src/Configuration/Configuration.mdo";
+        let original = r#"<Configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:ext="http://g5.1c.ru/v8/dt/metadata/mdclass/extension">
+  <languages uuid="10000000-0000-4000-8000-000000000001" extendedConfigurationObject="10000000-0000-4000-8000-000000000002">
+    <name>Demo</name>
+    <synonym><key>en</key><value>Demo language</value></synonym>
+    <comment>Keep this comment</comment>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="ext:LanguageExtension"><languageCode>Checked</languageCode></extension>
+    <languageCode>de</languageCode>
+  </languages>
+</Configuration>"#;
+        let manifest = r#"<V8TranslateLanguage uuid="10000000-0000-4000-8000-000000000001">
+  <name>Demo</name>
+  <languageCode>en</languageCode>
+  <option>INTERFACE_ONLY</option>
+</V8TranslateLanguage>"#;
+        let file = |path, xml: &str| {
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), xml.as_bytes().to_vec())
+                .unwrap()
+        };
+        let source = SourceTree::new(vec![
+            file(CONFIGURATION, original),
+            file("src/Languages/Demo/Demo.tlx", manifest),
+        ])
+        .unwrap();
+
+        let applied = apply_edt_languages(&source, &[], "Config").unwrap();
+        let actual = applied
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == CONFIGURATION)
+            .unwrap();
+        let expected = original.replace(
+            "<languageCode>de</languageCode>",
+            "<languageCode>en</languageCode>",
+        );
+        let expected = XmlReader::from_slice(expected.as_bytes()).unwrap();
+        let actual = XmlReader::from_slice(actual.bytes()).unwrap();
+        assert!(
+            ibcmd_xml::source_elements_equal(expected.root(), actual.root()),
+            "matching TLX must preserve the synonym, comment and adoption metadata it omits"
+        );
+        let repeated = apply_edt_languages(&applied, &[], "Config").unwrap();
+        assert!(matches!(repeated, Cow::Borrowed(_)));
+    }
 }
