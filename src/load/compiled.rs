@@ -403,7 +403,7 @@ pub(crate) fn write_edit(
     };
     if let Some(base_versions) = base_payload("versions") {
         let changes = rows.keys().cloned().collect::<Vec<_>>();
-        let mut versions = if changes.is_empty() {
+        let mut versions = if changes.is_empty() && dropped.is_empty() {
             base_versions
         } else {
             crate::module_blob::patch_versions_blob_bytes_allowing_additions(

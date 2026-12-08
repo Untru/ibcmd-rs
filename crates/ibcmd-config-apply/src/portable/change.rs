@@ -15,7 +15,7 @@ use ibcmd_restructure_engine::restructure::{
 use uuid::Uuid;
 
 use super::{
-    CONFIG_ROW_PART_BYTES, PublicationPlan,
+    CONFIG_ROW_PART_BYTES, EdsPublication, PublicationPlan,
     check::{Rows, check_change, is_service},
     merge_services, same_backend,
     structural::{self, StructuralFacts},
@@ -32,19 +32,22 @@ pub enum ExistingStructuralBuild {
 }
 
 impl ExistingStructuralBuild {
+    pub fn profile(self) -> BootstrapProfile {
+        match self {
+            Self::Platform83_2214 => BootstrapProfile::Platform83,
+            Self::Platform85_1529 => BootstrapProfile::Platform85,
+        }
+    }
+
     fn name_allocation(self, profile: BootstrapProfile) -> Result<NameAllocation> {
-        let (expected, allocation) = match self {
-            Self::Platform83_2214 => (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
-            Self::Platform85_1529 => (
-                BootstrapProfile::Platform85,
-                NameAllocation::Platform85_1529,
-            ),
-        };
         ensure!(
-            expected == profile,
+            self.profile() == profile,
             "exact structural build does not match target profile"
         );
-        Ok(allocation)
+        Ok(match self {
+            Self::Platform83_2214 => NameAllocation::AppendOnly,
+            Self::Platform85_1529 => NameAllocation::Platform85_1529,
+        })
     }
 }
 
@@ -62,6 +65,7 @@ pub struct ChangeContext {
     structural_build: Option<ExistingStructuralBuild>,
     file_enum_order: bool,
     file_role_rights: Option<String>,
+    file_eds_field: Option<EdsPublication>,
 }
 
 impl ChangeContext {
@@ -81,6 +85,7 @@ impl ChangeContext {
             structural_build: None,
             file_enum_order: false,
             file_role_rights: None,
+            file_eds_field: None,
         })
     }
 
@@ -101,6 +106,15 @@ impl ChangeContext {
     pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
         self.file_role_rights = Some(body);
         self
+    }
+
+    pub(crate) fn with_file_eds_field(mut self, publication: EdsPublication) -> Self {
+        self.file_eds_field = Some(publication);
+        self
+    }
+
+    pub(crate) fn has_file_eds_field(&self) -> bool {
+        self.file_eds_field.is_some()
     }
 }
 
@@ -177,7 +191,7 @@ pub fn plan_change(
             .name_allocation(context.profile)?;
     }
     let mut help = Vec::new();
-    let mut structural = if enum_order.is_some() {
+    let mut structural = if enum_order.is_some() || context.has_file_eds_field() {
         None
     } else if let Some(facts) = &context.structural {
         Some(structural::decide(
@@ -216,11 +230,13 @@ pub fn plan_change(
             .staged
             .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
     }
-    let replaced = output
+    let mut replaced = output
         .staged
         .iter()
         .map(|row| row.name.to_lowercase())
         .collect::<BTreeSet<_>>();
+    // A proved Role body omission also removes its old physical parts.
+    replaced.extend(context.file_role_rights.iter().cloned());
     output
         .active
         .retain(|row| !replaced.contains(&row.name.to_lowercase()));
@@ -236,6 +252,9 @@ pub fn plan_change(
         for row in &order.params {
             structural::replace(&mut output.params, &row.name, &row.bytes, true, now)?;
         }
+    }
+    if let Some(eds) = &context.file_eds_field {
+        eds.publish(&mut output, now)?;
     }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(

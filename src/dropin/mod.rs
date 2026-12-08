@@ -906,7 +906,7 @@ fn run_import(mut request: ImportRequest) -> i32 {
 }
 
 fn run_import_files(mut request: ImportFilesRequest) -> i32 {
-    use crate::mssql::files_stage::{FilesRefused, select_native};
+    use crate::mssql::files_stage::{FilesRefused, select_native, select_native_file};
     let report = request.common.report.clone();
     if let Err(message) = read_requested_password(&mut request.common) {
         IMPORT_FILES.start();
@@ -923,7 +923,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     // The files are checked against the directory before any connection.
     // A directory with part of the files is taken with `--partial` and
     // without alike (8.5.1.1529, `docs/import/import-files.md`).
-    let selection = match select_native(&request.base_dir, &request.files, request.partial) {
+    let select = if request.common.db_path.is_some() {
+        select_native_file
+    } else {
+        select_native
+    };
+    let selection = match select(&request.base_dir, &request.files, request.partial) {
         Ok(selection) => selection,
         Err(refusal) => return refused(&refusal),
     };
