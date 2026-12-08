@@ -14,15 +14,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod builtin_types;
 pub mod catalog;
+pub mod command_interface;
+pub mod commands;
 pub mod configuration;
+pub mod extension_properties;
 pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
 pub mod form_xml_order;
 pub mod language;
+pub mod pictures;
 pub mod profiles;
+pub mod role_rights;
 pub mod subsystem;
 
 use std::collections::BTreeSet;

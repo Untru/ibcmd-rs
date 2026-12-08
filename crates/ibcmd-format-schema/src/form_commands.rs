@@ -64,7 +64,7 @@ pub fn item_standard_command_suffix(item_tag: &str, uuid: &str) -> Option<&'stat
 
 /// Platform standard command groups (11 groups; the 5 `Form*` groups are also
 /// returned by [`form_standard_command_group_name`]).
-pub const COMMON_COMMAND_GROUP_UUIDS: &[(&str, &str)] = &[
+pub const COMMON_COMMAND_GROUPS: [(&str, &str); 11] = [
     (
         "77ea1b8f-dd79-4717-9dba-5628e7f348cf",
         "NavigationPanelOrdinary",
@@ -104,6 +104,8 @@ pub const COMMON_COMMAND_GROUP_UUIDS: &[(&str, &str)] = &[
         "FormNavigationPanelImportant",
     ),
 ];
+
+pub const COMMON_COMMAND_GROUP_UUIDS: &[(&str, &str)] = &COMMON_COMMAND_GROUPS;
 
 /// Maps a standard command group name (`NavigationPanel*`, `ActionsPanel*`,
 /// `FormCommandBar*`, `FormNavigationPanel*`) to its UUID.
