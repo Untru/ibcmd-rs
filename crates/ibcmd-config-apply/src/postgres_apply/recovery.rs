@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod historical_first;
+
 use super::physical::TableState;
 use super::{context, populated};
 use crate::{
