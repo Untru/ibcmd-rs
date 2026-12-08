@@ -217,10 +217,6 @@ pub fn plan_change(
             super::check::enum_order(source, context.profile, false, "PostgreSQL")?
         }
         EnumOrderBackend::SqlServer => {
-            ensure!(
-                matches!(now, StoredTimestamp::SqlServer(_)),
-                "invalid SQL Server Enum publication clock"
-            );
             super::check::enum_order(source, context.profile, false, "SQL Server")?
         }
         _ => None,

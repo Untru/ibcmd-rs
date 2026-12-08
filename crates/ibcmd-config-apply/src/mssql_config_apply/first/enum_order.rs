@@ -76,3 +76,53 @@ impl<'a> Publication<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ibcmd_restructure::initial::enumeration;
+
+    use super::*;
+
+    #[test]
+    fn held_permutation_updates_only_changed_ordinals() -> Result<()> {
+        let order = EnumOrderTransition {
+            before: enumeration(42, &[[1; 16], [2; 16], [3; 16]])?.records,
+            after: enumeration(42, &[[2; 16], [1; 16], [3; 16]])?.records,
+        };
+        let mut sql = String::new();
+        Publication {
+            order: &order,
+            object_id: 1234,
+        }
+        .append(&mut sql)?;
+
+        let update = sql.find("UPDATE dbo.[_Enum42]").unwrap();
+        assert!(sql[..update].contains("WITH(TABLOCKX,HOLDLOCK)"));
+        assert!(sql[..update].contains("<>1234 THROW"));
+        assert!(sql[update..].contains("WITH(TABLOCKX,HOLDLOCK)"));
+        assert_eq!(sql.matches("UPDATE dbo.[_Enum42]").count(), 2);
+        assert_eq!(sql.matches("IF @@ROWCOUNT<>1").count(), 2);
+        assert!(!sql.contains("DELETE FROM dbo.[_Enum42]"));
+        assert!(!sql.contains("INSERT INTO dbo.[_Enum42]"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_changed_membership_before_emitting_sql() -> Result<()> {
+        let order = EnumOrderTransition {
+            before: enumeration(42, &[[1; 16], [2; 16]])?.records,
+            after: enumeration(42, &[[2; 16], [3; 16]])?.records,
+        };
+        let mut sql = String::new();
+        let error = Publication {
+            order: &order,
+            object_id: 1234,
+        }
+        .append(&mut sql)
+        .unwrap_err();
+
+        assert!(error.to_string().contains("retained permutation"));
+        assert!(sql.is_empty());
+        Ok(())
+    }
+}
