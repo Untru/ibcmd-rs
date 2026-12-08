@@ -1766,12 +1766,18 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                         if kind != 0 {
                             bail!("a column-range <{tag}> has no stored form");
                         }
+                        // A full-column range has no ending row. The EDT
+                        // serializer writes this range from its column span.
+                        let end_row = if row == -1 && height >= 0 && columns_id.is_none() {
+                            row
+                        } else {
+                            row + height
+                        };
                         (
                             2,
                             format!(
-                                "{{{column},{row},{},{},0,{}}}",
+                                "{{{column},{row},{},{end_row},0,{}}}",
                                 column + width,
-                                row + height,
                                 columns_id.as_deref().unwrap_or(NIL_UUID)
                             ),
                         )
@@ -3199,6 +3205,22 @@ fn report_style_color(name: &str) -> Option<(i32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_column_merge_uses_its_column_span() {
+        let source = include_str!("../../../tests/fixtures/mxl-parameter-editor-text.xml");
+        let with_merge = |row: i64, height: &str| {
+            source.replace(
+                "</document>",
+                &format!("<merge><r>{row}</r><c>0</c>{height}<w>1</w></merge></document>"),
+            )
+        };
+        let write = |row, height| {
+            write_native_moxel_body(with_merge(row, height).as_bytes(), None).unwrap()
+        };
+        assert_eq!(write(-1, "<h>2</h>"), write(-1, ""));
+        assert_ne!(write(0, "<h>2</h>"), write(0, ""));
+    }
 
     #[test]
     fn parameter_fill_uses_the_parameter_when_edt_keeps_editor_text() {

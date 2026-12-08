@@ -86,11 +86,11 @@ fn dictionary(root: &Path) -> DictionaryProject {
     for (path, contents) in [
         (
             "src/CommonTemplates/Sheet/Template_ro.lstr",
-            "Row.4.Cell.3.Content=Text fix\n",
+            "Row.4.Cell.3.Content=Text fix\nFormats.2.Content=Localized format\n",
         ),
         (
             "src/Reports/Report/Templates/Schema/Template_ro.lstr",
-            "DataSet.Rows.Field.Name.Title.Content=Nume\nParameter.Caption.Title.Content=Legendă\nVariant.Main.Presentation.Content=Principal\n",
+            "DataSet.Rows.Field.Name.Title.Content=Nume\nDataSet.Rows.Folder.Name.Title.Content=Dosar\nCalc.Amount.Title.Content=Sumă\nParameter.Caption.Title.Content=Legendă\nVariant.Main.Presentation.Content=Principal\n",
         ),
         (
             "src/Reports/Report/Report_ro.lstr",
@@ -116,6 +116,203 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         placeholder_policy: Default::default(),
         scopes: &[],
     }
+}
+
+#[test]
+fn spreadsheet_parameter_editor_text_is_not_a_translation_field() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join("src/CommonTemplates/Sheet/Template_ro.lstr");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        "#Translations for: interface\nRow.4.Cell.4.Content=Do not publish this\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let text = CELL.replace(
+        "<parameter>SameName</parameter>",
+        "<tl><v8:item><v8:lang>en</v8:lang><v8:content>....</v8:content></v8:item></tl><parameter>SameName</parameter>",
+    ).replace("</document>", "<format/><format><fillType>Parameter</fillType></format></document>");
+    let result =
+        apply_xml_translations(&source(Edt, &text), None, &dictionaries, &options(Edt)).unwrap();
+    assert!(result.changed.is_empty());
+    assert!(
+        !result
+            .inventory
+            .entries
+            .iter()
+            .any(|entry| entry.location.key.as_deref() == Some("Row.4.Cell.4.Content"))
+    );
+}
+
+#[test]
+fn spreadsheet_localizes_format_and_edit_format_without_changing_cell_links() {
+    let value = "<v8:item><v8:lang>en</v8:lang><v8:content>Source format</v8:content></v8:item>";
+    let cell = CELL.replace(
+        "</document>",
+        &format!(
+            "<format><width>12</width></format><format><format>{value}</format><editFormat>{value}</editFormat></format></document>"
+        ),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+
+    for format in [Edt, DesignerXml] {
+        let tree = source(format, &cell);
+        let translated =
+            apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let sheet = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().contains("/Sheet/"))
+            .unwrap();
+        let content = std::str::from_utf8(sheet.bytes()).unwrap();
+        assert_eq!(
+            content
+                .matches("<v8:content>Localized format</v8:content>")
+                .count(),
+            2
+        );
+        assert!(content.contains("<width>12</width>"));
+        assert!(content.contains("<f>2</f><parameter>SameName</parameter>"));
+    }
+}
+
+#[test]
+fn composition_folder_title_uses_its_type_and_data_path() {
+    let folder = r#"<field xmlns:schemaType="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:dcs="http://v8.1c.ru/8.1/data-composition-system/schema"
+        schemaType:type="dcs:DataSetFieldFolder">
+        <dataPath>Name</dataPath><title><v8:item><v8:lang>en</v8:lang><v8:content>Group</v8:content></v8:item></title>
+    </field>"#;
+    let composition = COMPOSITION.replace("</field><query>", &format!("</field>{folder}<query>"));
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, CELL, &composition);
+        let translated =
+            apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let schema = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().contains("Templates/Schema/"))
+            .unwrap();
+        let content = std::str::from_utf8(schema.bytes()).unwrap();
+        assert_eq!(content.matches("<v8:content>Dosar</v8:content>").count(), 1);
+        assert_eq!(content.matches("<v8:content>Nume</v8:content>").count(), 1);
+    }
+}
+
+#[test]
+fn calculated_composition_field_title_uses_calc_dictionary_address() {
+    let composition = COMPOSITION.replace(
+        "</DataCompositionSchema>",
+        "<calculatedField><dataPath>Amount</dataPath><expression>Price * Count</expression><title><v8:item><v8:lang>en</v8:lang><v8:content>Amount</v8:content></v8:item></title></calculatedField></DataCompositionSchema>",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, CELL, &composition);
+        let translated =
+            apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let schema = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().contains("Templates/Schema/"))
+            .unwrap();
+        let content = std::str::from_utf8(schema.bytes()).unwrap();
+        assert!(content.contains("<v8:content>Sumă</v8:content>"));
+        assert!(content.contains("<expression>Price * Count</expression>"));
+    }
+}
+
+#[test]
+fn identical_composition_field_keys_translate_every_title() {
+    let first = COMPOSITION.find("<field>").unwrap();
+    let end = COMPOSITION.find("</field><query>").unwrap() + "</field>".len();
+    let field = &COMPOSITION[first..end];
+    let composition = COMPOSITION.replace("</field><query>", &format!("</field>{field}<query>"));
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, CELL, &composition);
+        let translated =
+            apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let schema = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().contains("Templates/Schema/"))
+            .unwrap();
+        let content = std::str::from_utf8(schema.bytes()).unwrap();
+        assert_eq!(content.matches("<v8:content>Nume</v8:content>").count(), 2);
+        let again = apply_xml_translations(&translated.tree, None, &dictionaries, &options(format))
+            .unwrap();
+        assert!(again.changed.is_empty());
+
+        let conflicting_field = field.replace("SameName", "Other title");
+        let conflicting = COMPOSITION.replace(
+            "</field><query>",
+            &format!("</field>{conflicting_field}<query>"),
+        );
+        let tree = source_with_templates(format, CELL, &conflicting);
+        assert!(apply_xml_translations(&tree, None, &dictionaries, &options(format)).is_err());
+    }
+}
+
+#[test]
+fn language_tool_preferences_fill_empty_template_translations_from_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    let cell = CELL.replace(
+        "<c><c><f>2</f><parameter>SameName</parameter></c></c>",
+        "<c><c><f>2</f><tl><v8:item><v8:lang>en</v8:lang><v8:content>Other</v8:content></v8:item></tl></c></c>",
+    );
+    let prefs = ".settings/com.e1c.langtool.v8.dt.prefs";
+    let tree = SourceTree::new(
+        source(Edt, &cell)
+            .entries()
+            .iter()
+            .cloned()
+            .chain([entry(
+                prefs,
+                "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+            )])
+            .collect(),
+    )
+    .unwrap();
+    let translated = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    let sheet = translated
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str().ends_with("Template.mxlx"))
+        .unwrap();
+    let content = std::str::from_utf8(sheet.bytes()).unwrap();
+    assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Text fix</v8:content>"));
+    assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Other</v8:content>"));
+    let report = translated
+        .inventory
+        .entries
+        .iter()
+        .find(|entry| entry.location.key.as_deref() == Some("Row.4.Cell.4.Content"))
+        .unwrap();
+    assert_eq!(report.value.as_deref(), Some("Other"));
+    assert!(report.dictionary.is_empty());
+    assert!(
+        apply_xml_translations(&translated.tree, None, &dictionaries, &options(Edt))
+            .unwrap()
+            .changed
+            .is_empty()
+    );
 }
 
 #[test]
@@ -203,6 +400,94 @@ fn templates_resolve_inherited_prefixes_and_leave_foreign_fields_alone() {
         }
         assert_eq!(template_count, 2);
     }
+}
+
+#[test]
+fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let context = temp
+        .path()
+        .join("src/CommonTemplates/Sheet/Template_ro.lstr");
+    fs::create_dir_all(context.parent().unwrap()).unwrap();
+    fs::write(context, "#Translations for: interface\n").unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let declared = CELL
+        .replace(
+            "<v8:content>Static</v8:content></v8:item></tl>",
+            "<v8:content>Static</v8:content></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>Stale</v8:content></v8:item></tl>",
+        )
+        .replace(
+            "<parameter>SameName</parameter>",
+            "<tl>\n <v8:item><v8:lang>ro</v8:lang><v8:content>Target only</v8:content></v8:item>\n</tl>",
+        );
+    let unbound = "src/CommonTemplates/Unbound/Template.mxlx";
+    let tree = SourceTree::new(
+        source(Edt, &declared)
+            .entries()
+            .iter()
+            .cloned()
+            .chain([
+                entry(unbound, CELL),
+                entry(
+                    ".settings/com.e1c.langtool.v8.dt.prefs",
+                    "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+                ),
+            ])
+            .collect(),
+    )
+    .unwrap();
+    let translated = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    let sheet = translated
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "src/CommonTemplates/Sheet/Template.mxlx")
+        .unwrap();
+    let content = std::str::from_utf8(sheet.bytes()).unwrap();
+    assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
+    assert!(!content.contains("Stale"));
+    assert!(!content.contains("Target only"));
+    assert!(
+        content.contains("<tl/>") || content.contains("<tl></tl>"),
+        "{content}"
+    );
+    assert!(
+        translated
+            .inventory
+            .entries
+            .iter()
+            .any(|edit| edit.status == PreviewStatus::Cleared)
+    );
+    assert!(
+        !translated
+            .changed
+            .iter()
+            .any(|path| path.as_str() == unbound)
+    );
+    assert!(
+        apply_xml_translations(&translated.tree, None, &dictionaries, &options(Edt))
+            .unwrap()
+            .changed
+            .is_empty()
+    );
+    let mut common_only = options(Edt);
+    common_only.storages = &[Storage::Common];
+    let without_context = apply_xml_translations(&tree, None, &dictionaries, &common_only).unwrap();
+    let sheet = without_context
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "src/CommonTemplates/Sheet/Template.mxlx")
+        .unwrap();
+    let content = std::str::from_utf8(sheet.bytes()).unwrap();
+    assert!(content.contains("Stale"));
+    assert!(content.contains("Target only"));
+    assert!(
+        !without_context
+            .changed
+            .iter()
+            .any(|path| path.as_str() == unbound)
+    );
 }
 
 #[test]
