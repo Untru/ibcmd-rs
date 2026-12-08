@@ -598,6 +598,25 @@ impl<'a> NamespaceScope<'a> {
             .filter(|uri| !uri.is_empty());
         uri == expected && (expected.is_some() || prefix.is_none())
     }
+
+    fn has_type(&self, element: &XmlElement, namespace: &str, local: &str) -> bool {
+        element.attributes().iter().any(|attribute| {
+            let AttributeKind::Ordinary(name) = attribute.kind() else {
+                return false;
+            };
+            if name.local() != "type"
+                || name.prefix().and_then(|p| self.0.get(p).copied())
+                    != Some("http://www.w3.org/2001/XMLSchema-instance")
+            {
+                return false;
+            }
+            let (prefix, name) = attribute
+                .value()
+                .split_once(':')
+                .unwrap_or(("", attribute.value()));
+            name == local && self.0.get(prefix).copied() == Some(namespace)
+        })
+    }
 }
 
 fn read_fields(
@@ -679,6 +698,29 @@ fn read_fields(
             }
             let root_scope = NamespaceScope::default().with_element(root);
             add_fields(&mut fields, options.format, root, None, &root_scope)?;
+            if options.format == TranslationSourceFormat::Edt {
+                for property in edt_form_nested_properties(root)? {
+                    let mut slots = BTreeMap::new();
+                    for field in children(property.parent).filter(|node| {
+                        node.name().local() == property.tag && property.scope.matches(node, None)
+                    }) {
+                        save_pair(
+                            &mut slots,
+                            field,
+                            options.format,
+                            &property.scope.with_element(field),
+                            &property.key,
+                        )?;
+                    }
+                    if !slots.is_empty() && fields.insert(property.key.clone(), slots).is_some() {
+                        return Err(format!(
+                            "multiple localized form members for {}",
+                            property.key
+                        )
+                        .into());
+                    }
+                }
+            }
             let mut pending = vec![(root, root_scope)];
             while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
@@ -854,6 +896,106 @@ pub(crate) fn canonical_field(name: &str) -> Option<&'static str> {
         "explanation" | "Explanation" => Some("Explanation"),
         _ => None,
     }
+}
+
+pub(crate) struct EdtFormProperty<'a> {
+    pub key: String,
+    pub parent: &'a XmlElement,
+    pub tag: &'static str,
+    pub scope: NamespaceScope<'a>,
+}
+
+pub(crate) fn edt_form_nested_properties(
+    root: &XmlElement,
+) -> Result<Vec<EdtFormProperty<'_>>, String> {
+    const FORM_NS: &str = "http://g5.1c.ru/v8/dt/form";
+    let scope = NamespaceScope::default().with_element(root);
+    if !scope.matches(root, Some(FORM_NS)) || root.name().local() != "Form" {
+        return Ok(Vec::new());
+    }
+    let mut properties = Vec::new();
+    for attribute in unqualified_children(root, &scope, "attributes") {
+        let attribute_scope = scope.with_element(attribute);
+        for column in unqualified_children(attribute, &attribute_scope, "columns") {
+            let column_scope = attribute_scope.with_element(column);
+            if unqualified_children(column, &column_scope, "title")
+                .next()
+                .is_none()
+            {
+                continue;
+            }
+            let attribute_name = edt_form_node_name(attribute, &attribute_scope)?;
+            let column_name = edt_form_node_name(column, &column_scope)?;
+            properties.push(EdtFormProperty {
+                key: format!("Attribute.{attribute_name}.{column_name}.Title"),
+                parent: column,
+                tag: "title",
+                scope: column_scope,
+            });
+        }
+    }
+    let mut pending = vec![(root, scope)];
+    while let Some((parent, scope)) = pending.pop() {
+        for item in unqualified_children(parent, &scope, "items") {
+            let item_scope = scope.with_element(item);
+            if item_scope.has_type(item, FORM_NS, "FormField") {
+                for extension in unqualified_children(item, &item_scope, "extInfo") {
+                    let extension_scope = item_scope.with_element(extension);
+                    for (index, choice) in
+                        unqualified_children(extension, &extension_scope, "choiceList").enumerate()
+                    {
+                        let choice_scope = extension_scope.with_element(choice);
+                        if unqualified_children(choice, &choice_scope, "presentation")
+                            .next()
+                            .is_some()
+                        {
+                            let name = edt_form_node_name(item, &item_scope)?;
+                            properties.push(EdtFormProperty {
+                                key: format!("Item.{name}.ChoiceList.{index}.Presentation"),
+                                parent: choice,
+                                tag: "presentation",
+                                scope: choice_scope,
+                            });
+                        }
+                    }
+                    if unqualified_children(extension, &extension_scope, "editFormat")
+                        .next()
+                        .is_some()
+                    {
+                        let name = edt_form_node_name(item, &item_scope)?;
+                        properties.push(EdtFormProperty {
+                            key: format!("Item.{name}.EditFormat"),
+                            parent: extension,
+                            tag: "editFormat",
+                            scope: extension_scope,
+                        });
+                    }
+                }
+            }
+            pending.push((item, item_scope));
+        }
+    }
+    Ok(properties)
+}
+
+fn unqualified_children<'a, 'scope>(
+    parent: &'a XmlElement,
+    scope: &'scope NamespaceScope<'a>,
+    tag: &'static str,
+) -> impl Iterator<Item = &'a XmlElement> + use<'a, 'scope> {
+    children(parent).filter(move |node| node.name().local() == tag && scope.matches(node, None))
+}
+
+fn edt_form_node_name<'a>(
+    node: &'a XmlElement,
+    scope: &NamespaceScope<'a>,
+) -> Result<String, String> {
+    unqualified_children(node, scope, "name")
+        .next()
+        .map(leaf_text)
+        .transpose()?
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "localized EDT form member has no name".into())
 }
 
 pub(crate) fn field_key(name: &str, prefix: Option<&str>) -> String {

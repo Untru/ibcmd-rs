@@ -90,6 +90,56 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
     }
 }
 
+#[test]
+fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField">
+    <name>Period</name>
+    <extInfo x:type="f:InputFieldExtInfo">
+      <choiceList><value>0</value></choiceList>
+      <choiceList><presentation><key>en</key><value>Any</value></presentation><value>1</value></choiceList>
+      <editFormat><key>en</key><value>DE=01/01/0001</value></editFormat>
+    </extInfo>
+  </items>
+  <attributes><name>Rows</name>
+    <columns><name>Note</name><title><key>en</key><value>Note</value></title></columns>
+  </attributes>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dict = DictionaryProject::read_snapshot(Path::new("dictionary"), &std::collections::BTreeMap::from([(
+        "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+        b"Item.Period.ChoiceList.1.Presentation=Oricare\nItem.Period.EditFormat=DE=00/00/0000\nAttribute.Rows.Note.Title=Nota\n".to_vec(),
+    )]), "Main").unwrap();
+    let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains("<choiceList><value>0</value></choiceList>"));
+    for (pair, value) in [
+        ("presentation", "Oricare"),
+        ("editFormat", "DE=00/00/0000"),
+        ("title", "Nota"),
+    ] {
+        assert!(
+            output.contains(&format!(
+                "<{pair}><key>ro</key><value>{value}</value></{pair}>"
+            )),
+            "{output}"
+        );
+    }
+    assert_eq!(result.changed.len(), 1);
+}
+
 fn module_with_pair(
     format: TranslationSourceFormat,
     replacement: &str,

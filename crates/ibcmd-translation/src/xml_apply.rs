@@ -1,6 +1,6 @@
 use crate::inventory::{
-    DESIGNER_DATA_CORE, canonical_field, child, children, field_key, form_member, leaf_text,
-    metadata_properties, nested_edt_metadata_prefix, preview_selected,
+    DESIGNER_DATA_CORE, canonical_field, child, children, edt_form_nested_properties, field_key,
+    form_member, leaf_text, metadata_properties, nested_edt_metadata_prefix, preview_selected,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
@@ -201,7 +201,34 @@ fn apply_file(
         TranslationResourceKind::Form => None,
         _ => return Err("expected XML translation resource".into()),
     };
+    let mut nested = BTreeMap::<_, Vec<_>>::new();
+    if resource.kind == TranslationResourceKind::Form
+        && options.format == TranslationSourceFormat::Edt
+    {
+        for property in edt_form_nested_properties(root)? {
+            nested
+                .entry(std::ptr::from_ref(property.parent))
+                .or_default()
+                .push(property);
+        }
+    }
     let translated = rewrite(root, |node, parent, output| {
+        if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
+            for property in properties {
+                if let Some(edits) = fields.remove(property.key.as_str()) {
+                    update_pairs(
+                        output,
+                        |element| {
+                            element.name().local() == property.tag
+                                && property.scope.matches(element, None)
+                        },
+                        ("key", "value"),
+                        options.source_language,
+                        &edits,
+                    )?;
+                }
+            }
+        }
         let prefix = if let Some(properties) = properties {
             if std::ptr::eq(node, properties) {
                 resource.key_prefix.clone()
