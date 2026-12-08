@@ -79,7 +79,25 @@ pub(super) fn apply_existing(
             require_stage_layout(reader)?;
             Some(read_prepared(reader, count)?)
         };
-        let mut members = Vec::new();
+        let has_prepared = prepared.is_some();
+        let mut groups = BTreeMap::<String, BTreeMap<String, Vec<u8>>>::new();
+        for (filename, bytes) in prepared.into_iter().flatten() {
+            let (prefix, logical) = filename
+                .split_once("__")
+                .context("unknown extension stage filename")?;
+            ensure!(
+                !logical.is_empty(),
+                "unclassified existing extension stage row"
+            );
+            groups
+                .entry(prefix.to_owned())
+                .or_default()
+                .insert(logical.to_owned(), bytes);
+        }
+        let base = has_prepared
+            .then(|| reader.extension_base_provider())
+            .transpose()?;
+        let mut selected = None;
         visit_held_members(
             reader,
             Some(version),
@@ -91,53 +109,36 @@ pub(super) fn apply_existing(
                 Ok(())
             },
             |member| {
-                if prepared.is_some() {
-                    members.try_reserve(1)?;
-                    members.push(member);
+                let prefix = extension_namespace_prefix(member.physical_id);
+                if let Some(rows) = groups.remove(&prefix) {
+                    let candidate = activation::prepare_member(
+                        name,
+                        version,
+                        &member,
+                        rows,
+                        base.as_ref().context("missing held base graph")?.clone(),
+                        "storage:postgres-configcas",
+                        temporary,
+                    )?;
+                    if candidate.is_some() {
+                        selected = candidate;
+                    }
                 }
                 Ok(())
             },
         )?;
-        let base = reader.extension_base_provider()?;
-        let Some(prepared) = prepared else {
+        if !has_prepared {
+            reader.extension_base_provider()?;
             return Ok(false);
-        };
-        let selected = activation::prepare(
-            name,
-            version,
-            members,
-            prepared
-                .iter()
-                .map(|(filename, bytes)| activation::PreparedRow {
-                    name: filename,
-                    part: 0,
-                    attributes: 0,
-                    total: bytes.len() as u64,
-                    bytes,
-                }),
-            base,
-            "storage:postgres-configcas",
-            temporary,
-        )?;
+        }
+        ensure!(
+            groups.is_empty(),
+            "unclassified existing extension stage row"
+        );
         if let Some(selected) = selected {
-            let retained = selected
-                .cas
-                .keys()
-                .map(|name| pg_parts(reader, CasHash::parse_hex(name)?))
-                .collect::<Result<Vec<_>>>()?;
-            let _ = activation::missing_cas(
-                &selected,
-                retained
-                    .iter()
-                    .flatten()
-                    .map(|part| activation::PreparedRow {
-                        name: &part.name,
-                        part: part.part,
-                        attributes: part.attributes,
-                        total: part.total,
-                        bytes: &part.bytes,
-                    }),
-            )?;
+            for (name, expected) in &selected.cas {
+                verify_retained_cas(reader, CasHash::parse_hex(name)?, expected)?;
+            }
         }
         Ok(true)
     })?;
@@ -146,6 +147,59 @@ pub(super) fn apply_existing(
         "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
     );
     Ok(activation::Report::no_op(name))
+}
+
+/// The complete physical CAS census in the same held snapshot has already
+/// admitted the lowercase address and its ordered, contiguous part headers.
+fn verify_retained_cas(
+    reader: &mut PostgresMetadataReader<'_>,
+    hash: CasHash,
+    expected: &[u8],
+) -> Result<()> {
+    let name = hash.to_hex();
+    let size = one_text(
+        reader,
+        &format!(
+            "SELECT COALESCE(sum(octet_length(binarydata)), -1)::bigint FROM ONLY public.configcas WHERE lower(filename::text)='{name}'"
+        ),
+    )?
+    .parse::<i64>()?;
+    if size == -1 {
+        return Ok(());
+    }
+    ensure!(
+        usize::try_from(size)? == expected.len(),
+        "immutable retained PostgreSQL CAS size differs"
+    );
+    // Read through the held callback in bounded slices. No retained CAS body
+    // is assembled and a size mismatch is rejected before requesting bytes.
+    const CHUNK: usize = 64 * 1024;
+    let mut offset = 0usize;
+    reader.select(
+        &format!(
+            "SELECT encode(substring(binarydata FROM byte_offset FOR {CHUNK}),'hex') FROM ONLY public.configcas CROSS JOIN LATERAL pg_catalog.generate_series(1,octet_length(binarydata),{CHUNK}) AS slice(byte_offset) WHERE lower(filename::text)='{name}' ORDER BY partno,byte_offset"
+        ),
+        &mut |row| {
+            ensure!(row.len() == 1, "invalid retained PostgreSQL CAS slice");
+            let bytes = pg_binary(&row, 0)?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= CHUNK,
+                "invalid retained PostgreSQL CAS slice size"
+            );
+            let end = offset.checked_add(bytes.len()).context("CAS comparison overflow")?;
+            ensure!(
+                expected.get(offset..end) == Some(bytes.as_slice()),
+                "immutable retained PostgreSQL CAS content collision"
+            );
+            offset = end;
+            Ok(())
+        },
+    )?;
+    ensure!(
+        offset == expected.len(),
+        "immutable retained PostgreSQL CAS size differs"
+    );
+    Ok(())
 }
 
 fn read_prepared(

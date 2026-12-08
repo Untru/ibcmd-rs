@@ -284,49 +284,74 @@ pub(super) fn prepare<'a>(
     let mut selected = None;
     for (prefix, rows) in groups {
         let member = &prefixes[&prefix];
-        let staged = Archive::admit(rows)?;
-        ensure!(
-            staged.version == version
-                && staged.manifest.identity() == member.active.manifest.identity()
-                && staged.rows.keys().eq(member.active.rows.keys()),
-            "prepared extension identity or complete logical census changed"
-        );
-        if member.name != name {
-            continue;
+        if let Some(candidate) = prepare_member(
+            name,
+            version,
+            member,
+            rows,
+            base.clone(),
+            backend,
+            temporary,
+        )? {
+            selected = Some(candidate);
         }
-        let old_digest: [u8; 20] = sha1::Sha1::digest(&member.active.rows["configinfo"]).into();
-        let new_digest: [u8; 20] = sha1::Sha1::digest(&staged.rows["configinfo"]).into();
-        let changed = verify_overlay(&member.active, &staged, base.clone(), backend, temporary)?;
-        ensure!(
-            changed == (old_digest != new_digest),
-            "prepared manifest digest differs from independently allowed edit"
-        );
-        let old_version = identity_version(&member.active)?;
-        let new_version = identity_version(&staged)?;
-        let mut cas = BTreeMap::new();
-        let mut physical_names = BTreeSet::new();
-        for (logical, bytes) in staged.rows {
-            crate::cancel::check()?;
-            ensure!(
-                physical_names.insert(format!("{prefix}__{logical}")),
-                "duplicate selected prepared filename"
-            );
-            let hash = format!("{:x}", sha1::Sha1::digest(&bytes));
-            if let Some(existing) = cas.insert(hash, bytes.clone()) {
-                ensure!(existing == bytes, "prepared content digest collision");
-            }
-        }
-        selected = Some(Selected {
-            id: member.physical_id,
-            old_digest,
-            new_digest,
-            old_version,
-            new_version,
-            physical_names,
-            cas,
-        });
     }
     Ok(selected)
+}
+
+/// Check the complete staged graph for one held member. Peer archives can be
+/// dropped immediately after their staged identity and census are checked.
+pub(super) fn prepare_member(
+    name: &str,
+    version: Version,
+    member: &Member,
+    rows: BTreeMap<String, Vec<u8>>,
+    base: BaseIndexProvider,
+    backend: &'static str,
+    temporary: Option<&Path>,
+) -> Result<Option<Selected>> {
+    let prefix = extension_namespace_prefix(member.physical_id);
+    let staged = Archive::admit(rows)?;
+    ensure!(
+        staged.version == version
+            && staged.manifest.identity() == member.active.manifest.identity()
+            && staged.rows.keys().eq(member.active.rows.keys()),
+        "prepared extension identity or complete logical census changed"
+    );
+    if member.name != name {
+        return Ok(None);
+    }
+    let old_digest: [u8; 20] = sha1::Sha1::digest(&member.active.rows["configinfo"]).into();
+    let new_digest: [u8; 20] = sha1::Sha1::digest(&staged.rows["configinfo"]).into();
+    let changed = verify_overlay(&member.active, &staged, base, backend, temporary)?;
+    ensure!(
+        changed == (old_digest != new_digest),
+        "prepared manifest digest differs from independently allowed edit"
+    );
+    let old_version = identity_version(&member.active)?;
+    let new_version = identity_version(&staged)?;
+    let mut cas = BTreeMap::new();
+    let mut physical_names = BTreeSet::new();
+    for (logical, bytes) in staged.rows {
+        crate::cancel::check()?;
+        ensure!(
+            physical_names.insert(format!("{prefix}__{logical}")),
+            "duplicate selected prepared filename"
+        );
+        let hash = format!("{:x}", sha1::Sha1::digest(&bytes));
+        if let Some(existing) = cas.insert(hash, bytes.clone()) {
+            ensure!(existing == bytes, "prepared content digest collision");
+        }
+    }
+    Ok(Some(Selected {
+        id: member.physical_id,
+        old_digest,
+        new_digest,
+        old_version,
+        new_version,
+        physical_names,
+        cas,
+    }))
 }
 
 /// Bind immutable existing physical content to the selected prospective

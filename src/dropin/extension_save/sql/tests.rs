@@ -11,6 +11,8 @@ enum Fault {
     None,
     Prepared,
     PreparedVerified,
+    PreparedRetainedSize,
+    PreparedRetainedChanged,
     PreparedWrongOwner,
     Truncated,
     ChangedOid,
@@ -515,7 +517,9 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
         && query.ends_with("FROM ONLY public.config")
     {
         result = fixture.base_parts(false);
-    } else if query.contains("FROM ONLY public.configcas WHERE") {
+    } else if query.contains("FROM ONLY public.configcas WHERE")
+        || query.starts_with("SELECT encode(substring")
+    {
         let name = fixture
             .packed
             .keys()
@@ -528,7 +532,22 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             })
             .context("unknown fixture address")?;
         let parts = fixture.parts(&name)?;
-        if query.starts_with("SELECT count(*)") {
+        if query.starts_with("SELECT COALESCE(sum(octet_length(binarydata))") {
+            let size: usize = parts.iter().map(|part| part.bytes.len()).sum();
+            result.push(vec![
+                (size + usize::from(fixture.fault == Fault::PreparedRetainedSize)).to_string(),
+            ]);
+        } else if query.starts_with("SELECT encode(substring") {
+            for part in parts {
+                for chunk in part.bytes.chunks(64 * 1024) {
+                    let mut bytes = chunk.to_vec();
+                    if fixture.fault == Fault::PreparedRetainedChanged {
+                        bytes[0] ^= 1;
+                    }
+                    result.push(vec![hex(&bytes)]);
+                }
+            }
+        } else if query.starts_with("SELECT count(*)") {
             result.push(vec![parts.len().to_string()]);
         } else {
             for part in parts {
@@ -775,7 +794,13 @@ fn ordinary_registry_fixture(format: u32, fault: Fault) -> Fixture {
             .blob
             .splice(index..=index, [Registry::UTF8_MARKER, 3, b'1', b'.', b'0']);
     }
-    if matches!(fault, Fault::PreparedVerified | Fault::PreparedWrongOwner) {
+    if matches!(
+        fault,
+        Fault::PreparedVerified
+            | Fault::PreparedWrongOwner
+            | Fault::PreparedRetainedSize
+            | Fault::PreparedRetainedChanged
+    ) {
         let root = CasHash::parse_hex(&hex(
             &fixture.blob[Registry::MAGIC.len()..Registry::PREFIX_BYTES]
         ))
@@ -914,6 +939,8 @@ fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
             Fault::None,
             Fault::Prepared,
             Fault::PreparedVerified,
+            Fault::PreparedRetainedSize,
+            Fault::PreparedRetainedChanged,
             Fault::PreparedWrongOwner,
             Fault::BadEpoch,
             Fault::BadVersion,
@@ -992,6 +1019,28 @@ fn postgres_named_apply_settled_noop_requires_complete_held_ordinary_graph() {
                             .as_str()
                             .unwrap()
                             .contains("unclassified existing extension stage row"),
+                        "{platform} {value}"
+                    );
+                }
+                if fault == Fault::PreparedRetainedSize {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("immutable retained PostgreSQL CAS size differs"),
+                        "{platform} {value}"
+                    );
+                    assert!(
+                        !log.iter()
+                            .any(|query| query.starts_with("SELECT encode(substring"))
+                    );
+                }
+                if fault == Fault::PreparedRetainedChanged {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("immutable retained PostgreSQL CAS content collision"),
                         "{platform} {value}"
                     );
                 }

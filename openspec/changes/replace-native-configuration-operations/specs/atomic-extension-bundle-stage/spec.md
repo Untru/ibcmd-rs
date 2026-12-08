@@ -29,6 +29,7 @@ and peer preparations without changing security or tenant state.
 - **GIVEN** an exact admitted PostgreSQL profile and a nonempty prepared extension stage
 - **WHEN** named own apply inspects the held read-only main, registry, CAS and complete prepared census
 - **THEN** the shared overlay verifier checks the selected ordinary change, and an incomplete or unclassified stage is refused
+- **AND** retained prospective CAS addresses must match the expected size before their bytes are streamed for comparison
 - **AND** even a verified ordinary change is refused until independent PostgreSQL publication evidence exists, with the active and prepared state unchanged.
 
 #### Scenario: Unrepresented or stale transition
