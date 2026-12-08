@@ -172,79 +172,8 @@ impl NameIndex {
 // The root row: which kind every top-level object is.
 
 /// The class id each top-level kind's objects are listed under in the root
-/// row, `{<class id>,<count>,<uuid>...}` (the load direction's root layout).
-const ROOT_CLASSES: &[(&str, &str)] = &[
-    ("2deed9b8-0056-4ffe-a473-c20a6c32a0bc", "AccountingRegister"),
-    (
-        "b64d9a40-1642-11d6-a3c7-0050bae0a776",
-        "AccumulationRegister",
-    ),
-    ("6e6dc072-b7ac-41e7-8f88-278d25b6da2a", "Bot"),
-    ("fcd3404e-1523-48ce-9bc0-ecdb822684a1", "BusinessProcess"),
-    (
-        "f2de87a8-64e5-45eb-a22d-b3aedab050e7",
-        "CalculationRegister",
-    ),
-    ("cf4abea6-37b2-11d4-940f-008048da11f9", "Catalog"),
-    ("238e7e88-3c5f-48b2-8a3b-81ebbecb20ed", "ChartOfAccounts"),
-    (
-        "30b100d6-b29f-47ac-aec7-cb8ca8a54767",
-        "ChartOfCalculationTypes",
-    ),
-    (
-        "82a1b659-b220-4d94-a9bd-14d757b95a48",
-        "ChartOfCharacteristicTypes",
-    ),
-    ("1c57eabe-7349-44b3-b1de-ebfeab67b47d", "CommandGroup"),
-    ("15794563-ccec-41f6-a83c-ec5f7b9a5bc1", "CommonAttribute"),
-    ("2f1a5187-fb0e-4b05-9489-dc5dd6412348", "CommonCommand"),
-    ("07ee8426-87f1-11d5-b99c-0050bae0a95d", "CommonForm"),
-    ("0fe48980-252d-11d6-a3c7-0050bae0a776", "CommonModule"),
-    ("7dcd43d9-aca5-4926-b549-1842e6a4e8cf", "CommonPicture"),
-    ("0c89c792-16c3-11d5-b96b-0050bae0a95d", "CommonTemplate"),
-    ("0195e80c-b157-11d4-9435-004095e12fc7", "Constant"),
-    ("bf845118-327b-4682-b5c6-285d2a0eb296", "DataProcessor"),
-    ("c045099e-13b9-4fb6-9d50-fca00202971e", "DefinedType"),
-    ("061d872a-5787-460e-95ac-ed74ea3a3e84", "Document"),
-    ("4612bd75-71b7-4a5c-8cc5-2b0b65f9fa0d", "DocumentJournal"),
-    ("36a8e346-9aaa-4af9-bdbd-83be3c177977", "DocumentNumerator"),
-    ("f6a80749-5ad7-400b-8519-39dc5dff2542", "Enum"),
-    ("4e828da6-0f44-4b5b-b1c0-a2b3cfe7bdcc", "EventSubscription"),
-    ("857c4a91-e5f4-4fac-86ec-787626f1c108", "ExchangePlan"),
-    ("5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5", "ExternalDataSource"),
-    ("3e7bfcc0-067d-11d6-a3c7-0050bae0a776", "FilterCriterion"),
-    ("af547940-3268-434f-a3e7-e47d6d2638c3", "FunctionalOption"),
-    (
-        "30d554db-541e-4f62-8970-a1c6dcfeb2bc",
-        "FunctionalOptionsParameter",
-    ),
-    ("0fffc09c-8f4c-47cc-b41c-8d5c5a221d79", "HTTPService"),
-    (
-        "13134201-f60b-11d5-a3c7-0050bae0a776",
-        "InformationRegister",
-    ),
-    ("bf3420b0-f6f9-41a0-b83a-fe9d4ab0b65d", "IntegrationService"),
-    ("39bddf6a-0c3c-452b-921c-d99cfa1c2f1b", "Interface"),
-    ("9cd510ce-abfc-11d4-9434-004095e12fc7", "Language"),
-    ("102f6202-43fa-40b0-8898-acd3876daacb", "PaletteColor"),
-    ("631b75a0-29e2-11d6-a3c7-0050bae0a776", "Report"),
-    ("09736b02-9cac-4e3f-b4f7-d3e9576ab948", "Role"),
-    ("11bdaf85-d5ad-4d91-bb24-aa0eee139052", "ScheduledJob"),
-    ("bc587f20-35d9-11d6-a3c7-0050bae0a776", "Sequence"),
-    ("24c43748-c938-45d0-8d14-01424a72b11e", "SessionParameter"),
-    ("46b4cd97-fd13-4eaa-aba2-3bddd7699218", "SettingsStorage"),
-    ("3e5404af-6ef8-4c73-ad11-91bd2dfac4c8", "Style"),
-    ("58848766-36ea-4076-8800-e91eb49590d7", "StyleItem"),
-    ("37f2fa9a-b276-11d4-9435-004095e12fc7", "Subsystem"),
-    ("3e63355c-1378-4953-be9b-1deb5fb6bec5", "Task"),
-    ("d26096fb-7a5d-4df9-af63-47d04771fa9b", "WSReference"),
-    ("8657032e-7740-4e1d-a3ba-5dd6e8afb78f", "WebService"),
-    (
-        ibcmd_schema::websocket_client::WebSocketClientLayout::FAMILY_UUID,
-        ibcmd_schema::websocket_client::WebSocketClientLayout::KIND,
-    ),
-    ("cc9df798-7c94-4616-97d2-7aa0b7bc515e", "XDTOPackage"),
-];
+/// row, `{<class id>,<count>,<uuid>...}` (shared with `ibcmd-format-schema`).
+const ROOT_CLASSES: &[(&str, &str)] = ibcmd_format_schema::configuration_root::ROOT_CLASSES;
 
 /// Canonical top-level collection identities already used by the name reader.
 #[doc(hidden)]
@@ -365,37 +294,9 @@ pub fn own_header(row: &Brace) -> Option<(String, String)> {
 // ---------------------------------------------------------------------------
 // Owned objects: rows of their own that their owner's row lists by uuid.
 
-/// The class id an owner's row lists each kind of owned object under,
-/// `{<class id>,<count>,<uuid>...}` (measured over the four corpora: every
-/// form, template, recalculation and nested subsystem of their trees).
-const OWNED_CLASSES: &[(&str, &str)] = &[
-    ("3daea016-69b7-4ed4-9453-127911372fe6", "Template"),
-    ("37f2fa9a-b276-11d4-9435-004095e12fc7", "Subsystem"),
-    ("274bf899-db0e-4df6-8ab5-67bf6371ec0b", "Recalculation"),
-    // ExternalDataSource children with their own files.
-    ("2bb208ca-e441-4023-9ab9-32a7807a85d0", "Cube"),
-    ("e3403acd-1c95-421b-87e4-4dfa29d38b52", "Table"),
-    ("631411f3-8c65-4066-a78f-57a72e015c1c", "DimensionTable"),
-    // Forms, one class per owner kind.
-    ("d3b5d6eb-4ea2-4610-a3e2-624d4e815934", "Form"),
-    ("b64d9a44-1642-11d6-a3c7-0050bae0a776", "Form"),
-    ("3f7a8120-b71a-4265-98bf-4d9bc09b7719", "Form"),
-    ("a2cb086c-db98-43e4-a1a9-0760ab048f8d", "Form"),
-    ("fdf816d2-1ead-11d5-b975-0050bae0a95d", "Form"),
-    ("5372e285-03db-4f8c-8565-fe56f1aea40e", "Form"),
-    ("a7f8f92a-7a4b-484b-937e-42d242e64144", "Form"),
-    ("eb2b78a8-40a6-4b7e-b1b3-6ca9966cbc94", "Form"),
-    ("d5b0e5ed-256d-401c-9c36-f630cafd8a62", "Form"),
-    ("fb880e93-47d7-4127-9357-a20e69c17545", "Form"),
-    ("ec81ad10-ca07-11d5-b9a5-0050bae0a95d", "Form"),
-    ("87c509ab-3d38-4d67-b379-aca796298578", "Form"),
-    ("13134204-f60b-11d5-a3c7-0050bae0a776", "Form"),
-    ("a3b368c0-29e2-11d6-a3c7-0050bae0a776", "Form"),
-    ("b8533c0c-2342-4db3-91a2-c2b08cbf6b23", "Form"),
-    ("3f58cbfb-4172-4e54-be49-561a579bb38b", "Form"),
-    ("33f2e54b-37ce-4a7a-a569-b648d7aa4634", "Form"),
-    ("00867c40-06b1-11d6-a3c7-0050bae0a776", "Form"),
-];
+/// The class id an owner's row lists each kind of owned object under
+/// (shared with `ibcmd-format-schema`).
+const OWNED_CLASSES: &[(&str, &str)] = ibcmd_format_schema::configuration_root::OWNED_CLASSES;
 
 fn all_owned_classes() -> impl Iterator<Item = (&'static str, &'static str)> {
     OWNED_CLASSES.iter().copied().chain([

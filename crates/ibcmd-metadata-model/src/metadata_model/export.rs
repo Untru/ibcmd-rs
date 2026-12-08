@@ -423,49 +423,18 @@ pub struct ObjectNames {
 
 /// Decodes one stored row into the object's model (its XML element).
 pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
-    match kind {
-        "Catalog"
-        | "Document"
-        | "ExchangePlan"
-        | "ChartOfCharacteristicTypes"
-        | "ChartOfAccounts"
-        | "ChartOfCalculationTypes"
-        | "BusinessProcess"
-        | "Task"
-        | "Report"
-        | "DataProcessor"
-        | "Enum" => super::objects::export::decode(kind, row, context),
-        "InformationRegister"
-        | "AccumulationRegister"
-        | "AccountingRegister"
-        | "CalculationRegister"
-        | "Recalculation"
-        | "DocumentJournal"
-        | "Sequence"
-        | "DocumentNumerator" => super::registers::export::decode(kind, row, context),
-        "Configuration" => super::root::export::decode(row, context),
-        "Constant"
-        | "DefinedType"
-        | "SessionParameter"
-        | "CommonAttribute"
-        | "FunctionalOption"
-        | "FunctionalOptionsParameter"
-        | "EventSubscription"
-        | "ScheduledJob"
-        | "SettingsStorage"
-        | "FilterCriterion"
-        | "Language" => super::simple::export::decode(kind, row, context),
-        "CommonModule" | "CommonPicture" | "CommonTemplate" | "CommonCommand" | "CommandGroup"
-        | "Role" | "XDTOPackage" | "StyleItem" | "Style" | "PaletteColor" | "WebService"
-        | "HTTPService" | "WSReference" | "WebSocketClient" | "IntegrationService" | "Bot"
-        | "ExternalDataSource" | "Interface" => super::common::export::decode(kind, row, context),
-        "Subsystem" | "Form" | "Template" | "CommonForm" => {
-            super::common::forms_export::decode(kind, row, context)
-        }
-        "Cube" | "Table" | "DimensionTable" => {
+    use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
+    match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
+        Some(Group::Objects) => super::objects::export::decode(kind, row, context),
+        Some(Group::Registers) => super::registers::export::decode(kind, row, context),
+        Some(Group::Configuration) => super::root::export::decode(row, context),
+        Some(Group::Simple) => super::simple::export::decode(kind, row, context),
+        Some(Group::Common) => super::common::export::decode(kind, row, context),
+        Some(Group::CommonForms) => super::common::forms_export::decode(kind, row, context),
+        Some(Group::ExternalDataSourceChild) => {
             super::external_data_source_children::decode_row(kind, row, context)
         }
-        other => bail!("not yet: no row decoder for {other}"),
+        None => bail!("not yet: no row decoder for {kind}"),
     }
 }
 
@@ -496,46 +465,17 @@ pub fn export_standalone_form_descriptor(
 
 /// What one stored row contributes to a name index.
 pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
-    match kind {
-        "Catalog"
-        | "Document"
-        | "ExchangePlan"
-        | "ChartOfCharacteristicTypes"
-        | "ChartOfAccounts"
-        | "ChartOfCalculationTypes"
-        | "BusinessProcess"
-        | "Task"
-        | "Report"
-        | "DataProcessor"
-        | "Enum" => super::objects::export::names(kind, row),
-        "InformationRegister"
-        | "AccumulationRegister"
-        | "AccountingRegister"
-        | "CalculationRegister"
-        | "Recalculation"
-        | "DocumentJournal"
-        | "Sequence"
-        | "DocumentNumerator" => super::registers::export::names(kind, row),
-        "Configuration" => super::root::export::names(row),
-        "Constant"
-        | "DefinedType"
-        | "SessionParameter"
-        | "CommonAttribute"
-        | "FunctionalOption"
-        | "FunctionalOptionsParameter"
-        | "EventSubscription"
-        | "ScheduledJob"
-        | "SettingsStorage"
-        | "FilterCriterion"
-        | "Language" => super::simple::export::names(kind, row),
-        "CommonModule" | "CommonPicture" | "CommonTemplate" | "CommonCommand" | "CommandGroup"
-        | "Role" | "XDTOPackage" | "StyleItem" | "Style" | "PaletteColor" | "WebService"
-        | "HTTPService" | "WSReference" | "WebSocketClient" | "IntegrationService" | "Bot"
-        | "ExternalDataSource" | "Interface" => super::common::export::names(kind, row),
-        "Subsystem" | "Form" | "Template" | "CommonForm" => {
-            super::common::forms_export::names(kind, row)
+    use ibcmd_format_schema::metadata_kind::MetadataDecoderGroup as Group;
+    match ibcmd_format_schema::metadata_kind::decoder_group_for_kind(kind) {
+        Some(Group::Objects) => super::objects::export::names(kind, row),
+        Some(Group::Registers) => super::registers::export::names(kind, row),
+        Some(Group::Configuration) => super::root::export::names(row),
+        Some(Group::Simple) => super::simple::export::names(kind, row),
+        Some(Group::Common) => super::common::export::names(kind, row),
+        Some(Group::CommonForms) => super::common::forms_export::names(kind, row),
+        Some(Group::ExternalDataSourceChild) | None => {
+            bail!("not yet: no row decoder for {kind}")
         }
-        other => bail!("not yet: no row decoder for {other}"),
     }
 }
 
@@ -736,13 +676,9 @@ pub(crate) fn xml_text(text: &str) -> String {
 // The writer.
 
 /// Namespaces the root element declares, in the order the platform writes
-/// them; 2.21 adds the palette.
+/// them; 2.21+ adds the palette.
 fn root_namespaces(version: &str) -> &'static str {
-    if version == "2.20" {
-        r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#
-    } else {
-        r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#
-    }
+    ibcmd_format_schema::standard_attribute_bag::meta_xml_namespaces_for_version(version)
 }
 
 const ROOT_PREFIXES: &[&str] = &[

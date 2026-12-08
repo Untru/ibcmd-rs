@@ -264,195 +264,18 @@ pub fn versions_row(names: &[String], mut generation: impl FnMut() -> String) ->
     serialize_row(&Brace::List(items))
 }
 
-/// The section a class of child objects is listed in, and its slots in
-/// stored order (ascending class uuid).
-struct Section {
-    class_id: &'static str,
-    wrapper: Wrapper,
-    slots: &'static [Slot],
-}
+use ibcmd_format_schema::configuration_root::{
+    ROOT_SECTIONS as SECTIONS, RootSectionWrapper as Wrapper, RootSlotSince as SlotSince,
+    RootSlotSpec as Slot,
+};
 
-#[derive(Clone, Copy)]
-enum Wrapper {
-    /// `{1,<properties>,<n>,<slots>}`
-    Properties,
-    /// `{6,{1,{{1,0,<id>},<nil>},<n>,<slots>}}`
-    Directory,
-    /// `{1,{0,{1,0,<id>}},<n>,<slots>}`
-    Zero,
-    /// `{1,{{1,0,<id>}},<n>,<slots>}`
-    Direct,
-}
-
-#[derive(Clone, Copy)]
-struct Slot {
-    class_id: &'static str,
-    /// `None`: a slot no XML kind fills (always empty in every corpus).
-    kind: Option<&'static str>,
-    /// Only in these shapes.
-    since: SlotSince,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotSince {
-    Always,
-    V68,
-    V76,
-}
-
-impl Slot {
-    fn in_shape(&self, shape: ConfigurationShape) -> bool {
-        match self.since {
-            SlotSince::Always => true,
-            SlotSince::V68 => shape != ConfigurationShape::V67,
-            SlotSince::V76 => shape == ConfigurationShape::V76,
-        }
+fn slot_in_shape(slot: &Slot, shape: ConfigurationShape) -> bool {
+    match slot.since {
+        SlotSince::Always => true,
+        SlotSince::V68 => shape != ConfigurationShape::V67,
+        SlotSince::V76 => shape == ConfigurationShape::V76,
     }
 }
-
-const fn slot(class_id: &'static str, kind: &'static str) -> Slot {
-    Slot {
-        class_id,
-        kind: Some(kind),
-        since: SlotSince::Always,
-    }
-}
-
-const SECTION_1: &[Slot] = &[
-    slot("09736b02-9cac-4e3f-b4f7-d3e9576ab948", "Role"),
-    slot("0c89c792-16c3-11d5-b96b-0050bae0a95d", "CommonTemplate"),
-    slot("0fe48980-252d-11d6-a3c7-0050bae0a776", "CommonModule"),
-    slot("0fffc09c-8f4c-47cc-b41c-8d5c5a221d79", "HTTPService"),
-    Slot {
-        class_id: "102f6202-43fa-40b0-8898-acd3876daacb",
-        kind: Some("PaletteColor"),
-        since: SlotSince::V76,
-    },
-    slot("11bdaf85-d5ad-4d91-bb24-aa0eee139052", "ScheduledJob"),
-    slot("15794563-ccec-41f6-a83c-ec5f7b9a5bc1", "CommonAttribute"),
-    slot("24c43748-c938-45d0-8d14-01424a72b11e", "SessionParameter"),
-    slot(
-        "30d554db-541e-4f62-8970-a1c6dcfeb2bc",
-        "FunctionalOptionsParameter",
-    ),
-    slot("37f2fa9a-b276-11d4-9435-004095e12fc7", "Subsystem"),
-    slot("39bddf6a-0c3c-452b-921c-d99cfa1c2f1b", "Interface"),
-    slot("3e5404af-6ef8-4c73-ad11-91bd2dfac4c8", "Style"),
-    slot("3e7bfcc0-067d-11d6-a3c7-0050bae0a776", "FilterCriterion"),
-    slot("46b4cd97-fd13-4eaa-aba2-3bddd7699218", "SettingsStorage"),
-    slot("4e828da6-0f44-4b5b-b1c0-a2b3cfe7bdcc", "EventSubscription"),
-    slot("58848766-36ea-4076-8800-e91eb49590d7", "StyleItem"),
-    slot("6e6dc072-b7ac-41e7-8f88-278d25b6da2a", "Bot"),
-    slot("7dcd43d9-aca5-4926-b549-1842e6a4e8cf", "CommonPicture"),
-    slot("857c4a91-e5f4-4fac-86ec-787626f1c108", "ExchangePlan"),
-    slot("8657032e-7740-4e1d-a3ba-5dd6e8afb78f", "WebService"),
-    slot("9cd510ce-abfc-11d4-9434-004095e12fc7", "Language"),
-    Slot {
-        class_id: ibcmd_schema::websocket_client::WebSocketClientLayout::FAMILY_UUID,
-        kind: Some(ibcmd_schema::websocket_client::WebSocketClientLayout::KIND),
-        since: SlotSince::V68,
-    },
-    slot("af547940-3268-434f-a3e7-e47d6d2638c3", "FunctionalOption"),
-    slot("c045099e-13b9-4fb6-9d50-fca00202971e", "DefinedType"),
-    slot("cc9df798-7c94-4616-97d2-7aa0b7bc515e", "XDTOPackage"),
-    slot("d26096fb-7a5d-4df9-af63-47d04771fa9b", "WSReference"),
-];
-
-const SECTION_2: &[Slot] = &[
-    slot("0195e80c-b157-11d4-9435-004095e12fc7", "Constant"),
-    slot("061d872a-5787-460e-95ac-ed74ea3a3e84", "Document"),
-    slot("07ee8426-87f1-11d5-b99c-0050bae0a95d", "CommonForm"),
-    slot(
-        "13134201-f60b-11d5-a3c7-0050bae0a776",
-        "InformationRegister",
-    ),
-    slot("1c57eabe-7349-44b3-b1de-ebfeab67b47d", "CommandGroup"),
-    slot("2f1a5187-fb0e-4b05-9489-dc5dd6412348", "CommonCommand"),
-    slot("36a8e346-9aaa-4af9-bdbd-83be3c177977", "DocumentNumerator"),
-    slot("4612bd75-71b7-4a5c-8cc5-2b0b65f9fa0d", "DocumentJournal"),
-    slot("631b75a0-29e2-11d6-a3c7-0050bae0a776", "Report"),
-    slot(
-        "82a1b659-b220-4d94-a9bd-14d757b95a48",
-        "ChartOfCharacteristicTypes",
-    ),
-    slot(
-        "b64d9a40-1642-11d6-a3c7-0050bae0a776",
-        "AccumulationRegister",
-    ),
-    slot("bc587f20-35d9-11d6-a3c7-0050bae0a776", "Sequence"),
-    slot("bf845118-327b-4682-b5c6-285d2a0eb296", "DataProcessor"),
-    slot("cf4abea6-37b2-11d4-940f-008048da11f9", "Catalog"),
-    slot("f6a80749-5ad7-400b-8519-39dc5dff2542", "Enum"),
-];
-
-const SECTION_3: &[Slot] = &[
-    slot("238e7e88-3c5f-48b2-8a3b-81ebbecb20ed", "ChartOfAccounts"),
-    slot("2deed9b8-0056-4ffe-a473-c20a6c32a0bc", "AccountingRegister"),
-];
-
-const SECTION_4: &[Slot] = &[
-    slot(
-        "30b100d6-b29f-47ac-aec7-cb8ca8a54767",
-        "ChartOfCalculationTypes",
-    ),
-    slot(
-        "f2de87a8-64e5-45eb-a22d-b3aedab050e7",
-        "CalculationRegister",
-    ),
-];
-
-const SECTION_5: &[Slot] = &[
-    slot("3e63355c-1378-4953-be9b-1deb5fb6bec5", "Task"),
-    slot("fcd3404e-1523-48ce-9bc0-ecdb822684a1", "BusinessProcess"),
-];
-
-const SECTION_6: &[Slot] = &[slot(
-    "5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5",
-    "ExternalDataSource",
-)];
-
-const SECTION_7: &[Slot] = &[slot(
-    "bf3420b0-f6f9-41a0-b83a-fe9d4ab0b65d",
-    "IntegrationService",
-)];
-
-const SECTIONS: [Section; 7] = [
-    Section {
-        class_id: MODULE_GROUP_CLASS_ID,
-        wrapper: Wrapper::Properties,
-        slots: SECTION_1,
-    },
-    Section {
-        class_id: "9fcd25a0-4822-11d4-9414-008048da11f9",
-        wrapper: Wrapper::Directory,
-        slots: SECTION_2,
-    },
-    Section {
-        class_id: "e3687481-0a87-462c-a166-9f34594f9bba",
-        wrapper: Wrapper::Zero,
-        slots: SECTION_3,
-    },
-    Section {
-        class_id: "9de14907-ec23-4a07-96f0-85521cb6b53b",
-        wrapper: Wrapper::Direct,
-        slots: SECTION_4,
-    },
-    Section {
-        class_id: "51f2d5d8-ea4d-4064-8892-82951750031e",
-        wrapper: Wrapper::Zero,
-        slots: SECTION_5,
-    },
-    Section {
-        class_id: "e68182ea-4237-4383-967f-90c1e3370bc7",
-        wrapper: Wrapper::Direct,
-        slots: SECTION_6,
-    },
-    Section {
-        class_id: "fb282519-d103-4dd3-bc12-cb271d631dfc",
-        wrapper: Wrapper::Direct,
-        slots: SECTION_7,
-    },
-];
 
 /// The seven section class UUIDs in canonical Configuration row order.
 pub fn section_class_ids() -> [&'static str; 7] {
@@ -463,12 +286,14 @@ pub fn section_class_ids() -> [&'static str; 7] {
 /// properties; its contained object is the managed-application module group
 /// that the configuration's modules, help and interface assets are stored
 /// under.
-pub const MODULE_GROUP_CLASS_ID: &str = "9cd510cd-abfc-11d4-9434-004095e12fc7";
+pub const MODULE_GROUP_CLASS_ID: &str =
+    ibcmd_format_schema::configuration_root::MODULE_GROUP_CLASS_ID;
 
-const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
-const USE_PURPOSE_CLASS_ID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
-const PERMISSION_CLASS_ID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";
-const SHARE_REQUEST_TYPE_CLASS_ID: &str = "f251d17e-94e0-4f9b-974e-d642cf9cb6e4";
+const DESIGN_TIME_REFERENCE_CLASS_ID: &str = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
+const USE_PURPOSE_CLASS_ID: &str = ibcmd_format_schema::configuration_root::USE_PURPOSE_CLASS_ID;
+const PERMISSION_CLASS_ID: &str = ibcmd_format_schema::configuration_root::PERMISSION_CLASS_ID;
+const SHARE_REQUEST_TYPE_CLASS_ID: &str =
+    ibcmd_format_schema::configuration_root::SHARE_REQUEST_TYPE_CLASS_ID;
 
 fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let properties = object.properties()?;
@@ -481,7 +306,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
     let known = SECTIONS
         .iter()
         .flat_map(|section| section.slots.iter())
-        .filter(|slot| slot.in_shape(shape))
+        .filter(|slot| slot_in_shape(slot, shape))
         .filter_map(|slot| slot.kind)
         .collect::<BTreeSet<_>>();
     if let Some((kind, _)) = children
@@ -510,7 +335,7 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
         let slots = section
             .slots
             .iter()
-            .filter(|slot| slot.in_shape(shape))
+            .filter(|slot| slot_in_shape(slot, shape))
             .map(|slot| {
                 let uuids = slot
                     .kind

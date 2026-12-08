@@ -10,6 +10,7 @@ description = "Native database restructuring plans and execution"
 anyhow = "1.0"
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 ibcmd-compiler-families = { path = "../ibcmd-compiler-families" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 ibcmd-metadata-model = { path = "../ibcmd-metadata-model" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 ibcmd-restructure = { path = "../ibcmd-restructure" }
