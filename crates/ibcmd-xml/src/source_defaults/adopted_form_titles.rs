@@ -32,10 +32,26 @@ const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &[
     "EditFormat",
     "CollapsedRepresentationTitle",
 ];
+const EDT_ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &["WarningOnEdit", "CollapsedRepresentationTitle"];
 
 /// The caller has resolved the main form by the exact adopted metadata UUID.
 /// Only matching controls can inherit localized properties from that form.
 pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
+    project_titles(expected, inherited, ACTIVE_LOCALIZED_PROPERTIES, true)
+}
+
+/// The EDT translation stage has decided active Title, ToolTip, format,
+/// InputHint and ChoiceList ownership using the source and planned maps.
+pub(super) fn project_edt_form_titles(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
+    project_titles(expected, inherited, EDT_ACTIVE_LOCALIZED_PROPERTIES, false)
+}
+
+fn project_titles(
+    expected: &[u8],
+    inherited: &[u8],
+    active_localized_properties: &[&str],
+    project_active_choices: bool,
+) -> Option<Vec<u8>> {
     let expected = XmlReader::from_slice(expected).ok()?;
     let inherited = XmlReader::from_slice(inherited).ok()?;
     let (own, main) = (expected.root(), inherited.root());
@@ -72,6 +88,11 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
                 relocated_caption_control(&own_controls, saved),
                 relocated_caption_control(&main_controls, saved),
             ) else {
+                if let Some((property, live)) =
+                    saved_choices_in_added_group(saved, &own_controls, &main_controls)
+                {
+                    updates.insert(saved.node as *const XmlElement, (vec![property], live));
+                }
                 continue;
             };
             (live, parent, false)
@@ -95,16 +116,18 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
             if !update_active {
                 continue;
             }
-            let active_properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
+            let mut active_properties: Vec<_> = active_localized_properties
                 .iter()
                 .filter_map(|name| inherited_active_property(saved, live, parent, name))
-                .chain(inherited_choice_captions(
+                .collect();
+            if project_active_choices {
+                active_properties.extend(inherited_choice_captions(
                     saved,
                     live,
                     parent,
                     ChoiceScope::Active,
-                ))
-                .collect();
+                ));
+            }
             if !active_properties.is_empty() {
                 updates.insert(live as *const XmlElement, (active_properties, live));
             }
@@ -121,6 +144,37 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+fn saved_choices_in_added_group<'a>(
+    saved: &Control<'_>,
+    own_controls: &[Control<'a>],
+    main_controls: &[Control<'_>],
+) -> Option<(XmlElement, &'a XmlElement)> {
+    let (identity, saved_parents) = saved.path.split_last()?;
+    let live = matching_control(own_controls, saved)?.node;
+    let candidate = main_controls
+        .iter()
+        .find(|candidate| candidate.path.last() == Some(identity))?;
+    let main = matching_control(main_controls, candidate)?;
+    let (_, main_parents) = main.path.split_last()?;
+    if saved_parents.len() + 1 != main_parents.len() {
+        return None;
+    }
+    let added_at = saved_parents
+        .iter()
+        .zip(main_parents)
+        .position(|(saved, main)| saved != main)
+        .unwrap_or(saved_parents.len());
+    if main_parents[added_at].0 != "UsualGroup"
+        || saved_parents[added_at..] != main_parents[added_at + 1..]
+        || elements(field(saved.node, "ChoiceList")??).count()
+            != elements(field(live, "ChoiceList")??).count()
+    {
+        return None;
+    }
+    inherited_choice_captions(saved.node, live, main.node, ChoiceScope::Saved)
+        .map(|property| (property, live))
 }
 
 /// The EDT synchronizer looks up form items by name across the whole form.
@@ -207,11 +261,22 @@ fn inherited_choice_captions(
     if !is_plain_container(saved)
         || !is_plain_container(live)
         || !is_plain_container(main)
-        || saved_items.len() != live_items.len()
         || main_items.len() != live_items.len()
     {
         return None;
     }
+    let appended = if saved_items.len() == live_items.len() {
+        None
+    } else if matches!(target, ChoiceScope::Saved) && saved_items.len() + 1 == live_items.len() {
+        let live_tail = *live_items.last()?;
+        let main_tail = *main_items.last()?;
+        if !is_uncaptioned_enum_choice(main_tail) || !source_elements_equal(live_tail, main_tail) {
+            return None;
+        }
+        Some(live_tail)
+    } else {
+        return None;
+    };
     let mut changes = BTreeMap::new();
     for ((saved, live), main) in saved_items.into_iter().zip(live_items).zip(main_items) {
         let (saved_info, saved_title) = choice_item(saved)?;
@@ -230,7 +295,17 @@ fn inherited_choice_captions(
                     localized_variants(live)?,
                     localized_variants(main)?,
                 );
-                if !shares_first_translation(&live_map, main_map.first()?)
+                if matches!(target, ChoiceScope::Saved)
+                    && saved_map.is_empty()
+                    && live_map.is_empty()
+                    && main_map.is_empty()
+                {
+                    // The native writer emits <Presentation/> for an unlabeled value.
+                    continue;
+                }
+                let main_source = main_map.first()?;
+                if !shares_first_translation(&live_map, main_source)
+                    || (appended.is_some() && !shares_first_translation(&saved_map, main_source))
                     || (matches!(target, ChoiceScope::Active)
                         && !same_localized_variants(&saved_map, &live_map))
                 {
@@ -247,7 +322,7 @@ fn inherited_choice_captions(
             _ => return None,
         }
     }
-    if changes.is_empty() {
+    if changes.is_empty() && appended.is_none() {
         return None;
     }
     let selected = match target {
@@ -262,7 +337,37 @@ fn inherited_choice_captions(
                 *child = XmlNode::Element(replacement.clone());
             }
         }
+        if std::ptr::eq(parent, selected)
+            && let Some(tail) = appended
+        {
+            children.push(XmlNode::Element(tail.clone()));
+        }
     }))
+}
+
+fn is_uncaptioned_enum_choice(item: &XmlElement) -> bool {
+    let Some((_, Some(caption))) = choice_item(item) else {
+        return false;
+    };
+    if !localized_variants(caption).is_some_and(|entries| entries.is_empty()) {
+        return false;
+    }
+    let Some(value) = elements(item)
+        .find(|child| child.name().raw() == "xr:Value")
+        .and_then(|container| field(container, "Value").flatten())
+    else {
+        return false;
+    };
+    let [XmlNode::Text(reference)] = value.children() else {
+        return false;
+    };
+    value.attributes().len() == 1
+        && attr(value, "xsi:type") == Some("xr:DesignTimeRef")
+        && reference
+            .value()
+            .strip_prefix("Enum.")
+            .and_then(|reference| reference.split_once(".EnumValue."))
+            .is_some_and(|(kind, value)| !kind.is_empty() && !value.is_empty())
 }
 
 fn choice_item(item: &XmlElement) -> Option<(XmlElement, Option<&XmlElement>)> {
@@ -623,6 +728,55 @@ fn adopts_choice_captions_only_when_every_saved_choice_is_unchanged() {
 }
 
 #[cfg(test)]
+#[test]
+fn saved_choice_captions_allow_unchanged_explicitly_empty_presentations() {
+    let choice_list = |unlabeled_value: &str, translation: &str| {
+        format!(
+            r#"<InputField xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema"><ChoiceList>
+              <xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/><Value xsi:type="xs:decimal">{unlabeled_value}</Value></xr:Value></xr:Item>
+              <xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation><v8:item><v8:lang>en</v8:lang><v8:content>Ready</v8:content></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>{translation}</v8:content></v8:item></Presentation><Value xsi:type="xs:decimal">2</Value></xr:Value></xr:Item>
+            </ChoiceList></InputField>"#,
+        )
+    };
+    let saved = XmlReader::from_slice(choice_list("1", "Saved caption").as_bytes()).unwrap();
+    let active = XmlReader::from_slice(choice_list("1", "Active caption").as_bytes()).unwrap();
+    let main = XmlReader::from_slice(choice_list("1", "Main caption").as_bytes()).unwrap();
+    let replacement =
+        inherited_choice_captions(saved.root(), active.root(), main.root(), ChoiceScope::Saved)
+            .unwrap();
+    assert!(source_elements_equal(
+        &replacement,
+        field(main.root(), "ChoiceList").unwrap().unwrap()
+    ));
+
+    let changed = XmlReader::from_slice(choice_list("3", "Active caption").as_bytes()).unwrap();
+    assert!(
+        inherited_choice_captions(
+            saved.root(),
+            changed.root(),
+            main.root(),
+            ChoiceScope::Saved
+        )
+        .is_none()
+    );
+
+    let new_caption = choice_list("1", "Main caption").replace(
+        "<Presentation/>",
+        "<Presentation><v8:item><v8:lang>en</v8:lang><v8:content>Forbidden</v8:content></v8:item></Presentation>",
+    );
+    let new_caption = XmlReader::from_slice(new_caption.as_bytes()).unwrap();
+    assert!(
+        inherited_choice_captions(
+            saved.root(),
+            active.root(),
+            new_caption.root(),
+            ChoiceScope::Saved
+        )
+        .is_none()
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::project_inherited_base_form_titles as project;
     use crate::equal_ignoring_source_formatting;
@@ -655,6 +809,142 @@ mod tests {
         format!(
             "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'>{active}{base}</Form>"
         )
+    }
+
+    fn choice_form(active: &str, saved: Option<&str>) -> String {
+        form(active, saved).replacen(
+            "version='2.20'",
+            "xmlns:xr='http://v8.1c.ru/8.3/xcf/readable' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xmlns:xs='http://www.w3.org/2001/XMLSchema' version='2.20'",
+            1,
+        )
+    }
+
+    #[test]
+    fn edt_refreshes_an_uncaptioned_enum_appended_to_a_saved_choice_list() {
+        let choice = |value: &str, caption: &str| {
+            format!(
+                r#"<xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue">{caption}<Value xsi:type="xr:DesignTimeRef">Enum.Operation.EnumValue.{value}</Value></xr:Value></xr:Item>"#,
+            )
+        };
+        let choices =
+            |values: &str| layout("InputField", &format!("<ChoiceList>{values}</ChoiceList>"));
+        let first = choice("Invoice", "<Presentation/>");
+        let tail = choice("TransferOfTitle", "<Presentation/>");
+        let saved = choices(&first);
+        let current = choices(&format!("{first}{tail}"));
+        let source = choice_form(&current, Some(&saved));
+        let main = choice_form(&current, None);
+        let expected = choice_form(&current, Some(&current));
+        let result = super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
+
+        let locally_changed = choices(&format!("{first}{}", choice("Other", "<Presentation/>")));
+        let captioned = choices(&format!(
+            "{first}{}",
+            choice(
+                "TransferOfTitle",
+                &localized("Presentation", &[("en", "Transfer")])
+            )
+        ));
+        let reordered = choices(&format!("{tail}{first}"));
+        for (active, main) in [
+            (&locally_changed, &current),
+            (&captioned, &captioned),
+            (&reordered, &reordered),
+        ] {
+            let source = choice_form(active, Some(&saved));
+            let main = choice_form(main, None);
+            assert!(super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn edt_refreshes_only_the_saved_choices_below_a_group_added_in_main() {
+        let choices = |label: &str, value: &str| {
+            let title = localized("Title", &[("en", label)]);
+            let presentation = localized("Presentation", &[("en", label)]);
+            layout(
+                "RadioButtonField",
+                &format!(
+                    r#"{title}<ChoiceList><xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue">{presentation}<Value xsi:type="xs:decimal">{value}</Value></xr:Value></xr:Item></ChoiceList>"#,
+                ),
+            )
+        };
+        let saved = choices("Old option", "1");
+        let active = choices("Current option", "1");
+        let added_group = |current: &str| {
+            format!(
+                "<ChildItems><UsualGroup name='Added' id='21'>{current}</UsualGroup></ChildItems>"
+            )
+        };
+        let source = choice_form(&active, Some(&saved));
+        let main = choice_form(&added_group(&active), None);
+        let expected_saved = active.replacen(
+            &localized("Title", &[("en", "Current option")]),
+            &localized("Title", &[("en", "Old option")]),
+            1,
+        );
+        let expected = choice_form(&active, Some(&expected_saved));
+        let result = super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
+
+        let changed_value = choices("Current option", "2");
+        let changed_id = active.replace("id='7'", "id='9'");
+        let changed_parent = active.replace("name='Actions'", "name='Other'");
+        for different in [&changed_value, &changed_id, &changed_parent] {
+            let main = choice_form(&added_group(different), None);
+            assert!(super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).is_none());
+        }
+        let duplicate = format!(
+            "<ChildItems><UsualGroup name='Added' id='21'>{active}</UsualGroup><UsualGroup name='Duplicate' id='22'>{active}</UsualGroup></ChildItems>"
+        );
+        let main = choice_form(&duplicate, None);
+        assert!(super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn edt_build_retains_the_active_captions_selected_before_compilation() {
+        let properties = |translation: &str| {
+            let mut properties = ["Title", "ToolTip", "Format", "InputHint", "EditFormat"]
+                .into_iter()
+                .map(|name| localized(name, &[("en", name), ("ro", translation)]))
+                .collect::<String>();
+            let caption = localized("Presentation", &[("en", "Ready"), ("ro", translation)]);
+            properties.push_str(&format!(
+                r#"<ChoiceList><xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue">{caption}<Value xsi:type="xs:string">ready</Value></xr:Value></xr:Item></ChoiceList>"#,
+            ));
+            layout("InputField", &properties)
+        };
+        // The two dictionaries can produce the same string after the raw
+        // source comparison has identified an authored active override.
+        let flattened = properties("Extension caption");
+        let current = properties("Main caption");
+        let source = choice_form(&flattened, Some(&flattened));
+        let main = choice_form(&current, None);
+        let expected = choice_form(&flattened, Some(&current));
+        let built = super::super::project_adopted_form_inheritance(
+            source.as_bytes(),
+            main.as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &built,
+            expected.as_bytes()
+        ));
+
+        let legacy = project(source.as_bytes(), main.as_bytes()).unwrap();
+        let expected = choice_form(&current, Some(&current));
+        assert!(equal_ignoring_source_formatting(
+            &legacy,
+            expected.as_bytes()
+        ));
     }
 
     #[test]
