@@ -23,7 +23,7 @@ use super::{
 use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
-/// Exact measured File builds for an existing structural transition. A
+/// Exact measured builds for an existing structural transition. A
 /// source dialect, compatibility mode or platform release is not a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExistingStructuralBuild {
@@ -74,6 +74,7 @@ enum EnumOrderBackend {
     Disabled,
     File,
     PostgreSql,
+    SqlServer,
 }
 
 impl ChangeContext {
@@ -115,6 +116,12 @@ impl ChangeContext {
     pub(crate) fn with_postgres_enum_order(mut self, mobile_generation: Uuid) -> Self {
         self.enum_order = EnumOrderBackend::PostgreSql;
         self.mobile_generation = mobile_generation;
+        self
+    }
+
+    pub(crate) fn with_mssql_enum_order(mut self, build: ExistingStructuralBuild) -> Self {
+        self.enum_order = EnumOrderBackend::SqlServer;
+        self.structural_build = Some(build);
         self
     }
 
@@ -204,17 +211,24 @@ pub fn plan_change(
     );
     let enum_order = match context.enum_order {
         EnumOrderBackend::File if context.structural.is_some() => {
-            super::check::enum_order(source, context.profile, true)?
+            super::check::enum_order(source, context.profile, true, "File")?
         }
         EnumOrderBackend::PostgreSql if context.structural_build.is_some() => {
-            super::check::enum_order(source, context.profile, false)?
+            super::check::enum_order(source, context.profile, false, "PostgreSQL")?
+        }
+        EnumOrderBackend::SqlServer => {
+            ensure!(
+                matches!(now, StoredTimestamp::SqlServer(_)),
+                "invalid SQL Server Enum publication clock"
+            );
+            super::check::enum_order(source, context.profile, false, "SQL Server")?
         }
         _ => None,
     };
     if enum_order.is_some() {
         context
             .structural_build
-            .context("File Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
+            .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
     let mut help = Vec::new();
@@ -315,7 +329,11 @@ pub fn plan_change(
         initial_rows: Vec::new(),
         structural,
         enum_order: enum_order.map(|order| order.transition),
-        preserved_platform_state: vec!["application and extension records"],
+        preserved_platform_state: if matches!(context.enum_order, EnumOrderBackend::SqlServer) {
+            vec!["other application records", "extension records"]
+        } else {
+            vec!["application and extension records"]
+        },
         generation: staged,
         context: Some(context.publication_binding.clone()),
         warnings,

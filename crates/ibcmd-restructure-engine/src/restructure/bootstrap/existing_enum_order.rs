@@ -1,14 +1,16 @@
 //! Exact retained Enum value order and the affected service preimages.
 
-use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_metadata_model::metadata_model::export::names::root_class_kinds;
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::inflate_complete_row,
     descriptor::layout,
-    initial::{InitialTableRows, enumeration},
+    initial::{InitialTableRows, InitialValue, enumeration},
     names::DbNames,
-    schema::DbSchema,
+    schema::{DbSchema, SqlType},
     service_cache::{ENUM_KIND, enumeration_xdto_type, rows},
 };
 use uuid::Uuid;
@@ -37,6 +39,59 @@ pub struct EnumOrderRequest<'a> {
 pub struct EnumOrderTransition {
     pub before: InitialTableRows,
     pub after: InitialTableRows,
+}
+
+pub type EnumOrdinals = BTreeMap<[u8; 16], u64>;
+
+impl EnumOrderTransition {
+    pub fn retained_ordinals(&self) -> Result<(EnumOrdinals, EnumOrdinals)> {
+        ensure!(
+            self.before.definition() == self.after.definition(),
+            "Enum permutation changes physical schema"
+        );
+        let before = ordinals(&self.before)?;
+        let after = ordinals(&self.after)?;
+        ensure!(
+            before.keys().eq(after.keys()) && before != after,
+            "Enum order requires a retained permutation"
+        );
+        Ok((before, after))
+    }
+}
+
+fn ordinals(group: &InitialTableRows) -> Result<EnumOrdinals> {
+    group.validate(group.definition())?;
+    let [id, order] = group.columns() else {
+        bail!("Enum order record width differs");
+    };
+    ensure!(
+        id.sql_type == SqlType::Reference
+            && order.sql_type == SqlType::Numeric(10, 0)
+            && !id.nullable
+            && !order.nullable,
+        "Enum order typed columns differ"
+    );
+    let mut values = BTreeMap::new();
+    for row in group.rows() {
+        let [
+            InitialValue::Reference(id),
+            InitialValue::UnsignedDecimal(ordinal),
+        ] = row.as_slice()
+        else {
+            bail!("Enum order typed row differs");
+        };
+        ensure!(
+            values.insert(*id, *ordinal).is_none(),
+            "duplicate Enum reference"
+        );
+    }
+    let mut order = values.values().copied().collect::<Vec<_>>();
+    order.sort_unstable();
+    ensure!(
+        order.into_iter().eq(0..u64::try_from(values.len())?),
+        "Enum ordinal census differs"
+    );
+    Ok(values)
 }
 
 pub struct EnumOrderProjection {

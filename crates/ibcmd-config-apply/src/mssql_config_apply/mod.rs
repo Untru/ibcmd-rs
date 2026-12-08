@@ -1056,25 +1056,56 @@ pub fn plan_with_gate(
         plan.report.timings = timings;
         return Ok(plan);
     }
-    let limited_catalog = if let Err(generic) =
-        options.platform_profile.require_config_apply_supported()
-    {
-        let catalog = if options
+    let generic_support = options.platform_profile.require_config_apply_supported();
+    let may_check_catalog = generic_support.is_err()
+        && options
             .platform_profile
             .require_existing_catalog_apply_supported()
-            .is_ok()
+            .is_ok();
+    let enum_build = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_3_27_2214 => {
+            Some(crate::portable::ExistingStructuralBuild::Platform83_2214)
+        }
+        MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            Some(crate::portable::ExistingStructuralBuild::Platform85_1529)
+        }
+        _ => None,
+    };
+    let has_staged_descriptor = staged.iter().any(|row| {
+        matches!(
+            model::classify_name(&row.name),
+            model::RowName::Descriptor(_)
+        )
+    });
+    let stage_check = if may_check_catalog || (enum_build.is_some() && has_staged_descriptor) {
+        crate::apply_check::check_staged(
+            sql,
+            database,
+            Some(xml_version_of(options.platform_profile)?),
+        )
+        .ok()
+    } else {
+        None
+    };
+    if let Some(build) = enum_build
+        && stage_check.as_ref().is_some_and(|check| {
+            use crate::apply_check::RuleId;
+            matches!(&check.reasons[..], [reason] if reason.rule == RuleId::EnumValuesReordered)
+        })
+    {
+        let mut plan =
+            first::plan_existing_enum_order(client, options, report, staged, &storage, build)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    let limited_catalog = if let Err(generic) = generic_support {
+        if !may_check_catalog
+            || !stage_check
+                .as_ref()
+                .is_some_and(existing_catalog::has_changed_catalog)
         {
-            crate::apply_check::check_staged(
-                sql,
-                database,
-                Some(xml_version_of(options.platform_profile)?),
-            )
-            .ok()
-            .filter(existing_catalog::has_changed_catalog)
-        } else {
-            None
-        };
-        if catalog.is_none() {
             if options
                 .platform_profile
                 .require_portable_existing_module_supported()

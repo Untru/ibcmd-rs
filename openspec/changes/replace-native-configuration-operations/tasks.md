@@ -305,6 +305,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/first-scheduled-jobs.md).
 - [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
   Verify stage restoration, exact seed ownership and refusal after text or binary drift.
+- [ ] 7bf (#817). Publish one retained SQL Server enumeration permutation on
+  both exact builds. Verify the exact ordinal and cache postimages, unchanged
+  schema and table identity, rehearsal, drift refusal and settled repeat.
+  [Design](design-mssql-retained-enum-order.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
