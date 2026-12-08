@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
@@ -126,11 +126,18 @@ impl Record {
         body.push(Brace::num(0));
         body.push(Brace::num(self.lock_mode));
         let mut outer = vec![Brace::num(1), Brace::List(body), Brace::num(3)];
-        outer.extend(
-            schema::EMPTY_COLLECTIONS
-                .iter()
-                .map(|id| brace_list![Brace::uuid(id), Brace::num(0)]),
-        );
+        outer.push(collection(
+            child_schema::ROOT_CUBES_COLLECTION,
+            self.cubes.iter().map(|id| Brace::uuid(id)),
+        ));
+        outer.push(collection(
+            child_schema::ROOT_FORMULAS_COLLECTION,
+            self.functions.iter().cloned(),
+        ));
+        outer.push(collection(
+            child_schema::ROOT_TABLES_COLLECTION,
+            self.tables.iter().map(|id| Brace::uuid(id)),
+        ));
         Brace::List(outer)
     }
 
@@ -282,6 +289,12 @@ impl Record {
     }
 }
 
+fn collection(id: &str, items: impl ExactSizeIterator<Item = Brace>) -> Brace {
+    let mut fields = vec![Brace::uuid(id), Brace::atom(items.len())];
+    fields.extend(items);
+    Brace::List(fields)
+}
+
 fn uuid_members(members: &[Brace]) -> Result<Vec<String>> {
     members
         .iter()
@@ -330,7 +343,7 @@ fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
         Some(text) => string(text)?,
         None => bail!("ExternalDataSource Function has no expression"),
     };
-    Ok(el("Function").attr("uuid", &head.uuid).child(
+    Ok(el(schema::function::KIND).attr("uuid", &head.uuid).child(
         el("Properties")
             .child(name)
             .child(synonym)
@@ -345,6 +358,92 @@ fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
                 super::export::xml_text(expression),
             )),
     ))
+}
+
+fn reconstruct_staged_function(
+    descriptor: &Element,
+    context: &DescriptorContext,
+) -> Result<(String, Brace)> {
+    use schema::function as layout;
+    let id = uuid(
+        descriptor
+            .attr("uuid")
+            .context("external-source Function identity is absent")?,
+    )?;
+    let properties = descriptor
+        .child("Properties")
+        .context("external-source Function lacks Properties")?;
+    let body = super::attribute::attribute_body(&id, properties, context)?;
+    let returns = super::parse_bool(properties.child_text("ReturnValue").unwrap_or_default())?;
+    let expression = super::native_text(
+        properties
+            .child_text("ExpressionInDataSource")
+            .unwrap_or_default(),
+    );
+    let flags = Brace::List(
+        layout::EXPRESSION_FLAGS
+            .into_iter()
+            .map(Brace::num)
+            .collect(),
+    );
+    let expression = brace_list![
+        Brace::num(layout::EXPRESSION_CODE),
+        Brace::str(&expression),
+        Brace::str(expression),
+        flags,
+    ];
+    let function = brace_list![
+        brace_list![
+            Brace::num(layout::WRAPPER_CODE),
+            body,
+            Brace::flag(returns),
+            expression,
+        ],
+        Brace::num(layout::ITEM_TRAILER),
+    ];
+    Ok((id, function))
+}
+
+/// Reconstruct the complete retained root, including inline functions.
+/// Publication separately binds its named child rows and generated types.
+/// This validator neither imports source XML nor evaluates expressions.
+#[doc(hidden)]
+pub fn verify_staged_root(
+    stored: &Brace,
+    names: &NameIndex,
+    context: &DescriptorContext,
+) -> Result<()> {
+    let mut record = Record::from_brace(stored)?;
+    let mut identities = BTreeSet::new();
+    for id in std::iter::once(&record.head.uuid)
+        .chain(
+            record
+                .generated
+                .iter()
+                .flat_map(|(type_id, value_id)| [type_id, value_id]),
+        )
+        .chain(&record.cubes)
+        .chain(&record.tables)
+    {
+        ensure!(
+            identities.insert(uuid(id)?),
+            "aliased external-source root identity"
+        );
+    }
+    for item in &mut record.functions {
+        let (id, reconstructed) =
+            reconstruct_staged_function(&function_element(item, names)?, context)?;
+        ensure!(
+            identities.insert(id),
+            "aliased external-source Function identity"
+        );
+        *item = reconstructed;
+    }
+    ensure!(
+        record.to_brace() == *stored,
+        "stored external-source root differs from the complete staged projection"
+    );
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -419,4 +518,76 @@ pub fn export_source(text: &str, expected_uuid: &str, version: &str) -> Result<(
     let result = write_document(&record.element(&NameIndex::default())?, version);
     validate_source(result.as_bytes(), version)?;
     Ok((record.head.name, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the independently retained compact PostgreSQL EDS root descriptor"]
+    fn captured_nested_root_reconstructs_all_child_collections() -> Result<()> {
+        let path = std::env::var_os("IBCMD_TEST_EDS_ROOT_CAPTURE")
+            .ok_or_else(|| anyhow!("missing compact root fixture path"))?;
+        let original = ibcmd_restructure::brace::parse_row_strict(&std::fs::read(path)?)?;
+        let parsed = Record::from_brace(&original)?;
+        assert_eq!(parsed.cubes.len(), 1);
+        assert_eq!(parsed.tables.len(), 1);
+        assert_eq!(parsed.functions.len(), 1);
+        assert!(
+            parsed.to_brace() == original,
+            "complete retained external-source root reconstruction differs"
+        );
+        use super::super::root::ConfigurationShape;
+        for (dialect, shape, fixture_folder) in [
+            ("2.20", ConfigurationShape::V68, "empty-xml-8.3.27"),
+            ("2.21", ConfigurationShape::V76, "empty-xml-8.5.1"),
+        ] {
+            let root = std::path::Path::new("compact-staged-root");
+            let configuration = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/file-infobase")
+                .join(fixture_folder)
+                .join("Configuration.xml");
+            let context = DescriptorContext::with_closed_files(
+                root,
+                dialect,
+                &[(
+                    root.join("Configuration.xml"),
+                    std::sync::Arc::new(std::fs::read(configuration)?),
+                )],
+                shape,
+            )?;
+            let names = NameIndex::default();
+            verify_staged_root(&original, &names, &context)?;
+
+            let mut changed = original.clone();
+            let Brace::List(outer) = &mut changed else {
+                unreachable!()
+            };
+            let root_collection = outer
+                .iter_mut()
+                .find_map(|node| match node {
+                    Brace::List(fields)
+                        if fields.first().and_then(Brace::as_atom)
+                            == Some(child_schema::ROOT_FORMULAS_COLLECTION) =>
+                    {
+                        Some(fields)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let Brace::List(item) = &mut root_collection[2] else {
+                unreachable!()
+            };
+            let Brace::List(function) = &mut item[0] else {
+                unreachable!()
+            };
+            let Brace::List(tail) = &mut function[3] else {
+                unreachable!()
+            };
+            tail[2] = Brace::str("changed presentation");
+            assert!(verify_staged_root(&changed, &names, &context).is_err());
+        }
+        Ok(())
+    }
 }

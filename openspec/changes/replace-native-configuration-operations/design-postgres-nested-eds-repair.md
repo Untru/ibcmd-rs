@@ -2,8 +2,8 @@
 
 The independent compact first-publication captures for 8.3.27.2214 and
 8.5.1.1529 contain a Catalog, Document and one external-source graph with a
-table, cube, dimension table and inline function. The status-100 captures have the original
-core catalog and no NG relations. The status-200 captures have exactly the
+table, cube, dimension table and inline function. The status-100 captures
+have the original core catalog and no NG relations. The status-200 captures have exactly the
 three declared empty physical pending relations. Their current DBNames has
 the measured reserved virtual-table prefix of the complete prospective book.
 The core contains 52 entries. The late current book adds virtual EDBT entries
@@ -72,3 +72,21 @@ existing failure boundaries for other object families and publication phases.
 - Refuse changed name-book prefix, missing SI, corrupt owner/vector and
   changed or populated pending relations before reaching destructive DDL.
   Include both profiles and verify prior preimage and subsequent idempotence.
+
+## Verified prerequisites
+
+The reserved-name projection has been tried against both restored status-200
+captures with their complete held catalogs and rows. Each now reaches the
+prospective Files vector check and refuses with an unchanged complete logical
+dump. The case with a changed prefix and the case with a nonvirtual entry
+repeated in both books refuse in the scoped regression.
+
+Both original dumps hold the same 907-byte root descriptor, SHA-256
+`35dc596c335e980b93f4509f9892fd976f0cb8f120aa402e53e51ada7368fddd`.
+The opt-in regression extracts the already-captured logical descriptor
+offline. It first reproduced the absent nested inverse on the base. The
+private validator preserves the exact root AST in both dialects and refuses
+an altered inline-function presentation even when the rendered function
+expression is unchanged. The actual captured representations are kept
+outside source control. This prerequisite still needs complete bound child
+descriptor validation and the derived graph before enabling publication.

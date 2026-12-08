@@ -52,6 +52,15 @@ pub const EMPTY_COLLECTIONS: [&str; 3] = [
     "e3403acd-1c95-421b-87e4-4dfa29d38b52",
 ];
 
+/// Measured inline external-source Function record.
+pub mod function {
+    pub const KIND: &str = "Function";
+    pub const WRAPPER_CODE: i64 = 0;
+    pub const EXPRESSION_CODE: i64 = 0;
+    pub const EXPRESSION_FLAGS: [i64; 3] = [0, 0, 0];
+    pub const ITEM_TRAILER: i64 = 0;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedCategory {
     pub category: &'static str,
