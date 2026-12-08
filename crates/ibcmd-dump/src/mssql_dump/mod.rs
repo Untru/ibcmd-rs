@@ -14637,53 +14637,11 @@ fn is_http_service_url_template_text(value: &str) -> bool {
 }
 
 fn http_service_method_from_code(value: &str) -> Option<&'static str> {
-    // The platform's closed HTTPMethod enum, in its own ordinal order: the
-    // matrix stores every member and native 8.3.27.2214 writes it back.
-    match value {
-        "0" => Some("CONNECT"),
-        "1" => Some("COPY"),
-        "2" => Some("DELETE"),
-        "3" => Some("GET"),
-        "4" => Some("HEAD"),
-        "5" => Some("LOCK"),
-        "6" => Some("MERGE"),
-        "7" => Some("MKCOL"),
-        "8" => Some("MOVE"),
-        "9" => Some("OPTIONS"),
-        "10" => Some("PATCH"),
-        "11" => Some("POST"),
-        "12" => Some("PROPFIND"),
-        "13" => Some("PROPPATCH"),
-        "14" => Some("PUT"),
-        "15" => Some("TRACE"),
-        "16" => Some("UNLOCK"),
-        "1000" => Some("Any"),
-        _ => None,
-    }
+    ibcmd_format_schema::commands::http_service_method_from_code(value)
 }
 
 fn canonical_http_service_method_name(value: &str) -> Option<&'static str> {
-    match value {
-        "Any" => Some("Any"),
-        "CONNECT" => Some("CONNECT"),
-        "COPY" => Some("COPY"),
-        "DELETE" => Some("DELETE"),
-        "GET" => Some("GET"),
-        "HEAD" => Some("HEAD"),
-        "LOCK" => Some("LOCK"),
-        "MERGE" => Some("MERGE"),
-        "MKCOL" => Some("MKCOL"),
-        "MOVE" => Some("MOVE"),
-        "OPTIONS" => Some("OPTIONS"),
-        "PATCH" => Some("PATCH"),
-        "POST" => Some("POST"),
-        "PROPFIND" => Some("PROPFIND"),
-        "PROPPATCH" => Some("PROPPATCH"),
-        "PUT" => Some("PUT"),
-        "TRACE" => Some("TRACE"),
-        "UNLOCK" => Some("UNLOCK"),
-        _ => None,
-    }
+    ibcmd_format_schema::commands::canonical_http_service_method_name(value)
 }
 
 /// Exact pattern field of the typed-value wrapper that owns this header.

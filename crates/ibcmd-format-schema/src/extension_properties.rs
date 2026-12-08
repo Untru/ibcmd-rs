@@ -1,0 +1,513 @@
+//! Single bidirectional schema table for adopted-object property UUIDs in 1C
+//! configuration extensions (`Meaning` <-> property GUID).
+//!
+//! Replaces the previously duplicated `meaning()` match and `guid_for::IDS`
+//! table in `ibcmd-dump/src/mssql_dump/extension/properties.rs`.
+
+/// What an id in an adopted header stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Meaning {
+    /// An ordinary property printed in `<Properties>`.
+    Property(&'static str),
+    /// A value that also carries an `Extended` state when overridden.
+    PropertyWithState(&'static str),
+    /// A module, form, rights, or command-interface block printed under `<InternalInfo>`.
+    Block(&'static str),
+    /// A property the extension can add values to (`MultiState` or ordinary).
+    Multi(&'static str),
+    /// `ExtendedConfigurationObject`.
+    ExtendedObject,
+    /// An overridden block the platform lists in the header with no XML form.
+    Hidden(&'static str),
+    /// One member of a property group that always appears whole.
+    Group(&'static str),
+}
+
+pub const TYPE_PROPERTY: &str = "b1053250-abe6-11d4-9434-004095e12fc7";
+pub const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
+pub const EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+
+pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
+pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
+pub const CONSTANT_DEFAULT_FORM_PROPERTY: &str = "3e8c558e-64b4-405d-8ad3-7faf63b866ba";
+pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM_PROPERTY: &str =
+    "b69601f5-4cf6-11d4-9415-008048da11f9";
+
+pub fn is_type_property(guid: &str) -> bool {
+    guid.eq_ignore_ascii_case(TYPE_PROPERTY)
+}
+
+struct PropertyRule {
+    elements: &'static [&'static str],
+    guid: &'static str,
+    meaning: Meaning,
+}
+
+const fn rule(
+    elements: &'static [&'static str],
+    guid: &'static str,
+    meaning: Meaning,
+) -> PropertyRule {
+    PropertyRule {
+        elements,
+        guid,
+        meaning,
+    }
+}
+
+const ELEMENT_RULES: &[PropertyRule] = {
+    use Meaning::{Block, Group, Multi, Property, PropertyWithState};
+    &[
+        rule(
+            &["Configuration"],
+            EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY,
+            Property("DefaultSearchForm"),
+        ),
+        rule(
+            &["Configuration"],
+            EXTENSION_DEFAULT_STYLE_PROPERTY,
+            Property("DefaultStyle"),
+        ),
+        rule(
+            &["AccumulationRegister"],
+            "bd533460-4001-11d6-a3c7-0050bae0a776",
+            Property("RegisterType"),
+        ),
+        rule(
+            &["Catalog"],
+            "37f2fa9d-b276-11d4-9435-004095e12fc7",
+            Property("CodeLength"),
+        ),
+        rule(
+            &["Catalog"],
+            "37f2fa9e-b276-11d4-9435-004095e12fc7",
+            Property("CodeType"),
+        ),
+        rule(
+            &["Catalog"],
+            "37f2fa9f-b276-11d4-9435-004095e12fc7",
+            Property("DescriptionLength"),
+        ),
+        rule(
+            &["Catalog"],
+            "bf9cc511-eb2a-48b6-a666-7afb78b83f36",
+            Property("CodeAllowedLength"),
+        ),
+        rule(
+            &["Catalog"],
+            "b69601f0-4cf6-11d4-9415-008048da11f9",
+            Property("Owners"),
+        ),
+        rule(
+            &["Catalog"],
+            "b0ec341d-eede-4bb4-b303-ed50020b4c7f",
+            Property("Hierarchical"),
+        ),
+        rule(
+            &["Catalog"],
+            "a865d4e5-8584-4894-8e49-4b4206f98f5a",
+            Property("HierarchyType"),
+        ),
+        rule(
+            &["Catalog"],
+            "f440939a-f130-413b-9c9a-2b18c4af69c6",
+            Block("Predefined"),
+        ),
+        rule(
+            &["ExchangePlan"],
+            "ee705b5d-dd16-46e4-b613-3a7edba5ba84",
+            Block("Content"),
+        ),
+        rule(
+            &["ExchangePlan"],
+            "10a89e58-99bd-4f95-9a1f-5cf708839f4e",
+            Property("CodeLength"),
+        ),
+        rule(
+            &["ExchangePlan"],
+            "0312e6ae-6614-4843-8724-a1becd1110d1",
+            Property("DescriptionLength"),
+        ),
+        rule(
+            &[
+                "Catalog",
+                "Document",
+                "Report",
+                "DataProcessor",
+                "ExchangePlan",
+            ],
+            "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
+            Block("ObjectModule"),
+        ),
+        rule(
+            &[
+                "Catalog",
+                "Document",
+                "Report",
+                "DataProcessor",
+                "Enum",
+                "Constant",
+                "InformationRegister",
+                "AccumulationRegister",
+                "ExchangePlan",
+            ],
+            "d1b64a2c-8078-4982-8190-8f81aefda192",
+            Block("ManagerModule"),
+        ),
+        rule(
+            &["Command", "CommonCommand"],
+            "078a6af8-d22c-4248-9c33-7e90075a3d2c",
+            Block("CommandModule"),
+        ),
+        rule(
+            &["Catalog", "Document", "ExchangePlan"],
+            "b69601f3-4cf6-11d4-9415-008048da11f9",
+            PropertyWithState("DefaultObjectForm"),
+        ),
+        rule(
+            &["Catalog", "Document", "InformationRegister", "ExchangePlan"],
+            INFORMATION_REGISTER_DEFAULT_LIST_FORM_PROPERTY,
+            PropertyWithState("DefaultListForm"),
+        ),
+        rule(
+            &["Catalog", "Document"],
+            "b69601f6-4cf6-11d4-9415-008048da11f9",
+            PropertyWithState("DefaultChoiceForm"),
+        ),
+        rule(
+            &["InformationRegister"],
+            "353c5ce0-0b3c-11d6-a3c7-0050bae0a776",
+            PropertyWithState("DefaultRecordForm"),
+        ),
+        rule(
+            &["Constant"],
+            CONSTANT_DEFAULT_FORM_PROPERTY,
+            PropertyWithState("DefaultForm"),
+        ),
+        rule(
+            &["Constant"],
+            "3e58c91f-9aaa-4f42-8999-4baf33907b75",
+            Block("ValueManagerModule"),
+        ),
+        rule(
+            &["FunctionalOption"],
+            "98eafc16-765b-49e5-95c7-1f2a20625a01",
+            Property("Location"),
+        ),
+        rule(
+            &["FunctionalOption"],
+            "93a0e223-71ec-4c9d-8020-a62842ce0560",
+            PropertyWithState("Content"),
+        ),
+        rule(
+            &["CommandGroup"],
+            "a6284a90-aa5c-4d44-80e6-b7d30b01ae78",
+            Property("Category"),
+        ),
+        rule(
+            &["Document"],
+            "60643a07-120a-4a63-9dba-67369c0f0145",
+            Property("NumberType"),
+        ),
+        rule(
+            &["Document"],
+            "490eb6bd-24c4-4943-82aa-d0c4b666861b",
+            Property("NumberLength"),
+        ),
+        rule(
+            &["Document"],
+            "c6c9689d-2978-42e8-863f-0280c6a85b56",
+            Property("NumberAllowedLength"),
+        ),
+        rule(
+            &["Form", "CommonForm"],
+            "32e087ab-1491-49b6-aba7-43571b41ac2b",
+            Block("Form"),
+        ),
+        rule(
+            &["Form", "CommonForm"],
+            "e3331ed0-3854-478d-b6b5-4f14acdd6edb",
+            Property("FormType"),
+        ),
+        rule(
+            &["EventSubscription"],
+            "41721fe8-6dcb-4585-9ec2-5577d430cf6b",
+            Property("Source"),
+        ),
+        rule(
+            &["FilterCriterion"],
+            "e1e8ea40-0906-11d6-a3c7-0050bae0a776",
+            Property("Content"),
+        ),
+        rule(
+            &["StyleItem"],
+            "36e0f718-e0ba-4369-af8b-aff9a4ad7a35",
+            Property("Value"),
+        ),
+        rule(
+            &["CommonModule"],
+            "07ddee68-6fc0-4b88-9616-7792446d12b8",
+            Property("ReturnValuesReuse"),
+        ),
+        rule(
+            &["CommonCommand", "Command"],
+            "482411f7-457f-4889-a7c9-9adbfb1c7bd4",
+            Property("Group"),
+        ),
+        rule(
+            &["Command", "CommonCommand"],
+            "7d14f63a-87e8-4188-a28b-02da93f6bcbd",
+            Multi("CommandParameterType"),
+        ),
+        rule(
+            &["CommonForm"],
+            "c9ba86bf-a1e7-440f-9450-adb61f886f88",
+            Property("ExtendedPresentation"),
+        ),
+        rule(
+            &["CommonForm"],
+            "719346a1-02d5-4311-a141-4d22470a7ac3",
+            Property("Explanation"),
+        ),
+        rule(
+            &["CommonModule"],
+            "d5963243-262e-4398-b4d7-fb16d06484f6",
+            Block("Module"),
+        ),
+        rule(
+            &["CommonModule"],
+            "7dbb2bc7-6bae-4b81-91cb-681317272a0b",
+            Property("Global"),
+        ),
+        rule(
+            &["CommonModule"],
+            "74ce8a02-abd2-46a6-8544-8cfbb4e8c6e0",
+            Property("ClientManagedApplication"),
+        ),
+        rule(
+            &["CommonModule"],
+            "6275a02e-96f0-4347-975a-2d661e6a0675",
+            Property("Server"),
+        ),
+        rule(
+            &["CommonModule"],
+            "d12660a6-7298-4ae2-a332-b95a6459a280",
+            Property("ExternalConnection"),
+        ),
+        rule(
+            &["CommonModule"],
+            "436af77a-e846-4084-818b-740a3378518e",
+            Property("ClientOrdinaryApplication"),
+        ),
+        rule(
+            &["CommonModule"],
+            "c474bab9-d13a-4fbd-bfb0-9214d6dc2fde",
+            Property("ServerCall"),
+        ),
+        rule(
+            &["InformationRegister", "AccumulationRegister"],
+            "9f36fd70-4bf4-47f6-b235-935f73aab43f",
+            Block("RecordSetModule"),
+        ),
+        rule(
+            &["InformationRegister"],
+            "09c412e0-0f30-11d6-a3c7-0050bae0a776",
+            Property("WriteMode"),
+        ),
+        rule(
+            &["InformationRegister"],
+            "13134205-f60b-11d5-a3c7-0050bae0a776",
+            Property("InformationRegisterPeriodicity"),
+        ),
+        rule(
+            &["Language"],
+            "4b2a2bcf-a845-41ba-a03d-05b09a2c6c11",
+            Property("LanguageCode"),
+        ),
+        rule(
+            &["Role"],
+            "3245b9fe-57f9-43dc-9c11-030f0617ce16",
+            Block("Rights"),
+        ),
+        rule(
+            &["StyleItem"],
+            "1ab4ba03-e4e6-4bf0-93e9-fcc28cc67567",
+            Property("Type"),
+        ),
+        rule(
+            &["Subsystem"],
+            "c6690627-40cf-4741-8719-4e7feb832b84",
+            Property("Content"),
+        ),
+        rule(
+            &["Subsystem", "Configuration"],
+            "7f676314-716a-4d54-8335-a71a3857b21c",
+            Block("CommandInterface"),
+        ),
+        rule(
+            &["Configuration"],
+            "9dfcabbf-6a7a-48aa-8721-df5e78b367c6",
+            Block("MainSectionCommandInterface"),
+        ),
+        rule(
+            &["Configuration"],
+            "15e3462b-bc9b-40cd-9d9f-dc0922f84560",
+            Property("DefaultLanguage"),
+        ),
+        rule(
+            &["Configuration"],
+            "6a447e3f-d9d7-4c97-a239-87e3fe6d8055",
+            Property("DefaultRoles"),
+        ),
+        rule(
+            &["Configuration"],
+            "d22e852a-cf8a-4f77-8ccb-3548e7792bea",
+            Block("ManagedApplicationModule"),
+        ),
+        rule(
+            &["Configuration"],
+            "9b7bbbae-9771-46f2-9e4d-2489e0ffc702",
+            Block("SessionModule"),
+        ),
+        rule(
+            &["Configuration"],
+            "a4a9c1e2-1e54-4c7f-af06-4ca341198fac",
+            Block("ExternalConnectionModule"),
+        ),
+        rule(
+            &["Configuration"],
+            "a78d9ce3-4e0c-48d5-9863-ae7342eedf94",
+            Block("OrdinaryApplicationModule"),
+        ),
+        rule(
+            &["Configuration"],
+            "3a5cca5c-0675-43df-80ca-2cf5163335f2",
+            Property("ModalityUseMode"),
+        ),
+        rule(
+            &["Configuration"],
+            "161bc4c0-4cc0-4382-a045-f58f25e24783",
+            Property("CompatibilityMode"),
+        ),
+        rule(
+            &["Configuration"],
+            "d98a8e01-7219-41ce-9f23-dada0860b9bf",
+            Group("RootExtAssets"),
+        ),
+        rule(
+            &["Configuration"],
+            "740eb5f6-e214-4e30-aefa-f15bab91c688",
+            Group("RootExtAssets"),
+        ),
+        rule(
+            &["Configuration"],
+            "3035a9db-d6b2-450e-8b22-4430577f8dab",
+            Group("RootExtAssets"),
+        ),
+        rule(
+            &["Configuration"],
+            "c6c6cdec-9de1-431f-b17a-e442eebf86c1",
+            Property("DefaultRunMode"),
+        ),
+        rule(
+            &["Configuration"],
+            "da648ef9-2f12-418f-8e2f-8956bc10a66f",
+            Property("UsePurposes"),
+        ),
+        rule(
+            &["Configuration"],
+            "cbd1f1ed-72d3-4da3-bd02-c643d9595b7d",
+            Property("InterfaceCompatibilityMode"),
+        ),
+    ]
+};
+
+/// The meaning of property `guid` on an element called `element`, if known.
+pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
+    match guid {
+        EXTENDED_OBJECT_PROPERTY => return Some(Meaning::ExtendedObject),
+        TYPE_PROPERTY => return Some(Meaning::Multi("Type")),
+        SYNONYM_PROPERTY if element == "CommonModule" => {
+            return Some(Meaning::PropertyWithState("Synonym"));
+        }
+        SYNONYM_PROPERTY => return Some(Meaning::Property("Synonym")),
+        _ => {}
+    }
+    ELEMENT_RULES
+        .iter()
+        .find(|entry| entry.guid == guid && entry.elements.contains(&element))
+        .map(|entry| entry.meaning)
+}
+
+/// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
+pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
+    if name == "ExtendedConfigurationObject" {
+        return Some(EXTENDED_OBJECT_PROPERTY);
+    }
+    if name == "Synonym" {
+        return Some(SYNONYM_PROPERTY);
+    }
+    // Check element-specific rules first (e.g. StyleItem "Type" has its own GUID
+    // `1ab4ba03-...`, whereas generic "Type" is `TYPE_PROPERTY`).
+    if let Some(found) = ELEMENT_RULES.iter().find(|entry| {
+        entry.elements.contains(&element)
+            && matches!(
+                entry.meaning,
+                Meaning::Property(v)
+                    | Meaning::PropertyWithState(v)
+                    | Meaning::Block(v)
+                    | Meaning::Multi(v)
+                if v == name
+            )
+    }) {
+        return Some(found.guid);
+    }
+    if name == "Type" {
+        return Some(TYPE_PROPERTY);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_non_group_rule_round_trips_bidirectionally() {
+        for entry in ELEMENT_RULES {
+            for &element in entry.elements {
+                assert_eq!(meaning(element, entry.guid), Some(entry.meaning));
+                match entry.meaning {
+                    Meaning::Property(name)
+                    | Meaning::PropertyWithState(name)
+                    | Meaning::Block(name)
+                    | Meaning::Multi(name) => {
+                        assert_eq!(
+                            guid_for(element, name),
+                            Some(entry.guid),
+                            "{element}.{name}"
+                        );
+                    }
+                    Meaning::ExtendedObject => {
+                        assert_eq!(
+                            guid_for(element, "ExtendedConfigurationObject"),
+                            Some(entry.guid)
+                        );
+                    }
+                    Meaning::Group(_) | Meaning::Hidden(_) => {}
+                }
+            }
+        }
+        // StyleItem.Type must resolve to its dedicated GUID rather than generic TYPE_PROPERTY.
+        assert_eq!(
+            guid_for("StyleItem", "Type"),
+            Some("1ab4ba03-e4e6-4bf0-93e9-fcc28cc67567")
+        );
+        assert_eq!(guid_for("Attribute", "Type"), Some(TYPE_PROPERTY));
+        assert_eq!(guid_for("Catalog", "Synonym"), Some(SYNONYM_PROPERTY));
+        assert_eq!(
+            guid_for("Catalog", "ExtendedConfigurationObject"),
+            Some(EXTENDED_OBJECT_PROPERTY)
+        );
+    }
+}

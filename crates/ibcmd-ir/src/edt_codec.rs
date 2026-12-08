@@ -15,8 +15,15 @@ use crate::ir::{
 };
 use crate::xml_codec::{XmlNode, escape_xml, parse_xml_root};
 
-/// Encodes [`IrObject`] into canonical EDT `.mdo` XML using `ResolvedSchema`.
+/// Encodes [`IrObject`] into canonical EDT `.mdo` XML using `ResolvedSchema`
+/// (LF line endings).
 pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
+    encode_edt_mdo_with_eol(object, profile, "\n")
+}
+
+/// Encodes [`IrObject`] into canonical EDT `.mdo` XML with explicit line
+/// endings (`"\n"` or `"\r\n"`).
+pub fn encode_edt_mdo_with_eol(object: &IrObject, profile: ProfileId, eol: &str) -> Result<String> {
     check_profile_representability(object, profile)?;
     validate_profile_compatibility(object, profile)?;
     let schema = ResolvedSchema::resolve(object.kind, profile);
@@ -34,15 +41,15 @@ pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
     });
 
     let mut out = String::with_capacity(1024);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{eol}"));
     if needs_picture_ns {
         out.push_str(&format!(
-            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">\n",
+            "<{root_tag} xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
             object.uuid
         ));
     } else {
         out.push_str(&format!(
-            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">\n",
+            "<{root_tag} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{eol}",
             object.uuid
         ));
     }
@@ -60,35 +67,50 @@ pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
         match (value, edt.list_mode) {
             (IrValue::Bool(b), _) => {
                 out.push_str(&format!(
-                    "  <{}>{}</{}>\n",
+                    "  <{}>{}</{}>{eol}",
                     edt.tag,
                     if *b { "true" } else { "false" },
                     edt.tag
                 ));
             }
             (IrValue::Int(n), _) => {
-                out.push_str(&format!("  <{}>{n}</{}>\n", edt.tag, edt.tag));
+                out.push_str(&format!("  <{}>{n}</{}>{eol}", edt.tag, edt.tag));
             }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
                 if !s.is_empty() {
-                    out.push_str(&format!("  <{}>{}</{}>\n", edt.tag, escape_xml(s), edt.tag));
+                    out.push_str(&format!(
+                        "  <{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(s),
+                        edt.tag
+                    ));
                 }
             }
             (IrValue::Enum(Some(s)), _) => {
-                out.push_str(&format!("  <{}>{}</{}>\n", edt.tag, escape_xml(s), edt.tag));
+                out.push_str(&format!(
+                    "  <{}>{}</{}>{eol}",
+                    edt.tag,
+                    escape_xml(s),
+                    edt.tag
+                ));
             }
             (IrValue::Enum(None), _) => {}
             (IrValue::Localized(pairs), _) => {
                 for (lang, text) in pairs {
-                    out.push_str(&format!("  <{}>\n", edt.tag));
-                    out.push_str(&format!("    <key>{}</key>\n", escape_xml(lang)));
-                    out.push_str(&format!("    <value>{}</value>\n", escape_xml(text)));
-                    out.push_str(&format!("  </{}>\n", edt.tag));
+                    out.push_str(&format!("  <{}>{eol}", edt.tag));
+                    out.push_str(&format!("    <key>{}</key>{eol}", escape_xml(lang)));
+                    out.push_str(&format!("    <value>{}</value>{eol}", escape_xml(text)));
+                    out.push_str(&format!("  </{}>{eol}", edt.tag));
                 }
             }
             (IrValue::RefList(refs), EdtListMode::RepeatedSibling) => {
                 for r in refs {
-                    out.push_str(&format!("  <{}>{}</{}>\n", edt.tag, escape_xml(r), edt.tag));
+                    out.push_str(&format!(
+                        "  <{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(r),
+                        edt.tag
+                    ));
                 }
             }
             (IrValue::RefList(_), EdtListMode::None) => {
@@ -110,7 +132,7 @@ pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
                         );
                     }
                     out.push_str(&format!(
-                        "  <{} xsi:type=\"core:PictureRef\">\n    <picture>{}</picture>\n  </{}>\n",
+                        "  <{} xsi:type=\"core:PictureRef\">{eol}    <picture>{}</picture>{eol}  </{}>{eol}",
                         edt.tag,
                         escape_xml(reference),
                         edt.tag
@@ -123,14 +145,139 @@ pub fn encode_edt_mdo(object: &IrObject, profile: ProfileId) -> Result<String> {
     if let Some(child_tag) = schema.child_edt_tag {
         for child in &object.child_names {
             out.push_str(&format!(
-                "  <{child_tag}>{}</{child_tag}>\n",
+                "  <{child_tag}>{}</{child_tag}>{eol}",
                 escape_xml(child)
             ));
         }
     }
 
-    out.push_str(&format!("</{root_tag}>\n"));
+    out.push_str(&format!("</{root_tag}>{eol}"));
     Ok(out)
+}
+
+/// Encodes an inline EDT child entity (such as `<languages uuid="...">` inside
+/// `Configuration.mdo`) with a custom element tag and indentation prefix (LF).
+pub fn encode_edt_inline_entity(
+    object: &IrObject,
+    profile: ProfileId,
+    element_tag: &str,
+    indent: &str,
+) -> Result<String> {
+    encode_edt_inline_entity_with_eol(object, profile, element_tag, indent, "\n")
+}
+
+/// Encodes an inline EDT child entity with explicit line endings.
+pub fn encode_edt_inline_entity_with_eol(
+    object: &IrObject,
+    profile: ProfileId,
+    element_tag: &str,
+    indent: &str,
+    eol: &str,
+) -> Result<String> {
+    check_profile_representability(object, profile)?;
+    validate_profile_compatibility(object, profile)?;
+    let schema = ResolvedSchema::resolve(object.kind, profile);
+    let mut out = String::with_capacity(256);
+    out.push_str(&format!(
+        "{indent}<{element_tag} uuid=\"{}\">{eol}",
+        object.uuid
+    ));
+    let field_indent = format!("{indent}  ");
+    let nested_indent = format!("{indent}    ");
+    for spec in schema.edt_fields_in_order() {
+        let Some(edt) = spec.edt else {
+            continue;
+        };
+        let Some(value) = object.get(spec.id) else {
+            continue;
+        };
+        if edt.implicit_default.is_some() && value.matches_default(edt.implicit_default) {
+            continue;
+        }
+        match (value, edt.list_mode) {
+            (IrValue::Bool(b), _) => {
+                out.push_str(&format!(
+                    "{field_indent}<{}>{}</{}>{eol}",
+                    edt.tag,
+                    if *b { "true" } else { "false" },
+                    edt.tag
+                ));
+            }
+            (IrValue::Int(n), _) => {
+                out.push_str(&format!(
+                    "{field_indent}<{}>{n}</{}>{eol}",
+                    edt.tag, edt.tag
+                ));
+            }
+            (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
+                if !s.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(s),
+                        edt.tag
+                    ));
+                }
+            }
+            (IrValue::Enum(Some(s)), _) => {
+                out.push_str(&format!(
+                    "{field_indent}<{}>{}</{}>{eol}",
+                    edt.tag,
+                    escape_xml(s),
+                    edt.tag
+                ));
+            }
+            (IrValue::Enum(None), _) => {}
+            (IrValue::Localized(pairs), _) => {
+                for (lang, text) in pairs {
+                    out.push_str(&format!("{field_indent}<{}>{eol}", edt.tag));
+                    out.push_str(&format!(
+                        "{nested_indent}<key>{}</key>{eol}",
+                        escape_xml(lang)
+                    ));
+                    out.push_str(&format!(
+                        "{nested_indent}<value>{}</value>{eol}",
+                        escape_xml(text)
+                    ));
+                    out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
+                }
+            }
+            (IrValue::RefList(refs), EdtListMode::RepeatedSibling) => {
+                for r in refs {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(r),
+                        edt.tag
+                    ));
+                }
+            }
+            (IrValue::RefList(_), EdtListMode::None) => {
+                bail!(
+                    "field {} is RefList without RepeatedSibling mode",
+                    spec.id.0
+                );
+            }
+            (IrValue::Picture(_), _) => {
+                bail!(
+                    "inline EDT entity `{element_tag}` does not support picture field `{}`",
+                    spec.id.0
+                );
+            }
+        }
+    }
+    out.push_str(&format!("{indent}</{element_tag}>{eol}"));
+    Ok(out)
+}
+
+/// Decodes a standalone XML fragment for an inline EDT entity (such as
+/// `<languages uuid="...">...</languages>`) into [`IrObject`].
+pub fn decode_edt_inline_entity(
+    bytes: &[u8],
+    kind: ObjectKind,
+    profile: ProfileId,
+) -> Result<IrObject> {
+    decode_edt_mdo(bytes, kind, profile)
 }
 
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,

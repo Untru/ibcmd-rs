@@ -43,6 +43,18 @@ pub const F_COMPATIBILITY_MODE: FieldId = FieldId("CompatibilityMode");
 pub const F_CAPTION: FieldId = FieldId("Caption");
 pub const F_SHORT_CAPTION: FieldId = FieldId("ShortCaption");
 
+/// Extension-root borrowed property flags that EDT marks `Checked` under
+/// `Customization` / `AddOn` extensions (synthesized on Designer -> EDT because
+/// Designer descriptors omit them).
+pub const EXTENSION_WITNESSED_FLAGS: &[&str] = &[
+    "defaultRunMode",
+    "usePurposes",
+    "defaultLanguage",
+    "modalityUseMode",
+    "interfaceCompatibilityMode",
+    "compatibilityMode",
+];
+
 pub static DATA_LOCK_CONTROL_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",

@@ -14,13 +14,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod builtin_types;
 pub mod catalog;
+pub mod command_interface;
+pub mod commands;
 pub mod configuration;
+pub mod extension_properties;
 pub mod form;
 pub mod form_commands;
 pub mod form_events;
+pub mod form_v85_rules;
 pub mod form_xml_order;
+pub mod language;
+pub mod pictures;
 pub mod profiles;
+pub mod role_rights;
 pub mod subsystem;
 
 use std::collections::BTreeSet;
@@ -84,6 +92,7 @@ impl ProfileId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectKind {
     Configuration,
+    Language,
     Subsystem,
     Catalog,
     Form,
@@ -101,6 +110,7 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub const ALL: &'static [ObjectKind] = &[
         ObjectKind::Configuration,
+        ObjectKind::Language,
         ObjectKind::Subsystem,
         ObjectKind::Catalog,
         ObjectKind::Form,
@@ -119,6 +129,7 @@ impl ObjectKind {
     pub const fn xml_name(self) -> &'static str {
         match self {
             Self::Configuration => "Configuration",
+            Self::Language => "Language",
             Self::Subsystem => "Subsystem",
             Self::Catalog => "Catalog",
             Self::Form => "Form",
@@ -138,6 +149,7 @@ impl ObjectKind {
     pub const fn edt_mdo_root(self) -> Option<&'static str> {
         match self {
             Self::Configuration => Some("mdclass:Configuration"),
+            Self::Language => None,
             Self::Subsystem => Some("mdclass:Subsystem"),
             Self::Catalog => Some("mdclass:Catalog"),
             Self::Form
@@ -618,6 +630,7 @@ fn insert_at_anchor(
 fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [ProfileDelta]) {
     match kind {
         ObjectKind::Configuration => (&configuration::BASE, configuration::DELTAS),
+        ObjectKind::Language => (&language::BASE, language::DELTAS),
         ObjectKind::Subsystem => (&subsystem::BASE, subsystem::DELTAS),
         ObjectKind::Catalog => (&catalog::BASE, catalog::DELTAS),
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),

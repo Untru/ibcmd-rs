@@ -3220,15 +3220,7 @@ pub(super) fn extract_form_command_set_excluded_commands(
 }
 
 fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "1ba5803f-cfd6-4fd4-b31f-8f98015de04d" => Some("Preview"),
-        "174e58ce-82ad-4787-b956-9367937f7971" => Some("ChangeHistory"),
-        // These table command UUIDs are evidenced in root Form/CommandSet lists.
-        "8969c93a-23e5-4bef-941d-aaef315858d2"
-        | "daa306cd-a78a-4e74-a14c-739daba624cb"
-        | "d8e20c4d-3519-49aa-80e5-d6d66fee741a" => form_table_standard_command_suffix(uuid),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_root_table_excluded_command_name(uuid)
 }
 
 pub(super) fn extract_form_auto_time(fields: &[&str]) -> Option<&'static str> {
@@ -5306,65 +5298,7 @@ pub(super) fn parse_form_attribute_save_fields(
 /// configuration contains; reading only the first step used to drop the entry,
 /// which dropped the whole `<Save>` block with it.
 pub(super) fn form_value_type_property_name(uuid: &str, path: &[i64]) -> Option<&'static str> {
-    match (uuid, path) {
-        // v8:StandardPeriod
-        ("2fdc88ec-7c9b-43cd-8ba5-873f043bdd88", [0]) => Some("Variant"),
-        ("2fdc88ec-7c9b-43cd-8ba5-873f043bdd88", [1]) => Some("StartDate"),
-        ("2fdc88ec-7c9b-43cd-8ba5-873f043bdd88", [2]) => Some("EndDate"),
-        // v8:StandardBeginningDate. `1` is the type's own date, read off the
-        // platform: the seed `seeds/ada-probe` gives one form attribute per
-        // probed member name, and 8.3.27.2214 stores `SBD1.Variant` as
-        // `{1,{0}}` and `SBD2.Date` as `{1,{1}}`.
-        ("0387f3a2-7df5-4804-948b-4580a51e4a15", [0]) => Some("Variant"),
-        ("0387f3a2-7df5-4804-948b-4580a51e4a15", [1]) => Some("Date"),
-        // dcsset:SettingsComposer. Indexes 1 and 2 are named by the one
-        // composer attribute of UT 11.5.27.75 whose use-always list spells
-        // them, `CommonForms/ФормаВыбораДоступногоПоля`: it holds `{1}` and
-        // `{2}`, and the platform writes `FixedSettings` and `UserSettings`.
-        //
-        // That list carries both indexes at once and the platform sorts the
-        // block, so it could not tell the two apart; read in sorted order it
-        // put `FixedSettings` on `1`, and that is the wrong way round. A seed
-        // separates them: a data processor whose form holds one settings
-        // composer per probed name, each with a single-entry `<UseAlways>`,
-        // imported and saved by 8.3.27.2214 (`seeds/ada-composer2`), stores
-        // `B7.FixedSettings` as `{1,{2}}` and `B8.UserSettings` as `{1,{1}}`.
-        // The composer's own member table read the same numbering all along --
-        // `form_settings_composer_member` has `1` as `UserSettings` -- so the
-        // swap also removes a contradiction between the two tables. Both
-        // indexes occur only side by side in all eight stand corpora (7 blocks,
-        // never one without the other), which is why the sorted output never
-        // showed the error.
-        ("cab0d12b-3c88-4993-8edc-8c3827cadc7d", [0]) => Some("Settings"),
-        ("cab0d12b-3c88-4993-8edc-8c3827cadc7d", [0, 1]) => Some("Settings.Filter"),
-        ("cab0d12b-3c88-4993-8edc-8c3827cadc7d", [1]) => Some("UserSettings"),
-        ("cab0d12b-3c88-4993-8edc-8c3827cadc7d", [2]) => Some("FixedSettings"),
-        // v8:ValueListType. Solved from the platform's own answer over the 11
-        // value-list attributes of UT 11.5.27.75 whose use-always list is a
-        // pure index list: `{3}` alone yields `Picture`, `{-1,3}` yields
-        // `Picture`+`ValueType`, `{-1,1,3}` adds `Presentation` and
-        // `{-1,1,2,3}` adds `Check`, which fixes all four indexes with no
-        // freedom left. The four rows account for every native `Picture` (11),
-        // `Presentation` (8), `ValueType` (10) and `Check` (1) field in the
-        // configuration, so no other value type reaches these codes.
-        //
-        // The type-blind table this replaces had `-1` and `3` the other way
-        // round; the swap stayed invisible because a list that carries both
-        // writes the same sorted pair either way.
-        //
-        // `0` is the list's own value, the fifth member. It is not deducible
-        // from UT: no list there names it. The seed `seeds/ada-probe` names it
-        // alone -- 8.3.27.2214 stores `VL1.Value` as `{1,{0}}` -- and the same
-        // seed re-reads the four rows above off the platform one at a time,
-        // `{1,{-1}}`, `{1,{1}}`, `{1,{2}}`, `{1,{3}}`, which confirms the UT
-        // deduction member by member instead of as a sorted set.
-        ("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3", [-1]) => Some("ValueType"),
-        ("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3", [0]) => Some("Value"),
-        ("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3", [1]) => Some("Presentation"),
-        ("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3", [2]) => Some("Check"),
-        ("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3", [3]) => Some("Picture"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_value_type_property_name(uuid, path)
 }
 
 /// The standard property a use-always code names on an attribute typed as a
@@ -9757,7 +9691,8 @@ pub(super) fn parse_form_dynamic_list_key_fields(field: &str) -> Vec<String> {
 
 /// The platform value-list type the `KeyFields` property is stored under. It is
 /// the only type id the property carries across UT 11.5.27.75's 1 947 bags.
-const FORM_DYNAMIC_LIST_KEY_FIELDS_TYPE_ID: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+const FORM_DYNAMIC_LIST_KEY_FIELDS_TYPE_ID: &str =
+    ibcmd_format_schema::form_commands::DYNAMIC_LIST_KEY_FIELDS_ARRAY_UUID;
 
 /// The embedded spreadsheet projection, also used to reject a compiled
 /// record which cannot retain its complete admitted settings document.
@@ -17270,35 +17205,7 @@ fn sanitize_form_conditional_group_descendants(items: &mut [FormChildItem]) {
 }
 
 pub(super) fn is_form_field_direct_service_parent(tag: &str) -> bool {
-    if ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag) {
-        return true;
-    }
-    matches!(
-        tag,
-        "InputField"
-            | "LabelField"
-            | "LabelDecoration"
-            | "PictureField"
-            | "PictureDecoration"
-            | "CheckBoxField"
-            | "RadioButtonField"
-            | "TextDocumentField"
-            | "FormattedDocumentField"
-            | "CalendarField"
-            | "GraphicalSchemaField"
-            | "GeographicalSchemaField"
-            | "SpreadSheetDocumentField"
-            | "HTMLDocumentField"
-            | "PDFDocumentField"
-            | "PlannerField"
-            | "ProgressBarField"
-            | "TrackBarField"
-            | "ChartField"
-            | "GanttChartField"
-            | "SearchStringAddition"
-            | "ViewStatusAddition"
-            | "SearchControlAddition"
-    )
+    ibcmd_format_schema::form::is_form_field_direct_service_parent(tag)
 }
 
 #[allow(
@@ -18486,9 +18393,8 @@ fn parse_form_excluded_commands(tag: &str, fields: &[&str]) -> Vec<&'static str>
     let mut names = Vec::with_capacity(count);
     for id in &list[1..] {
         let id = id.trim();
-        let Some(name) = FORM_GRAPHICAL_SCHEME_COMMANDS
-            .iter()
-            .find_map(|(candidate, name)| candidate.eq_ignore_ascii_case(id).then_some(*name))
+        let Some(name) =
+            ibcmd_format_schema::form_commands::form_graphical_schema_standard_command_suffix(id)
         else {
             return Vec::new();
         };
@@ -18501,67 +18407,6 @@ fn parse_form_excluded_commands(tag: &str, fields: &[&str]) -> Vec<&'static str>
 /// Top-level slot of the excluded-command list in the wrapper-`37` field
 /// record.
 const FORM_EXCLUDED_COMMAND_SLOT: usize = 48;
-
-/// The graphical scheme's own command identifiers, each named by the seeds
-/// `parse_form_excluded_commands` records.
-const FORM_GRAPHICAL_SCHEME_COMMANDS: &[(&str, &str)] = &[
-    ("ea0bafc6-647c-46eb-bb8b-6417593546cc", "AlignBottom"),
-    ("1c7ec5be-53a6-43cc-8bc8-9a73ca72a44e", "AlignCenter"),
-    ("c4ac110c-99d4-4c75-882e-f2a5b9c199ad", "AlignLeft"),
-    ("e22c2307-5585-4491-a106-3fca57a987ac", "AlignMiddle"),
-    ("767690d6-cf3b-4f04-a28c-f91fb83a6a0a", "AlignRight"),
-    ("3ddfe26e-81bc-453f-bd88-5185aca5b2f0", "AlignTop"),
-    ("a5a41937-c459-438d-b2f5-81b561dc67c5", "BringToBack"),
-    ("bfd14d15-932b-4f08-8090-395e4816e174", "BringToFront"),
-    (
-        "23176829-e3f7-46dc-af32-6af1f6d67643",
-        "DistributeHorizontally",
-    ),
-    (
-        "56f9684a-d741-44c0-bf84-652b987507dd",
-        "DistributeVertically",
-    ),
-    ("356928f8-1b7d-4579-9813-d19699de6b76", "EqualHeight"),
-    ("89a42f51-7f8b-4efe-a257-94a623242a0a", "EqualSize"),
-    ("3667f2a8-3912-4b56-a3b5-d69a1b7eec5d", "EqualWidth"),
-    ("87ddfbaa-b8e9-4f2b-884a-88c203115854", "Group"),
-    ("df450081-a8c6-46bb-9370-0ee8e4687e2d", "InsertItemActivity"),
-    (
-        "c54de1e2-eadf-4ad7-ba5e-f165ed302c29",
-        "InsertItemCompletion",
-    ),
-    (
-        "d80a7ec0-3dc2-4777-9752-8fec196eb655",
-        "InsertItemCondition",
-    ),
-    (
-        "494c5e0a-f4f0-4184-9d10-2b57e780e428",
-        "InsertItemDecoration",
-    ),
-    (
-        "5eee88e8-c2c7-45b1-8303-049edb58170d",
-        "InsertItemDecorativeLine",
-    ),
-    ("d80be1de-253f-4a06-8c1a-b3920137e0ac", "InsertItemJoin"),
-    (
-        "c58155b0-29dc-4905-a0c0-1ed2d6f88c4c",
-        "InsertItemProcessing",
-    ),
-    ("e915596d-e318-452b-9ba9-95cf99432b2c", "InsertItemSplit"),
-    ("abaddb09-44e1-4d85-b473-cd3db79f5fa3", "InsertItemStart"),
-    (
-        "fdc8da8c-430b-4ea3-b0a3-f8a5d91a0a59",
-        "InsertItemSubBusinessProcess",
-    ),
-    ("8b35d4bf-46b1-4a46-9e89-e69ccd6cacdc", "InsertItemSwitch"),
-    ("01db2225-b62d-4112-a4b6-d39d627bf79f", "PageSetup"),
-    ("1d13f9a3-402a-46cb-9c68-1709356840f2", "Preview"),
-    ("e2d6f793-b786-4640-a91b-8d77f73860f1", "Print"),
-    ("7b53bef7-3811-4375-810a-672bf817ace4", "PrintImmediately"),
-    ("b4a65823-eb91-4b2c-9be6-a349566d9a63", "SendBackward"),
-    ("5f8efacc-cd77-4bc9-8ae8-74af39dc5535", "SendForward"),
-    ("f27f75fc-027d-4c8e-9f7d-337f985f0ee9", "Ungroup"),
-];
 
 /// The mirror of `parse_form_document_field_flag` for a flag whose unwritten
 /// default is `0`: only the `1` state reaches the XML.
@@ -22352,60 +22197,11 @@ fn map_form_table_excluded_commands(schema: FormTableSchema, uuids: &[&str]) -> 
     let mut commands = map_known_form_excluded_commands(uuids, |uuid| {
         form_table_excluded_command_name(schema, uuid)
     });
-    // The three standard commands a settings table excludes beside
-    // `UserSettingItemProperties`.  Evidence: UT 11.5.27.75,
-    // `DataProcessors/СверкаПродажЛьготныхТоваровОплаченныхЭСФСС/Forms/Форма`
-    // table `КомпоновщикНастроекОтчетНастройки`, whose excluded-command list is
-    // `{4,1f1e900a-…,329bb47c-…,a10f1c0b-…,e809ae75-…}` and which the platform
-    // writes as `AddChart`, `AddNestedSchema`, `UserSettingItemProperties` and
-    // `UserSettings`.  `1f1e900a` is already named on its own elsewhere; the
-    // other three occur nowhere else in the configuration -- neither in another
-    // excluded-command list nor as a button's `<CommandName>` -- so which of the
-    // three names belongs to which uuid is unobserved and the group is named as
-    // a group.
-    extend_joint_form_excluded_commands(
-        &mut commands,
-        uuids,
-        &[
-            "329bb47c-392f-4779-a1af-347d06bb624b",
-            "a10f1c0b-73ec-448f-b6d2-be0c86e95712",
-            "e809ae75-11b6-480d-bc87-caf93b28236d",
-        ],
-        &["AddChart", "AddNestedSchema", "UserSettings"],
-    );
-    // The six a settings table excludes beside those three, and only ever
-    // beside them. Evidence: ERP УХ 3.2.12.6,
-    // `Catalogs/АналитическиеПанели/Forms/ФормаНастройкиСКДОбласти`, whose one
-    // excluded-command list declares seventeen uuids and which the platform
-    // writes as seventeen names. Eight uuids this table names on its own, three
-    // are the group above, and the remaining six are these -- against exactly
-    // the six names left over: `AddTable`, `Group`, `LoadSettings`,
-    // `SaveSettings`, `StandardSettings` and `Ungroup`. Each of the six occurs
-    // in that one list and nowhere else in any of the eight corpora, neither in
-    // another excluded-command list nor as a button's `<CommandName>`, so which
-    // name belongs to which uuid is unobserved and the group is named as a
-    // group. The element list the platform writes is a sorted set, so the group
-    // reproduces it exactly without claiming the pairing.
-    extend_joint_form_excluded_commands(
-        &mut commands,
-        uuids,
-        &[
-            "23802256-7145-47c7-b379-8d60ca1b1262",
-            "33ff70c9-5df3-4907-9611-7649411f9180",
-            "358196aa-1061-458a-8fba-e9cd11081205",
-            "3bd8cc97-31ca-4fad-acf4-cc8f4d648a95",
-            "46647493-f1bf-4cd6-9110-6bfab80b62de",
-            "49a25ff2-06bc-4547-a119-a428f60bdfbf",
-        ],
-        &[
-            "AddTable",
-            "Group",
-            "LoadSettings",
-            "SaveSettings",
-            "StandardSettings",
-            "Ungroup",
-        ],
-    );
+    for &(group_uuids, group_names) in
+        ibcmd_format_schema::form_commands::FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS
+    {
+        extend_joint_form_excluded_commands(&mut commands, uuids, group_uuids, group_names);
+    }
     commands
 }
 
@@ -22977,27 +22773,15 @@ pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'st
     {
         return Some(tag);
     }
-    match wrapper {
-        "22" => match fields
-            .get(
-                5 + form_conditional_group_schema(wrapper, fields)
-                    .map(|_| 1)
-                    .unwrap_or_default(),
-            )
-            .map(|value| value.trim())?
-        {
-            "0" => Some("CommandBar"),
-            "1" => Some("Popup"),
-            "2" => Some("ColumnGroup"),
-            "3" => Some("Pages"),
-            "4" => Some("Page"),
-            "5" => Some("UsualGroup"),
-            "6" => Some("ButtonGroup"),
-            "8" => Some("ContextMenu"),
-            "9" => Some("AutoCommandBar"),
-            _ => None,
-        },
-        "12" => {
+    use ibcmd_format_schema::form::FormWrapperKind;
+    let wrapper_kind = ibcmd_format_schema::form::form_wrapper_kind(wrapper)?;
+    match wrapper_kind {
+        FormWrapperKind::Group => {
+            let offset = usize::from(form_conditional_group_schema(wrapper, fields).is_some());
+            let code = fields.get(5 + offset).map(|value| value.trim())?;
+            ibcmd_format_schema::form::form_group_tag_from_code(code)
+        }
+        FormWrapperKind::Decoration => {
             let kind = fields.get(5).map(|value| value.trim())?;
             if kind == "0" {
                 FormDecorationHeaderSchema::from_raw_layout(
@@ -23013,63 +22797,20 @@ pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'st
                 None
             }
         }
-        "31" | "34" => Some("Button"),
-        // `35` is a `Table`'s own implicit display field for `List`
-        // representation (no explicit `<Columns>`): ERP УХ MDM_Management's
-        // `Catalogs/ВнешниеИнформационныеБазы/Forms/ФормаСписка` carries its
-        // `LabelField` "Ссылка" this way, `{35,{11,<uuid>},0,0,1,{0,{0,{"B",1},0}},1,"Ссылка",...}`
-        // -- the same conditional `UserVisible`-common tuple and discriminator
-        // shift `form_input_field_top_level_offset` already reads generically
-        // (it detects the shift by whether slot 6 holds a name string, not by
-        // wrapper code), so admitting `35` alongside `37`/`48` here reproduces
-        // it with no new offset logic.
-        "35" | "37" | "48" => {
+        FormWrapperKind::Button | FormWrapperKind::Table => wrapper_kind.single_tag(),
+        FormWrapperKind::FieldV35 | FormWrapperKind::FieldV37 | FormWrapperKind::FieldV48 => {
             if let Some((schema, _)) = parse_form_special_field_layout(wrapper, fields) {
                 return Some(schema.xml_tag());
             }
-            match fields
+            let code = fields
                 .get(5 + form_input_field_top_level_offset(fields))
-                .map(|value| value.trim())?
-            {
-                "1" => Some("LabelField"),
-                "2" => Some("InputField"),
-                "3" => Some("CheckBoxField"),
-                "4" => Some("PictureField"),
-                "5" => Some("RadioButtonField"),
-                "6" => (wrapper == "37").then_some("SpreadSheetDocumentField"),
-                "7" => Some("TextDocumentField"),
-                "8" => (wrapper == "37").then_some("CalendarField"),
-                "14" => (wrapper == "37").then_some("GraphicalSchemaField"),
-                "15" => (wrapper == "37").then_some("HTMLDocumentField"),
-                "16" => (wrapper == "37").then_some("GeographicalSchemaField"),
-                "17" => Some("FormattedDocumentField"),
-                // The PDF viewer field. Census of UT 11.5.27.75: the
-                // configuration holds exactly five items whose wrapper-`37`
-                // record spells `20` in the discriminator slot, and they are
-                // exactly the five `<PDFDocumentField>` elements of the native
-                // tree, name for name and id for id. The reader had no arm for
-                // the code at all, so all five items were dropped whole.
-                "20" => (wrapper == "37").then_some("PDFDocumentField"),
-                // The planner field. Census of Документооборот КОРП 3.0.21.3
-                // -- the only corpus of the eight that carries the construct
-                // at all: the configuration holds exactly five items whose
-                // wrapper-`37` record spells `19` in the discriminator slot,
-                // and they are exactly the five `<PlannerField>` elements of
-                // the native tree, name for name and id for id. The reader had
-                // no arm for the code, so all five items were dropped whole.
-                "19" => (wrapper == "37").then_some("PlannerField"),
-                _ => None,
-            }
+                .map(|value| value.trim())?;
+            ibcmd_format_schema::form::form_field_tag_from_discriminator(wrapper, code)
         }
-        "5" | "6" => match fields.get(5).map(|value| value.trim())? {
-            "0" => Some("SearchStringAddition"),
-            "1" => Some("ViewStatusAddition"),
-            "2" => Some("SearchControlAddition"),
-            _ => None,
-        },
-        "73" => Some("Table"),
-        "55" => Some("Table"),
-        _ => None,
+        FormWrapperKind::ListAdditionV5 | FormWrapperKind::ListAdditionV6 => {
+            let code = fields.get(5).map(|value| value.trim())?;
+            ibcmd_format_schema::form::form_list_addition_tag_from_code(code)
+        }
     }
 }
 
@@ -30632,232 +30373,21 @@ pub(super) fn form_object_reference_command_name(reference: &str) -> String {
 }
 
 pub(super) fn form_formatted_document_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "0bdc43a3-79f0-48d6-bce4-1142542e1a59" => Some("IncreaseFontSize"),
-        "17724105-6e59-4d52-8a42-cf0fb4838037" => Some("BackColor"),
-        "2b5d0007-b74c-4786-a904-37e64bda8414" => Some("NumberedList"),
-        "b67f202a-dcf8-41f3-bda8-1ff9bed5f2ef" => Some("SelectAll"),
-        "39f6b9f1-7aa1-4a03-a01b-e127d51bc228" => Some("DecreaseIndent"),
-        "408f351e-0536-46be-8916-a891db9bfbe6" => Some("LineSpacing"),
-        "4ca32834-6f9f-4dfb-89ce-6db36931c89b" => Some("Preview"),
-        "56ae90b6-588f-406e-919c-cc5cc7f86297" => Some("AlignJustify"),
-        "5a331cec-bf93-4af5-8f51-80fd7118db47" => Some("SaveAs"),
-        "6e2f7ea0-a346-4c78-96d9-a0f512000910" => Some("SearchEverywhere"),
-        "6d83186a-5838-40a5-95e7-8990193adf0a" => Some("Hyperlink"),
-        "6f1ea963-0807-4de8-b544-b5666f500b05" => Some("Redo"),
-        "71007f7d-1995-44aa-9125-9926e70a35b5" => Some("TextColor"),
-        "7a294bdc-b86b-4b73-abc4-df9c811f61ef" => Some("CopyToClipboard"),
-        "83670388-2e45-439e-9968-587eca6c7f8d" => Some("CutToClipboard"),
-        "85bd789b-0047-46f9-9b2e-845907fc1b1d" => Some("Underline"),
-        "871100d5-049d-4b22-a46a-fabf54bd64c3" => Some("Char"),
-        "87ecfbdd-8e2b-4ba2-a315-0897020f382f" => Some("AlignLeft"),
-        "905692d2-c3e7-4433-8f10-8d2ce35f652b" => Some("PasteFromClipboard"),
-        "9d8a3915-de52-4227-91cd-2fce22e09972" => Some("Picture"),
-        "a0033f06-56f7-4855-b901-7ac66fe1bb99" => Some("BulletedList"),
-        "a8483976-8b13-416a-9680-133b306dc6b0" => Some("Print"),
-        "a8631f01-318a-4da2-80a9-9075c7524463" => Some("Italic"),
-        "a8f6b59e-b712-4d3e-a974-55a3be4eb295" => Some("Font"),
-        "ab0ebc39-68ee-4034-b2f4-43eee55bd651" => Some("AlignCenter"),
-        "d0a4d953-115b-4059-a6cb-6e67f903a4f3" => Some("IncreaseIndent"),
-        "db1cd9b3-bdf4-43f5-abd6-c2e4bd85d709" => Some("Strikeout"),
-        "e428af27-c4f7-4577-b80e-95a79f94322d" => Some("AlignRight"),
-        "ec647dcc-2be7-486c-9046-d8b371f9909e" => Some("DecreaseFontSize"),
-        "f20eefc2-f819-4ab1-be67-87b3ca2e26e6" => Some("Bold"),
-        "f5814962-2bef-43dd-b633-a193d4b0970e" => Some("Undo"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_formatted_document_standard_command_suffix(uuid)
 }
 
-/// The standard commands a PDF viewer field owns, by the uuid its command
-/// record names.
-///
-/// The field kind itself was only taught to the reader recently; it was never
-/// entered in the standard-command owner index, so every button that names one
-/// of its commands resolved to nothing and went out without a `<CommandName>`.
-///
-/// Evidence, UT 11.5.27.75:
-/// `DataProcessors/РаспознаваниеДокументовОтправкаФайлов/Forms/ОтправитьФайлы`
-/// carries the PDF viewer field `ПолеПросмотраPDF` as item 198 and eight
-/// buttons whose command record is `{198, <uuid>}`; the platform writes each of
-/// them as `Form.Item.ПолеПросмотраPDF.StandardCommand.<name>`, and every row
-/// below is one of those eight pairs.  An unobserved uuid returns `None` rather
-/// than a guessed name.
 pub(super) fn form_pdf_document_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "d9117be6-f436-40fd-9670-8d71b99b2477" => Some("ScaleUp"),
-        "1e5ebd8b-32ee-4af9-b85c-3a0417000660" => Some("ScaleDown"),
-        "30f0b852-3284-4ae4-838b-f89b78388bdc" => Some("RotateClockwise"),
-        "e28575de-9fe8-4a8e-a285-13250de33d49" => Some("RotateCounterclockwise"),
-        "a4e92b1d-5e86-4a86-b276-00e71ecf3fd4" => Some("GoToBegin"),
-        "f42d80c5-9a19-4be3-9f32-91fa5100caeb" => Some("ConvertToGrayScale"),
-        "32a87619-85ce-495a-a195-2719f5e9c71e" => Some("GoBack"),
-        "85a1b7ee-e94d-4783-b519-4af123f58596" => Some("GoForward"),
-        "3e80231d-e169-456e-8373-0b9d4c15c8ab" => Some("GoToEnd"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_pdf_document_standard_command_suffix(uuid)
 }
 
-/// The standard commands a graphical-schema field owns, by the uuid its command
-/// record names.
-///
-/// The table carried three of them and dropped every button that named one of
-/// the other twenty-five, which is what a graphical-schema editor is almost
-/// entirely made of.
-///
-/// Evidence: the corpus-wide button join -- every button command record the
-/// reader could not name, matched against the native `<Button>` at the same
-/// output path and id, over the eight stand corpora. Each uuid below appears
-/// on three or four records, always under an item the owner index calls a
-/// graphical schema and always against the same name; no uuid is ever seen
-/// against two names. The records sit under four different item ids (1, 4,
-/// 1404, 2069) in four different Документооборот КОРП forms -- among them
-/// `CommonForms/КарточкаСхемыОбработкиОбъекта` and
-/// `BusinessProcesses/КомплексныйПроцесс/Forms/ФормаБизнесПроцесса` -- so the
-/// pairing is the uuid's, not one form's accident.
 pub(super) fn form_graphical_schema_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "e2d6f793-b786-4640-a91b-8d77f73860f1" => Some("Print"),
-        "1d13f9a3-402a-46cb-9c68-1709356840f2" => Some("Preview"),
-        "01db2225-b62d-4112-a4b6-d39d627bf79f" => Some("PageSetup"),
-        "abaddb09-44e1-4d85-b473-cd3db79f5fa3" => Some("InsertItemStart"),
-        "c54de1e2-eadf-4ad7-ba5e-f165ed302c29" => Some("InsertItemCompletion"),
-        "c58155b0-29dc-4905-a0c0-1ed2d6f88c4c" => Some("InsertItemProcessing"),
-        "d80a7ec0-3dc2-4777-9752-8fec196eb655" => Some("InsertItemCondition"),
-        "e915596d-e318-452b-9ba9-95cf99432b2c" => Some("InsertItemSplit"),
-        "d80be1de-253f-4a06-8c1a-b3920137e0ac" => Some("InsertItemJoin"),
-        "494c5e0a-f4f0-4184-9d10-2b57e780e428" => Some("InsertItemDecoration"),
-        "5eee88e8-c2c7-45b1-8303-049edb58170d" => Some("InsertItemDecorativeLine"),
-        "c4ac110c-99d4-4c75-882e-f2a5b9c199ad" => Some("AlignLeft"),
-        "1c7ec5be-53a6-43cc-8bc8-9a73ca72a44e" => Some("AlignCenter"),
-        "767690d6-cf3b-4f04-a28c-f91fb83a6a0a" => Some("AlignRight"),
-        "3ddfe26e-81bc-453f-bd88-5185aca5b2f0" => Some("AlignTop"),
-        "e22c2307-5585-4491-a106-3fca57a987ac" => Some("AlignMiddle"),
-        "ea0bafc6-647c-46eb-bb8b-6417593546cc" => Some("AlignBottom"),
-        "23176829-e3f7-46dc-af32-6af1f6d67643" => Some("DistributeHorizontally"),
-        "56f9684a-d741-44c0-bf84-652b987507dd" => Some("DistributeVertically"),
-        "3667f2a8-3912-4b56-a3b5-d69a1b7eec5d" => Some("EqualWidth"),
-        "356928f8-1b7d-4579-9813-d19699de6b76" => Some("EqualHeight"),
-        "89a42f51-7f8b-4efe-a257-94a623242a0a" => Some("EqualSize"),
-        "bfd14d15-932b-4f08-8090-395e4816e174" => Some("BringToFront"),
-        "5f8efacc-cd77-4bc9-8ae8-74af39dc5535" => Some("SendForward"),
-        "b4a65823-eb91-4b2c-9be6-a349566d9a63" => Some("SendBackward"),
-        "a5a41937-c459-438d-b2f5-81b561dc67c5" => Some("BringToBack"),
-        "87ddfbaa-b8e9-4f2b-884a-88c203115854" => Some("Group"),
-        "f27f75fc-027d-4c8e-9f7d-337f985f0ee9" => Some("Ungroup"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_graphical_schema_standard_command_suffix(uuid)
 }
 
 pub(super) fn form_spreadsheet_document_standard_command_suffix(
     uuid: &str,
 ) -> Option<&'static str> {
-    match uuid {
-        "02bdf755-7bc7-4e41-a199-f65cef10e6bc" => Some("SplitCell"),
-        "05183b65-aa1f-401c-ac34-d99a6ff4ff60" => Some("BorderOutline"),
-        "08872d94-c57a-470f-a050-0d4d81765df2" => Some("ThickBorderOutline"),
-        "0a2d962b-5178-4fce-983b-19068b919f41" => Some("InsertColumnsRight"),
-        "0cf34151-92d3-42fd-954f-5938433908a4" => Some("Find"),
-        "0e355e57-d603-4ac6-998b-c522c43d3668" => Some("PrintImmediately"),
-        "1177792e-7da2-4755-81a9-997f2d0e3dce" => Some("BorderNone"),
-        "12acffde-8389-4e5e-bd86-ff248262d84a" => Some("ExpandAllGroups"),
-        "17b9f6bb-74b3-439d-b719-eb236b2fe001" => Some("RowHeight"),
-        "1ba33890-92e9-42a3-95bd-a5c783f46d55" => Some("CopyToClipboard"),
-        "1b680da5-a5ca-4ea7-8db9-df079de39b61" => Some("Show"),
-        "1d6dbce7-a813-437b-89b8-450319ed13bd" => Some("InsertRowsBottom"),
-        "202efa3a-32e6-482c-8bc9-1a596bdd57f4" => Some("DeleteColumns"),
-        "25d773e7-9961-49fc-a9c8-527079090143" => Some("GoToCell"),
-        "29fc1bfc-7bf8-4849-9b4b-3e42d12ebcbb" => Some("FindNext"),
-        "41c1bb40-1027-4fd1-a19e-17976100e64b" => Some("PageSetup"),
-        "468dca2b-17be-4657-bae8-64b94fcf6187" => Some("InsertColumnsLeft"),
-        "4a9ec98e-c814-47b6-911f-694effc10fc5" => Some("ShowHeaders"),
-        "4ecc8cf1-2a26-446f-9fb6-93db4ffee068" => Some("InsertRowsTop"),
-        "4efdcc95-9f24-4652-a5ed-febfaa51f135" => Some("BorderAll"),
-        "531b9a9b-e4b3-4fe2-9562-1ff678c6d73d" => Some("DeleteComment"),
-        "56ae90b6-588f-406e-919c-cc5cc7f86297" => Some("AlignJustify"),
-        "59e67a77-8141-42cf-b062-7cb92e210b6d" => Some("ClearAll"),
-        "5aa38159-2001-42ae-8451-f8cabe0762c3" => Some("Preview"),
-        "5c52ec51-6000-4190-b8c8-bd6201a271f5" => Some("Edit"),
-        "5ce7de77-4796-41a0-beb3-7dc420053639" => Some("SetName"),
-        "5ff37d88-ba18-428c-bf49-9ccde4c46268" => Some("BorderBottom"),
-        "635136cc-3a47-43d1-8893-d7d536bf37c4" => Some("BorderLeft"),
-        "65ee8b9b-8a0a-4de8-9a71-3a7a8c43c4ba" => Some("ThickBorderBottom"),
-        "7b63d2c2-5b6b-472e-8f6c-7438d952be73" => Some("DeleteRows"),
-        "edf14e37-e755-4d1c-970c-48ed776e3a0e" => Some("PasteFromClipboard"),
-        "80455469-5f1c-4817-a992-756dfee9138f" => Some("Text"),
-        "81be7ad1-a93f-4936-92d0-d59c10213f28" => Some("BorderTop"),
-        "852f0fba-4338-4c43-a2da-851fcffd07bb" => Some("Rectangle"),
-        "85bd789b-0047-46f9-9b2e-845907fc1b1d" => Some("Underline"),
-        "87ecfbdd-8e2b-4ba2-a315-0897020f382f" => Some("AlignLeft"),
-        "88a56d46-abff-4925-91a2-6592a4664912" => Some("Ungroup"),
-        "93d90e38-02a4-42f8-828a-2798f51c4500" => Some("Ellipse"),
-        "97407339-2c9f-400b-bd5b-3d97b6d00c21" => Some("ColumnWidth"),
-        "999b786e-0534-4fca-8b62-f706d5336798" => Some("SaveAs"),
-        "a01654df-d7f1-4ec5-8b03-258d953de2e7" => Some("ThickBorderTop"),
-        "a8631f01-318a-4da2-80a9-9075c7524463" => Some("Italic"),
-        "a97ea34e-7af2-412c-aa9d-b3393b1914ac" => Some("Picture"),
-        "ab0ebc39-68ee-4034-b2f4-43eee55bd651" => Some("AlignCenter"),
-        "adc3d2d0-4d84-4038-a453-ab5d693a60bd" => Some("RemoveName"),
-        "b34f83ab-1cd7-41b1-89bd-dd0804a47b26" => Some("FixTable"),
-        "b55ad06a-ee91-4435-a747-6f51884772d9" => Some("ShowGroups"),
-        "b573b54a-ce87-4078-bd21-4f06709157c6" => Some("Hide"),
-        "be8800c3-8ccf-444a-bbf0-8f3078ff0ded" => Some("Properties"),
-        "c4713141-07d1-411f-8804-172d4b8c4f01" => Some("BorderInside"),
-        "c9b9e671-7c9b-44b5-97e9-dd1ee51a1bfd" => Some("Line"),
-        "cca9b248-5f35-477f-a49d-95da3b7becad" => Some("SelectAll"),
-        "d673d512-f71a-48a6-ae5d-527a64ffd813" => Some("Print"),
-        "d8e20c4d-3519-49aa-80e5-d6d66fee741a" => Some("Save"),
-        "e05dddd1-40ad-44a2-8ae7-0a551f0b1809" => Some("BorderRight"),
-        "e406e2a0-f06b-4402-b8c3-9017c95df44c" => Some("Group"),
-        "e428af27-c4f7-4577-b80e-95a79f94322d" => Some("AlignRight"),
-        "e5c3a5a6-695d-41bf-9c88-4367fd2a2a6e" => Some("InsertRows"),
-        "ed6630f2-c296-43dd-b408-d370513fcebc" => Some("InsertComment"),
-        "f20eefc2-f819-4ab1-be67-87b3ca2e26e6" => Some("Bold"),
-        "f4df676f-eefb-48bd-9117-83ee6c207cb5" => Some("Merge"),
-        "ff533ae0-46a9-4e1d-aa3a-6dffa27e076b" => Some("SearchEverywhere"),
-        "7eae9c22-db31-4f27-a56a-b4dd62d21a2c" => Some("ClearContent"),
-        "ff5c34f8-b172-4ef2-91d3-48283a66a725" => Some("CollapseAllGroups"),
-        "05e95a55-947e-4dde-a657-16ec11750a2f" => Some("Font"),
-        "08fdfb5b-192a-41a9-b57a-9781cd3ef7b6" => Some("ShowRowAndColumnNames"),
-        "0c66c888-7512-402c-941d-96bec0e5749a" => Some("ShowCellNames"),
-        "0e8c7cb4-f146-4208-af36-b3f8c7d71b66" => Some("RemoveRepeatOnEachPage"),
-        "14bd1c58-da9d-41db-a515-75f8b39fdc52" => Some("SendDrawingToBack"),
-        "17724105-6e59-4d52-8a42-cf0fb4838037" => Some("BackColor"),
-        "1c7e6bb5-54ac-4ebf-8823-e92b3cf629da" => Some("PageViewMode"),
-        "2da58c85-ae4d-403f-b0e2-c50027a5467f" => Some("HeaderFooter"),
-        "3a7ef674-f589-4734-9b22-954ea64dc79f" => Some("RemovePageBreak"),
-        "3e15759b-551a-46c4-8d24-8d6df22a1a64" => Some("NextComment"),
-        "41f3fbde-476a-4984-bd12-b32e990af811" => Some("RemovePrintArea"),
-        "4402cb7a-f68e-44cd-9478-52a695b18a25" => Some("CombineToGroup"),
-        "474180f3-c5bd-49bf-bfd4-fddb03918295" => Some("FindPrevious"),
-        "49a22a23-d2cf-4f84-97ae-66f94f863145" => Some("BringDrawingForward"),
-        "5ccf1fce-3fab-4fb6-ac04-a9b2cf689cee" => Some("EqualDrawingWidth"),
-        "60abcc40-dc62-4d03-833b-7b8ab8232d2c" => Some("DistributeDrawingsHorizontally"),
-        "6728e5c7-8f67-4b0d-bd6f-90b728218fe3" => Some("SetPrintArea"),
-        "69333d9f-28d1-446b-bd9a-cf8f85cf1704" => Some("RemoveFromGroup"),
-        "6f1ea963-0807-4de8-b544-b5666f500b05" => Some("Redo"),
-        "71007f7d-1995-44aa-9125-9926e70a35b5" => Some("TextColor"),
-        "719daaab-c2d0-473d-b373-faf18ebe7d9d" => Some("AlignDrawingMiddle"),
-        "7e79f8d3-6cab-49d5-aac0-43f5056ed958" => Some("SendDrawingBackward"),
-        "7f3f496d-506c-4239-98fb-58e1ea6ba54a" => Some("DistributeDrawingsVertically"),
-        "80a0b41c-24df-40e4-8269-683fb557214d" => Some("AlignDrawingRight"),
-        "83c3121e-60cc-4b47-a296-0c1976f0d766" => Some("ShowGrid"),
-        "952af05e-0771-4c26-adb6-a3418a262e4a" => Some("InsertPageBreak"),
-        "95dbc17e-d11e-4008-b9a9-24d5f5b1d061" => Some("ShowComments"),
-        "9e525e9b-99ed-4d89-9f02-2bf449ba65e6" => Some("BlackAndWhiteView"),
-        "9f71febd-8c22-4471-8410-31f455bb3c57" => Some("AlignDrawingBottom"),
-        "b383fa5a-2324-4e7e-a166-aabb5d64aea3" => Some("BringDrawingToFront"),
-        "c1c95e8a-37b4-477c-9df1-7bc0fdbc1bd3" => Some("BorderColor"),
-        "c50fd6b2-51a1-47e0-8cd3-84b16823287c" => Some("RepeatOnEachPage"),
-        "e1ae173a-22c3-4909-a72c-5454b64c6446" => Some("PreviousComment"),
-        "ee0aab77-fd5f-4594-9c5e-e989a953642f" => Some("AlignDrawingLeft"),
-        "f2b6b156-d929-4be2-af5b-9c9b792524bb" => Some("AlignDrawingCenter"),
-        "f5773ab5-4036-49ca-8286-7a4ea2c354d7" => Some("EqualDrawingHeight"),
-        "f5814962-2bef-43dd-b633-a193d4b0970e" => Some("Undo"),
-        "f9395bfa-9301-4cec-8c1e-e2b62fb3abd6" => Some("AlignDrawingTop"),
-        "fd523437-4160-4a52-a70b-9166c7eebcf0" => Some("EqualDrawingSize"),
-        "feb51db7-bc1f-4b9f-a6e6-db24d5f812ab" => Some("Names"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_spreadsheet_document_standard_command_suffix(uuid)
 }
 
 pub(super) fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static str> {
@@ -32039,14 +31569,7 @@ pub(super) fn parse_form_command_group_reference(
 }
 
 pub(super) fn form_standard_command_group_name(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0" => Some("FormCommandBarCreateBasedOn"),
-        "cb50f5c0-8013-4262-93a2-f0db379d6b6b" => Some("FormCommandBarImportant"),
-        "eacad741-96b9-4b3a-bf79-dde9ecead1a1" => Some("FormNavigationPanelGoTo"),
-        "8ab1540c-0bfa-4fa6-a1e1-5d5069efc7d8" => Some("FormNavigationPanelSeeAlso"),
-        "dc11a6be-de1f-4b64-a7a5-9b17bf4ec9f2" => Some("FormNavigationPanelImportant"),
-        _ => None,
-    }
+    ibcmd_format_schema::form_commands::form_standard_command_group_name(uuid)
 }
 
 pub fn dedup_form_item_assets(assets: Vec<FormItemAsset>) -> Vec<FormItemAsset> {
