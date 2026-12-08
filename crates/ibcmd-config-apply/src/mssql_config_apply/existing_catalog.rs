@@ -75,7 +75,7 @@ pub(super) fn preimage_guard(staged: &[RowMeta], active: &[RowMeta]) -> String {
         let expected = inventory_hash(rows);
         sql.push_str(&format!(
             concat!(
-                "IF (SELECT HASHBYTES('SHA2_256', COALESCE(STRING_AGG(CONVERT(nvarchar(max), t.digest), N'') ",
+                "IF (SELECT HASHBYTES('SHA2_256', ISNULL(STRING_AGG(CONVERT(nvarchar(max), t.digest), N'') ",
                 "WITHIN GROUP (ORDER BY t.digest COLLATE Latin1_General_100_BIN2), N'')) FROM ",
                 "(SELECT CONVERT(nvarchar(64), HASHBYTES('SHA2_256', CONCAT(",
                 "CONVERT(nvarchar(max), DATALENGTH(CONVERT(nvarchar(max), s.FileName))), N':', s.FileName, N'|', ",
