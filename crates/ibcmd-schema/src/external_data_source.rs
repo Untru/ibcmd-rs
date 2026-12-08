@@ -11,6 +11,31 @@ pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
 /// Prospective Files records measured during native first publication.
 pub const FILE_OWNER_PREFIX: &str = "EDB_";
 pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
+/// Empty global parameter relation derived only from root declarations.
+/// First publication neither supplies parameters nor opens connections.
+pub const PARAMETERS_TABLE_KIND: &str = "ExtDataSrcPrms";
+pub const PARAMETERS_FIELDS: &[(&str, &str, u64, u64, bool)] = &[
+    ("UserId", "B", 16, 0, false),
+    ("ExtDataSrcId", "B", 16, 0, false),
+    ("ConnectPrms", "B", 0x8000_0000, 0, true),
+];
+pub const PARAMETERS_INDEX_NAME: &str = "ByUsrExtDataSrc";
+pub const PARAMETERS_INDEX_FIELDS: &[&str] = &["UserId", "ExtDataSrcId"];
+pub const INITIAL_OWNER_STATE: &str = "\u{feff}{1,\r\n{0,\r\n{0}\r\n}\r\n}";
+
+/// Measured first-generation owner-vector wire grammar.
+pub mod owner_vector {
+    pub const SMALL_COUNT_BASE: u8 = 0x41;
+    pub const SMALL_COUNT_MAX: usize = 9;
+    pub const BYTE_COUNT_TAG: u8 = 0x4b;
+    pub const WORD_COUNT_TAG: u8 = 0x4d;
+    pub const DWORD_COUNT_TAG: u8 = 0x4f;
+    pub const UUID_TAG: u8 = 0x95;
+    pub const GENERATION_TAG: u8 = 0x81;
+    pub const END_TAG: u8 = 0x20;
+    pub const UUID_TOKEN_LEN: usize = 17;
+    pub const TRAILER_LEN: usize = UUID_TOKEN_LEN + 2;
+}
 pub const OUTER_ARITY: usize = 6;
 pub const BODY_ARITY: usize = 10;
 pub const RECORD_CODE: &str = "2";
