@@ -392,25 +392,34 @@ fn clear_inherited_links(
         }
         return;
     }
-    // An old snapshot can refer to a form attribute instead of the live
-    // member of the same name. Both resolved roots still belong solely to
-    // the main form and are unreachable in the extension's typed link.
-    let scoped_alias = |candidate: &str| {
-        let member = |full: &str, name: &str| {
-            full.split_once('.')
-                .is_some_and(|(_, member)| member == name)
-        };
-        (member(candidate, path) || member(path, candidate)) && scope.is_main_only_path(candidate)
-    };
     if !scope.is_main_only_path(path)
-        || (main_path != path && !scoped_alias(main_path))
-        || own.is_some_and(|own| {
-            own.mode != binding.mode
-                || !text(own.path)
-                    .is_some_and(|own_path| own_path == path || scoped_alias(own_path))
-        })
+        || !scope.is_main_only_path(main_path)
+        || own.is_some_and(|own| own.mode != binding.mode || text(own.path) != Some(main_path))
     {
         return;
+    }
+    // The detached snapshot can link to a scalar form attribute while the
+    // live link references a member of the main data processor attribute.
+    // Both links must be unreachable independently. An authored live path
+    // to a different object is kept even if its last member has the same name.
+    if path != main_path {
+        let Some((owner, member)) = main_path.split_once('.') else {
+            return;
+        };
+        let is_main_object = attribute_of(&scope.main, owner)
+            .and_then(|(_, node)| attribute_type(node))
+            .is_some_and(|kind| kind.starts_with("cfg:DataProcessorObject."));
+        let is_detached_scalar = attribute_of(&scope.main, path)
+            .and_then(|(_, node)| attribute_type(node))
+            .is_some_and(|kind| kind.starts_with("xs:"));
+        if own.is_none()
+            || member != path
+            || binding.name.strip_prefix("Filter.") != Some(path)
+            || !is_main_object
+            || !is_detached_scalar
+        {
+            return;
+        }
     }
     if let Some(own) = own {
         zero.insert(own.path);
@@ -1056,7 +1065,13 @@ mod tests {
         };
         let active = layout("Request.Approved");
         let detached = layout("Approved");
-        let declarations = r#"<Attributes><Attribute name="Request" id="1"/><Attribute name="Approved" id="2"/></Attributes>"#;
+        let declarations = [
+            attribute("Request", 1, "cfg:DataProcessorObject.Request"),
+            attribute("Approved", 2, "xs:boolean"),
+            attribute("OtherRequest", 3, "cfg:DataProcessorObject.OtherRequest"),
+        ]
+        .concat()
+        .replace("</Attributes><Attributes>", "");
         let main = root(&format!("{active}{declarations}"), "");
         let source = root(&active, &snapshot_of(&detached));
         let projected =
@@ -1067,6 +1082,11 @@ mod tests {
             &projected,
             expected.as_bytes()
         ));
+
+        let override_source = root(&layout("OtherRequest.Approved"), &snapshot_of(&detached));
+        assert!(
+            project_inherited_form_bindings(override_source.as_bytes(), main.as_bytes()).is_none()
+        );
 
         let local = format!("{active}{}", attribute("Approved", 20, "xs:boolean"));
         let source = root(&local, &snapshot_of(&detached));

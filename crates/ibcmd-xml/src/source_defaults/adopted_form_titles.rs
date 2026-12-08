@@ -1,5 +1,6 @@
 //! Projects verified main-form translations onto adopted form controls.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::adopted_form_commands::{controls, form, matching_control, rewrite, snapshot};
@@ -339,7 +340,7 @@ fn refreshable_saved_caption(property: &str, kind: &str) -> bool {
 
 struct LocalizedVariant<'a> {
     language: &'a str,
-    text: &'a str,
+    text: Cow<'a, str>,
     element: &'a XmlElement,
 }
 
@@ -424,11 +425,7 @@ fn localized_variants_with_rich_title(
             let language =
                 scalar(item, "v8:lang").filter(|lang| !lang.is_empty() && lang.trim() == *lang)?;
             let content = elements(item).find(|child| child.name().raw() == "v8:content")?;
-            let text = if content.attributes().is_empty() && content.children().is_empty() {
-                ""
-            } else {
-                scalar(item, "v8:content")?
-            };
+            let text = localized_text(content)?;
             languages.insert(language).then_some(LocalizedVariant {
                 language,
                 text,
@@ -436,6 +433,26 @@ fn localized_variants_with_rich_title(
             })
         })
         .collect()
+}
+
+fn localized_text(content: &XmlElement) -> Option<Cow<'_, str>> {
+    if !content.attributes().is_empty() {
+        return None;
+    }
+    match content.children() {
+        [] => Some(Cow::Borrowed("")),
+        [XmlNode::Text(text)] => Some(Cow::Borrowed(text.value())),
+        // XML references in formatted captions arrive as separate, decoded
+        // text nodes. Compare their text without changing the stored markup.
+        children => children
+            .iter()
+            .map(|child| match child {
+                XmlNode::Text(text) => Some(text.value()),
+                _ => None,
+            })
+            .collect::<Option<String>>()
+            .map(Cow::Owned),
+    }
 }
 
 fn is_plain_container(node: &XmlElement) -> bool {
@@ -927,6 +944,16 @@ mod tests {
 
         let plain_main = main.replace("formatted='true'", "formatted='false'");
         assert!(project(own.as_bytes(), plain_main.as_bytes()).is_none());
+        let foreign_content = current.replace("&lt;link Details&gt;", "<link>");
+        let foreign_content = foreign_content.replace("&lt;/&gt;", "</link>");
+        let foreign_main = form(&layout("LabelDecoration", &foreign_content), None);
+        assert!(project(own.as_bytes(), foreign_main.as_bytes()).is_none());
+        let numeric_main = main.replace("&lt;", "&#60;").replace("&gt;", "&#62;");
+        let projected = project(own.as_bytes(), numeric_main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
     }
 
     #[test]

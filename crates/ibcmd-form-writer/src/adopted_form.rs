@@ -659,9 +659,9 @@ mod tests {
             <ChildItems><UsualGroup name="History" id="72"/><InputField name="Organization" id="32"/>
                 <Pages name="MainPages" id="255"/></ChildItems><Attributes/></Form>"#
         );
-        let staged = ibcmd_xml::source_defaults::project_adopted_form_without_snapshot(
+        let staged = ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_with_main(
             source.as_bytes(),
-            true,
+            source.as_bytes(),
         )
         .unwrap();
         let main =

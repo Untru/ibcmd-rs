@@ -13,7 +13,7 @@ mod adopted_form_row_pictures;
 mod adopted_form_titles;
 mod adopted_form_without_snapshot;
 pub use adopted_form_without_snapshot::{
-    project_adopted_form_without_snapshot, project_adopted_form_without_snapshot_readback,
+    project_adopted_form_without_snapshot_readback, project_adopted_form_without_snapshot_with_main,
 };
 mod adopted_report_form;
 pub use adopted_form_row_pictures::{

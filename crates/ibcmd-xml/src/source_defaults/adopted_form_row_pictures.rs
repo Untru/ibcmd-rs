@@ -101,7 +101,7 @@ pub fn project_inherited_form_row_pictures(expected: &[u8], inherited: &[u8]) ->
 }
 
 /// EDT omits standard and common picture references on borrowed decorations.
-/// Establish ownership through the current and saved main form controls.
+/// Project only the unchanged main-form value so an authored override survives.
 pub fn project_inherited_form_picture_decorations(
     expected: &[u8],
     inherited: &[u8],
@@ -131,6 +131,9 @@ pub fn project_inherited_form_picture_decorations(
         let Some(parent) = matching_main_form_item(&main_controls, live) else {
             continue;
         };
+        let Some(main_picture) = decoration_picture(parent.node) else {
+            continue;
+        };
         let Some(saved) = matching_control(&base_controls, live)
             .or_else(|| renumbered_decoration(&base_controls, live, parent))
         else {
@@ -138,7 +141,7 @@ pub fn project_inherited_form_picture_decorations(
         };
         let pictures = [saved.node, live.node].map(|node| (node, decoration_picture(node)));
         if pictures.iter().any(|&(node, picture)| {
-            picture.is_none() && !matches!(field(node, "Picture"), Some(None))
+            picture != Some(main_picture) && !matches!(field(node, "Picture"), Some(None))
         }) {
             continue;
         }
@@ -335,17 +338,14 @@ mod tests {
             1,
         );
         let changed_reference = picture.replace("CommonPicture.Guide", "StdPicture.Information");
-        let mixed = own.replacen(picture, &changed_reference, 1);
         let renumbered = own.replacen(
             "<BaseForm version='2.20'><ChildItems><PictureDecoration id='1'",
             "<BaseForm version='2.20'><ChildItems><PictureDecoration id='12'",
             1,
         );
-        for candidate in [&snapshot_without_picture, &mixed, &renumbered] {
+        for candidate in [&snapshot_without_picture, &renumbered] {
             let output = project(candidate.as_bytes(), parent.as_bytes()).unwrap();
-            let clean = candidate
-                .replace(picture, "")
-                .replace(&changed_reference, "");
+            let clean = candidate.replace(picture, "");
             assert!(crate::equal_ignoring_source_formatting(
                 &output,
                 clean.as_bytes()
@@ -366,6 +366,13 @@ mod tests {
         ));
         for changed in [
             own.replacen("id='1'", "id='2'", 1),
+            own.replacen(picture, &changed_reference, 1),
+            own.replacen("<xr:LoadTransparent>false", "<xr:LoadTransparent>true", 1),
+            snapshot_without_picture.replacen(picture, &changed_reference, 1),
+            own.replace(
+                &format!("<BaseForm version='2.20'>{}", control(picture)),
+                &format!("<BaseForm version='2.20'>{}", control(&changed_reference)),
+            ),
             own.replacen("<BaseForm", "<BaseForm xmlns:xr='urn:wrong'", 1),
             own.replace("<Picture>", "<Picture flag='true'>"),
             renumbered.replacen(picture, &changed_reference, 1),

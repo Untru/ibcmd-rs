@@ -211,23 +211,12 @@ impl Forms {
                     calls,
                 )?;
                 if version == FormatVersion::new(2, 20) {
-                    if item.inherited.is_none() && !form.join("Form/Items").exists() {
-                        // In a clean EDT import, FormBackRefInferrer resolves
-                        // BaseForm in the extension's own project. With no
-                        // snapshot resource, FormItemExtensionWriter emits
-                        // the item envelope without its feature payload.
-                        let original = fs::read(&form_xml).map_err(EdtError::source)?;
-                        if let Some(projected) =
-                            ibcmd_xml::source_defaults::project_adopted_form_without_snapshot(
-                                &original, true,
-                            )
-                        {
-                            fs::write(&form_xml, projected).map_err(EdtError::source)?;
+                    if let Some(base_forms) = base_forms {
+                        if item.inherited.is_some() {
+                            omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
+                        } else if !form.join("Form/Items").exists() {
+                            project_borrowed_form_envelopes(&form_xml, base_forms, item)?;
                         }
-                    } else if item.inherited.is_some()
-                        && let Some(base_forms) = base_forms
-                    {
-                        omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
                     }
                 }
             } else if let Some(module) = &item.module_only {
@@ -251,6 +240,62 @@ impl Forms {
     }
 }
 
+fn project_borrowed_form_envelopes(
+    output: &Path,
+    base_forms: &Path,
+    item: &AdoptedForm,
+) -> Result<(), EdtError> {
+    use ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_with_main;
+
+    // A missing BaseForm resource leaves the EDT item envelopes unresolved.
+    // Use the exact adopted form in the main project to identify its controls.
+    let Some(main) = verified_main_form_path(base_forms, &item.name, item.base)? else {
+        return Ok(());
+    };
+    let original = fs::read(output).map_err(EdtError::source)?;
+    let main = fs::read(main).map_err(EdtError::source)?;
+    if let Some(projected) = project_adopted_form_without_snapshot_with_main(&original, &main) {
+        crate::disk::ordinary(output, false)?;
+        fs::write(output, projected).map_err(EdtError::source)?;
+    }
+    Ok(())
+}
+
+fn verified_main_form_path(
+    base_forms: &Path,
+    name: &str,
+    base_id: ObjectUuid,
+) -> Result<Option<std::path::PathBuf>, EdtError> {
+    let main_descriptor = base_forms.join(format!("{name}.xml"));
+    let main_form = base_forms.join(name).join("Ext/Form.xml");
+    if ![&main_descriptor, &main_form]
+        .into_iter()
+        .all(|path| is_ordinary_file(path))
+    {
+        return Ok(None);
+    }
+    let bytes = fs::read(&main_descriptor).map_err(EdtError::source)?;
+    let descriptor = XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
+    let root = descriptor.root();
+    let Some(form) = child(root, "Form")? else {
+        return Ok(None);
+    };
+    let Some(properties) = child(form, "Properties")? else {
+        return Ok(None);
+    };
+    if root.name().raw() != "MetaDataObject"
+        || attribute(root, "version") != Some("2.20")
+        || namespace(&[root, form, properties], None) != Some("http://v8.1c.ru/8.3/MDClasses")
+        || attribute(form, "uuid").and_then(|id| ObjectUuid::parse(id).ok()) != Some(base_id)
+        || required_text(properties, "Name")? != name
+        || required_text(properties, "FormType")? != "Managed"
+        || child(properties, "ExtendedConfigurationObject")?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(main_form))
+}
+
 fn omit_inherited_button_pngs(
     output: &Path,
     base_forms: &Path,
@@ -270,34 +315,10 @@ fn omit_inherited_button_pngs(
     {
         return Ok(());
     }
-    let main_descriptor = base_forms.join(format!("{name}.xml"));
+    let Some(main_form) = verified_main_form_path(base_forms, name, base_id)? else {
+        return Ok(());
+    };
     let main = base_forms.join(name).join("Ext");
-    let main_form = main.join("Form.xml");
-    if ![&main_descriptor, &main_form]
-        .into_iter()
-        .all(|path| is_ordinary_file(path))
-    {
-        return Ok(());
-    }
-    let bytes = fs::read(&main_descriptor).map_err(EdtError::source)?;
-    let descriptor = XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
-    let root = descriptor.root();
-    let Some(form) = child(root, "Form")? else {
-        return Ok(());
-    };
-    let Some(properties) = child(form, "Properties")? else {
-        return Ok(());
-    };
-    if root.name().raw() != "MetaDataObject"
-        || attribute(root, "version") != Some("2.20")
-        || namespace(&[root, form, properties], None) != Some("http://v8.1c.ru/8.3/MDClasses")
-        || attribute(form, "uuid").and_then(|id| ObjectUuid::parse(id).ok()) != Some(base_id)
-        || required_text(properties, "Name")? != name
-        || required_text(properties, "FormType")? != "Managed"
-        || child(properties, "ExtendedConfigurationObject")?.is_some()
-    {
-        return Ok(());
-    }
     let asset = |directory: &Path, button: &str| {
         directory
             .join("Form/Items")
