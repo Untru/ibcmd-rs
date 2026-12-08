@@ -1231,10 +1231,12 @@ pub(crate) fn edt_form_nested_properties(
                     }
                     let input = extension_scope.has_type(extension, FORM_NS, "InputFieldExtInfo");
                     let label = extension_scope.has_type(extension, FORM_NS, "LabelFieldExtInfo");
+                    let image = extension_scope.has_type(extension, FORM_NS, "ImageFieldExtInfo");
                     for (tag, property, supported) in [
                         ("format", "Format", input || label),
                         ("editFormat", "EditFormat", true),
                         ("inputHint", "InputHint", input),
+                        ("nonselectedPictureText", "NonselectedPictureText", image),
                     ] {
                         if !supported
                             || unqualified_children(extension, &extension_scope, tag)

@@ -25,6 +25,22 @@ const LAYOUT_PROPERTIES: &[&str] = &[
     "ShowTitle",
 ];
 
+fn item_layout_properties(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "UsualGroup" => &["Group", "Representation", "EnableContentChange"],
+        "Table" => &["AutoAddIncomplete", "AutoInsertNewRow"],
+        "InputField" => &[
+            "TitleHeight",
+            "DropListButton",
+            "ChoiceButton",
+            "ChoiceButtonRepresentation",
+            "EditTextUpdate",
+        ],
+        "Button" => &["LocationInCommandBar"],
+        _ => &[],
+    }
+}
+
 /// The EDT synchronization computer refreshes automatic BaseForm features
 /// from the current main form. Match controls by model name in the same
 /// hierarchy, and project only scalar layout shared by main and active.
@@ -41,44 +57,75 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
     let main_controls = controls(main)?;
     let mut layouts = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    let control_ids = saved_controls
+    let mut group_types = BTreeMap::new();
+    if scalar(own, "UseForFoldersAndItems") == Some("Items") {
+        let properties = shared_layout(base, own, main, std::iter::once("UseForFoldersAndItems"));
+        if !properties.is_empty() {
+            layouts.insert(base as *const XmlElement, (main, properties));
+        }
+    }
+    let tooltip_ids = saved_controls.iter().filter_map(|control| {
+        attr(field(control.node, "ExtendedTooltip")??, "id")?
+            .parse::<i64>()
+            .ok()
+    });
+    let item_id = |control: &Control<'_>| attr(control.node, "id")?.parse::<i64>().ok();
+    let mut occupied_item_ids: BTreeSet<_> = saved_controls
         .iter()
-        .filter_map(|control| attr(control.node, "id"));
-    let tooltip_ids = saved_controls
+        .filter_map(item_id)
+        .chain(tooltip_ids.clone())
+        .collect();
+    // A native snapshot can use the same ID for a tooltip and a context menu.
+    let mut occupied_tooltip_ids: BTreeSet<_> = saved_controls
         .iter()
-        .filter_map(|control| attr(field(control.node, "ExtendedTooltip")??, "id"));
-    let mut saved_ids: BTreeSet<_> = control_ids
+        .filter(|control| control.node.name().raw() != "ContextMenu")
+        .filter_map(item_id)
         .chain(tooltip_ids)
-        .filter_map(|id| id.parse::<i64>().ok())
         .collect();
     for saved in &saved_controls {
         let Some(active) = unique_counterpart(&own_controls, saved) else {
             continue;
         };
-        let Some(main) = unique_counterpart(&main_controls, saved) else {
+        let Some(main) = matching_main_form_item(&main_controls, active) else {
             continue;
         };
         let &(_, saved_id, _) = saved.path.last()?;
-        let &(_, active_id, _) = active.path.last()?;
-        if active.path != main.path || saved_id <= 0 || active_id <= 0 || active_id >= 1_000_000 {
+        let &(kind, active_id, _) = active.path.last()?;
+        if !(1..1_000_000).contains(&saved_id)
+            || matching_main_form_item(&own_controls, active).is_none()
+        {
             continue;
         }
-        let properties: Vec<_> = LAYOUT_PROPERTIES
-            .iter()
-            .filter_map(|&key| {
-                let previous = scalar_property(saved.node, key)?;
-                let current = scalar_property(active.node, key)?;
-                (previous != current && scalar_property(main.node, key)? == current)
-                    .then_some((key, field(active.node, key)?))
-            })
-            .collect();
+        if saved.node.name().raw() == "Page" && kind == "UsualGroup" {
+            if !elements(saved.node).all(|node| {
+                matches!(
+                    node.name().raw(),
+                    "Visible" | "Title" | "Group" | "ShowTitle" | "ExtendedTooltip" | "ChildItems"
+                )
+            }) {
+                continue;
+            }
+            group_types.insert(saved.node as *const XmlElement, active.node.name());
+        }
+        let properties = shared_layout(
+            saved.node,
+            active.node,
+            main.node,
+            LAYOUT_PROPERTIES
+                .iter()
+                .chain(item_layout_properties(kind))
+                .copied(),
+        );
         if !properties.is_empty() {
             layouts.insert(saved.node as *const XmlElement, (main.node, properties));
         }
-        if let Some(identity) =
-            refreshed_identity(saved.node, active.node, main.node, &mut saved_ids)
+        if let Some((identity, _)) =
+            refreshed_identity(saved.node, active.node, main.node, &mut occupied_item_ids)
         {
             identities.insert(saved.node as *const XmlElement, identity);
+            if kind != "ContextMenu" {
+                occupied_tooltip_ids.insert(active_id);
+            }
         }
         // ExtendedTooltip is contained by its visual item in EDT. Refresh a
         // service ID only with matching identities from both current models.
@@ -86,12 +133,23 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             field(saved.node, "ExtendedTooltip"),
             field(active.node, "ExtendedTooltip"),
             field(main.node, "ExtendedTooltip"),
-        ) && let Some(identity) = refreshed_identity(saved, active, main, &mut saved_ids)
+        ) && attr(saved, "name").is_some_and(|name| {
+            attr(active, "name") == Some(name) && attr(main, "name") == Some(name)
+        }) && attr(active, "id").is_some_and(|id| attr(main, "id") == Some(id))
         {
-            identities.insert(saved as *const XmlElement, identity);
+            if let Some((identity, id)) =
+                refreshed_identity(saved, active, main, &mut occupied_tooltip_ids)
+            {
+                identities.insert(saved as *const XmlElement, identity);
+                occupied_item_ids.insert(id);
+            }
+            let properties = shared_layout(saved, active, main, LAYOUT_PROPERTIES.iter().copied());
+            if !properties.is_empty() {
+                layouts.insert(saved as *const XmlElement, (main, properties));
+            }
         }
     }
-    if layouts.is_empty() && identities.is_empty() {
+    if layouts.is_empty() && identities.is_empty() && group_types.is_empty() {
         return None;
     }
     let projected_base = rewrite(base, &|node, children| {
@@ -99,10 +157,13 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             let (XmlNode::Element(element), XmlNode::Element(original)) = (child, original) else {
                 continue;
             };
-            if let Some(active) = identities.get(&(original as *const XmlElement)) {
+            let item = original as *const XmlElement;
+            let identity = identities.get(&item).copied();
+            let kind = group_types.get(&item).copied();
+            if identity.is_some() || kind.is_some() {
                 *element = XmlElement::with_parts(
-                    element.name().clone(),
-                    active.attributes().to_vec(),
+                    kind.unwrap_or(element.name()).clone(),
+                    identity.unwrap_or(element).attributes().to_vec(),
                     element.children().to_vec(),
                 );
             }
@@ -130,12 +191,47 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
     .ok()
 }
 
+// The current model can insert or relocate a group without changing the identity of its item.
+// EDT looks up the item by model name across the form. Require its current ID and kind as well.
+pub(super) fn matching_main_form_item<'scope, 'xml>(
+    controls: &'scope [Control<'xml>],
+    active: &Control<'_>,
+) -> Option<&'scope Control<'xml>> {
+    let &(_, id, name) = active.path.last()?;
+    if !(1..1_000_000).contains(&id) {
+        return None;
+    }
+    let mut matches = controls.iter().filter(|control| {
+        control
+            .path
+            .last()
+            .is_some_and(|&(_, other_id, other_name)| other_id == id || other_name == name)
+    });
+    let current = matches.next()?;
+    (matches.next().is_none() && current.path.last() == active.path.last()).then_some(current)
+}
+
+fn shared_layout<'a>(
+    saved: &XmlElement,
+    active: &'a XmlElement,
+    main: &XmlElement,
+    keys: impl Iterator<Item = &'static str>,
+) -> Vec<(&'static str, Option<&'a XmlElement>)> {
+    keys.filter_map(|key| {
+        let previous = scalar_property(saved, key)?;
+        let current = scalar_property(active, key)?;
+        (previous != current && scalar_property(main, key)? == current)
+            .then_some((key, field(active, key)?))
+    })
+    .collect()
+}
+
 fn refreshed_identity<'a>(
     saved: &XmlElement,
     active: &'a XmlElement,
     main: &XmlElement,
     occupied: &mut BTreeSet<i64>,
-) -> Option<&'a XmlElement> {
+) -> Option<(&'a XmlElement, i64)> {
     let proposed = attr(active, "id")?;
     let proposed_id = proposed.parse::<i64>().ok()?;
     let name = attr(main, "name")?;
@@ -152,14 +248,14 @@ fn refreshed_identity<'a>(
         && identity_only(saved)
         && identity_only(active)
         && occupied.insert(proposed_id))
-    .then_some(active)
+    .then_some((active, proposed_id))
 }
 
 fn unique_counterpart<'a, 'xml>(
     controls: &'a [Control<'xml>],
     saved: &Control<'_>,
 ) -> Option<&'a Control<'xml>> {
-    let &(kind, _, name) = saved.path.last()?;
+    let &(_, _, name) = saved.path.last()?;
     let mut matches = controls.iter().filter(|other| {
         other
             .path
@@ -168,11 +264,18 @@ fn unique_counterpart<'a, 'xml>(
     });
     let current = matches.next()?;
     (matches.next().is_none()
-        && current.path.last()?.0 == kind
         && current.path.len() == saved.path.len()
-        && current.path.iter().zip(&saved.path).all(
-            |(&(current_kind, _, current_name), &(saved_kind, _, saved_name))| {
-                current_kind == saved_kind && current_name == saved_name
+        && current.path.iter().zip(&saved.path).enumerate().all(
+            |(
+                index,
+                (&(current_kind, current_id, current_name), &(saved_kind, saved_id, saved_name)),
+            )| {
+                current_name == saved_name
+                    && (current_kind == saved_kind
+                        || (index + 1 == saved.path.len()
+                            && current_id == saved_id
+                            && saved_kind == "Page"
+                            && current_kind == "UsualGroup"))
             },
         ))
     .then_some(current)
@@ -300,5 +403,78 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(super::attr(tooltip, "id"), Some("16"));
+    }
+
+    #[test]
+    fn refreshes_moved_borrowed_items_and_preserves_unproven_values() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let field = |id, width, tip_id, tip_fields: &str| {
+            format!(
+                "<InputField name='Counterparty' id='{id}'><Width>{width}</Width><ContextMenu name='CounterpartyMenu' id='22'/><ExtendedTooltip name='CounterpartyTip' id='{tip_id}'>{tip_fields}</ExtendedTooltip></InputField>"
+            )
+        };
+        let panel = |name, body: &str| {
+            format!(
+                "<ChildItems><UsualGroup name='{name}' id='10'><ChildItems>{body}</ChildItems></UsualGroup></ChildItems>"
+            )
+        };
+        let main = wrap(&panel(
+            "MainPanel",
+            &field(21, 12, 22, "<MaxWidth>40</MaxWidth>"),
+        ));
+        let derived = panel("OtherPanel", &field(21, 12, 22, "<MaxWidth>40</MaxWidth>"));
+        let snapshot = panel("OtherPanel", &field(11, 6, 12, ""));
+        let borrowed = wrap(&format!(
+            "{derived}<BaseForm version='2.20'>{snapshot}</BaseForm>"
+        ));
+        let projected = project(borrowed.as_bytes(), main.as_bytes()).unwrap();
+        let expected = wrap(&format!(
+            "{derived}<BaseForm version='2.20'>{derived}</BaseForm>"
+        ));
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+        let different = main.replace("id='21'", "id='31'");
+        assert!(project(borrowed.as_bytes(), different.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn refreshes_a_saved_page_when_both_current_models_have_a_usual_group() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let controls = |kind, fields: &str| {
+            format!(
+                "<ChildItems><{kind} name='CompanyCodes' id='21'>{fields}<ChildItems><LabelDecoration name='TaxCode' id='22'/></ChildItems></{kind}></ChildItems>"
+            )
+        };
+        let main = wrap(&controls(
+            "UsualGroup",
+            "<Group>Vertical</Group><Representation>None</Representation>",
+        ));
+        let current = controls(
+            "UsualGroup",
+            "<Group>Vertical</Group><Representation>None</Representation>",
+        );
+        let old = controls("Page", "<Group>Horizontal</Group>");
+        let borrowed = wrap(&format!(
+            "{current}<BaseForm version='2.20'>{old}</BaseForm>"
+        ));
+        let projected = project(borrowed.as_bytes(), main.as_bytes()).unwrap();
+        let expected = wrap(&format!(
+            "{current}<BaseForm version='2.20'>{current}</BaseForm>"
+        ));
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+        let extra_page_data = borrowed.replace(
+            "<Group>Horizontal</Group>",
+            "<Group>Horizontal</Group><TitleDataPath>99</TitleDataPath>",
+        );
+        assert!(project(extra_page_data.as_bytes(), main.as_bytes()).is_none());
     }
 }

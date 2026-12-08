@@ -277,6 +277,52 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
 }
 
 #[test]
+fn edt_empty_picture_captions_use_the_typed_form_dictionary_key() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField">
+    <name>Logo</name>
+    <extInfo x:type="f:ImageFieldExtInfo"><nonselectedPictureText><key>en</key><value>Add logo</value></nonselectedPictureText></extInfo>
+  </items>
+  <items x:type="f:FormField">
+    <name>Other</name>
+    <extInfo x:type="f:InputFieldExtInfo"><nonselectedPictureText><key>en</key><value>Keep this</value></nonselectedPictureText></extInfo>
+  </items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            "Item.Logo.NonselectedPictureText=Adaugă logo\nItem.Other.NonselectedPictureText=Unsupported field\n"
+                .as_bytes()
+                .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains(
+        "<nonselectedPictureText><key>ro</key><value>Adaugă logo</value></nonselectedPictureText>"
+    ));
+    assert!(output.contains(
+        "<nonselectedPictureText><key>en</key><value>Keep this</value></nonselectedPictureText>"
+    ));
+    assert!(!output.contains("Unsupported field"));
+}
+
+#[test]
 fn edt_group_captions_and_tooltip_holders_use_form_dictionary_keys() {
     let path = "src/CommonForms/Details/Form.form";
     let form = r#"

@@ -46,6 +46,14 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
     let base_controls = controls(base)?;
     let main_controls = controls(main)?;
     let mut updates = BTreeMap::new();
+    // The exact adopted form UUID also identifies the root caption. The root
+    // is not part of ChildItems, so compare its two layouts directly.
+    if let Some(property) = inherited_property(base, own, main, "Title") {
+        updates.insert(base as *const XmlElement, (vec![property], own));
+    }
+    if let Some(property) = inherited_active_property(base, own, main, "Title") {
+        updates.insert(own as *const XmlElement, (vec![property], own));
+    }
     for saved in &base_controls {
         if matching_control(&base_controls, saved).is_none() {
             continue;
@@ -60,11 +68,15 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
             matching_extended_tooltips(saved.node, live.node, parent.node),
         );
         for (saved, live, parent) in layers {
-            let choice_list = inherited_choice_captions(saved, live, parent);
             let base_properties: Vec<_> = LOCALIZED_PROPERTIES
                 .iter()
                 .filter_map(|name| inherited_property(saved, live, parent, name))
-                .chain(choice_list.iter().cloned())
+                .chain(inherited_choice_captions(
+                    saved,
+                    live,
+                    parent,
+                    ChoiceScope::Saved,
+                ))
                 .collect();
             if !base_properties.is_empty() {
                 updates.insert(saved as *const XmlElement, (base_properties, live));
@@ -72,7 +84,12 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
             let active_properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
                 .iter()
                 .filter_map(|name| inherited_active_property(saved, live, parent, name))
-                .chain(choice_list)
+                .chain(inherited_choice_captions(
+                    saved,
+                    live,
+                    parent,
+                    ChoiceScope::Active,
+                ))
                 .collect();
             if !active_properties.is_empty() {
                 updates.insert(live as *const XmlElement, (active_properties, live));
@@ -105,12 +122,20 @@ fn matching_extended_tooltips<'a>(
         .then_some((saved, live, parent))
 }
 
-/// ChoiceList is one ordered property in the model. Its typed values and
-/// every saved locale must match before any caption inherits another value.
+#[derive(Clone, Copy)]
+enum ChoiceScope {
+    Saved,
+    Active,
+}
+
+/// ChoiceList is one ordered model property. Match all typed values and the
+/// active source captions before synchronizing the saved counterpart. Only
+/// unchanged active lists inherit translations, by comparing every locale.
 fn inherited_choice_captions(
     saved: &XmlElement,
     live: &XmlElement,
     main: &XmlElement,
+    target: ChoiceScope,
 ) -> Option<XmlElement> {
     let saved = field(saved, "ChoiceList")??;
     let live = field(live, "ChoiceList")??;
@@ -144,13 +169,18 @@ fn inherited_choice_captions(
                     localized_variants(live)?,
                     localized_variants(main)?,
                 );
-                if !same_localized_variants(&saved_map, &live_map)
-                    || !shares_first_translation(&live_map, main_map.first()?)
+                if !shares_first_translation(&live_map, main_map.first()?)
+                    || (matches!(target, ChoiceScope::Active)
+                        && !same_localized_variants(&saved_map, &live_map))
                 {
                     return None;
                 }
-                if let Some(replacement) = merge_translations(live, &live_map, &main_map) {
-                    changes.insert(live as *const XmlElement, replacement);
+                let (property, variants) = match target {
+                    ChoiceScope::Saved => (saved, &saved_map),
+                    ChoiceScope::Active => (live, &live_map),
+                };
+                if let Some(replacement) = merge_translations(property, variants, &main_map) {
+                    changes.insert(property as *const XmlElement, replacement);
                 }
             }
             _ => return None,
@@ -159,7 +189,11 @@ fn inherited_choice_captions(
     if changes.is_empty() {
         return None;
     }
-    Some(rewrite(live, &|parent, children| {
+    let selected = match target {
+        ChoiceScope::Saved => saved,
+        ChoiceScope::Active => live,
+    };
+    Some(rewrite(selected, &|parent, children| {
         for (child, original) in children.iter_mut().zip(parent.children()) {
             if let XmlNode::Element(original) = original
                 && let Some(replacement) = changes.get(&(original as *const XmlElement))
@@ -241,32 +275,66 @@ fn inherited_property(
     name: &str,
 ) -> Option<XmlElement> {
     let main_property = field(main, name)??;
-    let main_variants = localized_variants(main_property)?;
+    let kind = saved.name().raw();
+    let rich_title = name == "Title"
+        && matches!(kind, "LabelDecoration" | "ExtendedTooltip")
+        && attr(main_property, "formatted") == Some("true");
+    let main_variants = localized_variants_with_rich_title(main_property, rich_title)?;
     let source = main_variants.first()?;
     if source.text.trim().is_empty() {
         return None;
     }
-    let can_refresh_title = || {
-        name == "Title"
-            && matches!(saved.name().raw(), "Button" | "InputField")
-            && field(live, "Title")
-                .flatten()
-                .and_then(localized_variants)
-                .is_some_and(|variants| shares_first_translation(&variants, source))
+    let shares_current_source = || {
+        field(live, name)
+            .flatten()
+            .filter(|property| (attr(property, "formatted") == Some("true")) == rich_title)
+            .and_then(|property| localized_variants_with_rich_title(property, rich_title))
+            .is_some_and(|variants| shares_first_translation(&variants, source))
     };
     let Some(saved_property) = field(saved, name)? else {
-        return can_refresh_title().then(|| main_property.clone());
+        let supported =
+            refreshable_saved_caption(name, kind) || (name, kind) == ("Format", "LabelField");
+        return (supported && shares_current_source()).then(|| main_property.clone());
     };
-    let saved_variants = localized_variants(saved_property)?;
+    if (attr(saved_property, "formatted") == Some("true")) != rich_title {
+        return None;
+    }
+    let saved_variants = localized_variants_with_rich_title(saved_property, rich_title)?;
     let first_saved = saved_variants.first()?;
-    let stale_title = first_saved.language == source.language
+    let stale_caption = first_saved.language == source.language
         && !first_saved.text.trim().is_empty()
         && first_saved.text != source.text;
-    if shares_first_translation(&saved_variants, source) || (stale_title && can_refresh_title()) {
+    if shares_first_translation(&saved_variants, source)
+        || (stale_caption && refreshable_saved_caption(name, kind) && shares_current_source())
+    {
         merge_translations(saved_property, &saved_variants, &main_variants)
     } else {
         None
     }
+}
+
+fn refreshable_saved_caption(property: &str, kind: &str) -> bool {
+    matches!(
+        (property, kind),
+        (
+            "Title",
+            "Button"
+                | "CheckBoxField"
+                | "ExtendedTooltip"
+                | "InputField"
+                | "LabelDecoration"
+                | "LabelField"
+                | "Page"
+                | "PictureDecoration"
+                | "Popup"
+                | "RadioButtonField"
+                | "SpreadSheetDocumentField"
+                | "UsualGroup"
+        ) | (
+            "ToolTip",
+            "InputField" | "LabelDecoration" | "RadioButtonField" | "UsualGroup"
+        ) | ("InputHint", "InputField")
+    )
 }
 
 struct LocalizedVariant<'a> {
@@ -329,11 +397,19 @@ fn merge_translations(
 }
 
 fn localized_variants(property: &XmlElement) -> Option<Vec<LocalizedVariant<'_>>> {
-    let plain_title = property.name().raw() == "Title"
+    localized_variants_with_rich_title(property, false)
+}
+
+fn localized_variants_with_rich_title(
+    property: &XmlElement,
+    allow_rich_title: bool,
+) -> Option<Vec<LocalizedVariant<'_>>> {
+    let formatted_title = property.name().raw() == "Title"
         && property.attributes().len() == 1
-        && attr(property, "formatted") == Some("false")
+        && (attr(property, "formatted") == Some("false")
+            || (allow_rich_title && attr(property, "formatted") == Some("true")))
         && has_only_element_children(property);
-    if !is_plain_container(property) && !plain_title {
+    if !is_plain_container(property) && !formatted_title {
         return None;
     }
     let mut languages = BTreeSet::new();
@@ -422,17 +498,48 @@ fn adopts_choice_captions_only_when_every_saved_choice_is_unchanged() {
     };
     let saved = XmlReader::from_slice(choice("ready", "Old caption").as_bytes()).unwrap();
     let current = XmlReader::from_slice(choice("ready", "Main caption").as_bytes()).unwrap();
-    let replacement =
-        inherited_choice_captions(saved.root(), saved.root(), current.root()).unwrap();
+    let replacement = inherited_choice_captions(
+        saved.root(),
+        saved.root(),
+        current.root(),
+        ChoiceScope::Active,
+    )
+    .unwrap();
     let (value, caption) = choice_item(elements(&replacement).next().unwrap()).unwrap();
     assert!(!elements(&value).any(|part| part.name().raw() == "Presentation"));
     let entries = localized_variants(caption.unwrap()).unwrap();
     assert!(entries.iter().any(|value| value.text == "Main caption"));
 
     let changed = XmlReader::from_slice(choice("different", "Old caption").as_bytes()).unwrap();
-    assert!(inherited_choice_captions(saved.root(), changed.root(), current.root()).is_none());
+    for target in [ChoiceScope::Active, ChoiceScope::Saved] {
+        assert!(
+            inherited_choice_captions(saved.root(), changed.root(), current.root(), target)
+                .is_none()
+        );
+    }
     let changed = XmlReader::from_slice(choice("ready", "Own caption").as_bytes()).unwrap();
-    assert!(inherited_choice_captions(saved.root(), changed.root(), current.root()).is_none());
+    assert!(
+        inherited_choice_captions(
+            saved.root(),
+            changed.root(),
+            current.root(),
+            ChoiceScope::Active
+        )
+        .is_none()
+    );
+    let old_source = choice("ready", "Old caption").replace(">Ready<", ">Old source<");
+    let old_source = XmlReader::from_slice(old_source.as_bytes()).unwrap();
+    let replacement = inherited_choice_captions(
+        old_source.root(),
+        changed.root(),
+        current.root(),
+        ChoiceScope::Saved,
+    )
+    .unwrap();
+    assert!(source_elements_equal(
+        &replacement,
+        field(current.root(), "ChoiceList").unwrap().unwrap()
+    ));
 }
 
 #[cfg(test)]
@@ -468,6 +575,29 @@ mod tests {
         format!(
             "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'>{active}{base}</Form>"
         )
+    }
+
+    #[test]
+    fn inherits_the_root_title_in_both_layouts_until_the_active_title_is_changed() {
+        let old_title = title(&[("en", "Settings"), ("ro", "Titlu vechi")]);
+        let main_title = title(&[("en", "Settings"), ("ro", "Setări")]);
+        let override_title = title(&[("en", "Settings"), ("ro", "Acces local")]);
+        let main = form(&main_title, None);
+        let own = form(&old_title, Some(&old_title));
+        let expected = form(&main_title, Some(&main_title));
+        let projected = project(own.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+
+        let own = form(&override_title, Some(&old_title));
+        let expected = form(&override_title, Some(&main_title));
+        let projected = project(own.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
     }
 
     #[test]
@@ -740,7 +870,6 @@ mod tests {
             &active_tip.replace("Eigener Hinweis", "Hinweis"),
         );
         let missing_saved_tip = form(&matching_active, Some(&layout("InputField", "")));
-        assert!(project(missing_saved_tip.as_bytes(), main.as_bytes()).is_none());
         let mismatched_saved = form(
             &matching_active,
             Some(&layout(
@@ -748,7 +877,56 @@ mod tests {
                 &saved_tip.replace("Hinweis", "Alter Hinweis"),
             )),
         );
-        assert!(project(mismatched_saved.as_bytes(), main.as_bytes()).is_none());
+        let expected = form(&matching_active, Some(&layout("InputField", &main_tip)));
+        for authored in [missing_saved_tip, mismatched_saved] {
+            let completed = project(authored.as_bytes(), main.as_bytes()).unwrap();
+            assert!(equal_ignoring_source_formatting(
+                &completed,
+                expected.as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn restores_a_missing_saved_label_format_from_its_current_main_counterpart() {
+        let active_value = localized("Format", &[("en", "NZ=0.00"), ("ro", "NZ=0.00")]);
+        let main_value = localized("Format", &[("en", "NZ=0.00"), ("ro", "NZ=0,00")]);
+        let active = layout("LabelField", &active_value);
+        let main = form(&layout("LabelField", &main_value), None);
+        let expected = form(&active, Some(&layout("LabelField", &main_value)));
+        let own = form(&active, Some(&layout("LabelField", "")));
+        let projected = project(own.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+        let unrelated = own.replacen("NZ=0.00", "NZ=1.00", 1);
+        assert!(project(unrelated.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn preserves_the_formatted_title_kind_when_localizing_a_saved_decoration() {
+        let rich_title = |ro: &str| {
+            title(&[("en", "&lt;link Details&gt;Open&lt;/&gt;"), ("ro", ro)]).replacen(
+                "<Title>",
+                "<Title formatted='true'>",
+                1,
+            )
+        };
+        let authored = rich_title("&lt;link Details&gt;Vezi&lt;/&gt;");
+        let current = rich_title("&lt;link Details&gt;Arată&lt;/&gt;");
+        let active = layout("LabelDecoration", &authored);
+        let main = form(&layout("LabelDecoration", &current), None);
+        let own = form(&active, Some(&layout("LabelDecoration", &authored)));
+        let expected = form(&active, Some(&layout("LabelDecoration", &current)));
+        let projected = project(own.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+
+        let plain_main = main.replace("formatted='true'", "formatted='false'");
+        assert!(project(own.as_bytes(), plain_main.as_bytes()).is_none());
     }
 
     #[test]

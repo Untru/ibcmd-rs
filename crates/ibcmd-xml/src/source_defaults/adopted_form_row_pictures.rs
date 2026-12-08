@@ -6,6 +6,7 @@ use super::adopted_form_commands::{Control, controls, form, matching_control, re
 use super::adopted_form_data_paths::{
     attributes, data_path, field, has_native_type_prefixes, is_dynamic_list,
 };
+use super::adopted_form_layout::matching_main_form_item;
 use super::{attr, elements, scalar};
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
@@ -127,7 +128,7 @@ pub fn project_inherited_form_picture_decorations(
         {
             continue;
         }
-        let Some(parent) = matching_control(&main_controls, live) else {
+        let Some(parent) = matching_main_form_item(&main_controls, live) else {
             continue;
         };
         let Some(saved) = matching_control(&base_controls, live)
@@ -350,6 +351,19 @@ mod tests {
                 clean.as_bytes()
             ));
         }
+        let panel = |name, body: &str| {
+            format!("<ChildItems><UsualGroup id='4' name='{name}'>{body}</UsualGroup></ChildItems>")
+        };
+        let moved = panel("ExtensionPanel", &control(picture));
+        let original_panel = wrap(panel("MainPanel", &control(picture)));
+        let adopted = wrap(format!(
+            "{moved}<BaseForm version='2.20'>{moved}</BaseForm>"
+        ));
+        let projected = project(adopted.as_bytes(), original_panel.as_bytes()).unwrap();
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            adopted.replace(picture, "").as_bytes()
+        ));
         for changed in [
             own.replacen("id='1'", "id='2'", 1),
             own.replacen("<BaseForm", "<BaseForm xmlns:xr='urn:wrong'", 1),

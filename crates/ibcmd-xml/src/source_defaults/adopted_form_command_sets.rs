@@ -196,12 +196,26 @@ pub fn project_inherited_table_command_sets(expected: &[u8], inherited: &[u8]) -
         {
             continue;
         }
-        let Some(exclusions) = command_set(control.node) else {
+        let Some(exclusions) = command_set(inherited.node) else {
             continue;
         };
-        if command_set(active.node).as_ref() != Some(&exclusions)
-            || command_set(inherited.node).as_ref() != Some(&exclusions)
-        {
+        if command_set(active.node).as_ref() != Some(&exclusions) {
+            continue;
+        }
+        if command_set(control.node).as_ref() != Some(&exclusions) {
+            // A detached snapshot can already omit the unreachable table
+            // exclusions. The live copy still reports the same inherited
+            // set, even though neither extension layer has a data source.
+            if matches!(field(control.node, COMMAND_SET), Some(None))
+                && [own_path, base_path]
+                    .into_iter()
+                    .all(|path| matches!(path, None | Some("0")))
+                && exclusions
+                    .iter()
+                    .all(|name| PROMOTED_DYNAMIC_LIST_COMMANDS.contains(name))
+            {
+                unbound.insert(active.node as *const _);
+            }
             continue;
         }
         // FormExtensionService skips EXCLUDED_COMMANDS for a Table if it
@@ -283,6 +297,30 @@ fn inherited_dynamic_list_only_excludes_available_root_commands() {
         expected.as_bytes()
     ));
 
+    let settings = "<Attributes><ConditionalAppearance/></Attributes>";
+    let source_with_settings = form(&format!(
+        "{inherited_set}{settings}<BaseForm version='2.20'>{empty_set}{settings}</BaseForm>"
+    ));
+    let projected =
+        project_inherited_root_command_sets(source_with_settings.as_bytes(), main.as_bytes())
+            .unwrap();
+    let expected = form(&format!(
+        "{}{settings}<BaseForm version='2.20'>{settings}</BaseForm>",
+        commands(&["CustomizeForm", "RestoreValues"])
+    ));
+    assert!(equal_ignoring_source_formatting(
+        &projected,
+        expected.as_bytes()
+    ));
+    for invalid in [
+        "<ConditionalAppearance xmlns='urn:example'/>",
+        "<ConditionalAppearance/><ConditionalAppearance/>",
+        "<ConditionalAppearance id='1'/>",
+    ] {
+        let invalid = source_with_settings.replacen("<ConditionalAppearance/>", invalid, 1);
+        assert!(project_inherited_root_command_sets(invalid.as_bytes(), main.as_bytes()).is_none());
+    }
+
     let mixed = commands(&["Find", "TypoOrFutureCommand"]);
     let unknown = commands(&["TypoOrFutureCommand"]);
     let source_with_unknown = form(&format!(
@@ -352,6 +390,28 @@ fn only_unbound_tables_with_unchanged_exclusions_omit_the_command_set() {
         &projected,
         expected.as_bytes()
     ));
+
+    let detached = snapshot(&table("", ""));
+    let without_snapshot_exclusions = form(&table("", set), &detached);
+    let expected = form(&table("", ""), &detached);
+    let projected = project_inherited_table_command_sets(
+        without_snapshot_exclusions.as_bytes(),
+        main.as_bytes(),
+    )
+    .unwrap();
+    assert!(equal_ignoring_source_formatting(
+        &projected,
+        expected.as_bytes()
+    ));
+    let unsupported = without_snapshot_exclusions.replace("Change", "TypoOrFutureCommand");
+    let main_with_unsupported = main.replace("Change", "TypoOrFutureCommand");
+    assert!(
+        project_inherited_table_command_sets(
+            unsupported.as_bytes(),
+            main_with_unsupported.as_bytes(),
+        )
+        .is_none()
+    );
 
     let active_bound = form(&table(path, set), &snapshot(&table("", set)));
     let expected = form(&table(path, set), &snapshot(&table("", "")));

@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use super::adopted_form_commands::{Control, controls, form, matching_control, rewrite, snapshot};
 use super::adopted_form_data_paths::{attributes, data_path, field, has_native_type_prefixes};
 use super::{attr, elements};
-use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
+use crate::{
+    AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter, source_elements_equal,
+};
 
 type Attributes<'a> = Vec<(&'a str, i64, &'a XmlElement)>;
 
@@ -27,6 +29,20 @@ impl<'a> Scope<'a> {
 
     fn same(&self, control: &Control<'_>) -> Option<&Control<'a>> {
         matching_control(&self.controls, control)
+    }
+
+    fn same_item(&self, control: &Control<'_>) -> Option<&Control<'a>> {
+        let &(kind, id, name) = control.path.last()?;
+        if id <= 0 {
+            return None;
+        }
+        let mut candidates = self.controls.iter().filter(|item| {
+            item.path
+                .last()
+                .is_some_and(|&(_, other_id, other_name)| other_id == id || other_name == name)
+        });
+        let item = candidates.next()?;
+        (candidates.next().is_none() && item.path.last() == Some(&(kind, id, name))).then_some(item)
     }
 }
 
@@ -79,6 +95,29 @@ impl AdoptedForm<'_> {
             .all(|&(candidate, local_id, _)| candidate != name && local_id != id)
     }
 
+    fn unresolved_in_snapshot(&self, name: &str) -> bool {
+        if name.contains('.') || !symbolic_path(name) {
+            return false;
+        }
+        let Some((id, main)) = attribute_of(&self.main, name) else {
+            return false;
+        };
+        let Some((active_id, active)) = attribute_of(&self.active, name) else {
+            return false;
+        };
+        id > 0
+            && active_id == id
+            && self
+                .base
+                .attributes
+                .iter()
+                .all(|&(candidate, local_id, _)| candidate != name && local_id != id)
+            && field(active, "Type")
+                .flatten()
+                .zip(field(main, "Type").flatten())
+                .is_some_and(|(active, main)| source_elements_equal(active, main))
+    }
+
     fn has_inherited_object_member(&self, path: &str) -> bool {
         let Some((name, member)) = path.split_once('.') else {
             return false;
@@ -124,14 +163,19 @@ impl AdoptedForm<'_> {
         let Some((base_id, base)) = attribute_of(&self.base, name) else {
             return false;
         };
-        active_id > 0
-            && active_id == base_id
-            && active_id != id
-            && attribute_type(active).is_some_and(|kind| {
-                attribute_type(base) == Some(kind)
-                    && attribute_of(&self.main, name).and_then(|(_, node)| attribute_type(node))
-                        == Some(kind)
-            })
+        if active_id <= 0 || active_id != base_id || active_id == id {
+            return false;
+        }
+        let Some((_, main)) = attribute_of(&self.main, name) else {
+            return false;
+        };
+        attribute_type(active).is_some_and(|kind| {
+            attribute_type(base) == Some(kind) && attribute_type(main) == Some(kind)
+        }) || (!path.contains('.')
+            && qualified_string_type(active).is_some()
+            && qualified_string_type(base)
+                .zip(qualified_string_type(main))
+                .is_some_and(|(base, main)| source_elements_equal(base, main)))
     }
 
     fn has_inherited_command(&self, name: &str, active_binding: bool) -> Option<bool> {
@@ -199,6 +243,31 @@ fn attribute_type(attribute: &XmlElement) -> Option<&str> {
     (nodes.next().is_none() && kind.name().raw() == "v8:Type")
         .then(|| text(kind))
         .flatten()
+}
+
+fn qualified_string_type(attribute: &XmlElement) -> Option<&XmlElement> {
+    let types = field(attribute, "Type")??;
+    let mut nodes = elements(types);
+    let kind = nodes.next()?;
+    let qualifiers = nodes.next()?;
+    let mut details = elements(qualifiers);
+    let length = details.next()?;
+    let allowed = details.next()?;
+    (nodes.next().is_none()
+        && details.next().is_none()
+        && types.attributes().is_empty()
+        && kind.name().raw() == "v8:Type"
+        && kind.attributes().is_empty()
+        && text(kind) == Some("xs:string")
+        && qualifiers.name().raw() == "v8:StringQualifiers"
+        && qualifiers.attributes().is_empty()
+        && length.name().raw() == "v8:Length"
+        && length.attributes().is_empty()
+        && text(length).is_some_and(|value| value.parse::<u32>().is_ok())
+        && allowed.name().raw() == "v8:AllowedLength"
+        && allowed.attributes().is_empty()
+        && matches!(text(allowed), Some("Variable" | "Fixed")))
+    .then_some(types)
 }
 
 fn commands(root: &XmlElement) -> Option<Vec<(&str, i64)>> {
@@ -306,20 +375,44 @@ fn clear_inherited_links(
     let Some(path) = text(binding.path) else {
         return;
     };
-    if !scope.is_main_only_path(path) {
-        return;
-    }
     let matching = |link: &&Binding<'_>| link.name == binding.name;
     let Some(main) = main.iter().find(matching) else {
         return;
     };
-    if text(main.path) != Some(path) || main.mode != binding.mode {
+    let Some(main_path) = text(main.path) else {
+        return;
+    };
+    if main.mode != binding.mode {
         return;
     }
-    if let Some(own) = active.iter().find(matching) {
-        if text(own.path) != Some(path) || own.mode != binding.mode {
-            return;
+    let own = active.iter().find(matching);
+    if path == main_path && scope.unresolved_in_snapshot(path) {
+        if own.is_some_and(|own| text(own.path) == Some(path) && own.mode == binding.mode) {
+            zero.insert(binding.path);
         }
+        return;
+    }
+    // An old snapshot can refer to a form attribute instead of the live
+    // member of the same name. Both resolved roots still belong solely to
+    // the main form and are unreachable in the extension's typed link.
+    let scoped_alias = |candidate: &str| {
+        let member = |full: &str, name: &str| {
+            full.split_once('.')
+                .is_some_and(|(_, member)| member == name)
+        };
+        (member(candidate, path) || member(path, candidate)) && scope.is_main_only_path(candidate)
+    };
+    if !scope.is_main_only_path(path)
+        || (main_path != path && !scoped_alias(main_path))
+        || own.is_some_and(|own| {
+            own.mode != binding.mode
+                || !text(own.path)
+                    .is_some_and(|own_path| own_path == path || scoped_alias(own_path))
+        })
+    {
+        return;
+    }
+    if let Some(own) = own {
         zero.insert(own.path);
     }
     zero.insert(binding.path);
@@ -404,12 +497,36 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
         let Some(active) = scope.active.same(control).map(|item| item.node) else {
             continue;
         };
-        let Some(main) = scope.main.same(control).map(|item| item.node) else {
-            continue;
-        };
         if scope.base.same(control).is_none() {
             continue;
         }
+        let Some(main) = scope.main.same(control).map(|item| item.node) else {
+            let Some(main_item) = scope.main.same_item(control) else {
+                continue;
+            };
+            if control.node.name().raw() == "Button"
+                && matches!(field(active, "CommandName"), Some(None))
+                && field(control.node, "CommandName")
+                    .flatten()
+                    .and_then(text)
+                    .is_some_and(|binding| binding.starts_with("Form.Command."))
+            {
+                clear_inherited_command(&scope, control.node, active, main_item.node, &mut zero);
+            }
+            // A retained field can move with its containing group. EDT
+            // resolves the typed member through the form attribute, not the
+            // layout ancestors. Both extension layers still identify the
+            // same item and the live main form must agree on its binding.
+            if project_typed
+                && let Some(Some(path)) = data_path(active)
+                && data_path(control.node) == Some(None)
+                && scope.has_inherited_object_member(path)
+                && data_path(main_item.node) == Some(Some(path))
+            {
+                omit.insert(field(active, "DataPath")?? as *const XmlElement);
+            }
+            continue;
+        };
         if let Some(Some(path)) = data_path(active)
             && data_path(control.node) == Some(None)
             && data_path(main) == Some(Some(path))
@@ -424,6 +541,13 @@ pub fn project_inherited_form_bindings(expected: &[u8], inherited: &[u8]) -> Opt
                 // rebinds the main attribute in both extension layouts.
                 restore_data.insert(control.node as *const XmlElement, (active, main));
             }
+        }
+        if let Some(Some(path)) = data_path(control.node)
+            && data_path(active) == Some(Some(path))
+            && data_path(main) == Some(Some(path))
+            && scope.unresolved_in_snapshot(path)
+        {
+            omit.insert(field(control.node, "DataPath")?? as *const XmlElement);
         }
         if control.node.name().raw() == "Table"
             && project_typed
@@ -795,6 +919,157 @@ mod tests {
 
         let local = active.replace("cfg:CatalogObject.Sample", "cfg:ValueTable");
         let source = root(&local, &snapshot_of(&snapshot));
+        assert!(project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn moved_field_keeps_the_identity_of_its_inherited_object_member() {
+        let controls = |members| {
+            format!(
+                r#"<ChildItems><InputField name="Description" id="7">{members}</InputField></ChildItems>"#
+            )
+        };
+        let group = |controls, id| {
+            format!(
+                r#"<ChildItems><UsualGroup name="Group" id="{id}">{controls}</UsualGroup></ChildItems>"#
+            )
+        };
+        let binding = "<DataPath>Value.Description</DataPath>";
+        let declaration = attribute("Value", 1, "cfg:CatalogObject.Sample");
+        let detached = group(controls(""), 5);
+        let active = group(controls(binding), 5);
+        let source = root(&format!("{active}{declaration}"), &snapshot_of(&detached));
+        let main = root(&format!("{}{declaration}", controls(binding)), "");
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            source.replace(binding, "").as_bytes()
+        ));
+
+        for changed_main in [
+            main.replace("Value.Description", "Value.Other"),
+            main.replace(r#"id="7""#, r#"id="8""#),
+            main.replace(
+                "</ChildItems>",
+                r#"<InputField name="Other" id="7"/></ChildItems>"#,
+            ),
+        ] {
+            assert!(
+                project_inherited_form_bindings(source.as_bytes(), changed_main.as_bytes())
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn moved_button_zeros_only_its_unresolved_snapshot_command() {
+        let inherited = r#"<ChildItems><Button name="Print" id="7"><CommandName>Form.Command.Print</CommandName></Button></ChildItems>"#;
+        let own = inherited.replace("<CommandName>Form.Command.Print</CommandName>", "");
+        let group = |body: &str| {
+            format!(
+                r#"<ChildItems><ButtonGroup name="Tools" id="10">{body}</ButtonGroup></ChildItems>"#
+            )
+        };
+        let source = root(&group(&own), &snapshot_of(&group(inherited)));
+        let main = root(
+            &format!(r#"{inherited}<Commands><Command name="Print" id="8"/></Commands>"#),
+            "",
+        );
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            source.replace("Form.Command.Print", "0").as_bytes()
+        ));
+
+        let changed = root(
+            &group(&inherited.replace("Form.Command.Print", "Form.Command.Own")),
+            &snapshot_of(&group(inherited)),
+        );
+        assert!(project_inherited_form_bindings(changed.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn rebound_string_with_unchanged_snapshot_qualifiers_restores_its_path() {
+        let binding = "<DataPath>Status</DataPath>";
+        let scalar = |id, length| {
+            format!(
+                r#"<Attributes><Attribute name="Status" id="{id}"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>{length}</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute></Attributes>"#
+            )
+        };
+        let active = format!("{}{}", field_with(binding, ""), scalar(20, 15));
+        let base = format!("{}{}", field_with("", ""), scalar(20, 12));
+        let main = root(&format!("{}{}", field_with(binding, ""), scalar(2, 12)), "");
+        let source = root(&active, &snapshot_of(&base));
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        let expected = root(
+            &active,
+            &snapshot_of(&format!("{}{}", field_with(binding, ""), scalar(20, 12))),
+        );
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+        let changed_main = main.replace(">12<", ">13<");
+        assert!(
+            project_inherited_form_bindings(source.as_bytes(), changed_main.as_bytes()).is_none()
+        );
+    }
+
+    #[test]
+    fn inherited_attribute_keeps_live_bindings_when_absent_from_the_snapshot() {
+        let path = "<DataPath>Warehouse</DataPath>";
+        let links = format!(
+            "<ChoiceParameterLinks>{}</ChoiceParameterLinks>",
+            link("Filter.Owner", "Warehouse")
+        );
+        let layout = field_with(path, &links);
+        let declaration = attribute("Warehouse", 6, "cfg:CatalogRef.Warehouses");
+        let active = format!("{layout}{declaration}");
+        let main = root(&active, "");
+        let source = root(&active, &snapshot_of(&layout));
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        let expected_snapshot = field_with("", &links.replace(">Warehouse<", ">0<"));
+        let expected = root(&active, &snapshot_of(&expected_snapshot));
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+
+        let base_local = root(&active, &snapshot_of(&active));
+        assert!(project_inherited_form_bindings(base_local.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn inherited_link_clears_both_unreachable_forms_of_the_same_member() {
+        let layout = |path| {
+            field_with(
+                "",
+                &format!(
+                    "<ChoiceParameterLinks>{}</ChoiceParameterLinks>",
+                    link("Filter.Approved", path),
+                ),
+            )
+        };
+        let active = layout("Request.Approved");
+        let detached = layout("Approved");
+        let declarations = r#"<Attributes><Attribute name="Request" id="1"/><Attribute name="Approved" id="2"/></Attributes>"#;
+        let main = root(&format!("{active}{declarations}"), "");
+        let source = root(&active, &snapshot_of(&detached));
+        let projected =
+            project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).unwrap();
+        let normalized = layout("0");
+        let expected = root(&normalized, &snapshot_of(&normalized));
+        assert!(crate::equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+
+        let local = format!("{active}{}", attribute("Approved", 20, "xs:boolean"));
+        let source = root(&local, &snapshot_of(&detached));
         assert!(project_inherited_form_bindings(source.as_bytes(), main.as_bytes()).is_none());
     }
 
