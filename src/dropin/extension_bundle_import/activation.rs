@@ -126,6 +126,11 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
         "requested extension apply source/profile differs"
     );
     if let Some(path) = &config.file_infobase {
+        super::super::file_apply::require_options(request)?;
+        ensure!(
+            request.expected_stage.is_none(),
+            "File extension apply does not accept an expected main-configuration stage"
+        );
         return super::file::apply_existing(path, name, version, common.temp.as_deref());
     }
     if let Some(target) = config.postgres()? {
