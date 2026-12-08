@@ -334,6 +334,13 @@ fn apply_template(
                 options.source_language,
                 targets,
             )?;
+            // Removing the last language leaves no content. Keep the empty
+            // value rather than preserving the old entries' indentation.
+            if output.iter().all(|node| {
+                matches!(node, XmlNode::Text(text) if text.value().bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
+            }) {
+                output.clear();
+            }
             applied.insert(key.as_str());
         }
         if !missing_languages.is_empty()

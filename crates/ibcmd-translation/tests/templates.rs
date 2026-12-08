@@ -418,7 +418,7 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
         )
         .replace(
             "<parameter>SameName</parameter>",
-            "<tl><v8:item><v8:lang>ro</v8:lang><v8:content>Target only</v8:content></v8:item></tl>",
+            "<tl>\n <v8:item><v8:lang>ro</v8:lang><v8:content>Target only</v8:content></v8:item>\n</tl>",
         );
     let unbound = "src/CommonTemplates/Unbound/Template.mxlx";
     let tree = SourceTree::new(
@@ -447,6 +447,10 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
     assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
     assert!(!content.contains("Stale"));
     assert!(!content.contains("Target only"));
+    assert!(
+        content.contains("<tl/>") || content.contains("<tl></tl>"),
+        "{content}"
+    );
     assert!(
         translated
             .inventory

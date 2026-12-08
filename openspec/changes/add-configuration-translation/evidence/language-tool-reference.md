@@ -386,7 +386,9 @@ key remains eligible when the assignment key is absent for that language.
 In a spreadsheet with a matching context dictionary, including a dictionary
 with no entries, `fill-from-source` rebuilds the selected target variants.
 A missing cell translation uses the source text, and a target-only variant
-is removed when the cell has no source text. A spreadsheet with no matching
+is removed when the cell has no source text. If that clears the last variant,
+the localized element stays present with an empty value, without indentation
+left over from the removed entries. A spreadsheet with no matching
 context dictionary retains its embedded variants. A parameter-filled cell
 can carry editor text in the EDT model. The packed cell stores the parameter
 and has no localized static label.
