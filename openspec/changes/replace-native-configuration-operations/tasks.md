@@ -279,6 +279,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   service rows, held physical identity, sealed inverse and drift refusal.
   [Evidence](evidence/postgres-existing-enum-order.md).
   [Design](design-postgres-existing-enum-order.md).
+- [ ] 7au (#817). Roundtrip mixed primitive and reference Constant types in
+  XML 2.20 and 2.21, with exact qualifier ownership and ordering.
+  [Design](design-constant-xml-type-unions.md).
 - [ ] 7av (#817). Transfer the verified 8.5.1.1529 SQL Server retained
   Catalog comment and additive string-field route. Verify exact physical
   allocation, records, recovery and refusal on a disposable database.

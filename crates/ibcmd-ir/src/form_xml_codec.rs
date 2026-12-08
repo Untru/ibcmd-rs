@@ -16,26 +16,7 @@ use crate::migrate::migrate_form;
 const BASE_FORM_TAG: &str = "BaseForm";
 
 /// All managed-form field XML tags served by the rev-37 / rev-48 field record.
-pub const FORM_FIELD_TAGS: &[&str] = &[
-    "InputField",
-    "LabelField",
-    "CheckBoxField",
-    "PictureField",
-    "RadioButtonField",
-    "SpreadSheetDocumentField",
-    "TextDocumentField",
-    "FormattedDocumentField",
-    "HTMLDocumentField",
-    "CalendarField",
-    "GraphicalSchemaField",
-    "GeographicalSchemaField",
-    "ProgressBarField",
-    "TrackBarField",
-    "ChartField",
-    "PlannerField",
-    "PeriodField",
-    "PDFDocumentField",
-];
+pub const FORM_FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;
 
 /// Maps a managed-form XML element `(tag, is_root, is_item)` to its canonical
 /// [`ObjectKind`] when modeled by `ibcmd-format-schema`.
@@ -191,10 +172,26 @@ pub fn upgrade_form_xml_2_20_to_2_21<F>(xml: &str, child_order: F) -> Result<Str
 where
     F: FnMut(&str) -> Option<Cow<'static, [&'static str]>>,
 {
+    migrate_form_xml(xml, ProfileId::V8_3_27, ProfileId::V8_5_1, child_order)
+}
+
+/// Migrates a managed-form Designer XML document between arbitrary [`ProfileId`]
+/// profiles (e.g. `V8_3_27 -> V8_5_1`, `V8_3_27 -> V8_5_4`, `V8_5_1 -> V8_5_4`,
+/// or fail-closed downgrade checks) through a single canonical [`FormIr`] pass.
+pub fn migrate_form_xml<F>(
+    xml: &str,
+    from: ProfileId,
+    to: ProfileId,
+    child_order: F,
+) -> Result<String>
+where
+    F: FnMut(&str) -> Option<Cow<'static, [&'static str]>>,
+{
     let mut edits = XmlEdits::new(xml)?;
 
     let mut root_entry: Option<(usize, IrObject, BTreeMap<FieldId, usize>)> = None;
     let mut control_entries: Vec<(usize, IrObject, BTreeMap<FieldId, usize>)> = Vec::new();
+    let decode_profile = if from >= to { from } else { to };
 
     for index in 0..edits.elements.len() {
         if edits.within(index, BASE_FORM_TAG) {
@@ -206,7 +203,7 @@ where
         let Some(kind) = form_element_object_kind(&element.tag, is_root, is_item) else {
             continue;
         };
-        let (ir, child_indices) = decode_form_xml_element(&edits, index, kind, ProfileId::V8_5_1)?;
+        let (ir, child_indices) = decode_form_xml_element(&edits, index, kind, decode_profile)?;
         if kind == ObjectKind::Form {
             root_entry = Some((index, ir, child_indices));
         } else {
@@ -227,7 +224,7 @@ where
         controls: before_controls.clone(),
     };
 
-    migrate_form(&mut form_ir, ProfileId::V8_3_27, ProfileId::V8_5_1)?;
+    migrate_form(&mut form_ir, from, to)?;
 
     if let (Some((root_idx, _, root_children)), Some(before)) = (&root_entry, &before_root) {
         apply_ir_diff_to_xml(
@@ -236,7 +233,7 @@ where
             before,
             &form_ir.root,
             root_children,
-            ProfileId::V8_5_1,
+            to,
         )?;
     }
 
@@ -244,14 +241,7 @@ where
         .iter()
         .zip(before_controls.iter().zip(form_ir.controls.iter()))
     {
-        apply_ir_diff_to_xml(
-            &mut edits,
-            *ctrl_idx,
-            before,
-            after,
-            ctrl_children,
-            ProfileId::V8_5_1,
-        )?;
+        apply_ir_diff_to_xml(&mut edits, *ctrl_idx, before, after, ctrl_children, to)?;
     }
 
     edits.finish_with_order(child_order).map_err(Into::into)

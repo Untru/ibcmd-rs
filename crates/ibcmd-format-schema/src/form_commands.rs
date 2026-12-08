@@ -32,6 +32,236 @@ pub const FORM_OBJECT_SETTINGS_COMPOSER_MEMBER_UUID: &str = "b9754f01-29e9-11d6-
 pub const TABLE_ADD_AUTO_SELECTED_FIELD_UUID: &str = "eaab4e19-897e-464c-9674-262fddb1dce9";
 pub const TABLE_DESELECT_ALL_UUID: &str = "03022d03-1986-4dc4-93c2-03d995332357";
 
+pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+pub const DEFAULT_BORDER_STYLE_UUID: &str = "48312c09-257f-4b29-b280-284dd89efc1e";
+pub const FORM_REPORT_VARIANT_LIST_ITEM_UUID: &str = "1e512aab-1b41-4ef6-9375-f0137be9dd91";
+pub const FORM_STANDARD_BEGINNING_DATE_UUID: &str = "0387f3a2-7df5-4804-948b-4580a51e4a15";
+pub const FORM_SETTINGS_COMPOSER_TYPE_UUID: &str = "cab0d12b-3c88-4993-8edc-8c3827cadc7d";
+pub const FORM_TYPE_DESCRIPTION_TYPE_UUID: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+
+pub const DYNAMIC_LIST_KEY_FIELDS_ARRAY_UUID: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+pub const DYNAMIC_LIST_KIND_FILTER_UUID: &str = "f6841c6b-6c71-4c82-ae9e-d08b49db326c";
+pub const DYNAMIC_LIST_KIND_ORDER_UUID: &str = "11743ff3-2db3-4cfc-9404-90ed8209437f";
+pub const DYNAMIC_LIST_KIND_APPEARANCE_UUID: &str = "93de27ad-a2d8-4b10-a82b-483c9b0648fe";
+pub const DYNAMIC_LIST_KIND_GROUP_UUID: &str = "e2e2f2e9-e309-4212-9c70-3ab32dd93b4d";
+pub const DYNAMIC_LIST_KIND_DATA_PARAMETERS_UUID: &str = "6217eee1-6289-49d2-9315-d87888cd2d62";
+pub const DYNAMIC_LIST_DEFAULT_FILTER_ID: &str = "dfcece9d-5077-440b-b6b3-45a5cb4538eb";
+pub const DYNAMIC_LIST_DEFAULT_ORDER_ID: &str = "88619765-ccb3-46c6-ac52-38e9c992ebd4";
+pub const DYNAMIC_LIST_DEFAULT_APPEARANCE_ID: &str = "b75fecce-942b-4aed-abc9-e6a02e460fb3";
+pub const DYNAMIC_LIST_ITEMS_DEFAULT_ID: &str = "911b6018-f537-43e8-a417-da56b22f9aec";
+
+/// Maps a standard command UUID owned by `item_tag` (`FormattedDocumentField`,
+/// `PDFDocumentField`, `GraphicalSchemaField`, `SpreadSheetDocumentField`,
+/// `PlannerField`, `Table`) back to its canonical command name using the single
+/// [`ITEM_STANDARD_COMMAND_UUIDS`] table.
+pub fn item_standard_command_suffix(item_tag: &str, uuid: &str) -> Option<&'static str> {
+    ITEM_STANDARD_COMMAND_UUIDS
+        .iter()
+        .find_map(|(tag, _, name, candidate)| {
+            (*tag == item_tag && candidate.eq_ignore_ascii_case(uuid)).then_some(*name)
+        })
+}
+
+/// Platform standard command groups (11 groups; the 5 `Form*` groups are also
+/// returned by [`form_standard_command_group_name`]).
+pub const COMMON_COMMAND_GROUPS: [(&str, &str); 11] = [
+    (
+        "77ea1b8f-dd79-4717-9dba-5628e7f348cf",
+        "NavigationPanelOrdinary",
+    ),
+    (
+        "bc80566a-86a5-4e87-acd4-872239385a2e",
+        "NavigationPanelSeeAlso",
+    ),
+    (
+        "1af6d528-0b86-4fba-ab95-bd7475db03ba",
+        "NavigationPanelImportant",
+    ),
+    ("4f499c31-050b-47c5-aa84-d0366c0a0da8", "ActionsPanelCreate"),
+    (
+        "5b360bff-01a1-49b6-93d2-26e7e8e3a038",
+        "ActionsPanelReports",
+    ),
+    ("aabb34e1-98c1-4bd0-bf7f-243f95437b44", "ActionsPanelTools"),
+    (
+        "dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0",
+        "FormCommandBarCreateBasedOn",
+    ),
+    (
+        "cb50f5c0-8013-4262-93a2-f0db379d6b6b",
+        "FormCommandBarImportant",
+    ),
+    (
+        "eacad741-96b9-4b3a-bf79-dde9ecead1a1",
+        "FormNavigationPanelGoTo",
+    ),
+    (
+        "8ab1540c-0bfa-4fa6-a1e1-5d5069efc7d8",
+        "FormNavigationPanelSeeAlso",
+    ),
+    (
+        "dc11a6be-de1f-4b64-a7a5-9b17bf4ec9f2",
+        "FormNavigationPanelImportant",
+    ),
+];
+
+pub const COMMON_COMMAND_GROUP_UUIDS: &[(&str, &str)] = &COMMON_COMMAND_GROUPS;
+
+/// Maps a standard command group name (`NavigationPanel*`, `ActionsPanel*`,
+/// `FormCommandBar*`, `FormNavigationPanel*`) to its UUID.
+pub fn common_command_group_uuid(reference: &str) -> Option<&'static str> {
+    let trimmed = reference.trim();
+    COMMON_COMMAND_GROUP_UUIDS
+        .iter()
+        .find_map(|(uuid, name)| (*name == trimmed).then_some(*uuid))
+}
+
+/// Maps a form-scoped standard command group UUID (`FormCommandBar*` /
+/// `FormNavigationPanel*`) back to its canonical name.
+pub fn form_standard_command_group_name(uuid: &str) -> Option<&'static str> {
+    COMMON_COMMAND_GROUP_UUIDS
+        .iter()
+        .find_map(|(id, name)| (*id == uuid && name.starts_with("Form")).then_some(*name))
+}
+
+/// Maps a `Form.StandardCommand.<Name>` full command string to its UUID for
+/// the base-free writer (`Create`, `Help`, `Cancel`).
+pub fn form_base_free_standard_command_uuid(command_name: &str) -> Option<&'static str> {
+    let suffix = command_name.strip_prefix("Form.StandardCommand.")?;
+    match suffix {
+        "Create" | "Help" | "Cancel" => form_standard_command_uuid("xs:string", suffix)
+            .or_else(|| form_standard_excluded_command_uuid(suffix)),
+        _ => None,
+    }
+}
+
+/// Maps a `FormattedDocumentField` standard command UUID to its canonical name.
+pub fn form_formatted_document_standard_command_suffix(uuid: &str) -> Option<&'static str> {
+    item_standard_command_suffix("FormattedDocumentField", uuid)
+}
+
+/// Maps a `PDFDocumentField` standard command UUID to its canonical name.
+pub fn form_pdf_document_standard_command_suffix(uuid: &str) -> Option<&'static str> {
+    item_standard_command_suffix("PDFDocumentField", uuid)
+}
+
+/// Maps a `GraphicalSchemaField` standard command UUID to its canonical name.
+pub fn form_graphical_schema_standard_command_suffix(uuid: &str) -> Option<&'static str> {
+    item_standard_command_suffix("GraphicalSchemaField", uuid)
+}
+
+/// Maps a `SpreadSheetDocumentField` standard command UUID to its canonical name.
+pub fn form_spreadsheet_document_standard_command_suffix(uuid: &str) -> Option<&'static str> {
+    item_standard_command_suffix("SpreadSheetDocumentField", uuid)
+}
+
+/// Maps a root-form table excluded command UUID evidenced in `Form/CommandSet` lists.
+pub fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str> {
+    match uuid {
+        "1ba5803f-cfd6-4fd4-b31f-8f98015de04d" => Some("Preview"),
+        "174e58ce-82ad-4787-b956-9367937f7971" => Some("ChangeHistory"),
+        "8969c93a-23e5-4bef-941d-aaef315858d2"
+        | "daa306cd-a78a-4e74-a14c-739daba624cb"
+        | "d8e20c4d-3519-49aa-80e5-d6d66fee741a" => form_table_standard_command_suffix(uuid),
+        _ => None,
+    }
+}
+
+/// Joint excluded-command UUID sets emitted together by settings tables.
+pub const FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "329bb47c-392f-4779-a1af-347d06bb624b",
+            "a10f1c0b-73ec-448f-b6d2-be0c86e95712",
+            "e809ae75-11b6-480d-bc87-caf93b28236d",
+        ],
+        &["AddChart", "AddNestedSchema", "UserSettings"],
+    ),
+    (
+        &[
+            "23802256-7145-47c7-b379-8d60ca1b1262",
+            "33ff70c9-5df3-4907-9611-7649411f9180",
+            "358196aa-1061-458a-8fba-e9cd11081205",
+            "3bd8cc97-31ca-4fad-acf4-cc8f4d648a95",
+            "46647493-f1bf-4cd6-9110-6bfab80b62de",
+            "49a25ff2-06bc-4547-a119-a428f60bdfbf",
+        ],
+        &[
+            "AddTable",
+            "Group",
+            "LoadSettings",
+            "SaveSettings",
+            "StandardSettings",
+            "Ungroup",
+        ],
+    ),
+];
+
+/// Maps a built-in value-type UUID and integer property-index path to its XML
+/// property path (`UseAlways` / `Save` entries).
+pub fn form_value_type_property_name(uuid: &str, path: &[i64]) -> Option<&'static str> {
+    match (uuid, path) {
+        (FORM_STANDARD_PERIOD_UUID, [0]) => Some("Variant"),
+        (FORM_STANDARD_PERIOD_UUID, [1]) => Some("StartDate"),
+        (FORM_STANDARD_PERIOD_UUID, [2]) => Some("EndDate"),
+        (FORM_STANDARD_BEGINNING_DATE_UUID, [0]) => Some("Variant"),
+        (FORM_STANDARD_BEGINNING_DATE_UUID, [1]) => Some("Date"),
+        (FORM_SETTINGS_COMPOSER_TYPE_UUID, [0]) => Some("Settings"),
+        (FORM_SETTINGS_COMPOSER_TYPE_UUID, [0, 1]) => Some("Settings.Filter"),
+        (FORM_SETTINGS_COMPOSER_TYPE_UUID, [1]) => Some("UserSettings"),
+        (FORM_SETTINGS_COMPOSER_TYPE_UUID, [2]) => Some("FixedSettings"),
+        (FORM_VALUE_LIST_TYPE_UUID, [-1]) => Some("ValueType"),
+        (FORM_VALUE_LIST_TYPE_UUID, [0]) => Some("Value"),
+        (FORM_VALUE_LIST_TYPE_UUID, [1]) => Some("Presentation"),
+        (FORM_VALUE_LIST_TYPE_UUID, [2]) => Some("Check"),
+        (FORM_VALUE_LIST_TYPE_UUID, [3]) => Some("Picture"),
+        _ => None,
+    }
+}
+
+/// Platform document/chart type UUID by local name.
+pub fn platform_document_type_id(local: &str) -> Option<&'static str> {
+    Some(match local {
+        "TextDocument" => "ebf766b1-f32c-11d3-9851-008048da1252",
+        "FormattedDocument" => "151f8778-e2d0-496a-9f02-d9ffd93b57ec",
+        "Chart" => "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5",
+        "GanttChart" => "3a6e63bf-16aa-42eb-b48c-2fff9670ad2f",
+        "GeographicalSchema" => "95de81b0-81c3-4936-9dbb-6400e5c90378",
+        _ => return None,
+    })
+}
+
+/// Local-name built-in platform type UUIDs accepted regardless of XML namespace
+/// prefix (`d4p1:`, `d5p1:`, `d7p1:`, `fd:`, `pdfdoc:`, `ent:`, `dcsset:`, etc.).
+pub fn form_builtin_local_type_id(local: &str) -> Option<&'static str> {
+    platform_document_type_id(local).or(match local {
+        "FlowchartContextType" => Some("4af83795-fc2a-48cd-9bea-ce665789a62c"),
+        "DataAnalysisTimeIntervalUnitType" => Some("77a01c71-e9b2-4617-af07-c95a4b74548a"),
+        "PDFDocument" => Some("48510817-200c-48c2-9973-06cf90840514"),
+        "AccountingRecordType" => Some("741ae838-6e42-4ac0-b6a4-17e5604b0669"),
+        "ConditionalAppearance" => Some("7dd764b6-b22f-4712-8edc-c0d634340e60"),
+        _ => None,
+    })
+}
+
+/// Platform type-set UUIDs for `<v8:TypeSet>cfg:<Name>` naming a whole family.
+pub fn platform_type_set_id(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ExchangePlanRef" => "0a52f9de-73ea-4507-81e8-66217bead73a",
+        "BusinessProcessRoutePointRef" => "11e5f865-1501-40c6-b4d4-022095a296a5",
+        "BusinessProcessRef" => "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+        "DocumentRef" => "38bfd075-3e63-4aaa-a93e-94521380d579",
+        "EnumRef" => "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
+        "ChartOfCalculationTypesRef" => "593cd424-0877-470d-91f9-b90a982059b4",
+        "TaskRef" => "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
+        "ChartOfCharacteristicTypesRef" => "99892482-ed55-4fb5-a7f7-20888820a758",
+        "ChartOfAccountsRef" => "ac606d60-0209-4159-8e4c-794bc091ce38",
+        "CatalogRef" => "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+        "AnyIBRef" => "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Object standard-command ordinals (`<Kind>.<Object>.StandardCommand.<Name>`)
 // ---------------------------------------------------------------------------
@@ -2886,5 +3116,52 @@ mod tests {
                 "non-canonical form command UUID for ({class}, {name})"
             );
         }
+    }
+
+    #[test]
+    fn reverse_item_command_and_group_helpers_match_tables() {
+        assert_eq!(
+            form_base_free_standard_command_uuid("Form.StandardCommand.Create"),
+            Some("4f834c38-add1-45e4-a9f3-cefe3efac5c9")
+        );
+        assert_eq!(
+            form_base_free_standard_command_uuid("Form.StandardCommand.Help"),
+            Some("39bb0fe9-771d-4dd5-8a6e-2d16984523af")
+        );
+        assert_eq!(
+            form_base_free_standard_command_uuid("Form.StandardCommand.Cancel"),
+            Some("679b62d9-ff72-4329-bf3a-c0c32b311dd2")
+        );
+        assert_eq!(
+            form_base_free_standard_command_uuid("Form.StandardCommand.Write"),
+            None
+        );
+        for &(uuid, name) in COMMON_COMMAND_GROUP_UUIDS {
+            assert!(is_canonical_uuid(uuid));
+            assert_eq!(common_command_group_uuid(name), Some(uuid));
+            if name.starts_with("Form") {
+                assert_eq!(form_standard_command_group_name(uuid), Some(name));
+            } else {
+                assert_eq!(form_standard_command_group_name(uuid), None);
+            }
+        }
+        assert_eq!(
+            form_formatted_document_standard_command_suffix("f20eefc2-f819-4ab1-be67-87b3ca2e26e6"),
+            Some("Bold")
+        );
+        assert_eq!(
+            form_pdf_document_standard_command_suffix("d9117be6-f436-40fd-9670-8d71b99b2477"),
+            Some("ScaleUp")
+        );
+        assert_eq!(
+            form_graphical_schema_standard_command_suffix("e2d6f793-b786-4640-a91b-8d77f73860f1"),
+            Some("Print")
+        );
+        assert_eq!(
+            form_spreadsheet_document_standard_command_suffix(
+                "02bdf755-7bc7-4e41-a199-f65cef10e6bc"
+            ),
+            Some("SplitCell")
+        );
     }
 }

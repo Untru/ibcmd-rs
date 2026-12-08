@@ -19,6 +19,8 @@ ibcmd-compiler-families = { path = "../ibcmd-compiler-families" }
 # The bootstrap-readiness manifest, re-exported as `compiler::readiness`.
 ibcmd-compiler-readiness = { path = "../ibcmd-compiler-readiness" }
 ibcmd-core = { path = "../ibcmd-core" }
+# Declarative MOXCEL format/print/drawing schema tables.
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 # The DCS normalizer the schema compiler reads its body back through, and the
 # braced-record scanner of the spreadsheet language patch.
 ibcmd-form-body = { path = "../ibcmd-form-body" }

@@ -239,16 +239,18 @@ fn standard_attribute(
     let flag = |key: &str| -> Result<&'static str> { bool_text(item(list(get(key)?)?, 1)?) };
     let text = |key: &str| -> Result<String> { Ok(xml_text(string(item(list(get(key)?)?, 1)?)?)) };
 
+    use ibcmd_format_schema::standard_attribute_bag as bag;
+
     let choice_form = {
-        let reference = list(payload("6c4f7074-e7d4-48eb-b31b-132873666262")?)?;
+        let reference = list(payload(bag::KEY_CHOICE_FORM)?)?;
         reference_name(atom(item(reference, 1)?)?, names)?
     };
-    let type_reduction = match values.get("3b10624f-1e3d-495d-8093-25225efc5313") {
+    let type_reduction = match values.get(bag::KEY_TYPE_REDUCTION_MODE) {
         // Rows before 8.3.27 do not store it: a catalog's owner denies, every
         // other standard attribute transforms.
         None if name == "Owner" => "Deny",
         None => "TransformValues",
-        Some(_) => match number(nested("3b10624f-1e3d-495d-8093-25225efc5313")?)? {
+        Some(_) => match number(nested(bag::KEY_TYPE_REDUCTION_MODE)?)? {
             0 => "TransformValues",
             2 => "Deny",
             other => bail!("unknown TypeReductionMode {other}"),
@@ -258,122 +260,89 @@ fn standard_attribute(
         .attr("name", name)
         .child(link_by_type_element(
             "xr:LinkByType",
-            payload("1183c14f-f814-49c6-9233-a3c26b3f64cf")?,
+            payload(bag::KEY_LINK_BY_TYPE)?,
             owner,
             names,
         )?)
         .child(leaf(
             "xr:FillChecking",
-            code_text(
-                payload("2723eb98-b4c1-498a-a6f3-70444757902f")?,
-                FILL_CHECKING,
-            )?,
+            code_text(payload(bag::KEY_FILL_CHECKING)?, FILL_CHECKING)?,
         ))
-        .child(leaf(
-            "xr:MultiLine",
-            flag("2bbba66b-fabf-4863-8ba3-54b3c64c896e")?,
-        ))
+        .child(leaf("xr:MultiLine", flag(bag::KEY_MULTI_LINE)?))
         .child(leaf(
             "xr:FillFromFillingValue",
-            flag("2c8143d5-4248-4c43-8bfb-307c0be2e415")?,
+            flag(bag::KEY_FILL_FROM_FILLING_VALUE)?,
         ))
         .child(leaf(
             "xr:CreateOnInput",
-            code_text(
-                nested("33c74a4d-561f-4bc0-9eaa-8d21c893c0a9")?,
-                CREATE_ON_INPUT,
-            )?,
+            code_text(nested(bag::KEY_CREATE_ON_INPUT)?, CREATE_ON_INPUT)?,
         ))
         .child(leaf("xr:TypeReductionMode", type_reduction))
         .child(value_element(
             "xr:MaxValue",
-            get("3eaf5a8b-06d6-47b0-ac7d-a9698247f499")?,
+            get(bag::KEY_MAX_VALUE)?,
             names,
         )?)
         .child(localized_element(
             "xr:ToolTip",
-            payload("4690ff70-e3fa-4914-9127-6a9acc5fc949")?,
+            payload(bag::KEY_TOOL_TIP)?,
         )?)
-        .child(leaf(
-            "xr:ExtendedEdit",
-            flag("4de03908-56f4-4396-a61e-17253afca9ac")?,
-        ))
-        .child(localized_element(
-            "xr:Format",
-            payload("580c29e2-8af4-4258-882a-7cf8073e61c8")?,
-        )?)
+        .child(leaf("xr:ExtendedEdit", flag(bag::KEY_EXTENDED_EDIT)?))
+        .child(localized_element("xr:Format", payload(bag::KEY_FORMAT)?)?)
         .child(leaf("xr:ChoiceForm", choice_form))
         .child(leaf(
             "xr:QuickChoice",
-            code_text(
-                nested("6e3a1131-37a3-4da5-8895-572d9d0c9db6")?,
-                QUICK_CHOICE,
-            )?,
+            code_text(nested(bag::KEY_QUICK_CHOICE)?, QUICK_CHOICE)?,
         ))
         .child(leaf(
             "xr:ChoiceHistoryOnInput",
             code_text(
-                payload("7ba608f2-e654-42a3-8885-334fe88ca910")?,
+                payload(bag::KEY_CHOICE_HISTORY_ON_INPUT)?,
                 CHOICE_HISTORY_ON_INPUT,
             )?,
         ))
         .child(localized_element(
             "xr:EditFormat",
-            payload("88149a78-9448-4767-867b-0e650d165d2e")?,
+            payload(bag::KEY_EDIT_FORMAT)?,
         )?)
-        .child(leaf(
-            "xr:PasswordMode",
-            flag("90ae4b5d-e0fd-49ef-a008-d67c1e75038c")?,
-        ))
+        .child(leaf("xr:PasswordMode", flag(bag::KEY_PASSWORD_MODE)?))
         .child(leaf(
             "xr:DataHistory",
             code_text(
-                nested("9288a8ed-b259-46d0-a8e3-70d87956ff2d")?,
+                nested(bag::KEY_DATA_HISTORY)?,
                 &[("DontUse", 0), ("Use", 1)],
             )?,
         ))
-        .child(leaf(
-            "xr:MarkNegatives",
-            flag("b02800e9-a8d1-42ab-9a12-f673e92be968")?,
-        ))
+        .child(leaf("xr:MarkNegatives", flag(bag::KEY_MARK_NEGATIVES)?))
         .child(value_element(
             "xr:MinValue",
-            get("c65a541f-0b91-4f33-bc88-fbaaa57f9992")?,
+            get(bag::KEY_MIN_VALUE)?,
             names,
         )?)
-        .child(localized_element(
-            "xr:Synonym",
-            payload("cf4abea3-37b2-11d4-940f-008048da11f9")?,
-        )?)
-        .child(leaf(
-            "xr:Comment",
-            text("cf4abea4-37b2-11d4-940f-008048da11f9")?,
-        ))
+        .child(localized_element("xr:Synonym", payload(bag::KEY_SYNONYM)?)?)
+        .child(leaf("xr:Comment", text(bag::KEY_COMMENT)?))
         .child(leaf(
             "xr:FullTextSearch",
             code_text(
-                nested("d4232326-022b-421e-b6d3-88e418f74327")?,
+                nested(bag::KEY_FULL_TEXT_SEARCH)?,
                 &[("DontUse", 0), ("Use", 1)],
             )?,
         ))
         .child(choice_parameter_links_element(
             "xr:ChoiceParameterLinks",
-            payload("e3da683b-c54a-457a-a243-b9b4f9bf76dd")?,
+            payload(bag::KEY_CHOICE_PARAMETER_LINKS)?,
             owner,
             names,
         )?)
         .child(value_element(
             "xr:FillValue",
-            get("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208")?,
+            get(bag::KEY_FILL_VALUE)?,
             names,
         )?)
-        .child(leaf(
-            "xr:Mask",
-            text("f49e4ced-4033-4e6c-8755-9fbaaccd6078")?,
-        ))
+        .child(leaf("xr:Mask", text(bag::KEY_MASK)?))
         .child(choice_parameters_element(
             "xr:ChoiceParameters",
-            payload("fcf503b8-1c06-454a-970c-06413e64aee5")?,
+            payload(bag::KEY_CHOICE_PARAMETERS)?,
             names,
         )?))
 }
