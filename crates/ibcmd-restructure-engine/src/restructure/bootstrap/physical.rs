@@ -71,6 +71,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
+    pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
+    pub publication_identity: uuid::Uuid,
     pub constants: &'a [super::constants::Constant],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
@@ -95,6 +97,8 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
+        scheduled_jobs,
+        publication_identity,
         constants,
         functional_options,
         configuration_uuid,
@@ -164,13 +168,15 @@ pub(super) fn build(
             functional_options.is_empty(),
             "functional option location has no represented physical store"
         );
-        if !generated_owners.is_empty() || has_external_parameters {
+        let other_allocations = !generated_owners.is_empty() || has_external_parameters;
+        if other_allocations || !scheduled_jobs.is_empty() {
             let next = names
                 .max
                 .checked_add(1)
                 .context("DBNames counter exhausted")?;
             next.checked_add(1 + u64::from(has_external_parameters))
                 .and_then(|end| end.checked_add(u64::try_from(external_allocations).ok()?))
+                .and_then(|end| end.checked_add(u64::try_from(scheduled_jobs.len()).ok()?))
                 .filter(|end| *end <= i64::MAX as u64)
                 .context("initial DBNames counter overflow")?;
             let mut running = Running {
@@ -183,8 +189,13 @@ pub(super) fn build(
             if has_external_parameters {
                 external_sources::allocate_parameters(&mut running)?;
             }
+            for job in scheduled_jobs {
+                running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
+            }
             allocate_constants_name(&mut running)?;
             names = running.names_after;
+        }
+        if other_allocations {
             for owner in &generated_owners {
                 owner.validate_direct_domain(&RefTables::default())?;
             }
@@ -220,11 +231,20 @@ pub(super) fn build(
         if has_external_parameters {
             external_sources::append_parameters(&names, &mut schema, &mut tables)?;
         }
+        let mut initial_rows = Vec::new();
+        super::scheduled_jobs::append_tables(
+            scheduled_jobs,
+            &names,
+            publication_identity,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
         return Ok(PhysicalBootstrap {
             schema,
             names,
             tables,
-            initial_rows: vec![],
+            initial_rows,
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
@@ -326,6 +346,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(external_allocations))
+        .and_then(|count| count.checked_add(scheduled_jobs.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -407,6 +428,9 @@ pub(super) fn build(
         if item.kind == ObjectKind::Catalog {
             running.reserve();
         }
+    }
+    for job in scheduled_jobs {
+        running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
@@ -526,6 +550,14 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
+    super::scheduled_jobs::append_tables(
+        scheduled_jobs,
+        &running.names_after,
+        publication_identity,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
     constants::append_tables(
         constants,
         &running.names_after,

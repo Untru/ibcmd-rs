@@ -60,12 +60,29 @@ impl ExtensionCatalogRegistrationLayout {
 }
 
 /// The scheduled-job service record and the table definition it names.
+/// Stored base ScheduledJob descriptor fields used to instantiate runtime rows.
+pub struct ScheduledJobDescriptorLayout;
+
+impl ScheduledJobDescriptorLayout {
+    pub const ROW_TAG: usize = 0;
+    pub const ROW_PAYLOAD: usize = 1;
+    pub const RECORD_TAG: &str = "2";
+    pub const KEY: usize = 2;
+    pub const DESCRIPTION: usize = 3;
+}
+
 pub struct ExtensionScheduledJobsLayout;
 
 impl ExtensionScheduledJobsLayout {
     pub const SERVICE_ID: &str = "b5156fba-6391-4a93-8888-7c063a551319";
     pub const PAYLOAD_TYPE: &str = "dc25cb71-037a-4e2a-a4fd-12362b81a772";
     pub const TABLE_KIND: &str = "ScheduledJobs";
+    /// Measured initial predefined instance defaults shared by both base
+    /// configuration profiles. The payload is logical V8 data, not a copy
+    /// of container allocation pages or their unused padding.
+    pub const DEFAULT_ACTIVATION_TYPE: &str = "28193e3e-c6a3-4d30-b4e7-9f8ff23b3931";
+    pub const ACTIVATION_STREAM_NAME: &str = "$Stream$";
+    pub const EMPTY_PARAMETERS: &[u8] = &[0x41, 0x20];
     pub const FIELDS: &[(&str, &str, u64, u64)] = &[
         ("ID", "B", 16, 0),
         ("Description", "S", 0x8000_0080, 0),

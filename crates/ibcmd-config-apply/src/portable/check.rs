@@ -145,7 +145,7 @@ pub(super) fn is_service(name: &str) -> bool {
         .any(|service| name.eq_ignore_ascii_case(service))
 }
 
-fn inventory(
+pub(super) fn inventory(
     active: &Rows<'_>,
     stage: Option<&Rows<'_>>,
     versions: &ConfigurationVersions,
@@ -241,7 +241,7 @@ fn inventory(
     Ok(())
 }
 
-fn xml_dialect(profile: BootstrapProfile) -> &'static str {
+pub(super) fn xml_dialect(profile: BootstrapProfile) -> &'static str {
     match profile {
         BootstrapProfile::Platform83 => "2.20",
         BootstrapProfile::Platform85 => "2.21",

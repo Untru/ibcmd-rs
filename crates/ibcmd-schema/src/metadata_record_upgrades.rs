@@ -248,6 +248,14 @@ pub enum ConfigurationScriptVariant {
     Russian,
 }
 impl ConfigurationScriptVariant {
+    pub fn from_metadata_name(name: &str) -> Option<Self> {
+        match name {
+            "English" => Some(Self::English),
+            "Russian" => Some(Self::Russian),
+            _ => None,
+        }
+    }
+
     pub fn from_record_code(code: &str) -> Option<Self> {
         match code {
             "0" => Some(Self::English),

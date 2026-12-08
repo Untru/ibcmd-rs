@@ -22,6 +22,7 @@ pub const CHART_OF_ACCOUNTS_KIND: &str = "ChartOfAccounts";
 pub const CHART_OF_CHARACTERISTIC_TYPES_KIND: &str = "ChartOfCharacteristicTypes";
 pub const DOCUMENT_JOURNAL_KIND: &str = "DocumentJournal";
 pub const ENUM_KIND: &str = "Enum";
+pub const SCHEDULED_JOB_KIND: &str = "ScheduledJob";
 pub const FILTER_CRITERION_KIND: &str = "FilterCriterion";
 pub const RECALCULATION_KIND: &str = "Recalculation";
 pub const RECALCULATION_ROOT_TAG: &str = "1";
