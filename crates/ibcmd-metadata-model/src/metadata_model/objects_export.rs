@@ -724,9 +724,25 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
 
     // Child objects by kind, each collection in stored order.
     let mut collections: HashMap<&str, &Brace> = HashMap::new();
-    let count = number(item(root, 2)?)? as usize;
-    for collection in root.iter().skip(3).take(count) {
+    let count = usize::try_from(number(item(root, 2)?)?)
+        .map_err(|_| anyhow!("negative collection count"))?;
+    if count.checked_add(3) != Some(root.len()) {
+        bail!(
+            "declared {count} collections, got {}",
+            root.len().saturating_sub(3)
+        );
+    }
+    for collection in &root[3..] {
         let fields = list(collection)?;
+        let declared = usize::try_from(number(item(fields, 1)?)?)
+            .map_err(|_| anyhow!("negative collection item count"))?;
+        if declared.checked_add(2) != Some(fields.len()) {
+            bail!(
+                "collection {} declared {declared} items, got {}",
+                atom(item(fields, 0)?)?,
+                fields.len().saturating_sub(2)
+            );
+        }
         collections.insert(atom(item(fields, 0)?)?, collection);
     }
     let mut children = el("ChildObjects");
@@ -739,8 +755,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
                 bail!("row has no collection {class}");
             };
             let fields = list(stored)?;
-            let declared = number(item(fields, 1)?)? as usize;
-            for stored_item in fields.iter().skip(2).take(declared) {
+            for stored_item in &fields[2..] {
                 children.children.push(decode_child(
                     kind,
                     &spec,
@@ -749,6 +764,16 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
                     owner,
                     context,
                 )?);
+            }
+        }
+    }
+    for (class, content) in layout.collections {
+        if matches!(content, Coll::Empty) {
+            let Some(stored) = collections.get(class) else {
+                bail!("row has no collection {class}");
+            };
+            if list(stored)?.len() != 2 {
+                bail!("empty-only collection {class} has unexpected items");
             }
         }
     }
@@ -847,12 +872,29 @@ fn decode_slot(
             ),
         ),
         Slot::Localized(name) => put(name, localized_element(name, value)?),
-        Slot::Reference(name) => put(name, leaf(name, reference_name(atom(value)?, names)?)),
+        Slot::Reference(name) => {
+            let resolved = reference_name(atom(value)?, names)?;
+            if let Some(prefix) =
+                ibcmd_schema::descriptor_values::expected_reference_family_prefix(name)
+                && !resolved.is_empty()
+                && !resolved.starts_with(prefix)
+            {
+                bail!("{name} reference {resolved} does not belong to {prefix}");
+            }
+            put(name, leaf(name, resolved));
+        }
         Slot::References(name) => {
             let fields = list(value)?;
-            let count = number(item(fields, 1)?)? as usize;
+            let count = usize::try_from(number(item(fields, 1)?)?)
+                .map_err(|_| anyhow!("{name}: negative reference count"))?;
+            if count.checked_add(2) != Some(fields.len()) {
+                bail!(
+                    "{name}: declared {count} references, got {}",
+                    fields.len().saturating_sub(2)
+                );
+            }
             let mut uuids = Vec::with_capacity(count);
-            for reference in fields.iter().skip(2).take(count) {
+            for reference in &fields[2..] {
                 let payload = list(item(list(reference)?, 2)?)?;
                 uuids.push(atom(item(payload, 1)?)?);
             }
@@ -861,11 +903,19 @@ fn decode_slot(
             if name == "RegisterRecords" {
                 uuids.sort_unstable();
             }
+            let expected_prefix =
+                ibcmd_schema::descriptor_values::expected_reference_family_prefix(name);
             let mut element = el(name);
             for uuid in uuids {
-                element.children.push(
-                    leaf("xr:Item", reference_name(uuid, names)?).attr("type", "xr:MDObjectRef"),
-                );
+                let resolved = reference_name(uuid, names)?;
+                if let Some(prefix) = expected_prefix
+                    && !resolved.starts_with(prefix)
+                {
+                    bail!("{name} reference {resolved} does not belong to {prefix}");
+                }
+                element
+                    .children
+                    .push(leaf("xr:Item", resolved).attr("type", "xr:MDObjectRef"));
             }
             put(name, element);
         }
@@ -911,6 +961,9 @@ fn decode_slot(
             if let Some(element) =
                 standard_attributes_element("StandardAttributes", value, codes, owner, context)?
             {
+                if element.children.is_empty() {
+                    bail!("empty standard attributes block {}", short(value));
+                }
                 put("StandardAttributes", element);
             }
         }
@@ -945,7 +998,11 @@ fn standard_tabular_sections(
         [flag, body] if atom(flag)? == "1" => list(body)?,
         _ => bail!("bad standard tabular sections {}", short(node)),
     };
-    let count = number(item(body, 1)?)? as usize;
+    let count = usize::try_from(number(item(body, 1)?)?)
+        .map_err(|_| anyhow!("negative standard tabular section count"))?;
+    if count == 0 || count.checked_mul(2).and_then(|n| n.checked_add(2)) != Some(body.len()) {
+        bail!("bad standard tabular sections {}", short(node));
+    }
     for index in 0..count {
         let marker = number(item(body, 2 + 2 * index)?)?;
         let section = list(item(body, 3 + 2 * index)?)?;

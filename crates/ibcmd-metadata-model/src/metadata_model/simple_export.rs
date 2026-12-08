@@ -665,6 +665,13 @@ fn settings_storage(root: &[Brace], context: &ExportContext) -> Result<Element> 
 fn filter_criterion(root: &[Brace], context: &ExportContext) -> Result<Element> {
     let fields = record(item(root, 1)?, "14", "FilterCriterion")?;
     let (head, type_) = typed_header_elements(item(fields, 5)?, &context.names)?;
+    if type_
+        .children
+        .iter()
+        .any(|child| child.name == ibcmd_schema::descriptor_values::UNRESOLVED_TYPE_ID_TAG)
+    {
+        bail!("FilterCriterion type contains an unresolved type id");
+    }
     let full_name = format!("FilterCriterion.{}", head.name);
     let [name, synonym, comment] = header_elements(&head)?;
     let internal = el("InternalInfo")

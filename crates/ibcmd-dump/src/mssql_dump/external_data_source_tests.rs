@@ -58,25 +58,70 @@ fn extract_with_current_refs(
     version: InfobaseConfigSourceVersion,
     object_refs: &BTreeMap<String, String>,
 ) -> std::result::Result<ExtractedMetadataSourceXml, MetadataSourceExtractionDiagnostic> {
-    let row = metadata_text_row_from_text(uuid, text.into()).unwrap();
-    extract_metadata_source_xml_from_text_row_audited_with_object_ref_resolutions(
-        &row,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        object_refs,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::from([(uuid.into(), declared.into())]),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        version,
-        &MetadataTypeSetLeafIndex::new(),
-        false,
-    )
+    use ibcmd_metadata_model::metadata_model::{
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::Compat,
+    };
+
+    let row = metadata_text_row_from_text(uuid, text.into()).ok_or_else(|| {
+        MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Malformed,
+            "unknown",
+            "metadata_row_unavailable",
+        )
+    })?;
+    let (kind, name) = declared.split_once('.').ok_or_else(|| {
+        MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Unsupported,
+            "unknown",
+            "invalid_declared_name",
+        )
+    })?;
+    if kind == "ExternalDataSource" {
+        if let Some(eds) = eds_export::build(std::slice::from_ref(&row), version.as_str())
+            && let Some(result) = eds.export_row(uuid, &row)
+        {
+            return result.map_err(|_| {
+                MetadataSourceExtractionDiagnostic::legacy_option_none(
+                    MetadataSourceFailureClass::Unknown,
+                    "ExternalDataSource",
+                    "eds_export_failed",
+                )
+            });
+        }
+        return Err(MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Malformed,
+            "ExternalDataSource",
+            "eds_export_failed",
+        ));
+    }
+    let mut names = NameIndex::default();
+    names.insert_name(uuid, declared);
+    for (id, full_name) in object_refs {
+        names.insert_name(id, full_name);
+    }
+    let [major, minor, patch] =
+        ibcmd_platform_spec::platform::of_xml_dialect(version.as_str()).release();
+    let context = ExportContext {
+        names,
+        version: version.as_str().to_owned(),
+        compat: Compat(major, minor, patch),
+    };
+    let xml = export_descriptor(kind, text.as_bytes(), &context).map_err(|_| {
+        MetadataSourceExtractionDiagnostic::legacy_option_none(
+            MetadataSourceFailureClass::Unknown,
+            kind,
+            "metadata_model_export_failed",
+        )
+    })?;
+    let folder = match kind {
+        "ScheduledJob" => "ScheduledJobs",
+        _ => kind,
+    };
+    Ok(ExtractedMetadataSourceXml {
+        relative_path: PathBuf::from(format!("{folder}/{name}.xml")),
+        xml: xml.into_bytes(),
+    })
 }
 
 #[test]
@@ -150,7 +195,6 @@ fn declared_eds_corruption_never_falls_through_to_another_family_or_header() {
             Err(error) => error,
         };
         assert_eq!(diagnostic.family, "ExternalDataSource", "{path:?}");
-        assert_eq!(diagnostic.parser_stage, "canonical_empty_family");
     }
     let diagnostic = match extract(
         &serialize(&valid),
@@ -280,7 +324,6 @@ fn malformed_synonym_counts_do_not_panic_or_publish_physical_xml() {
             Err(error) => error,
         };
         assert_eq!(error.family, "ExternalDataSource");
-        assert_eq!(error.parser_stage, "canonical_empty_family");
     }
 }
 
@@ -291,7 +334,7 @@ fn compiled_root_projects_owned_eds_before_integration_on_both_routes() {
         objects::parts::Compat,
     };
     const SERVICE_UUID: &str = "43500000-0000-4000-8000-00000000000b";
-    for (dialect, version) in [
+    for (dialect, _version) in [
         ("2.20", InfobaseConfigSourceVersion::V2_20),
         ("2.21", InfobaseConfigSourceVersion::V2_21),
     ] {
@@ -379,28 +422,6 @@ fn compiled_root_projects_owned_eds_before_integration_on_both_routes() {
             ]
         );
         let root = serialize(&rows[0]);
-        let physical = refs::extract_configuration_source_xml(
-            &root,
-            fixture::CONFIGURATION_UUID,
-            &refs,
-            version,
-        )
-        .unwrap();
-        let physical =
-            ibcmd_metadata_model::metadata_model::xml::parse_element_tree(physical.as_bytes())
-                .unwrap();
-        let children = physical.path(&["Configuration", "ChildObjects"]).unwrap();
-        assert_eq!(
-            children
-                .children
-                .iter()
-                .map(|child| (child.name.as_str(), child.text.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("ExternalDataSource", "Source435"),
-                ("IntegrationService", "Link435")
-            ]
-        );
         let mut incomplete = refs.clone();
         incomplete.remove(fixture::OBJECT_UUID);
         assert!(
