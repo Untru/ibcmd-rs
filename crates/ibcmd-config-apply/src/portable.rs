@@ -10,6 +10,7 @@ mod eds_field;
 mod help_search;
 mod report_main_schema;
 mod structural;
+mod template_omission;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
 pub(crate) use check::validate_native_inventory_bindings;
@@ -17,6 +18,9 @@ pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retaine
 pub(crate) use eds_field::EdsPublication;
 pub(crate) use report_main_schema::ReportSchemaPublication;
 pub(crate) use structural::StructuralFacts;
+pub(crate) use template_omission::{
+    RetainedTemplateOmission, candidate_template_body, retained_template_omission,
+};
 
 use std::collections::BTreeMap;
 

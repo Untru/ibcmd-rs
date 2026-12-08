@@ -67,6 +67,7 @@ pub struct ChangeContext {
     file_role_rights: Option<String>,
     file_eds_field: Option<EdsPublication>,
     file_report_schema: Option<super::ReportSchemaPublication>,
+    retained_template_omission: Option<super::RetainedTemplateOmission>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +96,7 @@ impl ChangeContext {
             file_role_rights: None,
             file_eds_field: None,
             file_report_schema: None,
+            retained_template_omission: None,
         })
     }
 
@@ -137,6 +139,14 @@ impl ChangeContext {
         publication: super::ReportSchemaPublication,
     ) -> Self {
         self.file_report_schema = Some(publication);
+        self
+    }
+
+    pub(crate) fn with_retained_template_omission(
+        mut self,
+        omission: super::RetainedTemplateOmission,
+    ) -> Self {
+        self.retained_template_omission = Some(omission);
         self
     }
 }
@@ -221,6 +231,7 @@ pub fn plan_change(
     let mut structural = if enum_order.is_some()
         || context.has_file_eds_field()
         || context.file_report_schema.is_some()
+        || context.retained_template_omission.is_some()
     {
         None
     } else if let Some(facts) = &context.structural {
@@ -277,6 +288,15 @@ pub fn plan_change(
     output
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
+    if let Some(omission) = &context.retained_template_omission {
+        let StoredTimestamp::SqlServer(_) = now else {
+            anyhow::bail!("retained Template omission uses the SQL Server executor");
+        };
+        omission.require_source(source)?;
+        output
+            .active
+            .retain(|row| !row.name.eq_ignore_ascii_case(omission.body()));
+    }
     let mut warnings = Vec::new();
     if let Some(plan) = &mut structural {
         structural::publish(source, &mut output, plan, now)?;
