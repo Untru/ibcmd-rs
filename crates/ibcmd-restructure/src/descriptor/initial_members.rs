@@ -1,8 +1,9 @@
 //! Exact collection ownership for first publication of inline reference members.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use uuid::Uuid;
 
 use super::{AttributeWrapper, Coll, Layout};
 use crate::brace::{Brace, NIL_UUID};
@@ -32,6 +33,7 @@ fn collection(row: &Brace) -> Result<(&str, &[Brace])> {
 pub struct InitialEnumValues<'a> {
     pub class: &'static str,
     pub values: Vec<EnumValueIdentity<'a>>,
+    records: &'a [Brace],
 }
 
 pub struct EnumValueIdentity<'a> {
@@ -139,7 +141,11 @@ impl Layout {
                     .map(|item| enum_value(item, with_color))
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(result.is_none(), "multiple enumeration value collections");
-                result = Some(InitialEnumValues { class, values });
+                result = Some(InitialEnumValues {
+                    class,
+                    values,
+                    records: items,
+                });
             } else {
                 ensure!(
                     items.is_empty(),
@@ -148,6 +154,53 @@ impl Layout {
             }
         }
         result.context("enumeration schema has no values collection")
+    }
+
+    /// Move complete retained value records, preserving every non-value
+    /// token of the descriptor and every property of the value itself.
+    pub fn permute_existing_enumeration_values(
+        &self,
+        row: &mut Brace,
+        wanted: &[Uuid],
+    ) -> Result<()> {
+        let declared = self
+            .initial_enumeration_values(row, false)
+            .or_else(|_| self.initial_enumeration_values(row, true))?;
+        let class = declared.class;
+        let identities = declared
+            .values
+            .iter()
+            .map(|value| Uuid::parse_str(value.uuid))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let records: BTreeMap<_, _> = identities.iter().zip(declared.records).collect();
+        let desired = wanted.iter().collect::<BTreeSet<_>>();
+        ensure!(
+            records.len() == identities.len()
+                && desired.len() == wanted.len()
+                && records.keys().copied().eq(desired),
+            "Enum permutation changes or aliases a value identity"
+        );
+        if identities == wanted {
+            return Ok(());
+        }
+        let ordered = wanted
+            .iter()
+            .map(|id| (*records[id]).clone())
+            .collect::<Vec<_>>();
+        let Some([_, _, _, collections @ ..]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+            bail!("invalid enumeration descriptor envelope");
+        };
+        let values = collections
+            .iter_mut()
+            .find_map(|entry| {
+                let [kind, _, values @ ..] = entry.as_list_mut()?.as_mut_slice() else {
+                    return None;
+                };
+                (kind.as_atom() == Some(class)).then_some(values)
+            })
+            .context("enumeration value collection vanished")?;
+        values.clone_from_slice(&ordered);
+        Ok(())
     }
 }
 
