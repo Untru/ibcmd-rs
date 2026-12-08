@@ -917,15 +917,35 @@ pub fn encode_form_item_tail(
 
 fn default_item_tail(kind: ObjectKind, schema: &ResolvedSchema) -> Vec<Brace> {
     let mut tail = vec![Brace::num(0); schema.revision.arity];
-    if kind == ObjectKind::FormTable {
-        // Native rev-73 Table default for MarkRequiredComplete (slot 15) is `2` (Auto).
-        if let Some(slot) = tail.get_mut(15) {
-            *slot = Brace::num(2);
+    match kind {
+        ObjectKind::FormTable => {
+            // Native rev-73 Table defaults for tri-state / unset slots.
+            for (slot, val) in [(0, 2), (1, 2), (10, 2), (12, 2), (15, 2), (17, 2), (18, 1)] {
+                if let Some(cell) = tail.get_mut(slot) {
+                    *cell = Brace::num(val);
+                }
+            }
         }
-    } else if kind == ObjectKind::FormInputField
-        && let Some(slot) = tail.get_mut(0)
-    {
-        *slot = Brace::num(2);
+        ObjectKind::FormInputField
+        | ObjectKind::FormField
+        | ObjectKind::FormCheckBoxField
+        | ObjectKind::FormPictureField => {
+            // Native rev-48 Field defaults: slot 0=2 (MarkRequiredComplete=auto),
+            // slot 2=1 (AutoEditMode=unset), slot 3=1, slot 7=2 (ShowTitleInCard=auto),
+            // slot 10=1, slot 11=2.
+            for (slot, val) in [(0, 2), (2, 1), (3, 1), (7, 2), (10, 1), (11, 2)] {
+                if let Some(cell) = tail.get_mut(slot) {
+                    *cell = Brace::num(val);
+                }
+            }
+        }
+        ObjectKind::FormButton => {
+            // Native rev-34 Button defaults: slot 5=1 (ButtonImportance=unset).
+            if let Some(cell) = tail.get_mut(5) {
+                *cell = Brace::num(1);
+            }
+        }
+        _ => {}
     }
     tail
 }

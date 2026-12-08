@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::apply_check::s1::{S1Operation, classify};
@@ -35,8 +35,9 @@ use crate::mssql_config_apply::gate::{
     ConservativeGate, CreatedObject, DESCRIPTOR_DIFFERS, GateInput, GateVerdict, StructuralGate,
     StructurePhase,
 };
+use crate::mssql_config_apply::model::{RowMeta, RowName, classify_name};
 use crate::mssql_config_apply::sqlgen::ParamsRewrite;
-use crate::restructure::plan::{Inputs, Plan, PlanOptions, plan};
+use crate::restructure::plan::{Inputs, NameAllocation, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
 use crate::restructure::size_guard::{LimitSetting, guard_phase};
 use crate::sql::SqlExec;
@@ -48,6 +49,81 @@ fn sha256_upper(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect()
+}
+
+fn require_catalog_descriptors<'a>(
+    names: &BTreeSet<String>,
+    stored: &BTreeMap<String, Vec<u8>>,
+    rows: impl IntoIterator<Item = &'a RowMeta>,
+) -> Result<()> {
+    let mut by_name = BTreeMap::<String, Vec<&RowMeta>>::new();
+    for row in rows {
+        let name = row.name.to_ascii_lowercase();
+        if names.contains(&name) {
+            by_name.entry(name).or_default().push(row);
+        }
+    }
+    for name in names {
+        let bytes = stored
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing S1 Catalog descriptor {name}"))?;
+        let mut parts = by_name
+            .remove(name)
+            .ok_or_else(|| anyhow::anyhow!("missing held Catalog descriptor {name}"))?;
+        parts.sort_by_key(|part| part.part);
+        let mut rest = bytes.as_slice();
+        for part in parts {
+            let size = usize::try_from(part.byte_len)?;
+            ensure!(size <= rest.len(), "held Catalog descriptor length changed");
+            let (prefix, remaining) = rest.split_at(size);
+            ensure!(
+                part.sha256.eq_ignore_ascii_case(&sha256_upper(prefix)),
+                "held Catalog descriptor {name} changed while reading S1 inputs"
+            );
+            rest = remaining;
+        }
+        ensure!(
+            rest.is_empty(),
+            "held Catalog descriptor has trailing bytes"
+        );
+    }
+    Ok(())
+}
+
+fn require_catalog_inputs(input: &GateInput<'_>, source: &Inputs) -> Result<()> {
+    let reviewed = input
+        .staged
+        .iter()
+        .filter_map(|row| match classify_name(&row.name) {
+            RowName::Descriptor(name)
+                if input.active.get(&row.key()).is_none_or(|before| {
+                    before.sha256 != row.sha256
+                        || before.data_size != row.data_size
+                        || before.attributes != row.attributes
+                }) =>
+            {
+                Some(name.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let planned = source
+        .staged
+        .new_descriptors
+        .iter()
+        .filter(|(name, after)| source.staged.old_descriptors.get(*name) != Some(*after))
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        planned == reviewed,
+        "S1 Catalog descriptor inventory changed after the stage was checked"
+    );
+    require_catalog_descriptors(
+        &reviewed,
+        &source.staged.old_descriptors,
+        input.active.values(),
+    )?;
+    require_catalog_descriptors(&reviewed, &source.staged.new_descriptors, input.staged)
 }
 
 /// The stored `deleted` row without the given names (lower-cased); `None` stays `None`.
@@ -96,6 +172,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
     let sql = plan.phase_sql("@now")?;
     Ok(StructurePhase {
         sql,
+        name_allocation: plan.name_allocation,
         consumed_staged_rows: usize::from(inputs.staged.deleted.is_some()),
         params_rewrites,
         tables: plan
@@ -507,6 +584,9 @@ impl StructuralGate for S1Gate<'_> {
             database: input.database,
         };
         let (mut inputs, storage) = read_inputs(&mut source)?;
+        if self.options.name_allocation == NameAllocation::Platform85_1529 {
+            require_catalog_inputs(input, &inputs)?;
+        }
         // The names of the `deleted` list that the apply has executed itself (the rows of removed forms
         // and templates) are not the plan's to judge: it reads the attributes that are left.
         if !input.removed_rows.is_empty() {
@@ -564,5 +644,35 @@ impl StructuralGate for S1Gate<'_> {
 
     fn take_structure(&self) -> Option<StructurePhase> {
         self.prepared.borrow_mut().take()
+    }
+}
+
+#[cfg(test)]
+mod catalog_binding_tests {
+    use super::*;
+
+    #[test]
+    fn exact_catalog_s1_rejects_same_name_and_length_with_replaced_contents() {
+        let name = "00000000-0000-0000-0000-000000000002".to_owned();
+        let bytes = [1, 2, 3, 4];
+        let row = |part: i32, digest: &[u8]| RowMeta {
+            name: name.clone(),
+            part,
+            data_size: 4,
+            byte_len: 2,
+            attributes: 0,
+            creation: String::new(),
+            modified: String::new(),
+            sha256: sha256_upper(digest),
+        };
+        let held = [row(1, &bytes[2..]), row(0, &bytes[..2])];
+        let names = BTreeSet::from([name.clone()]);
+        let typed = BTreeMap::from([
+            (name.clone(), bytes.to_vec()),
+            ("00000000-0000-0000-0000-000000000003".into(), vec![5, 6]),
+        ]);
+        require_catalog_descriptors(&names, &typed, &held).unwrap();
+        let changed = BTreeMap::from([(name, vec![1, 2, 4, 3])]);
+        assert!(require_catalog_descriptors(&names, &changed, &held).is_err());
     }
 }

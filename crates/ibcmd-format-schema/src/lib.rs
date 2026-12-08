@@ -17,6 +17,9 @@
 pub mod catalog;
 pub mod configuration;
 pub mod form;
+pub mod form_commands;
+pub mod form_events;
+pub mod form_xml_order;
 pub mod profiles;
 pub mod subsystem;
 
@@ -86,6 +89,13 @@ pub enum ObjectKind {
     Form,
     FormTable,
     FormInputField,
+    FormButton,
+    FormPage,
+    FormUsualGroup,
+    FormPictureDecoration,
+    FormField,
+    FormCheckBoxField,
+    FormPictureField,
 }
 
 impl ObjectKind {
@@ -96,6 +106,13 @@ impl ObjectKind {
         ObjectKind::Form,
         ObjectKind::FormTable,
         ObjectKind::FormInputField,
+        ObjectKind::FormButton,
+        ObjectKind::FormPage,
+        ObjectKind::FormUsualGroup,
+        ObjectKind::FormPictureDecoration,
+        ObjectKind::FormField,
+        ObjectKind::FormCheckBoxField,
+        ObjectKind::FormPictureField,
     ];
 
     /// Canonical Designer XML element name.
@@ -107,6 +124,13 @@ impl ObjectKind {
             Self::Form => "Form",
             Self::FormTable => "Table",
             Self::FormInputField => "InputField",
+            Self::FormButton => "Button",
+            Self::FormPage => "Page",
+            Self::FormUsualGroup => "UsualGroup",
+            Self::FormPictureDecoration => "PictureDecoration",
+            Self::FormField => "Field",
+            Self::FormCheckBoxField => "CheckBoxField",
+            Self::FormPictureField => "PictureField",
         }
     }
 
@@ -116,7 +140,16 @@ impl ObjectKind {
             Self::Configuration => Some("mdclass:Configuration"),
             Self::Subsystem => Some("mdclass:Subsystem"),
             Self::Catalog => Some("mdclass:Catalog"),
-            Self::Form | Self::FormTable | Self::FormInputField => None,
+            Self::Form
+            | Self::FormTable
+            | Self::FormInputField
+            | Self::FormButton
+            | Self::FormPage
+            | Self::FormUsualGroup
+            | Self::FormPictureDecoration
+            | Self::FormField
+            | Self::FormCheckBoxField
+            | Self::FormPictureField => None,
         }
     }
 }
@@ -590,6 +623,18 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
         ObjectKind::Form => (&form::FORM_BASE, form::FORM_DELTAS),
         ObjectKind::FormTable => (&form::TABLE_BASE, form::TABLE_DELTAS),
         ObjectKind::FormInputField => (&form::INPUT_FIELD_BASE, form::INPUT_FIELD_DELTAS),
+        ObjectKind::FormButton => (&form::BUTTON_BASE, form::BUTTON_DELTAS),
+        ObjectKind::FormPage => (&form::PAGE_BASE, form::PAGE_DELTAS),
+        ObjectKind::FormUsualGroup => (&form::USUAL_GROUP_BASE, form::USUAL_GROUP_DELTAS),
+        ObjectKind::FormPictureDecoration => (
+            &form::PICTURE_DECORATION_BASE,
+            form::PICTURE_DECORATION_DELTAS,
+        ),
+        ObjectKind::FormField => (&form::FIELD_BASE, form::FIELD_DELTAS),
+        ObjectKind::FormCheckBoxField => {
+            (&form::CHECK_BOX_FIELD_BASE, form::CHECK_BOX_FIELD_DELTAS)
+        }
+        ObjectKind::FormPictureField => (&form::PICTURE_FIELD_BASE, form::PICTURE_FIELD_DELTAS),
     }
 }
 

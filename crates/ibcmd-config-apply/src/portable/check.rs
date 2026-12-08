@@ -546,6 +546,20 @@ fn checked_inputs(
     })
 }
 
+/// Run the shared semantic checker on the bytes captured by the backend.
+pub(crate) fn compare_held_descriptors(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<ibcmd_apply_check::apply_check::Verdict> {
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
+    let provider = Provider::new(&old, &staged, profile, false, None)?;
+    let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    provider.validate_template_versions(&inputs)?;
+    Ok(verdict)
+}
+
 pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<bool> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
@@ -711,6 +725,7 @@ fn validate_file_role_rights(
 pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
+    allow_addition: bool,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
     use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
@@ -746,8 +761,9 @@ pub(super) fn enum_order(
     if owners.is_empty() {
         return Ok(None);
     }
+    let backend = if allow_addition { "File" } else { "PostgreSQL" };
     let [owner] = owners.as_slice() else {
-        anyhow::bail!("File Enum order requires a single retained Enum");
+        anyhow::bail!("{backend} Enum order requires a single retained Enum");
     };
     let inputs = checked_inputs(&old, &staged, profile, None)?;
     ensure!(
@@ -767,7 +783,10 @@ pub(super) fn enum_order(
             && (old.same_bytes(&staged, name)
                 || name == root_id
                     && staged.plain(name)?.as_deref() == Some(root_bytes.as_slice()));
-        ensure!(unchanged, "File Enum order changes unrelated row {name}");
+        ensure!(
+            unchanged,
+            "{backend} Enum order changes unrelated row {name}"
+        );
     }
     let before = inputs
         .old_versions
@@ -788,7 +807,7 @@ pub(super) fn enum_order(
             let unchanged = inputs.new_versions.get(name) == Some(version);
             ensure!(
                 unchanged,
-                "File Enum order changes unrelated version {name}"
+                "{backend} Enum order changes unrelated version {name}"
             );
         }
     }
@@ -804,7 +823,7 @@ pub(super) fn enum_order(
                     && reason.kind == ENUM_KIND
                     && reason.file_name.eq_ignore_ascii_case(owner)
             }),
-        "File Enum transition requires the bound owner and no unrelated changes: {:?}",
+        "{backend} Enum transition requires the bound owner and no unrelated changes: {:?}",
         verdict.reasons
     );
     let mut adding_value = false;
@@ -812,13 +831,21 @@ pub(super) fn enum_order(
     for reason in &verdict.reasons {
         match (reason.rule, &reason.op) {
             (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added)) if !adding_value => {
+                ensure!(
+                    allow_addition,
+                    "PostgreSQL Enum order requires retained membership"
+                );
                 adding_value = true;
             }
             (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
                 reordered = true;
             }
-            _ => anyhow::bail!(
+            _ if allow_addition => anyhow::bail!(
                 "File Enum transition requires one addition or a retained reorder: {:?}",
+                verdict.reasons
+            ),
+            _ => anyhow::bail!(
+                "PostgreSQL Enum order requires a retained permutation: {:?}",
                 verdict.reasons
             ),
         }
