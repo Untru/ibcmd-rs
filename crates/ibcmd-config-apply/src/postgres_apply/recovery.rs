@@ -233,20 +233,25 @@ pub(super) fn save_enum(
     Ok(artifact)
 }
 
-pub(super) fn load_enum(dir: &Path) -> Result<EnumImage> {
+fn require_unlinked_root(dir: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
     ensure!(
         metadata.file_type().is_dir(),
-        "linked PostgreSQL Enum artifact"
+        "linked PostgreSQL recovery artifact"
     );
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         ensure!(
             metadata.file_attributes() & 0x400 == 0,
-            "linked PostgreSQL Enum artifact"
+            "linked PostgreSQL recovery artifact"
         );
     }
+    Ok(())
+}
+
+pub(super) fn load_enum(dir: &Path) -> Result<EnumImage> {
+    require_unlinked_root(dir)?;
     require_roster(dir, &[ENUM_POSTIMAGE])?;
     let manifest: EnumManifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     ensure!(

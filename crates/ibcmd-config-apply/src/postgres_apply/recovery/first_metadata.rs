@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Artifact, Blob, Reader, Row, Schema, require_roster};
+use super::{Artifact, Blob, Reader, Row, Schema, require_roster, require_unlinked_root};
 use crate::{
     postgres_apply::{context, physical},
     snapshot::{
@@ -188,6 +188,7 @@ impl Preimages {
 }
 
 pub(in crate::postgres_apply) fn recover(client: &PgClient, directory: &Path) -> Result<()> {
+    require_unlinked_root(directory)?;
     require_roster(directory, &["postimage.json", POSTIMAGE])?;
     let seal: Seal = serde_json::from_reader(File::open(directory.join(POSTIMAGE))?)?;
     let manifest = fs::read(directory.join("manifest.json"))?;
