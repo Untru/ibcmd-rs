@@ -58,3 +58,31 @@ projection from application. The independent File measurements are in
 `existing-eds-field-cache-20261203.md` on the original development branch.
 Only the comparison result from the current implementation qualifies this
 increment for review.
+
+## Read-only replay from the independently captured File states
+
+The exact archive contains 12 settled EDB owners per profile. The complete
+Registry and XDTO replacements match the independent applied payloads
+byte for byte after inflation. The selected Table Field changes one EDB
+owner's inflated payload. The other 11 owner payloads match their original
+values across the independent captures. The full Registry owner subtree,
+the uniquely matched XDTO Table group and the exact prior EDB owner bytes
+bind the projection to its input. A valid EDB body from a different
+retained owner is rejected when substituted under the selected name.
+
+The permanent Table classifier regression covers the valid append, a
+changed existing field, reversal, wrong owner and aliased existing identity.
+The opt-in replay additionally checks the staged-effective and applied
+descriptor maps, the complete two cache payloads, the EDB owner before
+and after, and the already-settled repeat on both profiles:
+
+    cargo test --locked -p ibcmd-restructure-engine --test retained_eds_field -- --ignored --nocapture
+
+Set IBCMD_TEST_RETAINED_EDS_FIELD_ORACLES to the folder containing the
+retained two-profile extra-field snapshots. Each archived before, staged,
+applied and repeated snapshot is SHA-256 bound by the replay. The test
+reads those inputs without starting an infobase process. The subsequent
+File executor increment must reconnect the existing held source, preserve
+its dynamic and extension guards, apply the cache epoch and Files vector
+from the actual staged generation, and prove atomic publication with the
+separate source/apply replay.

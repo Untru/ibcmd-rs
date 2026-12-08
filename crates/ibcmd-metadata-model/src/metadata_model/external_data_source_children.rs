@@ -1249,6 +1249,153 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
     })
 }
 
+/// Read the measured append-only transition of one inline Field on a retained
+/// Table descriptor. The caller must still bind the enclosing owner and its
+/// stored cache preimages before authorizing service publication.
+pub fn appended_table_field(
+    before: &Brace,
+    after: &Brace,
+    table: &str,
+) -> Result<Option<uuid::Uuid>> {
+    let old = Row::parse(before, schema::TABLE_KIND)?;
+    let new = Row::parse(after, schema::TABLE_KIND)?;
+    anyhow::ensure!(
+        old.header(schema::TABLE_KIND)?.uuid == table
+            && new.header(schema::TABLE_KIND)?.uuid == table,
+        "EDS Table identity differs from declared row"
+    );
+    let (Some(prior), Some(next)) = (
+        old.optional_items(schema::FIELDS_COLLECTION)?,
+        new.optional_items(schema::FIELDS_COLLECTION)?,
+    ) else {
+        return Ok(None);
+    };
+    if next.len().checked_sub(1) != Some(prior.len()) || !next.starts_with(prior) {
+        return Ok(None);
+    }
+
+    let at = old.root[schema::ROW_COLLECTIONS_START..]
+        .iter()
+        .position(|entry| {
+            entry
+                .as_list()
+                .and_then(|members| members.first())
+                .and_then(Brace::as_atom)
+                == Some(schema::FIELDS_COLLECTION)
+        })
+        .map(|offset| offset + schema::ROW_COLLECTIONS_START)
+        .ok_or_else(|| anyhow!("bound EDS Table field collection is absent"))?;
+    let same_non_field_tokens = old.root.len() == new.root.len()
+        && old.root[..at] == new.root[..at]
+        && old.root[at + 1..] == new.root[at + 1..]
+        && new.root[at]
+            .as_list()
+            .and_then(|members| members.first())
+            .and_then(Brace::as_atom)
+            == Some(schema::FIELDS_COLLECTION);
+    if !same_non_field_tokens {
+        return Ok(None);
+    }
+
+    let members = inline_children(schema::TABLE_KIND, &new, table)?;
+    anyhow::ensure!(
+        members.len() == next.len(),
+        "EDS Table field census differs"
+    );
+    let table = uuid::Uuid::parse_str(table)?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut identities = std::collections::BTreeSet::new();
+    let mut added = None;
+    for (index, (name, id)) in members.iter().enumerate() {
+        let id = uuid::Uuid::parse_str(id)?;
+        anyhow::ensure!(
+            !id.is_nil()
+                && id != table
+                && identities.insert(id)
+                && names.insert(name.to_lowercase()),
+            "duplicate or invalid EDS Table field identity or name"
+        );
+        if index == prior.len() {
+            added = Some(id);
+        }
+    }
+    Ok(added)
+}
+
+/// Classify a coherent reissue of the two held DimensionTable hidden field
+/// identities. Every other descriptor token participates in the comparison.
+pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str) -> Result<bool> {
+    fn normalized(tree: &Brace, owner: &str) -> Result<(Brace, [uuid::Uuid; 2])> {
+        let row = Row::parse(tree, schema::DIMENSION_TABLE_KIND)?;
+        anyhow::ensure!(
+            row.header(schema::DIMENSION_TABLE_KIND)?.uuid == owner,
+            "DimensionTable identity differs from its bound row"
+        );
+        row.optional_items(schema::FIELDS_COLLECTION)?;
+        let [member, parent] = dimension_field_ids(tree)?;
+        let ids = [
+            uuid::Uuid::parse_str(&member)?,
+            uuid::Uuid::parse_str(&parent)?,
+        ];
+        anyhow::ensure!(
+            ids[0] != ids[1] && ids.iter().all(|id| id.get_version_num() == 4),
+            "invalid DimensionTable generated field identities"
+        );
+        let typed_ref = |id| {
+            Brace::List(vec![
+                Brace::num(0),
+                Brace::num(1),
+                super::types::metadata_ref_uuid(id),
+            ])
+        };
+        anyhow::ensure!(
+            row.payload.get(schema::DIMENSION_MEMBER_TYPED_REF_SLOT) == Some(&typed_ref(&member))
+                && row.payload.get(schema::DIMENSION_PARENT_FIELD_REF_SLOT)
+                    == Some(&Brace::uuid(&parent)),
+            "DimensionTable hidden field references do not bind the declared fields"
+        );
+
+        fn replace_owned_identity(node: &mut Brace, identity: &str) -> usize {
+            if node.as_atom() == Some(identity) {
+                *node = Brace::nil_uuid();
+                1
+            } else if let Some(children) = node.as_list_mut() {
+                children
+                    .iter_mut()
+                    .map(|child| replace_owned_identity(child, identity))
+                    .sum()
+            } else {
+                0
+            }
+        }
+
+        let mut result = tree.clone();
+        let Some([_, body, ..]) = result.as_list_mut().map(Vec::as_mut_slice) else {
+            bail!("DimensionTable has no mutable payload");
+        };
+        let body = body
+            .as_list_mut()
+            .ok_or_else(|| anyhow!("invalid mutable DimensionTable body"))?;
+        body[schema::DIMENSION_MEMBER_TYPED_REF_SLOT] =
+            typed_ref(ibcmd_restructure::brace::NIL_UUID);
+        body[schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+        for (slot, id) in [
+            (schema::DIMENSION_MEMBER_FIELD_SLOT, member),
+            (schema::DIMENSION_PARENT_FIELD_SLOT, parent),
+        ] {
+            anyhow::ensure!(
+                replace_owned_identity(&mut body[slot], &id) == 1,
+                "unrepresented use of DimensionTable hidden field identity in its field payload"
+            );
+        }
+        Ok((result, ids))
+    }
+
+    let (old, old_ids) = normalized(before, owner)?;
+    let (new, new_ids) = normalized(after, owner)?;
+    Ok(old == new && old_ids.iter().all(|id| !new_ids.contains(id)))
+}
+
 /// IDs of the two built-in fields stored inside a dimension table payload.
 #[doc(hidden)]
 pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
@@ -1401,6 +1548,77 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_append_preserves_the_complete_old_descriptor_and_owns_one_new_identity() -> Result<()>
+    {
+        // The verified compact Table fixture uses an ordinary metadata header.
+        const IDENTITY: usize = 1;
+        const IDENTITY_UUID: usize = 2;
+        const NAME: usize = 2;
+        const COMMENT: usize = 4;
+        use uuid::Uuid;
+
+        fn field_header(field: &mut Brace) -> &mut Vec<Brace> {
+            let mut node = field;
+            for slot in [0, 1, 1, 1] {
+                node = &mut node.as_list_mut().unwrap()[slot];
+            }
+            node.as_list_mut().unwrap()
+        }
+
+        let before = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))?;
+        let table = Row::parse(&before, schema::TABLE_KIND)?
+            .header(schema::TABLE_KIND)?
+            .uuid;
+        let collection = list(&before)?
+            .iter()
+            .enumerate()
+            .skip(schema::ROW_COLLECTIONS_START)
+            .find(|(_, entry)| {
+                entry.as_list().is_some_and(|values| {
+                    values.first().and_then(Brace::as_atom) == Some(schema::FIELDS_COLLECTION)
+                })
+            })
+            .ok_or_else(|| anyhow!("fixture Table has no field collection"))?
+            .0;
+        let mut after = before.clone();
+        let fields = after.as_list_mut().unwrap()[collection]
+            .as_list_mut()
+            .unwrap();
+        let mut added = fields[schema::COLLECTION_ITEMS_START].clone();
+        let header = field_header(&mut added);
+        let id = Uuid::new_v4();
+        header[IDENTITY].as_list_mut().unwrap()[IDENTITY_UUID] = Brace::uuid(&id.to_string());
+        header[NAME] = Brace::str("Appended");
+        fields.push(added);
+        fields[schema::COLLECTION_COUNT_SLOT] =
+            Brace::atom(fields.len() - schema::COLLECTION_ITEMS_START);
+        assert_eq!(appended_table_field(&before, &after, &table)?, Some(id));
+
+        let mut altered = after.clone();
+        let fields = altered.as_list_mut().unwrap()[collection]
+            .as_list_mut()
+            .unwrap();
+        field_header(&mut fields[schema::COLLECTION_ITEMS_START])[COMMENT] =
+            Brace::str("Changed state before append");
+        assert_eq!(appended_table_field(&before, &altered, &table)?, None);
+        assert_eq!(appended_table_field(&after, &before, &table)?, None);
+        assert!(appended_table_field(&before, &after, &Uuid::new_v4().to_string()).is_err());
+
+        let mut aliased = after;
+        let fields = aliased.as_list_mut().unwrap()[collection]
+            .as_list_mut()
+            .unwrap();
+        let previous = fields[schema::COLLECTION_ITEMS_START].clone();
+        let mut previous = previous;
+        let prior_identity = field_header(&mut previous)[IDENTITY].clone();
+        field_header(fields.last_mut().unwrap())[IDENTITY] = prior_identity;
+        assert!(appended_table_field(&before, &aliased, &table).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the independently captured compact child descriptors on both profiles"]

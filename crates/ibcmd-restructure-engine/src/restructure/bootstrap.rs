@@ -156,6 +156,10 @@ impl Default for BootstrapOptions {
     }
 }
 
+pub use nested_external_sources::{
+    ExistingEdsFieldInput, ExistingEdsFieldPlan, project_existing_eds_field,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceRow {
     pub name: String,
