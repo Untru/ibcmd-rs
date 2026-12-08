@@ -13,6 +13,6 @@ The tool SHALL publish a selected edit of an existing ordinary Role Rights body 
 
 #### Scenario: Refuse an unbound Role or incomplete security census
 
-- **GIVEN** a stage that changes Role identity, membership, default roles, or an additional unrelated body, or a source with an incomplete measured security census
+- **GIVEN** a stage that changes Role identity, membership, default roles, the Role Rights default policy, or an additional unrelated body, or a source with an incomplete measured security census
 - **WHEN** the tool evaluates the selected Rights stage
 - **THEN** the existing File transition is refused before any publication

@@ -138,8 +138,10 @@ impl<'a> Rows<'a> {
     }
 }
 
-fn is_service(name: &str) -> bool {
-    [service::ROOT, service::VERSION, service::VERSIONS].contains(&name)
+pub(super) fn is_service(name: &str) -> bool {
+    [service::ROOT, service::VERSION, service::VERSIONS]
+        .iter()
+        .any(|service| name.eq_ignore_ascii_case(service))
 }
 
 fn inventory(
@@ -439,8 +441,19 @@ impl RowProvider for Provider<'_, '_> {
                 .staged
                 .stored(name)
                 .context("staged Role Rights vanished")?;
-            decode_compatible_role_rights(&before, false).context("invalid active Role Rights")?;
-            decode_compatible_role_rights(&after, false).context("invalid staged Role Rights")?;
+            let before = *decode_compatible_role_rights(&before, false)
+                .context("invalid active Role Rights")?
+                .summary();
+            let after = *decode_compatible_role_rights(&after, false)
+                .context("invalid staged Role Rights")?
+                .summary();
+            ensure!(
+                before.set_for_new_objects == after.set_for_new_objects
+                    && before.set_for_attributes_by_default == after.set_for_attributes_by_default
+                    && before.independent_rights_of_child_objects
+                        == after.independent_rights_of_child_objects,
+                "retained Role Rights default policy changed"
+            );
             self.changed.borrow_mut().insert(name.to_owned());
             return Ok(());
         }
@@ -633,9 +646,11 @@ pub(super) fn check_change(
         }
         ensure!(
             old.same_attributes(&staged, service::VERSIONS)
-                && inputs.old_versions.len() == inputs.new_versions.len()
+                && inputs.old_versions.keys().eq(inputs.new_versions.keys())
                 && inputs.old_versions.iter().all(|(name, before)| {
-                    name == body || inputs.new_versions.get(name) == Some(before)
+                    name == body
+                        || is_service(name)
+                        || inputs.new_versions.get(name) == Some(before)
                 }),
             "retained Role Rights stage changes unrelated versions or version storage attributes"
         );

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
-    check::{Rows, check_change},
+    check::{Rows, check_change, is_service},
     same_backend,
     structural::{self, StructuralFacts},
 };
@@ -183,12 +183,11 @@ pub fn plan_change(
     }
     let mut output = source.clone();
     if let Some(body) = context.file_role_rights.as_deref() {
-        // The complete stage has been checked. Keep the preimage of any
-        // unrelated rows carried again by the loader.
-        output.staged.retain(|row| {
-            row.name.eq_ignore_ascii_case(body)
-                || row.name.eq_ignore_ascii_case(configuration_rows::VERSIONS)
-        });
+        // Keep unrelated preimages. The ordinary generation's checked
+        // service rows travel with the new Rights body and versions map.
+        output
+            .staged
+            .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
     }
     let replaced = output
         .staged
