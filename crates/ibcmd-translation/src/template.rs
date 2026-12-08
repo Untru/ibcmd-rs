@@ -103,19 +103,43 @@ fn spreadsheet_fields<'a>(
                 .ok_or_else(|| "spreadsheet cell is missing".to_owned())?;
             // Parameter fill publishes the parameter reference. EDT may
             // retain a localized editor placeholder that never reaches CFE.
-            if cell.child(MXL_NAMESPACE, "parameter").is_none()
-                && let Some(text) = cell.child(MXL_NAMESPACE, "tl")
-            {
-                if last != row_index {
-                    return Err(TemplateProblem::Unsupported(
-                        "repeated spreadsheet rows with translatable text require individual row addresses",
-                    ));
-                }
+            let text = cell
+                .child(MXL_NAMESPACE, "parameter")
+                .is_none()
+                .then(|| cell.child(MXL_NAMESPACE, "tl"))
+                .flatten();
+            let note = cell
+                .child(MXL_NAMESPACE, "note")
+                .and_then(|note| localized_value(&note, MXL_NAMESPACE, "text"));
+            if last != row_index && (text.is_some() || note.is_some()) {
+                return Err(TemplateProblem::Unsupported(
+                    "repeated spreadsheet rows with translatable text require individual row addresses",
+                ));
+            }
+            if let Some(text) = text {
                 fields.push((format!("Row.{row_index}.Cell.{column}.Content"), text));
+            }
+            if let Some(note) = note {
+                fields.push((
+                    format!("Row.{row_index}.Cell.{column}.NoteDrawing.Content"),
+                    note,
+                ));
             }
             column = column
                 .checked_add(1)
                 .ok_or_else(|| "spreadsheet column index overflow".to_owned())?;
+        }
+    }
+    for (index, drawing) in root
+        .children(MXL_NAMESPACE)
+        .filter(|item| item.element.name().local() == "drawing")
+        .enumerate()
+    {
+        if let Some(kind) = drawing.child(MXL_NAMESPACE, "drawingType")
+            && leaf_text(kind.element)? == "Text"
+            && let Some(text) = localized_value(&drawing, MXL_NAMESPACE, "text")
+        {
+            fields.push((format!("Drawings.{index}.Content"), text));
         }
     }
     for (index, format) in root
@@ -152,39 +176,7 @@ fn composition_fields<'a>(
     let mut fields = Vec::new();
     for element in root.children(DCS_NAMESPACE) {
         match element.element.name().local() {
-            "dataSet" => {
-                if nested_dataset_has_localized_title(&element) {
-                    return Err(TemplateProblem::Unsupported(
-                        "localized field titles in union member data sets have no verified dictionary address",
-                    ));
-                }
-                let Some(name) = element.child(DCS_NAMESPACE, "name") else {
-                    continue;
-                };
-                let dataset = leaf_text(name.element)?;
-                for field in element
-                    .children(DCS_NAMESPACE)
-                    .filter(|item| item.element.name().local() == "field")
-                {
-                    let (kind, identifier) =
-                        if field
-                            .scope
-                            .has_type(field.element, DCS_NAMESPACE, "DataSetFieldFolder")
-                        {
-                            ("Folder", "dataPath")
-                        } else {
-                            ("Field", "field")
-                        };
-                    if let Some((name, title)) =
-                        named_property(&field, DCS_NAMESPACE, identifier, "title")?
-                    {
-                        fields.push((
-                            format!("DataSet.{dataset}.{kind}.{name}.Title.Content"),
-                            title,
-                        ));
-                    }
-                }
-            }
+            "dataSet" => composition_dataset_fields(element, &mut fields)?,
             "parameter" => {
                 if let Some((name, title)) =
                     named_property(&element, DCS_NAMESPACE, "name", "title")?
@@ -212,6 +204,73 @@ fn composition_fields<'a>(
     Ok(fields)
 }
 
+fn composition_dataset_fields<'a>(
+    dataset: TemplateElement<'a>,
+    fields: &mut Vec<(String, TemplateElement<'a>)>,
+) -> Result<(), TemplateProblem> {
+    let mut pending = vec![(dataset, "DataSet".to_owned())];
+    while let Some((dataset, parent_key)) = pending.pop() {
+        let Some(name) = dataset.child(DCS_NAMESPACE, "name") else {
+            if nested_dataset_has_localized_title(&dataset) {
+                return Err(TemplateProblem::Unsupported(
+                    "localized union member requires a named data set",
+                ));
+            }
+            continue;
+        };
+        let dataset_key = format!("{parent_key}.{}", leaf_text(name.element)?);
+        for field in dataset
+            .children(DCS_NAMESPACE)
+            .filter(|item| item.element.name().local() == "field")
+        {
+            let (kind, identifier) =
+                if field
+                    .scope
+                    .has_type(field.element, DCS_NAMESPACE, "DataSetFieldFolder")
+                {
+                    ("Folder", "dataPath")
+                } else {
+                    ("Field", "field")
+                };
+            if let Some((name, title)) = named_property(&field, DCS_NAMESPACE, identifier, "title")?
+            {
+                fields.push((format!("{dataset_key}.{kind}.{name}.Title.Content"), title));
+            }
+        }
+
+        let union = dataset
+            .scope
+            .has_type(dataset.element, DCS_NAMESPACE, "DataSetUnion");
+        for member in dataset
+            .children(DCS_NAMESPACE)
+            .filter(|child| child.element.name().local() == "item")
+        {
+            if union
+                && member.child(DCS_NAMESPACE, "name").is_some()
+                && ["DataSetObject", "DataSetQuery", "DataSetUnion"]
+                    .iter()
+                    .any(|kind| member.scope.has_type(member.element, DCS_NAMESPACE, kind))
+            {
+                pending.push((member, dataset_key.clone()));
+            } else if dataset_has_localized_title(&member)
+                || nested_dataset_has_localized_title(&member)
+            {
+                return Err(TemplateProblem::Unsupported(
+                    "localized union member has no recognized data set type or name",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dataset_has_localized_title(dataset: &TemplateElement<'_>) -> bool {
+    dataset.children(DCS_NAMESPACE).any(|field| {
+        field.element.name().local() == "field"
+            && localized_value(&field, DCS_NAMESPACE, "title").is_some()
+    })
+}
+
 fn nested_dataset_has_localized_title(dataset: &TemplateElement<'_>) -> bool {
     let is_member = |child: &TemplateElement<'_>| child.element.name().local() == "item";
     let mut pending = dataset
@@ -219,10 +278,7 @@ fn nested_dataset_has_localized_title(dataset: &TemplateElement<'_>) -> bool {
         .filter(is_member)
         .collect::<Vec<_>>();
     while let Some(member) = pending.pop() {
-        if member.children(DCS_NAMESPACE).any(|field| {
-            field.element.name().local() == "field"
-                && localized_value(&field, DCS_NAMESPACE, "title").is_some()
-        }) {
+        if dataset_has_localized_title(&member) {
             return true;
         }
         pending.extend(member.children(DCS_NAMESPACE).filter(is_member));

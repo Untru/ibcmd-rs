@@ -389,6 +389,8 @@ fn edt_assignment_does_not_use_the_method_level_key() {
     let source = concat!(
         "Procedure Notice()\n",
         "\tFailure = NStr(\"en = 'Operation failed'\");\n",
+        "\tNotification.Text = NStr(\"en = 'Operation failed'\");\n",
+        "\tExplanation = Describe(NStr(\"en = 'Operation failed'\"));\n",
         "\tRaise NStr(\"en = 'Operation failed'\");\n",
         "EndProcedure\n",
     );
@@ -409,10 +411,13 @@ fn edt_assignment_does_not_use_the_method_level_key() {
         Some("Operation failed")
     );
     assert!(result.findings[0].origins.is_empty());
-    assert_eq!(
-        result.findings[1].value.as_deref(),
-        Some("Operațiune eșuată")
-    );
+    for finding in &result.findings[1..] {
+        assert_eq!(finding.value.as_deref(), Some("Operațiune eșuată"));
+        assert_eq!(
+            finding.key.as_deref(),
+            Some("Method.Notice.NStr.Operation failed.Lines")
+        );
+    }
 }
 
 #[test]
