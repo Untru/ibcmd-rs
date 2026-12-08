@@ -202,6 +202,61 @@ impl Layout {
         values.clone_from_slice(&ordered);
         Ok(())
     }
+
+    /// Insert one compiled value record while retaining the original records
+    /// of every existing value.
+    pub fn insert_existing_enumeration_value(
+        &self,
+        row: &mut Brace,
+        staged: &Brace,
+        with_color: bool,
+    ) -> Result<Uuid> {
+        let active = self.initial_enumeration_values(row, with_color)?;
+        let desired = self.initial_enumeration_values(staged, with_color)?;
+        let class = active.class;
+        let retained = active
+            .values
+            .iter()
+            .zip(active.records)
+            .map(|(value, record)| Ok((Uuid::parse_str(value.uuid)?, record)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let identities = desired
+            .values
+            .iter()
+            .map(|value| Uuid::parse_str(value.uuid))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let unique: BTreeSet<_> = identities.iter().copied().collect();
+        ensure!(
+            retained.len() == active.values.len()
+                && unique.len() == identities.len()
+                && unique.len() == retained.len() + 1
+                && retained.keys().all(|id| unique.contains(id)),
+            "Enum addition must insert one fresh value and keep every existing identity"
+        );
+        let added = unique
+            .into_iter()
+            .find(|id| !retained.contains_key(id))
+            .filter(|id| !id.is_nil())
+            .context("Enum addition has no fresh nonnil identity")?;
+        let ordered = identities
+            .iter()
+            .zip(desired.records)
+            .map(|(id, staged)| retained.get(id).copied().unwrap_or(staged).clone())
+            .collect::<Vec<_>>();
+        let Some([_, _, _, collections @ ..]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+            bail!("invalid enumeration descriptor envelope");
+        };
+        let values = collections
+            .iter_mut()
+            .find(|entry| {
+                matches!(entry.as_list(), Some([kind, _, ..]) if kind.as_atom() == Some(class))
+            })
+            .context("enumeration value collection vanished")?;
+        let mut fields = vec![Brace::atom(class), Brace::atom(ordered.len())];
+        fields.extend(ordered);
+        *values = Brace::List(fields);
+        Ok(added)
+    }
 }
 
 fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
