@@ -382,6 +382,15 @@ an assignment. A call in a nested argument uses the same
 `Method.<name>.Var.<variable>.NStr.<text>.Lines` context. For a property
 assignment, the variable is the root of the property path. A method-level
 key remains eligible when the assignment key is absent for that language.
+Assignments to declared parameters use `Param` in place of `Var`. A
+module-level `NStr` can have a context entry without any `Method` prefix.
+When forming the context key, the BSL key calculator replaces no-break
+spaces with regular spaces. The literal and the dictionary key are preserved.
+
+EDT interface context dictionaries compare keys without case by default.
+The `key_case_sensitve` option under `context.interface.settings` enables
+exact matching. Within one file the last matching property is the effective
+entry, including when its value is empty.
 
 `BslNStrPreprocessingVisitor` computes the column of the opening quote with
 `BslUtils.getNodeIdentation`. The prefix length is measured in UTF-16 units,

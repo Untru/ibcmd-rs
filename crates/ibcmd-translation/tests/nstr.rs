@@ -733,3 +733,141 @@ fn source_fallback_preview_uses_edt_preferences_without_a_module_dictionary() {
         .unwrap()
     );
 }
+
+#[test]
+fn declared_parameters_have_separate_context_from_local_assignment() {
+    let source = concat!(
+        "Procedure Caption(Val Prefix = \", ignored\", ResultMessage = Undefined) Export\n",
+        "\tresultMESSAGE.Text = StrTemplate(NStr(\"en = 'Saved %1'\"), Prefix);\n",
+        "\tCaptionText = StrTemplate(NStr(\"en = 'Saved %1'\"), Prefix);\n",
+        "\tResultMessage = \"en = 'Ready'\";\n",
+        "\tLocalText = \"en = 'Unproven'\";\n",
+        "EndProcedure\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        concat!(
+            "Method.Caption.Param.resultMESSAGE.NStr.Saved\\ %1.Lines=Parametru %1\n",
+            "Method.Caption.Var.resultMESSAGE.NStr.Saved\\ %1.Lines=Wrong variable %1\n",
+            "Method.Caption.Var.CaptionText.NStr.Saved\\ %1.Lines=Local %1\n",
+            "Method.Caption.Param.CaptionText.NStr.Saved\\ %1.Lines=Wrong parameter %1\n",
+            "Method.Caption.Param.ResultMessage.NStr.Ready.Lines=Gata\n",
+            "Method.Caption.Param.LocalText.NStr.Unproven.Lines=Wrong inferred parameter\n",
+        ),
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    let decisions = result
+        .findings
+        .iter()
+        .map(|finding| {
+            (
+                finding.key.as_deref().unwrap(),
+                finding.value.as_deref().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decisions,
+        [
+            (
+                "Method.Caption.Param.resultMESSAGE.NStr.Saved %1.Lines",
+                "Parametru %1"
+            ),
+            (
+                "Method.Caption.Var.CaptionText.NStr.Saved %1.Lines",
+                "Local %1"
+            ),
+            (
+                "Method.Caption.Param.ResultMessage.NStr.Ready.Lines",
+                "Gata"
+            ),
+        ]
+    );
+    assert!(result.text.contains("\tLocalText = \"en = 'Unproven'\";"));
+}
+
+#[test]
+fn module_level_literal_requires_a_bare_context_dictionary_key() {
+    let source = concat!(
+        "#If Client Then\n",
+        "Raise NStr(\"en = 'Example'\");\n",
+        "Trace(\"en = 'Not an NStr call'\");\n",
+        "#EndIf\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        concat!(
+            "NStr.Example.Lines=Exemplu\n",
+            "NStr.Not\\ an\\ NStr\\ call.Lines=Unproven context\n",
+        ),
+    )];
+    let mut settings = options();
+    settings.fill_from_source = true;
+    let preview = preview_nstr(source, &dictionaries, &settings).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].key.as_deref(), Some("NStr.Example.Lines"));
+    assert_eq!(preview[0].value.as_deref(), Some("Exemplu"));
+    let translated = translate_nstr(source, &dictionaries, &settings).unwrap();
+    assert!(translated.text.contains("ro = 'Exemplu'"));
+    assert!(
+        translated
+            .text
+            .contains("Trace(\"en = 'Not an NStr call'\");")
+    );
+
+    let without_dictionary = translate_nstr(source, &[], &settings).unwrap();
+    assert_eq!(without_dictionary.text, source);
+    assert_eq!(
+        without_dictionary.findings[0].status,
+        NstrStatus::Unsupported
+    );
+    settings.storages = &[Storage::Common];
+    let without_context = translate_nstr(source, &dictionaries, &settings).unwrap();
+    assert_eq!(without_context.text, source);
+    assert_eq!(without_context.findings[0].status, NstrStatus::Unsupported);
+}
+
+#[test]
+fn context_keys_use_ordinary_space_without_rewriting_inline_nbsp() {
+    let source = concat!(
+        "#If Client Then\n",
+        "Raise NStr(\"en = 'Open\u{a0}now'\");\n",
+        "#Else\n",
+        "Procedure Caption(Output)\n",
+        "\tOutput = NStr(\"en = 'Open\u{a0}now'\");\n",
+        "\tLog(NStr(\"en = 'Open\u{a0}now'\"));\n",
+        "EndProcedure\n",
+        "#EndIf\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let addresses = [
+        ("NStr", "Modul"),
+        ("Method.Caption.Param.Output.NStr", "Parametru"),
+        ("Method.Caption.NStr", "Metodă"),
+    ];
+    let entries = addresses
+        .iter()
+        .map(|(key, value)| {
+            format!("{key}.Open\\ now.Lines={value}\n{key}.Open\u{a0}now.Lines=Wrong\n")
+        })
+        .collect::<String>();
+    let dictionaries = [dictionary(temp.path(), &entries)];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(result.findings.len(), addresses.len());
+    for (finding, (prefix, value)) in result.findings.iter().zip(addresses) {
+        assert_eq!(
+            finding.key.as_deref(),
+            Some(format!("{prefix}.Open now.Lines").as_str())
+        );
+        assert_eq!(finding.source.as_deref(), Some("Open\u{a0}now"));
+        assert_eq!(finding.value.as_deref(), Some(value));
+        assert!(result.text.contains(&format!("ro = '{value}'")));
+    }
+    assert_eq!(
+        result.text.matches("en = 'Open\u{a0}now'").count(),
+        addresses.len()
+    );
+    assert!(!result.text.contains("Wrong"));
+}

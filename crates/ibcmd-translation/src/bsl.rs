@@ -91,8 +91,8 @@ impl fmt::Display for NstrError {
 
 impl std::error::Error for NstrError {}
 
-/// Translate literal, unqualified NStr calls within named methods. The input
-/// module is borrowed and only a successful complete plan yields edited text.
+/// Translate addressed, literal NStr calls. The input module is borrowed and
+/// only a successful complete plan yields edited text.
 pub fn translate_nstr(
     module: &str,
     projects: &[DictionaryProject],
@@ -155,7 +155,8 @@ fn plan_nstr(
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
                 if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
     });
-    let fill_from_source = options.fill_from_source && options.storages.contains(&Storage::Context);
+    let uses_context = options.storages.contains(&Storage::Context);
+    let fill_from_source = options.fill_from_source && uses_context;
     let mut method = None;
     let mut findings = Vec::new();
     let mut edits = Vec::new();
@@ -166,7 +167,7 @@ fn plan_nstr(
                     "procedure" | "function" | "процедура" | "функция" => {
                         method = match tokens.get(index + 1).map(|token| &token.kind) {
                             Some(TokenKind::Identifier(name)) => {
-                                Some((*name, method_body_start(&tokens, index + 2)))
+                                Some((*name, method_header(&tokens, index + 2)))
                             }
                             _ => None,
                         };
@@ -193,13 +194,6 @@ fn plan_nstr(
                     findings.push(unsupported(
                         line,
                         "a local method with this name prevents builtin resolution",
-                    ));
-                    continue;
-                }
-                if method.is_none() {
-                    findings.push(unsupported(
-                        line,
-                        "NStr outside a named method has no verified address",
                     ));
                     continue;
                 }
@@ -233,16 +227,13 @@ fn plan_nstr(
             }
             TokenKind::String(value)
                 if method.is_some()
-                    && options.storages.contains(&Storage::Context)
+                    && uses_context
                     && value.contains('=')
                     && contextual_literal(&tokens, index) =>
             {
                 (token, line_at(&line_starts, token.span.start), true)
             }
             _ => continue,
-        };
-        let Some((method, body_start)) = method else {
-            continue;
         };
         let TokenKind::String(value) = &literal.kind else {
             unreachable!("literal candidates are strings");
@@ -272,28 +263,52 @@ fn plan_nstr(
         if fill_from_source && source.trim().is_empty() {
             continue;
         }
-        // Language Tool can address a literal by the variable that receives
-        // the expression, including an NStr nested inside another call.
+        // Language Tool replaces NBSP only in the context key's source segment.
+        let source_key = if source.contains('\u{a0}') {
+            Cow::Owned(source.replace('\u{a0}', " "))
+        } else {
+            Cow::Borrowed(source.as_str())
+        };
+        // A literal nested in another call can still have an assignment address.
         let literal_index = if inferred { index } else { index + 2 };
-        let assignment_key = options
-            .storages
-            .contains(&Storage::Context)
-            .then(|| {
-                body_start
-                    .filter(|start| *start <= literal_index)
-                    .and_then(|start| literal_assignment(module, &tokens[start..literal_index]))
-            })
-            .flatten()
-            .map(|name| format!("Method.{method}.Var.{name}.NStr.{source}.Lines"));
-        let method_key = format!("Method.{method}.NStr.{source}.Lines");
+        let assignment_key = method.as_ref().and_then(|(name, header)| {
+            let header = header.as_ref()?;
+            if !uses_context || header.body_start > literal_index {
+                return None;
+            }
+            let receiver = literal_assignment(module, &tokens[header.body_start..literal_index])?;
+            let kind = if header.parameters.iter().any(|parameter| {
+                parameter
+                    .chars()
+                    .map(crate::fold_char)
+                    .eq(receiver.chars().map(crate::fold_char))
+            }) {
+                "Param"
+            } else {
+                "Var"
+            };
+            Some(format!(
+                "Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines"
+            ))
+        });
+        let module_level = method.is_none();
+        let method_key = match method.as_ref() {
+            Some((name, _)) => format!("Method.{name}.NStr.{source_key}.Lines"),
+            None => format!("NStr.{source_key}.Lines"),
+        };
         let expected = placeholders(&source);
         let mut changed = false;
+        let mut has_module_address = false;
         for target in &targets {
             let mut request = Lookup {
                 domain: Domain::Interface,
                 language: target,
                 owners: options.owners,
-                storages: options.storages,
+                storages: if module_level {
+                    &[Storage::Context]
+                } else {
+                    options.storages
+                },
                 key_case: options.key_case,
                 context: Some((options.resource, &method_key)),
                 source: &source,
@@ -320,20 +335,23 @@ fn plan_nstr(
                     key = assignment_key;
                 }
             }
-            if inferred
-                && matches!(
-                    resolve(
-                        projects,
-                        &Lookup {
-                            storages: &[Storage::Context],
-                            ..request
-                        },
-                    ),
-                    Outcome::Missing
-                )
+            let outcome = resolve(projects, &request);
+            if module_level && (!uses_context || matches!(outcome, Outcome::Missing))
+                || inferred
+                    && matches!(
+                        resolve(
+                            projects,
+                            &Lookup {
+                                storages: &[Storage::Context],
+                                ..request
+                            }
+                        ),
+                        Outcome::Missing,
+                    )
             {
                 continue;
             }
+            has_module_address |= module_level;
             let mut previous = variants
                 .iter_mut()
                 .find(|variant| &variant.language == target);
@@ -348,7 +366,7 @@ fn plan_nstr(
                 origins: Vec::new(),
                 description: None,
             };
-            let translated = match resolve(projects, &request) {
+            let translated = match outcome {
                 Outcome::Missing => None,
                 Outcome::Empty(entries) => {
                     finding.status = NstrStatus::Empty;
@@ -443,6 +461,12 @@ fn plan_nstr(
             }
             findings.push(finding);
         }
+        if module_level && !has_module_address {
+            findings.push(unsupported(
+                line,
+                "NStr outside a named method has no verified address",
+            ));
+        }
         if changed {
             order_like_language_tool(&mut variants);
             let encoded = encode_literal(&variants, literal, module);
@@ -469,29 +493,60 @@ fn contextual_literal(tokens: &[Token<'_>], index: usize) -> bool {
     whole_expression && !builtin_argument
 }
 
-fn method_body_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+struct MethodHeader<'a> {
+    body_start: usize,
+    parameters: Vec<&'a str>,
+}
+
+fn method_header<'a>(tokens: &[Token<'a>], open: usize) -> Option<MethodHeader<'a>> {
     if !tokens.get(open)?.is_punctuation('(') {
         return None;
     }
+    let mut parameters = Vec::new();
+    let mut start = open + 1;
     let mut depth = 0usize;
-    for (position, token) in tokens.iter().enumerate().skip(open) {
+    for (position, token) in tokens.iter().enumerate().skip(start) {
         match token.kind {
-            TokenKind::Punctuation('(') => depth += 1,
-            TokenKind::Punctuation(')') => {
-                depth -= 1;
-                if depth == 0 {
-                    let body = position + 1;
-                    let exported = tokens.get(body).is_some_and(|token| {
-                        matches!(token.kind, TokenKind::Identifier(word)
-                            if matches!(word.to_lowercase().as_str(), "export" | "экспорт"))
-                    });
-                    return Some(body + usize::from(exported));
-                }
+            TokenKind::Punctuation('(' | '[') => depth += 1,
+            TokenKind::Punctuation(')') if depth == 0 => {
+                parameters.extend(formal_parameter(&tokens[start..position]));
+                let body = position + 1;
+                let exported = tokens.get(body).is_some_and(|token| {
+                    matches!(token.kind, TokenKind::Identifier(word)
+                        if matches!(word.to_lowercase().as_str(), "export" | "экспорт"))
+                });
+                return Some(MethodHeader {
+                    body_start: body + usize::from(exported),
+                    parameters,
+                });
+            }
+            TokenKind::Punctuation(')' | ']') => depth = depth.checked_sub(1)?,
+            TokenKind::Punctuation(',') if depth == 0 => {
+                parameters.extend(formal_parameter(&tokens[start..position]));
+                start = position + 1;
             }
             _ => (),
         }
     }
     None
+}
+
+fn formal_parameter<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
+    let tokens = match tokens {
+        [
+            Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            },
+            rest @ ..,
+        ] if matches!(word.to_lowercase().as_str(), "val" | "знач") => rest,
+        _ => tokens,
+    };
+    let (first, rest) = tokens.split_first()?;
+    let TokenKind::Identifier(name) = first.kind else {
+        return None;
+    };
+    (rest.is_empty() || rest[0].is_punctuation('=')).then_some(name)
 }
 
 fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<&'a str> {

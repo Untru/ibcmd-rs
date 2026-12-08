@@ -419,6 +419,12 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         storages,
         key_case: if input.folded_keys {
             KeyCase::Folded
+        } else if input.source_format == SourceFormat::Edt && domain == Domain::Interface {
+            KeyCase::LanguageToolContext {
+                case_sensitive: preferences
+                    .as_ref()
+                    .is_some_and(StoragePreferences::interface_context_case_sensitive),
+            }
         } else {
             KeyCase::Exact
         },

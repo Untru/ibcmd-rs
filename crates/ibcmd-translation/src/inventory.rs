@@ -361,20 +361,20 @@ pub(crate) fn preview_selected(
                             dictionary: Vec::new(),
                             detail: None,
                         };
-                        if let Some(source) = variants
+                        let source = variants
                             .get(&source_language)
-                            .filter(|source| !source.is_empty())
-                        {
+                            .filter(|source| !source.is_empty());
+                        let request = Lookup {
+                            domain: options.domain,
+                            language: target,
+                            owners: options.owners,
+                            storages: options.storages,
+                            key_case: options.key_case,
+                            context: Some((context, &key)),
+                            source: source.map_or("", String::as_str),
+                        };
+                        if let Some(source) = source {
                             entry.source = Some(source.clone());
-                            let request = Lookup {
-                                domain: options.domain,
-                                language: target,
-                                owners: options.owners,
-                                storages: options.storages,
-                                key_case: options.key_case,
-                                context: Some((context, &key)),
-                                source,
-                            };
                             apply_lookup(&mut entry, resolve(projects, &request));
                             let fallback = if spreadsheet {
                                 spreadsheet_targets.contains(target)
@@ -421,8 +421,31 @@ pub(crate) fn preview_selected(
                                     }
                                 }
                             }
-                        } else if spreadsheet_targets.contains(target) && entry.previous.is_some() {
-                            entry.status = PreviewStatus::Cleared;
+                        } else if entry.previous.is_some()
+                            && ((fill_from_source && caption)
+                                || spreadsheet_targets.contains(target))
+                        {
+                            // A context key does not need source text to identify the field.
+                            if caption && options.storages.contains(&Storage::Context) {
+                                apply_lookup(
+                                    &mut entry,
+                                    resolve(
+                                        projects,
+                                        &Lookup {
+                                            storages: &[Storage::Context],
+                                            ..request
+                                        },
+                                    ),
+                                );
+                            }
+                            if matches!(
+                                entry.status,
+                                PreviewStatus::MissingSource
+                                    | PreviewStatus::Missing
+                                    | PreviewStatus::Empty
+                            ) {
+                                entry.status = PreviewStatus::Cleared;
+                            }
                         }
                         entries.push(entry);
                     }

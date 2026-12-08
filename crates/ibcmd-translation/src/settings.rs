@@ -2,6 +2,7 @@ use crate::{DictionaryError, Domain, Storage, dictionary_text, properties, read_
 use ibcmd_edt::TranslationSourceFormat;
 use ibcmd_xml::source_tree::SourceTree;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -11,11 +12,18 @@ use std::path::Path;
 pub struct StoragePreferences {
     interface: Vec<Storage>,
     model: Vec<Storage>,
+    interface_context_case_sensitive: bool,
 }
 
 #[derive(Deserialize)]
 struct SettingsFile {
     read: Option<Vec<String>>,
+    context: Option<HashMap<String, ContextStorageFile>>,
+}
+
+#[derive(Deserialize)]
+struct ContextStorageFile {
+    settings: Option<HashMap<String, String>>,
 }
 
 pub(crate) fn fills_empty_interface_translations(tree: &SourceTree) -> Result<bool, String> {
@@ -75,12 +83,22 @@ impl StoragePreferences {
     fn parse(settings: &Path, text: &str) -> Result<Option<Self>, DictionaryError> {
         let config: Option<SettingsFile> = yaml_serde::from_str(text)
             .map_err(|err| DictionaryError::file(settings, err.to_string()))?;
-        let Some(read) = config.and_then(|config| config.read) else {
+        let Some(SettingsFile {
+            read: Some(read),
+            context,
+        }) = config
+        else {
             return Ok(None);
         };
         let mut preferences = Self {
             interface: Vec::new(),
             model: Vec::new(),
+            interface_context_case_sensitive: context
+                .as_ref()
+                .and_then(|context| context.get("interface"))
+                .and_then(|interface| interface.settings.as_ref())
+                .and_then(|settings| settings.get("key_case_sensitve"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         };
         for id in read {
             let (storage, order) = match id.as_str() {
@@ -113,5 +131,9 @@ impl StoragePreferences {
             Domain::Interface => &self.interface,
             Domain::Model => &self.model,
         }
+    }
+
+    pub fn interface_context_case_sensitive(&self) -> bool {
+        self.interface_context_case_sensitive
     }
 }

@@ -61,6 +61,7 @@ pub enum Storage {
 pub enum KeyCase {
     Exact,
     Folded,
+    LanguageToolContext { case_sensitive: bool },
 }
 
 #[derive(Debug)]
@@ -309,6 +310,15 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
     let mut empty = Vec::new();
     for &owner in lookup.owners {
         for &storage in lookup.storages {
+            let native_context = storage == Storage::Context
+                && matches!(lookup.key_case, KeyCase::LanguageToolContext { .. });
+            let key_case = match lookup.key_case {
+                KeyCase::LanguageToolContext {
+                    case_sensitive: false,
+                } if native_context => KeyCase::Folded,
+                KeyCase::LanguageToolContext { .. } => KeyCase::Exact,
+                case => case,
+            };
             let (resource, text) = match (storage, lookup.context) {
                 (Storage::Context, Some((resource, key))) => (Some(resource.to_owned()), key),
                 (Storage::Context, None) => continue,
@@ -321,16 +331,32 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
                 storage,
                 language: lookup.language.to_ascii_lowercase(),
                 resource,
-                text: normalize_key(storage, text, lookup.key_case),
+                text: normalize_key(storage, text, key_case),
             };
             for project in projects.iter().filter(|project| project.owner == owner) {
-                let index = match lookup.key_case {
-                    KeyCase::Exact => &project.exact,
-                    KeyCase::Folded => &project.folded,
+                let index = if key_case == KeyCase::Folded {
+                    &project.folded
+                } else {
+                    &project.exact
                 };
                 let Some(matches) = index.get(&key) else {
                     continue;
                 };
+                if native_context
+                    && matches.len() > 1
+                    && let Some(&last) = matches.last()
+                    && matches
+                        .iter()
+                        .all(|&index| project.entries[index].file == project.entries[last].file)
+                {
+                    // EDT loads one context file into a map in file order.
+                    let entry = &project.entries[last];
+                    if !entry.value.is_empty() {
+                        return Outcome::Translated(entry);
+                    }
+                    empty.push(entry);
+                    continue;
+                }
                 let mut entries = matches.iter().map(|&index| &project.entries[index]);
                 let Some(first) = entries.find(|entry| !entry.value.is_empty()) else {
                     empty.extend(matches.iter().map(|&index| &project.entries[index]));
@@ -425,8 +451,8 @@ fn normalize_key(storage: Storage, text: &str, key_case: KeyCase) -> String {
         }
     };
     match key_case {
-        KeyCase::Exact => text.to_owned(),
         KeyCase::Folded => text.chars().map(fold_char).collect(),
+        _ => text.to_owned(),
     }
 }
 

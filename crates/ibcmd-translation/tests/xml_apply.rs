@@ -254,6 +254,79 @@ fn edt_captions_fill_missing_and_empty_translations_from_source() {
     }
 }
 
+#[test]
+fn edt_captions_remove_stale_targets_without_source_text() {
+    let role_path = "src/Roles/ManageReasons/ManageReasons.mdo";
+    let role = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ManageReasons</name>
+  <synonym><key>ro</key><value>Stale role</value></synonym>
+</mdclass:Role>"#;
+    let form_path = "src/CommonForms/Details/Form.form";
+    let form = r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField">
+    <name>Memo</name>
+    <title><key>en</key><value/></title>
+    <title><key>ro</key><value>Stale title</value></title>
+    <toolTip><key>ro</key><value>Old tooltip</value></toolTip>
+    <toolTip><key>de</key><value>Hinweis</value></toolTip>
+  </items>
+  <items x:type="f:FormField"><name>Automatic</name><toolTip/></items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(role_path, role),
+        entry(form_path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            b"Item.Memo.Title=\nItem.Memo.ToolTip=Updated tooltip\nItem.Automatic.ToolTip=Do not add\n"
+                .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let content = |path| {
+        std::str::from_utf8(
+            result
+                .tree
+                .entries()
+                .iter()
+                .find(|file| file.path().as_str() == path)
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap()
+    };
+    let role = content(role_path);
+    assert!(!role.contains("<synonym"));
+    let form = content(form_path);
+    assert!(!form.contains("<title><key>ro</key>"));
+    assert!(form.contains("<title><key>en</key><value/></title>"));
+    assert!(form.contains("<toolTip><key>ro</key><value>Updated tooltip</value></toolTip>"));
+    assert!(form.contains("<toolTip><key>de</key><value>Hinweis</value></toolTip>"));
+    assert!(form.contains("<name>Automatic</name><toolTip/>"));
+    let cleared = result
+        .inventory
+        .entries
+        .iter()
+        .filter(|entry| entry.status == PreviewStatus::Cleared)
+        .map(|entry| entry.location.key.as_deref().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        cleared,
+        ["Item.Memo.Title", "Synonym"]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
 fn module_with_pair(
     format: TranslationSourceFormat,
     replacement: &str,
