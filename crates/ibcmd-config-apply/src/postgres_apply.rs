@@ -3,6 +3,7 @@
 
 mod catalog;
 mod context;
+mod enum_order;
 mod index_types;
 mod physical;
 mod populated;
@@ -18,6 +19,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::postgres::Renderer;
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::portable;
 use crate::snapshot::{
@@ -163,7 +165,7 @@ pub fn apply_with_expected_stage(
 }
 
 /// The exact target build is independent of the coarse storage/XML family.
-/// It is used only for the measured ordinary additive structural route.
+/// It is used only for measured existing descriptor changes.
 pub fn apply_with_structural_build(
     client: &PgClient,
     options: &Options,
@@ -218,6 +220,7 @@ pub fn apply_with_structural_build(
         let clock = clock(transaction.connection())?;
         let bootstrap = bootstrap.context("missing target platform")?;
         let structural = existing && structural_build.is_some() && portable::has_descriptor_changes(transaction.snapshot())?;
+        let mobile_generation = structural.then(Uuid::new_v4);
         let context = if existing {
             let context=context::PhysicalContext::read(transaction.connection(), bootstrap.profile, &discovered, &core, &preserved)?;
             Some(if structural {context.with_build(structural_build.context("missing exact PostgreSQL structural build")?)?} else {context})
@@ -233,9 +236,11 @@ pub fn apply_with_structural_build(
         } else if let Some(context) = &context {
             let (source, connection) = transaction.source_and_connection()?;
             let mut facts = context.change(connection, source)?;
-            if structural {
+            if let Some(mobile_generation) = mobile_generation {
                 let renderer=Renderer::new(physical::identifier_bound(connection)?)?;
-                facts=facts.with_structural_facts(populated::facts(connection,source,&context.binding(source)?,&discovered,&renderer)?).with_structural_build(structural_build);
+                facts=facts.with_structural_facts(populated::facts(connection,source,&context.binding(source)?,&discovered,&renderer)?)
+                    .with_structural_build(structural_build)
+                    .with_postgres_enum_order(mobile_generation);
             }
             (None, portable::plan_change(source, &facts, &clock)?)
         } else {
@@ -289,6 +294,14 @@ pub fn apply_with_structural_build(
         }
         let bound = physical::identifier_bound(transaction.connection())?;
         let renderer = Renderer::new(bound)?;
+        let permutation = enum_order::Permutation::from_plan(transaction.snapshot(), &plan)?;
+        let enum_preimage = if let Some(permutation) = &permutation {
+            permutation.verify(transaction.connection(), &renderer, false)?;
+            Some(preserved.iter().find(|table| table.name == permutation.name())
+                .context("missing PostgreSQL Enum physical preimage")?)
+        } else {
+            None
+        };
         let expected_namespace = if let Some(structure)=&prepared {
             let [table]=structure.tables.as_slice() else {anyhow::bail!("unrepresented PostgreSQL structural table set")};
             Some(catalog::reserve_rebuild(transaction.connection(),table,&renderer)?)
@@ -338,6 +351,9 @@ pub fn apply_with_structural_build(
             report.resident_recovery_scope=Some("process-and-transaction-only");
             structure.execute(transaction.connection(),&renderer)?;
         }
+        if let Some(permutation) = &permutation {
+            permutation.execute(transaction.connection(), &renderer, false)?;
+        }
         for table in plan.created_tables() {
             crate::cancel::check()?;
             for statement in renderer.create_table(table, "NG")? {
@@ -360,6 +376,8 @@ pub fn apply_with_structural_build(
                 let preserved_after=if let Some(structure)=&prepared {
                     let touched=structure.recovery.names();
                     preserved.iter().filter(|state|!touched.contains(&state.name)).cloned().collect::<Vec<_>>()
+                }else if let Some(permutation)=&permutation {
+                    preserved.iter().filter(|state|state.name!=permutation.name()).cloned().collect()
                 }else{preserved.clone()};
                 verify(connection, &plan, &preserved_after, &core, &discovered, &renderer)?;
                 if let Some(structure)=&prepared {
@@ -367,6 +385,15 @@ pub fn apply_with_structural_build(
                     let touched=structure.recovery.names();
                     let post=crate::snapshot::postgres::ordinary_public_relation_ids(connection,TransactionStatus::InTransaction)?;
                     ensure!(admitted.iter().all(|(name,oid)|if touched.contains(name){post.get(name).is_some_and(|actual|actual!=oid)}else{post.get(name)==Some(oid)}),"PostgreSQL structural publication changed unrelated physical identity");
+                }
+                if let Some(permutation) = &permutation {
+                    permutation.verify(connection, &renderer, true)?;
+                    enum_preimage.context("missing PostgreSQL Enum table preimage")?
+                        .require_same_layout(&physical::state(connection, permutation.name())?)?;
+                    ensure!(
+                        crate::snapshot::postgres::ordinary_public_relation_ids(connection, TransactionStatus::InTransaction)? == admitted,
+                        "PostgreSQL Enum publication changed physical relation identities"
+                    );
                 }
                 if let Some(context) = &context {
                     context.require_database(connection)?;

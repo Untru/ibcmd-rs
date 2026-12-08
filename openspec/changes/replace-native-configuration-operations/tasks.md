@@ -265,7 +265,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   settled repeat, and refusal before a File write.
   [Design](design-existing-file-enum-value-addition.md).
   [Evidence](evidence/existing-file-enum-value-addition.md).
-- [ ] 7ar (#817). Apply and recover one retained PostgreSQL EnumValue
+- [ ] 7at (#817). Apply and recover one retained PostgreSQL EnumValue
   permutation on 8.3.27.2214 and 8.5.1.1529. Verify exact ordinal and
   service rows, held physical identity, sealed inverse and drift refusal.
   [Design](design-postgres-existing-enum-order.md).

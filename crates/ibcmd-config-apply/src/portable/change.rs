@@ -60,8 +60,15 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
-    file_enum_order: bool,
+    enum_order: EnumOrderBackend,
     file_role_rights: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EnumOrderBackend {
+    Disabled,
+    File,
+    PostgreSql,
 }
 
 impl ChangeContext {
@@ -79,7 +86,7 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural: None,
             structural_build: None,
-            file_enum_order: false,
+            enum_order: EnumOrderBackend::Disabled,
             file_role_rights: None,
         })
     }
@@ -94,7 +101,13 @@ impl ChangeContext {
     }
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
-        self.file_enum_order = true;
+        self.enum_order = EnumOrderBackend::File;
+        self
+    }
+
+    pub(crate) fn with_postgres_enum_order(mut self, mobile_generation: Uuid) -> Self {
+        self.enum_order = EnumOrderBackend::PostgreSql;
+        self.mobile_generation = mobile_generation;
         self
     }
 
@@ -165,10 +178,14 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require a shared change-registration transition"
     );
-    let enum_order = if context.file_enum_order && context.structural.is_some() {
-        super::check::enum_order(source, context.profile)?
-    } else {
-        None
+    let enum_order = match context.enum_order {
+        EnumOrderBackend::File if context.structural.is_some() => {
+            super::check::enum_order(source, context.profile, true)?
+        }
+        EnumOrderBackend::PostgreSql if context.structural_build.is_some() => {
+            super::check::enum_order(source, context.profile, false)?
+        }
+        _ => None,
     };
     if enum_order.is_some() {
         context

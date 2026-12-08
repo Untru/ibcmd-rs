@@ -602,6 +602,7 @@ pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Opt
 pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
+    allow_addition: bool,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
     use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
@@ -703,6 +704,10 @@ pub(super) fn enum_order(
     for reason in &verdict.reasons {
         match (reason.rule, &reason.op) {
             (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added)) if !adding_value => {
+                ensure!(
+                    allow_addition,
+                    "PostgreSQL Enum order requires retained membership"
+                );
                 adding_value = true;
             }
             (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
