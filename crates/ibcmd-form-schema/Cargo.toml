@@ -7,6 +7,7 @@ publish = false
 description = "Typed slot schemas of managed-form records in the 1C native form body"
 
 [dependencies]
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 uuid = "1.19"
 
 [lints.rust]

@@ -51,10 +51,11 @@ pub(crate) use ibcmd_form_body::form_body::{
 };
 pub(crate) use ibcmd_form_body::normalize_data_composition_schema_template_documents_with_profiles;
 pub(crate) use ibcmd_form_writer::form::load_8_5_1::{
-    down_convert_xml_2_21_form, is_xml_2_21_form, up_convert_chart_records_8_5_1,
-    up_convert_primitives_8_5_1_in_place,
+    down_convert_xml_2_21_form, is_xml_2_21_form, up_convert_primitives_8_5_1_in_place,
 };
-pub(crate) use ibcmd_moxel::{MoxelLineTraceEvent, MoxelLineTraceSink};
+pub(crate) use ibcmd_moxel::{
+    MoxelLineTraceEvent, MoxelLineTraceSink, up_convert_chart_records_8_5_1,
+};
 
 // The type of `DumpHooks.select_objects`, which the root fills by a function;
 // it still hides the widened type from the glob.
