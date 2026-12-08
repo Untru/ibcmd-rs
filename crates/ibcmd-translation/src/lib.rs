@@ -3,6 +3,7 @@
 mod bsl;
 mod bsl_model;
 mod edt_languages;
+mod format_string;
 mod interface;
 mod inventory;
 mod model_tree;

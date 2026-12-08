@@ -868,6 +868,11 @@ fn form_source_roundtrip_matches(
                 expected = Cow::Owned(projected);
             }
             if let Some(projected) =
+                source_defaults::project_inherited_table_command_sets(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
                 source_defaults::project_inherited_form_dynamic_list_paths(&expected, &main)
             {
                 expected = Cow::Owned(projected);

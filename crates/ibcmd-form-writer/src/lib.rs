@@ -25447,6 +25447,9 @@ pub fn pack_native_adopted_form_with_bindings(
     let projected =
         ibcmd_xml::source_defaults::project_stale_base_form_commands(form_xml, inherited_xml);
     let form_xml = projected.as_deref().unwrap_or(form_xml);
+    let command_sets =
+        ibcmd_xml::source_defaults::project_inherited_table_command_sets(form_xml, inherited_xml);
+    let form_xml = command_sets.as_deref().unwrap_or(form_xml);
     let inherited_paths = ibcmd_xml::source_defaults::project_inherited_form_dynamic_list_paths(
         form_xml,
         inherited_xml,

@@ -659,6 +659,76 @@ fn edt_metadata_applies_dictionary_keys_for_named_child_members() {
     );
 }
 
+#[test]
+fn edt_normalizes_keys_in_typed_formats_for_english_script() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormField"><name>Amount</name>
+    <title><key>en</key><value>Amount</value></title>
+    <extInfo x:type="f:InputFieldExtInfo">
+      <format><key>en</key><value>NFD=2; NZ=0.00</value></format>
+      <editFormat><key>en</key><value>NFD=2</value></editFormat>
+    </extInfo>
+  </items>
+</f:Form>"#;
+    let original = r#"ЧДЦ=2; ЧН='quoted; ЧДЦ=5, I''m literal'; ЧВН=; Vendor="Part; ЧН=0"; ЧРД=,"#;
+    let normalized = r#"NFD=2; NZ='quoted; ЧДЦ=5, I''m literal'; NLZ=; Vendor="Part; ЧН=0"; NDS=,"#;
+    let context = format!(
+        "Item.Amount.Title=ЧДЦ=2\nItem.Amount.Format={original}\nItem.Amount.EditFormat=ЧРГ=.; Л=ro_RO\n"
+    );
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            context.into_bytes(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    for (variant, format, edit_format) in [
+        ("English", normalized, "NGS=.; L=ro_RO"),
+        ("Russian", original, "ЧРГ=.; Л=ro_RO"),
+    ] {
+        let config = CONFIG_EDT.replace(
+            "</Configuration>",
+            &format!("<scriptVariant>{variant}</scriptVariant></Configuration>"),
+        );
+        let tree = SourceTree::new(vec![
+            entry("src/Configuration/Configuration.mdo", &config),
+            entry(path, form),
+        ])
+        .unwrap();
+        let applied = apply_xml_translations(
+            &tree,
+            None,
+            std::slice::from_ref(&dictionary),
+            &options(Edt),
+        )
+        .unwrap();
+        let source = applied
+            .tree
+            .entries()
+            .iter()
+            .find(|file| file.path().as_str() == path)
+            .unwrap();
+        let source = std::str::from_utf8(source.bytes()).unwrap();
+        for (tag, key, expected) in [
+            ("format", "Format", format),
+            ("editFormat", "EditFormat", edit_format),
+            ("title", "Title", "ЧДЦ=2"),
+        ] {
+            let key = format!("Item.Amount.{key}");
+            assert!(applied.inventory.entries.iter().any(|field| {
+                field.location.key.as_deref() == Some(&key)
+                    && field.value.as_deref() == Some(expected)
+            }));
+            assert!(source.contains(&format!(
+                "<{tag}><key>ro</key><value>{expected}</value></{tag}>"
+            )));
+        }
+    }
+}
+
 fn module_with_pair(
     format: TranslationSourceFormat,
     replacement: &str,

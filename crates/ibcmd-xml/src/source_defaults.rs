@@ -4,6 +4,7 @@ use crate::source_comparison::documents_equal;
 use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 mod adopted_form_button_pictures;
+mod adopted_form_command_sets;
 mod adopted_form_commands;
 pub use adopted_form_button_pictures::project_inherited_button_pngs;
 mod adopted_form_data_paths;
@@ -16,6 +17,7 @@ mod form_choice_lists;
 pub use form_choice_lists::project_choice_list_readback;
 mod spreadsheet_readback;
 mod structural_forms;
+pub use adopted_form_command_sets::project_inherited_table_command_sets;
 pub use adopted_form_commands::{
     project_excluded_table_button_command_names, project_implicit_button_command_names,
     project_stale_base_form_commands,

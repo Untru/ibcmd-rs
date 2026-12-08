@@ -1,4 +1,4 @@
-//! Projects verified main-form translations onto detached BaseForm controls.
+//! Projects verified main-form translations onto adopted form controls.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +17,7 @@ const LOCALIZED_PROPERTIES: &[&str] = &[
     "Format",
     "EditFormat",
 ];
+const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &["ToolTip", "WarningOnEdit"];
 
 /// The caller has resolved the main form by the exact adopted metadata UUID.
 /// Only matching controls can inherit localized properties from that form.
@@ -52,6 +53,13 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         if !properties.is_empty() {
             updates.insert(saved.node as *const XmlElement, (properties, live.node));
         }
+        let properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
+            .iter()
+            .filter_map(|name| inherited_active_property(saved.node, live.node, parent.node, name))
+            .collect();
+        if !properties.is_empty() {
+            updates.insert(live.node as *const XmlElement, (properties, live.node));
+        }
     }
     if updates.is_empty() {
         return None;
@@ -64,6 +72,40 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+fn inherited_active_property(
+    saved: &XmlElement,
+    live: &XmlElement,
+    main: &XmlElement,
+    name: &str,
+) -> Option<XmlElement> {
+    let live_property = field(live, name)??;
+    let live_variants = localized_variants(live_property)?;
+    let saved_variants = localized_variants(field(saved, name)??)?;
+    let mut main_variants = localized_variants(field(main, name)??)?;
+    let source = main_variants.first()?;
+    if source.text.trim().is_empty()
+        || !shares_first_translation(&live_variants, source)
+        || !shares_first_translation(&saved_variants, source)
+    {
+        return None;
+    }
+    if name == "WarningOnEdit" {
+        // The untouched snapshot distinguishes an inherited warning from an
+        // extension-specific translation before either layout is rewritten.
+        main_variants.retain(|main| {
+            live_variants
+                .iter()
+                .find(|live| live.language == main.language)
+                .is_some_and(|live| {
+                    saved_variants
+                        .iter()
+                        .any(|saved| saved.language == live.language && saved.text == live.text)
+                })
+        });
+    }
+    merge_translations(live_property, &live_variants, &main_variants)
 }
 
 fn inherited_property(
@@ -296,7 +338,7 @@ mod tests {
 
     #[test]
     fn matching_snapshot_source_inherits_only_available_main_translations() {
-        let active_values = [("de", "Rechnung"), ("ro", "Text din extensie")];
+        let active_values = [("de", "Eigene Rechnung"), ("ro", "Text din extensie")];
         let main_values = [
             ("de", "Rechnung"),
             ("ro", "Factură"),
@@ -350,6 +392,153 @@ mod tests {
             Some(&layout("InputField", &saved)),
         );
         assert!(project(mismatched.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn active_tooltip_and_warning_follow_only_the_verified_inheritance_rules() {
+        let active_title = title(&[("de", "Rechnung"), ("ro", "Titlu local")]);
+        let main_title = title(&[("de", "Rechnung"), ("ro", "Titlu principal")]);
+        let active_tip = localized(
+            "ToolTip",
+            &[
+                ("de", "Hinweis"),
+                ("ro", "Indiciu local"),
+                ("pl", "Wskazówka"),
+            ],
+        );
+        let saved_tip = localized("ToolTip", &[("de", "Hinweis"), ("ro", "Indiciu vechi")]);
+        let main_tip = localized(
+            "ToolTip",
+            &[
+                ("de", "Hinweis"),
+                ("ro", "Indiciu principal"),
+                ("pl", ""),
+                ("it", "Suggerimento"),
+            ],
+        );
+        let active_warning = localized(
+            "WarningOnEdit",
+            &[
+                ("de", "Änderung bestätigen"),
+                ("ro", "Confirmați modificarea"),
+                ("ru", "Сообщение расширения"),
+                ("pl", "Potwierdź zmianę"),
+            ],
+        );
+        let saved_warning = localized(
+            "WarningOnEdit",
+            &[
+                ("de", "Änderung bestätigen"),
+                ("ro", "Confirmați modificarea"),
+                ("ru", "Старое сообщение"),
+                ("pl", "Potwierdź zmianę"),
+            ],
+        );
+        let main_warning = localized(
+            "WarningOnEdit",
+            &[
+                ("de", "Änderung bestätigen"),
+                ("ro", "Salvați modificarea"),
+                ("ru", "Сохраните изменение"),
+                ("it", "Salva la modifica"),
+            ],
+        );
+        let active = layout(
+            "InputField",
+            &(active_title.clone() + &active_tip + &active_warning),
+        );
+        let saved = layout(
+            "InputField",
+            &(active_title.clone() + &saved_tip + &saved_warning),
+        );
+        let main = form(
+            &layout(
+                "InputField",
+                &(main_title.clone() + &main_tip + &main_warning),
+            ),
+            None,
+        );
+        let own = form(&active, Some(&saved));
+        let completed = project(own.as_bytes(), main.as_bytes()).unwrap();
+
+        let expected_active_tip = localized(
+            "ToolTip",
+            &[
+                ("de", "Hinweis"),
+                ("ro", "Indiciu principal"),
+                ("pl", "Wskazówka"),
+                ("it", "Suggerimento"),
+            ],
+        );
+        let expected_active_warning =
+            active_warning.replace("Confirmați modificarea", "Salvați modificarea");
+        let expected_active = layout(
+            "InputField",
+            &(active_title + &expected_active_tip + &expected_active_warning),
+        );
+        let expected_saved_tip = localized(
+            "ToolTip",
+            &[
+                ("de", "Hinweis"),
+                ("ro", "Indiciu principal"),
+                ("it", "Suggerimento"),
+            ],
+        );
+        let expected_saved_warning = localized(
+            "WarningOnEdit",
+            &[
+                ("de", "Änderung bestätigen"),
+                ("ro", "Salvați modificarea"),
+                ("ru", "Сохраните изменение"),
+                ("pl", "Potwierdź zmianę"),
+                ("it", "Salva la modifica"),
+            ],
+        );
+        let expected_saved = layout(
+            "InputField",
+            &(main_title + &expected_saved_tip + &expected_saved_warning),
+        );
+        let expected = form(&expected_active, Some(&expected_saved));
+        assert!(equal_ignoring_source_formatting(
+            &completed,
+            expected.as_bytes()
+        ));
+        assert!(project(&completed, main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn active_tooltip_requires_the_same_source_in_all_three_controls() {
+        let main_tip = localized("ToolTip", &[("de", "Hinweis"), ("ro", "Indiciu principal")]);
+        let saved_tip = localized("ToolTip", &[("de", "Hinweis"), ("ro", "Indiciu vechi")]);
+        let active_tip = localized(
+            "ToolTip",
+            &[("de", "Eigener Hinweis"), ("ro", "Indiciu local")],
+        );
+        let main = form(&layout("InputField", &main_tip), None);
+        let active = layout("InputField", &active_tip);
+        let saved = layout("InputField", &saved_tip);
+        let own = form(&active, Some(&saved));
+        let completed = project(own.as_bytes(), main.as_bytes()).unwrap();
+        let expected = form(&active, Some(&layout("InputField", &main_tip)));
+        assert!(equal_ignoring_source_formatting(
+            &completed,
+            expected.as_bytes()
+        ));
+
+        let matching_active = layout(
+            "InputField",
+            &active_tip.replace("Eigener Hinweis", "Hinweis"),
+        );
+        let missing_saved_tip = form(&matching_active, Some(&layout("InputField", "")));
+        assert!(project(missing_saved_tip.as_bytes(), main.as_bytes()).is_none());
+        let mismatched_saved = form(
+            &matching_active,
+            Some(&layout(
+                "InputField",
+                &saved_tip.replace("Hinweis", "Alter Hinweis"),
+            )),
+        );
+        assert!(project(mismatched_saved.as_bytes(), main.as_bytes()).is_none());
     }
 
     #[test]

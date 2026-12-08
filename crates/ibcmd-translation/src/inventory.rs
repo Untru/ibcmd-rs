@@ -1,3 +1,4 @@
+use crate::format_string::english_format_keys;
 use crate::template::{self, TemplateProblem};
 use crate::{
     DictionaryProject, Domain, InterfacePart, InterfaceSelection, KeyCase, Lookup, NstrOptions,
@@ -9,7 +10,7 @@ use ibcmd_edt::{
 use ibcmd_xml::source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -221,6 +222,10 @@ pub(crate) fn preview_selected(
         && options.format == TranslationSourceFormat::Edt
         && !caption_targets.is_empty()
         && crate::settings::fills_empty_interface_translations(tree)?;
+    let english_formats = options.domain == Domain::Interface
+        && options.format == TranslationSourceFormat::Edt
+        && !caption_targets.is_empty()
+        && edt_uses_english_script(tree)?;
     let nstr_options = PreviewOptions {
         target_languages: &nstr_targets,
         ..*options
@@ -320,7 +325,11 @@ pub(crate) fn preview_selected(
             continue;
         }
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
-            Ok((fields, unsupported_commands)) => {
+            Ok(ResourceFields {
+                fields,
+                format_keys,
+                unsupported_commands,
+            }) => {
                 let caption = matches!(
                     resource.kind,
                     TranslationResourceKind::Metadata | TranslationResourceKind::Form
@@ -344,6 +353,7 @@ pub(crate) fn preview_selected(
                     }
                 }
                 for (key, variants) in fields {
+                    let normalize_format = english_formats && format_keys.contains(&key);
                     for &target in &caption_targets {
                         let mut entry = PreviewEntry {
                             location: TranslationLocation {
@@ -375,7 +385,7 @@ pub(crate) fn preview_selected(
                         };
                         if let Some(source) = source {
                             entry.source = Some(source.clone());
-                            apply_lookup(&mut entry, resolve(projects, &request));
+                            apply_lookup(&mut entry, resolve(projects, &request), normalize_format);
                             let fallback = if spreadsheet {
                                 rebuild_localized
                             } else {
@@ -405,10 +415,14 @@ pub(crate) fn preview_selected(
                                 };
                                 match source_translation {
                                     Outcome::Translated(translation) => {
-                                        apply_lookup(&mut entry, Outcome::Translated(translation));
+                                        apply_lookup(
+                                            &mut entry,
+                                            Outcome::Translated(translation),
+                                            false,
+                                        );
                                     }
                                     Outcome::Conflict(origins) => {
-                                        apply_lookup(&mut entry, Outcome::Conflict(origins));
+                                        apply_lookup(&mut entry, Outcome::Conflict(origins), false);
                                     }
                                     Outcome::Empty(_) | Outcome::Missing => {
                                         entry.value = Some(source.clone());
@@ -432,6 +446,7 @@ pub(crate) fn preview_selected(
                                         ..request
                                     },
                                 ),
+                                normalize_format,
                             );
                             if matches!(entry.status, PreviewStatus::Missing | PreviewStatus::Empty)
                             {
@@ -548,7 +563,7 @@ fn preview_module(
         .collect()
 }
 
-fn apply_lookup(entry: &mut PreviewEntry, outcome: Outcome<'_>) {
+fn apply_lookup(entry: &mut PreviewEntry, outcome: Outcome<'_>, normalize_format: bool) {
     entry.status = match outcome {
         Outcome::Missing => PreviewStatus::Missing,
         Outcome::Empty(origins) => {
@@ -556,7 +571,11 @@ fn apply_lookup(entry: &mut PreviewEntry, outcome: Outcome<'_>) {
             PreviewStatus::Empty
         }
         Outcome::Translated(translation) => {
-            entry.value = Some(translation.value.clone());
+            entry.value = Some(if normalize_format {
+                english_format_keys(&translation.value).into_owned()
+            } else {
+                translation.value.clone()
+            });
             entry.dictionary.push(translation.into());
             if entry.value == entry.previous {
                 PreviewStatus::Unchanged
@@ -670,6 +689,34 @@ fn file_diagnostic(
 
 type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
+struct ResourceFields {
+    fields: Fields,
+    format_keys: BTreeSet<String>,
+    unsupported_commands: Vec<String>,
+}
+
+fn edt_uses_english_script(tree: &SourceTree) -> Result<bool, String> {
+    let path = "src/Configuration/Configuration.mdo";
+    let Ok(index) = tree
+        .entries()
+        .binary_search_by(|entry| entry.path().as_str().cmp(path))
+    else {
+        return Ok(true);
+    };
+    let document = XmlReader::from_slice(tree.entries()[index].bytes())
+        .map_err(|error| format!("{path}: {error}"))?;
+    let root = document.root();
+    let scope = NamespaceScope::default().with_element(root);
+    let variant = unqualified_children(root, &scope, "scriptVariant")
+        .next()
+        .map(leaf_text)
+        .transpose()?;
+    // The EDT Configuration metadata defaults scriptVariant to English.
+    Ok(variant
+        .as_deref()
+        .is_none_or(|variant| variant.trim() == "English"))
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NamespaceScope<'a>(Rc<BTreeMap<&'a str, &'a str>>);
 
@@ -727,10 +774,11 @@ fn read_fields(
     options: &PreviewOptions<'_>,
     resource: &TranslationResource,
     resource_in_scope: bool,
-) -> Result<(Fields, Vec<String>), TemplateProblem> {
+) -> Result<ResourceFields, TemplateProblem> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
+    let mut format_keys = BTreeSet::new();
     let mut unsupported_commands = Vec::new();
     match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
@@ -826,7 +874,13 @@ fn read_fields(
                             &property.key,
                         )?;
                     }
-                    if !slots.is_empty() && fields.insert(property.key.clone(), slots).is_some() {
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    if matches!(property.tag, "format" | "editFormat") {
+                        format_keys.insert(property.key.clone());
+                    }
+                    if fields.insert(property.key.clone(), slots).is_some() {
                         return Err(format!(
                             "multiple localized form members for {}",
                             property.key
@@ -880,7 +934,11 @@ fn read_fields(
         }
         _ => (),
     }
-    Ok((fields, unsupported_commands))
+    Ok(ResourceFields {
+        fields,
+        format_keys,
+        unsupported_commands,
+    })
 }
 
 /// Designer XML object-command captions have no confirmed writer path.
