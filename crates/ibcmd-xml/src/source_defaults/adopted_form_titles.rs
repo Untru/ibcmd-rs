@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn edt_refreshes_only_the_saved_choices_below_a_group_added_in_main() {
         let choices = |label: &str, value: &str| {
-            let title = localized("Title", &[("en", label)]);
+            let title = localized("Title", &[("en", "Display mode")]);
             let presentation = localized("Presentation", &[("en", label)]);
             layout(
                 "RadioButtonField",
@@ -930,12 +930,7 @@ mod tests {
         };
         let source = choice_form(&active, Some(&saved));
         let main = choice_form(&added_group(&active), None);
-        let expected_saved = active.replacen(
-            &localized("Title", &[("en", "Current option")]),
-            &localized("Title", &[("en", "Old option")]),
-            1,
-        );
-        let expected = choice_form(&active, Some(&expected_saved));
+        let expected = choice_form(&active, Some(&active));
         let result = super::project_edt_form_titles(source.as_bytes(), main.as_bytes()).unwrap();
         assert!(equal_ignoring_source_formatting(
             &result,

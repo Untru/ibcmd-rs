@@ -93,9 +93,13 @@ fn requires_matching_caption_plans(key: &str) -> bool {
     key == ROOT_TITLE || (key.starts_with("Item.") && key.ends_with(".Title"))
 }
 
+fn is_choice_caption(key: &str) -> bool {
+    key.starts_with("Item.") && key.contains(".ChoiceList.") && key.ends_with(".Presentation")
+}
+
 fn eligible(entry: &PreviewEntry) -> bool {
     entry.location.key.as_deref().is_some_and(|key| {
-        key.contains(".ChoiceList.")
+        is_choice_caption(key)
             || requires_matching_caption_plans(key)
             || key.strip_prefix("Item.").is_some_and(|key| {
                 key.rsplit_once('.').is_some_and(|(_, property)| {
@@ -121,13 +125,23 @@ fn planned_captions(entries: &[PreviewEntry]) -> PlannedCaptions<'_> {
         ) else {
             continue;
         };
-        if !requires_matching_caption_plans(key) {
+        let value = if is_choice_caption(key) {
+            match entry.status {
+                PreviewStatus::Translated | PreviewStatus::Unchanged
+                    if !entry.dictionary.is_empty() =>
+                {
+                    entry.value.as_deref()
+                }
+                _ => None,
+            }
+        } else if requires_matching_caption_plans(key) {
+            match entry.status {
+                PreviewStatus::Translated => entry.value.as_deref(),
+                PreviewStatus::Cleared => None,
+                _ => continue,
+            }
+        } else {
             continue;
-        }
-        let value = match entry.status {
-            PreviewStatus::Translated => entry.value.as_deref(),
-            PreviewStatus::Cleared => None,
-            _ => continue,
         };
         result
             .entry(&entry.location.source_path)
@@ -214,10 +228,11 @@ fn read(tree: &SourceTree, path: &str) -> Option<XmlDocument> {
 }
 
 fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
-    let mut values = element.attributes().iter().filter_map(|attribute| {
-        matches!(attribute.kind(), AttributeKind::Ordinary(key) if key.raw() == name)
-            .then(|| attribute.value())
-    });
+    let mut values = element
+        .attributes()
+        .iter()
+        .filter(|attribute| matches!(attribute.kind(), AttributeKind::Ordinary(key) if key.raw() == name))
+        .map(|attribute| attribute.value());
     let value = values.next()?;
     values.next().is_none().then_some(value)
 }
@@ -240,11 +255,13 @@ struct Choice {
     key: Option<String>,
     typed_payload: XmlElement,
     captions: Localized,
+    enum_reference: bool,
 }
 
 struct ChoiceList {
     id: u32,
     field_kind: String,
+    radio_path: Option<Vec<ItemIdentity>>,
     choices: Vec<Choice>,
 }
 
@@ -310,6 +327,14 @@ fn property_authority(
             continue;
         };
         let choices = active.choices.iter().zip(&saved.choices).zip(&main.choices);
+        let refresh_stale_caption = stale_enum_choice_caption(
+            &active,
+            saved,
+            main,
+            source_language,
+            active_edits,
+            saved_edits,
+        );
         if active.id != saved.id
             || active.id != main.id
             || active.field_kind != saved.field_kind
@@ -319,7 +344,7 @@ fn property_authority(
             || !choices.clone().all(|((active, saved), main)| {
                 source_elements_equal(&active.typed_payload, &saved.typed_payload)
                     && source_elements_equal(&active.typed_payload, &main.typed_payload)
-                    && active.captions == saved.captions
+                    && (active.captions == saved.captions || refresh_stale_caption)
                     && same_source(&active.captions, &main.captions, source_language)
             })
         {
@@ -338,6 +363,63 @@ fn property_authority(
         }
     }
     Some(authority)
+}
+
+/// When only the saved source caption of a single radio choice is stale, the
+/// owning radio field can supply the current translations for the same enum.
+fn stale_enum_choice_caption(
+    active: &ChoiceList,
+    saved: &ChoiceList,
+    main: &ChoiceList,
+    source_language: &str,
+    active_edits: Option<&CaptionEdits<'_>>,
+    saved_edits: Option<&CaptionEdits<'_>>,
+) -> bool {
+    let ([active_choice], [saved_choice], [main_choice]) = (
+        active.choices.as_slice(),
+        saved.choices.as_slice(),
+        main.choices.as_slice(),
+    ) else {
+        return false;
+    };
+    let Some(key) = active_choice.key.as_deref() else {
+        return false;
+    };
+    if active.radio_path.is_none()
+        || active.radio_path != saved.radio_path
+        || active.radio_path != main.radio_path
+        || ![active_choice, saved_choice, main_choice]
+            .iter()
+            .all(|choice| choice.enum_reference)
+        || active_choice.captions.len() != 1
+        || saved_choice.captions.len() != 1
+        || !saved_choice
+            .captions
+            .get(source_language)
+            .is_some_and(|source| {
+                !source.trim().is_empty()
+                    && active_choice.captions.get(source_language) != Some(source)
+            })
+    {
+        return false;
+    }
+    let Some((active, saved)) = active_edits
+        .and_then(|edits| edits.get(key))
+        .zip(saved_edits.and_then(|edits| edits.get(key)))
+    else {
+        return false;
+    };
+    let active_targets = active
+        .iter()
+        .filter(|(language, _)| !language.eq_ignore_ascii_case(source_language));
+    let saved_targets = saved
+        .iter()
+        .filter(|(language, _)| !language.eq_ignore_ascii_case(source_language));
+    active_targets.clone().next().is_some()
+        && active_targets
+            .clone()
+            .all(|(_, value)| value.is_some_and(|value| !value.trim().is_empty()))
+        && active_targets.eq(saved_targets)
 }
 
 /// EDT matches a form item by model class and name across the whole form.
@@ -454,10 +536,11 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
         } else {
             path
         };
-        items.extend(children(item).filter_map(|child| {
-            (child.name().raw() == "items" && scope.matches(child, None))
-                .then(|| (child, scope.with_element(child), path.clone()))
-        }));
+        items.extend(
+            children(item)
+                .filter(|child| child.name().raw() == "items" && scope.matches(child, None))
+                .map(|child| (child, scope.with_element(child), path.clone())),
+        );
         if item.name().raw() == "items" || std::ptr::eq(item, root) {
             for tag in ["autoCommandBar", "contextMenu"] {
                 if let Some(container) = one_child(item, tag)
@@ -479,7 +562,7 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
         };
         *occurrences.entry(name.clone()).or_default() += 1;
         if scope.has_type(item, FORM_NS, "FormField")
-            && let Some(list) = choice_list(item, &scope, &keys)
+            && let Some(list) = choice_list(item, &scope, &keys, path.as_deref())
         {
             found.choices.insert(name, list);
         }
@@ -695,11 +778,19 @@ fn choice_list(
     item: &XmlElement,
     scope: &NamespaceScope<'_>,
     keys: &BTreeMap<*const XmlElement, String>,
+    path: Option<&[ItemIdentity]>,
 ) -> Option<ChoiceList> {
     let ext_info = one_child(item, "extInfo")?;
     let scope = scope.with_element(ext_info);
     let id = text(item, "id")??.parse().ok().filter(|id| *id > 0)?;
     let field_kind = text(item, "type")??;
+    let radio_path = path
+        .filter(|_| {
+            field_kind == "RadioButtonField"
+                && scope.matches(ext_info, None)
+                && scope.has_type(ext_info, FORM_NS, "RadioButtonsFieldExtInfo")
+        })
+        .map(<[ItemIdentity]>::to_vec);
     let choices = children(ext_info)
         .filter(|child| child.name().local() == "choiceList")
         .map(|choice| read_choice(choice, &scope.with_element(choice), keys))
@@ -707,6 +798,7 @@ fn choice_list(
     (!choices.is_empty()).then_some(ChoiceList {
         id,
         field_kind,
+        radio_path,
         choices,
     })
 }
@@ -721,13 +813,33 @@ fn read_choice(
     }
     let value = one_child(choice, "value")?;
     let value_scope = scope.with_element(value);
-    if !value_scope.matches(value, None)
-        || !["ReferenceValue", "StringValue", "NumberValue"]
-            .iter()
-            .any(|kind| value_scope.has_type(value, CORE_NS, kind))
+    if !value_scope.matches(value, None) {
+        return None;
+    }
+    let value_kind = [
+        "ReferenceValue",
+        "StringValue",
+        "NumberValue",
+        "UndefinedValue",
+    ]
+    .into_iter()
+    .find(|kind| value_scope.has_type(value, CORE_NS, kind))?;
+    if value_kind == "UndefinedValue"
+        && (value.attributes().len() != 1 || !value.children().is_empty())
     {
         return None;
     }
+    let inner = plain_choice_value_child(value, &value_scope);
+    // The EDT ValueWriter uses the same typed empty xs:string for these two
+    // encodings. Canonicalize only the comparison copy, keeping source XML as is.
+    let explicit_empty_string =
+        value_kind == "StringValue" && inner.is_some_and(|inner| inner.children().is_empty());
+    let enum_reference = value_kind == "ReferenceValue"
+        && inner.is_some_and(|inner| {
+            matches!(inner.children(), [XmlNode::Text(text)] if enum_reference_literal(text.value()))
+        })
+        && choice.attributes().is_empty()
+        && children(choice).all(|child| matches!(child.name().raw(), "presentation" | "value"));
     let mut captions = Localized::new();
     let mut typed = Vec::new();
     for node in choice.children() {
@@ -735,6 +847,10 @@ fn read_choice(
             && pair.name().local() == "presentation"
         {
             insert_pair(&mut captions, pair, scope)?;
+        } else if explicit_empty_string
+            && matches!(node, XmlNode::Element(element) if std::ptr::eq(element, value))
+        {
+            typed.push(XmlNode::Element(value.with_children(Vec::new())));
         } else {
             typed.push(node.clone());
         }
@@ -747,7 +863,38 @@ fn read_choice(
         key,
         typed_payload: choice.with_children(typed),
         captions,
+        enum_reference,
     })
+}
+
+fn plain_choice_value_child<'a>(
+    value: &'a XmlElement,
+    scope: &NamespaceScope<'_>,
+) -> Option<&'a XmlElement> {
+    let inner = one_child(value, "value")?;
+    (value.attributes().len() == 1
+        && inner.attributes().is_empty()
+        && scope.matches(inner, None)
+        && value.children().iter().all(|node| match node {
+            XmlNode::Element(element) => std::ptr::eq(element, inner),
+            XmlNode::Text(text) => text.value().trim().is_empty(),
+            _ => false,
+        }))
+    .then_some(inner)
+}
+
+fn enum_reference_literal(reference: &str) -> bool {
+    reference
+        .strip_prefix("Enum.")
+        .and_then(|reference| reference.split_once(".EnumValue."))
+        .is_some_and(|(name, value)| {
+            !name.is_empty()
+                && !value.is_empty()
+                && [name, value].into_iter().all(|part| {
+                    part.chars()
+                        .all(|character| character.is_alphanumeric() || character == '_')
+                })
+        })
 }
 
 #[cfg(test)]
@@ -1145,6 +1292,173 @@ mod tests {
             saved.choices["DeliveryMethod"].choices[0].captions["ro"],
             "Saved dictionary pickup"
         );
+    }
+
+    fn typed_choice_form(kind: &str, extension_kind: &str, choices: &[(&str, &str)]) -> String {
+        let choices = choices
+            .iter()
+            .map(|(caption, value)| format!("<choiceList>{caption}{value}</choiceList>"))
+            .collect::<String>();
+        format!(
+            r#"<form:Form xmlns:form="{FORM_NS}" xmlns:core="{CORE_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <items xsi:type="form:FormField"><name>DeliveryMethod</name><id>362</id><type>{kind}</type>
+                  <extInfo xsi:type="form:{extension_kind}">{choices}</extInfo></items></form:Form>"#,
+        )
+    }
+
+    #[test]
+    fn distinguishes_undefined_from_the_equivalent_spellings_of_empty_string_choices() {
+        let build = |first_value: &str, localized: bool| {
+            let first = pair("en", "All");
+            let second = pair("en", "Ready");
+            let (first, second) = if localized {
+                (
+                    first + &pair("ro", "Main pickup"),
+                    second + &pair("ro", "Main delivery"),
+                )
+            } else {
+                (first, second)
+            };
+            typed_choice_form(
+                "InputField",
+                "InputFieldExtInfo",
+                &[
+                    (&first, first_value),
+                    (
+                        &second,
+                        r#"<value xsi:type="core:StringValue"><value>ready</value></value>"#,
+                    ),
+                ],
+            )
+        };
+        let empty = r#"<value xsi:type="core:StringValue"/>"#;
+        let explicit = r#"<value xsi:type="core:StringValue"><value/></value>"#;
+        let undefined = r#"<value xsi:type="core:UndefinedValue"/>"#;
+        let spaces = r#"<value xsi:type="core:StringValue"><value> </value></value>"#;
+        let marked = r#"<value xsi:type="core:StringValue"><value xml:space="preserve"/></value>"#;
+        for (active, saved, main, inherited) in [
+            (empty, explicit, empty, true),
+            (undefined, undefined, undefined, true),
+            (undefined, empty, undefined, false),
+            (empty, spaces, empty, false),
+            (empty, marked, empty, false),
+        ] {
+            let tree = translate(
+                &build(active, false),
+                &build(saved, false),
+                &build(main, true),
+                MAIN,
+            );
+            let document = read(&tree, PATH).unwrap();
+            let properties = form_properties(document.root()).unwrap();
+            let choices = &properties.choices["DeliveryMethod"].choices;
+            assert_eq!(
+                choices[0].captions["ro"],
+                if inherited {
+                    "Main pickup"
+                } else {
+                    "Extension pickup"
+                }
+            );
+            assert_eq!(
+                choices[1].captions["ro"],
+                if inherited {
+                    "Main delivery"
+                } else {
+                    "Extension delivery"
+                }
+            );
+            if saved == explicit {
+                let saved = read(&tree, SNAPSHOT).unwrap();
+                let field = one_child(saved.root(), "items").unwrap();
+                let extension = one_child(field, "extInfo").unwrap();
+                let first = children(extension).next().unwrap();
+                let value = one_child(first, "value").unwrap();
+                assert!(one_child(value, "value").is_some());
+            }
+        }
+        let malformed = r#"<value xsi:type="core:UndefinedValue"><value/></value>"#;
+        let document = XmlReader::from_slice(build(malformed, false).as_bytes()).unwrap();
+        assert!(form_properties(document.root()).unwrap().choices.is_empty());
+    }
+
+    #[test]
+    fn refreshes_a_stale_source_caption_only_for_the_same_single_enum_choice_and_matching_plans() {
+        let build = |source: &str, extra: &str, reference: &str| {
+            let value = format!(
+                r#"<value xsi:type="core:ReferenceValue"><value>{reference}</value></value>"#
+            );
+            typed_choice_form(
+                "RadioButtonField",
+                "RadioButtonsFieldExtInfo",
+                &[(&(pair("en", source) + extra), &value)],
+            )
+        };
+        let reference = "Enum.PackageTypes.EnumValue.CargoItem";
+        let raw = build("Part of parent unit", "", reference);
+        let saved = build("Part of owner unit", "", reference);
+        let main = build(
+            "Part of parent unit",
+            &(pair("ro", "Main pickup") + &pair("ru", "Main RU")),
+            reference,
+        );
+        let authored = build(
+            "Part of parent unit",
+            &pair("ro", "Authored caption"),
+            reference,
+        );
+        let changed = build(
+            "Part of owner unit",
+            "",
+            "Enum.PackageTypes.EnumValue.Pallet",
+        );
+        let moved = saved.replace("<id>362</id>", "<id>363</id>");
+        let sources = |saved_ru| {
+            let directory = "src/Documents/TransferOrder/Forms/DocumentForm";
+            let dictionary = |caption| {
+                format!("Item.DeliveryMethod.ChoiceList.0.Presentation={caption}\n").into_bytes()
+            };
+            BTreeMap::from([
+                (
+                    format!("{directory}/Form_ro.lstr"),
+                    dictionary("Extension pickup"),
+                ),
+                (
+                    format!("{directory}/BaseForm/Form_ro.lstr"),
+                    dictionary("Extension pickup"),
+                ),
+                (
+                    format!("{directory}/Form_ru.lstr"),
+                    dictionary("Extension RU"),
+                ),
+                (
+                    format!("{directory}/BaseForm/Form_ru.lstr"),
+                    dictionary(saved_ru),
+                ),
+            ])
+        };
+        for (active, saved, saved_ru, expected) in [
+            (&raw, &saved, "Extension RU", "Main pickup"),
+            (&raw, &saved, "Different saved RU", "Extension pickup"),
+            (&authored, &saved, "Extension RU", "Extension pickup"),
+            (&raw, &changed, "Extension RU", "Extension pickup"),
+            (&raw, &moved, "Extension RU", "Extension pickup"),
+        ] {
+            let result = translate_with(
+                active,
+                saved,
+                &main,
+                MAIN,
+                &["ro", "ru"],
+                &sources(saved_ru),
+            );
+            let active = read(&result, PATH).unwrap();
+            let properties = form_properties(active.root()).unwrap();
+            assert_eq!(
+                properties.choices["DeliveryMethod"].choices[0].captions["ro"],
+                expected
+            );
+        }
     }
 
     #[test]
