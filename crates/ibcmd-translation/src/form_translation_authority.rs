@@ -3,7 +3,7 @@
 use crate::inventory::{
     EdtFormProperty, NamespaceScope, children, edt_form_nested_properties, leaf_text,
 };
-use crate::{Inventory, PreviewOptions, PreviewStatus};
+use crate::{Inventory, PreviewEntry, PreviewOptions, PreviewStatus};
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_edt::TranslationSourceFormat;
 use ibcmd_xml::source_elements_equal;
@@ -17,6 +17,8 @@ const CORE_NS: &str = "http://g5.1c.ru/v8/dt/mcore";
 
 type Localized = BTreeMap<String, String>;
 type Authority = BTreeMap<String, Localized>;
+type CaptionEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, Option<&'a str>)>>;
+type PlannedCaptions<'a> = BTreeMap<&'a str, CaptionEdits<'a>>;
 
 pub(super) fn apply(
     active: &SourceTree,
@@ -29,33 +31,24 @@ pub(super) fn apply(
     }
     let source_language = options.source_language.to_ascii_lowercase();
     let mut plans = BTreeMap::<String, Option<Authority>>::new();
-    for entry in &mut inventory.entries {
+    {
+        // Both counterparts must be evaluated with the original Language Tool
+        // plans, before any inventory row acquires the owning form's value.
+        let captions = planned_captions(&inventory.entries);
+        for entry in inventory.entries.iter().filter(|entry| eligible(entry)) {
+            let path = &entry.location.source_path;
+            plans
+                .entry(path.clone())
+                .or_insert_with(|| form_authority(active, main, path, &source_language, &captions));
+        }
+    }
+    for entry in inventory.entries.iter_mut().filter(|entry| eligible(entry)) {
         let (Some(key), Some(language)) = (&entry.location.key, &entry.target_language) else {
             continue;
         };
-        if !(key.contains(".ChoiceList.")
-            || key.strip_prefix("Item.").is_some_and(|key| {
-                key.rsplit_once('.').is_some_and(|(_, property)| {
-                    matches!(property, "Format" | "InputHint" | "EditFormat")
-                })
-            }))
-            || !matches!(
-                entry.status,
-                PreviewStatus::Translated
-                    | PreviewStatus::Cleared
-                    | PreviewStatus::Unchanged
-                    | PreviewStatus::Missing
-                    | PreviewStatus::Empty
-            )
-        {
-            continue;
-        }
-        let path = &entry.location.source_path;
-        let plan = plans
-            .entry(path.clone())
-            .or_insert_with(|| form_authority(active, main, path, &source_language));
-        let Some(value) = plan
-            .as_ref()
+        let Some(value) = plans
+            .get(&entry.location.source_path)
+            .and_then(Option::as_ref)
             .and_then(|plan| plan.get(key))
             .and_then(|variants| variants.get(language))
             .filter(|value| !value.trim().is_empty())
@@ -73,11 +66,65 @@ pub(super) fn apply(
     }
 }
 
+fn guarded_caption(key: &str) -> bool {
+    key.starts_with("Item.")
+        && key
+            .rsplit_once('.')
+            .is_some_and(|(_, property)| matches!(property, "Title" | "ToolTip"))
+}
+
+fn eligible(entry: &PreviewEntry) -> bool {
+    entry.location.key.as_deref().is_some_and(|key| {
+        key.contains(".ChoiceList.")
+            || guarded_caption(key)
+            || key.strip_prefix("Item.").is_some_and(|key| {
+                key.rsplit_once('.').is_some_and(|(_, property)| {
+                    matches!(property, "Format" | "InputHint" | "EditFormat")
+                })
+            })
+    }) && matches!(
+        entry.status,
+        PreviewStatus::Translated
+            | PreviewStatus::Cleared
+            | PreviewStatus::Unchanged
+            | PreviewStatus::Missing
+            | PreviewStatus::Empty
+    )
+}
+
+fn planned_captions(entries: &[PreviewEntry]) -> PlannedCaptions<'_> {
+    let mut result = PlannedCaptions::new();
+    for entry in entries {
+        let (Some(key), Some(language)) = (
+            entry.location.key.as_deref(),
+            entry.target_language.as_deref(),
+        ) else {
+            continue;
+        };
+        if !guarded_caption(key) {
+            continue;
+        }
+        let value = match entry.status {
+            PreviewStatus::Translated => entry.value.as_deref(),
+            PreviewStatus::Cleared => None,
+            _ => continue,
+        };
+        result
+            .entry(&entry.location.source_path)
+            .or_default()
+            .entry(key)
+            .or_default()
+            .push((language, value));
+    }
+    result
+}
+
 fn form_authority(
     extension: &SourceTree,
     main: &SourceTree,
     active_path: &str,
     source_language: &str,
+    captions: &PlannedCaptions<'_>,
 ) -> Option<Authority> {
     let directory = active_path.strip_suffix("/Form.form")?;
     let parts: Vec<_> = directory.split('/').collect();
@@ -106,13 +153,16 @@ fn form_authority(
     }
 
     let active = read(extension, active_path)?;
-    let saved = read(extension, &format!("{directory}/BaseForm/Form.form"))?;
+    let saved_path = format!("{directory}/BaseForm/Form.form");
+    let saved = read(extension, &saved_path)?;
     let translated_main = read(main, active_path)?;
     property_authority(
         active.root(),
         saved.root(),
         translated_main.root(),
         source_language,
+        captions.get(active_path),
+        captions.get(saved_path.as_str()),
     )
 }
 
@@ -189,6 +239,7 @@ struct ItemIdentity {
 struct SimpleProperty {
     path: Vec<ItemIdentity>,
     values: Localized,
+    formatted: Option<String>,
 }
 
 #[derive(Default)]
@@ -202,6 +253,8 @@ fn property_authority(
     saved: &XmlElement,
     main: &XmlElement,
     source_language: &str,
+    active_edits: Option<&CaptionEdits<'_>>,
+    saved_edits: Option<&CaptionEdits<'_>>,
 ) -> Option<Authority> {
     let active = form_properties(active)?;
     let saved = form_properties(saved)?;
@@ -212,7 +265,11 @@ fn property_authority(
             && active.path == saved.path
             && active.path == main.path
             && active.values == saved.values
+            && active.formatted == saved.formatted
+            && active.formatted == main.formatted
             && same_source(&active.values, &main.values, source_language)
+            && (!guarded_caption(&key)
+                || same_planned_caption(&active.values, active_edits, saved_edits, &key))
         {
             authority.insert(key, main.values.clone());
         }
@@ -244,6 +301,46 @@ fn property_authority(
         }
     }
     Some(authority)
+}
+
+fn same_planned_caption(
+    raw: &Localized,
+    active: Option<&CaptionEdits<'_>>,
+    saved: Option<&CaptionEdits<'_>>,
+    key: &str,
+) -> bool {
+    let edits = |plan: Option<&CaptionEdits<'_>>| {
+        localized_after_edits(
+            raw,
+            plan.and_then(|plan| plan.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+    };
+    edits(active)
+        .zip(edits(saved))
+        .is_some_and(|(active, saved)| active == saved)
+}
+
+fn localized_after_edits(raw: &Localized, edits: &[(&str, Option<&str>)]) -> Option<Localized> {
+    let mut result = raw.clone();
+    for &(language, value) in edits {
+        let mut matching = result
+            .keys()
+            .filter(|key| key.trim().eq_ignore_ascii_case(language));
+        let key = matching
+            .next()
+            .map_or_else(|| language.to_owned(), |key| key.clone());
+        if matching.next().is_some() {
+            return None;
+        }
+        if let Some(value) = value {
+            result.insert(key, value.to_owned());
+        } else {
+            result.remove(&key);
+        }
+    }
+    Some(result)
 }
 
 fn same_source(active: &Localized, main: &Localized, source_language: &str) -> bool {
@@ -297,7 +394,26 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
         {
             found.choices.insert(name, list);
         }
-        if let (Some(path), Some(ext_info)) = (path, one_child(item, "extInfo"))
+        let Some(path) = path else {
+            continue;
+        };
+        insert_captions(&mut found.simple, item, &scope, &path, true);
+        if let Some(tooltip) = one_child(item, "extendedTooltip")
+            && scope.matches(tooltip, None)
+            && let Some(identity) = tooltip_identity(tooltip)
+        {
+            *occurrences.entry(identity.name.clone()).or_default() += 1;
+            let mut tooltip_path = path.clone();
+            tooltip_path.push(identity);
+            insert_captions(
+                &mut found.simple,
+                tooltip,
+                &scope.with_element(tooltip),
+                &tooltip_path,
+                false,
+            );
+        }
+        if let Some(ext_info) = one_child(item, "extInfo")
             && let Some(properties) = simple.get(&std::ptr::from_ref(ext_info))
         {
             for property in properties {
@@ -307,6 +423,7 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
                         SimpleProperty {
                             path: path.clone(),
                             values,
+                            formatted: None,
                         },
                     );
                 }
@@ -323,6 +440,56 @@ fn form_properties(root: &XmlElement) -> Option<FormProperties> {
             .is_some_and(|item| occurrences.get(&item.name) == Some(&1))
     });
     Some(found)
+}
+
+fn insert_captions(
+    properties: &mut BTreeMap<String, SimpleProperty>,
+    item: &XmlElement,
+    scope: &NamespaceScope<'_>,
+    path: &[ItemIdentity],
+    include_tooltip: bool,
+) {
+    let Some(identity) = path.last() else {
+        return;
+    };
+    for (tag, field) in [("title", "Title"), ("toolTip", "ToolTip")] {
+        if tag == "toolTip" && !include_tooltip {
+            continue;
+        }
+        let formatted = if tag == "title" {
+            let Some(formatted) = text(item, "formatted") else {
+                continue;
+            };
+            if formatted
+                .as_deref()
+                .is_some_and(|value| !matches!(value, "true" | "false"))
+            {
+                continue;
+            }
+            formatted
+        } else {
+            None
+        };
+        if let Some(values) = localized_pairs(item, scope, tag) {
+            properties.insert(
+                format!("Item.{}.{field}", identity.name),
+                SimpleProperty {
+                    path: path.to_vec(),
+                    values,
+                    formatted,
+                },
+            );
+        }
+    }
+}
+
+fn tooltip_identity(item: &XmlElement) -> Option<ItemIdentity> {
+    Some(ItemIdentity {
+        model_class: "ExtendedTooltip",
+        kind: text(item, "type")?,
+        id: text(item, "id")??.parse().ok().filter(|id| *id > 0)?,
+        name: text(item, "name")??,
+    })
 }
 
 fn item_identity(item: &XmlElement, scope: &NamespaceScope<'_>) -> Option<ItemIdentity> {
@@ -354,9 +521,13 @@ fn simple_values(property: &EdtFormProperty<'_>, path: &[ItemIdentity]) -> Optio
     {
         return None;
     }
+    localized_pairs(property.parent, &property.scope, property.tag)
+}
+
+fn localized_pairs(item: &XmlElement, scope: &NamespaceScope<'_>, tag: &str) -> Option<Localized> {
     let mut values = Localized::new();
-    for pair in children(property.parent).filter(|child| child.name().local() == property.tag) {
-        insert_pair(&mut values, pair, &property.scope)?;
+    for pair in children(item).filter(|child| child.name().local() == tag) {
+        insert_pair(&mut values, pair, scope)?;
     }
     (!values.is_empty()).then_some(values)
 }
@@ -446,7 +617,7 @@ mod tests {
     const ACTIVE: &str = "8c7c0f24-f53d-4417-909e-bd2004760971";
     const PATH: &str = "src/Documents/TransferOrder/Forms/DocumentForm/Form.form";
     const SNAPSHOT: &str = "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form.form";
-    const CONFIG: &str = "<Configuration><languages><name>English</name><languageCode>en</languageCode></languages><languages><name>Romanian</name><languageCode>ro</languageCode></languages></Configuration>";
+    const CONFIG: &str = "<Configuration><languages><name>English</name><languageCode>en</languageCode></languages><languages><name>Romanian</name><languageCode>ro</languageCode></languages><languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>";
 
     fn entry(path: &str, text: &str) -> SourceEntry {
         SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec()).unwrap()
@@ -488,8 +659,12 @@ mod tests {
     }
 
     fn translate(active: &str, saved: &str, localized_main: &str, main_id: &str) -> SourceTree {
-        let extensions = DictionaryProject::read_snapshot(
-            Path::new("dictionary"),
+        translate_with(
+            active,
+            saved,
+            localized_main,
+            main_id,
+            &["ro"],
             &BTreeMap::from([
                 (
                     "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
@@ -509,15 +684,25 @@ mod tests {
                         .to_vec(),
                 ),
             ]),
-            "Ext",
         )
-        .unwrap();
+    }
+
+    fn translate_with(
+        active: &str,
+        saved: &str,
+        main: &str,
+        main_id: &str,
+        languages: &[&str],
+        sources: &BTreeMap<String, Vec<u8>>,
+    ) -> SourceTree {
+        let extensions =
+            DictionaryProject::read_snapshot(Path::new("dictionary"), sources, "Ext").unwrap();
         let options = PreviewOptions {
             format: TranslationSourceFormat::Edt,
             owners: &["Ext", "Main"],
             domain: Domain::Interface,
             source_language: "en",
-            target_languages: &["ro"],
+            target_languages: languages,
             storages: &[Storage::Context],
             key_case: KeyCase::Exact,
             placeholder_policy: Default::default(),
@@ -525,12 +710,123 @@ mod tests {
         };
         apply_xml_translations(
             &tree(ACTIVE, active, Some(saved)),
-            Some(&tree(main_id, localized_main, None)),
+            Some(&tree(main_id, main, None)),
             &[extensions],
             &options,
         )
         .unwrap()
         .tree
+    }
+
+    fn caption_form(title_extra: &str, tooltip_extra: &str, extended_extra: &str) -> String {
+        format!(
+            r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+              <items xsi:type="form:FormGroup"><name>Details</name><id>10</id><type>UsualGroup</type>
+                <items xsi:type="form:FormField"><name>Amount</name><id>11</id><type>InputField</type>
+                  <title><key>en</key><value>Amount</value></title>{title_extra}
+                  <toolTip><key>en</key><value>Enter amount</value></toolTip>{tooltip_extra}
+                  <extendedTooltip><name>AmountHelp</name><id>12</id>
+                    <title><key>en</key><value>Amount help</value></title>{extended_extra}
+                  </extendedTooltip>
+                </items>
+              </items></form:Form>"#
+        )
+    }
+
+    fn caption_dictionary(saved_russian_title: &str) -> BTreeMap<String, Vec<u8>> {
+        let form = "src/Documents/TransferOrder/Forms/DocumentForm";
+        let ro = b"Item.Amount.Title=Extension title\nItem.Amount.ToolTip=Extension tooltip\nItem.AmountHelp.Title=Extension extended help\n";
+        let ru = |title: &str| {
+            format!("Item.Amount.Title={title}\nItem.Amount.ToolTip=Russian extension hint\n")
+                .into_bytes()
+        };
+        BTreeMap::from([
+            (format!("{form}/Form_ro.lstr"), ro.to_vec()),
+            (format!("{form}/BaseForm/Form_ro.lstr"), ro.to_vec()),
+            (
+                format!("{form}/Form_ru.lstr"),
+                ru("Russian extension title"),
+            ),
+            (
+                format!("{form}/BaseForm/Form_ru.lstr"),
+                ru(saved_russian_title),
+            ),
+        ])
+    }
+
+    fn main_caption_form() -> String {
+        caption_form(
+            "<title><key>ro</key><value>Main title</value></title><title><key>ru</key><value>Russian main title</value></title>",
+            "<toolTip><key>ro</key><value>Main tooltip</value></toolTip>",
+            "<title><key>ro</key><value>Main extended help</value></title>",
+        )
+    }
+
+    #[test]
+    fn inherits_captions_only_when_the_complete_role_plans_agree() {
+        let raw = caption_form("", "", "");
+        let main = main_caption_form();
+        for (saved_title, expected_ro, expected_ru) in [
+            (
+                "Russian extension title",
+                "Main title",
+                "Russian main title",
+            ),
+            (
+                "Different saved title",
+                "Extension title",
+                "Russian extension title",
+            ),
+        ] {
+            let translated = translate_with(
+                &raw,
+                &raw,
+                &main,
+                MAIN,
+                &["ro", "ru"],
+                &caption_dictionary(saved_title),
+            );
+            let active = read(&translated, PATH).unwrap();
+            let props = form_properties(active.root()).unwrap();
+            assert_eq!(props.simple["Item.Amount.Title"].values["ro"], expected_ro);
+            assert_eq!(props.simple["Item.Amount.Title"].values["ru"], expected_ru);
+            assert_eq!(
+                props.simple["Item.Amount.ToolTip"].values["ro"],
+                "Main tooltip"
+            );
+            assert_eq!(
+                props.simple["Item.AmountHelp.Title"].values["ro"],
+                "Main extended help"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_dictionary_plans_do_not_hide_an_authored_caption() {
+        let raw = caption_form("", "", "");
+        let authored = caption_form(
+            "<title><key>ro</key><value>Authored caption</value></title>",
+            "",
+            "",
+        );
+        let translated = translate_with(
+            &authored,
+            &raw,
+            &main_caption_form(),
+            MAIN,
+            &["ro", "ru"],
+            &caption_dictionary("Russian extension title"),
+        );
+        let active = read(&translated, PATH).unwrap();
+        let props = form_properties(active.root()).unwrap();
+        assert_eq!(
+            props.simple["Item.Amount.Title"].values["ro"],
+            "Extension title"
+        );
+        assert_eq!(
+            props.simple["Item.Amount.ToolTip"].values["ro"],
+            "Main tooltip"
+        );
     }
 
     #[test]

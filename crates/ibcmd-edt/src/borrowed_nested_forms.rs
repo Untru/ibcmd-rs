@@ -11,7 +11,7 @@ use crate::{
     },
     bounded,
 };
-use ibcmd_core::identity::ObjectUuid;
+use ibcmd_core::{identity::ObjectUuid, storage::Sha256Digest};
 use ibcmd_xml::source_tree::SourceTree;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader, source_elements_equal};
 use morph1c_core::{
@@ -34,6 +34,7 @@ pub(crate) struct Forms {
 struct AdoptedForm {
     name: String,
     source_path: String,
+    source_digest: Option<Sha256Digest>,
     own: ObjectUuid,
     base: ObjectUuid,
     body: Option<Calls>,
@@ -42,17 +43,24 @@ struct AdoptedForm {
 }
 
 /// A read-only proof for authorized target-locale changes during EDT conversion.
-/// It is derived from the authored EDT sources before trusting translations.
+/// It verifies authored ownership and binds the resulting translated form bytes.
 #[derive(Debug, Default)]
 pub struct DetachedFormTranslationProof {
-    forms: BTreeMap<String, (ObjectUuid, ObjectUuid)>,
+    forms: BTreeMap<String, TranslatedFormBinding>,
     languages: Vec<String>,
+}
+
+#[derive(Debug)]
+struct TranslatedFormBinding {
+    ids: (ObjectUuid, ObjectUuid),
+    source_digest: Sha256Digest,
 }
 
 impl DetachedFormTranslationProof {
     pub fn from_authored_sources(
         extension: &SourceTree,
         main: &SourceTree,
+        translated: &SourceTree,
         target_languages: &[String],
     ) -> Self {
         let main: BTreeMap<_, _> = main
@@ -90,12 +98,24 @@ impl DetachedFormTranslationProof {
             ) else {
                 continue;
             };
-            if main
+            if !main
                 .get(path)
                 .is_some_and(|base| authored_layout_is_shared(active, base))
             {
-                forms.insert((*path).to_owned(), ids);
+                continue;
             }
+            let entries = translated.entries();
+            let Ok(position) = entries.binary_search_by(|entry| entry.path().as_str().cmp(path))
+            else {
+                continue;
+            };
+            forms.insert(
+                (*path).to_owned(),
+                TranslatedFormBinding {
+                    ids,
+                    source_digest: entries[position].digest(),
+                },
+            );
         }
         let mut languages: Vec<_> = target_languages
             .iter()
@@ -107,7 +127,9 @@ impl DetachedFormTranslationProof {
     }
 
     fn languages_for(&self, item: &AdoptedForm) -> &[String] {
-        if self.forms.get(&item.source_path) == Some(&(item.own, item.base)) {
+        if self.forms.get(&item.source_path).is_some_and(|proof| {
+            proof.ids == (item.own, item.base) && item.source_digest == Some(proof.source_digest)
+        }) {
             &self.languages
         } else {
             &[]
@@ -295,23 +317,25 @@ impl Forms {
                 .collect();
             let base_exists = base_items.contains(&"Form.form");
 
-            let (body, module_only) = if has_body && extended_form {
+            let (body, module_only, source_digest) = if has_body && extended_form {
                 let raw = fs::read(source.join(&current)).map_err(EdtError::source)?;
+                // These bytes are the actual EDT input, before preparing any call adapters.
+                let digest = (!base_exists).then(|| Sha256Digest::for_bytes(&raw));
                 let (bytes, modes) = Calls::prepare(&raw)
                     .map_err(|error| EdtError::new(format!("{current}: {error}")))?;
                 result.staged_bodies.insert(current, bytes);
-                (Some(modes), None)
+                (Some(modes), None, digest)
             } else if !has_body && base_items.is_empty() && !extended_form {
                 // The EDT exporter reaches a form module through the loaded Form model.
                 if has_module {
                     result.consumed.insert(sidecar);
                 }
-                (None, None)
+                (None, None, None)
             } else if !has_body && has_module && base_items.is_empty() {
                 let module = fs::read(source.join(&sidecar)).map_err(EdtError::source)?;
                 std::str::from_utf8(&module).map_err(EdtError::source)?;
                 result.consumed.insert(sidecar);
-                (None, Some(module))
+                (None, Some(module), None)
             } else {
                 return Err(EdtError::new(format!(
                     "{form}: adopted form has inconsistent body files"
@@ -358,6 +382,7 @@ impl Forms {
                     AdoptedForm {
                         name,
                         source_path,
+                        source_digest,
                         own,
                         base,
                         body,
@@ -596,18 +621,33 @@ fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() 
         .unwrap()
     };
     let languages = ["ro".to_owned()];
+    let translated_form = active_form.replace(
+        "</title>",
+        "</title><title><key>ro</key><value>Organizație</value></title>",
+    );
+    let translated = tree(&active_descriptor, &translated_form);
     let matching = DetachedFormTranslationProof::from_authored_sources(
         &tree(&active_descriptor, active_form),
         &tree(&main_descriptor, &main_form),
+        &translated,
         &languages,
     );
+    let prepared = |source: &str| AdoptedForm {
+        name: "Choice".into(),
+        source_path: FORM.into(),
+        source_digest: Some(Sha256Digest::for_bytes(source.as_bytes())),
+        own: ObjectUuid::parse(OWN).unwrap(),
+        base: ObjectUuid::parse(BASE).unwrap(),
+        body: None,
+        inherited: None,
+        module_only: None,
+    };
     assert_eq!(
-        matching.forms.get(FORM),
-        Some(&(
-            ObjectUuid::parse(OWN).unwrap(),
-            ObjectUuid::parse(BASE).unwrap()
-        ))
+        matching.languages_for(&prepared(&translated_form)),
+        &languages
     );
+    let stale = translated_form.replace("Organizație", "Companie");
+    assert!(matching.languages_for(&prepared(&stale)).is_empty());
     for authored in [
         active_form.replace("<value>Organization", "<value>Custom organization"),
         active_form.replace("<id>4", "<id>1000000"),
@@ -616,6 +656,7 @@ fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() 
         let proof = DetachedFormTranslationProof::from_authored_sources(
             &tree(&active_descriptor, &authored),
             &tree(&main_descriptor, &main_form),
+            &translated,
             &languages,
         );
         assert!(proof.forms.is_empty());
@@ -624,6 +665,7 @@ fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() 
     let proof = DetachedFormTranslationProof::from_authored_sources(
         &tree(&active_descriptor, active_form),
         &tree(&wrong_uuid, &main_form),
+        &translated,
         &languages,
     );
     assert!(proof.forms.is_empty());

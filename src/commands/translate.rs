@@ -557,6 +557,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             ibcmd_edt::DetachedFormTranslationProof::from_authored_sources(
                 &tree,
                 base,
+                &translated,
                 &input.target_languages,
             )
         });
