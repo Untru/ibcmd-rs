@@ -21,9 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_1c_text::is_uuid_text as is_uuid;
 use ibcmd_form_schema::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
-use ibcmd_format_schema::form as form_schema;
+use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 
 use crate::ParsedFormBodyBlob;
 

@@ -24,7 +24,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_1c_text::is_uuid_text as is_uuid;
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 
 use super::xml_2_21_writer::{
@@ -39,7 +38,7 @@ use ibcmd_form_schema::{
     FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema,
 };
-use ibcmd_format_schema::form as form_schema;
+use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_metadata_source::MetadataSource;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;

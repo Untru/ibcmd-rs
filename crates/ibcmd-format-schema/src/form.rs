@@ -34,6 +34,16 @@ pub const UNSET_COLOR_8_3_BRACE: &str = "{3,4,{0}}";
 /// Default control border in 8.3.27 encoding (appended by HTMLDocumentField in 8.5.1).
 pub const DEFAULT_BORDER_8_3_BRACE: &str = "{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 
+/// Checks that `text` is a canonical hyphenated UUID (`8-4-4-4-12` ASCII hex).
+pub fn is_canonical_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 /// Logical 12-member root trailer panel slots in rev-59 Forms.
 pub const FORM_V59_PANEL_SLOTS: &[usize] = &[2, 3, 9];
 pub const FORM_V59_TRAILER_LEN: usize = 12;
@@ -1639,6 +1649,13 @@ mod tests {
                 "up lookup failed for {spec:?}"
             );
         }
+    }
+
+    #[test]
+    fn canonical_uuid_requires_exact_hyphen_positions() {
+        assert!(is_canonical_uuid(FORM_ITEM_CLASS_UUID));
+        assert!(!is_canonical_uuid("0-1234567890123456789012345678901234"));
+        assert!(!is_canonical_uuid("0202363778684a5f8576835a76e0c9ba----"));
     }
 
     #[test]
