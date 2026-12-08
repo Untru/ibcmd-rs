@@ -1843,6 +1843,132 @@ mod tests {
     }
 
     #[test]
+    fn primitive_and_reference_union_roundtrips_with_native_qualifier_order() {
+        let values = vec![
+            ConstantType::Reference {
+                reference: "cfg:EnumRef.Status".into(),
+            },
+            ConstantType::Boolean,
+            ConstantType::String {
+                length: 12,
+                allowed_length: "Variable".into(),
+            },
+            ConstantType::Number {
+                digits: 8,
+                fraction_digits: 2,
+                allowed_sign: "Any".into(),
+            },
+            ConstantType::DateTime {
+                date_fractions: "DateTime".into(),
+            },
+        ];
+        for version in ["2.20", "2.21"] {
+            let original = decode(&boolean_fixture(version, false), version);
+            let model = replace_fields(
+                original,
+                &[("Type", constant_types_value(&values).unwrap())],
+                None,
+            );
+            let output = bundled_metadata_registry()
+                .encode(&model, &profile(version))
+                .unwrap();
+            let decoded = decode(&output, version);
+            assert_eq!(
+                constant_types_from_value(field(decoded.root(), "Type"), &ObjectPath::root())
+                    .unwrap(),
+                values
+            );
+            let text = std::str::from_utf8(&output).unwrap();
+            let number = text.find("<v8:NumberQualifiers>").unwrap();
+            let string = text.find("<v8:StringQualifiers>").unwrap();
+            let date = text.find("<v8:DateQualifiers>").unwrap();
+            assert!(
+                text.find("<v8:Type>xs:dateTime</v8:Type>").unwrap() < number
+                    && number < string
+                    && string < date
+            );
+            assert_eq!(
+                bundled_metadata_registry()
+                    .encode(&decoded, &profile(version))
+                    .unwrap(),
+                output
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_union_keeps_repeated_bare_references_in_source_order() {
+        let reference = ConstantType::Reference {
+            reference: "cfg:CatalogRef.Sample".into(),
+        };
+        let type_set = ConstantType::ReferenceTypeSet {
+            reference: "cfg:CatalogRef.Other".into(),
+        };
+        let values = [reference.clone(), type_set.clone(), reference, type_set];
+        for version in ["2.20", "2.21"] {
+            let original = decode(&boolean_fixture(version, false), version);
+            let model = replace_fields(
+                original,
+                &[("Type", constant_types_value(&values).unwrap())],
+                None,
+            );
+            let output = bundled_metadata_registry()
+                .encode(&model, &profile(version))
+                .unwrap();
+            let decoded = decode(&output, version);
+            assert_eq!(
+                constant_types_from_value(field(decoded.root(), "Type"), &ObjectPath::root())
+                    .unwrap(),
+                values
+            );
+        }
+    }
+
+    #[test]
+    fn a_constant_union_refuses_ambiguous_qualifier_ownership() {
+        let qualifiers = "<v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>";
+        let scalar = "<v8:Type>xs:string</v8:Type>";
+        let reference = "<v8:Type>cfg:CatalogRef.Sample</v8:Type>";
+        for version in ["2.20", "2.21"] {
+            for body in [
+                format!("{reference}{qualifiers}"),
+                format!("{scalar}{scalar}{qualifiers}"),
+                format!("{scalar}{reference}{qualifiers}{qualifiers}"),
+                format!("{scalar}{reference}"),
+            ] {
+                assert!(
+                    bundled_metadata_registry()
+                        .decode(
+                            &FamilyId::parse(CONSTANT_FAMILY).unwrap(),
+                            &XmlReader::from_slice(&fixture(version, &body, false)).unwrap(),
+                            profile(version),
+                            ObjectPath::root()
+                        )
+                        .is_err()
+                );
+            }
+            let original = decode(&boolean_fixture(version, false), version);
+            let string = ConstantType::String {
+                length: 12,
+                allowed_length: "Variable".into(),
+            };
+            let model = replace_fields(
+                original,
+                &[(
+                    "Type",
+                    constant_types_value(&[string.clone(), string]).unwrap(),
+                )],
+                None,
+            );
+            assert!(
+                bundled_metadata_registry()
+                    .encode(&model, &profile(version))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn external_type_id_is_preserved_in_both_profiles() {
         let id = "2981d426-0b45-5f62-88a6-e4bf7df69119";
         let body = format!("<v8:TypeId>{id}</v8:TypeId>");
