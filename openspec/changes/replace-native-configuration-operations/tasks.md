@@ -269,6 +269,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   Catalog comment and additive string-field route. Verify exact physical
   allocation, records, recovery and refusal on a disposable database.
   [Design](design-mssql-retained-catalog-1529.md).
+  [Evidence](evidence/mssql-retained-catalog-1529.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
