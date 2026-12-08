@@ -84,7 +84,7 @@ pub(super) fn command(connection: &mut PgConnection, sql: &str, expected: &str) 
     Ok(())
 }
 
-fn write_command(
+pub(super) fn write_command(
     connection: &mut PgConnection,
     sql: &str,
     parameters: &[SqlParam<'_>],

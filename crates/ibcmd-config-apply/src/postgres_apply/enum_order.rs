@@ -121,7 +121,7 @@ impl<'a> Permutation<'a> {
         let ordinal = renderer.identifier(&order.name)?;
         let ty = renderer.column_type(order)?;
         let sql = format!(
-            "UPDATE {relation} SET {ordinal}=$1::{ty} WHERE {id}=$2 AND {ordinal}=$3::{ty} RETURNING {id}"
+            "UPDATE {relation} SET {ordinal}=$1::{ty} WHERE {id}=$2 AND {ordinal}=$3::{ty}"
         );
         let (before, after) = if reverse {
             (&self.after, &self.before)
@@ -138,8 +138,7 @@ impl<'a> Permutation<'a> {
             crate::cancel::check()?;
             let old = old.to_string();
             let next = next.to_string();
-            let mut matched = false;
-            physical::query_on(
+            physical::write_command(
                 connection,
                 &sql,
                 &[
@@ -147,16 +146,8 @@ impl<'a> Permutation<'a> {
                     SqlParam::Binary(reference),
                     SqlParam::Text(&old),
                 ],
-                &mut |mut row| {
-                    ensure!(
-                        !matched && row.take_binary(0)?.as_slice() == reference,
-                        "PostgreSQL Enum order update matched a different row"
-                    );
-                    matched = true;
-                    Ok(())
-                },
+                "UPDATE 1",
             )?;
-            ensure!(matched, "PostgreSQL Enum order update lost the bound row");
         }
         Ok(())
     }
