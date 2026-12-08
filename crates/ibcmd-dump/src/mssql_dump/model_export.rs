@@ -676,12 +676,13 @@ impl ModelExport {
                 }
                 let mut base_enum_owners = std::collections::HashSet::new();
                 for (type_id, type_name) in &base.type_index {
-                    if let Some(owner) = parse_generated_metadata_reference_owner(type_name)
-                        && owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum
-                    {
+                    if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
                         let owner_ref = owner.owner_reference();
-                        index.insert_base_enum_owner(type_id, &owner_ref);
-                        base_enum_owners.insert(owner_ref);
+                        index.insert_base_design_time_owner(type_id, &owner_ref);
+                        if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
+                            index.insert_base_enum_owner(type_id, &owner_ref);
+                            base_enum_owners.insert(owner_ref);
+                        }
                     }
                 }
                 for (key, value) in &base.object_refs {
@@ -690,11 +691,14 @@ impl ModelExport {
                         if value.starts_with(owner) {
                             index.insert_base_enum_value(value_uuid, owner, value);
                         }
-                    } else if let Some(owner) = base_enum_owners.iter().find(|owner| {
-                        value.starts_with(owner.as_str())
-                            && value.as_bytes().get(owner.len()) == Some(&b'.')
-                    }) {
-                        index.insert_base_enum_value(key, owner, value);
+                    } else {
+                        index.insert_base_design_time_owner(key, value);
+                        if let Some(owner) = base_enum_owners.iter().find(|owner| {
+                            value.starts_with(owner.as_str())
+                                && value.as_bytes().get(owner.len()) == Some(&b'.')
+                        }) {
+                            index.insert_base_enum_value(key, owner, value);
+                        }
                     }
                 }
             }

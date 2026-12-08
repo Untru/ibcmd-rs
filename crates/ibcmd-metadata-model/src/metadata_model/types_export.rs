@@ -320,11 +320,15 @@ pub(crate) fn design_time_ref_text(
     if is_nil(type_id) && is_nil(value) {
         return Ok(String::new());
     }
-    if let Some(type_name) = names.type_name(type_id)
-        && let Some((prefix, object)) = type_name.split_once('.')
-        && let Some(family) = ref_family(prefix)
-    {
-        let owner = format!("{family}.{object}");
+    let owner = names
+        .type_name(type_id)
+        .and_then(|type_name| {
+            let (prefix, object) = type_name.split_once('.')?;
+            let family = ref_family(prefix)?;
+            Some(format!("{family}.{object}"))
+        })
+        .or_else(|| names.base_design_time_owner(type_id).map(str::to_owned));
+    if let Some(owner) = owner {
         if is_nil(value) {
             return Ok(format!("{owner}.EmptyRef"));
         }

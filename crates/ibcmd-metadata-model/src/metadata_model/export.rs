@@ -57,6 +57,10 @@ pub struct NameIndex {
     /// rather than failing when a referenced base object is absent from the
     /// extension.
     raw_unresolved_refs: bool,
+    /// Extended configuration design-time reference owners (`type_id` or
+    /// `object_uuid` -> `Catalog.X`, `Enum.Y`, etc.) used by `xr:DesignTimeRef`
+    /// without altering `<v8:TypeId>` spelling in `<Type>` descriptions.
+    base_design_time_owners: HashMap<String, String>,
     /// Extended configuration enum ref type id -> `Enum.<Name>` for extension
     /// design-time value resolution.
     base_enum_types: HashMap<String, String>,
@@ -164,6 +168,7 @@ impl NameIndex {
                 .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
                 .collect(),
             raw_unresolved_refs: false,
+            base_design_time_owners: HashMap::new(),
             base_enum_types: HashMap::new(),
             base_enum_values: HashMap::new(),
             base_known_ids: HashSet::new(),
@@ -179,6 +184,20 @@ impl NameIndex {
 
     pub(crate) fn raw_unresolved_refs(&self) -> bool {
         self.raw_unresolved_refs
+    }
+
+    /// Registers an extended-configuration design-time reference owner
+    /// (`Catalog.X`, `Enum.Y`, ...) by its generated ref type id or object uuid.
+    pub fn insert_base_design_time_owner(&mut self, uuid: &str, owner: &str) {
+        self.base_design_time_owners
+            .entry(uuid.to_ascii_lowercase())
+            .or_insert_with(|| owner.to_owned());
+    }
+
+    pub(crate) fn base_design_time_owner(&self, uuid: &str) -> Option<&str> {
+        self.base_design_time_owners
+            .get(&uuid.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     /// Registers an extended-configuration enum ref type id (`Enum.<Name>`).
