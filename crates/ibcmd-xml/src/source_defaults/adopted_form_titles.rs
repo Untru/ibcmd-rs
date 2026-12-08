@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::adopted_form_commands::{controls, form, matching_control, rewrite, snapshot};
+use super::adopted_form_commands::{
+    Control, ItemIdentity, controls, form, matching_control, rewrite, snapshot,
+};
 use super::adopted_form_data_paths::field;
 use super::{attr, elements, scalar};
 use crate::source_comparison::source_elements_equal;
@@ -19,6 +21,7 @@ const LOCALIZED_PROPERTIES: &[&str] = &[
     "Format",
     "EditFormat",
     "CollapsedRepresentationTitle",
+    "NonselectedPictureText",
 ];
 const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &[
     "Title",
@@ -59,15 +62,22 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         if matching_control(&base_controls, saved).is_none() {
             continue;
         }
-        let Some(live) = matching_control(&own_controls, saved) else {
-            continue;
+        let exact =
+            matching_control(&own_controls, saved).zip(matching_control(&main_controls, saved));
+        let (live, parent, update_active) = if let Some((live, parent)) = exact {
+            (live.node, parent.node, true)
+        } else {
+            let (Some(_), Some(live), Some(parent)) = (
+                relocated_caption_control(&base_controls, saved),
+                relocated_caption_control(&own_controls, saved),
+                relocated_caption_control(&main_controls, saved),
+            ) else {
+                continue;
+            };
+            (live, parent, false)
         };
-        let Some(parent) = matching_control(&main_controls, saved) else {
-            continue;
-        };
-        let layers = std::iter::once((saved.node, live.node, parent.node)).chain(
-            matching_extended_tooltips(saved.node, live.node, parent.node),
-        );
+        let layers = std::iter::once((saved.node, live, parent))
+            .chain(matching_extended_tooltips(saved.node, live, parent));
         for (saved, live, parent) in layers {
             let base_properties: Vec<_> = LOCALIZED_PROPERTIES
                 .iter()
@@ -81,6 +91,9 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
                 .collect();
             if !base_properties.is_empty() {
                 updates.insert(saved as *const XmlElement, (base_properties, live));
+            }
+            if !update_active {
+                continue;
             }
             let active_properties: Vec<_> = ACTIVE_LOCALIZED_PROPERTIES
                 .iter()
@@ -108,6 +121,53 @@ pub fn project_inherited_base_form_titles(expected: &[u8], inherited: &[u8]) -> 
         }
     });
     XmlWriter::to_vec(&expected.with_root(root), LexicalPolicy::Preserve).ok()
+}
+
+/// The EDT synchronizer looks up form items by name across the whole form.
+/// For detached captions we also require the same physical item identity
+/// and recognize only the Pages container and group changes seen on export.
+fn relocated_caption_control<'a>(
+    controls: &[Control<'a>],
+    saved: &Control<'_>,
+) -> Option<&'a XmlElement> {
+    let (saved_id, saved_parents) = saved.path.split_last()?;
+    let mut candidates = controls
+        .iter()
+        .filter(|item| item.path.last().is_some_and(|id| id.2 == saved_id.2));
+    let candidate = candidates.next()?;
+    let (id, parents) = candidate.path.split_last()?;
+    (candidates.next().is_none()
+        && id == saved_id
+        && same_caption_containers(parents, saved_parents))
+    .then_some(candidate.node)
+}
+
+fn same_caption_containers(left: &[ItemIdentity<'_>], right: &[ItemIdentity<'_>]) -> bool {
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut remaining = shorter.iter().peekable();
+    for &(kind, id, name) in longer {
+        if remaining
+            .peek()
+            .is_some_and(|&&(other, other_id, other_name)| {
+                id == other_id
+                    && name == other_name
+                    && (kind == other
+                        || matches!(
+                            (kind, other),
+                            ("Page", "UsualGroup") | ("UsualGroup", "Page")
+                        ))
+            })
+        {
+            remaining.next();
+        } else if kind != "Pages" {
+            return false;
+        }
+    }
+    remaining.next().is_none()
 }
 
 fn matching_extended_tooltips<'a>(
@@ -277,6 +337,9 @@ fn inherited_property(
 ) -> Option<XmlElement> {
     let main_property = field(main, name)??;
     let kind = saved.name().raw();
+    if name == "NonselectedPictureText" && kind != "PictureField" {
+        return None;
+    }
     let rich_title = name == "Title"
         && matches!(kind, "LabelDecoration" | "ExtendedTooltip")
         && attr(main_property, "formatted") == Some("true");
@@ -611,6 +674,73 @@ mod tests {
         let own = form(&override_title, Some(&old_title));
         let expected = form(&override_title, Some(&main_title));
         let projected = project(own.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            expected.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn refreshes_a_saved_caption_under_an_added_pages_container() {
+        let group = |kind: &str, caption: &str| {
+            format!(
+                "<{kind} name='Codes' id='41'><ChildItems><InputField name='Code' id='869'>{caption}</InputField></ChildItems></{kind}>"
+            )
+        };
+        let wrapped = |group: &str| {
+            format!(
+                "<ChildItems><Page name='General' id='594'><ChildItems><Pages name='MainCodes' id='210'><ChildItems>{group}</ChildItems></Pages></ChildItems></Page></ChildItems>"
+            )
+        };
+        let main_title = title(&[("en", "Code"), ("ro", "Cod fiscal")]);
+        let old_title = title(&[("en", "Code"), ("ro", "Cod companie")]);
+        let main = form(
+            &format!(
+                "<ChildItems><Page name='General' id='594'><ChildItems>{}</ChildItems></Page></ChildItems>",
+                group("UsualGroup", &main_title)
+            ),
+            None,
+        );
+        let active = wrapped(&group("UsualGroup", &old_title));
+        let saved = wrapped(&group("Page", &old_title));
+        let source = form(&active, Some(&saved));
+        let expected = form(&active, Some(&wrapped(&group("Page", &main_title))));
+        let output = project(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &output,
+            expected.as_bytes()
+        ));
+
+        let duplicate = main.replacen(
+            "<ChildItems>",
+            "<ChildItems><InputField name='Code' id='99'/>",
+            1,
+        );
+        for different in [
+            duplicate,
+            main.replace("id='869'", "id='870'"),
+            main.replace("id='41'", "id='42'"),
+            main.replace("name='General'", "name='Other'"),
+        ] {
+            assert!(project(source.as_bytes(), different.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn refreshes_the_saved_empty_picture_caption() {
+        let old = localized(
+            "NonselectedPictureText",
+            &[("en", "Attach"), ("ro", "Adaugă")],
+        );
+        let new = localized(
+            "NonselectedPictureText",
+            &[("en", "Attach"), ("ro", "Atașează")],
+        );
+        let active = layout("PictureField", &old);
+        let main = form(&layout("PictureField", &new), None);
+        let first = form(&active, Some(&active));
+        let expected = form(&active, Some(&layout("PictureField", &new)));
+        let projected = project(first.as_bytes(), main.as_bytes()).unwrap();
         assert!(equal_ignoring_source_formatting(
             &projected,
             expected.as_bytes()

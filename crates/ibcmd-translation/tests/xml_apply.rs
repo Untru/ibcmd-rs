@@ -105,6 +105,12 @@ fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() 
   </items>
   <attributes><name>Rows</name>
     <columns><name>Note</name><title><key>en</key><value>Note</value></title></columns>
+    <additionalColumns><tablePath x:type="f:DataPath"><segments>Rows.Products</segments></tablePath>
+      <columns><name>Note</name><title><key>en</key><value>Product note</value></title></columns>
+    </additionalColumns>
+    <additionalColumns><tablePath x:type="f:DataPath"><segments>Rows.Services</segments></tablePath>
+      <columns><name>Note</name><title><key>en</key><value>Service note</value></title></columns>
+    </additionalColumns>
   </attributes>
 </f:Form>"#;
     let tree = SourceTree::new(vec![
@@ -114,7 +120,7 @@ fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() 
     .unwrap();
     let dict = DictionaryProject::read_snapshot(Path::new("dictionary"), &std::collections::BTreeMap::from([(
         "src/CommonForms/Details/Form_ro.lstr".to_owned(),
-        b"Item.Period.ChoiceList.1.Presentation=Oricare\nItem.Period.EditFormat=DE=00/00/0000\nAttribute.Rows.Note.Title=Nota\n".to_vec(),
+        b"Item.Period.ChoiceList.1.Presentation=Oricare\nItem.Period.EditFormat=DE=00/00/0000\nAttribute.Rows.Note.Title=Nota\nAttribute.Rows.Products.Note.Title=Nota produs\nAttribute.Rows.Services.Note.Title=Nota serviciu\n".to_vec(),
     )]), "Main").unwrap();
     let result = apply_xml_translations(&tree, None, &[dict], &options(Edt)).unwrap();
     let output = result
@@ -129,6 +135,8 @@ fn edt_form_translates_choice_presentations_edit_format_and_attribute_columns() 
         ("presentation", "Oricare"),
         ("editFormat", "DE=00/00/0000"),
         ("title", "Nota"),
+        ("title", "Nota produs"),
+        ("title", "Nota serviciu"),
     ] {
         assert!(
             output.contains(&format!(
@@ -407,6 +415,13 @@ fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
       <fields x:type="dcs:DataCompositionSchemaDataSetField">
         <field>AbsentTitle</field>
       </fields>
+      <parameters><name>NoTitle</name></parameters>
+      <parameters><name>End</name>
+        <title><localValue><content><key>en</key><value>End date</value></content></localValue></title>
+      </parameters>
+      <parameters x:type="foreign:DataCompositionSchemaParameter"><name>External</name>
+        <title><localValue><content><key>en</key><value>External parameter</value></content></localValue></title>
+      </parameters>
     </extInfo>
   </attributes>
 </f:Form>"#;
@@ -424,6 +439,10 @@ fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
                 "Attribute.Orders.Field.NumberShown.Title.LocalValue.Content=Wrong path\n",
                 "Attribute.Orders.Field.ExternalNumber.Title.LocalValue.Content=Foreign type\n",
                 "Attribute.Orders.Field.AbsentTitle.Title.LocalValue.Content=Unexpected caption\n",
+                "Attribute.Orders.Parameters.0.Title.LocalValue.Content=Unexpected first parameter\n",
+                "Attribute.Orders.Parameters.1.Title.LocalValue.Content=Data finală\n",
+                "Attribute.Orders.Parameters.2.Title.LocalValue.Content=Foreign parameter\n",
+                "Attribute.Orders.Parameters.End.Title.LocalValue.Content=Wrong parameter key\n",
             )
             .as_bytes()
             .to_vec(),
@@ -440,11 +459,91 @@ fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
         .unwrap();
     let output = std::str::from_utf8(output.bytes()).unwrap();
     assert!(output.contains("<content><key>ro</key><value>Număr</value></content>"));
+    assert!(output.contains("<content><key>ro</key><value>Data finală</value></content>"));
     assert!(output.contains("<dataPath>NumberShown</dataPath><field>OrderNumber</field>"));
     assert!(output.contains("<content><key>en</key><value>External</value></content>"));
-    for unexpected in ["Wrong path", "Foreign type", "Unexpected caption"] {
+    assert!(output.contains("<content><key>en</key><value>External parameter</value></content>"));
+    for unexpected in [
+        "Wrong path",
+        "Foreign type",
+        "Unexpected caption",
+        "Unexpected first parameter",
+        "Foreign parameter",
+        "Wrong parameter key",
+    ] {
         assert!(!output.contains(unexpected));
     }
+    assert_eq!(result.changed.len(), 1);
+}
+
+#[test]
+fn edt_conditional_appearance_translates_only_typed_localized_values() {
+    let path = "src/CommonForms/Details/ConditionalAppearance.dcssca";
+    let other_path = "src/CommonForms/Details/OtherAppearance.dcssca";
+    let appearance = r#"
+<ConditionalAppearance xmlns="http://v8.1c.ru/8.1/data-composition-system/settings"
+    xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+    xmlns:v="http://v8.1c.ru/8.1/data/core" xmlns:x="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:foreign="urn:foreign">
+  <item><appearance>
+    <c:item x:type="SettingsParameterValue"><c:parameter>Visible</c:parameter><c:value x:type="xs:boolean">false</c:value></c:item>
+    <c:item x:type="SettingsParameterValue"><c:parameter>Format</c:parameter>
+      <c:value x:type="v:LocalStringType"><v:item><v:lang>en</v:lang><v:content>DF=qq.yyyy</v:content></v:item></c:value>
+    </c:item>
+    <c:item x:type="foreign:SettingsParameterValue"><c:parameter>Format</c:parameter>
+      <c:value x:type="v:LocalStringType"><v:item><v:lang>en</v:lang><v:content>Foreign</v:content></v:item></c:value>
+    </c:item>
+  </appearance></item>
+</ConditionalAppearance>"#;
+    let config = CONFIG_EDT.replace(
+        "</Configuration>",
+        "<languages><name>Russian</name><languageCode>ru</languageCode></languages></Configuration>",
+    );
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", &config),
+        entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+        entry(path, appearance),
+        entry(other_path, appearance),
+    ]).unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/ConditionalAppearance_ro.lstr".to_owned(),
+            concat!(
+                "Items.0.Appearance.Items.0.Content=Unexpected boolean\n",
+                "Items.0.Appearance.Items.1.Content=ЧДЦ=2\n",
+                "Items.0.Appearance.Items.2.Content=Unexpected foreign type\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let options = PreviewOptions {
+        target_languages: &["ro", "ru"],
+        ..options(Edt)
+    };
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options).unwrap();
+    let read = |path| {
+        let file = result
+            .tree
+            .entries()
+            .iter()
+            .find(|file| file.path().as_str() == path)
+            .unwrap();
+        std::str::from_utf8(file.bytes()).unwrap()
+    };
+    let output = read(path);
+    assert!(output.contains("<v:lang>ro</v:lang><v:content>NFD=2</v:content>"));
+    assert!(output.contains("<v:lang>ru</v:lang><v:content>DF=qq.yyyy</v:content>"));
+    assert!(output.contains("<c:value x:type=\"xs:boolean\">false</c:value>"));
+    assert!(output.contains("<v:lang>en</v:lang><v:content>Foreign</v:content>"));
+    assert!(!output.contains("Unexpected"));
+    assert_eq!(read(other_path), appearance);
     assert_eq!(result.changed.len(), 1);
 }
 

@@ -147,6 +147,9 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
     if matches!(file, "Template.mxlx" | "Template.dcs") && is_template_directory(&parts) {
         return Some((Template, format!("{directory}/Template")));
     }
+    if file == "ConditionalAppearance.dcssca" && is_form_directory(&parts) {
+        return Some((Template, format!("{directory}/ConditionalAppearance")));
+    }
     let module = file.strip_suffix(".bsl")?;
     if is_module(&parts, module) {
         Some((Module, format!("{directory}/{module}")))

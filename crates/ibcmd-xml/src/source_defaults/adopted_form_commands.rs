@@ -283,6 +283,24 @@ pub(super) fn project_base_form_commands(
     inherited: &[u8],
     edt_stage: bool,
 ) -> Option<Vec<u8>> {
+    project_base_form_commands_in_scope(expected, inherited, edt_stage, false)
+}
+
+/// Refresh unchanged inherited commands after the snapshot's item IDs have
+/// been synchronized with the active and live main forms.
+pub(super) fn project_refreshed_base_form_commands(
+    expected: &[u8],
+    inherited: &[u8],
+) -> Option<Vec<u8>> {
+    project_base_form_commands_in_scope(expected, inherited, true, true)
+}
+
+fn project_base_form_commands_in_scope(
+    expected: &[u8],
+    inherited: &[u8],
+    edt_stage: bool,
+    refreshed: bool,
+) -> Option<Vec<u8>> {
     let own = XmlReader::from_slice(expected).ok()?;
     let main = XmlReader::from_slice(inherited).ok()?;
     if !form(own.root()) || !form(main.root()) {
@@ -303,14 +321,32 @@ pub(super) fn project_base_form_commands(
         let Some(own_button) = same_button(&own_controls, button) else {
             continue;
         };
-        if has_command(own_button) || same_button(&snapshot_controls, button).is_none() {
+        if same_button(&snapshot_controls, button).is_none() {
             continue;
         }
         let Some(main_button) = same_button(&main_controls, button) else {
             continue;
         };
         let button_type = scalar(button.node, "Type");
+        if has_command(own_button) {
+            // The saved button still binds the main form's Write command.
+            // Its separate active command belongs to the extension and must
+            // survive. Only the unchanged snapshot binding is unreachable.
+            if refreshed
+                && attr(snapshot, "version") == Some("2.20")
+                && binding == "Form.StandardCommand.Write"
+                && command_value(main_button) == Some(binding)
+                && scalar(own_button, "Type") == button_type
+                && scalar(main_button, "Type") == button_type
+                && local_command(own_button)
+                    .is_some_and(|own| own_commands.iter().any(|&(name, id)| name == own && id > 0))
+            {
+                replacements.insert(button.node as *const XmlElement);
+            }
+            continue;
+        }
         if edt_stage
+            && !refreshed
             && attr(snapshot, "version") == Some("2.20")
             && command_value(main_button) == Some(binding)
             && scalar(own_button, "Type") == button_type
@@ -328,6 +364,13 @@ pub(super) fn project_base_form_commands(
         ) else {
             continue;
         };
+        if refreshed
+            && (stale != current
+                || scalar(own_button, "Type") != button_type
+                || scalar(main_button, "Type") != button_type)
+        {
+            continue;
+        }
         let Some(&(_, command_id)) = main_commands
             .iter()
             .find(|&&(name, id)| name == current && id > 0)
@@ -446,6 +489,75 @@ fn write_command_value(children: &mut [XmlNode], value: &str) {
 mod tests {
     use super::*;
     use crate::equal_ignoring_source_formatting;
+
+    #[test]
+    fn refreshed_button_identity_zeros_only_an_unchanged_snapshot_command() {
+        let form =
+            |children: &str| format!(r#"<Form xmlns="{FORM_NS}" version="2.20">{children}</Form>"#);
+        let button = |id, binding: &str| {
+            format!(r#"<ChildItems><Button name="Load" id="{id}">{binding}</Button></ChildItems>"#)
+        };
+        let inherited = "<CommandName>Form.Command.Load</CommandName>";
+        let main = form(&format!(
+            r#"{}<Commands><Command name="Load" id="5"/></Commands>"#,
+            button(8, inherited)
+        ));
+        let source = form(&format!(
+            r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+            button(8, ""),
+            button(7, inherited)
+        ));
+        let asserted = form(&format!(
+            r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+            button(8, ""),
+            button(8, "<CommandName>0</CommandName>")
+        ));
+        let projected = super::super::project_adopted_form_inheritance(
+            source.as_bytes(),
+            main.as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            asserted.as_bytes()
+        ));
+
+        let stale = source.replace("Form.Command.Load", "Form.Command.Unknown");
+        assert!(project_refreshed_base_form_commands(stale.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn inherited_write_stays_zero_in_snapshot_when_live_button_uses_its_own_command() {
+        let form =
+            |children: &str| format!(r#"<Form xmlns="{FORM_NS}" version="2.20">{children}</Form>"#);
+        let button = |binding| {
+            format!(
+                r#"<AutoCommandBar name="FormCommandBar" id="-1"><ChildItems><Button name="Save" id="8"><CommandName>{binding}</CommandName></Button></ChildItems></AutoCommandBar>"#
+            )
+        };
+        let standard = "Form.StandardCommand.Write";
+        let active = button("Form.Command.SaveFromExtension");
+        let declaration = r#"<Commands><Command name="SaveFromExtension" id="5"/></Commands>"#;
+        let snapshot = button(standard);
+        let main = form(&snapshot);
+        let source = form(&format!(
+            r#"{active}{declaration}<BaseForm version="2.20">{snapshot}</BaseForm>"#
+        ));
+        let projected =
+            project_refreshed_base_form_commands(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            source.replace(standard, "0").as_bytes()
+        ));
+        let unknown = "Form.StandardCommand.Unrecognized";
+        let invalid = source.replace(standard, unknown);
+        let invalid_main = main.replace(standard, unknown);
+        assert!(
+            project_refreshed_base_form_commands(invalid.as_bytes(), invalid_main.as_bytes())
+                .is_none()
+        );
+    }
 
     fn sample(command: &str) -> Vec<u8> {
         let button = format!(

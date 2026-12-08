@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::adopted_form_commands::{Control, controls, form, rewrite, snapshot};
 use super::adopted_form_data_paths::field;
 use super::{attr, elements, scalar};
-use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
+use crate::{
+    AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter, source_elements_equal,
+};
 
 const LAYOUT_PROPERTIES: &[&str] = &[
     "Enabled",
@@ -27,7 +29,12 @@ const LAYOUT_PROPERTIES: &[&str] = &[
 
 fn item_layout_properties(kind: &str) -> &'static [&'static str] {
     match kind {
-        "UsualGroup" => &["Group", "Representation", "EnableContentChange"],
+        "UsualGroup" => &[
+            "Group",
+            "Representation",
+            "EnableContentChange",
+            "TitleFont",
+        ],
         "Table" => &["AutoAddIncomplete", "AutoInsertNewRow"],
         "InputField" => &[
             "TitleHeight",
@@ -35,15 +42,19 @@ fn item_layout_properties(kind: &str) -> &'static [&'static str] {
             "ChoiceButton",
             "ChoiceButtonRepresentation",
             "EditTextUpdate",
+            "TitleLocation",
+            "ChoiceParameters",
         ],
+        "LabelDecoration" => &["TextColor"],
+        "PictureField" => &["ValuesPicture"],
         "Button" => &["LocationInCommandBar"],
         _ => &[],
     }
 }
 
 /// The EDT synchronization computer refreshes automatic BaseForm features
-/// from the current main form. Match controls by model name in the same
-/// hierarchy, and project only scalar layout shared by main and active.
+/// from the current main form. Resolve the unique model identity and refresh
+/// only properties shared by the two current layouts.
 pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
     let expected = XmlReader::from_slice(expected).ok()?;
     let inherited = XmlReader::from_slice(inherited).ok()?;
@@ -107,6 +118,32 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             }
             group_types.insert(saved.node as *const XmlElement, active.node.name());
         }
+        let popup_properties = if saved.node.name().raw() == "Popup" && kind == "ButtonGroup" {
+            // EDT emits these variants from the same FormGroup model. The
+            // popup-only picture and representation belong to the old extInfo.
+            if !elements(saved.node).all(|node| {
+                matches!(
+                    node.name().raw(),
+                    "Enabled"
+                        | "Visible"
+                        | "Title"
+                        | "ToolTip"
+                        | "Picture"
+                        | "Representation"
+                        | "ExtendedTooltip"
+                        | "ChildItems"
+                )
+            }) || [active.node, main.node].into_iter().any(|item| {
+                !matches!(field(item, "Picture"), Some(None))
+                    || !matches!(field(item, "Representation"), Some(None))
+            }) {
+                continue;
+            }
+            group_types.insert(saved.node as *const XmlElement, active.node.name());
+            &["Picture", "Representation"][..]
+        } else {
+            &[][..]
+        };
         let properties = shared_layout(
             saved.node,
             active.node,
@@ -114,6 +151,7 @@ pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Optio
             LAYOUT_PROPERTIES
                 .iter()
                 .chain(item_layout_properties(kind))
+                .chain(popup_properties)
                 .copied(),
         );
         if !properties.is_empty() {
@@ -218,10 +256,15 @@ fn shared_layout<'a>(
     keys: impl Iterator<Item = &'static str>,
 ) -> Vec<(&'static str, Option<&'a XmlElement>)> {
     keys.filter_map(|key| {
-        let previous = scalar_property(saved, key)?;
-        let current = scalar_property(active, key)?;
-        (previous != current && scalar_property(main, key)? == current)
-            .then_some((key, field(active, key)?))
+        let previous = field(saved, key)?;
+        let current = field(active, key)?;
+        let inherited = field(main, key)?;
+        let equivalent = |first, second| match (first, second) {
+            (Some(first), Some(second)) => source_elements_equal(first, second),
+            (None, None) => true,
+            _ => false,
+        };
+        (!equivalent(previous, current) && equivalent(inherited, current)).then_some((key, current))
     })
     .collect()
 }
@@ -263,29 +306,22 @@ fn unique_counterpart<'a, 'xml>(
             .is_some_and(|(_, _, other_name)| *other_name == name)
     });
     let current = matches.next()?;
-    (matches.next().is_none()
+    let &(saved_kind, saved_id, _) = saved.path.last()?;
+    let &(active_kind, active_id, _) = current.path.last()?;
+    let same_model_type = saved_kind == active_kind
+        || matches!(
+            (saved_kind, active_kind),
+            ("Page", "UsualGroup") | ("Popup", "ButtonGroup")
+        );
+    let same_hierarchy = saved_kind == active_kind
         && current.path.len() == saved.path.len()
-        && current.path.iter().zip(&saved.path).enumerate().all(
-            |(
-                index,
-                (&(current_kind, current_id, current_name), &(saved_kind, saved_id, saved_name)),
-            )| {
-                current_name == saved_name
-                    && (current_kind == saved_kind
-                        || (index + 1 == saved.path.len()
-                            && current_id == saved_id
-                            && saved_kind == "Page"
-                            && current_kind == "UsualGroup"))
+        && current.path.iter().zip(&saved.path).all(
+            |(&(current_kind, _, current_name), &(saved_kind, _, saved_name))| {
+                current_name == saved_name && current_kind == saved_kind
             },
-        ))
-    .then_some(current)
-}
-
-fn scalar_property<'a>(node: &'a XmlElement, name: &str) -> Option<Option<&'a str>> {
-    match field(node, name)? {
-        Some(_) => scalar(node, name).map(Some),
-        None => Some(None),
-    }
+        );
+    (matches.next().is_none() && same_model_type && (saved_id == active_id || same_hierarchy))
+        .then_some(current)
 }
 
 fn write_property(
@@ -439,6 +475,59 @@ mod tests {
         ));
         let different = main.replace("id='21'", "id='31'");
         assert!(project(borrowed.as_bytes(), different.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn refreshes_typed_options_of_a_moved_inherited_group_and_field() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let field = "<PictureField name='Scope' id='25'/>";
+        let button = "<ChildItems><Button name='Use' id='22'/></ChildItems>";
+        let current = format!("<ButtonGroup name='Tools' id='21'>{button}</ButtonGroup>{field}");
+        let saved = format!(
+            "<Popup name='Tools' id='21'><Picture/><Representation>Picture</Representation>{button}</Popup><PictureField name='Scope' id='25'><ValuesPicture/></PictureField>"
+        );
+        let grouped = |name: &str, child: &str| {
+            format!(
+                "<ChildItems><UsualGroup name='{name}' id='40'><ChildItems>{child}</ChildItems></UsualGroup></ChildItems>"
+            )
+        };
+        let active = grouped("Current", &current);
+        let expected_snapshot = grouped("Snapshot", &current);
+        let borrowed = wrap(&format!(
+            "{active}<BaseForm version='2.20'>{}</BaseForm>",
+            grouped("Snapshot", &saved)
+        ));
+        let main = wrap(&grouped("Current", &current));
+        let expected = wrap(&format!(
+            "{active}<BaseForm version='2.20'>{expected_snapshot}</BaseForm>"
+        ));
+        let result = project(borrowed.as_bytes(), main.as_bytes()).unwrap();
+        assert!(crate::equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
+
+        let override_main = wrap(&grouped(
+            "Current",
+            &current.replace(
+                field,
+                "<PictureField name='Scope' id='25'><ValuesPicture/></PictureField>",
+            ),
+        ));
+        let result = project(borrowed.as_bytes(), override_main.as_bytes()).unwrap();
+        let expected = expected.replace(
+            &expected_snapshot,
+            &expected_snapshot.replace(
+                field,
+                "<PictureField name='Scope' id='25'><ValuesPicture/></PictureField>",
+            ),
+        );
+        assert!(crate::equal_ignoring_source_formatting(
+            &result,
+            expected.as_bytes()
+        ));
     }
 
     #[test]

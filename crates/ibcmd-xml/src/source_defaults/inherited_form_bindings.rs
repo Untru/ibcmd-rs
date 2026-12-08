@@ -972,6 +972,60 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_page_ancestors_enable_only_proven_inherited_bindings() {
+        let contents = |path: &str, command: &str| {
+            format!(
+                r#"<ChildItems><InputField name="Code" id="12">{path}</InputField><Button name="Fill" id="13">{command}</Button></ChildItems>"#
+            )
+        };
+        let controls = |kind: &str, contents: &str| {
+            format!(r#"<ChildItems><{kind} name="Codes" id="7">{contents}</{kind}></ChildItems>"#)
+        };
+        let type_declaration = attribute("Object", 1, "cfg:CatalogObject.Sample");
+        let command_declaration = r#"<Commands><Command name="Fill" id="5"/></Commands>"#;
+        let path = "<DataPath>Object.Code</DataPath>";
+        let command = "<CommandName>Form.Command.Fill</CommandName>";
+        let canonical = contents(path, command);
+        let main_controls = controls("UsualGroup", &canonical);
+        let main = root(
+            &format!("{main_controls}{type_declaration}{command_declaration}"),
+            "",
+        );
+        let wrap = |controls: &str| {
+            format!(
+                r#"<ChildItems><UsualGroup name="CodesWrapper" id="6">{controls}</UsualGroup></ChildItems>"#
+            )
+        };
+        let saved = wrap(&controls("Page", &contents("", command)));
+        let active = wrap(&controls("UsualGroup", &contents(path, "")));
+        let own = root(
+            &format!("{active}{type_declaration}"),
+            &format!(r#"<BaseForm version="2.20">{saved}</BaseForm>"#),
+        );
+        assert!(project_inherited_form_bindings(own.as_bytes(), main.as_bytes()).is_none());
+        let output =
+            super::super::project_adopted_form_inheritance(own.as_bytes(), main.as_bytes(), true)
+                .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains(path));
+        assert!(!output.contains(command));
+        assert_eq!(output.matches("<CommandName>0</CommandName>").count(), 1);
+
+        let new_path = own.replace("Object.Code", "Object.ChangedCode");
+        let output = super::super::project_adopted_form_inheritance(
+            new_path.as_bytes(),
+            main.as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("<DataPath>Object.ChangedCode</DataPath>")
+        );
+    }
+
+    #[test]
     fn moved_button_zeros_only_its_unresolved_snapshot_command() {
         let inherited = r#"<ChildItems><Button name="Print" id="7"><CommandName>Form.Command.Print</CommandName></Button></ChildItems>"#;
         let own = inherited.replace("<CommandName>Form.Command.Print</CommandName>", "");

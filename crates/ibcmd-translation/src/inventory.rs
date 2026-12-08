@@ -333,7 +333,7 @@ pub(crate) fn preview_selected(
                 let caption = matches!(
                     resource.kind,
                     TranslationResourceKind::Metadata | TranslationResourceKind::Form
-                );
+                ) || is_form_appearance(resource);
                 let spreadsheet = options.format == TranslationSourceFormat::Edt
                     && file.path().as_str().ends_with(".mxlx");
                 let fill_from_context =
@@ -908,7 +908,7 @@ fn read_fields(
             }
         }
         (TranslationResourceKind::Template, Domain::Interface) => {
-            for (key, property) in template::fields(root)?.fields {
+            for (key, property) in xml_template_fields(root, resource)?.fields {
                 let mut variants = BTreeMap::new();
                 read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
                 if variants.is_empty() {
@@ -923,6 +923,9 @@ fn read_fields(
                         );
                     }
                 } else {
+                    if is_form_appearance(resource) {
+                        format_keys.insert(key.clone());
+                    }
                     fields.insert(key, variants);
                 }
             }
@@ -938,6 +941,73 @@ fn read_fields(
         fields,
         format_keys,
         unsupported_commands,
+    })
+}
+
+fn is_form_appearance(resource: &TranslationResource) -> bool {
+    resource.kind == TranslationResourceKind::Template
+        && resource
+            .dictionary_path
+            .as_str()
+            .ends_with("/ConditionalAppearance")
+}
+
+pub(crate) fn xml_template_fields<'a>(
+    root: &'a XmlElement,
+    resource: &TranslationResource,
+) -> Result<template::TemplateFields<'a>, TemplateProblem> {
+    if !is_form_appearance(resource) {
+        return template::fields(root);
+    }
+    const SETTINGS_NS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
+    const CORE_NS: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+    let scope = NamespaceScope::default().with_element(root);
+    if root.name().local() != "ConditionalAppearance" || !scope.matches(root, Some(SETTINGS_NS)) {
+        return Err(TemplateProblem::Unsupported(
+            "expected a conditional appearance XML document",
+        ));
+    }
+    let root = template::TemplateElement {
+        element: root,
+        scope,
+    };
+    let mut fields = Vec::new();
+    for (item_index, item) in root
+        .children(SETTINGS_NS)
+        .filter(|item| item.element.name().local() == "item")
+        .enumerate()
+    {
+        let Some(appearance) = item.child(SETTINGS_NS, "appearance") else {
+            continue;
+        };
+        for (value_index, parameter) in appearance
+            .children(CORE_NS)
+            .filter(|item| item.element.name().local() == "item")
+            .enumerate()
+        {
+            if !parameter
+                .scope
+                .has_type(parameter.element, SETTINGS_NS, "SettingsParameterValue")
+            {
+                continue;
+            }
+            let Some(value) = parameter.child(CORE_NS, "value") else {
+                continue;
+            };
+            if value
+                .scope
+                .has_type(value.element, DESIGNER_DATA_CORE, "LocalStringType")
+            {
+                fields.push((
+                    format!("Items.{item_index}.Appearance.Items.{value_index}.Content"),
+                    value,
+                ));
+            }
+        }
+    }
+    Ok(template::TemplateFields {
+        spreadsheet: None,
+        fields,
     })
 }
 
@@ -1160,7 +1230,51 @@ pub(crate) fn edt_form_nested_properties(
                 scope: column_scope,
             });
         }
-        add_edt_dynamic_list_field_titles(attribute, &attribute_scope, &mut properties)?;
+        for additional in unqualified_children(attribute, &attribute_scope, "additionalColumns") {
+            let additional_scope = attribute_scope.with_element(additional);
+            let Some(path) =
+                unqualified_children(additional, &additional_scope, "tablePath").next()
+            else {
+                continue;
+            };
+            let path_scope = additional_scope.with_element(path);
+            if !path_scope.has_type(path, FORM_NS, "DataPath") {
+                continue;
+            }
+            let Some(path) = unqualified_children(path, &path_scope, "segments")
+                .last()
+                .map(leaf_text)
+                .transpose()?
+            else {
+                continue;
+            };
+            // The EDT XML stores a qualified path. The model key uses its last segment.
+            let Some(table) = path
+                .rsplit('.')
+                .next()
+                .filter(|segment| !segment.is_empty())
+            else {
+                continue;
+            };
+            for column in unqualified_children(additional, &additional_scope, "columns") {
+                let column_scope = additional_scope.with_element(column);
+                if unqualified_children(column, &column_scope, "title")
+                    .next()
+                    .is_none()
+                {
+                    continue;
+                }
+                let attribute_name = edt_form_node_name(attribute, &attribute_scope)?;
+                let column_name = edt_form_node_name(column, &column_scope)?;
+                properties.push(EdtFormProperty {
+                    key: format!("Attribute.{attribute_name}.{table}.{column_name}.Title"),
+                    parent: column,
+                    tag: "title",
+                    scope: column_scope,
+                });
+            }
+        }
+        add_edt_dynamic_list_titles(attribute, &attribute_scope, &mut properties)?;
     }
     let mut pending = vec![(root, scope)];
     while let Some((parent, scope)) = pending.pop() {
@@ -1289,7 +1403,7 @@ pub(crate) fn edt_form_nested_properties(
     Ok(properties)
 }
 
-fn add_edt_dynamic_list_field_titles<'a>(
+fn add_edt_dynamic_list_titles<'a>(
     attribute: &'a XmlElement,
     scope: &NamespaceScope<'a>,
     properties: &mut Vec<EdtFormProperty<'a>>,
@@ -1306,20 +1420,9 @@ fn add_edt_dynamic_list_field_titles<'a>(
             if !field_scope.has_type(field, SCHEMA_NS, "DataCompositionSchemaDataSetField") {
                 continue;
             }
-            let Some(title) = unqualified_children(field, &field_scope, "title").next() else {
+            let Some((value, value_scope)) = edt_dcs_local_title(field, &field_scope) else {
                 continue;
             };
-            let title_scope = field_scope.with_element(title);
-            let Some(value) = unqualified_children(title, &title_scope, "localValue").next() else {
-                continue;
-            };
-            let value_scope = title_scope.with_element(value);
-            if unqualified_children(value, &value_scope, "content")
-                .next()
-                .is_none()
-            {
-                continue;
-            }
             let Some(field_name) = unqualified_children(field, &field_scope, "field")
                 .next()
                 .map(leaf_text)
@@ -1338,8 +1441,44 @@ fn add_edt_dynamic_list_field_titles<'a>(
                 scope: value_scope,
             });
         }
+        for (index, parameter) in
+            unqualified_children(extension, &extension_scope, "parameters").enumerate()
+        {
+            let parameter_scope = extension_scope.with_element(parameter);
+            if parameter.attributes().iter().any(|attribute| {
+                matches!(attribute.kind(), AttributeKind::Ordinary(name) if name.local() == "type")
+            }) && !parameter_scope.has_type(parameter, SCHEMA_NS, "DataCompositionSchemaParameter") {
+                continue;
+            }
+            let Some((value, value_scope)) = edt_dcs_local_title(parameter, &parameter_scope)
+            else {
+                continue;
+            };
+            let attribute_name = edt_form_node_name(attribute, scope)?;
+            properties.push(EdtFormProperty {
+                key: format!(
+                    "Attribute.{attribute_name}.Parameters.{index}.Title.LocalValue.Content"
+                ),
+                parent: value,
+                tag: "content",
+                scope: value_scope,
+            });
+        }
     }
     Ok(())
+}
+
+fn edt_dcs_local_title<'a>(
+    item: &'a XmlElement,
+    scope: &NamespaceScope<'a>,
+) -> Option<(&'a XmlElement, NamespaceScope<'a>)> {
+    let title = unqualified_children(item, scope, "title").next()?;
+    let title_scope = scope.with_element(title);
+    let value = unqualified_children(title, &title_scope, "localValue").next()?;
+    let value_scope = title_scope.with_element(value);
+    unqualified_children(value, &value_scope, "content")
+        .next()
+        .map(|_| (value, value_scope.clone()))
 }
 
 fn unqualified_children<'a, 'scope>(

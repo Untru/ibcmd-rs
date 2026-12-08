@@ -46,7 +46,7 @@ pub fn project_adopted_form_inheritance(
 
     let mut projection =
         adopted_form_commands::project_base_form_commands(expected, main, edt_stage);
-    let rules: [(bool, Project); 9] = [
+    let rules: [(bool, Project); 10] = [
         (false, project_inherited_form_dynamic_list_paths),
         (true, project_inherited_form_bindings),
         (true, project_inherited_table_command_sets),
@@ -57,7 +57,11 @@ pub fn project_adopted_form_inheritance(
         (false, project_inherited_form_row_pictures),
         (true, project_inherited_form_picture_decorations),
         (true, project_inherited_base_form_titles),
-        (true, project_inherited_form_layout),
+        (true, project_refreshed_form_layout),
+        (
+            true,
+            adopted_form_commands::project_refreshed_base_form_commands,
+        ),
         (true, adopted_report_form::project_adopted_report_form),
     ];
     for (_, project) in rules
@@ -69,6 +73,13 @@ pub fn project_adopted_form_inheritance(
         }
     }
     projection
+}
+
+fn project_refreshed_form_layout(expected: &[u8], main: &[u8]) -> Option<Vec<u8>> {
+    let refreshed = project_inherited_form_layout(expected, main)?;
+    // An automatic group class or item identity can differ in the saved
+    // layout. Revisit binding ownership after EDT refreshes that geometry.
+    Some(project_inherited_form_bindings(&refreshed, main).unwrap_or(refreshed))
 }
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {

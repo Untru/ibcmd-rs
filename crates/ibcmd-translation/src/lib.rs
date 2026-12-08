@@ -3,6 +3,7 @@
 mod bsl;
 mod bsl_model;
 mod edt_languages;
+mod form_translation_authority;
 mod format_string;
 mod interface;
 mod inventory;

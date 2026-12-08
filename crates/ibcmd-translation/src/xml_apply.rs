@@ -1,7 +1,7 @@
 use crate::inventory::{
     DESIGNER_DATA_CORE, NamespaceScope, canonical_field, child, children,
     edt_form_nested_properties, edt_metadata_field, edt_metadata_members, field_key, form_member,
-    leaf_text, metadata_properties, preview_selected,
+    leaf_text, metadata_properties, preview_selected, xml_template_fields,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
@@ -32,10 +32,13 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let inventory = preview_selected(tree, projects, options, None, |kind| {
+    let mut inventory = preview_selected(tree, projects, options, None, |kind| {
         kind != TranslationResourceKind::Module
     })?;
     let languages = interface_languages(tree, base, options)?;
+    if let Some(base) = base {
+        crate::form_translation_authority::apply(tree, base, options, &mut inventory);
+    }
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
@@ -234,7 +237,8 @@ fn apply_file(
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
     if resource.kind == TranslationResourceKind::Template {
-        let translated = apply_template(root, &mut fields, options, languages)?;
+        let template = xml_template_fields(root, &resource).map_err(|error| error.to_string())?;
+        let translated = apply_template(root, template, &mut fields, options, languages)?;
         return write_file(file, &document, translated, &fields);
     }
     let properties = match resource.kind {
@@ -339,11 +343,11 @@ fn write_file(
 
 fn apply_template(
     root: &XmlElement,
+    template: template::TemplateFields<'_>,
     edits: &mut FieldEdits<'_>,
     options: &PreviewOptions<'_>,
     languages: &BTreeMap<String, RegisteredLanguage>,
 ) -> Result<XmlElement, String> {
-    let template = template::fields(root).map_err(|error| error.to_string())?;
     let fields = template
         .fields
         .into_iter()
