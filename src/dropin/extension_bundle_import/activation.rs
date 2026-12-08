@@ -44,7 +44,7 @@ pub(in crate::dropin) fn require_direct_postgres(common: &Common) -> Result<()> 
             && common.cluster_id.is_none()
             && common.infobase_id.is_none()
             && common.sqlcmd.is_none(),
-        "PostgreSQL apply расширения поддерживает только прямое разрешённое подключение к СУБД для проверки пустой подготовки"
+        "PostgreSQL apply расширения поддерживает только прямое разрешённое подключение к СУБД для проверки состояния расширения"
     );
     Ok(())
 }
@@ -131,7 +131,7 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
     if let Some(target) = config.postgres()? {
         require_direct_postgres(common)?;
         super::super::postgres_apply::require_supported_options(request)?;
-        return super::postgres::apply_existing(&target, name, version);
+        return super::postgres::apply_existing(&target, name, version, common.temp.as_deref());
     }
     crate::infobase::ensure_mssql(&config.dbms)?;
     super::mssql::apply_existing(common, config, name, version, common.temp.as_deref())
