@@ -21,7 +21,7 @@ use crate::{
     transliterate_form_list_settings_child_document,
     transliterate_form_list_settings_group_items_document,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use ibcmd_1c_text::{
     decode_base64_mime, escape_xml_character_data, escape_xml_element_text, escape_xml_text,
     extract_base64_payload, format_1c_date_time, is_uuid_text, parse_1c_quoted_string,
@@ -12641,19 +12641,6 @@ pub(super) fn extract_form_child_items_with_trace_for_test(
     (items, indexes)
 }
 
-#[allow(dead_code)]
-pub(crate) fn trace_form_body_items(body: &str, trace_sink: &dyn FormItemTraceSink) -> Result<()> {
-    let fields = split_1c_braced_fields(body.trim(), 0)
-        .ok_or_else(|| anyhow!("Form layout is not a complete braced field list"))?;
-    collect_form_child_item_indexes_with_object_refs(
-        &fields,
-        &[],
-        &BTreeMap::new(),
-        Some(trace_sink),
-    );
-    Ok(())
-}
-
 pub(super) fn collect_form_child_item_indexes_with_object_refs(
     fields: &[&str],
     attributes: &[FormAttribute],
@@ -13038,28 +13025,6 @@ pub(super) fn extend_form_choice_parameter_link_table_current_data_routes_from_a
             }
         }
     }
-}
-
-#[allow(dead_code)]
-pub(super) fn collect_form_child_item_indexes_from_field(
-    field: &str,
-    attribute_names_by_id: &BTreeMap<String, String>,
-    attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
-    object_refs: &BTreeMap<String, String>,
-    indexes: &mut FormChildItemIndexes,
-) {
-    let mut trace_occurrence = 0;
-    collect_form_child_item_indexes_from_field_traced(
-        field,
-        attribute_names_by_id,
-        attribute_metadata_owners_by_id,
-        object_refs,
-        indexes,
-        None,
-        None,
-        &[],
-        &mut trace_occurrence,
-    );
 }
 
 #[cfg(test)]

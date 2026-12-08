@@ -7530,23 +7530,6 @@ fn format_native_form_body_with_bindings(
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The 8.3.27 (dialect 2.20) native form writer.
-pub fn compile_native_form_body_8_3(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        None,
-        RootPatchDefaults::default(),
-    )
-}
-
 fn compile_native_form_body_8_3_with_bindings(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
