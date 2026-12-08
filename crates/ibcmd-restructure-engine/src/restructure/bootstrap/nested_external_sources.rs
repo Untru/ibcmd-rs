@@ -10,7 +10,9 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     common::Header,
     export::{ExportContext, GeneratedTypeName, NameIndex, ObjectNames, write_document},
-    external_data_source, external_data_source_children, native_text,
+    external_data_source,
+    external_data_source_children::{self, RetainedTableFieldChange},
+    native_text,
     types::{builtin_type_qname, type_pattern},
     xml::{Element, MetadataXml},
 };
@@ -1208,7 +1210,7 @@ pub fn prepare_existing_eds_table_source(
         &sources,
         stored_shape(&retained.root_tree)?,
     )?;
-    let Some((field, compiled)) = external_data_source_children::compile_retained_table_field(
+    let Some((change, compiled)) = external_data_source_children::compile_retained_table_field(
         &path,
         input.xml,
         &table.tree,
@@ -1222,10 +1224,17 @@ pub fn prepare_existing_eds_table_source(
     let header = restore_projected_header(Header::of_child(source.object()?)?);
     let table = wire_uuid(&header.uuid)?;
     let descriptor = Descriptor::decode(eds::TABLE_KIND, input.xml, header, &compiler)?;
-    validate_appended_member(&retained, &descriptor, field)?;
+    match change {
+        RetainedTableFieldChange::Append(field) => {
+            validate_append(&retained, &descriptor, field)?;
+        }
+        RetainedTableFieldChange::Remove(field) => {
+            validate_tail_field(retained_table(&retained, &table.to_string())?, field)?;
+        }
+    }
     Ok(Some(ExistingEdsTableEdit {
         table,
-        field,
+        field: change.field(),
         packed: deflate(&serialize_row(&compiled))?,
     }))
 }
@@ -1388,30 +1397,87 @@ fn bind_retained_graph(
     })
 }
 
-fn validate_appended_member(
+fn retained_table<'a>(retained: &'a RetainedGraph, table: &str) -> Result<&'a Descriptor> {
+    retained
+        .graph
+        .root
+        .children
+        .iter()
+        .map(|node| &node.descriptor)
+        .find(|descriptor| descriptor.kind == eds::TABLE_KIND && descriptor.header.uuid == table)
+        .context("prior retained EDS Table is absent")
+}
+
+fn validate_tail_field(table: &Descriptor, field: uuid::Uuid) -> Result<()> {
+    let member = table
+        .members
+        .last()
+        .context("retained EDS Field is absent")?;
+    ensure!(
+        wire_uuid(&member.header.uuid)? == field
+            && member.nullable
+            && column(member)?.0.tag == service::STRING
+            && !member.source.is_empty(),
+        "retained EDS change is not a measured nullable String tail field"
+    );
+    Ok(())
+}
+
+fn validate_append(
     retained: &RetainedGraph,
     table: &Descriptor,
     appended: uuid::Uuid,
 ) -> Result<()> {
-    let member = table
-        .members
-        .last()
-        .context("appended EDS Field is absent")?;
+    validate_tail_field(table, appended)?;
     ensure!(
-        wire_uuid(&member.header.uuid)? == appended
-            && member.nullable
-            && column(member)?.0.tag == service::STRING
-            && !member.source.is_empty()
-            && !retained.identities.contains(&appended),
-        "retained EDS append is not a new nullable String field"
+        !retained.identities.contains(&appended),
+        "retained EDS append aliases a declared identity"
     );
+    Ok(())
+}
+
+fn validate_removed_field(
+    input: &ExistingEdsFieldInput<'_>,
+    retained: &RetainedGraph,
+    table: &str,
+    field: uuid::Uuid,
+) -> Result<()> {
+    use ibcmd_restructure::service_cache::configuration_rows::{ROOT, VERSION, VERSIONS};
+
+    let before = super::normalized("prior EDS descriptors", input.before)?;
+    let after = super::normalized("effective EDS descriptors", input.effective)?;
+    ensure!(
+        before.keys().eq(after.keys()) && !retained.identities.contains(&field),
+        "retained EDS removal changes the descriptor census or leaves an aliased identity"
+    );
+    let field = field.to_string();
+    for (name, packed) in &after {
+        ensure!(
+            name == table || before.get(name) == Some(packed),
+            "retained EDS removal changes a peer descriptor {name}"
+        );
+        if !matches!(name.as_str(), ROOT | VERSION | VERSIONS) {
+            let id = wire_uuid(name).context("unrepresented retained EDS descriptor row")?;
+            ensure!(
+                id.to_string() == *name && retained.identities.contains(&id),
+                "unrepresented retained EDS descriptor row {name}"
+            );
+        }
+        let plain = inflate_complete_row(packed)?;
+        ensure!(
+            !plain
+                .windows(field.len())
+                .any(|window| window.eq_ignore_ascii_case(field.as_bytes())),
+            "retained descriptor {name} references removed EDS Field {field}"
+        );
+    }
     Ok(())
 }
 
 fn measured_table_field<'a>(
     old: &RetainedGraph,
     new: &'a RetainedGraph,
-) -> Result<(&'a Descriptor, Option<uuid::Uuid>)> {
+) -> Result<(&'a Descriptor, Option<RetainedTableFieldChange>)> {
     ensure!(
         old.configuration == new.configuration
             && old.root_class == new.root_class
@@ -1430,11 +1496,20 @@ fn measured_table_field<'a>(
                 "multiple retained EDS Tables"
             );
             if before != after {
-                let appended =
-                    external_data_source_children::appended_table_field(before, after, id)?
-                        .context("Table descriptor change is not one retained Field append")?;
-                validate_appended_member(old, model, appended)?;
-                field = Some(appended);
+                let change =
+                    external_data_source_children::retained_table_field_change(before, after, id)?
+                        .context(
+                            "Table descriptor change is not one measured retained Field change",
+                        )?;
+                match change {
+                    RetainedTableFieldChange::Append(appended) => {
+                        validate_append(old, model, appended)?;
+                    }
+                    RetainedTableFieldChange::Remove(removed) => {
+                        validate_tail_field(retained_table(old, id)?, removed)?;
+                    }
+                }
+                field = Some(change);
             }
         } else if before != after {
             ensure!(
@@ -1532,15 +1607,12 @@ pub fn project_existing_eds_field(
     }
     let old = bind_retained_graph(input.before, input.owner, input.profile)?;
     let new = bind_retained_graph(input.effective, input.owner, input.profile)?;
-    let (table, field) = measured_table_field(&old, &new)?;
+    let (table, change) = measured_table_field(&old, &new)?;
     let table_id = &table.header.uuid;
-    let old_table = old
-        .graph
-        .nodes()
-        .into_iter()
-        .map(|node| &node.descriptor)
-        .find(|descriptor| &descriptor.header.uuid == table_id)
-        .context("prior retained EDS Table is absent")?;
+    let old_table = retained_table(&old, table_id)?;
+    if let Some(RetainedTableFieldChange::Remove(removed)) = change {
+        validate_removed_field(input, &new, table_id, removed)?;
+    }
     let registry = param(rows::REGISTRY)?;
     let parsed = si::parse(&registry)?;
     let old_records = retained_graph_records(&old, &parsed.classes)?;
@@ -1586,42 +1658,68 @@ pub fn project_existing_eds_field(
     );
 
     let mut updates = Vec::new();
-    if let Some(field) = field {
-        let id = field.to_string();
+    if let Some(change) = change {
+        let id = change.field().to_string();
         ensure!(
-            parsed.index_of(&id).is_none()
-                && !names
-                    .entries
-                    .iter()
-                    .any(|entry| entry.uuid.eq_ignore_ascii_case(&id))
-                && !input
-                    .before
-                    .keys()
-                    .chain(input.effective.keys())
-                    .any(|name| name.eq_ignore_ascii_case(&id)),
-            "retained EDS append aliases an allocated identity"
+            !names
+                .entries
+                .iter()
+                .any(|entry| entry.uuid.eq_ignore_ascii_case(&id)),
+            "retained EDS Field aliases an allocated identity"
         );
         ensure!(
             old_group != new_group && owner_before != owner_after,
-            "appended EDS Field has no measured XDTO/EDB change"
+            "retained EDS Field has no measured XDTO/EDB change"
         );
-        let index = parsed
-            .index_of(table_id)
-            .context("retained EDS Registry Table missing")?;
-        let new_record = new_records
-            .iter()
-            .find(|row| row.uuid == id)
-            .context("appended EDS Field has no Registry projection")?
-            .clone();
-        let rewritten = si::insert_records(
-            &registry,
-            &parsed,
-            &[Insertion {
-                at: parsed.subtree_end(index),
-                records: vec![new_record],
-            }],
-        )?;
-        match_retained_registry(&rewritten, &si::parse(&rewritten)?, &new_records)?;
+        let rewritten = match change {
+            RetainedTableFieldChange::Append(_) => {
+                ensure!(
+                    parsed.index_of(&id).is_none()
+                        && !input
+                            .before
+                            .keys()
+                            .chain(input.effective.keys())
+                            .any(|name| name.eq_ignore_ascii_case(&id)),
+                    "retained EDS append aliases an allocated identity"
+                );
+                let index = parsed
+                    .index_of(table_id)
+                    .context("retained EDS Registry Table missing")?;
+                let new_record = new_records
+                    .iter()
+                    .find(|row| row.uuid == id)
+                    .context("appended EDS Field has no Registry projection")?
+                    .clone();
+                si::insert_records(
+                    &registry,
+                    &parsed,
+                    &[Insertion {
+                        at: parsed.subtree_end(index),
+                        records: vec![new_record],
+                    }],
+                )?
+            }
+            RetainedTableFieldChange::Remove(_) => {
+                let index = parsed
+                    .index_of(&id)
+                    .context("removed EDS Field is absent from held Registry")?;
+                ensure!(
+                    parsed.records[index].parent == *table_id
+                        && parsed.subtree_end(index) == index + 1
+                        && !parsed.records.iter().any(|record| record.parent == id),
+                    "removed EDS Field is not a bound Registry leaf"
+                );
+                si::edit_records(&registry, &parsed, &[], &[index])?
+            }
+        };
+        let updated = si::parse(&rewritten)?;
+        match_retained_registry(&rewritten, &updated, &new_records)?;
+        if matches!(change, RetainedTableFieldChange::Remove(_)) {
+            ensure!(
+                updated.index_of(&id).is_none(),
+                "removed EDS Field is still present in Registry"
+            );
+        }
         model
             .xml
             .replace_range(at..at + old_group.len(), &new_group);
@@ -1640,7 +1738,7 @@ pub fn project_existing_eds_field(
         );
     }
     Ok(ExistingEdsFieldPlan {
-        field,
+        field: change.map(RetainedTableFieldChange::field),
         params: updates,
         owner_before,
         owner_after,

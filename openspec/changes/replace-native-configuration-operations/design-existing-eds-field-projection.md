@@ -129,3 +129,29 @@ File executor increment must reconnect the existing held source, preserve
 its dynamic and extension guards, apply the cache epoch and Files vector
 from the actual staged generation, and prove atomic publication with the
 separate source/apply replay.
+
+## Inverse of one retained tail field
+
+The inverse uses the same File publication contract for 8.3.27.2214 and
+8.5.1.1529. The selected XML must compile to the retained Table with exactly
+one last nullable String field removed, with at least one earlier field
+remaining. The entire retained prefix, Table identity, declared owner and
+other descriptor tokens remain bound. A reference to the removed UUID in an
+effective descriptor, an unrepresented retained row, multiple removals,
+reordered fields, or drift in a held cache refuses before any stage write.
+
+The planner deletes only the measured Registry leaf under that Table,
+revalidates the complete owner subtree, replaces the unique XDTO Table group,
+and regenerates only that owner's typed EDB payload. The existing File
+executor validates the same held generation under lock and publishes
+atomically with the same backup contract. The relation allocation and schema
+are unchanged. Repeating the selected import and apply on the settled image
+leaves the complete File bytes and the backup unchanged.
+
+The historical recovery prototype and measurements are in
+[`9a6086c40`](https://github.com/Untru/ibcmd-rs/commit/9a6086c40165001fc8c23444c74becce88d62905)
+and [the archived inverse evidence](https://github.com/Untru/ibcmd-rs/blob/fd49c5e52d9129ba4a6c0b253a7a786ac7bd2387/openspec/changes/replace-native-configuration-operations/evidence/retained-eds-field-inverse-20261204.md).
+The replay binds the independently captured baseline and forward File
+states and compares the inverse to the baseline. The measured inverse is
+executed by ibcmd-rs. SQL publication and independent native inverse
+execution are outside this slice.
