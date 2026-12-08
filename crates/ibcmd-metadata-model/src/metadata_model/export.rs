@@ -40,6 +40,10 @@ pub struct NameIndex {
     names: HashMap<String, String>,
     /// Generated types: type id -> name (`CatalogRef.X`, `DefinedType.Y`).
     types: HashMap<String, String>,
+    /// Explicit foreign TypeSet overrides (e.g., `AnyIBRef` -> `cfg:AnyRef`)
+    /// that take precedence over built-in type spelling without shadowing
+    /// other built-in namespace-qualified types.
+    type_overrides: HashMap<String, String>,
     /// Generated types of a defined type whose members include a string
     /// (`{"S",...}`): an attribute typed by such a set writes an empty string
     /// fill value as `xs:string`, not `xsi:nil`.
@@ -49,6 +53,18 @@ pub struct NameIndex {
     /// name items of several owners.
     predefined: HashMap<String, Vec<(String, String)>>,
     type_definitions: HashMap<String, TypeDefinition>,
+    /// Extension exports keep unresolved object/form UUIDs as raw UUID text
+    /// rather than failing when a referenced base object is absent from the
+    /// extension.
+    raw_unresolved_refs: bool,
+    /// Extended configuration enum ref type id -> `Enum.<Name>` for extension
+    /// design-time value resolution.
+    base_enum_types: HashMap<String, String>,
+    /// Extended configuration enum value uuid -> `(owner, Enum.<Name>.EnumValue.<Value>)`.
+    base_enum_values: HashMap<String, Vec<(String, String)>>,
+    /// Any object or type UUID known to the extended configuration, used to
+    /// refuse cross-owner base enum values instead of printing raw pairs.
+    base_known_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +155,7 @@ impl NameIndex {
         Self {
             names,
             types,
+            type_overrides: HashMap::new(),
             string_types,
             predefined,
             type_definitions: index
@@ -146,7 +163,81 @@ impl NameIndex {
                 .iter()
                 .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
                 .collect(),
+            raw_unresolved_refs: false,
+            base_enum_types: HashMap::new(),
+            base_enum_values: HashMap::new(),
+            base_known_ids: HashSet::new(),
         }
+    }
+
+    /// Enables raw-UUID fallback for unresolved object/form references (used
+    /// when exporting a configuration extension whose references point into the
+    /// extended configuration).
+    pub fn set_raw_unresolved_refs(&mut self, allow: bool) {
+        self.raw_unresolved_refs = allow;
+    }
+
+    pub(crate) fn raw_unresolved_refs(&self) -> bool {
+        self.raw_unresolved_refs
+    }
+
+    /// Registers an extended-configuration enum ref type id (`Enum.<Name>`).
+    pub fn insert_base_enum_owner(&mut self, type_id: &str, owner: &str) {
+        self.base_enum_types
+            .insert(type_id.to_ascii_lowercase(), owner.to_owned());
+    }
+
+    /// Registers an extended-configuration enum value under its owner.
+    pub fn insert_base_enum_value(&mut self, value_uuid: &str, owner: &str, full_name: &str) {
+        self.base_enum_values
+            .entry(value_uuid.to_ascii_lowercase())
+            .or_default()
+            .push((owner.to_owned(), full_name.to_owned()));
+    }
+
+    /// Records any UUID known to the extended configuration's object or type
+    /// indexes so cross-owner enum value mismatches fail closed.
+    pub fn insert_base_known_id(&mut self, uuid: &str) {
+        self.base_known_ids.insert(uuid.to_ascii_lowercase());
+    }
+
+    /// Resolves a base-configuration enum value for an extension design-time
+    /// reference, failing closed if the value UUID is known to the extended
+    /// configuration under a different owner or kind.
+    pub(crate) fn resolve_base_enum_value(
+        &self,
+        type_id: &str,
+        owner: &str,
+        value_uuid: &str,
+    ) -> Result<Option<String>> {
+        let value_key = value_uuid.to_ascii_lowercase();
+        if self
+            .base_enum_types
+            .get(&type_id.to_ascii_lowercase())
+            .is_some_and(|base_owner| base_owner == owner)
+            && !self.names.contains_key(&value_key)
+            && !self.types.contains_key(&value_key)
+            && let Some(entries) = self.base_enum_values.get(&value_key)
+        {
+            let matching = entries
+                .iter()
+                .filter(|(candidate_owner, _)| candidate_owner == owner)
+                .map(|(_, full)| full.as_str())
+                .collect::<Vec<_>>();
+            let has_other_owner = entries
+                .iter()
+                .any(|(candidate_owner, _)| candidate_owner != owner);
+            if !has_other_owner
+                && let Some(first) = matching.first()
+                && matching.iter().all(|candidate| candidate == first)
+            {
+                return Ok(Some((*first).to_owned()));
+            }
+        }
+        if self.base_known_ids.contains(&value_key) {
+            bail!("base configuration value {value_uuid} does not belong to {owner}");
+        }
+        Ok(None)
     }
 
     /// Full name of an object or child object.
@@ -157,6 +248,19 @@ impl NameIndex {
     /// Name of a generated type (`CatalogRef.X`) by its type id.
     pub fn type_name(&self, type_id: &str) -> Option<&str> {
         self.types.get(type_id).map(String::as_str)
+    }
+
+    /// Registers an explicit full QName override (such as `cfg:AnyRef`) for a
+    /// type id, taking precedence over built-in type spelling.
+    pub fn insert_type_override(&mut self, type_id: &str, qname: &str) {
+        self.type_overrides
+            .insert(type_id.to_ascii_lowercase(), qname.to_owned());
+    }
+
+    pub(crate) fn type_override(&self, type_id: &str) -> Option<&str> {
+        self.type_overrides
+            .get(&type_id.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     /// Whether the generated type of a defined type carries a string member.
@@ -630,6 +734,13 @@ const ROOT_PREFIXES: &[&str] = &[
 /// The namespace a type value's prefix stands for when the root does not
 /// declare it: the platform declares it on the element itself.
 fn value_namespace(prefix: &str, local: &str) -> Option<&'static str> {
+    if let Some(uri) =
+        ibcmd_schema::metadata_storage_facts::data_processor_builtin_type_namespace_uri_ignoring_prefix(
+            &format!("{prefix}:{local}"),
+        )
+    {
+        return Some(uri);
+    }
     Some(match prefix {
         "mxl" => "http://v8.1c.ru/8.2/data/spreadsheet",
         "dcsset" => "http://v8.1c.ru/8.1/data-composition-system/settings",

@@ -193,6 +193,32 @@ fn retag_owner(text: &str, from: &str, count: usize, to: &str) -> Option<String>
     Some(format!("{}{to}{}", &text[..tag.start], &text[tag.end..]))
 }
 
+/// Upgrades a Subsystem owner record `{20,…}` or `{21,…}` (8 members) to `{22,…}`
+/// (9 members, appending `UseOneCommand = 0`) for `ibcmd-metadata-model`.
+pub(super) fn upgrade_subsystem_to_v22(text: &str) -> Option<String> {
+    let root_open = text.find('{')?;
+    let (root, _) = members(text, root_open)?;
+    if !LegacyMetadataRecordLayout::ordinary_root(member(text, root.first()?))
+        || root.len() != 4
+        || member(text, root.get(2)?).parse::<u32>().ok() != Some(1)
+    {
+        return None;
+    }
+    let owner_open = list_open(text, root.get(1)?)?;
+    let (owner, owner_close) = members(text, owner_open)?;
+    let rev = member(text, &owner[0]).parse::<u32>().ok()?;
+    if owner.len() != 8 || !matches!(rev, 20 | 21) {
+        return None;
+    }
+    let tag = trimmed(text, &owner[0]);
+    Some(format!(
+        "{}22{},0{}",
+        &text[..tag.start],
+        &text[tag.end..owner_close],
+        &text[owner_close..]
+    ))
+}
+
 /// Every rule that reads a record by its shape alone (no kind needed), in the
 /// order they apply; `None` when none does.
 ///

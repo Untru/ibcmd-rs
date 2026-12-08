@@ -146,10 +146,13 @@ pub(crate) fn reference_name(uuid: &str, names: &NameIndex) -> Result<String> {
     if is_nil(uuid) {
         return Ok(String::new());
     }
-    names
-        .name(uuid)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("no name for uuid {uuid}"))
+    if let Some(name) = names.name(uuid) {
+        return Ok(name.to_string());
+    }
+    if names.raw_unresolved_refs() {
+        return Ok(uuid.to_string());
+    }
+    Err(anyhow!("no name for uuid {uuid}"))
 }
 
 // ---------------------------------------------------------------------------
