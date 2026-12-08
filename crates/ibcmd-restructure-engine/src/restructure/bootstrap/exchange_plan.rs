@@ -8,7 +8,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    descriptor::validate_complete_member_collections,
+    descriptor::layout,
     initial::{
         InitialDateTime, InitialRelation, InitialTableRows, InitialValue, reference_storage_bytes,
     },
@@ -36,7 +36,9 @@ pub(super) struct ExchangePlan {
 }
 
 pub(super) fn validate_wire(tree: &Brace) -> Result<Uuid> {
-    validate_complete_member_collections(KIND, tree)?;
+    layout(KIND)
+        .context("missing ExchangePlan descriptor layout")?
+        .validate_empty_initial_members(tree)?;
     let (record, tag) = owner_record(tree)?;
     let map = RecordMap::new(KIND, tag)?;
     ensure!(
@@ -63,10 +65,6 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
     let members = Members::parse(KIND, &tree)?;
-    ensure!(
-        members.attributes.is_empty() && members.sections.is_empty() && members.others.is_empty(),
-        "initial empty File ExchangePlan cannot have owned metadata"
-    );
     ensure!(
         facts.number("DistributedInfoBase")? == 0
             && facts.number("DataHistory")? == 0

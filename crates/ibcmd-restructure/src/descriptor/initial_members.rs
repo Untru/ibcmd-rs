@@ -125,6 +125,17 @@ impl Layout {
         Ok(())
     }
 
+    /// Validate the full collection envelopes for an owner with no children.
+    pub fn validate_empty_initial_members(&self, row: &Brace) -> Result<()> {
+        ensure!(
+            self.initial_collections(row)?
+                .iter()
+                .all(|(_, _, items)| items.is_empty()),
+            "initial empty owner has declared members"
+        );
+        Ok(())
+    }
+
     /// The shared EnumValues declaration owns the exact envelope emitted by
     /// the reference writer. The semantic decoder separately checks palette
     /// membership; no owned form, template or command is admitted here.
