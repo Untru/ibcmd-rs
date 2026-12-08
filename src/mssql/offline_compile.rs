@@ -227,8 +227,11 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
     for object in &metadata_objects {
-        let descriptor =
-            patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
+        let descriptor = patch_child_headers(
+            child_xmls.get(&object.object_id),
+            &object.metadata_blob,
+            !extension,
+        )?;
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
             rows.push((body.body_id.clone(), body.blob.clone()));
@@ -515,6 +518,7 @@ fn transplant_appended_children(
 fn patch_child_headers(
     xml: Option<&crate::metadata_model::xml::MetadataXml>,
     packed: &[u8],
+    main_configuration: bool,
 ) -> Result<Vec<u8>> {
     use crate::metadata_model::{
         brace::{self, Brace},
@@ -572,6 +576,27 @@ fn patch_child_headers(
         }
         let mut row = brace::parse_row(&crate::module_blob::inflate_raw(packed)?)?;
         patch(&mut row, &headers);
+        if main_configuration
+            && object.name == ibcmd_restructure::service_cache::ENUM_KIND
+            && !is_adopted(object)
+            && children.children.len() > 1
+            && children
+                .children
+                .iter()
+                .all(|child| child.name == "EnumValue")
+        {
+            let wanted = children
+                .children
+                .iter()
+                .map(|child| {
+                    uuid::Uuid::parse_str(child.attr("uuid").context("EnumValue has no UUID")?)
+                        .context("invalid EnumValue UUID")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ibcmd_restructure::descriptor::layout(ibcmd_restructure::service_cache::ENUM_KIND)
+                .context("missing enumeration descriptor layout")?
+                .permute_existing_enumeration_values(&mut row, &wanted)?;
+        }
         return crate::module_blob::deflate_raw(&brace::serialize_row(&row));
     }
     Ok(packed.to_vec())
@@ -589,7 +614,7 @@ mod child_header_tests {
         ).as_bytes()).unwrap();
         let row = format!("{{1,{{3,{{1,0,{id}}},\"Field\",{{0}},\"old\",7,8,9,10}}}}");
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
         let result = crate::metadata_model::brace::parse_row(
             &crate::module_blob::inflate_raw(&result).unwrap(),
         )
@@ -611,7 +636,7 @@ mod child_header_tests {
             "{{1,{{3,{{1,0,{id}}},\"StoredName\",{{1,\"ru\",\"Stored synonym\"}},\"old\",7,8,9,10}}}}"
         );
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
         assert_eq!(
             crate::metadata_model::brace::parse_row(
                 &crate::module_blob::inflate_raw(&result).unwrap()
@@ -634,7 +659,7 @@ mod child_header_tests {
             "{{1,{{3,{{1,0,{id}}},\"StoredName\",{{1,\"ru\",\"Stored synonym\"}},\"old\",7,8,9,10}}}}"
         );
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
         let expected = format!("{{1,{{3,{{1,0,{id}}},\"StoredName\",{{0}},\"\",7,8,9,10}}}}");
         assert_eq!(
             crate::metadata_model::brace::parse_row(

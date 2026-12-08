@@ -42,6 +42,7 @@ pub struct PublicationPlan {
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
     structural: Option<crate::restructure::plan::Plan>,
+    enum_order: Option<bootstrap::EnumOrderTransition>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
     context: Option<String>,
@@ -63,6 +64,9 @@ impl PublicationPlan {
     }
     pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
         self.structural.as_ref()
+    }
+    pub(crate) fn enum_order(&self) -> Option<&bootstrap::EnumOrderTransition> {
+        self.enum_order.as_ref()
     }
     /// Exact record group for a created relation; absence means it starts empty.
     pub fn initial_rows_for(&self, table: &str) -> Option<&InitialTableRows> {
@@ -191,6 +195,7 @@ pub fn plan_first(
         created_tables: bootstrap.created_tables,
         initial_rows: bootstrap.initial_rows,
         structural: None,
+        enum_order: None,
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
         context: None,
