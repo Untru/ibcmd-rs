@@ -311,6 +311,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/first-scheduled-jobs.md).
 - [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
   Verify stage restoration, exact seed ownership and refusal after text or binary drift.
+- [ ] 7bg (#817). Publish the isolated retained ExternalDataSource Table Field
+  append on PostgreSQL 8.3.27.2214 and 8.5.1.1529. Verify the retained stage,
+  descriptor and exact cached owner bytes on a disposable stage witness.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

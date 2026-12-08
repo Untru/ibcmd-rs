@@ -172,7 +172,7 @@ pub fn read_change_context_with_build(
         )?;
         structural::require_relation_inventory(session, &schema)?;
         source.require_current(session)?;
-        Ok(context.with_file_eds_field(eds))
+        Ok(context.with_eds_field(eds))
     } else if let Some(report) = crate::portable::ReportSchemaPublication::plan(
         &source.configuration,
         profile,
@@ -207,7 +207,7 @@ pub fn preflight_retained_eds_stage(
     let context =
         read_change_context_with_build(session, &prospective, build.profile(), Some(build))?;
     ensure!(
-        context.has_file_eds_field(),
+        context.has_eds_field(),
         "selected EDS descriptor did not produce a supported File publication"
     );
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
