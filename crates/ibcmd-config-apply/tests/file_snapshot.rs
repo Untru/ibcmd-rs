@@ -967,3 +967,133 @@ fn duplicate_schema_ids_pending_state_and_multiple_published_rows_are_refused() 
         assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
     }
 }
+
+#[test]
+fn existing_file_role_rights_replaces_only_the_retained_body() {
+    use ibcmd_config_apply::restructure::names::deflate;
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+    let scratch = fixture("tiny");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+    let configuration = fs::read_to_string(fixture_root.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<Role>ProbeRetainedRole</Role></ChildObjects>",
+        );
+    let language = fs::read(fixture_root.join("Languages/Русский.xml")).unwrap();
+    let role_id = "75251aa6-6d77-4f28-b653-2a562f52f136";
+    let rights_name = format!("{role_id}.0");
+    let rights = |new_objects| {
+        deflate(format!("\u{feff}{{10,{{0}},{{0}},{new_objects},1,0,4294967295}}").as_bytes())
+            .unwrap()
+    };
+    let role = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21">
+  <Role uuid="{role_id}">
+    <Properties><Name>ProbeRetainedRole</Name><Synonym/><Comment/></Properties>
+  </Role>
+</MetaDataObject>"#
+    );
+    let anchor = PathBuf::from("retained-role-fixture");
+    let descriptors = [
+        (
+            anchor.join("Configuration.xml"),
+            Arc::new(configuration.as_bytes().to_vec()),
+        ),
+        (anchor.join("Languages/Русский.xml"), Arc::new(language)),
+        (
+            anchor.join("Roles/ProbeRetainedRole.xml"),
+            Arc::new(role.into_bytes()),
+        ),
+    ];
+    let context = DescriptorContext::with_files(&anchor, "2.21", &descriptors).unwrap();
+    let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+    let mut bodies = BTreeMap::from([
+        ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
+        (
+            "version".to_owned(),
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+        ),
+        (rights_name.clone(), rights(4294967295u32)),
+    ]);
+    for entry in context.index.objects.values() {
+        let (_, xml) = descriptors
+            .iter()
+            .find(|(path, _)| *path == entry.path)
+            .unwrap();
+        let descriptor = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        bodies.insert(entry.uuid.clone(), deflate(&descriptor).unwrap());
+    }
+    let members = bodies.keys().cloned().collect::<Vec<_>>();
+    bodies.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&members, || {
+            uuid::Uuid::new_v4().to_string()
+        }))
+        .unwrap(),
+    );
+    let time = Timestamp::new(2026, 12, 5, 3, 4, 5).unwrap();
+    let row = |file_name: String, binary: Vec<u8>| ConfigRow {
+        file_name,
+        part_no: 0,
+        creation: time,
+        modified: time,
+        attributes: 0,
+        data_size: binary.len() as u64,
+        binary,
+    };
+    let active = bodies
+        .into_iter()
+        .map(|(name, bytes)| row(name, bytes))
+        .collect::<Vec<_>>();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIG", &active)
+        .unwrap();
+
+    let versions = active
+        .iter()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let next = ibcmd_module_blob::patch_versions_blob_bytes(
+        &versions.binary,
+        std::slice::from_ref(&rights_name),
+        false,
+    )
+    .unwrap()
+    .blob;
+    let expected_rights = rights(1);
+    let stage = [
+        row(rights_name.clone(), expected_rights.clone()),
+        row("versions".into(), next),
+    ];
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let observed = db.config_rows("CONFIG").unwrap();
+    assert_eq!(
+        observed
+            .iter()
+            .find(|record| record.file_name == rights_name)
+            .unwrap()
+            .binary,
+        expected_rights,
+    );
+    for record in active {
+        if record.file_name != rights_name && record.file_name != "versions" {
+            assert!(
+                observed.contains(&record),
+                "unrelated configuration row changed"
+            );
+        }
+    }
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+}
