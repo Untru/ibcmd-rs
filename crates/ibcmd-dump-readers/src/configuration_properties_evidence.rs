@@ -62,6 +62,8 @@ pub fn evidenced_default_reference_fields_from(from: usize) -> &'static [&'stati
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigurationPropertiesEvidencedFields {
+    pub data_lock_control_mode_xml: &'static str,
+    pub object_autonumeration_mode_xml: &'static str,
     pub include_help_in_contents_xml: &'static str,
     pub use_managed_form_in_ordinary_application_xml: &'static str,
     pub use_ordinary_form_in_managed_application_xml: &'static str,
@@ -153,6 +155,27 @@ fn typed_field(
     })
 }
 
+fn typed_mode_field(
+    fields: &[&str],
+    index: usize,
+    name: &'static str,
+    map: impl Fn(u8) -> Option<&'static str>,
+) -> Result<&'static str, ConfigurationPropertiesEvidenceError> {
+    let field = field_at(fields, index, name)?;
+    let bytes = field.as_bytes();
+    if bytes.len() != 1 {
+        return Err(if field_class(field) == FieldClass::Scalar {
+            ConfigurationPropertiesEvidenceError::UnprovenFieldMismatch { field: index }
+        } else {
+            ConfigurationPropertiesEvidenceError::UnexpectedFieldShape { field: name }
+        });
+    }
+    map(bytes[0]).ok_or(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+        field: name,
+        byte: bytes[0],
+    })
+}
+
 /// Parses the six typed fields and fail-closed-verifies every field of the
 /// Configuration `<Properties>` tuple this module still cannot decode against
 /// the evidenced all-default reference. `fields` is that tuple already split
@@ -178,6 +201,18 @@ pub fn parse_configuration_properties_evidenced_default_block_on(
         });
     }
 
+    let data_lock_control_mode_xml = typed_mode_field(
+        fields,
+        policy.data_lock_control_mode_tuple_field(),
+        "DataLockControlMode",
+        |digit| policy.data_lock_control_mode_xml(digit),
+    )?;
+    let object_autonumeration_mode_xml = typed_mode_field(
+        fields,
+        policy.object_autonumeration_mode_tuple_field(),
+        "ObjectAutonumerationMode",
+        |digit| policy.object_autonumeration_mode_xml(digit),
+    )?;
     let include_help_in_contents_xml = typed_field(
         fields,
         policy.include_help_in_contents_tuple_field(),
@@ -249,6 +284,8 @@ pub fn parse_configuration_properties_evidenced_default_block_on(
     }
 
     Ok(ConfigurationPropertiesEvidencedFields {
+        data_lock_control_mode_xml,
+        object_autonumeration_mode_xml,
         include_help_in_contents_xml,
         use_managed_form_in_ordinary_application_xml,
         use_ordinary_form_in_managed_application_xml,
@@ -393,8 +430,8 @@ mod tests {
         // enum bytes, DefaultSearchForm, DefaultRoles, CompatibilityMode, the
         // mobile functionalities and AllowedIncomingShareRequestTypes.
         let decoded = [
-            1usize, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16, 22, 23, 24, 25, 26, 28, 29, 30, 31,
-            32, 33, 36, 37, 38, 39, 41, 43, 53, 59,
+            1usize, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16, 17, 19, 22, 23, 24, 25, 26, 27, 28,
+            29, 30, 31, 32, 33, 36, 37, 38, 39, 41, 43, 53, 59,
         ];
         let mut seen = vec![0usize; 61];
         for index in decoded
@@ -453,6 +490,8 @@ mod tests {
     fn all_default_base_corpus_decodes_to_the_platform_default_values() {
         let text = load(T1_BASE_B64);
         let fields = parse(&text).unwrap();
+        assert_eq!(fields.data_lock_control_mode_xml, "Managed");
+        assert_eq!(fields.object_autonumeration_mode_xml, "NotAutoFree");
         assert_eq!(fields.include_help_in_contents_xml, "false");
         assert_eq!(fields.use_managed_form_in_ordinary_application_xml, "false");
         assert_eq!(fields.use_ordinary_form_in_managed_application_xml, "false");
@@ -563,6 +602,61 @@ mod tests {
                 field: "ModalityUseMode",
                 byte: b'7',
             })
+        );
+    }
+
+    #[test]
+    fn mutating_data_lock_and_object_autonumeration_fields_decodes_and_fails_closed() {
+        let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
+        let base = load(T1_BASE_B64);
+        let ranges = properties_tuple_field_ranges(&base);
+        let (lock_start, lock_end) = ranges[policy.data_lock_control_mode_tuple_field()];
+        let (auto_start, auto_end) = ranges[policy.object_autonumeration_mode_tuple_field()];
+        assert_eq!(lock_end - lock_start, 1);
+        assert_eq!(auto_end - auto_start, 1);
+
+        for (digit, expected) in [(b'0', "Automatic"), (b'2', "AutomaticAndManaged")] {
+            let mut text = base.clone();
+            text[lock_start] = digit;
+            let fields = parse(&text).unwrap();
+            assert_eq!(fields.data_lock_control_mode_xml, expected);
+            assert_eq!(fields.object_autonumeration_mode_xml, "NotAutoFree");
+        }
+        let mut bad_lock = base.clone();
+        bad_lock[lock_start] = b'3';
+        assert_eq!(
+            parse(&bad_lock),
+            Err(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+                field: "DataLockControlMode",
+                byte: b'3',
+            })
+        );
+
+        let mut auto_free = base.clone();
+        auto_free[auto_start] = b'0';
+        let fields = parse(&auto_free).unwrap();
+        assert_eq!(fields.data_lock_control_mode_xml, "Managed");
+        assert_eq!(fields.object_autonumeration_mode_xml, "AutoFree");
+
+        let mut bad_auto = base.clone();
+        bad_auto[auto_start] = b'2';
+        assert_eq!(
+            parse(&bad_auto),
+            Err(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+                field: "ObjectAutonumerationMode",
+                byte: b'2',
+            })
+        );
+
+        let mut wide_lock = base;
+        wide_lock.splice(lock_start..lock_end, *b"10");
+        assert_eq!(
+            parse(&wide_lock),
+            Err(
+                ConfigurationPropertiesEvidenceError::UnprovenFieldMismatch {
+                    field: policy.data_lock_control_mode_tuple_field(),
+                }
+            )
         );
     }
 

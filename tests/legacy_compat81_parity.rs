@@ -160,6 +160,17 @@ fn legacy_compat81_file_infobase_mixed_case_config_table_parity() {
         fs::read(&native_mxl).unwrap(),
         "CovLegacyMxl/Ext/Template.xml must match native 8.3.27 byte-for-byte"
     );
+    let exported_cfg = out_xml.join("Configuration.xml");
+    assert!(
+        exported_cfg.is_file(),
+        "expected exported Configuration.xml from mixed-case 1CD, stderr:\n{stderr}"
+    );
+    let native_cfg = file_ib_fixtures_root().join("compat81-mixed-case-xml/Configuration.xml");
+    assert_eq!(
+        fs::read(&exported_cfg).unwrap(),
+        fs::read(&native_cfg).unwrap(),
+        "Configuration.xml with Automatic/AutoFree/Content must match native 8.3.27 byte-for-byte"
+    );
 }
 
 #[test]
@@ -297,18 +308,17 @@ fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
         .unwrap();
     assert!(!imp2.status.success());
     let err2 = String::from_utf8_lossy(&imp2.stderr);
-    // #931 fixed: Absolute <font> without `scale` now compiles cleanly.
+    // #931 + #932 (8.3.27/8.5.1): Absolute <font> without `scale`, Configuration <Content>,
+    // DataLockControlMode=Automatic, and ObjectAutonumerationMode=AutoFree now compile cleanly.
     assert!(
-        !err2.contains("an Absolute <font> leaves a member unspelled"),
-        "Absolute <font> without scale regression: {err2}"
-    );
-    // #932 remaining gap: Configuration <Content> is still refused.
-    assert!(
-        err2.contains("Configuration <Content>"),
-        "expected Configuration <Content> error, got: {err2}"
+        !err2.contains("an Absolute <font> leaves a member unspelled")
+            && !err2.contains("Configuration <Content>")
+            && !err2.contains("Configuration <DataLockControlMode>")
+            && !err2.contains("Configuration <ObjectAutonumerationMode>"),
+        "8.3.27 Configuration/MXL regression: {err2}"
     );
 
-    // 3. XML -> EDT convert blocks on `Configuration/Properties/Content/Item`.
+    // 3. XML -> EDT convert no longer blocks on `Configuration/Properties/Content/Item`.
     let edt_out = scratch.join("edt-out");
     let conv = ibcmd_rs()
         .args([
@@ -326,16 +336,272 @@ fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
         ])
         .output()
         .unwrap();
-    assert!(!conv.status.success());
     let conv_out = format!(
         "{}\n{}",
         String::from_utf8_lossy(&conv.stdout),
         String::from_utf8_lossy(&conv.stderr)
     );
     assert!(
-        conv_out.contains("Configuration/Properties/Content/Item"),
-        "expected Configuration/Properties/Content/Item refusal, got: {conv_out}"
+        !conv_out.contains("Configuration/Properties/Content/Item"),
+        "Configuration/Properties/Content/Item regression: {conv_out}"
     );
+}
+
+#[test]
+fn configuration_content_lock_mode_and_autonumeration_round_trip_8327_and_851() {
+    let scratch = common::temp_dir("cfg-content-lock-autonum-8327-851");
+    fs::create_dir_all(&*scratch).unwrap();
+    let tiny_src = file_ib_fixtures_root().join("tiny-source");
+    let content_block = "<Content>\r\n\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">CommonModule.ФайловаяБазаПроверка</xr:Item>\r\n\t\t\t</Content>";
+
+    for (tag, platform, compat, xml_ver, edt_profile) in [
+        (
+            "8327",
+            "8.3.27.2214",
+            "Version8_3_27",
+            "2.20",
+            "edt-2025.2.3-xml-2.20",
+        ),
+        (
+            "851",
+            "8.5.1.1529",
+            "Version8_5_1",
+            "2.21",
+            "edt-2025.2.3-xml-2.21",
+        ),
+    ] {
+        let src_dir = scratch.join(format!("src-{tag}"));
+        copy_dir_all(&tiny_src, &src_dir);
+        let cfg_path = src_dir.join("Configuration.xml");
+        let mut cfg = fs::read_to_string(&cfg_path)
+            .unwrap()
+            .replace("version=\"2.21\"", &format!("version=\"{xml_ver}\""))
+            .replace(
+                "<CompatibilityMode>Version8_5_1</CompatibilityMode>",
+                &format!("<CompatibilityMode>{compat}</CompatibilityMode>"),
+            )
+            .replace(
+                "<ConfigurationExtensionCompatibilityMode>Version8_5_1</ConfigurationExtensionCompatibilityMode>",
+                &format!("<ConfigurationExtensionCompatibilityMode>{compat}</ConfigurationExtensionCompatibilityMode>"),
+            )
+            .replace(
+                "<DataLockControlMode>Managed</DataLockControlMode>",
+                "<DataLockControlMode>Automatic</DataLockControlMode>",
+            )
+            .replace(
+                "<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>",
+                "<ObjectAutonumerationMode>AutoFree</ObjectAutonumerationMode>",
+            )
+            .replace("<Content/>", content_block);
+        if xml_ver == "2.20" {
+            let v221_only = [
+                "AuxiliaryReportForm",
+                "AuxiliaryReportVariantForm",
+                "AuxiliaryReportSettingsForm",
+                "AuxiliaryDynamicListSettingsForm",
+                "AuxiliaryDataHistoryChangeHistoryForm",
+                "AuxiliaryDataHistoryVersionDataForm",
+                "AuxiliaryDataHistoryVersionDifferencesForm",
+                "AuxiliaryCollaborationSystemUsersChoiceForm",
+                "MainClientApplicationWindowInterfaceVariant",
+                "ClientApplicationTheme",
+                "ClientApplicationWindowsOpenVariant",
+                "Caption",
+                "ShortCaption",
+                "Version85InterfaceMigrationMode",
+            ];
+            cfg = cfg
+                .replace(
+                    " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                    "",
+                )
+                .split_inclusive('\n')
+                .filter(|line| {
+                    !v221_only
+                        .iter()
+                        .any(|tag_name| line.contains(&format!("<{tag_name}")))
+                })
+                .collect();
+            for rel in [
+                "CommonModules/ФайловаяБазаПроверка.xml",
+                "Languages/English.xml",
+            ] {
+                let p = src_dir.join(rel);
+                let text = fs::read_to_string(&p)
+                    .unwrap()
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+                    .replace("version=\"2.21\"", "version=\"2.20\"");
+                fs::write(&p, text).unwrap();
+            }
+        }
+        fs::write(&cfg_path, &cfg).unwrap();
+
+        // 1. XML -> CF -> XML round-trip (Automatic + AutoFree + non-empty Content).
+        let cf_path = scratch.join(format!("{tag}.cf"));
+        let imp = ibcmd_rs()
+            .args([
+                "infobase",
+                "config",
+                "import",
+                &format!("--out={}", cf_path.display()),
+                &format!("--platform={platform}"),
+            ])
+            .arg(&src_dir)
+            .output()
+            .unwrap();
+        assert!(
+            imp.status.success(),
+            "[{tag}] XML->CF failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&imp.stdout),
+            String::from_utf8_lossy(&imp.stderr)
+        );
+        let cf_exp_dir = scratch.join(format!("cf-exp-{tag}"));
+        let exp = ibcmd_rs()
+            .args(["cf", "export", &format!("--platform={platform}")])
+            .arg(&cf_path)
+            .arg(&cf_exp_dir)
+            .output()
+            .unwrap();
+        assert!(
+            exp.status.success(),
+            "[{tag}] CF->XML failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&exp.stdout),
+            String::from_utf8_lossy(&exp.stderr)
+        );
+        let exported_cfg = fs::read_to_string(cf_exp_dir.join("Configuration.xml")).unwrap();
+        assert!(
+            exported_cfg.contains("<DataLockControlMode>Automatic</DataLockControlMode>"),
+            "[{tag}] missing Automatic in CF->XML"
+        );
+        assert!(
+            exported_cfg.contains("<ObjectAutonumerationMode>AutoFree</ObjectAutonumerationMode>"),
+            "[{tag}] missing AutoFree in CF->XML"
+        );
+        assert!(
+            exported_cfg.contains(
+                "<xr:Item xsi:type=\"xr:MDObjectRef\">CommonModule.ФайловаяБазаПроверка</xr:Item>"
+            ),
+            "[{tag}] missing Content item in CF->XML"
+        );
+
+        // 2. XML -> CF -> XML with AutomaticAndManaged.
+        let src_both = scratch.join(format!("src-{tag}-both"));
+        copy_dir_all(&src_dir, &src_both);
+        let cfg_both = fs::read_to_string(src_both.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "<DataLockControlMode>Automatic</DataLockControlMode>",
+                "<DataLockControlMode>AutomaticAndManaged</DataLockControlMode>",
+            );
+        fs::write(src_both.join("Configuration.xml"), cfg_both).unwrap();
+        let cf_both = scratch.join(format!("{tag}-both.cf"));
+        let imp_both = ibcmd_rs()
+            .args([
+                "infobase",
+                "config",
+                "import",
+                &format!("--out={}", cf_both.display()),
+                &format!("--platform={platform}"),
+            ])
+            .arg(&src_both)
+            .output()
+            .unwrap();
+        assert!(
+            imp_both.status.success(),
+            "[{tag}] AutomaticAndManaged XML->CF failed: {}",
+            String::from_utf8_lossy(&imp_both.stderr)
+        );
+        let cf_both_exp = scratch.join(format!("cf-exp-{tag}-both"));
+        let exp_both = ibcmd_rs()
+            .args(["cf", "export", &format!("--platform={platform}")])
+            .arg(&cf_both)
+            .arg(&cf_both_exp)
+            .output()
+            .unwrap();
+        assert!(exp_both.status.success());
+        assert!(
+            fs::read_to_string(cf_both_exp.join("Configuration.xml"))
+                .unwrap()
+                .contains("<DataLockControlMode>AutomaticAndManaged</DataLockControlMode>"),
+            "[{tag}] missing AutomaticAndManaged in CF->XML"
+        );
+
+        // 3. XML -> EDT -> XML round-trip (Content + EDT implicit defaults Automatic/AutoFree).
+        let edt_dir = scratch.join(format!("edt-{tag}"));
+        let to_edt = ibcmd_rs()
+            .args([
+                "convert",
+                src_dir.to_str().unwrap(),
+                edt_dir.to_str().unwrap(),
+                "--source-format",
+                "xml",
+                "--target-format",
+                "edt",
+                "--source-profile",
+                &format!("xml-{xml_ver}"),
+                "--target-profile",
+                edt_profile,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            to_edt.status.success(),
+            "[{tag}] XML->EDT failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&to_edt.stdout),
+            String::from_utf8_lossy(&to_edt.stderr)
+        );
+        let mdo = fs::read_to_string(edt_dir.join("src/Configuration/Configuration.mdo")).unwrap();
+        assert!(
+            mdo.contains("<content>CommonModule.ФайловаяБазаПроверка</content>"),
+            "[{tag}] missing <content> in Configuration.mdo:\n{mdo}"
+        );
+        assert!(
+            !mdo.contains("<dataLockControlMode>") && !mdo.contains("<objectAutonumerationMode>"),
+            "[{tag}] EDT implicit defaults Automatic/AutoFree should be omitted:\n{mdo}"
+        );
+
+        let xml_back = scratch.join(format!("xml-back-{tag}"));
+        let to_xml = ibcmd_rs()
+            .args([
+                "convert",
+                edt_dir.to_str().unwrap(),
+                xml_back.to_str().unwrap(),
+                "--source-format",
+                "edt",
+                "--target-format",
+                "xml",
+                "--source-profile",
+                edt_profile,
+                "--target-profile",
+                &format!("xml-{xml_ver}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            to_xml.status.success(),
+            "[{tag}] EDT->XML failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&to_xml.stdout),
+            String::from_utf8_lossy(&to_xml.stderr)
+        );
+        let round_cfg = fs::read_to_string(xml_back.join("Configuration.xml")).unwrap();
+        assert!(
+            round_cfg.contains("<DataLockControlMode>Automatic</DataLockControlMode>"),
+            "[{tag}] EDT->XML did not restore Automatic"
+        );
+        assert!(
+            round_cfg.contains("<ObjectAutonumerationMode>AutoFree</ObjectAutonumerationMode>"),
+            "[{tag}] EDT->XML did not restore AutoFree"
+        );
+        assert!(
+            round_cfg.contains(
+                "<xr:Item xsi:type=\"xr:MDObjectRef\">CommonModule.ФайловаяБазаПроверка</xr:Item>"
+            ),
+            "[{tag}] EDT->XML did not restore Content item"
+        );
+    }
 }
 
 #[test]
@@ -382,7 +648,8 @@ fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
         String::from_utf8_lossy(&load.stderr)
     );
 
-    // Remaining #934 gap: config apply still refuses Subsystem in the first-apply scope.
+    // #934 fixed: Subsystem is admitted in first-apply scope; CovLegacyCompat81
+    // now advances past Subsystem to Catalog.CovLegacyCatalog's owned ordinary form.
     let apply = ibcmd_rs()
         .args([
             "infobase",
@@ -404,8 +671,12 @@ fn legacy_compat81_cf_load_and_apply_subsystem_gap() {
         String::from_utf8_lossy(&apply.stderr)
     );
     assert!(
-        apply_out.contains("Subsystem"),
-        "expected Subsystem refusal in config apply output, got:\n{apply_out}"
+        !apply_out.contains("Subsystem"),
+        "Subsystem should no longer be refused in config apply output, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains("nested metadata outside declared inline first-application scope"),
+        "expected Catalog owned-form scope refusal in config apply output, got:\n{apply_out}"
     );
 }
 

@@ -104,10 +104,14 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
     if atom(item(stored, 0)?)? != "0" {
         bail!("bad subsystem content {}", short(item(fields, 7)?));
     }
-    let count = number(item(stored, 1)?)? as usize;
+    let count = usize::try_from(number(item(stored, 1)?)?)
+        .map_err(|_| anyhow!("negative subsystem content count"))?;
+    let end = 2usize
+        .checked_add(count)
+        .ok_or_else(|| anyhow!("subsystem content count overflow"))?;
     let mut content = el("Content");
     for reference in stored
-        .get(2..2 + count)
+        .get(2..end)
         .ok_or_else(|| anyhow!("short subsystem content"))?
     {
         content.children.push(
@@ -131,10 +135,14 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
     if atom(item(nested, 0)?)? != SUBSYSTEM_CHILDREN {
         bail!("expected nested subsystems: {}", short(item(root, 3)?));
     }
-    let count = number(item(nested, 1)?)? as usize;
+    let count = usize::try_from(number(item(nested, 1)?)?)
+        .map_err(|_| anyhow!("negative nested subsystem count"))?;
+    let end = 2usize
+        .checked_add(count)
+        .ok_or_else(|| anyhow!("nested subsystem count overflow"))?;
     let mut children = el("ChildObjects");
     for stored in nested
-        .get(2..2 + count)
+        .get(2..end)
         .ok_or_else(|| anyhow!("short nested subsystems"))?
     {
         let uuid = atom(stored)?;
@@ -487,5 +495,42 @@ mod tests {
             Some("Any")
         );
         assert!(properties.child("ExtendedPresentation").is_none());
+    }
+
+    #[test]
+    fn subsystem_rejects_negative_content_and_nested_counts() {
+        let export = ExportContext {
+            names: NameIndex::default(),
+            version: "2.20".to_string(),
+            compat: Compat(8, 3, 27),
+        };
+        let header = "{3,{1,0,5f0bd9b1-0000-4000-8000-000000000050},\"S\",{0},\"\",0,0,00000000-0000-0000-0000-000000000000,0}";
+        let empty_pic = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
+
+        let neg_content = crate::metadata_model::brace::parse_row(
+            format!(
+                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,-1}},0}},1,{{{SUBSYSTEM_CHILDREN},0}}}}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let err = decode("Subsystem", &neg_content, &export).unwrap_err();
+        assert!(
+            err.to_string().contains("negative subsystem content count"),
+            "{err:#}"
+        );
+
+        let neg_nested = crate::metadata_model::brace::parse_row(
+            format!(
+                "{{1,{{22,{header},1,{{0,0}},1,{empty_pic},{{0}},{{0,0}},0}},1,{{{SUBSYSTEM_CHILDREN},-1}}}}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let err = decode("Subsystem", &neg_nested, &export).unwrap_err();
+        assert!(
+            err.to_string().contains("negative nested subsystem count"),
+            "{err:#}"
+        );
     }
 }

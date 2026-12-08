@@ -38,14 +38,14 @@ use super::{
     parse_help_blob_pages, parse_http_service_url_templates_from_text,
     parse_information_register_child_payload, parse_information_register_child_value_types,
     parse_information_register_non_zero_uuid, parse_information_register_owner_fields,
-    parse_information_register_owner_header, parse_metadata_child_value_types_with_builtin,
-    parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
-    parse_uuid_field, preceding_metadata_header_for_code,
-    preceding_metadata_header_for_code_with_bounds, push_localized_property,
-    push_metadata_header_child_object_xml, push_optional_text_element, register_brace_jumps,
-    register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
-    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
-    uuid_like_values_in_text_order,
+    parse_information_register_owner_header, parse_information_register_uuid,
+    parse_metadata_child_value_types_with_builtin, parse_metadata_header_from_text,
+    parse_metadata_object_code, parse_non_zero_uuid, parse_uuid_field,
+    preceding_metadata_header_for_code, preceding_metadata_header_for_code_with_bounds,
+    push_localized_property, push_metadata_header_child_object_xml, push_optional_text_element,
+    register_brace_jumps, register_child_object_tag, sanitize_source_path_segment,
+    scan_1c_braced_value, split_1c_braced_fields, split_information_register_braced_fields,
+    uuid_like_values, uuid_like_values_in_text_order,
 };
 use ibcmd_schema::configuration_mobile::FUNCTIONALITIES as CONFIGURATION_MOBILE_APPLICATION_FUNCTIONALITIES;
 use ibcmd_schema::configuration_v85_projection as configuration_v85_defaults;
@@ -2162,7 +2162,7 @@ pub(super) fn chart_of_accounts_declared_flag_uuids(
 pub(super) fn chart_of_accounts_ext_dimension_types_reference(
     text: &str,
     object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 10 || root.first()?.trim() != "1" || root.get(2)?.trim() != "7" {
         return None;
@@ -2171,7 +2171,13 @@ pub(super) fn chart_of_accounts_ext_dimension_types_reference(
     if fields.len() != 57 || fields.first()?.trim() != "32" {
         return None;
     }
-    parse_chart_direct_object_reference(fields.get(19)?, "ChartOfCharacteristicTypes", object_refs)
+    let raw = fields.get(19)?;
+    if parse_information_register_uuid(raw)
+        .is_some_and(|uuid| information_register_uuid_is_zero(&uuid))
+    {
+        return Some(None);
+    }
+    parse_chart_direct_object_reference(raw, "ChartOfCharacteristicTypes", object_refs).map(Some)
 }
 
 pub(super) const RECALCULATION_DIMENSION_LIST_MARKER: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
@@ -3740,6 +3746,7 @@ pub(super) fn extract_configuration_source_xml(
         // empty element over a record that declares members.
         properties.allowed_incoming_share_request_types =
             parse_configuration_allowed_incoming_share_request_types(text, uuid)?;
+        properties.content = parse_configuration_content_from_root(text, uuid, object_refs)?;
         // A complete Properties projection distinguishes an empty list from
         // an undecodable one; the legacy partial route above stays unchanged.
         properties.use_purposes = parse_configuration_use_purposes(text, uuid)?;
@@ -4000,6 +4007,7 @@ pub(super) fn parse_configuration_properties_from_text(
             object_refs,
             "SettingsStorage.",
         ),
+        content: Vec::new(),
         default_report_form: None,
         default_report_variant_form: None,
         default_report_settings_form: None,
@@ -4046,13 +4054,14 @@ pub(super) fn parse_configuration_default_roles(
         .collect()
 }
 
-pub(super) fn parse_configuration_default_roles_from_root(
+fn parse_configuration_design_time_refs_from_root(
     text: &str,
     uuid: &str,
+    tuple_field: usize,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
     let fields = configuration_root_property_fields(text, uuid)?;
-    let raw_fields = split_1c_braced_fields(fields.get(39)?.trim(), 0)?;
+    let raw_fields = split_1c_braced_fields(fields.get(tuple_field)?.trim(), 0)?;
     if raw_fields.first()?.trim() != "0" {
         return None;
     }
@@ -4063,34 +4072,59 @@ pub(super) fn parse_configuration_default_roles_from_root(
 
     let mut seen_uuids = BTreeSet::new();
     let mut seen_references = BTreeSet::new();
-    let mut roles = Vec::with_capacity(count);
-    for raw_role in raw_fields.iter().skip(2) {
-        let role_fields = split_1c_braced_fields(raw_role.trim(), 0)?;
-        if role_fields.len() != 3
-            || parse_1c_quoted_string(role_fields.first()?.trim()).as_deref() != Some("#")
-            || role_fields.get(1)?.trim() != METADATA_OBJECT_REF_TYPE_UUID
+    let mut references = Vec::with_capacity(count);
+    for raw_ref in raw_fields.iter().skip(2) {
+        let ref_fields = split_1c_braced_fields(raw_ref.trim(), 0)?;
+        if ref_fields.len() != 3
+            || parse_1c_quoted_string(ref_fields.first()?.trim()).as_deref() != Some("#")
+            || ref_fields.get(1)?.trim() != METADATA_OBJECT_REF_TYPE_UUID
         {
             return None;
         }
-        let target_fields = split_1c_braced_fields(role_fields.get(2)?.trim(), 0)?;
+        let target_fields = split_1c_braced_fields(ref_fields.get(2)?.trim(), 0)?;
         if target_fields.len() != 2 || target_fields.first()?.trim() != "1" {
             return None;
         }
-        let role_uuid = parse_non_zero_uuid(target_fields.get(1)?.trim())?;
-        if !seen_uuids.insert(role_uuid.clone()) {
+        let target_uuid = parse_non_zero_uuid(target_fields.get(1)?.trim())?;
+        if !seen_uuids.insert(target_uuid.clone()) {
             return None;
         }
-        let reference = object_refs.get(&role_uuid)?;
+        let reference = object_refs.get(&target_uuid)?;
+        if reference.is_empty() || !seen_references.insert(reference.clone()) {
+            return None;
+        }
+        references.push(reference.clone());
+    }
+    Some(references)
+}
+
+pub(super) fn parse_configuration_default_roles_from_root(
+    text: &str,
+    uuid: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let references = parse_configuration_design_time_refs_from_root(text, uuid, 39, object_refs)?;
+    for reference in &references {
         let (kind, name) = reference.split_once('.')?;
         if kind != "Role" || name.is_empty() || name.contains('.') {
             return None;
         }
-        if !seen_references.insert(reference.clone()) {
-            return None;
-        }
-        roles.push(reference.clone());
     }
-    Some(roles)
+    Some(references)
+}
+
+pub(super) fn parse_configuration_content_from_root(
+    text: &str,
+    uuid: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
+    parse_configuration_design_time_refs_from_root(
+        text,
+        uuid,
+        policy.content_tuple_field(),
+        object_refs,
+    )
 }
 
 pub(super) fn parse_configuration_localized_properties_from_root(

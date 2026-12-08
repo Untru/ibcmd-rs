@@ -1153,6 +1153,52 @@ mod tests {
     }
 
     #[test]
+    fn child_items_title_location_slot_survives_all_optional_root_panel_masks() {
+        for mask in 0..8 {
+            for code in ["0", "1", "2", "3"] {
+                let mut fields = vec!["59".to_owned()];
+                fields.extend(vec!["0".to_owned(); 12]);
+                fields.extend(["{59,0}".to_owned(), "1".to_owned()]);
+                for slot in 0..12 {
+                    if let Some(role) = [2, 3, 9].iter().position(|candidate| *candidate == slot) {
+                        if mask & (1 << role) != 0 {
+                            fields.push("1".to_owned());
+                            fields.push(generated_panel(-2 - role as i32));
+                        } else {
+                            fields.push("0".to_owned());
+                        }
+                    } else if slot
+                        == ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::tail_slot()
+                    {
+                        fields.push(code.to_owned());
+                    } else {
+                        fields.push("0".to_owned());
+                    }
+                }
+                let body = ParsedFormBodyBlob {
+                    revision: crate::FormBodyRevision::V4,
+                    layout: format!("{{{}}}", fields.join(",")),
+                    module_text: String::new(),
+                    trailing: Vec::new(),
+                    trailing_fields: 0,
+                };
+                let (_, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+                assert_eq!(
+                    facts.root_tail.len(),
+                    FormRootV85TrailerSchema::LOGICAL_MEMBERS,
+                    "mask={mask} code={code}"
+                );
+                assert_eq!(
+                    facts.root_tail
+                        [ibcmd_form_schema::FormRootChildItemsTitleLocationSchema::tail_slot()],
+                    Node::Leaf(code.to_owned()),
+                    "mask={mask} code={code}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn invalid_optional_panel_flag_refuses_the_declared_85_profile() {
         let mut body = optional_panel_body(0);
         let Node::List(mut fields) = parse_node(&body.layout).unwrap() else {
