@@ -115,111 +115,6 @@ pub fn parse_common_command_picture_value(
     }
     if picture_kind == 1 {
         let ref_fields = split_1c_braced_fields(fields.get(2)?, 0)?;
-        if ref_fields.first()?.trim() == "-1" {
-            return Some((
-                Some("StdPicture.InputFieldSelect".to_string()),
-                load_transparent,
-            ));
-        }
-        if ref_fields.first()?.trim() == "-2" {
-            return Some((
-                Some("StdPicture.InputFieldClear".to_string()),
-                load_transparent,
-            ));
-        }
-        if ref_fields.first()?.trim() == "-3" {
-            return Some((Some("StdPicture.MoveUp".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-4" {
-            return Some((Some("StdPicture.MoveDown".to_string()), load_transparent));
-        }
-        // `-5` was the one negative code this table lacked while its sibling
-        // table for help-topic picture tokens already carried it, so the two
-        // disagreed about the same platform identity. The native tree writes
-        // `StdPicture.InputFieldCalendar` for all 12 of its occurrences.
-        if ref_fields.first()?.trim() == "-5" {
-            return Some((
-                Some("StdPicture.InputFieldCalendar".to_string()),
-                load_transparent,
-            ));
-        }
-        if ref_fields.first()?.trim() == "-9" {
-            return Some((Some("StdPicture.MoveRight".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-8" {
-            return Some((Some("StdPicture.MoveLeft".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-7" {
-            return Some((
-                Some("StdPicture.InputFieldOpen".to_string()),
-                load_transparent,
-            ));
-        }
-        if ref_fields.first()?.trim() == "-10" {
-            return Some((Some("StdPicture.CheckAll".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-11" {
-            return Some((Some("StdPicture.UncheckAll".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-13" {
-            return Some((Some("StdPicture.Print".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-14" {
-            return Some((
-                Some("StdPicture.InputFieldChooseType".to_string()),
-                load_transparent,
-            ));
-        }
-        // `-15` and `-16` continue the same ordinal run as the codes above and
-        // were the only two negative codes the reference tree observes that this
-        // table did not carry: over all 5 200 forms `-15` reads
-        // `StdPicture.ZoomOut` on all 8 of its occurrences and `-16`
-        // `StdPicture.ZoomIn` on all 7, with no counter-example and no other
-        // table in the crate mapping either code in a picture context.
-        if ref_fields.first()?.trim() == "-15" {
-            return Some((Some("StdPicture.ZoomOut".to_string()), load_transparent));
-        }
-        if ref_fields.first()?.trim() == "-16" {
-            return Some((Some("StdPicture.ZoomIn".to_string()), load_transparent));
-        }
-        // The corpus-wide source difference leaves one further published
-        // negative picture code: `-100` is paired with `StdPicture.Select`.
-        // It occurs once; no other negative descriptor or native picture name
-        // remains unmatched after the already enumerated codes are removed.
-        if ref_fields.first()?.trim() == "-100" {
-            return Some((Some("StdPicture.Select".to_string()), load_transparent));
-        }
-        // The last two codes the reference trees observe and this table did not
-        // carry.  Census over all 12 895 ERP УХ 3.2.12.6 form layouts and all
-        // 1 738 Документооборот КОРП 3.0.21.3 ones, pairing each layout's
-        // one-member negative reference descriptors against the
-        // `StdPicture.*` names the native body of the same form writes and
-        // subtracting the codes this table already spells: exactly two codes
-        // are left unspelled anywhere, `-6` in 3 records and `-200` in 6, and
-        // exactly two names are left unexplained, `StdPicture.
-        // InputFieldCalculator` and `StdPicture.Clear`, each alone with its
-        // code in every form that carries it and never seen beside the other.
-        // `-6` also has a second, independent authority inside this crate:
-        // `spreadsheet_standard_picture_ref` already writes it for
-        // `StdPicture.InputFieldCalculator` on the packing side.
-        //
-        // `-200` is off the ordinal run the codes above form, which is why it
-        // is spelled out rather than interpolated: nothing between `-17` and
-        // `-199` occurs in any reference tree, so the run says nothing about
-        // what those codes would mean.
-        if ref_fields.first()?.trim() == "-6" {
-            return Some((
-                Some("StdPicture.InputFieldCalculator".to_string()),
-                load_transparent,
-            ));
-        }
-        if ref_fields.first()?.trim() == "-200" {
-            return Some((Some("StdPicture.Clear".to_string()), load_transparent));
-        }
-        // The chain above spells the codes the reference trees named. The
-        // measured table carries the rest (`-12`, `-700`, `-1400`) and stays
-        // the one source the packing side writes from, so a code it knows is
-        // read from it rather than repeated here.
         if let Some(name) = ref_fields
             .first()
             .and_then(|field| field.trim().parse::<i64>().ok())
@@ -271,54 +166,9 @@ pub fn parse_common_command_picture_value(
     Some((None, load_transparent))
 }
 
-// From `src/mssql_dump/command_interface.rs`.
-pub fn command_interface_standard_command(kind: &str) -> Option<&'static str> {
-    match kind {
-        "DataProcessor" | "Report" | "CommonForm" => Some("Open"),
-        "AccountingRegister"
-        | "AccumulationRegister"
-        | "BusinessProcess"
-        | "Catalog"
-        | "ChartOfAccounts"
-        | "ChartOfCalculationTypes"
-        | "ChartOfCharacteristicTypes"
-        | "Document"
-        | "DocumentJournal"
-        | "Enum"
-        | "ExchangePlan"
-        | "InformationRegister"
-        | "Task" => Some("OpenList"),
-        _ => None,
-    }
-}
-
-// From `src/mssql_dump/command_interface.rs`.
-pub fn command_interface_standard_command_for_code(kind: &str, code: &str) -> Option<&'static str> {
-    match (code, kind) {
-        ("0" | "100", "Constant") => Some("Open"),
-        ("0" | "100", "CalculationRegister") => Some("OpenList"),
-        ("0" | "100", _) => command_interface_standard_command(kind),
-        // `ChartOfAccounts` names its "create" command from the same slot its
-        // siblings do; it was simply never listed. ERP УХ 3.2.12.6 spells
-        // exactly two, both `ChartOfAccounts.Хозрасчетный.StandardCommand.Create`
-        // (`Subsystems/РегламентированныйУчет/Subsystems/БухгалтерскийИНалоговыйУчет`
-        // and `Subsystems/РегламентированныйУчетПодсистемы/Subsystems/БухгалтерскийУчет`),
-        // and both were written as the raw `1:<uuid>` sentinel instead.
-        (
-            "1",
-            "BusinessProcess"
-            | "Catalog"
-            | "ChartOfAccounts"
-            | "Document"
-            | "ExchangePlan"
-            | "InformationRegister",
-        ) => Some("Create"),
-        ("1", "ChartOfCharacteristicTypes") => Some("CreateFolder"),
-        ("2", "Catalog") => Some("CreateFolder"),
-        ("2", "ChartOfCharacteristicTypes") => Some("Create"),
-        _ => None,
-    }
-}
+pub use ibcmd_format_schema::commands::{
+    command_interface_standard_command, command_interface_standard_command_for_code,
+};
 
 #[cfg(test)]
 mod shortcut_tests {
