@@ -41,6 +41,92 @@ pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
     }
 }
 
+/// Service-cache projection measured on the 2214 and 1529 compact EDS
+/// controls. These are class/type vocabulary and wire-format rules, not
+/// exceptions for individual source metadata names.
+pub mod initial_service {
+    pub const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+    pub const AUTO_ISOLATION: &str = "Auto";
+    pub const REFERENCE_PATTERN: &str = "#";
+    pub const BINARY_PATTERN: &str = "R";
+    pub const STRING: &str = "S";
+    pub const NUMBER: &str = "N";
+    pub const BOOLEAN: &str = "L";
+    pub const DATE: &str = "T";
+    pub const BINARY: &str = "B";
+    pub const STRING_TYPE: &str = "StringType";
+    pub const NUMERIC_TYPE: &str = "NumericType";
+    pub const BOOLEAN_TYPE: &str = "BooleanType";
+    pub const DATETIME_TYPE: &str = "DateTimeType";
+    pub const BINARY_TYPE: &str = "BinaryType";
+
+    pub fn russian_kind(kind: &str) -> &str {
+        match kind {
+            super::super::external_data_source::KIND => "ВнешнийИсточникДанных",
+            super::TABLE_KIND => "Таблица",
+            super::CUBE_KIND => "Куб",
+            super::DIMENSION_TABLE_KIND => "ТаблицаИзмерения",
+            other => other,
+        }
+    }
+
+    pub fn type_index(kind: &str, object: bool) -> Option<&'static [(&'static str, u32)]> {
+        Some(match kind {
+            super::TABLE_KIND if object => &[("Manager", 5), ("Object", 0), ("Ref", 1)],
+            super::TABLE_KIND => &[
+                ("Manager", 5),
+                ("Record", 4),
+                ("RecordSet", 2),
+                ("RecordKey", 3),
+                ("RecordManager", 7),
+            ],
+            super::CUBE_KIND => &[
+                ("Manager", 3),
+                ("Record", 2),
+                ("RecordSet", 0),
+                ("RecordKey", 1),
+                ("RecordManager", 4),
+                ("DimensionTables", 6),
+            ],
+            super::DIMENSION_TABLE_KIND => &[("Manager", 2), ("Ref", 1), ("Object", 0)],
+            _ => return None,
+        })
+    }
+
+    /// The builder's names are validated NCNames before entering these
+    /// exact native XDTO service serializers.
+    pub mod xdto {
+        pub const FIRST_OBJECT_TYPE: &str = "\t\t<objectType";
+        pub const END_PACKAGE: &str = "\t</package>";
+
+        pub fn uuid_property(name: &str) -> String {
+            format!(
+                "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/core\" name=\"{name}\" type=\"d4p1:UUID\"/>\r\n"
+            )
+        }
+
+        pub fn nillable_property(escaped_name: &str, optional: bool) -> String {
+            let lower = if optional { " lowerBound=\"0\"" } else { "" };
+            format!("\t\t\t<property name=\"{escaped_name}\"{lower} nillable=\"true\"/>\r\n")
+        }
+
+        pub fn block(name: &str, lines: Vec<String>) -> String {
+            if lines.is_empty() {
+                format!("\t\t<objectType name=\"{name}\"/>\r\n")
+            } else {
+                format!(
+                    "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+                    lines.concat()
+                )
+            }
+        }
+
+        pub fn record_set(name: &str, record: &str) -> String {
+            block(name, vec!["\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n".into(),format!("\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" name=\"Record\" type=\"d4p1:{record}\" lowerBound=\"0\" upperBound=\"999999999\"/>\r\n")])
+        }
+    }
+}
+
 /// Inline member wrappers around the shared attribute body.
 pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
 pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;

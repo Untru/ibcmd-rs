@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     brace::parse_row_strict,
-    configuration_service::inflate_complete_row,
+    configuration_service::{inflate_complete_row, inflate_complete_row_bounded},
     initial::InitialTableRows,
     names::{DbNames, deflate, parse_version},
     postgres::Renderer,
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::{catalog, physical};
 use crate::{
-    portable::{PublicationPlan, plan_first},
+    portable::{PublicationPlan, plan_first, plan_first_postgres_recovery},
     snapshot::{
         ConfigurationSnapshot, StoredTimestamp,
         repair::{Disposition, classify, logical_stored_row},
@@ -144,6 +144,158 @@ fn names(source: &ConfigurationSnapshot, name: &str) -> Result<Option<DbNames>> 
         .transpose()
 }
 
+fn external_registry_row(name: &str) -> bool {
+    name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)
+        || name
+            .get(..EDS_FILE_OWNER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EDS_FILE_OWNER_PREFIX))
+}
+
+fn final_external_registry_name(name: &str, generation: Uuid) -> Result<String> {
+    if name == EDS_FILE_OWNER_VECTOR {
+        return Ok(name.to_owned());
+    }
+    let (owner, staged) = name
+        .strip_prefix(EDS_FILE_OWNER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(PROSPECTIVE_SERVICE_SUFFIX))
+        .and_then(|rest| rest.split_once('_'))
+        .context("unrepresented PostgreSQL prospective external-source owner name")?;
+    let id = Uuid::parse_str(owner)?;
+    ensure!(
+        !id.is_nil() && id.to_string() == owner && generation.to_string() == staged,
+        "PostgreSQL prospective external-source owner differs from the held generation"
+    );
+    Ok(format!("{EDS_FILE_OWNER_PREFIX}{id}_{}", Uuid::nil()))
+}
+
+struct PendingFiles {
+    mobile: Uuid,
+    external: BTreeMap<String, Vec<u8>>,
+}
+
+impl PendingFiles {
+    fn project(projected: &mut ConfigurationSnapshot) -> Result<Self> {
+        let pending_name = format!("{MOBILE_VERSIONS}{PROSPECTIVE_SERVICE_SUFFIX}");
+        let mut mobile_parts = projected
+            .files
+            .iter()
+            .filter(|row| row.name == pending_name);
+        let mobile = mobile_parts
+            .next()
+            .context("missing single prospective mobile record")?;
+        let backend_clock = matches!(&mobile.creation, StoredTimestamp::PostgreSql(_));
+        ensure!(
+            mobile_parts.next().is_none()
+                && mobile.part == 0
+                && mobile.attributes == 0
+                && mobile.creation == mobile.modified
+                && backend_clock,
+            "unclassified prospective mobile header"
+        );
+        let previous_mobile = mobile_identity(&mobile.bytes)?;
+        let mut external = BTreeMap::new();
+        let suffix = PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase();
+        let generation = if projected
+            .files
+            .iter()
+            .any(|row| external_registry_row(&row.name))
+        {
+            Some(
+                projected
+                    .validate()?
+                    .staged
+                    .filter(|stage| !stage.generation.is_nil())
+                    .context("pending PostgreSQL external-source stage is absent or nil")?
+                    .generation,
+            )
+        } else {
+            None
+        };
+        for row in &projected.files {
+            crate::cancel::check()?;
+            if row.name == pending_name {
+                continue;
+            }
+            if external_registry_row(&row.name) {
+                ensure!(
+                    row.part == 0
+                        && row.attributes == 0
+                        && row.creation == mobile.creation
+                        && row.modified == mobile.modified,
+                    "unclassified PostgreSQL external-source Files header"
+                );
+                let generation =
+                    generation.context("missing PostgreSQL external-source generation")?;
+                let name = final_external_registry_name(&row.name, generation)?;
+                let bytes = logical_stored_row("Files", &projected.files, &row.name)?
+                    .context("missing PostgreSQL prospective external-source record")?;
+                ensure!(
+                    external.insert(name, bytes).is_none(),
+                    "duplicate PostgreSQL prospective external-source record"
+                );
+            } else {
+                ensure!(
+                    !row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
+                        && !row.name.to_ascii_lowercase().ends_with(&suffix),
+                    "{PROSPECTIVE_FILE_UNCLASSIFIED} {}",
+                    row.name
+                );
+            }
+        }
+        ensure!(
+            external.is_empty()
+                || (external.len() > 1 && external.contains_key(EDS_FILE_OWNER_VECTOR)),
+            "{PROSPECTIVE_FILE_UNCLASSIFIED} inventory"
+        );
+        projected
+            .files
+            .retain(|row| row.name != pending_name && !external_registry_row(&row.name));
+        Ok(Self {
+            mobile: previous_mobile,
+            external,
+        })
+    }
+
+    fn require_plan(&self, plan: &PublicationPlan) -> Result<()> {
+        let rows = &plan.output().files;
+        let mut planned = BTreeSet::new();
+        for row in rows.iter().filter(|row| external_registry_row(&row.name)) {
+            ensure!(
+                row.part == 0 && planned.insert(row.name.as_str()),
+                "planned PostgreSQL external-source registry is not a complete single-part inventory"
+            );
+        }
+        ensure!(
+            planned
+                .iter()
+                .copied()
+                .eq(self.external.keys().map(String::as_str)),
+            "prospective PostgreSQL external-source registry differs from the exact owner census"
+        );
+        for (name, retained) in &self.external {
+            let expected = logical_stored_row("Files", rows, name)?
+                .context("planned PostgreSQL external-source record is absent")?;
+            let matches = if name == EDS_FILE_OWNER_VECTOR {
+                &expected == retained
+            } else {
+                let expected = inflate_complete_row(&expected)?;
+                inflate_complete_row_bounded(retained, expected.len())? == expected
+            };
+            ensure!(
+                matches,
+                "prospective PostgreSQL external-source record differs from the held plan"
+            );
+        }
+        let final_mobile = logical_stored_row("Files", rows, MOBILE_VERSIONS)?
+            .context("planned mobile generation missing")?;
+        ensure!(
+            mobile_identity(&final_mobile)? != self.mobile,
+            "continuation reuses pending mobile generation"
+        );
+        Ok(())
+    }
+}
+
 /// A late native EDS preparation can reserve only virtual external relations
 /// in its current book. Hide that reservation from the logical starting
 /// book after proving it is a prefix of the prospective allocation. The
@@ -228,8 +380,8 @@ fn project_core_names(
 
 /// Exact preparation projection. Late prospective DBNames/SI must describe
 /// the same deterministic allocation and all planned per-object SI bytes.
-/// Owner vectors and unmeasured seed-bearing cohorts remain outside this
-/// write boundary.
+/// A prospective registry must also match every complete planned owner
+/// payload and the raw vector before the held write path can proceed.
 pub(super) fn project_plan(
     raw: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -301,53 +453,14 @@ pub(super) fn project_plan(
         "partial prospective PostgreSQL SI"
     );
     projected.params.retain(|row| !excluded.contains(&row.name));
-    let pending_name = format!("{MOBILE_VERSIONS}{PROSPECTIVE_SERVICE_SUFFIX}");
-    for row in &raw.files {
-        let lower = row.name.to_ascii_lowercase();
-        ensure!(
-            row.name == pending_name
-                || (!row.name.eq_ignore_ascii_case(MOBILE_VERSIONS)
-                    && !lower.ends_with(&prospective_suffix)
-                    && !lower.starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
-                    && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-            "{PROSPECTIVE_FILE_UNCLASSIFIED} {}",
-            row.name
-        );
-    }
-    let pending: Vec<_> = raw
-        .files
-        .iter()
-        .filter(|row| row.name == pending_name)
-        .collect();
-    let [mobile] = pending.as_slice() else {
-        anyhow::bail!("missing single prospective mobile record");
+    let files = PendingFiles::project(&mut projected)?;
+    let plan = if files.external.is_empty() {
+        plan_first(&projected, options, clock)?
+    } else {
+        plan_first_postgres_recovery(&projected, options, clock)?
     };
-    let backend_clock = matches!(&mobile.creation, StoredTimestamp::PostgreSql(_));
-    ensure!(
-        mobile.part == 0
-            && mobile.attributes == 0
-            && mobile.creation == mobile.modified
-            && backend_clock,
-        "unclassified prospective mobile header"
-    );
-    let previous_mobile = mobile_identity(&mobile.bytes)?;
-    projected.files.retain(|row| row.name != pending_name);
-    let plan = plan_first(&projected, options, clock)?;
     require_enumeration_seed_cohort(&plan)?;
-    ensure!(
-        plan.output().files.iter().all(|row| !row
-            .name
-            .to_ascii_lowercase()
-            .starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
-            && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-        "unrepresented PostgreSQL external-source preparation"
-    );
-    let final_mobile = logical_stored_row("Files", &plan.output().files, MOBILE_VERSIONS)?
-        .context("planned mobile generation missing")?;
-    ensure!(
-        mobile_identity(&final_mobile)? != previous_mobile,
-        "continuation reuses pending mobile generation"
-    );
+    files.require_plan(&plan)?;
     if let Some(prospective_names) = prospective_names {
         ensure!(
             names(plan.output(), DB_NAMES)? == Some(prospective_names),
@@ -458,6 +571,22 @@ fn prepare(
     ensure!(!models.is_empty(), "empty PostgreSQL pending declaration");
     let late = names(raw, PENDING_NAMES)?.is_some();
     if late {
+        if plan
+            .output()
+            .files
+            .iter()
+            .any(|row| external_registry_row(&row.name))
+        {
+            let created = plan
+                .created_tables()
+                .iter()
+                .map(|table| format!("{}ng", table.name.to_ascii_lowercase()))
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                created.iter().eq(models.keys()),
+                "late PostgreSQL external-source pending relations differ from the exact stage"
+            );
+        }
         // The exact prospective book/SI marks the measured completed
         // creation phase. Every planned Enum group must still be declared,
         // including an intentionally empty Enum; an absent model cannot
@@ -1103,6 +1232,70 @@ mod tests {
             bad.params.push(row("unrepresented.sinew", vec![0], &clock));
             assert!(prepare(&bad, &options, &clock).is_err());
         }
+    }
+
+    #[test]
+    fn external_files_projection_binds_the_generation_and_complete_plan() {
+        let (raw, options, clock) = interrupted(BootstrapProfile::Platform83);
+        let mut idle = prepare(&raw, &options, &clock).unwrap().idle;
+        let (_, ordinary) = project_plan(&idle, &options, &clock).unwrap();
+        idle.active.clear();
+        let generation = idle.validate().unwrap().staged.unwrap().generation;
+        let owner = Uuid::new_v4();
+        let name =
+            format!("{EDS_FILE_OWNER_PREFIX}{owner}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}");
+        idle.files
+            .push(row(&name, deflate(b"complete owner").unwrap(), &clock));
+        idle.files.push(row(EDS_FILE_OWNER_VECTOR, vec![0], &clock));
+        let original = idle.clone();
+        let projected = PendingFiles::project(&mut idle).unwrap();
+        let final_name = format!("{EDS_FILE_OWNER_PREFIX}{owner}_{}", Uuid::nil());
+        assert_eq!(
+            projected
+                .external
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([EDS_FILE_OWNER_VECTOR, final_name.as_str()])
+        );
+        assert!(projected.require_plan(&ordinary).is_err());
+        assert!(
+            !idle
+                .files
+                .iter()
+                .any(|row| external_registry_row(&row.name))
+        );
+        for replacement in [
+            format!(
+                "{EDS_FILE_OWNER_PREFIX}{owner}_{}{PROSPECTIVE_SERVICE_SUFFIX}",
+                Uuid::nil()
+            ),
+            format!(
+                "{EDS_FILE_OWNER_PREFIX}{}_{generation}{PROSPECTIVE_SERVICE_SUFFIX}",
+                Uuid::nil()
+            ),
+            name.to_ascii_lowercase(),
+        ] {
+            let mut changed = original.clone();
+            changed
+                .files
+                .iter_mut()
+                .find(|row| row.name == name)
+                .unwrap()
+                .name = replacement;
+            assert!(PendingFiles::project(&mut changed).is_err());
+        }
+        let mut changed = original.clone();
+        changed
+            .files
+            .iter_mut()
+            .find(|row| row.name == name)
+            .unwrap()
+            .attributes = 1;
+        assert!(PendingFiles::project(&mut changed).is_err());
+        let mut changed = original.clone();
+        changed.files.push(changed.files.last().unwrap().clone());
+        assert!(PendingFiles::project(&mut changed).is_err());
     }
 
     #[test]

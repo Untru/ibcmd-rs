@@ -14,6 +14,7 @@ mod external_sources;
 mod functional_options;
 mod generated_types;
 mod information_registers;
+mod nested_external_sources;
 mod physical;
 mod registry_only;
 mod resources;
@@ -199,6 +200,24 @@ fn normalized<'a>(
 /// physical schema or caches are not implemented is refused before a plan is
 /// returned; callers must not substitute promotion-only success for that error.
 pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
+    plan_with_retained_external_sources(input, options, false)
+}
+
+/// Reconstruct the complete known external-source service graph for held
+/// PostgreSQL recovery. The caller must bind the resulting schema and every
+/// registry row to the retained prospective records before publication.
+pub fn plan_postgres_recovery(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+) -> Result<BootstrapPlan> {
+    plan_with_retained_external_sources(input, options, true)
+}
+
+fn plan_with_retained_external_sources(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    retained_external_sources: bool,
+) -> Result<BootstrapPlan> {
     ensure!(
         input.active_rows.is_empty(),
         "bootstrap requires an empty Config"
@@ -349,6 +368,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
     let mut qualified_names = BTreeSet::new();
+    let mut staged_external_graphs = BTreeMap::new();
     for (kind, objects) in &root_facts.children {
         let supported_kind = matches!(
             kind.as_str(),
@@ -368,7 +388,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let blob = staged
                 .get(object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
-            let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+            let row = inflate_complete_row(blob)?;
+            let tree = parse_row_strict(&row)?;
             let names = object_names(kind, &tree)?;
             ensure!(
                 names.uuid == *object,
@@ -476,6 +497,24 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == external_layout::KIND {
+                if retained_external_sources
+                    && let Some(graph) = nested_external_sources::index_staged_graph(
+                        &row,
+                        &names,
+                        &staged,
+                        &mut identities,
+                        &mut qualified_names,
+                        &mut context.names,
+                    )?
+                {
+                    ensure!(
+                        staged_external_graphs
+                            .insert(object.clone(), graph)
+                            .is_none(),
+                        "duplicate staged external-source graph"
+                    );
+                }
             } else if kind == SUBSYSTEM_KIND {
                 ensure!(
                     names.children.is_empty(),
@@ -522,10 +561,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
-    let mut registry_only_headers =
-        registry_only::verify(&root, &root_facts.children, &staged, &context)?;
+    let mut registry_only_headers = registry_only::verify(
+        &root,
+        &root_facts.children,
+        &staged,
+        &staged_external_graphs,
+        &context,
+    )?;
     let mut generated_owners = Vec::new();
     let mut external_owners = Vec::new();
+    let mut external_graphs = Vec::new();
     let mut constants = Vec::new();
     let mut functional_options = Vec::new();
     let mut physical_objects = Vec::new();
@@ -595,6 +640,21 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(external) = verified.external {
                         external_owners.try_reserve(1)?;
                         external_owners.push(external);
+                    }
+                    if let Some(graph) = verified.external_graph {
+                        records.extend(
+                            graph.records(
+                                &uuid,
+                                class_by_kind
+                                    .get(kind)
+                                    .with_context(|| format!("root has no class for {kind}"))?,
+                                &mut classes,
+                                &mut descriptors,
+                                &mut kinds,
+                            )?,
+                        );
+                        external_graphs.push(graph);
+                        continue;
                     }
                     if let Some(constant) = verified.constant {
                         flags.1 = u8::from(constant.use_standard_commands);
@@ -834,6 +894,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             accumulation_registers: &accumulation_registers,
             command_group_help: &command_group_help,
             external_owners: &external_owners,
+            external_graphs: &external_graphs,
             subsystem_help: &subsystem_help,
             subsystem_explanations: &subsystem_explanations,
         },
@@ -911,6 +972,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         &external_owners,
         &staged_versions.generation,
     )?);
+    nested_external_sources::apply_owner_states(&mut files, &external_graphs, &physical.names)?;
     Ok(BootstrapPlan {
         schema: physical.schema,
         names: physical.names,
