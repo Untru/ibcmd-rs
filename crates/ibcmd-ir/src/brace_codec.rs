@@ -485,6 +485,81 @@ pub fn decode_tuple(
     Ok(object)
 }
 
+/// Encodes one metadata inner tuple directly from [`IrObject`] + [`ResolvedSchema`].
+pub fn encode_tuple(
+    object: &IrObject,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    check_profile_representability(object, schema.profile)?;
+    validate_profile_compatibility(object, schema.profile)?;
+
+    let mut tuple_items = Vec::with_capacity(schema.revision.arity);
+    for (index, accounting) in schema.revision.slots.iter().enumerate() {
+        match accounting {
+            SlotAccounting::RevisionTag => {
+                tuple_items.push(Brace::atom(schema.revision.revision_tag));
+            }
+            SlotAccounting::Header => {
+                let name = schema
+                    .fields
+                    .iter()
+                    .find(|f| f.brace == BraceSlot::HeaderName)
+                    .and_then(|f| object.get(f.id))
+                    .and_then(IrValue::as_str)
+                    .unwrap_or_else(|| object.name());
+                let syn = schema
+                    .fields
+                    .iter()
+                    .find(|f| f.brace == BraceSlot::HeaderSynonym)
+                    .and_then(|f| object.get(f.id))
+                    .and_then(IrValue::as_localized)
+                    .unwrap_or(&[]);
+                let comment = schema
+                    .fields
+                    .iter()
+                    .find(|f| f.brace == BraceSlot::HeaderComment)
+                    .and_then(|f| object.get(f.id))
+                    .and_then(IrValue::as_str)
+                    .unwrap_or("");
+                tuple_items.push(encode_header(&object.uuid, name, syn, comment));
+            }
+            SlotAccounting::ConstDefault(raw) => {
+                tuple_items.push(parse_const_default(raw)?);
+            }
+            SlotAccounting::Field(field_id) => {
+                let spec = schema
+                    .field(*field_id)
+                    .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                let value = object.get(*field_id).ok_or_else(|| {
+                    anyhow!(
+                        "{} missing required field {}",
+                        schema.kind.xml_name(),
+                        field_id.0
+                    )
+                })?;
+                let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
+                tuple_items.push(encode_field_value(
+                    value,
+                    spec.value_kind,
+                    resolver,
+                    &label,
+                )?);
+            }
+            SlotAccounting::IgnoredWithoutOutput
+            | SlotAccounting::DeferredUnmodeled
+            | SlotAccounting::FieldPairSecond(_) => {
+                bail!(
+                    "{} slot {index} cannot be encoded without explicit default",
+                    schema.kind.xml_name()
+                );
+            }
+        }
+    }
+
+    Ok(Brace::List(tuple_items))
+}
+
 /// Decodes a complete `Subsystem` Config row `{1, <v22 tuple>, 1, {<class>, K, <uuids>}}`.
 pub fn decode_subsystem_row(
     row: &Brace,
@@ -541,53 +616,11 @@ pub fn encode_subsystem_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
-    check_profile_representability(object, profile)?;
-    validate_profile_compatibility(object, profile)?;
     let schema = ResolvedSchema::resolve(ObjectKind::Subsystem, profile);
-
-    let mut tuple_items = Vec::with_capacity(schema.revision.arity);
-    for (index, accounting) in schema.revision.slots.iter().enumerate() {
-        match accounting {
-            SlotAccounting::RevisionTag => {
-                tuple_items.push(Brace::atom(schema.revision.revision_tag));
-            }
-            SlotAccounting::Header => {
-                let name = object.name();
-                let syn = object
-                    .get(ibcmd_format_schema::subsystem::F_SYNONYM)
-                    .and_then(IrValue::as_localized)
-                    .unwrap_or(&[]);
-                let comment = object
-                    .get(ibcmd_format_schema::subsystem::F_COMMENT)
-                    .and_then(IrValue::as_str)
-                    .unwrap_or("");
-                tuple_items.push(encode_header(&object.uuid, name, syn, comment));
-            }
-            SlotAccounting::ConstDefault(raw) => {
-                tuple_items.push(parse_const_default(raw)?);
-            }
-            SlotAccounting::Field(field_id) => {
-                let spec = schema
-                    .field(*field_id)
-                    .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
-                let value = object
-                    .get(*field_id)
-                    .ok_or_else(|| anyhow!("Subsystem missing required field {}", field_id.0))?;
-                let label = format!("Subsystem.{}", field_id.0);
-                tuple_items.push(encode_field_value(
-                    value,
-                    spec.value_kind,
-                    resolver,
-                    &label,
-                )?);
-            }
-            SlotAccounting::IgnoredWithoutOutput
-            | SlotAccounting::DeferredUnmodeled
-            | SlotAccounting::FieldPairSecond(_) => {
-                bail!("Subsystem slot {index} cannot be encoded without explicit default");
-            }
-        }
-    }
+    let tuple = encode_tuple(object, &schema, resolver)?;
+    let Brace::List(tuple_items) = tuple else {
+        unreachable!("encode_tuple always returns Brace::List");
+    };
 
     let resolved_child_uuids: Vec<String> = if !object.child_uuids.is_empty() {
         object.child_uuids.clone()

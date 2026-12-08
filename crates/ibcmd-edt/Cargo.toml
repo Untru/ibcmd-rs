@@ -7,6 +7,8 @@ description = "Bounded offline EDT project adapter over ibcmd canonical metadata
 
 [dependencies]
 ibcmd-core = { path = "../ibcmd-core" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
+ibcmd-ir = { path = "../ibcmd-ir" }
 ibcmd-xml = { path = "../ibcmd-xml" }
 morph1c-pipeline = "=0.1.0"
 morph1c-core = "=0.1.0"

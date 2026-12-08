@@ -4509,9 +4509,9 @@ fn stage_source_objects_patch(
             } else {
                 Vec::new()
             };
-            override_stage::removal(&names, &plan, dynamic)
+            override_stage::removal(&names, &plan, dynamic)?
         } else {
-            override_stage::removal(&[], &plan, Vec::new())
+            override_stage::removal(&[], &plan, Vec::new())?
         };
         if !removal.object_rows.is_empty() {
             patched_versions.blob = override_stage::drop_versions_entries(

@@ -19,6 +19,8 @@ ibcmd-form-body = { path = "../ibcmd-form-body" }
 ibcmd-form-native = { path = "../ibcmd-form-native" }
 # The native form body writer, whose helpers the packers share.
 ibcmd-form-writer = { path = "../ibcmd-form-writer" }
+# Declarative versioned format schemas and metadata-family registries.
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 # The source bytes and the source context's memoised answers.
 ibcmd-metadata-source = { path = "../ibcmd-metadata-source" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }

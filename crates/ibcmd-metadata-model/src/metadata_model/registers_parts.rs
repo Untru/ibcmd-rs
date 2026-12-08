@@ -343,114 +343,79 @@ impl StandardAttribute {
         fn string(value: String) -> Brace {
             brace_list![Brace::str("S"), Brace::str(value)]
         }
+        use ibcmd_format_schema::standard_attribute_bag as bag;
         let modern = self.generation.is_modern();
         let mut entries: Vec<(&str, Brace)> = vec![
             (
-                "1183c14f-f814-49c6-9233-a3c26b3f64cf",
-                hash("9ad557b1-249e-48dc-824b-3e149ecf10a6", self.link_by_type),
+                bag::KEY_LINK_BY_TYPE,
+                hash(bag::WRAPPER_LINK_BY_TYPE, self.link_by_type),
             ),
             (
-                "2723eb98-b4c1-498a-a6f3-70444757902f",
-                hash(
-                    "98ea8e5a-b586-442b-b944-6e3447734aa7",
-                    Brace::num(self.fill_checking),
-                ),
+                bag::KEY_FILL_CHECKING,
+                hash(bag::WRAPPER_FILL_CHECKING, Brace::num(self.fill_checking)),
             ),
+            (bag::KEY_MULTI_LINE, boolean(self.multi_line)),
             (
-                "2bbba66b-fabf-4863-8ba3-54b3c64c896e",
-                boolean(self.multi_line),
-            ),
-            (
-                "2c8143d5-4248-4c43-8bfb-307c0be2e415",
+                bag::KEY_FILL_FROM_FILLING_VALUE,
                 boolean(self.fill_from_filling_value),
             ),
             (
-                "33c74a4d-561f-4bc0-9eaa-8d21c893c0a9",
-                nested("ad3615c5-aae6-4725-89be-91827523abd9", self.create_on_input),
+                bag::KEY_CREATE_ON_INPUT,
+                nested(bag::WRAPPER_CREATE_ON_INPUT, self.create_on_input),
             ),
         ];
         if modern {
             entries.push((
-                "3b10624f-1e3d-495d-8093-25225efc5313",
-                nested(
-                    "502b7765-f89c-4fd0-924f-0a28d3dc09b7",
-                    self.type_reduction_mode,
-                ),
+                bag::KEY_TYPE_REDUCTION_MODE,
+                nested(bag::WRAPPER_TYPE_REDUCTION_MODE, self.type_reduction_mode),
             ));
         }
         entries.extend([
-            ("3eaf5a8b-06d6-47b0-ac7d-a9698247f499", self.max_value),
+            (bag::KEY_MAX_VALUE, self.max_value),
+            (bag::KEY_TOOL_TIP, hash(LOCALIZED_STRING, self.tool_tip)),
+            (bag::KEY_EXTENDED_EDIT, boolean(self.extended_edit)),
+            (bag::KEY_FORMAT, hash(LOCALIZED_STRING, self.format)),
+            (bag::KEY_CHOICE_FORM, md_ref(self.choice_form)),
             (
-                "4690ff70-e3fa-4914-9127-6a9acc5fc949",
-                hash(LOCALIZED_STRING, self.tool_tip),
+                bag::KEY_QUICK_CHOICE,
+                nested(bag::WRAPPER_QUICK_CHOICE, self.quick_choice),
             ),
             (
-                "4de03908-56f4-4396-a61e-17253afca9ac",
-                boolean(self.extended_edit),
-            ),
-            (
-                "580c29e2-8af4-4258-882a-7cf8073e61c8",
-                hash(LOCALIZED_STRING, self.format),
-            ),
-            (
-                "6c4f7074-e7d4-48eb-b31b-132873666262",
-                md_ref(self.choice_form),
-            ),
-            (
-                "6e3a1131-37a3-4da5-8895-572d9d0c9db6",
-                nested("ace3fd07-11b2-477e-ab7f-36f0ea37c8dd", self.quick_choice),
-            ),
-            (
-                "7ba608f2-e654-42a3-8885-334fe88ca910",
+                bag::KEY_CHOICE_HISTORY_ON_INPUT,
                 hash(
-                    "12ca4003-ac70-450e-b897-37faf86bd313",
+                    bag::WRAPPER_CHOICE_HISTORY_ON_INPUT,
                     Brace::num(self.choice_history_on_input),
                 ),
             ),
             (
-                "88149a78-9448-4767-867b-0e650d165d2e",
+                bag::KEY_EDIT_FORMAT,
                 hash(LOCALIZED_STRING, self.edit_format),
             ),
+            (bag::KEY_PASSWORD_MODE, boolean(self.password_mode)),
             (
-                "90ae4b5d-e0fd-49ef-a008-d67c1e75038c",
-                boolean(self.password_mode),
+                bag::KEY_DATA_HISTORY,
+                nested(bag::WRAPPER_DATA_HISTORY, self.data_history),
+            ),
+            (bag::KEY_MARK_NEGATIVES, boolean(self.mark_negatives)),
+            (bag::KEY_MIN_VALUE, self.min_value),
+            (bag::KEY_SYNONYM, hash(LOCALIZED_STRING, self.synonym)),
+            (bag::KEY_COMMENT, string(self.comment)),
+            (
+                bag::KEY_FULL_TEXT_SEARCH,
+                nested(bag::WRAPPER_FULL_TEXT_SEARCH, self.full_text_search),
             ),
             (
-                "9288a8ed-b259-46d0-a8e3-70d87956ff2d",
-                nested("d46ea122-3201-4e5e-bed4-e669c6e463c8", self.data_history),
-            ),
-            (
-                "b02800e9-a8d1-42ab-9a12-f673e92be968",
-                boolean(self.mark_negatives),
-            ),
-            ("c65a541f-0b91-4f33-bc88-fbaaa57f9992", self.min_value),
-            (
-                "cf4abea3-37b2-11d4-940f-008048da11f9",
-                hash(LOCALIZED_STRING, self.synonym),
-            ),
-            ("cf4abea4-37b2-11d4-940f-008048da11f9", string(self.comment)),
-            (
-                "d4232326-022b-421e-b6d3-88e418f74327",
-                nested(
-                    "3b8e6bdd-d648-49d5-af2f-d46d84f87dd5",
-                    self.full_text_search,
-                ),
-            ),
-            (
-                "e3da683b-c54a-457a-a243-b9b4f9bf76dd",
+                bag::KEY_CHOICE_PARAMETER_LINKS,
                 hash(
-                    "b76a58b9-2a56-4e46-bb31-8e04ad9f31ae",
+                    bag::WRAPPER_CHOICE_PARAMETER_LINKS,
                     self.choice_parameter_links,
                 ),
             ),
-            ("e6b3f5f3-bdf3-4ad0-bc60-7323b3feb208", self.fill_value),
-            ("f49e4ced-4033-4e6c-8755-9fbaaccd6078", string(self.mask)),
+            (bag::KEY_FILL_VALUE, self.fill_value),
+            (bag::KEY_MASK, string(self.mask)),
             (
-                "fcf503b8-1c06-454a-970c-06413e64aee5",
-                hash(
-                    "f2eaae14-91a7-47b9-9d69-097877f41580",
-                    self.choice_parameters,
-                ),
+                bag::KEY_CHOICE_PARAMETERS,
+                hash(bag::WRAPPER_CHOICE_PARAMETERS, self.choice_parameters),
             ),
         ]);
         let mut list = vec![
@@ -533,21 +498,10 @@ pub fn command(element: &Element, context: &DescriptorContext) -> Result<Brace> 
 
 /// A command's `<Group>`: a platform group by name or a `CommandGroup.X`.
 fn command_group(name: &str, context: &DescriptorContext) -> Result<Brace> {
-    let platform = match name {
-        "NavigationPanelOrdinary" => "77ea1b8f-dd79-4717-9dba-5628e7f348cf",
-        "NavigationPanelSeeAlso" => "bc80566a-86a5-4e87-acd4-872239385a2e",
-        "NavigationPanelImportant" => "1af6d528-0b86-4fba-ab95-bd7475db03ba",
-        "ActionsPanelCreate" => "4f499c31-050b-47c5-aa84-d0366c0a0da8",
-        "ActionsPanelReports" => "5b360bff-01a1-49b6-93d2-26e7e8e3a038",
-        "ActionsPanelTools" => "aabb34e1-98c1-4bd0-bf7f-243f95437b44",
-        "FormCommandBarCreateBasedOn" => "dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0",
-        "FormCommandBarImportant" => "cb50f5c0-8013-4262-93a2-f0db379d6b6b",
-        "FormNavigationPanelGoTo" => "eacad741-96b9-4b3a-bf79-dde9ecead1a1",
-        "FormNavigationPanelSeeAlso" => "8ab1540c-0bfa-4fa6-a1e1-5d5069efc7d8",
-        "FormNavigationPanelImportant" => "dc11a6be-de1f-4b64-a7a5-9b17bf4ec9f2",
-        _ => return reference(context, Some(name)),
-    };
-    Ok(Brace::atom(platform))
+    if let Some(platform) = ibcmd_format_schema::form_commands::common_command_group_uuid(name) {
+        return Ok(Brace::atom(platform));
+    }
+    reference(context, Some(name))
 }
 
 /// Standard pictures stored by code rather than by uuid.
@@ -606,68 +560,16 @@ fn picture(element: Option<&Element>, context: &DescriptorContext) -> Result<Bra
 /// `{0,<virtual-key code>,<modifiers>}` with Shift 4, Ctrl 8 and Alt 16
 /// summed; `{0,0,0}` for none.
 pub fn shortcut(text: &str) -> Result<Brace> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]);
-    }
-    let unsupported = || anyhow!("unsupported shortcut {text:?}");
-    let (modifiers, key) = if let Some(prefix) = text.strip_suffix("Num +") {
-        (prefix.strip_suffix('+').unwrap_or(prefix), "Num +")
-    } else {
-        match text.rsplit_once('+') {
-            Some((prefix, key)) => (prefix, key),
-            None => ("", text),
-        }
-    };
-    let code: i64 = match key {
-        "BackSpace" => 8,
-        "Enter" => 13,
-        "Esc" => 27,
-        "Num *" => 106,
-        "Num +" => 107,
-        "Num -" => 109,
-        "Num ." => 110,
-        "Num /" => 111,
-        _ => {
-            if let Some(digit) = key.strip_prefix("Num ") {
-                let digit: i64 = digit.parse().map_err(|_| unsupported())?;
-                if digit > 9 {
-                    return Err(unsupported());
-                }
-                96 + digit
-            } else if let Some(number) = key.strip_prefix('F').filter(|rest| !rest.is_empty()) {
-                let number: i64 = number.parse().map_err(|_| unsupported())?;
-                if !(1..=12).contains(&number) {
-                    return Err(unsupported());
-                }
-                111 + number
-            } else {
-                let mut chars = key.chars();
-                let single = chars.next().ok_or_else(unsupported)?;
-                if chars.next().is_some()
-                    || !(single.is_ascii_uppercase() || single.is_ascii_digit())
-                {
-                    return Err(unsupported());
-                }
-                i64::from(u32::from(single))
-            }
-        }
-    };
-    let mut mask = 0;
-    if !modifiers.is_empty() {
-        for modifier in modifiers.split('+') {
-            mask |= match modifier {
-                "Shift" => 4,
-                "Ctrl" => 8,
-                "Alt" => 16,
-                _ => return Err(unsupported()),
-            };
-        }
-    }
+    let (code, mask) = ibcmd_format_schema::form::parse_shortcut_tuple(
+        text,
+        false,
+        ibcmd_format_schema::form::ShortcutKeySet::BasicNoSpace,
+    )
+    .map_err(|_| anyhow!("unsupported shortcut {text:?}"))?;
     Ok(brace_list![
         Brace::num(0),
-        Brace::num(code),
-        Brace::num(mask)
+        Brace::num(i64::from(code)),
+        Brace::num(i64::from(mask)),
     ])
 }
 

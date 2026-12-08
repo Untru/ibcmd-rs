@@ -145,7 +145,7 @@ pub(super) fn is_service(name: &str) -> bool {
         .any(|service| name.eq_ignore_ascii_case(service))
 }
 
-fn inventory(
+pub(super) fn inventory(
     active: &Rows<'_>,
     stage: Option<&Rows<'_>>,
     versions: &ConfigurationVersions,

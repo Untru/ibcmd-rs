@@ -41,6 +41,7 @@ use super::{
 enum Mode {
     First,
     ExistingModule,
+    ExistingTemplateOmission,
 }
 
 pub(super) struct PortablePublication {
@@ -57,7 +58,7 @@ pub(super) fn plan(
     staged: Vec<RowMeta>,
     storage: &crate::mssql_platform_profile::MssqlStorageVerification,
 ) -> Result<ConfigApplyPlan> {
-    plan_portable(client, options, report, staged, storage, Mode::First)
+    plan_portable(client, options, report, staged, storage, Mode::First, None)
 }
 
 pub(super) fn plan_existing_module(
@@ -81,7 +82,69 @@ pub(super) fn plan_existing_module(
         staged,
         storage,
         Mode::ExistingModule,
+        None,
     )
+}
+
+pub(super) fn try_plan_existing_template_omission(
+    client: &dyn SqlClient,
+    options: &ConfigApplyOptions,
+    report: &ConfigApplyReport,
+    staged: &[RowMeta],
+    storage: &crate::mssql_platform_profile::MssqlStorageVerification,
+) -> Result<Option<ConfigApplyPlan>> {
+    use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+
+    let profile = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_3_27_2214 => BootstrapProfile::Platform83,
+        MssqlNativePlatformProfile::Platform8_5_1_1529 => BootstrapProfile::Platform85,
+        _ => return Ok(None),
+    };
+    if !staged
+        .iter()
+        .any(|row| row.name.eq_ignore_ascii_case(configuration_rows::DELETED))
+    {
+        return Ok(None);
+    }
+    let Some(marker) = super::read_blob(
+        client,
+        &options.database,
+        "ConfigSave",
+        configuration_rows::DELETED,
+    )?
+    .and_then(|blob| super::versions::inflate_row(&blob).ok()) else {
+        return Ok(None);
+    };
+    if portable::candidate_template_body(&marker)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let source = snapshot::mssql::read(client, &options.database)?;
+    require_row_inventory(&source.staged, staged)?;
+    let Some(omission) = portable::retained_template_omission(&source, profile)? else {
+        return Ok(None);
+    };
+    ensure!(
+        options.exclusivity == Exclusivity::SqlSessions,
+        "retained Catalog template omission requires direct exclusive SQL access"
+    );
+    ensure!(
+        options.rehearse || options.dry_run || options.recovery_blobs == RecoveryBlobs::Changed,
+        "retained Catalog template omission requires preserving the previous body"
+    );
+    plan_portable(
+        client,
+        options,
+        report.clone(),
+        staged.to_vec(),
+        storage,
+        Mode::ExistingTemplateOmission,
+        Some((source, omission)),
+    )
+    .map(Some)
 }
 
 fn existing_binding(
@@ -107,9 +170,13 @@ fn plan_portable(
     staged: Vec<RowMeta>,
     storage: &crate::mssql_platform_profile::MssqlStorageVerification,
     mode: Mode,
+    template: Option<(ConfigurationSnapshot, portable::RetainedTemplateOmission)>,
 ) -> Result<ConfigApplyPlan> {
     layout::require_empty_extensions(client, &options.database)?;
-    let source = snapshot::mssql::read(client, &options.database)?;
+    let (source, omission) = match template {
+        Some((source, omission)) => (source, Some(omission)),
+        None => (snapshot::mssql::read(client, &options.database)?, None),
+    };
     if let Some(expected) = options.expected_stage {
         expected.require_first(&source)?;
     }
@@ -149,26 +216,29 @@ fn plan_portable(
             )?;
             (publication, layout)
         }
-        Mode::ExistingModule => {
+        Mode::ExistingModule | Mode::ExistingTemplateOmission => {
             let registration = client.query_rows(&format!("USE {db}; SELECT CAST(CASE WHEN {NO_REGISTRATION_OBJECTS} THEN 1 ELSE 0 END AS bigint);"), &[])?;
             ensure!(
                 registration.len() == 1 && registration[0].i64(0)? == 1,
                 "portable existing module has unclassified registration relations"
             );
             let layout = layout::Layout::read(client, &options.database, storage, false)?;
-            let context = portable::ChangeContext::verified(
+            let mut context = portable::ChangeContext::verified(
                 &source,
                 existing_binding(options, &layout, offset),
                 profile,
                 portable::registration_work(&source)?,
             )?;
+            if let Some(omission) = omission {
+                context = context.with_retained_template_omission(omission);
+            }
             let publication = portable::plan_change(&source, &context, &now)?;
             (publication, layout)
         }
     };
     let script = match mode {
         Mode::First => render(&source, &publication, options, offset, &layout)?,
-        Mode::ExistingModule => {
+        Mode::ExistingModule | Mode::ExistingTemplateOmission => {
             render_existing_module(&source, &publication, options, offset, &layout)?
         }
     };
@@ -813,10 +883,14 @@ fn render_existing_module(
         .iter()
         .map(|row| row.name.to_lowercase())
         .collect::<BTreeSet<_>>();
+    let output_keys = output
+        .active
+        .iter()
+        .map(|row| (row.name.to_lowercase(), row.part))
+        .collect::<BTreeSet<_>>();
     for row in &source.active {
-        if staged_names.contains(&row.name.to_lowercase())
-            || row.name.eq_ignore_ascii_case(configuration_rows::DELETED)
-        {
+        let name = row.name.to_lowercase();
+        if staged_names.contains(&name) || !output_keys.contains(&(name, row.part)) {
             writeln!(
                 sql,
                 "DELETE FROM dbo.Config WHERE {} AND PartNo={};",
@@ -884,7 +958,7 @@ impl PortablePublication {
                 "published_schema": (self.source.published_schema != output.published_schema).then(|| hex_lower(&self.source.published_schema)),
                 "schema_storage": self.source.schema_storage.iter().filter(|row| !output.schema_storage.contains(row)).map(|row| serde_json::json!({"id":row.id,"status":row.status,"current_schema":hex_lower(&row.current_schema),"new_generation_created":hex_lower(&row.new_generation_created),"new_generation_dropped":hex_lower(&row.new_generation_dropped)})).collect::<Vec<_>>()
             });
-            if self.mode == Mode::ExistingModule {
+            if self.mode != Mode::First {
                 payload["active_config"] =
                     serde_json::to_value(encode_changed(&self.source.active, &active)?)?;
             }
@@ -895,8 +969,12 @@ impl PortablePublication {
             None
         };
         let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
-        if self.mode == Mode::ExistingModule {
-            manifest["kind"] = serde_json::json!("sqlserver_portable_existing_module_preimage");
+        if self.mode != Mode::First {
+            manifest["kind"] = serde_json::json!(match self.mode {
+                Mode::ExistingTemplateOmission =>
+                    "sqlserver_portable_retained_template_omission_preimage",
+                _ => "sqlserver_portable_existing_module_preimage",
+            });
             manifest["changed_active_config"] = serde_json::to_value(&active)?;
         }
         if !self.publication.initial_rows().is_empty() {
