@@ -106,6 +106,9 @@ pub fn class_of_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_CLASS),
         "Document" => Some(DOCUMENT_CLASS),
+        "ExchangePlan" => ibcmd_format_schema::configuration_root::ROOT_CLASSES
+            .iter()
+            .find_map(|&(class, stored_kind)| (stored_kind == kind).then_some(class)),
         _ => None,
     }
 }
