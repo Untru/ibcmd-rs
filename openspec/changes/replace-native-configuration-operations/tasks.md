@@ -305,10 +305,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/first-scheduled-jobs.md).
 - [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
   Verify stage restoration, exact seed ownership and refusal after text or binary drift.
-- [ ] 7ba (#817, #884). Publish the current node of one empty ordinary
+- [x] 7ba (#817, #884). Publish the current node of one empty ordinary
   ExchangePlan on File 8.3.27.2214 and 8.5.1.1529. Verify the complete
   relation and seed, exact backup, settled repeat and refusal before write.
   [Design](design-first-empty-file-exchange-plan.md).
+  [Evidence](evidence/first-empty-file-exchange-plan.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

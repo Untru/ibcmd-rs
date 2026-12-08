@@ -656,6 +656,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_ordinary_text_keeps_the_delimiters_without_admitting_empty_filenames() {
+        for collation in [Collation::Posix, Collation::Russian, Collation::English] {
+            assert_eq!(collation_text_key(collation, "").unwrap(), [0x01, 0x00]);
+            assert!(config_key(collation, "", 0).is_err());
+            assert!(legacy_config_key(collation, "").is_err());
+        }
+    }
+
+    #[test]
     fn russian_braces_preserve_complete_index_key() {
         // Both retained exact-build status-200 File captures contain a
         // braced GUID name in FILES. The independently measured leading and
