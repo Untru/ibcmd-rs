@@ -12,24 +12,11 @@
 
 pub use ibcmd_compiler::compiler::{
     AdditionalIndexesMapping, CompileAxes, CompileError, CompileRequest, CompileResult,
-    PrepackedSource, SourcePayload, artifact, bootstrap, compile_overlay, compile_prepacked,
-    compile_source, external_intake, external_owned, graph, identity, overlay, readiness, version,
-    versions,
+    PrepackedSource, SourcePayload, artifact, compile_overlay, compile_prepacked, compile_source,
+    external_intake, external_owned, graph, identity, overlay, readiness,
 };
 // The axes check the SQL adapter runs before it compiles.
 pub(crate) use ibcmd_compiler::compiler::unsupported_axes_reason;
 
 pub mod bodies;
 pub mod families;
-
-/// The bootstrap root and Configuration body compilers:
-/// `ibcmd-compiler`'s `compiler::root`.
-pub mod root {
-    pub use ibcmd_compiler::compiler::root::{
-        ConfigurationBodyProperties, ConfigurationEvidencedPropertyDigits,
-        ConfigurationLocalizedString, ConfigurationRunMode, ConfigurationScriptVariant,
-        SpecialEntryBuildError, compile_configuration_body, compile_root,
-    };
-    // The class-id to family-kind table the export and load adapters read.
-    pub(crate) use ibcmd_compiler::compiler::root::configuration_family_kind;
-}

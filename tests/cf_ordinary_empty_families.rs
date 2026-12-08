@@ -3,34 +3,23 @@
 
 use flate2::{Compression, write::DeflateEncoder};
 use ibcmd_cf::archive::decode_packed_archive;
-use ibcmd_cf::payload::{PayloadEncoding, decode_payload};
-use ibcmd_core::{
-    artifact::{ProfileId, StorageProfileId},
-    diagnostic::{ObjectPath, PathSegment, PropertyPath},
-    identity::{LogicalIdentity, ObjectUuid},
-    limits::ResourceLimits,
-    model::{CanonicalConfiguration, CanonicalObject, CanonicalObjectParts, MetadataKind},
-    provenance::{CanonicalAnchor, SourceProvenance},
-    validate::validate_configuration,
-};
+use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 use ibcmd_rs::{
     cli::InfobaseConfigSourceVersion,
-    compiler::{
-        graph::{ObjectStorageRoute, build_bootstrap_graph},
-        identity::collect_bootstrap_identities,
-        root::{ConfigurationBodyProperties, compile_configuration_body, compile_root},
-        version::{SpecialEntryProfile, compile_version},
+    metadata_model::{
+        DescriptorContext, compile_descriptor,
+        index::{ConfigIndex, ObjectEntry},
+        root::{ConfigurationFacts, ConfigurationShape, root_row, section_class_ids, version_row},
     },
     mssql_dump::{
         ForeignReferences, export_packed_cf_archive_to_source, export_packed_entries_to_source,
     },
-    profile_registry::load_bundled_profile_registry,
 };
 use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 use std::{
     fs,
     io::{Cursor, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -203,51 +192,82 @@ fn all_rows() -> Vec<(String, String)> {
 /// and a complete canonical Configuration. A header-only stand-in cannot own
 /// its versions inventory. This does not require the pending root rewrite.
 fn indexed_rows() -> Vec<(String, String)> {
-    let id = ProfileId::parse("platform-8.3.27.1989").unwrap();
-    let objects = [
-        (1000, "Configuration"),
-        (10, "FilterCriterion"),
-        (100, "ChartOfAccounts"),
-        (200, "ChartOfCalculationTypes"),
-    ]
-    .map(|(seed, kind)| {
-        let path = ObjectPath::new(vec![PathSegment::name(kind).unwrap()]).unwrap();
-        CanonicalObject::new(CanonicalObjectParts::new(
-            LogicalIdentity::new(ObjectUuid::parse(&uuid(seed)).unwrap(), path.clone()),
-            MetadataKind::new(kind).unwrap(),
-            SourceProvenance::new(id.clone(), CanonicalAnchor::new(path, PropertyPath::root())),
-        ))
-        .unwrap()
-    });
-    let configuration = CanonicalConfiguration::new(objects.to_vec()).unwrap();
-    let validated = validate_configuration(&configuration).unwrap();
-    let identities = collect_bootstrap_identities(&validated).unwrap();
-    let routes = identities
-        .objects()
-        .iter()
-        .map(|object| ObjectStorageRoute::new(object.uuid(), vec![]).unwrap())
-        .collect();
-    let graph = build_bootstrap_graph(&identities, id.clone(), routes).unwrap();
-    let profiles = load_bundled_profile_registry().unwrap();
-    let profile = SpecialEntryProfile::from_effective(profiles.get(&id).unwrap()).unwrap();
-    let properties = ConfigurationBodyProperties::minimal("EmptyFamilies", profile.compatibility());
-    let mut rows = all_rows();
-    for entry in [
-        compile_root(&graph, &profile).unwrap(),
-        compile_version(&graph, &profile).unwrap(),
-        compile_configuration_body(&identities, &graph, &profile, &properties).unwrap(),
+    let config_uuid = uuid(1000);
+    let mut index = ConfigIndex::default();
+    let mut child_xml = String::new();
+    for (seed, kind, name) in [
+        (10, "FilterCriterion", "FilterCriterion"),
+        (100, "ChartOfAccounts", "ChartOfAccounts"),
+        (200, "ChartOfCalculationTypes", "ChartOfCalculationTypes"),
     ] {
-        let text = decode_payload(
-            PayloadEncoding::RawDeflate,
-            entry.outcome().compiled_payload().unwrap().bytes(),
-            ResourceLimits::default(),
-        )
-        .unwrap()
-        .into_bytes();
-        rows.push((
-            entry.target().key().as_str().into(),
-            String::from_utf8(text).unwrap(),
+        let full_name = format!("{kind}.{name}");
+        let id = uuid(seed);
+        index.objects_by_uuid.insert(id.clone(), full_name.clone());
+        index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                uuid: id,
+                full_name,
+                path: PathBuf::from(format!("{kind}/{name}.xml")),
+            },
+        );
+        child_xml.push_str(&format!("<{kind}>{name}</{kind}>"));
+    }
+    let mut internal = String::new();
+    for (i, class) in section_class_ids().into_iter().enumerate() {
+        internal.push_str(&format!(
+            "<xr:ContainedObject><xr:ClassId>{class}</xr:ClassId><xr:ObjectId>{}</xr:ObjectId></xr:ContainedObject>",
+            uuid(2000 + i)
         ));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\
+         <Configuration uuid=\"{config_uuid}\"><InternalInfo>{internal}</InternalInfo><Properties>\
+         <Name>EmptyFamilies</Name><Synonym/><Comment/><NamePrefix/><ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>\
+         <DefaultRunMode>ManagedApplication</DefaultRunMode><UsePurposes><v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value></UsePurposes>\
+         <ScriptVariant>Russian</ScriptVariant><DefaultRoles/><Vendor/><Version/><UpdateCatalogAddress/><IncludeHelpInContents>false</IncludeHelpInContents>\
+         <UseManagedFormInOrdinaryApplication>false</UseManagedFormInOrdinaryApplication><UseOrdinaryFormInManagedApplication>false</UseOrdinaryFormInManagedApplication>\
+         <AdditionalFullTextSearchDictionaries/><CommonSettingsStorage/><ReportsUserSettingsStorage/><ReportsVariantsStorage/><FormDataSettingsStorage/>\
+         <DynamicListsUserSettingsStorage/><URLExternalDataStorage/><Content/><DefaultReportForm/><DefaultReportVariantForm/><DefaultReportSettingsForm/>\
+         <DefaultReportAppearanceTemplate/><DefaultDynamicListSettingsForm/><DefaultSearchForm/><DefaultDataHistoryChangeHistoryForm/>\
+         <DefaultDataHistoryVersionDataForm/><DefaultDataHistoryVersionDifferencesForm/><DefaultCollaborationSystemUsersChoiceForm/>\
+         <RequiredMobileApplicationPermissions/><StandaloneConfigurationRestrictionRoles/><MobileApplicationURLs/>\
+         <AllowedIncomingShareRequestTypes/><MainClientApplicationWindowMode>Normal</MainClientApplicationWindowMode><DefaultInterface/><DefaultStyle/>\
+         <DefaultLanguage/><BriefInformation/><DetailedInformation/><Copyright/><VendorInformationAddress/><ConfigurationInformationAddress/>\
+         <DataLockControlMode>Managed</DataLockControlMode><ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode><ModalityUseMode>DontUse</ModalityUseMode>\
+         <SynchronousPlatformExtensionAndAddInCallUseMode>DontUse</SynchronousPlatformExtensionAndAddInCallUseMode><InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>\
+         <DatabaseTablespacesUseMode>DontUse</DatabaseTablespacesUseMode><CompatibilityMode>Version8_3_27</CompatibilityMode><DefaultConstantsForm/>\
+         </Properties><ChildObjects>{child_xml}</ChildObjects></Configuration></MetaDataObject>"
+    );
+    let context = DescriptorContext {
+        root: PathBuf::from("."),
+        index,
+        source: ibcmd_metadata_blob::MetadataSourceContext::new(PathBuf::from(".")),
+        version: "2.20".into(),
+    };
+    let config_plain = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        xml.as_bytes(),
+        &context,
+    )
+    .unwrap();
+    let facts = ConfigurationFacts {
+        uuid: config_uuid.clone(),
+        compatibility: 80327,
+        shape: ConfigurationShape::V68,
+        features: Vec::new(),
+    };
+    let mut rows = all_rows();
+    for (name, plain) in [
+        ("root".to_owned(), root_row(&facts)),
+        ("version".to_owned(), version_row(&facts).unwrap()),
+        (config_uuid, config_plain),
+    ] {
+        rows.push((name, String::from_utf8(plain).unwrap()));
     }
     rows
 }
