@@ -17,6 +17,40 @@ Use `javap -p -c -constants -classpath <core-bundle.jar> <class>` locally to
 reproduce these observations. The command uses the installed reference
 bundle. The repository stores the observations and fixture expectations.
 
+## Localized literals and template properties
+
+The installed BSL bundle's `BslUtils.getNlsLocalStrings` produces an empty
+map when the platform's parameter-string parser rejects a literal.
+`NstrContentProcessor` leaves that literal intact. Its
+`NstrContentTypeComputer` can also recognize localized literals without a
+builtin call. The translator uses contextual dictionary keys to identify
+these literals, including `Method.<method>.Var.<name>.NStr.<text>.Lines`
+for the measured assignment cases.
+
+`DcsFeatureKeyComputer` derives a field folder's key from its
+`dataPath` under `DataSet.<dataset>.Folder` and a calculated field's
+key from its `dataPath` under `Calc`. A saved native 8.3.27.2214
+configuration confirmed that identical local strings at one duplicated
+dataset-field key receive the same translations.
+
+The measured Moxel dictionary uses one-based `Formats.<index>.Content`
+keys. A format with identical input and display strings receives the same
+translation in both properties. The pipeline's
+`translationProperties/fillEmptyInterfaceTranslationFromSource` preference
+fills missing template translations using the source language.
+
+The EDT `V8MoxelSerializer.writeColumnsMerge` writes the whole-column
+sentinel, column start, optional width and optional column-set identifier.
+Its output has no height property. The 8.3.27.2214 archive confirmed this
+for a merge whose EDT source supplied a redundant height. The compiler
+fixture also checks that the cell-range merge retains its height.
+
+The EDT 2025.2.3 rights UI leaves out the default attribute-rights
+control for adopted roles. In the measured 8.3.27.2214 archive, such a
+role stored the false default even when the EDT rights source contained
+true. Compilation applies that rule to the role's flag and preserves the
+explicit grants.
+
 | Class in `com.e1c.langtool` | Observed behavior or constant |
 | --- | --- |
 | `internal.storage.DictionaryFileStorageProvider` | Uses the `common` segment and the `.dict` extension. |
@@ -342,6 +376,45 @@ The default Designer export contained the English originals. The Romanian
 values remained available in the dictionaries. This probe establishes
 resource addressing and extraction. Reapplying the values and rebuilding
 CF/CFE are separate checks.
+
+The BSL key calculator also addresses calls by the variable on the left of
+an assignment. A call in a nested argument uses the same
+`Method.<name>.Var.<variable>.NStr.<text>.Lines` context. For a property
+assignment, the variable is the root of the property path. A method-level
+key remains eligible when the assignment key is absent for that language.
+Assignments to declared parameters use `Param` in place of `Var`. A
+module-level `NStr` can have a context entry without any `Method` prefix.
+When forming the context key, the BSL key calculator replaces no-break
+spaces with regular spaces. The literal and the dictionary key are preserved.
+
+EDT interface context dictionaries compare keys without case by default.
+The `key_case_sensitve` option under `context.interface.settings` enables
+exact matching. Within one file the last matching property is the effective
+entry, including when its value is empty.
+
+`BslNStrPreprocessingVisitor` computes the column of the opening quote with
+`BslUtils.getNodeIdentation`. The prefix length is measured in UTF-16 units,
+each tab counts as four positions, and the length is rounded to the nearest
+multiple of four to obtain the number of tabs. Existing continuation-line
+indents are consumed in order and the last indent is reused for added lines.
+
+For EDT's Interface setting `fillEmptyInterfaceTranslationFromSource`, the
+BSL preprocessor fills missing or empty selected variants from the source
+literal after dictionary lookup. An existing nonempty inline variant remains
+eligible if the dictionary has no value. The metadata importer looks up the
+selected language in the dictionary and uses the inline source value when
+the localized metadata field has no corresponding translation. This applies
+to a role synonym even when no context file exists for that role.
+
+In a spreadsheet with a matching context dictionary, including a dictionary
+with no entries, `fill-from-source` rebuilds the selected target variants.
+A missing cell translation uses the source text, and a target-only variant
+is removed when the cell has no source text. If that clears the last variant,
+the localized element stays present with an empty value, without indentation
+left over from the removed entries. A spreadsheet with no matching
+context dictionary retains its embedded variants. A parameter-filled cell
+can carry editor text in the EDT model. The packed cell stores the parameter
+and has no localized static label.
 
 ## Paired measurement cases
 

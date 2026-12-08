@@ -968,6 +968,320 @@ fn duplicate_schema_ids_pending_state_and_multiple_published_rows_are_refused() 
     }
 }
 
+fn staged_role_rights(set_for_new_objects: bool) -> (Scratch, Vec<ConfigRow>, Vec<ConfigRow>) {
+    use ibcmd_compiler::compiler::bodies::rights::{
+        RoleObjectReference, RoleObjectRightsModel, RoleRightModel, RoleRightsBody, RoleRightsModel,
+    };
+    use ibcmd_config_apply::restructure::names::deflate;
+    use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+    let scratch = fixture("tiny");
+    // The tiny control omits security storage. Build inert, ordered relations
+    // here with synthetic cells. The actual File layouts and populated indexes
+    // are checked by the separate exact-platform fixtures.
+    let security_columns: [(&str, &[&str]); 4] = [
+        (
+            "V8USERS",
+            &[
+                "ID", "NAME", "DESCR", "OSNAME", "CHANGED", "ROLESID", "SHOW", "DATA", "EAUTH",
+                "ADMROLE", "USSPRH", "EMAIL",
+            ],
+        ),
+        ("V8USERPWDPLCS", &["NAME", "DATA"]),
+        ("V8USERSMATKEYS", &["ID", "PROVIDERSH", "MATKEYSH", "DATA"]),
+        (
+            "_USERSWORKHISTORY",
+            &[
+                "_ID",
+                "_USERID",
+                "_URL",
+                "_DATE",
+                "_URLHASH",
+                "_ECSACTIVITY",
+            ],
+        ),
+    ];
+    let definitions = security_columns.map(|(name, columns)| TableDefinition {
+        name: name.into(),
+        fields: columns
+            .iter()
+            .map(|name| Field {
+                name: (*name).into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 1,
+                precision: 0,
+                case_insensitive: false,
+            })
+            .collect(),
+        indexes: Vec::new(),
+    });
+    let records = definitions
+        .each_ref()
+        .map(|definition| [vec![Cell::Binary(vec![42]); definition.fields.len()]]);
+    let mutations = definitions
+        .iter()
+        .zip(&records)
+        .map(|(definition, rows)| Mutation::Define { definition, rows })
+        .collect::<Vec<_>>();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&mutations)
+        .unwrap();
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+    let configuration = fs::read_to_string(fixture_root.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<Role>ProbeRetainedRole</Role></ChildObjects>",
+        );
+    let language = fs::read(fixture_root.join("Languages/Русский.xml")).unwrap();
+    let role_id = "75251aa6-6d77-4f28-b653-2a562f52f136";
+    let rights_name = format!("{role_id}.0");
+    let role = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21">
+  <Role uuid="{role_id}">
+    <Properties><Name>ProbeRetainedRole</Name><Synonym/><Comment/></Properties>
+  </Role>
+</MetaDataObject>"#
+    );
+    let anchor = PathBuf::from("retained-role-fixture");
+    let descriptors = [
+        (
+            anchor.join("Configuration.xml"),
+            Arc::new(configuration.as_bytes().to_vec()),
+        ),
+        (anchor.join("Languages/Русский.xml"), Arc::new(language)),
+        (
+            anchor.join("Roles/ProbeRetainedRole.xml"),
+            Arc::new(role.into_bytes()),
+        ),
+    ];
+    let context = DescriptorContext::with_files(&anchor, "2.21", &descriptors).unwrap();
+    let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+    let rights = |allowed, set_for_new_objects| {
+        let model = RoleRightsModel {
+            set_for_new_objects,
+            objects: vec![RoleObjectRightsModel {
+                reference: RoleObjectReference::direct(facts.uuid.parse().unwrap()),
+                rights: vec![RoleRightModel {
+                    uuid: "aa6448f2-be0f-42ea-ba26-1af7f52b5b65".parse().unwrap(),
+                    value: allowed,
+                    restriction: None,
+                }],
+            }],
+            ..RoleRightsModel::default()
+        };
+        deflate(
+            &RoleRightsBody::from_model(&model)
+                .unwrap()
+                .plaintext()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let mut bodies = BTreeMap::from([
+        ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
+        (
+            "version".to_owned(),
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+        ),
+        (rights_name.clone(), rights(true, false)),
+    ]);
+    for entry in context.index.objects.values() {
+        let (_, xml) = descriptors
+            .iter()
+            .find(|(path, _)| *path == entry.path)
+            .unwrap();
+        let descriptor = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        bodies.insert(entry.uuid.clone(), deflate(&descriptor).unwrap());
+    }
+    let members = bodies
+        .keys()
+        .cloned()
+        .chain(["versions".to_owned()])
+        .collect::<Vec<_>>();
+    bodies.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&members, || {
+            uuid::Uuid::new_v4().to_string()
+        }))
+        .unwrap(),
+    );
+    let time = Timestamp::new(2026, 12, 5, 3, 4, 5).unwrap();
+    let row = |file_name: String, binary: Vec<u8>| ConfigRow {
+        file_name,
+        part_no: 0,
+        creation: time,
+        modified: time,
+        attributes: 0,
+        data_size: binary.len() as u64,
+        binary,
+    };
+    let active = bodies
+        .into_iter()
+        .map(|(name, bytes)| row(name, bytes))
+        .collect::<Vec<_>>();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIG", &active)
+        .unwrap();
+
+    let versions = active
+        .iter()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let restamped = [
+        rights_name.clone(),
+        "root".to_owned(),
+        "version".to_owned(),
+        "versions".to_owned(),
+    ];
+    let next = ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &restamped, false)
+        .unwrap()
+        .blob;
+    let expected_rights = rights(false, set_for_new_objects);
+    let mut stage = vec![
+        row(rights_name.clone(), expected_rights.clone()),
+        row("versions".into(), next),
+    ];
+    stage.extend(
+        active
+            .iter()
+            .filter(|row| matches!(row.file_name.as_str(), "root" | "version"))
+            .cloned(),
+    );
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    (scratch, active, stage)
+}
+
+#[test]
+fn existing_file_role_rights_replaces_only_the_retained_body() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, active, stage) = staged_role_rights(false);
+    let image = scratch.0.join("1Cv8.1CD");
+    let staged_image = fs::read(&image).unwrap();
+    let report = file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    assert_eq!(fs::read(report.backup.unwrap()).unwrap(), staged_image);
+    let rights_name = &stage[0].file_name;
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let observed = db.config_rows("CONFIG").unwrap();
+    assert_eq!(
+        observed
+            .iter()
+            .find(|record| &record.file_name == rights_name),
+        Some(&stage[0]),
+    );
+    for record in active {
+        if &record.file_name != rights_name && record.file_name != "versions" {
+            assert!(
+                observed.contains(&record),
+                "unrelated configuration row changed"
+            );
+        }
+    }
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(db);
+    let applied = fs::read(&image).unwrap();
+    assert!(
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(image).unwrap(), applied);
+}
+
+#[test]
+fn existing_file_role_rights_rejects_an_invalid_body_or_missing_security_relation() {
+    use ibcmd_config_apply::{file_apply, restructure::names::deflate};
+    use ibcmd_filedb::Mutation;
+
+    let (invalid, _, mut stage) = staged_role_rights(false);
+    stage[0].binary = deflate(b"invalid Rights body").unwrap();
+    stage[0].data_size = stage[0].binary.len() as u64;
+    open_for_write(&invalid.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    refusal_preserves_file(&invalid, "invalid staged Role Rights", || {
+        file_apply::apply(&invalid.0, Some(FIXTURE_PROFILE))
+    });
+
+    let (missing, _, _) = staged_role_rights(false);
+    open_for_write(&missing.0)
+        .unwrap()
+        .mutate(&[Mutation::Drop {
+            table: "V8USERSMATKEYS",
+        }])
+        .unwrap();
+    refusal_preserves_file(&missing, "v8usersmatkeys", || {
+        file_apply::apply(&missing.0, Some(FIXTURE_PROFILE))
+    });
+}
+
+#[test]
+fn existing_file_role_rights_refuses_changed_defaults() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, _, _) = staged_role_rights(true);
+    refusal_preserves_file(
+        &scratch,
+        "retained Role Rights default policy changed",
+        || file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)),
+    );
+}
+
+#[test]
+fn existing_file_role_rights_refuses_trailing_compressed_bytes() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, _, mut stage) = staged_role_rights(false);
+    stage[0].binary.push(0);
+    stage[0].data_size = stage[0].binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    refusal_preserves_file(&scratch, "trailing byte", || {
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+    });
+}
+
+#[test]
+fn existing_file_role_rights_refuses_an_unrelated_version_stamp() {
+    use ibcmd_config_apply::file_apply;
+
+    let (scratch, active, mut stage) = staged_role_rights(false);
+    let unrelated = active
+        .iter()
+        .find(|row| uuid::Uuid::parse_str(&row.file_name).is_ok())
+        .unwrap();
+    stage[1].binary = ibcmd_module_blob::patch_versions_blob_bytes(
+        &stage[1].binary,
+        std::slice::from_ref(&unrelated.file_name),
+        false,
+    )
+    .unwrap()
+    .blob;
+    stage[1].data_size = stage[1].binary.len() as u64;
+    stage.push(unrelated.clone());
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    refusal_preserves_file(&scratch, "changes unrelated versions", || {
+        file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+    });
+}
+
 #[derive(Clone, Copy)]
 enum FileHelpIndexCase {
     Stale,

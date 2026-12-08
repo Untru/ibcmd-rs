@@ -80,7 +80,15 @@ impl DirectorySource {
         xml_to_edt(self, options)
     }
     pub fn edt_to_xml(&self, options: &ConversionOptions) -> Result<DirectoryConversion, EdtError> {
-        edt_to_xml(self, options)
+        edt_to_xml(self, options, None)
+    }
+    /// Convert an extension using the verified base metadata for inherited fields.
+    pub fn edt_to_xml_with_base(
+        &self,
+        options: &ConversionOptions,
+        base_source: &Path,
+    ) -> Result<DirectoryConversion, EdtError> {
+        edt_to_xml(self, options, Some(base_source))
     }
 }
 impl DirectoryConversion {
@@ -363,6 +371,7 @@ fn xml_to_edt(
 fn edt_to_xml(
     source: &DirectorySource,
     options: &ConversionOptions,
+    base_source: Option<&Path>,
 ) -> Result<DirectoryConversion, EdtError> {
     source.require_project()?;
     let version = codec::options(options)?;
@@ -540,7 +549,13 @@ fn edt_to_xml(
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination, version)?;
+                descriptors.write_designer(&destination, version, base_source)?;
+                if version == FormatVersion::new(2, 20) {
+                    crate::dcs_defaults::write(
+                        &destination,
+                        rendered.entries.iter().map(|entry| entry.path.as_str()),
+                    )?;
+                }
                 Inventory::scan(&destination)?
             } else {
                 rendered

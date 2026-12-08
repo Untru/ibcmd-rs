@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     CONFIG_ROW_PART_BYTES, PublicationPlan,
-    check::{Rows, check_change},
+    check::{Rows, check_change, is_service},
     merge_services, same_backend,
     structural::{self, StructuralFacts},
 };
@@ -61,6 +61,7 @@ pub struct ChangeContext {
     structural: Option<StructuralFacts>,
     structural_build: Option<ExistingStructuralBuild>,
     file_enum_order: bool,
+    file_role_rights: Option<String>,
 }
 
 impl ChangeContext {
@@ -79,6 +80,7 @@ impl ChangeContext {
             structural: None,
             structural_build: None,
             file_enum_order: false,
+            file_role_rights: None,
         })
     }
 
@@ -93,6 +95,11 @@ impl ChangeContext {
 
     pub(crate) fn with_file_enum_order(mut self) -> Self {
         self.file_enum_order = true;
+        self
+    }
+
+    pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
+        self.file_role_rights = Some(body);
         self
     }
 }
@@ -184,7 +191,8 @@ pub fn plan_change(
         help = check_change(
             source,
             context.profile,
-            matches!(now, StoredTimestamp::File(_)),
+            matches!(now, StoredTimestamp::File(_)) && context.file_role_rights.is_none(),
+            context.file_role_rights.as_deref(),
         )?;
         None
     };
@@ -201,6 +209,13 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(body) = context.file_role_rights.as_deref() {
+        // Keep unrelated preimages. The ordinary generation's checked
+        // service rows travel with the new Rights body and versions map.
+        output
+            .staged
+            .retain(|row| row.name.eq_ignore_ascii_case(body) || is_service(&row.name));
+    }
     let replaced = output
         .staged
         .iter()

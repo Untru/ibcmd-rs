@@ -30,13 +30,13 @@ pub use model_tree::{
     ModelTreeChange, ModelTreeDiagnostic, ModelTreeInput, ModelTreeOptions, ModelTreeOutput,
     translate_model_trees,
 };
-pub use settings::StoragePreferences;
+pub use settings::{StoragePreferences, fills_empty_nstr_translations};
 pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_languages};
 
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -61,6 +61,7 @@ pub enum Storage {
 pub enum KeyCase {
     Exact,
     Folded,
+    LanguageToolContext { case_sensitive: bool },
 }
 
 #[derive(Debug)]
@@ -120,7 +121,9 @@ struct IndexKey {
 pub struct DictionaryProject {
     owner: String,
     languages: Vec<edt_languages::LanguageManifest>,
+    interface_contexts: HashMap<String, HashSet<String>>,
     entries: Vec<TranslationEntry>,
+    key_separators: Vec<Box<[usize]>>,
     exact: HashMap<IndexKey, Vec<usize>>,
     folded: HashMap<IndexKey, Vec<usize>>,
 }
@@ -217,6 +220,16 @@ impl DictionaryProject {
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
+                    if format.domain == Domain::Interface
+                        && format.storage == Storage::Context
+                        && let Some(resource) = &resource
+                    {
+                        project
+                            .interface_contexts
+                            .entry(language.clone())
+                            .or_default()
+                            .insert(resource.clone());
+                    }
                     for property in properties::parse(&path, &text, extension == "lstr")? {
                         let key = IndexKey {
                             domain: format.domain,
@@ -239,6 +252,9 @@ impl DictionaryProject {
                             key: property.key,
                             value: property.value,
                         });
+                        project
+                            .key_separators
+                            .push(property.key_separators.into_boxed_slice());
                         project.exact.entry(key).or_default().push(index);
                         project.folded.entry(folded_key).or_default().push(index);
                     }
@@ -252,6 +268,21 @@ impl DictionaryProject {
     pub fn owner(&self) -> &str {
         &self.owner
     }
+}
+
+pub(crate) fn has_interface_context(
+    projects: &[DictionaryProject],
+    owners: &[&str],
+    language: &str,
+    resource: &str,
+) -> bool {
+    projects.iter().any(|project| {
+        owners.contains(&project.owner.as_str())
+            && project
+                .interface_contexts
+                .get(language)
+                .is_some_and(|resources| resources.contains(resource))
+    })
 }
 
 pub struct Lookup<'a> {
@@ -283,6 +314,15 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
     let mut empty = Vec::new();
     for &owner in lookup.owners {
         for &storage in lookup.storages {
+            let native_context = storage == Storage::Context
+                && matches!(lookup.key_case, KeyCase::LanguageToolContext { .. });
+            let key_case = match lookup.key_case {
+                KeyCase::LanguageToolContext {
+                    case_sensitive: false,
+                } if native_context => KeyCase::Folded,
+                KeyCase::LanguageToolContext { .. } => KeyCase::Exact,
+                case => case,
+            };
             let (resource, text) = match (storage, lookup.context) {
                 (Storage::Context, Some((resource, key))) => (Some(resource.to_owned()), key),
                 (Storage::Context, None) => continue,
@@ -295,16 +335,45 @@ pub fn resolve<'a>(projects: &'a [DictionaryProject], lookup: &Lookup<'_>) -> Ou
                 storage,
                 language: lookup.language.to_ascii_lowercase(),
                 resource,
-                text: normalize_key(storage, text, lookup.key_case),
+                text: normalize_key(storage, text, key_case),
             };
             for project in projects.iter().filter(|project| project.owner == owner) {
-                let index = match lookup.key_case {
-                    KeyCase::Exact => &project.exact,
-                    KeyCase::Folded => &project.folded,
+                let index = if key_case == KeyCase::Folded {
+                    &project.folded
+                } else {
+                    &project.exact
                 };
                 let Some(matches) = index.get(&key) else {
                     continue;
                 };
+                if native_context
+                    && let Some((&last, previous)) = matches.split_last()
+                    && !previous.is_empty()
+                {
+                    if previous
+                        .iter()
+                        .any(|&index| project.key_separators[index] != project.key_separators[last])
+                    {
+                        return Outcome::Conflict(
+                            matches
+                                .iter()
+                                .map(|&index| &project.entries[index])
+                                .collect(),
+                        );
+                    }
+                    if previous
+                        .iter()
+                        .all(|&index| project.entries[index].file == project.entries[last].file)
+                    {
+                        // EDT loads each segmented context key in file order.
+                        let entry = &project.entries[last];
+                        if !entry.value.is_empty() {
+                            return Outcome::Translated(entry);
+                        }
+                        empty.push(entry);
+                        continue;
+                    }
+                }
                 let mut entries = matches.iter().map(|&index| &project.entries[index]);
                 let Some(first) = entries.find(|entry| !entry.value.is_empty()) else {
                     empty.extend(matches.iter().map(|&index| &project.entries[index]));
@@ -399,8 +468,8 @@ fn normalize_key(storage: Storage, text: &str, key_case: KeyCase) -> String {
         }
     };
     match key_case {
-        KeyCase::Exact => text.to_owned(),
         KeyCase::Folded => text.chars().map(fold_char).collect(),
+        _ => text.to_owned(),
     }
 }
 
