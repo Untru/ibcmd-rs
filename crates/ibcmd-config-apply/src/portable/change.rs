@@ -15,9 +15,9 @@ use ibcmd_restructure_engine::restructure::{
 use uuid::Uuid;
 
 use super::{
-    CONFIG_ROW_PART_BYTES, PublicationPlan,
+    CONFIG_ROW_PART_BYTES, EdsPublication, PublicationPlan,
     check::{Rows, check_change, is_service},
-    same_backend,
+    merge_services, same_backend,
     structural::{self, StructuralFacts},
 };
 use crate::restructure::plan::NameAllocation;
@@ -32,19 +32,22 @@ pub enum ExistingStructuralBuild {
 }
 
 impl ExistingStructuralBuild {
+    pub fn profile(self) -> BootstrapProfile {
+        match self {
+            Self::Platform83_2214 => BootstrapProfile::Platform83,
+            Self::Platform85_1529 => BootstrapProfile::Platform85,
+        }
+    }
+
     fn name_allocation(self, profile: BootstrapProfile) -> Result<NameAllocation> {
-        let (expected, allocation) = match self {
-            Self::Platform83_2214 => (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
-            Self::Platform85_1529 => (
-                BootstrapProfile::Platform85,
-                NameAllocation::Platform85_1529,
-            ),
-        };
         ensure!(
-            expected == profile,
+            self.profile() == profile,
             "exact structural build does not match target profile"
         );
-        Ok(allocation)
+        Ok(match self {
+            Self::Platform83_2214 => NameAllocation::AppendOnly,
+            Self::Platform85_1529 => NameAllocation::Platform85_1529,
+        })
     }
 }
 
@@ -62,6 +65,7 @@ pub struct ChangeContext {
     structural_build: Option<ExistingStructuralBuild>,
     file_enum_order: bool,
     file_role_rights: Option<String>,
+    file_eds_field: Option<EdsPublication>,
 }
 
 impl ChangeContext {
@@ -81,6 +85,7 @@ impl ChangeContext {
             structural_build: None,
             file_enum_order: false,
             file_role_rights: None,
+            file_eds_field: None,
         })
     }
 
@@ -101,6 +106,15 @@ impl ChangeContext {
     pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
         self.file_role_rights = Some(body);
         self
+    }
+
+    pub(crate) fn with_file_eds_field(mut self, publication: EdsPublication) -> Self {
+        self.file_eds_field = Some(publication);
+        self
+    }
+
+    pub(crate) fn has_file_eds_field(&self) -> bool {
+        self.file_eds_field.is_some()
     }
 }
 
@@ -176,7 +190,8 @@ pub fn plan_change(
             .context("File Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
-    let mut structural = if enum_order.is_some() {
+    let mut help = Vec::new();
+    let mut structural = if enum_order.is_some() || context.has_file_eds_field() {
         None
     } else if let Some(facts) = &context.structural {
         Some(structural::decide(
@@ -187,7 +202,12 @@ pub fn plan_change(
             context.structural_build.context("metadata descriptor changes require a typed service transition; existing File structural publication requires an explicit exact supported build (8.3.27.2214 or 8.5.1.1529)")?.name_allocation(context.profile)?,
         )?)
     } else {
-        check_change(source, context.profile, context.file_role_rights.as_deref())?;
+        help = check_change(
+            source,
+            context.profile,
+            matches!(now, StoredTimestamp::File(_)) && context.file_role_rights.is_none(),
+            context.file_role_rights.as_deref(),
+        )?;
         None
     };
     for row in source
@@ -231,6 +251,9 @@ pub fn plan_change(
             structural::replace(&mut output.params, &row.name, &row.bytes, true, now)?;
         }
     }
+    if let Some(eds) = &context.file_eds_field {
+        eds.publish(&mut output, now)?;
+    }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
             &mobile,
@@ -241,6 +264,7 @@ pub fn plan_change(
         warnings
             .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
     }
+    merge_services(&mut output.files, &help, now)?;
     output.validate_for_portable_apply()?;
     output.fingerprint()?;
     Ok(PublicationPlan {

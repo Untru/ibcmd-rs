@@ -46,7 +46,7 @@ fn predefined_role(name: &str) -> bool {
 /// The measured File core has tables outside the DBMS-facing DBSchema.
 /// Require those exact names plus every relation declared by the held schema,
 /// not just the columns whose numbers resemble the proposed allocation.
-fn require_relation_inventory(session: &WriteSession, schema: &DbSchema) -> Result<()> {
+pub(super) fn require_relation_inventory(session: &WriteSession, schema: &DbSchema) -> Result<()> {
     let declared = super::repair::physical_names(schema)?;
     let core = super::repair::measured_core_catalog()?
         .into_iter()
@@ -180,6 +180,7 @@ fn only_physical(schema: &DbSchema, owner: &str) -> Result<PhysicalTable> {
 enum Copy {
     Source(usize),
     NewEmptyString,
+    NewEmptyReference,
     NewVersion,
 }
 
@@ -356,6 +357,20 @@ pub(super) fn prepare(
                 additions += 1;
                 copy.push(Copy::NewEmptyString);
             }
+            ColumnValue::Default {
+                value: NativeDefault::EmptyReference,
+                column_type: SqlType::Reference,
+                when: None,
+            } => {
+                ensure!(
+                    !column.nullable
+                        && column.sql_type == SqlType::Reference
+                        && !before.columns.iter().any(|old| old.name == column.name),
+                    "unmeasured Catalog reference default target"
+                );
+                additions += 1;
+                copy.push(Copy::NewEmptyReference);
+            }
             _ => anyhow::bail!("unmeasured existing Catalog File migration value"),
         }
     }
@@ -379,6 +394,7 @@ pub(super) fn prepare(
                     Ok(match value {
                         Copy::Source(slot) => row[*slot].clone(),
                         Copy::NewEmptyString => Cell::String(String::new()),
+                        Copy::NewEmptyReference => Cell::Binary(vec![0; 16]),
                         Copy::NewVersion => {
                             Cell::RowVersion(ibcmd_filedb::regenerated_row_version(ordinal)?)
                         }

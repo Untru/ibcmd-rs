@@ -56,6 +56,9 @@ use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
     AdditionalIndexesMapping, CompileAxes, CompileRequest, SourcePayload, compile_source,
 };
+use crate::metadata_model::descriptor_patch::{
+    compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
+};
 use crate::module_blob::{
     CommonModuleXmlProperties, InterfaceAssetSource, MetadataSource, MetadataSourceContext,
     PredefinedPatch, SimpleMetadataXmlProperties, VersionReplacement,
@@ -64,14 +67,14 @@ use crate::module_blob::{
     form_body_base_free_blockers, form_body_base_free_compilation_blockers, hex_sha256,
     interface_asset_plaintext, metadata_xml_base_free_blockers, module_blob_text_sha256,
     pack_business_process_flowchart_blob_from_xml, pack_command_interface_blob_from_xml,
-    pack_common_module_metadata_blob_from_xml, pack_exchange_plan_content_blob_from_xml,
-    pack_ext_picture_blob_from_xml_and_bytes, pack_form_body_blob_from_form_xml_base_free,
+    pack_exchange_plan_content_blob_from_xml, pack_ext_picture_blob_from_xml_and_bytes,
+    pack_form_body_blob_from_form_xml_base_free,
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_help_blob_from_parts,
     pack_interface_asset_blob, pack_module_blob_container_bytes, pack_role_rights_blob_base_free,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
-    pack_simple_metadata_blob_from_xml_with_source, pack_style_body_blob_from_xml,
-    parse_common_module_xml_properties, parse_ext_picture_file_name_from_xml,
-    parse_help_pages_from_xml, parse_simple_metadata_xml_properties, parse_template_type_from_xml,
+    pack_style_body_blob_from_xml, parse_common_module_xml_properties,
+    parse_ext_picture_file_name_from_xml, parse_help_pages_from_xml,
+    parse_simple_metadata_xml_properties, parse_template_type_from_xml,
     patch_predefined_data_blob_from_xml, patch_versions_blob_bytes,
     patch_versions_blob_bytes_allowing_additions, predefined_data_base_free_blockers,
     raw_deflated_first_base64_payload_sha256, raw_deflated_help_content_sha256,
@@ -3643,7 +3646,7 @@ pub fn stage_common_module_metadata(
     )?;
     let required = required_base_key(&dependency, "CommonModule metadata XML")?;
     let base_metadata_blob = fetch_config_blob(&sql, &args.database, required.as_str())?;
-    let packed_metadata = pack_common_module_metadata_blob_from_xml(&base_metadata_blob, &xml)?;
+    let packed_metadata = compile_common_module_descriptor_blob(&base_metadata_blob, &xml)?;
     if packed_metadata.properties.uuid != module_id {
         return Err(anyhow!(
             "XML CommonModule uuid {} does not match --module-id {}",
@@ -5578,8 +5581,7 @@ fn prepare_metadata_object_stage_for_files(
     if template {
         crate::compiler::bodies::mxl_native::inflate_template_patch(&base_metadata_blob)?;
     }
-    let mut packed_metadata =
-        pack_simple_metadata_blob_from_xml_with_source(&base_metadata_blob, &xml, source)?;
+    let mut packed_metadata = compile_or_patch_descriptor_blob(&base_metadata_blob, &xml, source)?;
     if template {
         packed_metadata.blob =
             crate::compiler::bodies::mxl_native::preserve_identical_template_blob(
@@ -8114,7 +8116,7 @@ fn prepare_common_module_object_stage_with_source(
     )?;
     let required = required_base_key(&dependency, "CommonModule metadata XML")?;
     let base_metadata_blob = fetch_config_blob(sql, database, required.as_str())?;
-    let packed_metadata = pack_common_module_metadata_blob_from_xml(&base_metadata_blob, &xml)?;
+    let packed_metadata = compile_common_module_descriptor_blob(&base_metadata_blob, &xml)?;
     let module_body_id = format!("{module_id}.0");
     let (text_bytes, module_blob, module_blob_sha256) = if has_module_body {
         let packed_module =
@@ -13982,8 +13984,9 @@ mod tests {
                 .contains("metadata XML requires active base blob")
         );
         assert!(
-            row.reason
-                .contains("pack_simple_metadata_blob_from_xml_with_source")
+            row.reason.contains(
+                "incremental staging compiles or patches against the active metadata blob"
+            )
         );
         assert!(row.reason.contains("full Catalog metadata compiler"));
 
@@ -14000,7 +14003,7 @@ mod tests {
         );
         assert!(
             row.reason
-                .contains("pack_common_module_metadata_blob_from_xml")
+                .contains("compiles CommonModule metadata through ibcmd-metadata-model")
         );
 
         let row = report

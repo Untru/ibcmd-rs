@@ -45,9 +45,11 @@ use crate::{
         CompileAxes, CompileRequest, PrepackedSource, SourcePayload,
         overlay::compile_overlay_with_retained_budget,
     },
+    metadata_model::descriptor_patch::{
+        compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
+    },
     module_blob::{
-        pack_command_interface_blob_from_xml, pack_common_module_metadata_blob_from_xml,
-        pack_form_body_blob_from_form_xml, pack_simple_metadata_blob_from_xml,
+        pack_command_interface_blob_from_xml, pack_form_body_blob_from_form_xml,
         patch_versions_blob_bytes_allowing_additions,
     },
     mssql_dump::StorageImageSourceExportReport,
@@ -1739,11 +1741,11 @@ impl OverlayCodec for CliOverlayCodec<'_> {
             .ok_or_else(|| format!("no source was retained for `{key}`"))?;
         let packed = match source.family {
             OverlaySourceFamily::MetadataXml => {
-                pack_simple_metadata_blob_from_xml(base.packed_payload(), &source.bytes)
+                compile_or_patch_descriptor_blob(base.packed_payload(), &source.bytes, None)
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::CommonModuleXml => {
-                pack_common_module_metadata_blob_from_xml(base.packed_payload(), &source.bytes)
+                compile_common_module_descriptor_blob(base.packed_payload(), &source.bytes)
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::CommandInterface => {

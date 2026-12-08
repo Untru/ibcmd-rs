@@ -12,6 +12,11 @@ use ibcmd_config_apply::{file_apply, restructure::bootstrap::BootstrapProfile, s
 use ibcmd_filedb::{Cell, ConfigRow, FieldKind, FileDb, Mutation, Timestamp, open_for_write};
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
 use ibcmd_restructure::names::{DbNames, deflate};
+use ibcmd_restructure::service_cache::rows::{NAMES_TABLES, XDTO};
+use ibcmd_restructure_engine::restructure::{
+    caches::{names_tables::NamesTables, xdto_types::reference_property},
+    xdto::Model,
+};
 use uuid::Uuid;
 
 #[path = "../../../tests/common/owner_members.rs"]
@@ -51,6 +56,17 @@ fn stage_with_other(path: &Path, profile: BootstrapProfile, extra: bool, other: 
 }
 
 fn stage_cohort(path: &Path, profile: BootstrapProfile, extra: bool, other: bool, templates: bool) {
+    stage_catalog(path, profile, extra, other, templates, None);
+}
+
+fn stage_catalog(
+    path: &Path,
+    profile: BootstrapProfile,
+    extra: bool,
+    other: bool,
+    templates: bool,
+    reference: Option<&str>,
+) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (base, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -92,11 +108,21 @@ fn stage_cohort(path: &Path, profile: BootstrapProfile, extra: bool, other: bool
     let mut children =
         owner_members::attribute_xml(&Uuid::from_u128(0x817001).to_string(), "StableText", true);
     if extra {
-        children.push_str(&owner_members::attribute_xml(
-            &Uuid::from_u128(0x817002).to_string(),
-            "ExtraText",
-            true,
-        ));
+        let mut attribute =
+            owner_members::attribute_xml(&Uuid::from_u128(0x817002).to_string(), "ExtraText", true);
+        if let Some(target) = reference {
+            let start = attribute.find("<Type>").unwrap();
+            let end = start + attribute[start..].find("</Type>").unwrap() + "</Type>".len();
+            attribute.replace_range(
+                start..end,
+                &format!("<Type><v8:Type>cfg:CatalogRef.{target}</v8:Type></Type>"),
+            );
+            attribute = attribute.replace(
+                r#"<FillValue xsi:type="xs:string"/>"#,
+                r#"<FillValue xsi:nil="true"/>"#,
+            );
+        }
+        children.push_str(&attribute);
     }
     let template = fs::read_to_string(fixtures.join(catalog)).unwrap();
     let catalog = owner_members::append_children(&template, &children);
@@ -214,16 +240,39 @@ fn names(db: &mut FileDb) -> DbNames {
 
 #[test]
 fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
+    verify_catalog_addition(None);
+}
+
+#[test]
+fn existing_catalog_adds_direct_reference_preserving_population_and_repeat() {
+    for target in ["CovTemplate", "OtherCatalog"] {
+        verify_catalog_addition(Some(target));
+    }
+}
+
+fn verify_catalog_addition(reference: Option<&str>) {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let other = reference == Some("OtherCatalog");
         let scratch = fixture();
-        stage(&scratch.0, profile, false);
+        stage_with_other(&scratch.0, profile, false, other);
         apply_exact(&scratch.0, profile).unwrap();
         let mut db = FileDb::open(&scratch.0).unwrap();
         let before_names = names(&mut db);
+        let retained = before_names
+            .number_of(&Uuid::from_u128(0x817001).to_string(), "Fld")
+            .unwrap();
+        let retained_column = format!("_FLD{retained}");
         let owner = before_names
             .entries
             .iter()
-            .find(|e| e.kind == "Reference")
+            .filter(|entry| entry.kind == "Reference")
+            .find(|entry| {
+                db.table(&format!("_Reference{}", entry.number))
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .any(|field| field.name == retained_column)
+            })
             .unwrap();
         let table = format!("_Reference{}", owner.number);
         let original_def = db.table(&table).unwrap().clone();
@@ -268,7 +317,7 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         let old = db.rows(&table).unwrap();
         db.verify_table_indexes(&table).unwrap();
         drop(db);
-        stage(&scratch.0, profile, true);
+        stage_catalog(&scratch.0, profile, true, other, false, reference);
         let image = scratch.0.join("1Cv8.1CD");
         let backup = ibcmd_filedb::backup_file(&scratch.0);
         let before = fs::read(&image).unwrap();
@@ -308,7 +357,11 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
             after_names.number_of(&Uuid::from_u128(0x817001).to_string(), "Fld"),
             before_names.number_of(&Uuid::from_u128(0x817001).to_string(), "Fld")
         );
-        let added_field = format!("_FLD{added}");
+        let (added_field, default) = if reference.is_some() {
+            (format!("_FLD{added}RREF"), Cell::Binary(vec![0; 16]))
+        } else {
+            (format!("_FLD{added}"), Cell::String(String::new()))
+        };
         let def = db.table(&table).unwrap().clone();
         let actual = db.rows(&table).unwrap();
         assert_eq!(actual.len(), old.len());
@@ -316,7 +369,11 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         for (ordinal, (actual, old)) in actual.iter().zip(&old).enumerate() {
             for (field, cell) in def.fields.iter().zip(actual) {
                 if field.name == added_field {
-                    assert_eq!(cell, &Cell::String(String::new()));
+                    if reference.is_some() {
+                        assert_eq!(field.kind, FieldKind::Binary);
+                        assert_eq!(field.length, 16);
+                    }
+                    assert_eq!(cell, &default);
                 } else if field.kind == FieldKind::RowVersion {
                     let mut expected = [0; 16];
                     for half in expected.chunks_exact_mut(8) {
@@ -336,10 +393,44 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         }
         db.verify_table_indexes(&table).unwrap();
         assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let reference_table = reference.map(|target| {
+            let params = db.config_rows("PARAMS").unwrap();
+            let cache = |name| {
+                let row = params.iter().find(|row| row.file_name == name).unwrap();
+                ibcmd_restructure::names::inflate(&row.binary).unwrap()
+            };
+            let names = NamesTables::parse(&cache(NAMES_TABLES)).unwrap();
+            let binding = names
+                .entries
+                .iter()
+                .find(|entry| entry.name == format!("Catalog.{target}"))
+                .unwrap();
+            let model = Model::open(&cache(XDTO)).unwrap();
+            let field = reference_property("ExtraText", &format!("CatalogRef.{target}"), false);
+            assert!(
+                std::str::from_utf8(model.xml())
+                    .unwrap()
+                    .contains(field.trim())
+            );
+            binding.table.as_ref().unwrap().sql.clone()
+        });
         drop(db);
         let mut session = open_for_write(&scratch.0).unwrap();
         let after = file::read(&mut session).unwrap();
         assert!(after.configuration.validate().unwrap().staged.is_none());
+        if let Some(target) = reference_table {
+            use ibcmd_restructure::schema::{DbSchema, TypeEntry};
+
+            let schema = DbSchema::parse(&after.configuration.published_schema).unwrap();
+            let view = schema.named(table.trim_start_matches('_')).unwrap();
+            let fields = view.fields().unwrap();
+            let field = fields
+                .iter()
+                .find(|field| field.name == format!("Fld{added}"))
+                .unwrap();
+            assert_eq!(field.types, [TypeEntry::new("R", 0, 0, &target, 3)]);
+            assert!(!field.nullable);
+        }
         drop(session);
         let published = fs::read(&image).unwrap();
         assert!(apply_exact(&scratch.0, profile).unwrap().nothing_to_apply);
@@ -350,6 +441,43 @@ fn existing_catalog_adds_ordinary_string_preserving_population_and_repeat() {
         );
         assert_eq!(fs::read(&image).unwrap(), published);
         assert_eq!(fs::read(&backup).unwrap(), before);
+    }
+}
+
+#[test]
+fn existing_catalog_refuses_duplicate_reference_target_binding() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage(&scratch.0, profile, false);
+        apply_exact(&scratch.0, profile).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut params = db.config_rows("PARAMS").unwrap();
+        drop(db);
+        let row = params
+            .iter_mut()
+            .find(|row| row.file_name == NAMES_TABLES)
+            .unwrap();
+        let mut names =
+            NamesTables::parse(&ibcmd_restructure::names::inflate(&row.binary).unwrap()).unwrap();
+        let duplicate = names
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Catalog.CovTemplate")
+            .unwrap()
+            .clone();
+        names.entries.push(duplicate);
+        row.binary = deflate(&names.render()).unwrap();
+        row.data_size = row.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        stage_catalog(&scratch.0, profile, true, false, false, Some("CovTemplate"));
+        assert_refusal(
+            &scratch.0,
+            profile,
+            "does not uniquely bind its type in NamesTables",
+        );
     }
 }
 

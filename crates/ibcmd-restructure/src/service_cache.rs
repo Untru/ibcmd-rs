@@ -50,6 +50,21 @@ pub const DB_NAMES_EXTENSION_VERSION_PREFIX: &str = "DBNamesVersion-DBNames-Ext-
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+
+/// Native master index streams. Per-SHA records have a different name shape.
+pub const HELP_SEARCH_FILE_PREFIXES: [&str; 3] = ["userDocs", "userPostings", "userVocabulary"];
+pub const HELP_PAGE_UUID: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+
+pub fn help_search_file_names(language: &str) -> [String; 3] {
+    HELP_SEARCH_FILE_PREFIXES.map(|prefix| format!("{prefix}_{language}.bin"))
+}
+
+pub fn help_search_document_owner(url: &str) -> Option<&str> {
+    let (owner, page) = url
+        .strip_prefix("v8config://mdobject/id")?
+        .split_once('/')?;
+    (page == HELP_PAGE_UUID && ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes())).then_some(owner)
+}
 /// The native prospective Files/Params publication suffix.
 pub const PROSPECTIVE_SERVICE_SUFFIX: &str = "NEW";
 pub use ibcmd_schema::external_data_source::{

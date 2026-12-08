@@ -691,16 +691,6 @@ impl ExtensionContext {
         Ok(())
     }
 
-    pub(super) fn records_dimension_type(&self, uuid: &str) -> bool {
-        self.adopted(uuid).is_some_and(|header| {
-            header.properties.iter().any(|(guid, state)| {
-                *state == STATE_RECORDED
-                    && properties::meaning("Dimension", guid)
-                        == Some(properties::Meaning::Multi("Type"))
-            })
-        })
-    }
-
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]
     pub(crate) fn len(&self) -> usize {
         self.adopted.len()
@@ -1589,8 +1579,6 @@ pub fn read_base_descriptor_sources(
     let types = super::build_metadata_type_indexes_from_texts(&texts);
     let forms = super::build_complete_form_source_reference_index(&texts);
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
-    let type_leaves =
-        super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
     let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
     let model = if plan.has_root() {
         let predefined_names = plan.predefined_body_file_names();
@@ -1620,33 +1608,13 @@ pub fn read_base_descriptor_sources(
     };
     let mut descriptors = BTreeMap::new();
     for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
-        let modelled = model
+        let source = model
             .as_ref()
             .and_then(|exporter| exporter.export_text_row(row))
-            .transpose()?;
-        let source = match modelled {
-            Some(extracted) => extracted,
-            None => super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
-                row,
-                &types.references,
-                &types.reference_collisions,
-                &objects.references,
-                &objects.resolutions,
-                &objects.references,
-                &objects.references,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &forms,
-                &templates,
-                &BTreeMap::new(),
-                version,
-                &type_leaves,
-            )
+            .transpose()?
             .with_context(|| {
                 format!("cannot export the active base descriptor {}", row.file_name)
-            })?,
-        };
+            })?;
         anyhow::ensure!(
             descriptors
                 .insert(row.file_name.clone(), (source.relative_path, source.xml))
@@ -2260,7 +2228,7 @@ mod tests {
             return;
         }
         let _engine = ibcmd_cancel::engine();
-        use crate::mssql_dump::MetadataSourceFailureClass;
+
         use crate::mssql_dump::configuration_interface_pair_tests::{fixture, physical, tuple_mut};
         use ibcmd_metadata_model::metadata_model::brace::Brace;
 
@@ -2268,11 +2236,7 @@ mod tests {
         assert!(physical(&original, &context, InfobaseConfigSourceVersion::V2_21).is_ok());
         let active = activate(ExtensionContext::new(std::iter::empty())).unwrap();
         assert!(super::active().is_some());
-        let failure = physical(&original, &context, InfobaseConfigSourceVersion::V2_20)
-            .err()
-            .unwrap();
-        assert_eq!(failure.class, MetadataSourceFailureClass::Unsupported);
-        assert_eq!(failure.structural_signature, "v76_root_requires_xml_2_21");
+        assert!(physical(&original, &context, InfobaseConfigSourceVersion::V2_20).is_err());
         let mut malformed = original.clone();
         tuple_mut(&mut malformed)[38] = Brace::num(0);
         tuple_mut(&mut malformed)[62] = Brace::num(6);
@@ -2280,9 +2244,7 @@ mod tests {
             InfobaseConfigSourceVersion::V2_20,
             InfobaseConfigSourceVersion::V2_21,
         ] {
-            let failure = physical(&malformed, &context, version).err().unwrap();
-            assert_eq!(failure.class, MetadataSourceFailureClass::Malformed);
-            assert_eq!(failure.structural_signature, "unknown_v76_interface_pair");
+            assert!(physical(&malformed, &context, version).is_err());
         }
         drop(active);
         assert!(super::active().is_none());

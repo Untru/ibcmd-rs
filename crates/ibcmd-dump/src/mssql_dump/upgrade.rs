@@ -405,7 +405,7 @@ fn upgrade_common_command(text: &str) -> Option<String> {
     if !LegacyMetadataRecordLayout::common_command_identity(member(text, ids.first()?), ids.len()) {
         return None;
     }
-    let (record, _) = members(text, list_open(text, &command[2])?)?;
+    let (record, record_close) = members(text, list_open(text, &command[2])?)?;
     if !LegacyMetadataRecordLayout::common_command_record(
         member(text, record.first()?),
         record.len(),
@@ -422,12 +422,19 @@ fn upgrade_common_command(text: &str) -> Option<String> {
     };
     let mut edits = vec![
         (trimmed(text, &command[0]), "1"),
-        (trimmed(text, &record[0]), "8"),
+        (
+            trimmed(text, &record[0]),
+            LegacyMetadataRecordLayout::COMMON_COMMAND_TARGET_REVISION,
+        ),
     ];
     if old_first {
         edits.push((trimmed(text, &first[0]), "4"));
         edits.push((first_close..first_close, ",\"\""));
     }
+    edits.push((
+        record_close..record_close,
+        LegacyMetadataRecordLayout::COMMON_COMMAND_DEFAULT_BEHAVIOR,
+    ));
     let mut out = String::with_capacity(text.len() + 8);
     let mut copied = 0;
     for (range, replacement) in edits {
@@ -905,11 +912,11 @@ mod tests {
 
     #[test]
     fn upgrades_old_common_command() {
-        let old = "{1,{2,{0,{2,a,b},{7,{3,0,{0},\"\",-1,-1,1,0},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}";
-        assert_eq!(
-            upgrade_common_command(old).unwrap(),
-            "{1,{2,{1,{2,a,b},{8,{4,0,{0},\"\",-1,-1,1,0,\"\"},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}"
-        );
+        let old7 = "{1,{2,{0,{2,a,b},{7,{3,0,{0},\"\",-1,-1,1,0},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}";
+        let expected = "{1,{2,{1,{2,a,b},{9,{4,0,{0},\"\",-1,-1,1,0,\"\"},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0,0}}},0}";
+        assert_eq!(upgrade_common_command(old7).unwrap(), expected);
+        let old8 = "{1,{2,{1,{2,a,b},{8,{4,0,{0},\"\",-1,-1,1,0,\"\"},3,{0},1,{0,0,0},0,{1,c},{\"Pattern\"},{h},0,0}}},0}";
+        assert_eq!(upgrade_common_command(old8).unwrap(), expected);
     }
 
     #[test]
