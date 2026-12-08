@@ -1450,11 +1450,66 @@ fn actual_file_existing_extension_bundle_and_cfe_stage_without_platform() {
         2
     );
     assert_eq!(reader.verify_index("CONFIGCASSAVE").unwrap(), stage.len());
+    let selected = reader
+        .extension_registry_inventory()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "ТестРасширение")
+        .unwrap();
+    let selected_prefix = format!(
+        "{}__",
+        ibcmd_mssql_extensions::mssql_extension_stage::extension_namespace_prefix(
+            selected.physical_id
+        )
+    );
+    let peer_stage = stage
+        .into_iter()
+        .filter(|row| !row.file_name.starts_with(&selected_prefix))
+        .collect::<Vec<_>>();
+    assert!(!peer_stage.is_empty());
     drop(reader);
     assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), original);
     let post = fs::read(&db).unwrap();
     assert!(!run(&import).status.success());
     assert_eq!(fs::read(&db).unwrap(), post);
+
+    let apply = [
+        "infobase",
+        "config",
+        "apply",
+        &dbarg,
+        profile,
+        &temparg,
+        "--extension=ТестРасширение",
+    ];
+    for rejected in [
+        "--user=FixtureUser",
+        "--session-terminate=force",
+        "--dynamic=force",
+    ] {
+        assert!(
+            !run(&[apply.as_slice(), &[rejected]].concat())
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&db).unwrap(), post);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), original);
+    }
+    let applied = run(&apply);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let published = fs::read(&db).unwrap();
+    assert_ne!(published, post);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), post);
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    assert_eq!(reader.config_rows("CONFIGCASSAVE").unwrap(), peer_stage);
+    drop(reader);
+    ok(&apply);
+    assert_eq!(fs::read(&db).unwrap(), published);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), post);
     assert_eq!(fs::read_dir(temp).unwrap().count(), 0);
 }
 

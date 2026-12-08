@@ -221,6 +221,19 @@ fn pg_count(reader: &mut PostgresMetadataReader<'_>, query: &str) -> Result<u64>
 }
 
 pub(in crate::dropin) fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> Result<()> {
+    pg_settled_state(reader, false)
+}
+
+pub(in crate::dropin) fn pg_settled_for_activation(
+    reader: &mut PostgresMetadataReader<'_>,
+) -> Result<()> {
+    pg_settled_state(reader, true)
+}
+
+fn pg_settled_state(
+    reader: &mut PostgresMetadataReader<'_>,
+    read_extension_stage: bool,
+) -> Result<()> {
     for table in [
         "configsave",
         "configcassave",
@@ -229,6 +242,9 @@ pub(in crate::dropin) fn pg_settled(reader: &mut PostgresMetadataReader<'_>) -> 
         "_extensionsrestructngs",
         "_yearoffset",
     ] {
+        if read_extension_stage && table == "configcassave" {
+            continue;
+        }
         ensure!(
             pg_count(reader, &format!("SELECT count(*) FROM ONLY public.{table}"))? == 0,
             "prepared or unfinished extension/main state"

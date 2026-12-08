@@ -10,8 +10,11 @@ use crate::infobase::{ConnectionRequest, PlatformNeed, resolve_connection};
 use crate::mssql_config_apply::BackupPolicy;
 
 pub(super) fn run(request: ApplyRequest) -> i32 {
-    let report = request.common.report.as_deref();
     APPLY.start();
+    if request.common.extension.is_some() {
+        return super::extension_bundle_import::activation::run_cli(&request, false);
+    }
+    let report = request.common.report.as_deref();
     match execute(&request) {
         Ok(value) if value.nothing_to_apply => {
             if let Some(path) = report
@@ -32,13 +35,8 @@ pub(super) fn run(request: ApplyRequest) -> i32 {
     }
 }
 
-pub(super) fn execute(
-    request: &ApplyRequest,
-) -> Result<ibcmd_config_apply::file_apply::FileApplyReport> {
+pub(super) fn require_options(request: &ApplyRequest) -> Result<()> {
     let common = &request.common;
-    if common.extension.is_some() {
-        bail!("Применение расширения в файловой базе ещё не реализовано собственным исполнителем");
-    }
     if request.dynamic == DynamicMode::Force {
         bail!(
             "Динамическое применение в файловой базе ещё не реализовано собственным исполнителем"
@@ -77,6 +75,17 @@ pub(super) fn execute(
             "Для файловой базы --recovery-backup SQL не используется: исходный файл сохраняется рядом как .ibcmd-rs.bak"
         );
     }
+    Ok(())
+}
+
+pub(super) fn execute(
+    request: &ApplyRequest,
+) -> Result<ibcmd_config_apply::file_apply::FileApplyReport> {
+    let common = &request.common;
+    if common.extension.is_some() {
+        bail!("Применение основной конфигурации не принимает --extension");
+    }
+    require_options(request)?;
     let password_env = common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW");
     let config = resolve_connection(ConnectionRequest {
         settings: common.settings.as_deref(),
