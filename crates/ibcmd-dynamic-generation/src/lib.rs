@@ -228,6 +228,22 @@ pub fn dynamic_generation_history(payload: &[u8]) -> Option<Vec<String>> {
     Some(history)
 }
 
+/// Verify the recorded UUID spelling before an integrity check resolves the
+/// history against the aliases. The name selectors compare their stored text.
+pub fn has_canonical_history_and_aliases<'a>(
+    marker: &[u8],
+    stored_names: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let canonical = |text: &str| uuid::Uuid::parse_str(text).is_ok_and(|id| id.to_string() == text);
+    dynamic_generation_history(marker).is_some_and(|history| {
+        history.iter().all(|id| canonical(id))
+            && stored_names.into_iter().all(|name| {
+                name.split_once(DYNAMIC_UPDATE_INFIX)
+                    .is_none_or(|(_, tail)| tail.get(..GENERATION_LEN).is_some_and(canonical))
+            })
+    })
+}
+
 /// The generation a stored name carries, as its rank in the history, and the
 /// position of its `_dynupdate_<generation>` part.
 ///

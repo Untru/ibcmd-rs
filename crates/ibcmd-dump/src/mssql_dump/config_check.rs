@@ -89,9 +89,15 @@ fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
     )?;
     check_dynamic_spelling(&active)?;
     check_dynamic_spelling(&staged)?;
-    if active.contains_key(super::DYNAMIC_UPDATE_MARKER_ROW) {
-        // The history marker is stored as plain braced text. The shared
-        // storage resolver validates the complete marker before choosing aliases.
+    if let Some(marker) = active.get(super::DYNAMIC_UPDATE_MARKER_ROW) {
+        // The marker and alias names use the same textual UUID spelling.
+        ensure!(
+            super::dynamic_generation::has_canonical_history_and_aliases(
+                marker,
+                active.keys().map(String::as_str)
+            ),
+            "malformed or noncanonical dynamic generation history or alias"
+        );
         active = memory(active)
             .with_staged(Vec::<(String, Arc<Vec<u8>>)>::new(), &[])?
             .into_rows()?;
@@ -623,7 +629,7 @@ mod tests {
 
     #[test]
     fn effective_check_uses_plain_dynamic_history_and_ignores_unlisted_aliases() {
-        let generation = uuid::Uuid::from_u128(1);
+        let generation = uuid::Uuid::from_u128(0xabc);
         let historical = uuid::Uuid::from_u128(2);
         let versions = format!(r#"{{1,2,"",{generation},"root",{generation}}}"#);
         let settled = Rows::from([
@@ -644,17 +650,40 @@ mod tests {
             effective(with_history(history.clone()), Rows::new()).unwrap(),
             settled
         );
-        let mut rows = with_history(history);
+        let mut rows = with_history(history.clone());
         rows.insert(format!("root_dynupdate_{historical}"), vec![3]);
         assert_eq!(effective(rows, Rows::new()).unwrap(), settled);
+
+        let alias = format!("root_dynupdate_{generation}");
+        let mut rows = with_history(history.clone());
+        rows.insert(alias.clone(), vec![4]);
+        let mut selected = settled.clone();
+        selected.insert(service::ROOT.into(), vec![4]);
+        assert_eq!(effective(rows, Rows::new()).unwrap(), selected);
 
         for malformed in [
             format!("{{1,2,{generation}}}"),
             format!("{{1,{},{generation}}}", usize::MAX),
             format!("{{1,1,{generation}}} extra"),
+            format!("{{1,1,{}}}", generation.simple()),
+            format!("{{1,1,{}}}", generation.to_string().to_ascii_uppercase()),
         ] {
-            assert!(effective(with_history(malformed.into_bytes()), Rows::new()).is_err());
+            let mut rows = with_history(malformed.clone().into_bytes());
+            rows.insert(alias.clone(), vec![4]);
+            assert!(
+                effective(rows, Rows::new()).is_err(),
+                "accepted {malformed}"
+            );
         }
+        let mut rows = with_history(history);
+        rows.insert(
+            format!(
+                "root_dynupdate_{}",
+                generation.to_string().to_ascii_uppercase()
+            ),
+            vec![4],
+        );
+        assert!(effective(rows, Rows::new()).is_err());
     }
 
     #[test]
