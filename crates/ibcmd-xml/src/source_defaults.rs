@@ -391,10 +391,10 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     )
     .ok()
 }
-/// EDT can omit a picture placeholder's zero index and repeat an identical
-/// full-column merge. The native exporter collapses duplicate regions.
+/// EDT can omit a picture placeholder's zero index and emit redundant height
+/// values or repeated regions on full-column merges.
 pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
-    fn full_column_merge_key(node: &XmlElement) -> Option<(&str, &str, Option<&str>)> {
+    fn full_column_merge_key(node: &XmlElement) -> Option<(&str, &str)> {
         if node.name().raw() != "merge"
             || !node.attributes().is_empty()
             || scalar(node, "r") != Some("-1")
@@ -422,21 +422,32 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
         {
             return None;
         }
-        Some((column, width, height))
+        Some((column, width))
     }
 
-    fn collapse_column_merges(root: XmlElement) -> XmlElement {
+    fn normalize_column_merges(root: XmlElement, collapse_duplicates: bool) -> XmlElement {
         let mut seen = std::collections::BTreeSet::new();
         let children = root
             .children()
             .iter()
-            .filter(|child| {
+            .filter_map(|child| {
                 let XmlNode::Element(node) = child else {
-                    return true;
+                    return Some(child.clone());
                 };
-                full_column_merge_key(node).is_none_or(|key| seen.insert(key))
+                let Some(key) = full_column_merge_key(node) else {
+                    return Some(child.clone());
+                };
+                if collapse_duplicates && !seen.insert(key) {
+                    return None;
+                }
+                let children = node
+                    .children()
+                    .iter()
+                    .filter(|child| !matches!(child, XmlNode::Element(element) if element.name().raw() == "h"))
+                    .cloned()
+                    .collect();
+                Some(XmlNode::Element(node.with_children(children)))
             })
-            .cloned()
             .collect();
         root.with_children(children)
     }
@@ -477,8 +488,8 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     ) else {
         return false;
     };
-    let expected = expected.with_root(collapse_column_merges(a));
-    let actual = actual.with_root(b);
+    let expected = expected.with_root(normalize_column_merges(a, true));
+    let actual = actual.with_root(normalize_column_merges(b, false));
     documents_equal(&expected, &actual) || spreadsheet_readback::equivalent(&expected, &actual)
 }
 
@@ -669,9 +680,10 @@ mod tests {
         let with_duplicates = wrap(&format!("{one}{other}{one}"));
         let unique = wrap(&format!("{one}{other}"));
         let measured = "<merge><r>-1</r><c>24</c><h>2</h><w>11</w></merge>";
+        let native = "<merge><r>-1</r><c>24</c><w>11</w></merge>";
         assert!(equivalent(
             wrap(&format!("{measured}{measured}")).as_bytes(),
-            wrap(measured).as_bytes()
+            wrap(native).as_bytes()
         ));
         assert!(equivalent(with_duplicates.as_bytes(), unique.as_bytes()));
         assert!(!equivalent(unique.as_bytes(), with_duplicates.as_bytes()));
@@ -681,7 +693,7 @@ mod tests {
         ));
         for distinct in [
             one.replace("<r>-1</r>", "<r>0</r>"),
-            one.replace("<w>7</w>", "<h>1</h><w>7</w>"),
+            one.replace("<w>7</w>", "<h>-1</h><w>7</w>"),
             one.replace("<merge>", "<merge xmlns='other'>"),
             one.replace("<w>7</w>", "<w>7</w><!-- content -->"),
         ] {

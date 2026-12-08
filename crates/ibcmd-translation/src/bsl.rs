@@ -18,6 +18,8 @@ pub struct NstrOptions<'a> {
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
     pub placeholder_policy: NstrPlaceholderPolicy,
+    /// Fill missing or empty target variants from the source after context lookup.
+    pub fill_from_source: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -89,8 +91,8 @@ impl fmt::Display for NstrError {
 
 impl std::error::Error for NstrError {}
 
-/// Translate literal, unqualified NStr calls within named methods. The input
-/// module is borrowed and only a successful complete plan yields edited text.
+/// Translate addressed, literal NStr calls. The input module is borrowed and
+/// only a successful complete plan yields edited text.
 pub fn translate_nstr(
     module: &str,
     projects: &[DictionaryProject],
@@ -153,32 +155,35 @@ fn plan_nstr(
             (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
                 if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
     });
+    let uses_context = options.storages.contains(&Storage::Context);
+    let fill_from_source = options.fill_from_source && uses_context;
     let mut method = None;
     let mut findings = Vec::new();
     let mut edits = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        let TokenKind::Identifier(name) = token.kind else {
-            continue;
-        };
-        let unqualified = index == 0 || !tokens[index - 1].is_punctuation('.');
-        if !unqualified {
-            continue;
-        }
-        match name.to_lowercase().as_str() {
-            "procedure" | "function" | "процедура" | "функция" => {
-                method = match tokens.get(index + 1).map(|token| &token.kind) {
-                    Some(TokenKind::Identifier(name)) => Some(*name),
-                    _ => None,
-                };
-            }
-            "endprocedure" | "endfunction" | "конецпроцедуры" | "конецфункции" => {
-                method = None
-            }
-            "nstr" | "нстр"
-                if tokens
-                    .get(index + 1)
-                    .is_some_and(|token| token.is_punctuation('(')) =>
-            {
+        let (literal, line, inferred) = match &token.kind {
+            TokenKind::Identifier(name) if index == 0 || !tokens[index - 1].is_punctuation('.') => {
+                match name.to_lowercase().as_str() {
+                    "procedure" | "function" | "процедура" | "функция" => {
+                        method = match tokens.get(index + 1).map(|token| &token.kind) {
+                            Some(TokenKind::Identifier(name)) => {
+                                Some((*name, method_header(&tokens, index + 2)))
+                            }
+                            _ => None,
+                        };
+                        continue;
+                    }
+                    "endprocedure" | "endfunction" | "конецпроцедуры" | "конецфункции" =>
+                    {
+                        method = None;
+                        continue;
+                    }
+                    "nstr" | "нстр"
+                        if tokens
+                            .get(index + 1)
+                            .is_some_and(|token| token.is_punctuation('(')) => {}
+                    _ => continue,
+                }
                 if index > 0
                     && matches!(tokens[index - 1].kind, TokenKind::Identifier(keyword) if is_method_start(keyword))
                 {
@@ -192,13 +197,6 @@ fn plan_nstr(
                     ));
                     continue;
                 }
-                let Some(method) = method else {
-                    findings.push(unsupported(
-                        line,
-                        "NStr outside a named method has no verified address",
-                    ));
-                    continue;
-                };
                 let Some(literal) = tokens.get(index + 2) else {
                     findings.push(unsupported(line, "NStr has no literal first argument"));
                     continue;
@@ -210,13 +208,13 @@ fn plan_nstr(
                     ));
                     continue;
                 }
-                let TokenKind::String(value) = &literal.kind else {
+                if !matches!(literal.kind, TokenKind::String(_)) {
                     findings.push(unsupported(
                         line,
                         "NStr has a computed or missing first argument",
                     ));
                     continue;
-                };
+                }
                 if !tokens
                     .get(index + 3)
                     .is_some_and(|token| token.is_punctuation(',') || token.is_punctuation(')'))
@@ -225,131 +223,386 @@ fn plan_nstr(
                     continue;
                 }
 
-                let mut variants = parse_variants(value).map_err(|reason| at(line, reason))?;
-                let Some(source) = variants
-                    .iter()
-                    .find(|variant| variant.language == source_language)
-                    .map(|variant| variant.text.clone())
-                else {
-                    let mut finding = unsupported(line, &format!("no {source_language} variant"));
-                    finding.status = NstrStatus::MissingSource;
-                    findings.push(finding);
-                    continue;
-                };
-                let key = format!("Method.{method}.NStr.{source}.Lines");
-                let expected = placeholders(&source);
-                let mut changed = false;
-                for target in &targets {
-                    let request = Lookup {
-                        domain: Domain::Interface,
-                        language: target,
-                        owners: options.owners,
-                        storages: options.storages,
-                        key_case: options.key_case,
-                        context: Some((options.resource, &key)),
-                        source: &source,
-                    };
-                    let mut previous = variants
-                        .iter_mut()
-                        .find(|variant| &variant.language == target);
-                    let mut finding = NstrFinding {
-                        line,
-                        status: NstrStatus::Missing,
-                        key: Some(key.clone()),
-                        target_language: Some(target.clone()),
-                        source: Some(source.clone()),
-                        previous: previous.as_ref().map(|variant| variant.text.clone()),
-                        value: None,
-                        origins: Vec::new(),
-                        description: None,
-                    };
-                    match resolve(projects, &request) {
-                        Outcome::Missing => (),
-                        Outcome::Empty(entries) => {
-                            finding.status = NstrStatus::Empty;
-                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                (literal, line, false)
+            }
+            TokenKind::String(value)
+                if method.is_some()
+                    && uses_context
+                    && value.contains('=')
+                    && contextual_literal(&tokens, index) =>
+            {
+                (token, line_at(&line_starts, token.span.start), true)
+            }
+            _ => continue,
+        };
+        let TokenKind::String(value) = &literal.kind else {
+            unreachable!("literal candidates are strings");
+        };
+        let mut variants = match parse_variants(value) {
+            Ok(variants) => variants,
+            Err(reason) => {
+                // Language Tool leaves this literal intact and keeps processing the module.
+                if !inferred {
+                    findings.push(unsupported(line, reason));
+                }
+                continue;
+            }
+        };
+        let Some(source) = variants
+            .iter()
+            .find(|variant| variant.language == source_language)
+            .map(|variant| variant.text.clone())
+        else {
+            if !inferred {
+                let mut finding = unsupported(line, &format!("no {source_language} variant"));
+                finding.status = NstrStatus::MissingSource;
+                findings.push(finding);
+            }
+            continue;
+        };
+        if fill_from_source && source.trim().is_empty() {
+            continue;
+        }
+        // Language Tool replaces NBSP only in the context key's source segment.
+        let source_key = if source.contains('\u{a0}') {
+            Cow::Owned(source.replace('\u{a0}', " "))
+        } else {
+            Cow::Borrowed(source.as_str())
+        };
+        // A literal nested in another call can still have an assignment address.
+        let literal_index = if inferred { index } else { index + 2 };
+        let assignment_key = method.as_ref().and_then(|(name, header)| {
+            let header = header.as_ref()?;
+            if !uses_context || header.body_start > literal_index {
+                return None;
+            }
+            let receiver = literal_assignment(module, &tokens[header.body_start..literal_index])?;
+            let kind = if header.parameters.iter().any(|parameter| {
+                parameter
+                    .chars()
+                    .map(crate::fold_char)
+                    .eq(receiver.chars().map(crate::fold_char))
+            }) {
+                "Param"
+            } else {
+                "Var"
+            };
+            Some(format!(
+                "Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines"
+            ))
+        });
+        let module_level = method.is_none();
+        let method_key = match method.as_ref() {
+            Some((name, _)) => format!("Method.{name}.NStr.{source_key}.Lines"),
+            None => format!("NStr.{source_key}.Lines"),
+        };
+        let module_fallback = module_level
+            && fill_from_source
+            && targets.iter().any(|target| {
+                !matches!(
+                    resolve(
+                        projects,
+                        &Lookup {
+                            domain: Domain::Interface,
+                            language: target,
+                            owners: options.owners,
+                            storages: &[Storage::Context],
+                            key_case: options.key_case,
+                            context: Some((options.resource, &method_key)),
+                            source: &source,
                         }
-                        Outcome::Conflict(entries) => {
-                            let origins = entries
-                                .iter()
-                                .map(|entry| format!("{}:{}", entry.file.display(), entry.line))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let message = format!("conflicting {target} translations in {origins}");
+                    ),
+                    Outcome::Missing,
+                )
+            });
+        let expected = placeholders(&source);
+        let mut changed = false;
+        let mut has_module_address = false;
+        for target in &targets {
+            let mut request = Lookup {
+                domain: Domain::Interface,
+                language: target,
+                owners: options.owners,
+                storages: if module_level {
+                    &[Storage::Context]
+                } else {
+                    options.storages
+                },
+                key_case: options.key_case,
+                context: Some((options.resource, &method_key)),
+                source: &source,
+            };
+            let mut key = &method_key;
+            if let Some(assignment_key) = &assignment_key {
+                let assignment = Lookup {
+                    context: Some((options.resource, assignment_key)),
+                    ..request
+                };
+                if inferred
+                    || !matches!(
+                        resolve(
+                            projects,
+                            &Lookup {
+                                storages: &[Storage::Context],
+                                ..assignment
+                            },
+                        ),
+                        Outcome::Missing
+                    )
+                {
+                    request = assignment;
+                    key = assignment_key;
+                }
+            }
+            let outcome = resolve(projects, &request);
+            if module_level
+                && (!uses_context || !module_fallback && matches!(outcome, Outcome::Missing))
+                || inferred
+                    && matches!(
+                        resolve(
+                            projects,
+                            &Lookup {
+                                storages: &[Storage::Context],
+                                ..request
+                            }
+                        ),
+                        Outcome::Missing,
+                    )
+            {
+                continue;
+            }
+            has_module_address |= module_level;
+            let mut previous = variants
+                .iter_mut()
+                .find(|variant| &variant.language == target);
+            let mut finding = NstrFinding {
+                line,
+                status: NstrStatus::Missing,
+                key: Some(key.clone()),
+                target_language: Some(target.clone()),
+                source: Some(source.clone()),
+                previous: previous.as_ref().map(|variant| variant.text.clone()),
+                value: None,
+                origins: Vec::new(),
+                description: None,
+            };
+            let translated = match outcome {
+                Outcome::Missing => None,
+                Outcome::Empty(entries) => {
+                    finding.status = NstrStatus::Empty;
+                    finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                    None
+                }
+                Outcome::Conflict(entries) => {
+                    let origins = entries
+                        .iter()
+                        .map(|entry| format!("{}:{}", entry.file.display(), entry.line))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let message = format!("conflicting {target} translations in {origins}");
+                    if apply {
+                        return Err(at(line, message));
+                    }
+                    finding.description = Some(message);
+                    finding.status = NstrStatus::Conflict;
+                    finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                    None
+                }
+                Outcome::Translated(entry) => {
+                    let value = normalized_line_breaks(&entry.value);
+                    finding.origins.push(entry.into());
+                    let actual = placeholders(&value);
+                    let placeholder_error = match (&expected, &actual) {
+                        (None, _) => Some("malformed source placeholder blocks"),
+                        (_, None) => Some("malformed placeholder in"),
+                        (Some(expected), Some(actual)) if expected != actual => {
+                            Some("changed placeholders in")
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = placeholder_error {
+                        let message = format!(
+                            "{reason} {target} translation from {}:{}",
+                            entry.file.display(),
+                            entry.line
+                        );
+                        let compatible_mismatch = options.placeholder_policy
+                            == NstrPlaceholderPolicy::LanguageTool
+                            && expected.is_some()
+                            && actual.is_some();
+                        if !compatible_mismatch {
                             if apply {
                                 return Err(at(line, message));
                             }
                             finding.description = Some(message);
-                            finding.status = NstrStatus::Conflict;
-                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                            finding.status = NstrStatus::InvalidTranslation;
+                            finding.value = Some(value.into_owned());
+                            findings.push(finding);
+                            continue;
                         }
-                        Outcome::Translated(entry) => {
-                            let value = normalized_line_breaks(&entry.value);
-                            finding.origins.push(entry.into());
-                            finding.value = Some(value.as_ref().to_owned());
-                            let actual = placeholders(&value);
-                            let placeholder_error = match (&expected, &actual) {
-                                (None, _) => Some("malformed source placeholder blocks"),
-                                (_, None) => Some("malformed placeholder in"),
-                                (Some(expected), Some(actual)) if expected != actual => {
-                                    Some("changed placeholders in")
-                                }
-                                _ => None,
-                            };
-                            if let Some(reason) = placeholder_error {
-                                let message = format!(
-                                    "{reason} {target} translation from {}:{}",
-                                    entry.file.display(),
-                                    entry.line
-                                );
-                                let compatible_mismatch = options.placeholder_policy
-                                    == NstrPlaceholderPolicy::LanguageTool
-                                    && expected.is_some()
-                                    && actual.is_some();
-                                if !compatible_mismatch {
-                                    if apply {
-                                        return Err(at(line, message));
-                                    }
-                                    finding.description = Some(message);
-                                    finding.status = NstrStatus::InvalidTranslation;
-                                    findings.push(finding);
-                                    continue;
-                                }
-                                finding.description = Some(message);
-                            }
-                            if finding.previous.as_deref() == Some(value.as_ref()) {
-                                finding.status = NstrStatus::Unchanged;
-                            } else {
-                                finding.status = NstrStatus::Translated;
-                                if apply {
-                                    if let Some(previous) = previous.take() {
-                                        previous.text = value.into_owned();
-                                    } else {
-                                        variants.push(NstrVariant {
-                                            language: target.clone(),
-                                            text: value.into_owned(),
-                                            prefix_lines: 0..0,
-                                            text_lines: 0..0,
-                                        });
-                                    }
-                                    changed = true;
-                                }
-                            }
-                        }
+                        finding.description = Some(message);
                     }
-                    findings.push(finding);
+                    Some(value)
                 }
-                if changed {
-                    let raw = &module[literal.span.clone()];
-                    order_like_language_tool(&mut variants);
-                    let encoded = encode_literal(&variants, raw, module, &literal.string_comments);
-                    edits.push((literal.span.clone(), encoded));
+            };
+            let translated = translated.or_else(|| {
+                if !fill_from_source
+                    || !matches!(finding.status, NstrStatus::Missing | NstrStatus::Empty)
+                {
+                    return None;
                 }
+                if let Some(inline) = finding.previous.as_deref().filter(|text| !text.is_empty()) {
+                    Some(Cow::Owned(inline.to_owned()))
+                } else {
+                    finding.description = Some("filled from the source variant".to_owned());
+                    Some(Cow::Borrowed(&source))
+                }
+            });
+            if let Some(value) = translated {
+                finding.value = Some(value.as_ref().to_owned());
+                if finding.previous.as_deref() == Some(value.as_ref()) {
+                    finding.status = NstrStatus::Unchanged;
+                } else {
+                    finding.status = NstrStatus::Translated;
+                    if apply {
+                        if let Some(previous) = previous.take() {
+                            previous.text = value.into_owned();
+                        } else {
+                            variants.push(NstrVariant {
+                                language: target.clone(),
+                                text: value.into_owned(),
+                                prefix_lines: 0..0,
+                                text_lines: 0..0,
+                            });
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            findings.push(finding);
+        }
+        if module_level && !has_module_address {
+            findings.push(unsupported(
+                line,
+                "NStr outside a named method has no verified address",
+            ));
+        }
+        if changed {
+            order_like_language_tool(&mut variants);
+            let encoded = encode_literal(&variants, literal, module);
+            edits.push((literal.span.clone(), encoded));
+        }
+    }
+    Ok(NstrPlan { edits, findings })
+}
+
+fn contextual_literal(tokens: &[Token<'_>], index: usize) -> bool {
+    let Some(previous) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    let Some(next) = tokens.get(index + 1) else {
+        return false;
+    };
+    let whole_expression = matches!(previous.kind, TokenKind::Punctuation('=' | '(' | ','))
+        && matches!(next.kind, TokenKind::Punctuation(';' | ')' | ','));
+    let builtin_argument = previous.is_punctuation('(')
+        && index.checked_sub(2).is_some_and(|name| {
+            matches!(tokens[name].kind, TokenKind::Identifier(name)
+                if matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
+        });
+    whole_expression && !builtin_argument
+}
+
+struct MethodHeader<'a> {
+    body_start: usize,
+    parameters: Vec<&'a str>,
+}
+
+fn method_header<'a>(tokens: &[Token<'a>], open: usize) -> Option<MethodHeader<'a>> {
+    if !tokens.get(open)?.is_punctuation('(') {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0usize;
+    for (position, token) in tokens.iter().enumerate().skip(start) {
+        match token.kind {
+            TokenKind::Punctuation('(' | '[') => depth += 1,
+            TokenKind::Punctuation(')') if depth == 0 => {
+                parameters.extend(formal_parameter(&tokens[start..position]));
+                let body = position + 1;
+                let exported = tokens.get(body).is_some_and(|token| {
+                    matches!(token.kind, TokenKind::Identifier(word)
+                        if matches!(word.to_lowercase().as_str(), "export" | "экспорт"))
+                });
+                return Some(MethodHeader {
+                    body_start: body + usize::from(exported),
+                    parameters,
+                });
+            }
+            TokenKind::Punctuation(')' | ']') => depth = depth.checked_sub(1)?,
+            TokenKind::Punctuation(',') if depth == 0 => {
+                parameters.extend(formal_parameter(&tokens[start..position]));
+                start = position + 1;
             }
             _ => (),
         }
     }
-    Ok(NstrPlan { edits, findings })
+    None
+}
+
+fn formal_parameter<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
+    let tokens = match tokens {
+        [
+            Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            },
+            rest @ ..,
+        ] if matches!(word.to_lowercase().as_str(), "val" | "знач") => rest,
+        _ => tokens,
+    };
+    let (first, rest) = tokens.split_first()?;
+    let TokenKind::Identifier(name) = first.kind else {
+        return None;
+    };
+    (rest.is_empty() || rest[0].is_punctuation('=')).then_some(name)
+}
+
+fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<&'a str> {
+    let start = tokens
+        .iter()
+        .enumerate()
+        .rfind(|(index, token)| {
+            token.is_punctuation(';')
+                || (index
+                    .checked_sub(1)
+                    .is_none_or(|previous| !tokens[previous].is_punctuation('.'))
+                    && matches!(token.kind, TokenKind::Identifier(word)
+                        if matches!(word.to_lowercase().as_str(),
+                            "then" | "else" | "do" | "try" | "except"
+                            | "тогда" | "иначе" | "цикл" | "попытка" | "исключение")))
+        })
+        .map_or(0, |(position, _)| position + 1);
+    let mut statement = &tokens[start..];
+    while let Some(token) = statement.first().filter(|token| token.is_punctuation('#')) {
+        let directive_end = token.span.start + module[token.span.start..].find(['\r', '\n'])?;
+        statement =
+            &statement[statement.partition_point(|token| token.span.start < directive_end)..];
+    }
+    let (first, mut rest) = statement.split_first()?;
+    let TokenKind::Identifier(name) = first.kind else {
+        return None;
+    };
+    while let [dot, field, tail @ ..] = rest
+        && dot.is_punctuation('.')
+        && matches!(field.kind, TokenKind::Identifier(_))
+    {
+        rest = tail;
+    }
+    rest.first()
+        .is_some_and(|token| token.is_punctuation('='))
+        .then_some(name)
 }
 
 fn unsupported(line: usize, reason: &str) -> NstrFinding {
@@ -668,12 +921,7 @@ fn order_like_language_tool(variants: &mut [NstrVariant]) {
     });
 }
 
-fn encode_literal(
-    variants: &[NstrVariant],
-    original: &str,
-    module: &str,
-    comments: &[(usize, &str)],
-) -> String {
+fn encode_literal(variants: &[NstrVariant], literal: &Token<'_>, module: &str) -> String {
     let line_break = if module.contains("\r\n") {
         "\r\n"
     } else if module.contains('\r') && !module.contains('\n') {
@@ -681,20 +929,36 @@ fn encode_literal(
     } else {
         "\n"
     };
-    let indent = original
-        .split(['\r', '\n'])
-        .skip(1)
-        .find_map(|line| {
-            let (indent, _) = line.split_once('|')?;
-            indent
-                .chars()
-                .all(|c| matches!(c, ' ' | '\t'))
-                .then_some(indent)
-        })
-        .unwrap_or("\t\t");
-    let continuation_prefix = format!("{line_break}{indent}");
+    let original = &module[literal.span.clone()];
+    let mut indents = original.split(['\r', '\n']).skip(1).filter_map(|line| {
+        let (indent, _) = line.split_once('|')?;
+        indent
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t'))
+            .then_some(indent)
+    });
+    // EDT measures the prefix up to the opening quote in UTF-16 units. A
+    // source tab counts as four positions and the result rounds to whole tabs.
+    let line_prefix = module[..literal.span.start]
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    let columns = line_prefix.encode_utf16().count() + 3 * line_prefix.matches('\t').count();
+    let tabs = (columns + 2) / 4;
+    let initial_indent = "\t".repeat(if tabs == 0 { 2 } else { tabs });
+    let mut indent = initial_indent.as_str();
+    let mut continue_line = |encoded: &mut String, comment_prefix: Option<&str>| {
+        indent = indents.next().unwrap_or(indent);
+        if let Some(comment_prefix) = comment_prefix {
+            encoded.push_str(comment_prefix);
+        } else {
+            encoded.push_str(line_break);
+            encoded.push_str(indent);
+        }
+        encoded.push('|');
+    };
     let mut encoded = String::from("\"");
-    let mut comments: BTreeMap<_, _> = comments.iter().copied().collect();
+    let mut comments: BTreeMap<_, _> = literal.string_comments.iter().copied().collect();
     for (index, variant) in variants.iter().enumerate() {
         if index > 0 {
             encoded.push(';');
@@ -703,8 +967,7 @@ fn encode_literal(
                 .next()
                 .map(|(&line, _)| line);
             let prefix = comment_at.and_then(|line| comments.remove(&line));
-            encoded.push_str(prefix.unwrap_or(&continuation_prefix));
-            encoded.push('|');
+            continue_line(&mut encoded, prefix);
         }
         encoded.push_str(&variant.language);
         encoded.push_str(" = '");
@@ -715,8 +978,7 @@ fn encode_literal(
                 '"' => encoded.push_str("\"\""),
                 '\n' => {
                     let prefix = text_lines.next().and_then(|line| comments.remove(&line));
-                    encoded.push_str(prefix.unwrap_or(&continuation_prefix));
-                    encoded.push('|');
+                    continue_line(&mut encoded, prefix);
                 }
                 _ => encoded.push(c),
             }
