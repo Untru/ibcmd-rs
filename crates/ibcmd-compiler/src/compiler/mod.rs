@@ -24,7 +24,6 @@ use ibcmd_metadata_blob::{
 
 pub use ibcmd_compiler_families::compiler::artifact;
 pub mod bodies;
-pub mod bootstrap;
 pub mod external_intake;
 pub mod external_owned;
 pub mod families;
@@ -32,9 +31,6 @@ pub use ibcmd_compiler_families::compiler::graph;
 pub mod identity;
 pub mod overlay;
 pub use ibcmd_compiler_readiness as readiness;
-pub mod root;
-pub mod version;
-pub mod versions;
 
 pub use overlay::compile_overlay;
 
@@ -898,7 +894,7 @@ mod tests {
         }
 
         let source = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             production(include_str!("mod.rs")),
             production(include_str!(
                 "../../../ibcmd-compiler-families/src/compiler/axes.rs"
@@ -911,9 +907,6 @@ mod tests {
             )),
             production(include_str!("overlay.rs")),
             production(include_str!("../../../ibcmd-compiler-readiness/src/lib.rs")),
-            production(include_str!("root.rs")),
-            production(include_str!("version.rs")),
-            production(include_str!("versions.rs"))
         );
         let forbidden = [
             ["std", "path"].join("::"),

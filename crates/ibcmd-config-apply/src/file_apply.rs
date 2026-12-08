@@ -82,7 +82,7 @@ pub fn apply_with_structural_build(
     if let Some(expected) = expected_stage {
         expected.require_first(&raw.configuration)?;
     }
-    let (source, pending_mobile) = repair::resume(&mut session, raw)?;
+    let (source, pending_files) = repair::resume(&mut session, raw)?;
     let state = source.configuration.validate_for_portable_apply()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
@@ -108,8 +108,8 @@ pub fn apply_with_structural_build(
             read_change_context_with_build(&mut session, &source, profile, structural_build)?;
         plan_change(&source.configuration, &context, &now)?
     };
-    if let Some(mobile) = pending_mobile {
-        repair::require_fresh_mobile(&plan, mobile)?;
+    if let Some(files) = pending_files {
+        files.require_plan(&plan)?;
     }
     apply_plan(session, &source, &plan)
 }

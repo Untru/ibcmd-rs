@@ -12,8 +12,8 @@ use crate::metadata_model::index::{
 };
 use crate::mssql_dump::root_family_folder;
 
-/// Original root families plus the independently supported WebSocketClient and Interface families.
-const ROOT_KINDS: [(&str, &str); 48] = [
+/// Original root families plus the independently supported WebSocketClient, Interface, and PaletteColor families.
+const ROOT_KINDS: [(&str, &str); 49] = [
     ("Role", "Roles"),
     ("Interface", "Interfaces"),
     ("CommonTemplate", "CommonTemplates"),
@@ -31,6 +31,7 @@ const ROOT_KINDS: [(&str, &str); 48] = [
     ("EventSubscription", "EventSubscriptions"),
     ("StyleItem", "StyleItems"),
     ("Bot", "Bots"),
+    ("PaletteColor", "PaletteColors"),
     ("CommonPicture", "CommonPictures"),
     ("ExchangePlan", "ExchangePlans"),
     ("WebService", "WebServices"),
@@ -65,11 +66,10 @@ const ROOT_KINDS: [(&str, &str); 48] = [
 ];
 
 /// `(kind, folder)` of the remaining nested kinds.
-const NESTED_KINDS: [(&str, &str); 7] = [
+const NESTED_KINDS: [(&str, &str); 6] = [
     ("Form", "Forms"),
     ("Template", "Templates"),
     ("Recalculation", "Recalculations"),
-    ("PaletteColor", "PaletteColors"),
     ("Cube", "Cubes"),
     ("Table", "Tables"),
     ("DimensionTable", "DimensionTables"),
@@ -127,14 +127,14 @@ fn the_table_is_exactly_the_two_it_replaced() {
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(ROOT_COLLECTIONS.len(), 48);
+    assert_eq!(ROOT_COLLECTIONS.len(), 49);
     assert_eq!(table, expected);
     let nested: BTreeSet<_> = NESTED_COLLECTIONS.iter().copied().collect();
     let expected_nested: BTreeSet<_> = NESTED_KINDS
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(NESTED_COLLECTIONS.len(), 7);
+    assert_eq!(NESTED_COLLECTIONS.len(), 6);
     assert_eq!(nested, expected_nested);
     // One folder per kind and one kind per folder, root and nested together.
     let all: Vec<_> = ROOT_COLLECTIONS.iter().chain(NESTED_COLLECTIONS).collect();
