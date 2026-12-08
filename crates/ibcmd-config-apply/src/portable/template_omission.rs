@@ -179,18 +179,32 @@ pub(crate) fn retained_template_omission(
                     && !name.contains(service::DYNAMIC_ALIAS_INFIX)),
         "retained Catalog text template requires an isolated ordinary omission"
     );
-    let mut before = old.versions()?;
+    for name in [service::ROOT, service::VERSION] {
+        if let Some(restaged) = stage.stored(name) {
+            ensure!(
+                old.stored(name).as_deref() == Some(restaged.as_slice()),
+                "retained Template omission changes a configuration service payload"
+            );
+        }
+    }
+    let before = old.versions()?;
     let after = stage.versions()?;
     inventory(&old, None, &before, Some(profile))?;
     inventory(&old, Some(&stage), &after, Some(profile))?;
+    let nonnil_stamp = |stamp: &String| Uuid::parse_str(stamp).is_ok_and(|id| !id.is_nil());
     ensure!(
-        [&descriptor_name, *owner, &body].iter().all(|name| before
-            .entries
-            .get(name.as_str())
-            .is_some_and(|version| Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())))
-            && before.entries.remove(&body).is_some()
-            && before.entries == after.entries,
-        "retained Catalog text template versions must differ by the body only"
+        [&descriptor_name, *owner, &body]
+            .iter()
+            .all(|name| before.entries.get(name.as_str()).is_some_and(nonnil_stamp))
+            && before.entries.len() == after.entries.len() + 1
+            && !after.entries.contains_key(&body)
+            && before.entries.iter().all(|(name, before)| {
+                name == &body
+                    || after.entries.get(name).is_some_and(|after| {
+                        before == after || (is_service(name) && nonnil_stamp(after))
+                    })
+            }),
+        "retained Catalog text template versions must retain all other object rows"
     );
     Ok(Some(RetainedTemplateOmission {
         body,
