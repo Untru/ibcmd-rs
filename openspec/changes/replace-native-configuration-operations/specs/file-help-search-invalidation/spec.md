@@ -8,7 +8,7 @@ The tool SHALL preserve the master HelpSearch index's exact retained documents w
 
 - **GIVEN** an applied ordinary File configuration with complete master HelpSearch streams and a selected update of an existing Help body
 - **WHEN** the tool applies the staged update
-- **THEN** each stale document is removed, surviving documents keep their IDs, titles and literal and stored linguistic positions, and per-SHA shards remain unchanged
+- **THEN** each stale document is removed, surviving documents keep their IDs, titles and literal and stored linguistic positions, and per-SHA shards and existing streams outside the declared Language set remain unchanged
 - **AND** repeating the completed apply leaves the index unchanged
 
 #### Scenario: Stable fingerprint contradicts the physical body

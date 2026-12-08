@@ -1084,7 +1084,8 @@ fn check_existing_file_help_index(case: FileHelpIndexCase) {
         "userDocs_en_0123456789abcdef0123456789abcdef01234567.bin".into(),
         vec![4, 1, 8],
     );
-    files.push(shard.clone());
+    let outside_language_set = row("userDocs_de.bin".into(), vec![3, 7, 9]);
+    files.extend([shard.clone(), outside_language_set.clone()]);
     open_for_write(&scratch.0)
         .unwrap()
         .replace("CONFIG", &active)
@@ -1156,6 +1157,10 @@ fn check_existing_file_help_index(case: FileHelpIndexCase) {
     assert!(
         files.contains(&shard),
         "the per-SHA HelpSearch shard changed"
+    );
+    assert!(
+        files.contains(&outside_language_set),
+        "a File row outside the declared Language set changed"
     );
     assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
     drop(after);
