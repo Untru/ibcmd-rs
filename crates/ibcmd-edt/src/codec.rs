@@ -37,8 +37,9 @@ pub(crate) fn options(o: &ConversionOptions) -> Result<FormatVersion, EdtError> 
         )));
     }
     match o.xml_dialect.as_str() {
-        "2.20" => Ok(FormatVersion::new(2, 20)),
-        "2.21" => Ok(FormatVersion::new(2, 21)),
+        "2.20" | "2.21" => Ok(crate::ir_pipeline::format_version_from_profile(
+            crate::ir_pipeline::profile_from_xml_dialect(&o.xml_dialect)?,
+        )),
         _ => Err(EdtError::new(format!(
             "unsupported XML dialect {}",
             o.xml_dialect
@@ -767,7 +768,7 @@ pub(crate) fn xml_to_edt(
     let src = stage.path().join("xml");
     publish_new_with_limits(source, &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Designer, &src, v)?;
-    let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX, &config)?;
+    let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX)?;
     let rebuilt = render_with_interfaces(
         Format::Designer,
         &config,
@@ -869,8 +870,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     descriptors.write_codec_input(&edt_root)?;
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_project_root(base, nature, &config)?;
-    let iface_files =
-        interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
+    let iface_files = interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX)?;
     let rebuilt = render_with_interfaces(
         Format::Edt,
         &config,
@@ -954,11 +954,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             publish_new_with_limits(&original, &original_path, large_limits())
                 .map_err(EdtError::source)?;
             let original_config = read_codec(Format::Designer, &original_path, v)?;
-            let original_ifaces = interfaces::collect_from_tree(
-                &original,
-                interfaces::DESIGNER_PREFIX,
-                &original_config,
-            )?;
+            let original_ifaces =
+                interfaces::collect_from_tree(&original, interfaces::DESIGNER_PREFIX)?;
             let original_regenerated = render_with_interfaces(
                 Format::Designer,
                 &original_config,

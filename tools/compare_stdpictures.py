@@ -115,7 +115,7 @@ def main():
     uuid = f'"({UUID})"'
     name = rf'"StdPicture\.({NAME})"'
     code = r'(-[1-9][0-9]*)'
-    vocabulary = ROOT / "crates/ibcmd-1c-vocab/src/pictures.rs"
+    vocabulary = ROOT / "crates/ibcmd-format-schema/src/pictures.rs"
     sample_uuids, sample_codes = read_sample(args.sample)
     repo_uuids = read_table(vocabulary, "STANDARD_PICTURES", uuid, name)
     repo_codes = read_table(vocabulary, "PICTURE_CODES", f'"({NAME})"', code, reverse=True)
