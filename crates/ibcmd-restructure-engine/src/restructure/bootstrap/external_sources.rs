@@ -189,6 +189,90 @@ fn append_uuid(bytes: &mut Vec<u8>, value: Uuid) {
     bytes.extend(value.to_bytes_le());
 }
 
+/// Encode an ordinary generation's complete measured EDS change set.
+#[doc(hidden)]
+pub fn encode_eds_owner_vector(ids: &BTreeSet<Uuid>, generation: Uuid) -> Result<Vec<u8>> {
+    use layout::owner_vector as wire;
+    ensure!(
+        !generation.is_nil() && !ids.contains(&Uuid::nil()),
+        "nil EDS owner or generation"
+    );
+    let mut vector = count_prefix(ids.len())?;
+    let tail = ids
+        .len()
+        .checked_mul(wire::UUID_TOKEN_LEN)
+        .and_then(|bytes| bytes.checked_add(wire::TRAILER_LEN))
+        .context("external source owner vector size overflow")?;
+    vector.try_reserve_exact(tail)?;
+    for &id in ids {
+        append_uuid(&mut vector, id);
+    }
+    vector.push(wire::GENERATION_TAG);
+    append_uuid(&mut vector, generation);
+    vector.push(wire::END_TAG);
+    Ok(vector)
+}
+
+/// Read a held generation-local EDS owner change set with its complete
+/// canonical wire representation and non-nil generation.
+#[doc(hidden)]
+pub fn decode_eds_owner_vector(bytes: &[u8]) -> Result<(BTreeSet<Uuid>, Uuid)> {
+    use layout::owner_vector as wire;
+    let (tag, rest) = bytes.split_first().context("empty EDS owner vector")?;
+    let (count, prefix_len) = match *tag {
+        wire::BYTE_COUNT_TAG => (usize::from(*rest.first().context("missing byte count")?), 2),
+        wire::WORD_COUNT_TAG => (
+            usize::from(u16::from_le_bytes(
+                rest.get(..2).context("missing word count")?.try_into()?,
+            )),
+            3,
+        ),
+        wire::DWORD_COUNT_TAG => (
+            usize::try_from(u32::from_le_bytes(
+                rest.get(..4).context("missing dword count")?.try_into()?,
+            ))?,
+            5,
+        ),
+        count
+            if count > wire::SMALL_COUNT_BASE
+                && usize::from(count - wire::SMALL_COUNT_BASE) <= wire::SMALL_COUNT_MAX =>
+        {
+            (usize::from(count - wire::SMALL_COUNT_BASE), 1)
+        }
+        _ => anyhow::bail!("unrepresented EDS owner vector count"),
+    };
+    let owner_bytes = count
+        .checked_mul(wire::UUID_TOKEN_LEN)
+        .context("EDS owner vector count overflow")?;
+    let body = &bytes[prefix_len..];
+    ensure!(
+        owner_bytes.checked_add(wire::TRAILER_LEN) == Some(body.len()),
+        "EDS owner vector size differs from count"
+    );
+    let (owners, trailer) = body.split_at(owner_bytes);
+    ensure!(
+        trailer[0] == wire::GENERATION_TAG && trailer[wire::TRAILER_LEN - 1] == wire::END_TAG,
+        "unrepresented EDS owner vector trailer"
+    );
+    let uuid = |token: &[u8]| -> Result<Uuid> {
+        ensure!(
+            token[0] == wire::UUID_TAG,
+            "unrepresented EDS owner vector UUID"
+        );
+        Ok(Uuid::from_bytes_le(token[1..].try_into()?))
+    };
+    let generation = uuid(&trailer[1..=wire::UUID_TOKEN_LEN])?;
+    let ids = owners
+        .chunks_exact(wire::UUID_TOKEN_LEN)
+        .map(uuid)
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        encode_eds_owner_vector(&ids, generation)? == bytes,
+        "noncanonical EDS owner vector"
+    );
+    Ok((ids, generation))
+}
+
 pub(super) fn files(owners: &[Owner], generation: &str) -> Result<Vec<ServiceRow>> {
     if owners.is_empty() {
         return Ok(Vec::new());
@@ -201,13 +285,7 @@ pub(super) fn files(owners: &[Owner], generation: &str) -> Result<Vec<ServiceRow
         );
     }
     let generation = wire_uuid(generation).context("external source configuration generation")?;
-    let mut vector = count_prefix(ids.len())?;
-    let tail_bytes = ids
-        .len()
-        .checked_mul(layout::owner_vector::UUID_TOKEN_LEN)
-        .and_then(|len| len.checked_add(layout::owner_vector::TRAILER_LEN))
-        .context("external source owner vector size overflow")?;
-    vector.try_reserve_exact(tail_bytes)?;
+    let vector = encode_eds_owner_vector(&ids, generation)?;
     let owner_state = deflate(layout::INITIAL_OWNER_STATE.as_bytes())?;
     let mut files = Vec::new();
     files.try_reserve_exact(
@@ -216,15 +294,11 @@ pub(super) fn files(owners: &[Owner], generation: &str) -> Result<Vec<ServiceRow
             .context("external source row count overflow")?,
     )?;
     for owner in ids {
-        append_uuid(&mut vector, owner);
         files.push(ServiceRow {
             name: format!("{}{owner}_{}", layout::FILE_OWNER_PREFIX, Uuid::nil()),
             bytes: owner_state.clone(),
         });
     }
-    vector.push(layout::owner_vector::GENERATION_TAG);
-    append_uuid(&mut vector, generation);
-    vector.push(layout::owner_vector::END_TAG);
     files.push(ServiceRow {
         name: layout::FILE_OWNER_VECTOR.into(),
         bytes: vector,
@@ -253,5 +327,26 @@ mod tests {
             assert_eq!(count_prefix(count).unwrap(), expected);
         }
         assert!(count_prefix(0).is_err());
+    }
+
+    #[test]
+    fn existing_owner_vector_binds_the_complete_canonical_change_set() {
+        use layout::owner_vector as wire;
+        let owners = BTreeSet::from([Uuid::from_u128(1), Uuid::from_u128(2)]);
+        let generation = Uuid::from_u128(3);
+        let vector = encode_eds_owner_vector(&owners, generation).unwrap();
+        assert_eq!(
+            decode_eds_owner_vector(&vector).unwrap(),
+            (owners, generation)
+        );
+        assert!(decode_eds_owner_vector(&vector[..vector.len() - 1]).is_err());
+        let mut alternative_width = vec![wire::BYTE_COUNT_TAG, 2];
+        alternative_width.extend(&vector[1..]);
+        assert!(decode_eds_owner_vector(&alternative_width).is_err());
+        let mut reversed = vector.clone();
+        let (left, right) =
+            reversed[1..1 + 2 * wire::UUID_TOKEN_LEN].split_at_mut(wire::UUID_TOKEN_LEN);
+        left.swap_with_slice(right);
+        assert!(decode_eds_owner_vector(&reversed).is_err());
     }
 }

@@ -2,9 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use super::{Inputs, Prepared, Running};
+use super::{FileCatalogReference, Inputs, Prepared, Running};
 use crate::metadata_model::brace::NIL_UUID;
-use crate::restructure::catalog::type_entries;
+use crate::restructure::caches::names_tables::NamesTables;
+use crate::restructure::catalog::{
+    AttributeFacts, direct_reference_type, retained_catalog_table, type_entries,
+};
 use crate::restructure::names::{ATTRIBUTE_FIELD_KIND, DbNames, NameEntry};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
 use crate::restructure::schema::{DbSchema, FieldEntry, SqlType, TableView, field_columns};
@@ -20,6 +23,24 @@ pub(super) struct ReusableNames {
     ceiling: u64,
 }
 
+fn measured_file_reference(
+    attribute: &AttributeFacts,
+    reference: Option<&FileCatalogReference>,
+    cache: Option<&NamesTables>,
+    names: &DbNames,
+    schema: &DbSchema,
+) -> bool {
+    let (Some(reference), Some(cache)) = (reference, cache) else {
+        return false;
+    };
+    if attribute.uuid != reference.attribute {
+        return false;
+    }
+    direct_reference_type(&attribute.pattern_node)
+        .and_then(|type_id| retained_catalog_table(type_id, cache, names, schema).ok())
+        .is_some_and(|(_, table)| table.sql == reference.table)
+}
+
 impl ReusableNames {
     pub(super) fn measured_catalog_scope(
         inputs: &Inputs,
@@ -27,6 +48,8 @@ impl ReusableNames {
         names: &DbNames,
         prepared: &[Prepared],
         creates_objects: bool,
+        cache: Option<&NamesTables>,
+        file_catalog_reference: Option<&FileCatalogReference>,
     ) -> Result<Self> {
         let catalog_kind = ObjectKind::Catalog.table_kind();
         let measured_scope = !creates_objects
@@ -47,9 +70,11 @@ impl ReusableNames {
                                 attribute.uuid == *uuid
                                     && attribute.indexing == Some(0)
                                     && attribute.usage == Some(0)
-                                    && type_entries(&attribute.pattern_node)
+                                    && ((prepared.len() == 1 && item.change.added.len() == 1
+                                        && measured_file_reference(attribute, file_catalog_reference, cache, names, schema))
+                                        || type_entries(&attribute.pattern_node)
                                         .and_then(|entries| field_columns(&FieldEntry::new(ATTRIBUTE_FIELD_KIND, false, entries)))
-                                        .is_ok_and(|columns| matches!(columns.as_slice(), [column] if matches!(column.sql_type, SqlType::NVarChar(_))))
+                                        .is_ok_and(|columns| matches!(columns.as_slice(), [column] if matches!(column.sql_type, SqlType::NVarChar(_)))))
                             })
                         })
                 });
@@ -203,5 +228,66 @@ impl ReusableNames {
             number,
         });
         Ok(number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::brace::parse_row;
+    use crate::restructure::caches::names_tables::{Entry, TableRef};
+
+    #[test]
+    fn a_file_reference_hint_must_match_both_the_pattern_and_the_stored_table() {
+        let owner = "00000000-0000-0000-0000-000000000001";
+        let target_type = "00000000-0000-0000-0000-000000000002";
+        let attribute_id = "00000000-0000-0000-0000-000000000003";
+        let names = DbNames {
+            max: 8,
+            entries: vec![NameEntry {
+                uuid: owner.into(),
+                kind: ObjectKind::Catalog.table_kind().into(),
+                number: 8,
+            }],
+        };
+        let schema =
+            DbSchema::parse(br#"{0,{1,{"Reference8","N",8,"",{0},{0},{0},1,"S",{0},{0},"",0,0}}}"#)
+                .unwrap();
+        let cache = NamesTables {
+            entries: vec![Entry {
+                object: owner.into(),
+                name: "Catalog.Example".into(),
+                russian_name: "Справочник.Example".into(),
+                a: 1,
+                b: 0,
+                table: Some(TableRef {
+                    sql: "Reference8".into(),
+                    number: 8,
+                    type_id: target_type.into(),
+                }),
+            }],
+            rest: Vec::new(),
+        };
+        let attribute = |pattern: &str| AttributeFacts {
+            uuid: attribute_id.into(),
+            name: "Member".into(),
+            pattern: pattern.into(),
+            indexing: Some(0),
+            usage: Some(0),
+            pattern_node: parse_row(pattern.as_bytes()).unwrap(),
+            synonyms: Vec::new(),
+        };
+        let mut hint = FileCatalogReference {
+            attribute: attribute_id.into(),
+            table: "Reference8".into(),
+        };
+        let matches = |attribute: &AttributeFacts, hint: &FileCatalogReference| {
+            measured_file_reference(attribute, Some(hint), Some(&cache), &names, &schema)
+        };
+        let direct = attribute(&format!(r##"{{"Pattern",{{"#",{target_type}}}}}"##));
+        assert!(matches(&direct, &hint));
+        assert!(!matches(&attribute(r#"{"Pattern",{"B"}}"#), &hint));
+        hint.table = "Reference9".into();
+        assert!(!matches(&direct, &hint));
     }
 }

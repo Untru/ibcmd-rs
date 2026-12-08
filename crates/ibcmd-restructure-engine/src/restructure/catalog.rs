@@ -9,10 +9,15 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use uuid::Uuid;
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::objects::{layout, parts::Slot};
+use crate::restructure::caches::names_tables::{Entry, NamesTables, TableRef, kind_names};
+use crate::restructure::names::DbNames;
+use crate::restructure::schema::DbSchema;
+use ibcmd_restructure::service_cache::CATALOG_KIND;
 
 /// The collection of a catalog's attributes.
 pub const ATTRIBUTES: &str = "cf4abea7-37b2-11d4-940f-008048da11f9";
@@ -25,6 +30,77 @@ pub const DOCUMENT_TABULAR_SECTIONS: &str = "21c53e09-8950-4b5e-a6a0-1054f1bbc27
 /// `v8:ValueStorage` and `v8:UUID`, the only type ids of a pattern that map to a field on their own.
 const VALUE_STORAGE_TYPE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+
+/// A declared type with exactly one direct reference and no qualifiers.
+pub fn direct_reference_type(pattern: &Brace) -> Option<Uuid> {
+    let [header, target] = pattern.as_list()? else {
+        return None;
+    };
+    let [marker, id] = target.as_list()? else {
+        return None;
+    };
+    if header.as_str() != Some("Pattern") || marker.as_str() != Some("#") {
+        return None;
+    }
+    let text = id.as_atom()?;
+    if !crate::text::is_uuid_text(text) {
+        return None;
+    }
+    Uuid::parse_str(text).ok().filter(|id| !id.is_nil())
+}
+
+/// Match a retained Catalog reference to a unique physical table.
+pub fn retained_catalog_table<'a>(
+    type_id: Uuid,
+    cache: &'a NamesTables,
+    names: &DbNames,
+    schema: &DbSchema,
+) -> Result<(&'a Entry, &'a TableRef)> {
+    let mut references = cache
+        .entries
+        .iter()
+        .filter_map(|entry| entry.table.as_ref().map(|table| (entry, table)))
+        .filter(|(_, table)| Uuid::parse_str(&table.type_id).ok() == Some(type_id));
+    let (entry, table) = references
+        .next()
+        .context("File Catalog reference has no matching reference type in NamesTables")?;
+    ensure!(
+        references.next().is_none(),
+        "File Catalog reference does not uniquely bind its type in NamesTables"
+    );
+    let (russian, kind) = kind_names(CATALOG_KIND).context("missing Catalog table kind")?;
+    ensure!(
+        entry.a == 1
+            && entry.b == 0
+            && entry.name.starts_with(&format!("{CATALOG_KIND}."))
+            && entry.russian_name.starts_with(&format!("{russian}."))
+            && table.number > 0
+            && cache
+                .entries
+                .iter()
+                .filter(|candidate| candidate.object.eq_ignore_ascii_case(&entry.object))
+                .count()
+                == 1
+            && cache
+                .entries
+                .iter()
+                .filter(|candidate| candidate
+                    .table
+                    .as_ref()
+                    .is_some_and(|candidate| { candidate.sql.eq_ignore_ascii_case(&table.sql) }))
+                .count()
+                == 1
+            && names.number_of(&entry.object, kind) == Some(table.number)
+            && table.sql == format!("{kind}{}", table.number)
+            && schema
+                .named(&table.sql)
+                .context("missing retained reference table")?
+                .number()?
+                == table.number,
+        "File Catalog reference differs between NamesTables, DBNames and DBSchema"
+    );
+    Ok((entry, table))
+}
 
 /// One attribute of a catalog (or of a tabular section) as its row states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
