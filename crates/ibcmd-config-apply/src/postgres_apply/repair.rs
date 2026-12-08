@@ -9,9 +9,12 @@ use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::inflate_complete_row,
     initial::InitialTableRows,
-    names::{DbNames, parse_version},
+    names::{DbNames, deflate, parse_version},
     postgres::Renderer,
-    schema::{DbSchema, PhysicalTable, SqlType, TableView, enum_main_entry, physical_tables},
+    schema::{
+        DbSchema, PhysicalTable, SqlType, TableView, enum_main_entry, external_data_source_layout,
+        physical_tables,
+    },
     service_cache::{
         DB_NAMES, DB_NAMES_VERSION, EDS_FILE_OWNER_PREFIX, EDS_FILE_OWNER_VECTOR, MOBILE_VERSIONS,
         PROSPECTIVE_SERVICE_SUFFIX, SI_SUFFIX,
@@ -49,6 +52,11 @@ const CORE_DIGESTS: &str = include_str!(
 );
 const PENDING_NAMES: &str = "DBNames.New";
 const PENDING_SI: &str = ".sinew";
+const VIRTUAL_NAME_PREFIX_MISMATCH: &str =
+    "PostgreSQL reserved external-source name prefix differs from the prospective book";
+const VIRTUAL_NAME_ENTRY_INVALID: &str =
+    "invalid PostgreSQL reserved external-source name prefix entry";
+const PROSPECTIVE_FILE_UNCLASSIFIED: &str = "unclassified PostgreSQL pending Files record";
 // pg_constraint.contype wire discriminants, not application metadata names.
 const PRIMARY_CONSTRAINT: &str = "p";
 const NOT_NULL_CONSTRAINT: &str = "n";
@@ -136,10 +144,92 @@ fn names(source: &ConfigurationSnapshot, name: &str) -> Result<Option<DbNames>> 
         .transpose()
 }
 
+/// A late native EDS preparation can reserve only virtual external relations
+/// in its current book. Hide that reservation from the logical starting
+/// book after proving it is a prefix of the prospective allocation. The
+/// caller still requires that complete allocation to equal the held plan.
+fn project_core_names(
+    projected: &mut ConfigurationSnapshot,
+    prospective: Option<&DbNames>,
+) -> Result<()> {
+    let retained = logical_stored_row("Params", &projected.params, DB_NAMES)?
+        .context("missing original PostgreSQL name book")?;
+    let retained = inflate_complete_row(&retained)?;
+    if retained == CORE_NAMES {
+        return Ok(());
+    }
+    let core = DbNames::parse_strict(CORE_NAMES)?;
+    let current = DbNames::parse_strict(&retained)?;
+    let prospective = prospective.context("reserved PostgreSQL names have no prospective book")?;
+    let reserved = current
+        .entries
+        .strip_prefix(core.entries.as_slice())
+        .context("PostgreSQL reserved external-source name prefix changes the core")?;
+    let expected_max = core
+        .max
+        .checked_add(u64::try_from(reserved.len())?)
+        .context("PostgreSQL reserved name counter overflows")?;
+    ensure!(
+        !reserved.is_empty()
+            && current.max == expected_max
+            && prospective.max > current.max
+            && prospective.entries.len() > current.entries.len()
+            && prospective.entries.starts_with(&current.entries),
+        "{VIRTUAL_NAME_PREFIX_MISMATCH}"
+    );
+    let mut identities = BTreeSet::new();
+    for (number, entry) in (core.max + 1..=expected_max).zip(reserved) {
+        let owner = Uuid::parse_str(&entry.uuid)
+            .context("invalid PostgreSQL reserved external-source name UUID")?;
+        ensure!(
+            entry.kind == external_data_source_layout::VIRTUAL_TABLE_KIND
+                && entry.number == number
+                && !owner.is_nil()
+                && owner.to_string() == entry.uuid
+                && identities.insert(owner)
+                && !core
+                    .entries
+                    .iter()
+                    .any(|core_entry| core_entry.uuid == entry.uuid),
+            "{VIRTUAL_NAME_ENTRY_INVALID}"
+        );
+    }
+
+    let mut original_part = None;
+    for name in [DB_NAMES, PENDING_NAMES] {
+        let mut parts = projected
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.name.eq_ignore_ascii_case(name));
+        let (index, part) = parts
+            .next()
+            .context("missing physical PostgreSQL DBNames")?;
+        let pg_clock = matches!(part.creation, StoredTimestamp::PostgreSql(_));
+        ensure!(
+            parts.next().is_none()
+                && part.name == name
+                && part.part == 0
+                && part.attributes == 0
+                && part.creation == part.modified
+                && pg_clock,
+            "unclassified PostgreSQL reserved DBNames header"
+        );
+        if name == DB_NAMES {
+            original_part = Some(index);
+        }
+    }
+    let index = original_part.context("missing physical PostgreSQL DBNames")?;
+    let part = &mut projected.params[index];
+    part.bytes = deflate(CORE_NAMES)?;
+    part.data_size = u64::try_from(part.bytes.len())?;
+    Ok(())
+}
+
 /// Exact preparation projection. Late prospective DBNames/SI must describe
 /// the same deterministic allocation and all planned per-object SI bytes.
-/// Native reserved EDS names, owner vectors and unmeasured seed-bearing
-/// cohorts remain outside this write boundary.
+/// Owner vectors and unmeasured seed-bearing cohorts remain outside this
+/// write boundary.
 pub(super) fn project_plan(
     raw: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -162,12 +252,6 @@ pub(super) fn project_plan(
             }
         }
     }
-    let original = logical_stored_row("Params", &raw.params, DB_NAMES)?
-        .context("missing original PostgreSQL name book")?;
-    ensure!(
-        inflate_complete_row(&original)? == CORE_NAMES,
-        "PostgreSQL original name book differs from retained creation"
-    );
     let version = logical_stored_row("Params", &raw.params, DB_NAMES_VERSION)?
         .context("missing original PostgreSQL name book version")?;
     parse_row_strict(&version)?;
@@ -178,6 +262,7 @@ pub(super) fn project_plan(
     let mut projected = raw.clone();
     projected.active.clear();
     let prospective_names = names(raw, PENDING_NAMES)?;
+    project_core_names(&mut projected, prospective_names.as_ref())?;
     let prospective_suffix = PROSPECTIVE_SERVICE_SUFFIX.to_ascii_lowercase();
     let mut si = BTreeMap::new();
     let mut excluded = BTreeSet::new();
@@ -225,7 +310,7 @@ pub(super) fn project_plan(
                     && !lower.ends_with(&prospective_suffix)
                     && !lower.starts_with(&EDS_FILE_OWNER_PREFIX.to_ascii_lowercase())
                     && !row.name.eq_ignore_ascii_case(EDS_FILE_OWNER_VECTOR)),
-            "unclassified PostgreSQL pending Files record {}",
+            "{PROSPECTIVE_FILE_UNCLASSIFIED} {}",
             row.name
         );
     }
@@ -1017,6 +1102,70 @@ mod tests {
             let mut bad = raw.clone();
             bad.params.push(row("unrepresented.sinew", vec![0], &clock));
             assert!(prepare(&bad, &options, &clock).is_err());
+        }
+    }
+
+    #[test]
+    fn reserved_external_names_are_proved_before_pending_files() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (mut source, options, clock) = interrupted(profile);
+            let mut current = DbNames::parse_strict(CORE_NAMES).unwrap();
+            for number in 53..=55 {
+                current.entries.push(ibcmd_restructure::names::NameEntry {
+                    uuid: Uuid::from_u128(number.into()).to_string(),
+                    kind: external_data_source_layout::VIRTUAL_TABLE_KIND.into(),
+                    number,
+                });
+            }
+            current.max = 55;
+            let mut intended = current.clone();
+            intended.entries.push(ibcmd_restructure::names::NameEntry {
+                uuid: Uuid::from_u128(56).to_string(),
+                kind: "Reference".into(),
+                number: 56,
+            });
+            intended.max = 56;
+            source.params.retain(|row| row.name != DB_NAMES);
+            source
+                .params
+                .push(row(DB_NAMES, current.to_row().unwrap(), &clock));
+            source
+                .params
+                .push(row(PENDING_NAMES, intended.to_row().unwrap(), &clock));
+            source
+                .files
+                .push(row(EDS_FILE_OWNER_VECTOR, vec![0], &clock));
+
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert!(
+                format!("{error:#}").contains(PROSPECTIVE_FILE_UNCLASSIFIED),
+                "{error:#}"
+            );
+
+            let mut changed = current.clone();
+            changed.entries.last_mut().unwrap().kind = "Reference".into();
+            source.params.retain(|row| row.name != DB_NAMES);
+            source
+                .params
+                .push(row(DB_NAMES, changed.to_row().unwrap(), &clock));
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert!(
+                format!("{error:#}").contains(VIRTUAL_NAME_PREFIX_MISMATCH),
+                "{error:#}"
+            );
+
+            intended
+                .entries
+                .iter_mut()
+                .find(|entry| entry.number == current.max)
+                .unwrap()
+                .kind = changed.entries.last().unwrap().kind.clone();
+            source.params.retain(|row| row.name != PENDING_NAMES);
+            source
+                .params
+                .push(row(PENDING_NAMES, intended.to_row().unwrap(), &clock));
+            let error = prepare(&source, &options, &clock).err().unwrap();
+            assert_eq!(format!("{error:#}"), VIRTUAL_NAME_ENTRY_INVALID);
         }
     }
 

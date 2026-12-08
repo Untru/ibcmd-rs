@@ -10,6 +10,8 @@ pub const COLLECTION: &str = "ExternalDataSources";
 pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
 /// Prospective Files records measured during native first publication.
 pub const FILE_OWNER_PREFIX: &str = "EDB_";
+/// The logical DBNames allocation kind for an external source's virtual table.
+pub const VIRTUAL_TABLE_KIND: &str = "EDBT";
 pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
 /// Empty global parameter relation derived only from root declarations.
 /// First publication neither supplies parameters nor opens connections.
