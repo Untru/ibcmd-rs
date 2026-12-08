@@ -1,10 +1,9 @@
 //! Strict verbatim transport for ordinary-application `Interfaces/<Name>.xml`
 //! descriptors, matching authentic EDT `unknown/Interfaces/<Name>.xml` +
 //! `Configuration.mdo` `<interfaces>Interface.<Name></interfaces>`.
-use crate::{EdtError, bounded, disk::Inventory};
+use crate::{EdtError, borrowed_languages, bounded, disk::Inventory};
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
-use morph1c_core::ir::{Configuration, value::PropertyValue};
-use morph1c_core::spec::metadata::configuration::F_CHILD_OBJECTS;
+use ibcmd_xml::{XmlNode, XmlReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -16,21 +15,37 @@ pub(crate) fn is_edt_interface_path(path: &str) -> bool {
     path.starts_with(EDT_PREFIX)
 }
 
-pub(crate) fn declared_interfaces(config: &Configuration) -> Result<BTreeSet<String>, EdtError> {
-    let root = config
-        .objects
+fn leaf_text(element: &ibcmd_xml::XmlElement) -> Result<String, EdtError> {
+    Ok(borrowed_languages::leaf_text(element)?.trim().to_owned())
+}
+
+fn declared_interfaces_from_designer_xml(bytes: &[u8]) -> Result<BTreeSet<String>, EdtError> {
+    let doc = XmlReader::from_slice(bytes)
+        .map_err(|error| EdtError::new(format!("invalid Configuration.xml: {error}")))?;
+    let root = doc.root();
+    let cfg = root
+        .children()
         .iter()
-        .find(|object| object.kind.as_str() == "Configuration")
+        .find_map(|node| match node {
+            XmlNode::Element(el) if el.name().local() == "Configuration" => Some(el),
+            _ => None,
+        })
         .ok_or_else(|| EdtError::new("no Configuration root"))?;
     let mut names = BTreeSet::new();
-    if let Some(PropertyValue::List(rows)) = root.get(F_CHILD_OBJECTS) {
-        for row in rows {
-            if let PropertyValue::List(cells) = row
-                && cells.len() == 2
-                && let (PropertyValue::Str(kind), PropertyValue::Str(name)) = (&cells[0], &cells[1])
-                && kind == "Interface"
-            {
-                bounded::component(name)?;
+    for child in cfg.children() {
+        let XmlNode::Element(el) = child else {
+            continue;
+        };
+        if el.name().local() != "ChildObjects" {
+            continue;
+        }
+        for item in el.children() {
+            let XmlNode::Element(obj) = item else {
+                continue;
+            };
+            if obj.name().local() == "Interface" {
+                let name = leaf_text(obj)?;
+                bounded::component(&name)?;
                 if !names.insert(name.clone()) {
                     return Err(EdtError::new(format!(
                         "duplicate Interface declaration {name:?} in Configuration"
@@ -40,6 +55,79 @@ pub(crate) fn declared_interfaces(config: &Configuration) -> Result<BTreeSet<Str
         }
     }
     Ok(names)
+}
+
+fn declared_interfaces_from_edt_mdo(bytes: &[u8]) -> Result<BTreeSet<String>, EdtError> {
+    let doc = XmlReader::from_slice(bytes)
+        .map_err(|error| EdtError::new(format!("invalid Configuration.mdo: {error}")))?;
+    let root = doc.root();
+    if root.name().local() != "Configuration" {
+        return Err(EdtError::new("no Configuration root"));
+    }
+    let mut names = BTreeSet::new();
+    for child in root.children() {
+        let XmlNode::Element(el) = child else {
+            continue;
+        };
+        if el.name().local() != "interfaces" {
+            continue;
+        }
+        let raw = leaf_text(el)?;
+        let name = raw.strip_prefix("Interface.").ok_or_else(|| {
+            EdtError::new(format!("unexpected Configuration <interfaces> ref {raw:?}"))
+        })?;
+        bounded::component(name)?;
+        if !names.insert(name.to_owned()) {
+            return Err(EdtError::new(format!(
+                "duplicate Interface declaration {name:?} in Configuration"
+            )));
+        }
+    }
+    Ok(names)
+}
+
+fn declared_interfaces_from_tree(
+    tree: &SourceTree,
+    prefix: &str,
+) -> Result<BTreeSet<String>, EdtError> {
+    if prefix == DESIGNER_PREFIX {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == "Configuration.xml")
+            .ok_or_else(|| EdtError::new("no Configuration root"))?;
+        declared_interfaces_from_designer_xml(entry.bytes())
+    } else {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == "src/Configuration/Configuration.mdo")
+            .ok_or_else(|| EdtError::new("no Configuration root"))?;
+        declared_interfaces_from_edt_mdo(entry.bytes())
+    }
+}
+
+fn declared_interfaces_from_inventory(
+    inventory: &Inventory,
+    prefix: &str,
+) -> Result<BTreeSet<String>, EdtError> {
+    if prefix == DESIGNER_PREFIX {
+        let index = inventory
+            .entries
+            .iter()
+            .position(|e| e.path == "Configuration.xml")
+            .ok_or_else(|| EdtError::new("no Configuration root"))?;
+        let bytes = inventory.read_entry(index)?;
+        declared_interfaces_from_designer_xml(&bytes)
+    } else {
+        let index = inventory
+            .entries
+            .iter()
+            .position(|e| e.path == "src/Configuration/Configuration.mdo")
+            .ok_or_else(|| EdtError::new("no Configuration root"))?;
+        let bytes = inventory.read_entry(index)?;
+        declared_interfaces_from_edt_mdo(&bytes)
+    }
 }
 
 fn parse_interface_filename<'a>(path: &'a str, prefix: &str) -> Result<&'a str, EdtError> {
@@ -130,9 +218,8 @@ pub(crate) fn validate_interface_xml(
 pub(crate) fn collect_from_tree(
     tree: &SourceTree,
     prefix: &str,
-    config: &Configuration,
 ) -> Result<BTreeMap<String, Vec<u8>>, EdtError> {
-    let declared = declared_interfaces(config)?;
+    let declared = declared_interfaces_from_tree(tree, prefix)?;
     let mut found = BTreeMap::new();
     for entry in tree
         .entries()
@@ -162,9 +249,8 @@ pub(crate) fn collect_from_tree(
 pub(crate) fn collect_from_inventory(
     inventory: &Inventory,
     prefix: &str,
-    config: &Configuration,
 ) -> Result<BTreeMap<String, Vec<u8>>, EdtError> {
-    let declared = declared_interfaces(config)?;
+    let declared = declared_interfaces_from_inventory(inventory, prefix)?;
     let mut found = BTreeMap::new();
     for (index, entry) in inventory
         .entries

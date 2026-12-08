@@ -279,6 +279,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   service rows, held physical identity, sealed inverse and drift refusal.
   [Evidence](evidence/postgres-existing-enum-order.md).
   [Design](design-postgres-existing-enum-order.md).
+- [ ] 7au (#817). Roundtrip mixed primitive and reference Constant types in
+  XML 2.20 and 2.21, with exact qualifier ownership and ordering.
+  [Design](design-constant-xml-type-unions.md).
 - [ ] 7av (#817). Transfer the verified 8.5.1.1529 SQL Server retained
   Catalog comment and additive string-field route. Verify exact physical
   allocation, records, recovery and refusal on a disposable database.
@@ -290,11 +293,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   unchanged physical storage and settled repeat, and refusal on drift.
   [Design](design-existing-eds-field-projection.md#inverse-of-one-retained-tail-field),
   [evidence](evidence/retained-eds-file-inverse-7aw.md).
-- [ ] 7ax (#817). Add and reverse one primary DataCompositionSchema
+- [x] 7ax (#817). Add and reverse one primary DataCompositionSchema
   Template in an existing Report on File 8.3.27.2214 and 8.5.1.1529.
   Bind the retained owner, exact descriptor/body and cache state, and
   verify prior-image recovery, unchanged physical storage and repeat.
-  [Design](design-existing-file-report-main-schema.md).
+  [Design](design-existing-file-report-main-schema.md),
+  [evidence](evidence/retained-report-primary-schema-file-7ax.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
