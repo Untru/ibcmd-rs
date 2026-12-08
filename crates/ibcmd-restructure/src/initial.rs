@@ -182,7 +182,9 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
-            (Self::FileRowVersion, SqlType::Timestamp) => true,
+            (Self::FileRowVersion, SqlType::Timestamp) => {
+                column.name.eq_ignore_ascii_case("_Version")
+            }
             (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
             (Self::Boolean(_), SqlType::Boolean) => true,
@@ -292,7 +294,7 @@ impl InitialTableRows {
             ensure!(
                 !column.identity
                     && !column.nullable
-                    && matches!(
+                    && (matches!(
                         column.sql_type,
                         SqlType::Reference
                             | SqlType::Binary(1 | 4 | 16)
@@ -303,7 +305,7 @@ impl InitialTableRows {
                             | SqlType::NChar(1..)
                             | SqlType::DateTime2
                             | SqlType::VarBinaryMax
-                    ),
+                    ) || column.sql_type == SqlType::Timestamp && self.rows.len() == 1),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name
