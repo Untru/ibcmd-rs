@@ -205,7 +205,8 @@ pub(crate) fn project_designer_root_event_order(config: &mut Configuration) {
 
 fn project_form_root_event_order(body: &mut morph1c_core::ir::FormBody) {
     use ibcmd_core::identity::ObjectUuid;
-    use morph1c_core::ir::{form::NativeFormEventOrder, form_event_guid};
+    use ibcmd_format_schema::form_events::form_event_uuid;
+    use morph1c_core::ir::form::NativeFormEventOrder;
 
     if body.native_event_order.is_some() || body.events.len() < 2 {
         return;
@@ -219,12 +220,16 @@ fn project_form_root_event_order(body: &mut morph1c_core::ir::FormBody) {
         // Both owners are already ordered by UUID when they are merged.
         return;
     }
-    let is_document = extension_kind == Some("form:DocumentFormExtInfo");
+    let event_class = if extension_kind == Some("form:DocumentFormExtInfo") {
+        "cfg:DocumentObject"
+    } else {
+        ""
+    };
     let Some(mut keyed) = body
         .events
         .iter()
         .map(|event| {
-            let identity = form_event_guid(&event.name, is_document).unwrap_or(&event.name);
+            let identity = form_event_uuid("Form", event_class, &event.name)?;
             Some((ObjectUuid::parse(identity).ok()?, event.name.as_str()))
         })
         .collect::<Option<Vec<_>>>()
@@ -1905,6 +1910,29 @@ mod tests {
         body.events[1].name = "UnknownEvent".to_owned();
         project_form_root_event_order(&mut body);
         assert!(body.native_event_order.is_none());
+    }
+
+    #[test]
+    fn clean_edt_uses_the_managed_record_identifier_for_activation_processing() {
+        use morph1c_core::ir::{FormBody, FormEvent};
+
+        let mut body = FormBody::new();
+        body.events = ["OnCreateAtServer", "ActivationProcessing"]
+            .into_iter()
+            .map(|name| FormEvent {
+                name: name.to_owned(),
+                handler: format!("Handle{name}"),
+            })
+            .collect();
+        project_form_root_event_order(&mut body);
+        assert!(body.native_event_order.is_none());
+
+        body.events.reverse();
+        project_form_root_event_order(&mut body);
+        assert_eq!(
+            body.native_event_order.unwrap().merged,
+            ["OnCreateAtServer", "ActivationProcessing"],
+        );
     }
 
     #[test]
