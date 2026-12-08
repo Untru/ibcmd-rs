@@ -240,18 +240,41 @@ pub fn compile_evidenced_template_with_resolvers(
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, TemplateCodecError> {
+    compile_evidenced_template_with_picture_policy(
+        kind,
+        source,
+        style_reference_types,
+        types,
+        picture_object_refs,
+        DcsSourcePolicy::default().empty_picture,
+    )
+}
+
+/// Compiles with the explicitly selected target build's empty DCS picture
+/// policy. The inverse still has to reproduce the complete source document.
+#[doc(hidden)]
+pub fn compile_evidenced_template_with_picture_policy(
+    kind: TemplateKind,
+    source: TemplateSource<'_>,
+    style_reference_types: &BTreeMap<String, String>,
+    types: &dyn DcsStorageTypeResolver,
+    picture_object_refs: Option<&BTreeMap<String, String>>,
+    empty_spelling: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
+) -> Result<Vec<u8>, TemplateCodecError> {
     compile_evidenced_template_with_source_policy(
         kind,
         source,
         style_reference_types,
         types,
         picture_object_refs,
-        DcsSourcePolicy::default(),
+        DcsSourcePolicy {
+            empty_picture: empty_spelling,
+            ..DcsSourcePolicy::default()
+        },
     )
 }
 
-/// Compiles with the explicitly selected target build's empty DCS picture
-/// policy. The inverse still has to reproduce the complete source document.
+/// Bind picture and standard parameter readback to measured source context.
 #[doc(hidden)]
 pub fn compile_evidenced_template_with_source_policy(
     kind: TemplateKind,
