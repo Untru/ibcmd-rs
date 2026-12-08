@@ -45,3 +45,25 @@ The source intake SHALL compile exactly one selected Table descriptor against th
 - **GIVEN** a complete selected descriptor identical to the retained Table projection
 - **WHEN** intake validates it against the retained graph
 - **THEN** intake returns no row replacement
+
+### Requirement: Atomic File publication of a selected external-source Table field
+
+The File backend SHALL stage a supported one-file Table change only after proving that the held ordinary generation admits the corresponding publication on exact build 8.3.27.2214 or 8.5.1.1529. Apply SHALL bind the same stage, table ownership, configuration generation, cache preimages and complete File snapshot before atomically publishing the Table and its service state.
+
+#### Scenario: Stage and apply one measured field
+
+- **GIVEN** an applied ordinary File configuration, an empty stage, the exact target build and a supported selected Table field append
+- **WHEN** selected import prepares the stage and File apply revalidates its complete preimages
+- **THEN** the new Table descriptor, Registry, XDTO, EDB and service epoch are published atomically, the stage is cleared and the prior database is backed up
+
+#### Scenario: Stage or publication contains an unsupported change
+
+- **GIVEN** an ambiguous build, a prior stage, mixed edits, stale or incomplete service state, or another change outside the measured Table append
+- **WHEN** selected import or File apply validates the held source and storage
+- **THEN** the operation refuses before publishing any replacement
+
+#### Scenario: Repeating the selected import and apply
+
+- **GIVEN** the already published Table matches the selected XML
+- **WHEN** the same import and apply run again
+- **THEN** both leave the File image byte-identical and create no additional backup

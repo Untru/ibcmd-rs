@@ -164,7 +164,16 @@ pub fn read_change_context_with_build(
     )?
     .with_structural_build(structural_build)
     .with_file_enum_order();
-    if crate::portable::has_descriptor_changes(&source.configuration)? {
+    if let Some(eds) =
+        crate::portable::EdsPublication::plan(&source.configuration, profile, structural_build)?
+    {
+        let schema = ibcmd_restructure::schema::DbSchema::parse_strict(
+            &source.configuration.published_schema,
+        )?;
+        structural::require_relation_inventory(session, &schema)?;
+        source.require_current(session)?;
+        Ok(context.with_file_eds_field(eds))
+    } else if crate::portable::has_descriptor_changes(&source.configuration)? {
         Ok(context.with_structural_facts(structural::facts(session, source)?))
     } else if let Some(body) = crate::portable::retained_role_rights(&source.configuration)? {
         require_role_security_census(session)?;
@@ -172,6 +181,27 @@ pub fn read_change_context_with_build(
     } else {
         Ok(context)
     }
+}
+
+/// Dry-run the ordinary atomic consumer under the same File write lock
+/// before this selected descriptor may be written to ConfigSave.
+pub fn preflight_retained_eds_stage(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    build: ExistingStructuralBuild,
+    rows: &[ConfigRow],
+) -> Result<()> {
+    source.require_current(session)?;
+    let prospective = source.prospective_selected_stage(rows)?;
+    let context =
+        read_change_context_with_build(session, &prospective, build.profile(), Some(build))?;
+    ensure!(
+        context.has_file_eds_field(),
+        "selected EDS descriptor did not produce a supported File publication"
+    );
+    let now = StoredTimestamp::File(Timestamp::now_local()?.0);
+    plan_change(&prospective.configuration, &context, &now)?;
+    source.require_current(session)
 }
 
 /// This census is bound by the File source identity under the writer lock.

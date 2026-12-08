@@ -6,18 +6,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use ibcmd_config_apply::portable::ExistingStructuralBuild;
 use ibcmd_config_apply::snapshot::StoredRow;
+use ibcmd_config_apply::snapshot::file::FileSnapshot;
 use ibcmd_filedb::Mutation;
 use ibcmd_restructure::service_cache::{COMMON_TEMPLATE_KIND, ScalarTemplateKind};
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, retained_scalar_template_kind, validate_retained_scalar_template_body,
+    BootstrapProfile, ExistingEdsTableSource, prepare_existing_eds_table_source,
+    retained_scalar_template_kind, validate_retained_scalar_template_body,
 };
 
 use crate::cli::InfobaseConfigImportArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::mssql::files_stage::{FilesRefused, FilesSelection, select_native};
+use crate::mssql::files_stage::{
+    FilesRefused, FilesSelection, file_eds_table_root, select_native, select_native_file,
+};
 use crate::mssql_source_change::HeldSourceRoot;
 use crate::stored_objects::{ConfigSource, StoredConfiguration, object_of_path};
 
@@ -39,7 +44,12 @@ impl SelectedSource {
         );
         let root = absolute_path(&args.source_dir)?;
         let held = HeldSourceRoot::open_compiler_operation(&root)?;
-        let selection = select_native(held.canonical_root(), &args.files, partial)?;
+        let select = if config.file_infobase.is_some() {
+            select_native_file
+        } else {
+            select_native
+        };
+        let selection = select(held.canonical_root(), &args.files, partial)?;
         // The public CLI has already returned success for an all-missing partial
         // selection. A later change to that selection must not turn it into a write.
         ensure!(
@@ -445,6 +455,120 @@ fn plan_stage(
     })
 }
 
+fn plan_eds_table_stage(
+    config: &ConnectionConfig,
+    args: &InfobaseConfigImportArgs,
+    source: &SelectedSource,
+    snapshot: &FileSnapshot,
+    path: &str,
+    owner_name: &str,
+) -> Result<(Stage, ExistingStructuralBuild)> {
+    use crate::mssql_platform_profile::MssqlNativePlatformProfile as Native;
+    use ibcmd_restructure::schema::external_data_source_layout as eds;
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    ensure!(
+        source.selection.files().len() == 1 && source.selection.skipped().is_empty(),
+        "File EDS Field import requires exactly one selected Table descriptor"
+    );
+    let platform = match args.platform {
+        Some(platform) => Some(platform),
+        None => config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?,
+    };
+    let build = match platform.and_then(|platform| platform.native_profile()) {
+        Some(Native::Platform8_3_27_2214) => ExistingStructuralBuild::Platform83_2214,
+        Some(Native::Platform8_5_1_1529) => ExistingStructuralBuild::Platform85_1529,
+        _ => {
+            return Err(refuse(
+                "File EDS Field import requires an exact target build (8.3.27.2214 or 8.5.1.1529)",
+            ));
+        }
+    };
+    let published = assemble_complete_parts(&snapshot.configuration.active)?;
+    let names = published.keys().cloned().collect::<BTreeSet<_>>();
+    let versions = published
+        .get(service::VERSIONS)
+        .context("missing held Config.versions")?;
+    crate::mssql_dump::validate_ordinary_inventory(versions, &names)?;
+    let packed = published
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.as_ref().clone()))
+        .collect();
+    let mut stored = StoredConfiguration::from_rows_snapshot(
+        ConfigSource::RowsDir(PathBuf::new()),
+        platform.context("missing exact retained EDS target platform")?,
+        published.clone(),
+    );
+    let owners = stored.resolve(&[format!("{}.{owner_name}", eds::KIND)])?;
+    let [owner] = owners.as_slice() else {
+        return Err(refuse("selected EDS Table has no unique declared owner"));
+    };
+    let xml = source.held.source_bytes(path)?;
+    let edit = prepare_existing_eds_table_source(&ExistingEdsTableSource {
+        active: &packed,
+        owner: uuid::Uuid::parse_str(&owner.uuid)?,
+        profile: build.profile(),
+        path,
+        xml: &xml,
+    })?;
+    let rows = if let Some(edit) = edit {
+        let table = edit.table.to_string();
+        let versions = crate::module_blob::patch_versions_blob_bytes(
+            versions,
+            std::slice::from_ref(&table),
+            true,
+        )?;
+        let delta = BTreeMap::from([
+            (table, edit.packed),
+            (service::VERSIONS.into(), versions.blob),
+            (
+                service::ROOT.into(),
+                published
+                    .get(service::ROOT)
+                    .context("missing held Config.root")?
+                    .as_ref()
+                    .clone(),
+            ),
+            (
+                service::VERSION.into(),
+                published
+                    .get(service::VERSION)
+                    .context("missing held Config.version")?
+                    .as_ref()
+                    .clone(),
+            ),
+        ]);
+        let mut rows = super::stage_rows(&delta, &[])?;
+        rows.retain(|row| row.file_name != service::DELETED);
+        rows
+    } else {
+        Vec::new()
+    };
+    source.held.require_unchanged()?;
+    crate::cancel::check()?;
+    let reason = if rows.is_empty() {
+        "selected EDS Table already agrees with active metadata"
+    } else {
+        "selected existing EDS Table Field"
+    };
+    Ok((
+        Stage {
+            expected_stage: super::stage_identity(&rows)?,
+            rows,
+            base_free: false,
+            reason: reason.into(),
+            target_rows: names.len(),
+            verification: None,
+        },
+        build,
+    ))
+}
+
 pub(super) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -463,32 +587,58 @@ pub(super) fn import(
         )?)
         .into());
     }
-    let stage = plan_stage(config, args, &source, &snapshot.configuration.active)?;
+    let eds = source
+        .selection
+        .files()
+        .iter()
+        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
+    let stage = if let Some((path, owner)) = eds {
+        let (stage, build) = plan_eds_table_stage(config, args, &source, &snapshot, path, owner)?;
+        if !stage.rows.is_empty() {
+            ibcmd_config_apply::file_apply::preflight_retained_eds_stage(
+                &mut session,
+                &snapshot,
+                build,
+                &stage.rows,
+            )?;
+        }
+        stage
+    } else {
+        plan_stage(config, args, &source, &snapshot.configuration.active)?
+    };
     snapshot.require_current(&session)?;
-    let written = session
-        .mutate_at_snapshot_guarded(
-            snapshot.source_identity(),
-            &[Mutation::Config {
-                table: "CONFIGSAVE",
-                rows: &stage.rows,
-            }],
-            |_| {
-                source
-                    .held
-                    .require_unchanged()
-                    .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))?;
-                crate::cancel::check()
-                    .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
-            },
-        )?
-        .remove(0);
+    let (rows, backup) = if stage.rows.is_empty() {
+        ((0, 0), None)
+    } else {
+        let written = session
+            .mutate_at_snapshot_guarded(
+                snapshot.source_identity(),
+                &[Mutation::Config {
+                    table: "CONFIGSAVE",
+                    rows: &stage.rows,
+                }],
+                |_| {
+                    source
+                        .held
+                        .require_unchanged()
+                        .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))?;
+                    crate::cancel::check()
+                        .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+                },
+            )?
+            .remove(0);
+        (
+            (written.rows_before, written.rows_after),
+            Some(written.backup),
+        )
+    };
     let mut report = stage.report(
         config,
         source.held.canonical_root().to_path_buf(),
         Some(source.version),
         "file-infobase-configsave-files-stage",
-        (written.rows_before, written.rows_after),
-        Some(written.backup),
+        rows,
+        backup,
     );
     report.operation = "infobase config import files";
     report.files = source.selection.files().to_vec();

@@ -160,6 +160,7 @@ impl Default for BootstrapOptions {
     }
 }
 
+pub use external_sources::{decode_eds_owner_vector, encode_eds_owner_vector};
 pub use nested_external_sources::{
     ExistingEdsFieldInput, ExistingEdsFieldPlan, ExistingEdsTableEdit, ExistingEdsTableSource,
     prepare_existing_eds_table_source, project_existing_eds_field,

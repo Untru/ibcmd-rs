@@ -60,6 +60,28 @@ checks repeat, path aliases, wrong owner, dialect and Table identity, prior
 property and field edits, a non-nullable field and a sibling identity alias
 on both platform profiles.
 
+## File publication
+
+The selected import uses the same locked File snapshot to prove that the
+ordinary apply planner accepts its prospective four-row stage. The stage
+contains the Table, root, version and versions. The complete Table version
+and present service stamps advance; all unrelated version entries and the
+root and version payloads stay bound to the original generation.
+
+Apply validates the declared owner, complete service inventories, cache
+epoch, vector generation and physical relation census. It publishes the
+Table, Registry, XDTO, selected EDB payload, refreshed service epoch and
+new owner vector through the existing guarded File mutation. The vector
+lists the EDS owner that changed in the sparse stage. Full-import reference
+captures also list independently regenerated DimensionTable owners; the
+selected File operation preserves their descriptors and Files rows. The
+physical schema and application rows remain as originally held.
+
+The opt-in CLI case reads the two SHA-bound File originals in place and
+uses a disposable copy for each profile. It verifies the four staged rows,
+the complete independent Registry, XDTO, Table and EDB payloads, the
+exported XML, the backup preimages, repeat and refusal.
+
 ## Independent acceptance
 
 Reproduce the current refusal using a copied compact staged File control.
