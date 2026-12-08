@@ -419,7 +419,7 @@ pub(crate) fn run_bootstrap(
     if let Some(edt) = edt {
         args.source_dir = edt.stage_root().to_owned();
     }
-    bootstrap(args, edt.is_some())
+    bootstrap(args, edt)
 }
 
 fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
@@ -682,7 +682,7 @@ fn extract_failure(
 
 fn bootstrap(
     mut args: CfBootstrapArgs,
-    edt_stage: bool,
+    edt: Option<&crate::conversion::PreparedEdtImport>,
 ) -> Result<CfCommandReport, CfCommandError> {
     // An omitted target may follow the source platform. An explicitly named
     // target, including the ordinary default's id, must never be substituted.
@@ -818,7 +818,7 @@ fn bootstrap(
                     format!("target profile `{profile_id}` names no storage profile"),
                 )
             })?;
-        return bootstrap_extension(args, storage_profile, edt_stage);
+        return bootstrap_extension(args, storage_profile, edt);
     }
     let Some(storage_profile) = target
         .storage_profile
@@ -937,7 +937,7 @@ fn platform_target_profile(
 fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
-    edt_stage: bool,
+    edt: Option<&crate::conversion::PreparedEdtImport>,
 ) -> Result<CfCommandReport, CfCommandError> {
     for (source, option) in [
         (args.base_source.as_deref(), "--base-source"),
@@ -959,7 +959,7 @@ fn bootstrap_extension(
         args.source_version,
         args.base_source.as_deref(),
         args.extension_source.as_deref(),
-        edt_stage,
+        edt.map(crate::conversion::PreparedEdtImport::empty_subsystem_command_interfaces),
     )
     .map_err(|source| {
         let Some(failures) = source.downcast_ref::<crate::extension::build::BuildFailures>() else {

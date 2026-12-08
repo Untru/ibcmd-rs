@@ -175,7 +175,7 @@ pub(crate) struct BorrowedDescriptors {
     ide_suppressions: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
     common_form_calls: BTreeMap<String, Calls>,
-    empty_command_interfaces: BTreeSet<String>,
+    empty_command_interfaces: BTreeMap<String, ObjectUuid>,
 }
 
 struct Descriptor {
@@ -325,13 +325,15 @@ impl BorrowedDescriptors {
                         }
                     }
                 }
-                if shape.kind == "Subsystem" {
+                if shape.kind == "Subsystem" && descriptor.controls.extended_command_interface {
                     let sidecar = format!("{owner_path}/CommandInterface.cmi");
                     if paths.contains(sidecar.as_str()) {
                         let bytes = fs::read(root.join(&sidecar)).map_err(EdtError::source)?;
                         validate_empty_command_interface(&bytes)
                             .map_err(|error| EdtError::new(format!("{sidecar}: {error}")))?;
-                        result.empty_command_interfaces.insert(sidecar);
+                        result
+                            .empty_command_interfaces
+                            .insert(sidecar, descriptor.own);
                     }
                 }
                 for block in known_blocks(shape.kind) {
@@ -405,7 +407,7 @@ impl BorrowedDescriptors {
     pub(crate) fn consumed_asset_paths(&self) -> impl Iterator<Item = &str> {
         self.base_forms
             .keys()
-            .chain(&self.empty_command_interfaces)
+            .chain(self.empty_command_interfaces.keys())
             .chain(&self.adopted_compound_assets)
             .chain(&self.ide_suppressions)
             .map(String::as_str)
@@ -413,9 +415,13 @@ impl BorrowedDescriptors {
 
     pub(crate) fn consumed_asset(&self, path: &str) -> bool {
         self.base_forms.contains_key(path)
-            || self.empty_command_interfaces.contains(path)
+            || self.empty_command_interfaces.contains_key(path)
             || self.adopted_compound_assets.contains(path)
             || self.ide_suppressions.contains(path)
+    }
+
+    pub(crate) fn into_empty_command_interfaces(self) -> BTreeMap<String, ObjectUuid> {
+        self.empty_command_interfaces
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {

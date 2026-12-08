@@ -9,6 +9,7 @@ use crate::metadata_model::xml::{Element, MetadataXml};
 use crate::metadata_model::{DescriptorContext, ObjectXml};
 use crate::mssql_dump::extension::properties::guid_for;
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
@@ -68,7 +69,7 @@ pub(crate) struct Compilation {
 }
 #[cfg(test)]
 fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_context(root, version, None, None, false)
+    patch_with_context(root, version, None, None, None)
 }
 
 pub(crate) fn patch_with_context(
@@ -76,7 +77,7 @@ pub(crate) fn patch_with_context(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
-    edt_stage: bool,
+    edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
     patch_with_source_origin(
         root,
@@ -84,7 +85,7 @@ pub(crate) fn patch_with_context(
         base_source,
         extension_source,
         None,
-        edt_stage,
+        edt_empty_subsystem_interfaces,
     )
 }
 
@@ -101,7 +102,7 @@ pub(crate) fn patch_with_context_in(
         base_source,
         extension_source,
         scratch_parent,
-        false,
+        None,
     )
 }
 
@@ -111,7 +112,7 @@ fn patch_with_source_origin(
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
     scratch_parent: Option<&Path>,
-    edt_stage: bool,
+    edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
@@ -136,7 +137,7 @@ fn patch_with_source_origin(
         Some(version.as_str()),
         base.as_ref(),
         Some(&overrides),
-        edt_stage,
+        edt_empty_subsystem_interfaces.is_some(),
     ) {
         Ok(stage) => stage,
         Err(error) if issues.is_empty() => return Err(error),
@@ -190,6 +191,9 @@ fn patch_with_source_origin(
             retained_export: None,
         }
         .into());
+    }
+    if let Some(interfaces) = edt_empty_subsystem_interfaces {
+        append_empty_subsystem_interfaces(&mut entries, interfaces)?;
     }
     let identity = crate::mssql_extension_stage::ConfigInfoIdentity {
         storage_format: stage.context.facts.compatibility,
@@ -259,6 +263,34 @@ fn patch_with_source_origin(
         non_source_files,
         materialized_form_assets,
     })
+}
+
+/// Native Designer XML omits the file for a stored command interface with no sections.
+fn append_empty_subsystem_interfaces(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    interfaces: &BTreeMap<String, ObjectUuid>,
+) -> Result<()> {
+    use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+    use ibcmd_compiler_families::compiler::bodies::command_interface::{
+        CommandInterfaceModel, command_interface_plaintext,
+    };
+
+    let route = SourceAssetRegistry
+        .route("Subsystem", SourceAssetRole::CommandInterface)
+        .context("missing Subsystem command-interface route")?;
+    for (source, id) in interfaces {
+        let owner = id.to_string();
+        if !entries.contains_key(&owner) {
+            bail!("missing compiled Subsystem descriptor for {source}");
+        }
+        let Entry::Vacant(row) = entries.entry(format!("{owner}{}", route.suffix())) else {
+            bail!("conflicting Subsystem command-interface body for {source}");
+        };
+        row.insert(crate::module_blob::deflate_raw(
+            &command_interface_plaintext(&CommandInterfaceModel::default())?,
+        )?);
+    }
+    Ok(())
 }
 
 /// Extension descriptors retain the ordinary kind's representation; only the
@@ -1017,6 +1049,29 @@ fn project_form_readback<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_empty_subsystem_interface_is_a_stored_body() -> Result<()> {
+        let explicit = "ee000000-0000-4000-8000-00000000012c";
+        let inherited = "ee000000-0000-4000-8000-00000000012d";
+        let interfaces = BTreeMap::from([(
+            "Subsystems/Area/Subsystems/Nested/CommandInterface.cmi".into(),
+            explicit.parse()?,
+        )]);
+        let mut entries = BTreeMap::from([
+            (explicit.into(), Vec::new()),
+            (inherited.into(), Vec::new()),
+        ]);
+        assert!(append_empty_subsystem_interfaces(&mut BTreeMap::new(), &interfaces).is_err());
+        append_empty_subsystem_interfaces(&mut entries, &interfaces)?;
+        assert_eq!(
+            crate::module_blob::inflate_raw(&entries[&format!("{explicit}.1")])?,
+            b"\xef\xbb\xbf{7,0,0,0,0,0,0}"
+        );
+        assert!(!entries.contains_key(&format!("{inherited}.1")));
+        assert!(append_empty_subsystem_interfaces(&mut entries, &interfaces).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {

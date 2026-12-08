@@ -959,6 +959,17 @@ fn edt_extension_adoption_retains_descriptor_assets() {
     assert!(!memory.tree.entries().iter().any(|entry| {
         entry.path().as_str() == "Subsystems/InheritedArea/Ext/CommandInterface.xml"
     }));
+    let interfaces = disk.empty_subsystem_command_interfaces();
+    assert_eq!(interfaces.len(), 1);
+    assert_eq!(
+        interfaces["Subsystems/InheritedArea/CommandInterface.cmi"].to_string(),
+        "ee000000-0000-4000-8000-00000000012c"
+    );
+    assert!(
+        !interfaces
+            .contains_key("Subsystems/InheritedArea/Subsystems/InheritedMenu/CommandInterface.cmi")
+    );
+    assert!(!interfaces.contains_key("Subsystems/UnboundArea/CommandInterface.cmi"));
     let chart = xml("ChartsOfCharacteristicTypes/InheritedChart.xml");
     assert!(chart.contains(r#"name="Characteristic.InheritedChart""#));
     assert!(chart.contains("<Type/>"));

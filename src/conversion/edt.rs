@@ -18,6 +18,12 @@ impl PreparedEdtImport {
     pub(crate) fn stage_root(&self) -> &Path {
         self.conversion.stage_root()
     }
+
+    pub(crate) fn empty_subsystem_command_interfaces(
+        &self,
+    ) -> &std::collections::BTreeMap<String, ibcmd_core::identity::ObjectUuid> {
+        self.conversion.empty_subsystem_command_interfaces()
+    }
 }
 
 /// Validates and converts an EDT project into a private owned temporary XML

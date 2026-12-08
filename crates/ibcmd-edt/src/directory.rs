@@ -8,7 +8,7 @@ use crate::{
     disk::{self, Inventory},
     interfaces, provenance,
 };
-use ibcmd_core::model::CanonicalConfiguration;
+use ibcmd_core::{identity::ObjectUuid, model::CanonicalConfiguration};
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
 use std::{collections::BTreeMap, fs, path::Path};
@@ -30,6 +30,7 @@ pub struct DirectoryConversion {
     pub canonical: CanonicalConfiguration,
     pub accounting: Vec<DirectoryFileAccounting>,
     pub extensions: Vec<crate::SourceExtensionUse>,
+    empty_subsystem_command_interfaces: BTreeMap<String, ObjectUuid>,
 }
 /// Copies a complete input to a private owned snapshot; no payload-size/file-count validity ceiling.
 pub fn read_directory_source(path: impl AsRef<Path>) -> Result<DirectorySource, EdtError> {
@@ -114,6 +115,10 @@ impl DirectoryConversion {
     /// Private owned stage root holding the verified converted tree until dropped.
     pub fn stage_root(&self) -> &Path {
         &self.output.root
+    }
+    /// Explicit empty adopted subsystem bodies omitted from Designer XML.
+    pub fn empty_subsystem_command_interfaces(&self) -> &BTreeMap<String, ObjectUuid> {
+        &self.empty_subsystem_command_interfaces
     }
     /// Stream-copy into a sibling, verify all bytes and exclusively publish a new directory.
     pub fn publish_new(&self, destination: impl AsRef<Path>) -> Result<(), EdtError> {
@@ -373,6 +378,7 @@ fn xml_to_edt(
         canonical,
         accounting: files,
         extensions: crate::extensions::source_extensions_from_model(&config)?,
+        empty_subsystem_command_interfaces: BTreeMap::new(),
     })
 }
 fn edt_to_xml(
@@ -585,6 +591,7 @@ fn edt_to_xml(
         canonical,
         accounting: files,
         extensions: crate::extensions::source_extensions_from_model(&config)?,
+        empty_subsystem_command_interfaces: descriptors.into_empty_command_interfaces(),
     })
 }
 fn retain(
@@ -683,6 +690,7 @@ mod tests {
                 canonical: CanonicalConfiguration::new(Vec::new()).unwrap(),
                 accounting: Vec::new(),
                 extensions: Vec::new(),
+                empty_subsystem_command_interfaces: BTreeMap::new(),
             };
             match action {
                 0 => fs::write(root.join("body.bin"), b"4321").unwrap(),
