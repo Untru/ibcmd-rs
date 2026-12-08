@@ -37,6 +37,7 @@ pub mod bodies_value_table;
 pub mod external_data_source;
 #[doc(hidden)]
 pub mod external_data_source_children;
+mod external_data_source_children_compile;
 pub mod objects;
 pub mod registers;
 pub mod root;

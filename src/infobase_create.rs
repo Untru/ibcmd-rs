@@ -34,7 +34,7 @@ const DB_SCHEMA_BYTES: &[u8] =
 const DB_NAMES_BYTES: &[u8] =
     include_bytes!("../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
 const FILE_EMPTY_RU_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/ru-empty.1CD.gz");
-const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/empty.1CD.gz");
+const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/en-empty.1CD.gz");
 
 const NEW_GEN_EMPTY: &[u8] = b"\xef\xbb\xbf{0,\r\n{0}\r\n}";
 const IB_VERSION: i32 = 7;
@@ -891,16 +891,13 @@ mod tests {
         assert!(text_85.ends_with(",0}"));
     }
 
-    #[test]
-    fn creates_file_infobase_and_initializes_unique_params() {
-        let dir = crate::test_scratch::TestScratch::new("infobase_create_file");
-        let db_dir = dir.join("new-ib");
-        let args = InfobaseCreateArgs {
+    fn file_args(db_dir: &std::path::Path, locale: &str) -> InfobaseCreateArgs {
+        InfobaseCreateArgs {
             settings: None,
             native_config: None,
             platform: None,
             source_version: None,
-            db_path: Some(db_dir.clone()),
+            db_path: Some(db_dir.to_path_buf()),
             dbms: None,
             db_server: None,
             db_name: None,
@@ -909,7 +906,7 @@ mod tests {
             db_pwd_env: "IBCMD_DB_PSW".to_string(),
             sqlcmd: None,
             trust_server_certificate: false,
-            locale: Some("ru_RU".to_string()),
+            locale: Some(locale.to_owned()),
             date_offset: 2000,
             create_database: true,
             import_dir: None,
@@ -917,7 +914,44 @@ mod tests {
             load_cf: None,
             verify: InfobaseImportVerify::Auto,
             script_output: None,
-        };
+        }
+    }
+
+    #[test]
+    fn creates_the_measured_english_file_locale_on_both_profiles() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_english");
+        for (name, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let path = dir.join(name);
+            let mut args = file_args(&path, "en_US");
+            args.source_version = Some(version);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.locale, "en_US");
+            let mut db = ibcmd_filedb::FileDb::open(&path).unwrap();
+            assert_eq!(db.locale(), "en_US");
+            let params = db.config_rows("PARAMS").unwrap();
+            let locale = params
+                .iter()
+                .find(|row| row.file_name == "locale.inf")
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&locale.binary)
+                    .unwrap()
+                    .contains("\"en_US\"")
+            );
+            for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+                db.verify_index(table).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn creates_file_infobase_and_initializes_unique_params() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_file");
+        let db_dir = dir.join("new-ib");
+        let args = file_args(&db_dir, "ru_RU");
         let report = create_infobase(&args).unwrap();
         assert_eq!(report.backend, "file-infobase-create");
         assert!(report.database_created);
