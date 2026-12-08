@@ -41,67 +41,6 @@ fn measured_file_reference(
         .is_some_and(|(_, table)| table.sql == reference.table)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::metadata_model::brace::parse_row;
-    use crate::restructure::caches::names_tables::{Entry, TableRef};
-
-    #[test]
-    fn a_file_reference_hint_must_match_both_the_pattern_and_the_stored_table() {
-        let owner = "00000000-0000-0000-0000-000000000001";
-        let target_type = "00000000-0000-0000-0000-000000000002";
-        let attribute_id = "00000000-0000-0000-0000-000000000003";
-        let names = DbNames {
-            max: 8,
-            entries: vec![NameEntry {
-                uuid: owner.into(),
-                kind: ObjectKind::Catalog.table_kind().into(),
-                number: 8,
-            }],
-        };
-        let schema =
-            DbSchema::parse(br#"{0,{1,{"Reference8","N",8,"",{0},{0},{0},1,"S",{0},{0},"",0,0}}}"#)
-                .unwrap();
-        let cache = NamesTables {
-            entries: vec![Entry {
-                object: owner.into(),
-                name: "Catalog.Example".into(),
-                russian_name: "Справочник.Example".into(),
-                a: 1,
-                b: 0,
-                table: Some(TableRef {
-                    sql: "Reference8".into(),
-                    number: 8,
-                    type_id: target_type.into(),
-                }),
-            }],
-            rest: Vec::new(),
-        };
-        let attribute = |pattern: &str| AttributeFacts {
-            uuid: attribute_id.into(),
-            name: "Member".into(),
-            pattern: pattern.into(),
-            indexing: Some(0),
-            usage: Some(0),
-            pattern_node: parse_row(pattern.as_bytes()).unwrap(),
-            synonyms: Vec::new(),
-        };
-        let mut hint = FileCatalogReference {
-            attribute: attribute_id.into(),
-            table: "Reference8".into(),
-        };
-        let matches = |attribute: &AttributeFacts, hint: &FileCatalogReference| {
-            measured_file_reference(attribute, Some(hint), Some(&cache), &names, &schema)
-        };
-        let direct = attribute(&format!(r##"{{"Pattern",{{"#",{target_type}}}}}"##));
-        assert!(matches(&direct, &hint));
-        assert!(!matches(&attribute(r#"{"Pattern",{"B"}}"#), &hint));
-        hint.table = "Reference9".into();
-        assert!(!matches(&direct, &hint));
-    }
-}
-
 impl ReusableNames {
     pub(super) fn measured_catalog_scope(
         inputs: &Inputs,
@@ -289,5 +228,66 @@ impl ReusableNames {
             number,
         });
         Ok(number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::brace::parse_row;
+    use crate::restructure::caches::names_tables::{Entry, TableRef};
+
+    #[test]
+    fn a_file_reference_hint_must_match_both_the_pattern_and_the_stored_table() {
+        let owner = "00000000-0000-0000-0000-000000000001";
+        let target_type = "00000000-0000-0000-0000-000000000002";
+        let attribute_id = "00000000-0000-0000-0000-000000000003";
+        let names = DbNames {
+            max: 8,
+            entries: vec![NameEntry {
+                uuid: owner.into(),
+                kind: ObjectKind::Catalog.table_kind().into(),
+                number: 8,
+            }],
+        };
+        let schema =
+            DbSchema::parse(br#"{0,{1,{"Reference8","N",8,"",{0},{0},{0},1,"S",{0},{0},"",0,0}}}"#)
+                .unwrap();
+        let cache = NamesTables {
+            entries: vec![Entry {
+                object: owner.into(),
+                name: "Catalog.Example".into(),
+                russian_name: "Справочник.Example".into(),
+                a: 1,
+                b: 0,
+                table: Some(TableRef {
+                    sql: "Reference8".into(),
+                    number: 8,
+                    type_id: target_type.into(),
+                }),
+            }],
+            rest: Vec::new(),
+        };
+        let attribute = |pattern: &str| AttributeFacts {
+            uuid: attribute_id.into(),
+            name: "Member".into(),
+            pattern: pattern.into(),
+            indexing: Some(0),
+            usage: Some(0),
+            pattern_node: parse_row(pattern.as_bytes()).unwrap(),
+            synonyms: Vec::new(),
+        };
+        let mut hint = FileCatalogReference {
+            attribute: attribute_id.into(),
+            table: "Reference8".into(),
+        };
+        let matches = |attribute: &AttributeFacts, hint: &FileCatalogReference| {
+            measured_file_reference(attribute, Some(hint), Some(&cache), &names, &schema)
+        };
+        let direct = attribute(&format!(r##"{{"Pattern",{{"#",{target_type}}}}}"##));
+        assert!(matches(&direct, &hint));
+        assert!(!matches(&attribute(r#"{"Pattern",{"B"}}"#), &hint));
+        hint.table = "Reference9".into();
+        assert!(!matches(&direct, &hint));
     }
 }
