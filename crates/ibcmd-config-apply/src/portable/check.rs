@@ -553,7 +553,7 @@ pub(crate) fn compare_held_descriptors(
 ) -> Result<ibcmd_apply_check::apply_check::Verdict> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
-    let inputs = checked_inputs(&old, &staged, profile)?;
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
     let provider = Provider::new(&old, &staged, profile, false, None)?;
     let verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
     provider.validate_template_versions(&inputs)?;
