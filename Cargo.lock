@@ -953,6 +953,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibcmd-format-schema"
+version = "0.1.0"
+
+[[package]]
+name = "ibcmd-ir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.21.7",
+ "flate2",
+ "ibcmd-core",
+ "ibcmd-format-schema",
+ "ibcmd-restructure",
+ "ibcmd-v8",
+ "quick-xml 0.38.4",
+]
+
+[[package]]
 name = "ibcmd-metadata-blob"
 version = "0.1.0"
 dependencies = [

@@ -48,6 +48,8 @@ members = [
     "crates/ibcmd-platform-spec",
     "crates/ibcmd-mssql-extensions",
     "crates/ibcmd-dump",
+    "crates/ibcmd-format-schema",
+    "crates/ibcmd-ir",
 ]
 resolver = "3"
 exclude = ["crates/ibcmd-edt/vendor/morph1c"]
