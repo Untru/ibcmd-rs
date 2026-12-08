@@ -242,4 +242,105 @@ mod tests {
             assert_eq!(lang_back, lang_edt_ir);
         }
     }
+
+    #[test]
+    fn role_and_common_module_round_trip_across_profiles_and_brace() {
+        use ibcmd_format_schema::ResolvedSchema;
+        use ibcmd_ir::brace_codec::{decode_tuple, encode_tuple};
+        use ibcmd_ir::ir::MapResolver;
+
+        let role_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+	<Role uuid="11111111-2222-3333-4444-555555555555">
+		<Properties>
+			<Name>Operator</Name>
+			<Synonym>
+				<v8:item>
+					<v8:lang>ru</v8:lang>
+					<v8:content>Оператор</v8:content>
+				</v8:item>
+			</Synonym>
+			<Comment/>
+		</Properties>
+	</Role>
+</MetaDataObject>"#;
+
+        let cm_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+	<CommonModule uuid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee">
+		<Properties>
+			<Name>SharedServer</Name>
+			<Synonym>
+				<v8:item>
+					<v8:lang>ru</v8:lang>
+					<v8:content>Общий сервер</v8:content>
+				</v8:item>
+			</Synonym>
+			<Comment/>
+			<Global>false</Global>
+			<ClientManagedApplication>false</ClientManagedApplication>
+			<Server>true</Server>
+			<ExternalConnection>false</ExternalConnection>
+			<ClientOrdinaryApplication>false</ClientOrdinaryApplication>
+			<ServerCall>true</ServerCall>
+			<Privileged>true</Privileged>
+			<ReturnValuesReuse>DuringSession</ReturnValuesReuse>
+		</Properties>
+	</CommonModule>
+</MetaDataObject>"#;
+
+        let resolver = MapResolver::default();
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            // Role: Designer XML -> EDT .mdo -> Designer XML -> Brace -> IR
+            let role_mdo =
+                convert_designer_xml_to_edt_mdo(role_xml.as_bytes(), ObjectKind::Role, profile)
+                    .unwrap();
+            assert!(role_mdo.contains("<mdclass:Role"));
+            assert!(role_mdo.contains("<name>Operator</name>"));
+            let role_xml_back =
+                convert_edt_mdo_to_designer_xml(role_mdo.as_bytes(), ObjectKind::Role, profile)
+                    .unwrap();
+            assert!(role_xml_back.contains(&format!("version=\"{}\"", profile.xml_version())));
+            let role_ir =
+                decode_metadata_xml(role_xml_back.as_bytes(), ObjectKind::Role, profile, true)
+                    .unwrap();
+            let role_schema = ResolvedSchema::resolve(ObjectKind::Role, profile);
+            let role_brace = encode_tuple(&role_ir, &role_schema, &resolver).unwrap();
+            let role_from_brace = decode_tuple(&role_brace, &role_schema, &resolver).unwrap();
+            assert_eq!(role_from_brace.uuid, role_ir.uuid);
+            assert_eq!(role_from_brace.fields, role_ir.fields);
+
+            // CommonModule: Designer XML -> EDT .mdo -> Designer XML -> Brace -> IR
+            let cm_mdo = convert_designer_xml_to_edt_mdo(
+                cm_xml.as_bytes(),
+                ObjectKind::CommonModule,
+                profile,
+            )
+            .unwrap();
+            assert!(cm_mdo.contains("<mdclass:CommonModule"));
+            assert!(cm_mdo.contains("<server>true</server>"));
+            assert!(cm_mdo.contains("<serverCall>true</serverCall>"));
+            assert!(cm_mdo.contains("<privileged>true</privileged>"));
+            assert!(cm_mdo.contains("<returnValuesReuse>DuringSession</returnValuesReuse>"));
+            let cm_xml_back = convert_edt_mdo_to_designer_xml(
+                cm_mdo.as_bytes(),
+                ObjectKind::CommonModule,
+                profile,
+            )
+            .unwrap();
+            assert!(cm_xml_back.contains(&format!("version=\"{}\"", profile.xml_version())));
+            let cm_ir = decode_metadata_xml(
+                cm_xml_back.as_bytes(),
+                ObjectKind::CommonModule,
+                profile,
+                true,
+            )
+            .unwrap();
+            let cm_schema = ResolvedSchema::resolve(ObjectKind::CommonModule, profile);
+            let cm_brace = encode_tuple(&cm_ir, &cm_schema, &resolver).unwrap();
+            let cm_from_brace = decode_tuple(&cm_brace, &cm_schema, &resolver).unwrap();
+            assert_eq!(cm_from_brace.uuid, cm_ir.uuid);
+            assert_eq!(cm_from_brace.fields, cm_ir.fields);
+        }
+    }
 }
