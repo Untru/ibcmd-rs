@@ -1490,12 +1490,18 @@ mod tests {
             "SearchStringAdditionExtInfo",
             "SearchControlAdditionExtInfo",
         );
+        let changed_button = changed_main.replace("<id>33</id>", "<id>34</id>");
         let authored = form("<title><key>ro</key><value>Authored caption</value></title>");
         for (active, main, expected) in [
             (&raw, &main, ["Main caption"; 3]),
             (
                 &raw,
                 &changed_main,
+                ["Main caption", "Main caption", "Extension caption"],
+            ),
+            (
+                &raw,
+                &changed_button,
                 ["Main caption", "Extension caption", "Extension caption"],
             ),
             (&authored, &main, ["Extension caption"; 3]),
