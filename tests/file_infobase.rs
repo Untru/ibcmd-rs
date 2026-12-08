@@ -17,6 +17,8 @@ mod common_attribute_source;
 mod defined_type_source;
 #[path = "support/information_register_source.rs"]
 mod information_register_source;
+#[path = "support/retained_eds_selected_file.rs"]
+mod retained_eds_selected_file;
 #[path = "support/selected_postgres.rs"]
 mod selected_postgres;
 #[path = "common/selected_scalar_templates.rs"]

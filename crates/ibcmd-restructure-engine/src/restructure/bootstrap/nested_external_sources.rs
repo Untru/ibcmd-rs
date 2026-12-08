@@ -48,6 +48,14 @@ fn is_child(kind: &str) -> bool {
         eds::TABLE_KIND | eds::CUBE_KIND | eds::DIMENSION_TABLE_KIND
     )
 }
+fn can_own_child(owner: &str, child: &str) -> bool {
+    matches!(
+        (owner, child),
+        (root::KIND, eds::TABLE_KIND | eds::CUBE_KIND)
+            | (eds::CUBE_KIND, eds::DIMENSION_TABLE_KIND)
+    )
+}
+
 fn restore_projected_header(mut header: Header) -> Header {
     for (_, text) in &mut header.synonym {
         *text = native_text(text);
@@ -111,11 +119,7 @@ impl ChildIndex<'_> {
         text: &[u8],
     ) -> Result<StagedChild> {
         let tree = parse_row_strict(text)?;
-        let names = external_data_source_children::owned_names(kind, &tree, parent)?;
-        ensure!(
-            names.uuid == id && names.type_definition.is_none(),
-            "external-source descriptor identity differs from its staged owner"
-        );
+        let names = self.bound_child_names(kind, id, parent, &tree, text)?;
         let child_prefix = format!("{parent}.{kind}.");
         let short_name = names
             .full_name
@@ -123,6 +127,22 @@ impl ChildIndex<'_> {
             .filter(|name| is_ncname(name))
             .context("unrepresented external-source logical child path")?;
         let path = directory.join(format!("{short_name}.xml"));
+        Ok(StagedChild { kind, path, tree })
+    }
+
+    fn bound_child_names(
+        &mut self,
+        kind: &str,
+        id: &str,
+        parent: &str,
+        tree: &Brace,
+        text: &[u8],
+    ) -> Result<ObjectNames> {
+        let names = external_data_source_children::owned_names(kind, tree, parent)?;
+        ensure!(
+            names.uuid == id && names.type_definition.is_none(),
+            "external-source descriptor identity differs from its staged owner"
+        );
         self.identity(id)?;
         self.qualified(&names.full_name)?;
         self.inline(&names)?;
@@ -138,7 +158,7 @@ impl ChildIndex<'_> {
             }
         }
         self.names.add(&names);
-        Ok(StagedChild { kind, path, tree })
+        Ok(names)
     }
 }
 
@@ -596,12 +616,10 @@ impl Graph {
                 let next = verified
                     .remove(id)
                     .context("unverified EDS nested descriptor")?;
-                let valid_owner = matches!(
-                    (descriptor.kind.as_str(), next.kind.as_str()),
-                    (root::KIND, eds::TABLE_KIND | eds::CUBE_KIND)
-                        | (eds::CUBE_KIND, eds::DIMENSION_TABLE_KIND)
+                ensure!(
+                    can_own_child(&descriptor.kind, &next.kind),
+                    "invalid EDS owner chain"
                 );
-                ensure!(valid_owner, "invalid EDS owner chain");
                 children.push(node(next, verified)?);
             }
             Ok(Node {
@@ -1071,6 +1089,564 @@ fn record_set(d: &Descriptor) -> Result<String> {
         &record,
     ))
 }
+fn table_xdto(d: &Descriptor, g: &Graph) -> Result<String> {
+    let mut content = String::new();
+    let fields = d
+        .members
+        .iter()
+        .map(|m| property(m, g, false))
+        .collect::<Result<Vec<_>>>()?;
+    if d.object_data {
+        let key = d
+            .members
+            .iter()
+            .find(|m| d.keys.contains(&m.header.name))
+            .context("EDS object key")?;
+        let mut value = key.clone();
+        value.header.name = "value".into();
+        content.push_str(&block(
+            &xdto_name(d, "Ref")?,
+            vec![property(&value, g, false)?],
+        ));
+        content.push_str(&block(&xdto_name(d, "Object")?, fields));
+    } else {
+        let keys = d
+            .keys
+            .iter()
+            .map(|k| {
+                d.members
+                    .iter()
+                    .find(|m| m.header.name == *k)
+                    .context("EDS key field")
+                    .and_then(|m| property(m, g, false))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        content.push_str(&block(&xdto_name(d, "RecordKey")?, keys));
+        content.push_str(&block(&xdto_name(d, "Record")?, fields));
+        content.push_str(&record_set(d)?);
+    }
+    Ok(content)
+}
+/// Complete held inputs for the measured retained Table Field transition.
+pub struct ExistingEdsFieldInput<'a> {
+    pub before: &'a BTreeMap<String, Vec<u8>>,
+    pub effective: &'a BTreeMap<String, Vec<u8>>,
+    pub params: &'a BTreeMap<String, Vec<u8>>,
+    pub files: &'a BTreeMap<String, Vec<u8>>,
+    pub owner: uuid::Uuid,
+    pub profile: super::BootstrapProfile,
+}
+
+/// Verified service edits for one retained external-source owner.
+#[derive(Debug)]
+pub struct ExistingEdsFieldPlan {
+    pub field: Option<uuid::Uuid>,
+    pub params: Vec<ServiceRow>,
+    pub owner_before: Vec<u8>,
+    pub owner_after: Vec<u8>,
+}
+
+/// One explicitly selected Table XML and its held configuration.
+pub struct ExistingEdsTableSource<'a> {
+    pub active: &'a BTreeMap<String, Vec<u8>>,
+    pub owner: uuid::Uuid,
+    pub profile: super::BootstrapProfile,
+    pub path: &'a str,
+    pub xml: &'a [u8],
+}
+
+/// A verified descriptor replacement for one existing Table.
+#[derive(Debug)]
+pub struct ExistingEdsTableEdit {
+    pub table: uuid::Uuid,
+    pub field: uuid::Uuid,
+    pub packed: Vec<u8>,
+}
+
+/// Bind and compile a single selected held Table descriptor, without writes.
+pub fn prepare_existing_eds_table_source(
+    input: &ExistingEdsTableSource<'_>,
+) -> Result<Option<ExistingEdsTableEdit>> {
+    use ibcmd_metadata_model::metadata_model::{export::decode_object, root::export::stored_shape};
+
+    let retained = bind_retained_graph(input.active, input.owner, input.profile)?;
+    let table = retained
+        .source
+        .children
+        .iter()
+        .find(|child| {
+            child.kind == eds::TABLE_KIND
+                && child.path.to_string_lossy().replace('\\', "/") == input.path
+        })
+        .context("selected path is not the declared retained EDS Table")?;
+    let export = &retained.export;
+    let anchor = Path::new("ibcmd-closed-retained-eds-source");
+    let owner = &retained.graph.root.descriptor;
+    let owner_tree = &retained.descriptors[&owner.header.uuid];
+    let document = |kind, tree| -> Result<Arc<Vec<u8>>> {
+        let xml = write_document(&decode_object(kind, tree, export)?, &export.version);
+        Ok(Arc::new(xml.into_bytes()))
+    };
+    let owner_path = anchor
+        .join(root::COLLECTION)
+        .join(format!("{}.xml", owner.header.name));
+    let mut sources = retained.source.source_files(anchor, export)?;
+    sources.push((owner_path, document(root::KIND, owner_tree)?));
+    sources.push((
+        anchor.join("Configuration.xml"),
+        document("Configuration", &retained.root_tree)?,
+    ));
+    let path = anchor.join(&table.path);
+    let (_, selected) = sources
+        .iter_mut()
+        .find(|(entry, _)| *entry == path)
+        .context("retained EDS Table is absent from the closed descriptor inventory")?;
+    *selected = Arc::new(input.xml.to_vec());
+    let compiler = DescriptorContext::with_closed_files(
+        anchor,
+        &export.version,
+        &sources,
+        stored_shape(&retained.root_tree)?,
+    )?;
+    let Some((field, compiled)) = external_data_source_children::compile_retained_table_field(
+        &path,
+        input.xml,
+        &table.tree,
+        export,
+        &compiler,
+    )?
+    else {
+        return Ok(None);
+    };
+    let source = MetadataXml::parse(input.xml)?;
+    let header = restore_projected_header(Header::of_child(source.object()?)?);
+    let table = wire_uuid(&header.uuid)?;
+    let descriptor = Descriptor::decode(eds::TABLE_KIND, input.xml, header, &compiler)?;
+    validate_appended_member(&retained, &descriptor, field)?;
+    Ok(Some(ExistingEdsTableEdit {
+        table,
+        field,
+        packed: deflate(&serialize_row(&compiled))?,
+    }))
+}
+
+struct RetainedGraph {
+    configuration: String,
+    root_class: String,
+    graph: Graph,
+    identities: BTreeSet<uuid::Uuid>,
+    descriptors: BTreeMap<String, Brace>,
+    root_tree: Brace,
+    source: StagedGraph,
+    export: ExportContext,
+}
+
+impl ChildIndex<'_> {
+    /// Census names and generated identities even for retained unrelated EDS
+    /// trees. They may not donate an identity to the appended Field.
+    fn existing_children(
+        &mut self,
+        kind: &str,
+        name: &str,
+        tree: &Brace,
+        stored: &BTreeMap<String, &Vec<u8>>,
+    ) -> Result<()> {
+        for (child_kind, id) in
+            ibcmd_metadata_model::metadata_model::export::names::owned_objects_strict(tree)?
+        {
+            ensure!(
+                can_own_child(kind, child_kind),
+                "unrepresented retained external-source owner chain"
+            );
+            let text = staged_child_text(stored, &id)?;
+            let child = parse_row_strict(&text)?;
+            let names = self.bound_child_names(child_kind, &id, name, &child, &text)?;
+            self.existing_children(child_kind, &names.full_name, &child, stored)?;
+        }
+        Ok(())
+    }
+}
+
+fn bind_retained_graph(
+    packed: &BTreeMap<String, Vec<u8>>,
+    owner: uuid::Uuid,
+    profile: super::BootstrapProfile,
+) -> Result<RetainedGraph> {
+    use ibcmd_metadata_model::metadata_model::{
+        export::object_names, root::export::configuration_service_facts,
+    };
+    use ibcmd_restructure::{
+        configuration_service::parse_root_plain,
+        service_cache::{LANGUAGE_KIND, configuration_rows},
+    };
+
+    let staged = super::normalized("retained EDS descriptors", packed)?;
+    let configuration = parse_root_plain(&staged_child_text(&staged, configuration_rows::ROOT)?)?
+        .configuration_uuid;
+    let root_tree = parse_row_strict(&staged_child_text(&staged, &configuration)?)?;
+    let facts = configuration_service_facts(&root_tree)?;
+    ensure!(
+        facts.uuid == configuration && facts.compatibility == profile.version_and_newest().1,
+        "retained EDS root identity or compatibility differs from the measured profile"
+    );
+    let mut context = profile.context(facts.compatibility)?;
+    let mut identities = BTreeSet::from([
+        wire_uuid(&configuration)?,
+        wire_uuid(&facts.module_group_uuid)?,
+    ]);
+    ensure!(
+        identities.len() == 2,
+        "aliased retained configuration identities"
+    );
+    context
+        .names
+        .add(&object_names("Configuration", &root_tree)?);
+    let mut qualified = BTreeSet::new();
+    let owner = owner.to_string();
+    let mut selected = BTreeMap::new();
+    for (kind, objects) in &facts.children {
+        let measured_kind = matches!(kind.as_str(), LANGUAGE_KIND | root::KIND);
+        ensure!(
+            objects.is_empty() || measured_kind,
+            "retained EDS identity census contains an unmeasured metadata family"
+        );
+        for id in objects {
+            let text = staged_child_text(&staged, id)?;
+            let tree = parse_row_strict(&text)?;
+            let names = object_names(kind, &tree)?;
+            ensure!(names.uuid == *id, "retained descriptor identity mismatch");
+            let mut index = ChildIndex {
+                identities: &mut identities,
+                qualified: &mut qualified,
+                names: &mut context.names,
+            };
+            index.identity(id)?;
+            index.qualified(&names.full_name)?;
+            for generated in &names.types {
+                index.identity(&generated.type_id)?;
+                index.identity(&generated.value_id)?;
+            }
+            index.names.add(&names);
+            if id == &owner {
+                ensure!(
+                    kind == root::KIND,
+                    "retained owner is not an external source"
+                );
+                let graph = index_staged_graph(
+                    &text,
+                    &names,
+                    &staged,
+                    &mut identities,
+                    &mut qualified,
+                    &mut context.names,
+                )?
+                .context("retained external source has no measured nested graph")?;
+                selected.insert(id.clone(), graph);
+            } else {
+                index.inline(&names)?;
+                index.existing_children(kind, &names.full_name, &tree, &staged)?;
+            }
+        }
+    }
+    context.names.validate_unique_logical_names()?;
+    let children = [(root::KIND.to_owned(), vec![owner.clone()])];
+    ensure!(
+        selected.contains_key(&owner),
+        "retained EDS owner is absent from the declared configuration"
+    );
+    let graph = super::registry_only::verify(&root_tree, &children, &staged, &selected, &context)?
+        .remove(&owner)
+        .and_then(|descriptor| descriptor.external_graph)
+        .context("retained EDS graph has no complete typed projection")?;
+    let root_class = super::collections(&root_tree)
+        .into_iter()
+        .find(|collection| super::kind_of_class(&collection.class) == Some(root::KIND))
+        .context("retained configuration declares no external-source class")?
+        .class;
+    let descriptors = graph
+        .nodes()
+        .into_iter()
+        .map(|node| {
+            let id = &node.descriptor.header.uuid;
+            Ok((
+                id.clone(),
+                parse_row_strict(&staged_child_text(&staged, id)?)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(RetainedGraph {
+        configuration,
+        root_class,
+        graph,
+        identities,
+        descriptors,
+        root_tree,
+        source: selected
+            .remove(&owner)
+            .context("retained EDS source graph is absent")?,
+        export: context,
+    })
+}
+
+fn validate_appended_member(
+    retained: &RetainedGraph,
+    table: &Descriptor,
+    appended: uuid::Uuid,
+) -> Result<()> {
+    let member = table
+        .members
+        .last()
+        .context("appended EDS Field is absent")?;
+    ensure!(
+        wire_uuid(&member.header.uuid)? == appended
+            && member.nullable
+            && column(member)?.0.tag == service::STRING
+            && !member.source.is_empty()
+            && !retained.identities.contains(&appended),
+        "retained EDS append is not a new nullable String field"
+    );
+    Ok(())
+}
+
+fn measured_table_field<'a>(
+    old: &RetainedGraph,
+    new: &'a RetainedGraph,
+) -> Result<(&'a Descriptor, Option<uuid::Uuid>)> {
+    ensure!(
+        old.configuration == new.configuration
+            && old.root_class == new.root_class
+            && old.descriptors.keys().eq(new.descriptors.keys()),
+        "retained EDS descriptor census changed"
+    );
+    let mut table = None;
+    let mut field = None;
+    for node in new.graph.nodes() {
+        let model = &node.descriptor;
+        let id = &model.header.uuid;
+        let (before, after) = (&old.descriptors[id], &new.descriptors[id]);
+        if model.kind == eds::TABLE_KIND {
+            ensure!(
+                table.replace(model).is_none(),
+                "multiple retained EDS Tables"
+            );
+            if before != after {
+                let appended =
+                    external_data_source_children::appended_table_field(before, after, id)?
+                        .context("Table descriptor change is not one retained Field append")?;
+                validate_appended_member(old, model, appended)?;
+                field = Some(appended);
+            }
+        } else if before != after {
+            ensure!(
+                model.kind == eds::DIMENSION_TABLE_KIND
+                    && external_data_source_children::dimension_builtin_regeneration(
+                        before, after, id,
+                    )?,
+                "unmeasured retained EDS non-Table descriptor change"
+            );
+        }
+    }
+    Ok((table.context("retained EDS Table is absent")?, field))
+}
+
+fn retained_graph_records(graph: &RetainedGraph, classes: &[String]) -> Result<Vec<NewRecord>> {
+    let mut projected = classes.to_vec();
+    let records = graph.graph.records(
+        &graph.configuration,
+        &graph.root_class,
+        &mut projected,
+        &mut BTreeSet::new(),
+        &mut BTreeMap::new(),
+    )?;
+    ensure!(
+        projected == classes,
+        "unmeasured retained EDS Registry class allocation"
+    );
+    Ok(records)
+}
+
+fn match_retained_registry(
+    plain: &[u8],
+    registry: &crate::si::SiMain,
+    expected: &[NewRecord],
+) -> Result<()> {
+    let owner = expected
+        .first()
+        .context("retained EDS Registry projection is empty")?;
+    let start = registry
+        .index_of(&owner.uuid)
+        .context("retained EDS Registry owner missing")?;
+    let actual = &registry.records[start..registry.subtree_end(start)];
+    ensure!(
+        actual.len() == expected.len(),
+        "retained EDS Registry owner census differs"
+    );
+    let mut seen = BTreeSet::new();
+    let duplicates: BTreeSet<_> = registry
+        .records
+        .iter()
+        .filter_map(|record| (!seen.insert(record.uuid.as_str())).then_some(record.uuid.as_str()))
+        .collect();
+    for (actual, expected) in actual.iter().zip(expected) {
+        ensure!(
+            !duplicates.contains(expected.uuid.as_str())
+                && plain.get(actual.start..actual.end)
+                    == Some(expected.render(registry.eol).as_bytes()),
+            "retained EDS Registry record differs from source projection"
+        );
+    }
+    Ok(())
+}
+
+/// Derive the complete cache replacements for a single verified retained
+/// Table Field append. The storage adapter must independently bind the full
+/// publication, including unrelated descriptors, row headers and generation.
+pub fn project_existing_eds_field(
+    input: &ExistingEdsFieldInput<'_>,
+) -> Result<ExistingEdsFieldPlan> {
+    use crate::si::{self, Insertion};
+    use ibcmd_restructure::service_cache::DB_NAMES;
+
+    let params = super::normalized("retained EDS Params", input.params)?;
+    let files = super::normalized("retained EDS Files", input.files)?;
+    let param = |name: &str| -> Result<Vec<u8>> {
+        inflate_complete_row(
+            params
+                .get(&name.to_ascii_lowercase())
+                .with_context(|| format!("retained EDS Params {name} missing"))?,
+        )
+    };
+    let names = DbNames::parse(&param(DB_NAMES)?)?;
+    let mut allocated = BTreeSet::new();
+    let mut table_ids = BTreeSet::new();
+    for entry in &names.entries {
+        if entry.kind == root::VIRTUAL_TABLE_KIND {
+            ensure!(
+                entry.number > 0
+                    && entry.number <= names.max
+                    && allocated.insert(entry.number)
+                    && table_ids.insert(wire_uuid(&entry.uuid)?),
+                "ambiguous retained EDS virtual relation allocation"
+            );
+        }
+    }
+    let old = bind_retained_graph(input.before, input.owner, input.profile)?;
+    let new = bind_retained_graph(input.effective, input.owner, input.profile)?;
+    let (table, field) = measured_table_field(&old, &new)?;
+    let table_id = &table.header.uuid;
+    let old_table = old
+        .graph
+        .nodes()
+        .into_iter()
+        .map(|node| &node.descriptor)
+        .find(|descriptor| &descriptor.header.uuid == table_id)
+        .context("prior retained EDS Table is absent")?;
+    let registry = param(rows::REGISTRY)?;
+    let parsed = si::parse(&registry)?;
+    let old_records = retained_graph_records(&old, &parsed.classes)?;
+    match_retained_registry(&registry, &parsed, &old_records)?;
+    let new_records = retained_graph_records(&new, &parsed.classes)?;
+
+    let xdto = param(rows::XDTO)?;
+    let mut model = XdtoModel::parse(&xdto)?;
+    ensure!(
+        model.render() == xdto,
+        "noncanonical retained EDS XDTO envelope"
+    );
+    let old_group = table_xdto(old_table, &old.graph)?;
+    let new_group = table_xdto(table, &new.graph)?;
+    let mut locations = model.xml.match_indices(&old_group);
+    let (at, _) = locations
+        .next()
+        .context("retained EDS XDTO Table group differs")?;
+    ensure!(
+        locations.next().is_none(),
+        "ambiguous retained EDS XDTO Table group"
+    );
+
+    let owner = input.owner.to_string();
+    let mut old_states = owner_states(std::slice::from_ref(&old.graph), &names)?;
+    let mut new_states = owner_states(std::slice::from_ref(&new.graph), &names)?;
+    let owner_before = old_states
+        .remove(&owner)
+        .context("prior retained EDB owner missing")?;
+    let owner_after = new_states
+        .remove(&owner)
+        .context("new retained EDB owner missing")?;
+    ensure!(
+        old_states.is_empty() && new_states.is_empty(),
+        "retained EDB owner census differs"
+    );
+    let file =
+        format!("{}{owner}_{}", root::FILE_OWNER_PREFIX, uuid::Uuid::nil()).to_ascii_lowercase();
+    ensure!(
+        inflate_complete_row(files.get(&file).context("held EDB owner row missing")?)?
+            == owner_before,
+        "held EDB owner preimage differs from source projection"
+    );
+
+    let mut updates = Vec::new();
+    if let Some(field) = field {
+        let id = field.to_string();
+        ensure!(
+            parsed.index_of(&id).is_none()
+                && !names
+                    .entries
+                    .iter()
+                    .any(|entry| entry.uuid.eq_ignore_ascii_case(&id))
+                && !input
+                    .before
+                    .keys()
+                    .chain(input.effective.keys())
+                    .any(|name| name.eq_ignore_ascii_case(&id)),
+            "retained EDS append aliases an allocated identity"
+        );
+        ensure!(
+            old_group != new_group && owner_before != owner_after,
+            "appended EDS Field has no measured XDTO/EDB change"
+        );
+        let index = parsed
+            .index_of(table_id)
+            .context("retained EDS Registry Table missing")?;
+        let new_record = new_records
+            .iter()
+            .find(|row| row.uuid == id)
+            .context("appended EDS Field has no Registry projection")?
+            .clone();
+        let rewritten = si::insert_records(
+            &registry,
+            &parsed,
+            &[Insertion {
+                at: parsed.subtree_end(index),
+                records: vec![new_record],
+            }],
+        )?;
+        match_retained_registry(&rewritten, &si::parse(&rewritten)?, &new_records)?;
+        model
+            .xml
+            .replace_range(at..at + old_group.len(), &new_group);
+        updates.push(ServiceRow {
+            name: rows::REGISTRY.to_owned(),
+            bytes: deflate(&rewritten)?,
+        });
+        updates.push(ServiceRow {
+            name: rows::XDTO.to_owned(),
+            bytes: deflate(&model.render())?,
+        });
+    } else {
+        ensure!(
+            old_records == new_records && old_group == new_group && owner_before == owner_after,
+            "unclassified retained EDS cache change"
+        );
+    }
+    Ok(ExistingEdsFieldPlan {
+        field,
+        params: updates,
+        owner_before,
+        owner_after,
+    })
+}
+
 pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()> {
     if graphs.is_empty() {
         return Ok(());
@@ -1083,41 +1659,7 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             .iter()
             .filter(|n| n.descriptor.kind == eds::TABLE_KIND)
         {
-            let d = &n.descriptor;
-            let fields = d
-                .members
-                .iter()
-                .map(|m| property(m, g, false))
-                .collect::<Result<Vec<_>>>()?;
-            if d.object_data {
-                let key = d
-                    .members
-                    .iter()
-                    .find(|m| d.keys.contains(&m.header.name))
-                    .context("EDS object key")?;
-                let mut value = key.clone();
-                value.header.name = "value".into();
-                content.push_str(&block(
-                    &xdto_name(d, "Ref")?,
-                    vec![property(&value, g, false)?],
-                ));
-                content.push_str(&block(&xdto_name(d, "Object")?, fields));
-            } else {
-                let keys = d
-                    .keys
-                    .iter()
-                    .map(|k| {
-                        d.members
-                            .iter()
-                            .find(|m| m.header.name == *k)
-                            .context("EDS key field")
-                            .and_then(|m| property(m, g, false))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                content.push_str(&block(&xdto_name(d, "RecordKey")?, keys));
-                content.push_str(&block(&xdto_name(d, "Record")?, fields));
-                content.push_str(&record_set(d)?);
-            }
+            content.push_str(&table_xdto(&n.descriptor, g)?);
         }
     }
     for g in graphs {
