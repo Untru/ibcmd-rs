@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub(super) mod first_metadata;
 #[cfg(test)]
 mod historical_first;
 
@@ -246,7 +247,7 @@ pub(super) fn load_enum(dir: &Path) -> Result<EnumImage> {
             "linked PostgreSQL Enum artifact"
         );
     }
-    require_roster(dir, ENUM_POSTIMAGE)?;
+    require_roster(dir, &[ENUM_POSTIMAGE])?;
     let manifest: EnumManifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     ensure!(
         manifest.format == ENUM_FORMAT
@@ -420,7 +421,7 @@ impl Reader {
     }
 }
 
-fn require_roster(dir: &Path, postimage: &str) -> Result<()> {
+fn require_roster(dir: &Path, postimages: &[&str]) -> Result<()> {
     // No arbitrary paths or SQL text come from the manifest.
     let mut names = std::collections::BTreeSet::new();
     for entry in fs::read_dir(dir)? {
@@ -447,8 +448,9 @@ fn require_roster(dir: &Path, postimage: &str) -> Result<()> {
     }
     ensure!(
         names
-            == ["manifest.json", "rows.pack", postimage]
+            == ["manifest.json", "rows.pack"]
                 .into_iter()
+                .chain(postimages.iter().copied())
                 .map(str::to_owned)
                 .collect(),
         "unexpected resident artifact roster"
@@ -457,7 +459,7 @@ fn require_roster(dir: &Path, postimage: &str) -> Result<()> {
 }
 
 pub(super) fn load_resident(dir: &Path) -> Result<Resident> {
-    require_roster(dir, "populated-postimage.json")?;
+    require_roster(dir, &["populated-postimage.json"])?;
     let manifest: ResidentManifest =
         serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     ensure!(
@@ -579,6 +581,7 @@ impl Drop for Artifact {
                 "manifest.json",
                 "postimage.json",
                 "populated-postimage.json",
+                first_metadata::POSTIMAGE,
                 ENUM_POSTIMAGE,
             ] {
                 if let Err(error) = fs::remove_file(self.dir.join(name))

@@ -98,7 +98,7 @@ fn relation_names(data: &[u8]) -> Result<BTreeSet<String>> {
 }
 
 fn load_and_validate(directory: &Path, expected_format: &str) -> Result<()> {
-    require_roster(directory, "postimage.json")?;
+    require_roster(directory, &["postimage.json"])?;
     let manifest: FirstManifest =
         serde_json::from_reader(File::open(directory.join("manifest.json"))?)?;
     ensure!(
