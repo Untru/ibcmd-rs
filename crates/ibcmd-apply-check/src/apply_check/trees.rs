@@ -322,6 +322,7 @@ pub fn check_trees(old_root: &Path, new_root: &Path) -> Result<Verdict> {
                     file_name: rel,
                     property: role.name.to_string(),
                     change: change.to_string(),
+                    evidence: super::model::NoteEvidence::Other,
                 });
             }
             Some(role) => {
