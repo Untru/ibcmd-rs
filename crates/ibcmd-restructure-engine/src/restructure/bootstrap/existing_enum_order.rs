@@ -26,6 +26,7 @@ pub struct EnumOrderRequest<'a> {
     pub owner: &'a str,
     pub active: &'a [u8],
     pub staged: &'a [u8],
+    pub adding_value: bool,
     pub schema: &'a DbSchema,
     pub db_names: &'a [u8],
     pub registry: &'a [u8],
@@ -65,6 +66,7 @@ fn registry(
     root: &str,
     old: &enumerations::Enumeration,
     new: &enumerations::Enumeration,
+    added: Option<Uuid>,
 ) -> Result<Vec<u8>> {
     let text = inflate_complete_row(packed)?;
     let main = si::parse(&text)?;
@@ -90,6 +92,40 @@ fn registry(
                 &text[actual.start..actual.end] == expected.render(main.eol).as_bytes()
             }),
         "retained Enum Registry records or order differ"
+    );
+    let (text, main) = if let Some(added) = added {
+        let identity = added.to_string();
+        ensure!(
+            main.index_of(&identity).is_none(),
+            "fresh Enum value aliases an existing Registry identity"
+        );
+        let records = new.records(&mut classes, root, object_class)?;
+        ensure!(
+            classes == main.classes,
+            "Enum addition changes Registry classes"
+        );
+        let record = records
+            .into_iter()
+            .find(|record| record.uuid.eq_ignore_ascii_case(&identity))
+            .context("fresh Enum value is missing from the staged Registry model")?;
+        let next = si::insert_records(
+            &text,
+            &main,
+            &[si::Insertion {
+                at: end,
+                records: vec![record],
+            }],
+        )?;
+        let parsed = si::parse(&next)?;
+        (next, parsed)
+    } else {
+        (text, main)
+    };
+    let end = main.subtree_end(owner);
+    let records = &main.records[owner..end];
+    ensure!(
+        records.len() == new.values.len() + 1,
+        "retained Enum Registry has an unexpected staged value census"
     );
     let mut output = text.clone();
     // Edit from the end so moving differently sized records leaves all
@@ -171,14 +207,33 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
     let old_ids = identities(&old)?;
     let new_ids = identities(&new)?;
     let mut expected = parse_row_strict(&inflate_complete_row(input.active)?)?;
-    layout(ENUM_KIND)
-        .context("missing enumeration layout")?
-        .permute_existing_enumeration_values(&mut expected, &new_ids)?;
+    let staged = parse_row_strict(&inflate_complete_row(input.staged)?)?;
+    let layout = layout(ENUM_KIND).context("missing enumeration layout")?;
+    let added = if input.adding_value {
+        Some(layout.insert_existing_enumeration_value(
+            &mut expected,
+            &staged,
+            context.compat.since_8_5_1(),
+        )?)
+    } else {
+        layout.permute_existing_enumeration_values(&mut expected, &new_ids)?;
+        None
+    };
     ensure!(
-        old_ids != new_ids && expected == parse_row_strict(&inflate_complete_row(input.staged)?)?,
-        "Enum permutation changes membership or other descriptor metadata"
+        old_ids != new_ids && expected == staged,
+        "Enum value transition changes retained values or other descriptor metadata"
     );
     let names = DbNames::parse_strict(&inflate_complete_row(input.db_names)?)?;
+    if let Some(added) = added {
+        let added = added.to_string();
+        ensure!(
+            !names
+                .entries
+                .iter()
+                .any(|entry| entry.uuid.eq_ignore_ascii_case(&added)),
+            "fresh Enum value aliases an existing DBNames identity"
+        );
+    }
     let number = table_number(&names, input.owner)?;
     let generated = |ids: &[Uuid]| {
         let ids = ids.iter().map(|id| *id.as_bytes()).collect::<Vec<_>>();
@@ -209,7 +264,7 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
         params: [
             ServiceRow {
                 name: rows::REGISTRY.into(),
-                bytes: registry(input.registry, input.root, &old, &new)?,
+                bytes: registry(input.registry, input.root, &old, &new, added)?,
             },
             ServiceRow {
                 name: rows::XDTO.into(),
