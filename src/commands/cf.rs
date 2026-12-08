@@ -958,7 +958,18 @@ fn bootstrap_extension(
         args.extension_source.as_deref(),
     )
     .map_err(|source| {
-        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+        let Some(failures) = source.downcast_ref::<crate::extension::build::BuildFailures>() else {
+            return bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"));
+        };
+        let mut errors = vec![diagnostic("extension_compile_failed", failures.summary())];
+        errors.extend(failures.issues.iter().map(|issue| CfDiagnostic {
+            code: issue.code,
+            message: issue.message.clone(),
+            element: Some(issue.element.clone()),
+            expected: None,
+            actual: None,
+        }));
+        bootstrap_failure_many(&args, errors)
     })?;
     let storage_entries = compilation.patch.len();
     let limits = limits_for_len(compilation.retained)
