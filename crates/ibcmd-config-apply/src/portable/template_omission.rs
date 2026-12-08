@@ -1,0 +1,186 @@
+//! One independently measured omission of a retained Catalog text template.
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    bodies_rows::body_row_suffix,
+    export::{ExportContext, decode_object, names::owned_groups},
+    objects::parts::Compat,
+    root::export::configuration_service_facts,
+};
+use ibcmd_module_blob::{DeletedEntryKind, parse_deleted_plain};
+use ibcmd_restructure::{
+    brace::parse_row_strict,
+    configuration_service::parse_root_plain,
+    service_cache::{CATALOG_KIND, ScalarTemplateKind, configuration_rows as service},
+};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapProfile, validate_retained_scalar_template_body,
+};
+use uuid::Uuid;
+
+use super::check::{Rows, inventory, is_service};
+use crate::snapshot::ConfigurationSnapshot;
+
+const TEMPLATE: &str = "Template";
+
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedTemplateOmission {
+    body: String,
+    source: [u8; 32],
+}
+
+impl RetainedTemplateOmission {
+    pub(super) fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub(super) fn require_source(&self, source: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            source.fingerprint()? == self.source,
+            "retained Template omission proof changed"
+        );
+        Ok(())
+    }
+}
+
+/// A dispatch hint only. Publication rederives and binds the actual deleted row.
+pub(crate) fn candidate_template_body(marker: &[u8]) -> Result<Option<(String, Uuid)>> {
+    let entries = parse_deleted_plain(marker)?;
+    let [(body, flag)] = entries.as_slice() else {
+        return Ok(None);
+    };
+    let Some((descriptor, suffix)) = body.rsplit_once('.') else {
+        return Ok(None);
+    };
+    if DeletedEntryKind::from_wire(*flag) != Some(DeletedEntryKind::PhysicalRow)
+        || Some(suffix) != body_row_suffix(TEMPLATE)
+    {
+        return Ok(None);
+    }
+    let Ok(descriptor) = Uuid::parse_str(descriptor) else {
+        return Ok(None);
+    };
+    Ok((!descriptor.is_nil()).then(|| (body.to_ascii_lowercase(), descriptor)))
+}
+
+pub(crate) fn retained_template_omission(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<Option<RetainedTemplateOmission>> {
+    let state = source.validate_for_portable_apply()?;
+    let old = Rows::new(&source.active)?;
+    let stage = Rows::new(&source.staged)?;
+    let Some(marker) = stage.plain(service::DELETED)? else {
+        return Ok(None);
+    };
+    let Some((body, descriptor)) = candidate_template_body(&marker)? else {
+        return Ok(None);
+    };
+    let descriptor_name = descriptor.to_string();
+    let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+    let root_descriptor = parse_row_strict(
+        &old.plain(&root.configuration_uuid)?
+            .context("missing active Configuration descriptor")?,
+    )?;
+    let facts = configuration_service_facts(&root_descriptor)?;
+    if facts
+        .children
+        .iter()
+        .any(|(_, ids)| ids.contains(&descriptor_name))
+    {
+        // Top-level objects such as Catalog ObjectModule retain their own route.
+        return Ok(None);
+    }
+    let mut owners = Vec::new();
+    for (kind, ids) in &facts.children {
+        for owner in ids {
+            let row = old
+                .plain(owner)?
+                .context("missing declared active object")?;
+            for group in owned_groups(&parse_row_strict(&row)?) {
+                if group.kind == TEMPLATE {
+                    owners.extend(
+                        group
+                            .members
+                            .iter()
+                            .filter(|id| *id == &descriptor_name)
+                            .map(|_| (kind, owner)),
+                    );
+                }
+            }
+        }
+    }
+    let [(kind, owner)] = owners.as_slice() else {
+        ensure!(owners.is_empty(), "ambiguous retained Template ownership");
+        return Ok(None);
+    };
+    ensure!(
+        kind.as_str() == CATALOG_KIND,
+        "retained Template is not owned by a Catalog"
+    );
+    let descriptor_row = parse_row_strict(
+        &old.plain(&descriptor_name)?
+            .context("missing active Template descriptor")?,
+    )?;
+    let (version, compat) = match profile {
+        BootstrapProfile::Platform83 => ("2.20", Compat(8, 3, 27)),
+        BootstrapProfile::Platform85 => ("2.21", Compat(8, 5, 1)),
+    };
+    let template = decode_object(
+        TEMPLATE,
+        &descriptor_row,
+        &ExportContext {
+            names: Default::default(),
+            version: version.to_owned(),
+            compat,
+        },
+    )?;
+    ensure!(
+        template
+            .attr("uuid")
+            .and_then(|id| Uuid::parse_str(id).ok())
+            == Some(descriptor)
+            && template
+                .path(&["Properties", "TemplateType"])
+                .is_some_and(|kind| kind.text == "TextDocument"),
+        "retained Catalog Template is not a bound TextDocument"
+    );
+    let suffix = body_row_suffix(TEMPLATE).context("missing stored Template body name")?;
+    validate_retained_scalar_template_body(
+        ScalarTemplateKind::Text,
+        suffix,
+        &old.stored(&body)
+            .context("missing active text template body")?,
+    )?;
+    ensure!(
+        state.active.is_some()
+            && state.staged.is_some()
+            && old.contains(owner)
+            && !stage.contains(&body)
+            && stage
+                .names()
+                .all(|name| is_service(name) || name == service::DELETED)
+            && old
+                .names()
+                .chain(stage.names())
+                .all(|name| name != "dynamicallyupdated" && !name.contains("_dynupdate_")),
+        "retained Catalog text template requires an isolated ordinary omission"
+    );
+    let mut before = old.versions()?;
+    let after = stage.versions()?;
+    inventory(&old, None, &before, Some(profile))?;
+    inventory(&old, Some(&stage), &after, Some(profile))?;
+    ensure!(
+        [&descriptor_name, *owner, &body].iter().all(|name| before
+            .entries
+            .get(name.as_str())
+            .is_some_and(|version| Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())))
+            && before.entries.remove(&body).is_some()
+            && before.entries == after.entries,
+        "retained Catalog text template versions must differ by the body only"
+    );
+    Ok(Some(RetainedTemplateOmission {
+        body,
+        source: source.fingerprint()?,
+    }))
+}

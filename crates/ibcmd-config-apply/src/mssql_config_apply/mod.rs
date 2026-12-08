@@ -1038,6 +1038,14 @@ pub fn plan_with_gate(
         options.expected_stage.is_none(),
         "created base no longer has an empty active configuration"
     );
+    if let Some(mut plan) =
+        first::try_plan_existing_template_omission(client, options, &report, &staged, &storage)?
+    {
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
     // Keep general existing-generation admission distinct from the exact,
     // complete own ordinary-module planner. An initial-only build without
     // that separately declared capability still fails the generic gate.
