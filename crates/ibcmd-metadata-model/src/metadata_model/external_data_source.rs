@@ -522,7 +522,79 @@ pub fn export_source(text: &str, expected_uuid: &str, version: &str) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    use super::super::root::ConfigurationShape;
     use super::*;
+
+    fn closed_context(
+        dialect: &str,
+        shape: ConfigurationShape,
+        fixture_folder: &str,
+    ) -> Result<DescriptorContext> {
+        let root = std::path::Path::new("compact-staged-root");
+        let configuration = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase")
+            .join(fixture_folder)
+            .join("Configuration.xml");
+        DescriptorContext::with_closed_files(
+            root,
+            dialect,
+            &[(
+                root.join("Configuration.xml"),
+                std::sync::Arc::new(std::fs::read(configuration)?),
+            )],
+            shape,
+        )
+    }
+
+    fn change_function_presentation(record: &mut Record) {
+        let Brace::List(item) = &mut record.functions[0] else {
+            unreachable!()
+        };
+        let Brace::List(function) = &mut item[0] else {
+            unreachable!()
+        };
+        let Brace::List(tail) = &mut function[3] else {
+            unreachable!()
+        };
+        tail[2] = Brace::str("changed presentation");
+    }
+
+    #[test]
+    fn staged_root_refuses_a_changed_function_tail_and_aliased_owners() -> Result<()> {
+        let context = closed_context("2.20", ConfigurationShape::V68, "empty-xml-8.3.27")?;
+        let names = NameIndex::default();
+        let id = |number| uuid::Uuid::from_u128(number).to_string();
+        let function = el(schema::function::KIND).attr("uuid", id(12)).child(
+            el("Properties")
+                .child(leaf("Name", "MeasuredFunction"))
+                .child(el("Type").child(leaf("v8:Type", "xs:string")))
+                .child(leaf("ReturnValue", "true"))
+                .child(leaf("ExpressionInDataSource", "1")),
+        );
+        let (_, function) = reconstruct_staged_function(&function, &context)?;
+        let mut record = Record {
+            head: Header {
+                uuid: id(1),
+                name: "GeneratedSource".to_owned(),
+                synonym: Default::default(),
+                comment: String::new(),
+            },
+            generated: [(id(2), id(3)), (id(4), id(5)), (id(6), id(7))],
+            lock_mode: schema::data_lock_code("Managed").unwrap(),
+            cubes: vec![id(10)],
+            tables: vec![id(11)],
+            functions: vec![function],
+        };
+        let stored = record.to_brace();
+        verify_staged_root(&stored, &names, &context)?;
+
+        record.tables[0] = record.cubes[0].clone();
+        assert!(verify_staged_root(&record.to_brace(), &names, &context).is_err());
+        let mut record = Record::from_brace(&stored)?;
+        change_function_presentation(&mut record);
+        assert!(verify_staged_root(&record.to_brace(), &names, &context).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the independently retained compact PostgreSQL EDS root descriptor"]
@@ -538,55 +610,17 @@ mod tests {
             parsed.to_brace() == original,
             "complete retained external-source root reconstruction differs"
         );
-        use super::super::root::ConfigurationShape;
         for (dialect, shape, fixture_folder) in [
             ("2.20", ConfigurationShape::V68, "empty-xml-8.3.27"),
             ("2.21", ConfigurationShape::V76, "empty-xml-8.5.1"),
         ] {
-            let root = std::path::Path::new("compact-staged-root");
-            let configuration = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/file-infobase")
-                .join(fixture_folder)
-                .join("Configuration.xml");
-            let context = DescriptorContext::with_closed_files(
-                root,
-                dialect,
-                &[(
-                    root.join("Configuration.xml"),
-                    std::sync::Arc::new(std::fs::read(configuration)?),
-                )],
-                shape,
-            )?;
+            let context = closed_context(dialect, shape, fixture_folder)?;
             let names = NameIndex::default();
             verify_staged_root(&original, &names, &context)?;
 
-            let mut changed = original.clone();
-            let Brace::List(outer) = &mut changed else {
-                unreachable!()
-            };
-            let root_collection = outer
-                .iter_mut()
-                .find_map(|node| match node {
-                    Brace::List(fields)
-                        if fields.first().and_then(Brace::as_atom)
-                            == Some(child_schema::ROOT_FORMULAS_COLLECTION) =>
-                    {
-                        Some(fields)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            let Brace::List(item) = &mut root_collection[2] else {
-                unreachable!()
-            };
-            let Brace::List(function) = &mut item[0] else {
-                unreachable!()
-            };
-            let Brace::List(tail) = &mut function[3] else {
-                unreachable!()
-            };
-            tail[2] = Brace::str("changed presentation");
-            assert!(verify_staged_root(&changed, &names, &context).is_err());
+            let mut changed = Record::from_brace(&original)?;
+            change_function_presentation(&mut changed);
+            assert!(verify_staged_root(&changed.to_brace(), &names, &context).is_err());
         }
         Ok(())
     }
