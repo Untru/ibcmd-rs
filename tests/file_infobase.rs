@@ -2115,6 +2115,175 @@ fn own_file_existing_enum_value_order_roundtrip() {
 }
 
 #[test]
+#[ignore = "requires the sealed standalone scheduled-job fixture pair on both target builds"]
+fn own_file_first_predefined_job_matches_the_archived_seed_on_both_profiles() {
+    use ibcmd_filedb::Cell;
+    use ibcmd_module_blob::v8_container::parse_v8_container;
+    use sha2::{Digest, Sha256};
+
+    let oracle = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_FIRST_SCHEDULED_JOB_ORACLES")
+            .expect("explicit oracle directory"),
+    );
+    let manifest = serde_json::from_slice::<serde_json::Value>(
+        &fs::read(oracle.join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let expected = manifest["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["profile"] == profile && entry["mode"] == "predefined")
+            .unwrap();
+        let held = oracle.join(profile).join("predefined");
+        let original = fs::read(held.join("staged.1CD")).unwrap();
+        assert_eq!(hash(&original), expected["staged_sha256"].as_str().unwrap());
+        let archived_rows = fs::read(held.join("applied-rows.json")).unwrap();
+        assert_eq!(
+            hash(&archived_rows),
+            expected["readback_sha256"].as_str().unwrap()
+        );
+        let archived = serde_json::from_slice::<serde_json::Value>(&archived_rows).unwrap();
+        let table_name = "_ScheduledJobs53";
+        let archived_table = archived["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| table["name"] == table_name)
+            .unwrap();
+        let expected_row = archived_table["data"]["rows"][0].as_array().unwrap();
+
+        let own = scratch("first-scheduled-job");
+        let image = own.join("1Cv8.1CD");
+        fs::write(&image, &original).unwrap();
+        let args = [
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&own),
+            format!("--platform={profile}").into(),
+            "--dynamic=disable".into(),
+            "--force".into(),
+        ];
+        ok(&run_without_platform(&args));
+        let applied_bytes = fs::read(&image).unwrap();
+        let backup = ibcmd_filedb::backup_file(&own);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        {
+            let mut stored = ibcmd_filedb::FileDb::open(&image).unwrap();
+            assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+            let table = stored.table(table_name).unwrap();
+            let actual_fields = table
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>();
+            let expected_fields = archived_table["field_names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(actual_fields, expected_fields);
+            let rows = stored.rows(table_name).unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("expected one predefined job");
+            };
+            let Cell::Binary(identity) = &row[0] else {
+                panic!("expected publication-bound job identity");
+            };
+            assert_eq!(identity.len(), 16);
+            assert!(identity.iter().any(|byte| *byte != 0));
+            for (column, (value, archived)) in row.iter().zip(expected_row).enumerate().skip(1) {
+                match value {
+                    Cell::Binary(bytes) if expected_fields[column] == "_ACTIVATIONCONDITION" => {
+                        let elements = parse_v8_container(bytes).unwrap();
+                        let [stream] = elements.as_slice() else {
+                            panic!("expected exactly one activation stream");
+                        };
+                        assert_eq!(stream.name, "$Stream$");
+                        assert_eq!(
+                            hash(&stream.data),
+                            "4e603da63b7bd1e8c82abf986f4e9cd673e9d1aa6a9de4083a249591d40beca5"
+                        );
+                    }
+                    Cell::Binary(bytes) => {
+                        assert_eq!(hex(bytes), archived["hex"].as_str().unwrap())
+                    }
+                    Cell::String(text) | Cell::Number(text) => {
+                        assert_eq!(text, archived["value"].as_str().unwrap())
+                    }
+                    Cell::Bool(value) => assert_eq!(*value, archived["value"].as_bool().unwrap()),
+                    Cell::DateTime(value) => {
+                        assert_eq!(hex(&value.0), archived["hex"].as_str().unwrap())
+                    }
+                    value => panic!(
+                        "unexpected job field {}: {value:?}",
+                        expected_fields[column]
+                    ),
+                }
+            }
+            assert_eq!(stored.verify_table_indexes(table_name).unwrap(), 1);
+        }
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(&image).unwrap(), applied_bytes);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(fs::read(held.join("staged.1CD")).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires the sealed ordinary scheduled-job fixture pair on both target builds"]
+fn own_file_first_ordinary_job_allocates_an_empty_table_on_both_profiles() {
+    use sha2::{Digest, Sha256};
+
+    let oracle = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_FIRST_ORDINARY_JOB_ORACLES")
+            .expect("explicit oracle directory"),
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(oracle.join("manifest.json")).unwrap()).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let witness = manifest["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["profile"] == profile && entry["mode"] == "ordinary")
+            .unwrap();
+        let original = fs::read(oracle.join(profile).join("ordinary/staged.1CD")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&original)),
+            witness["staged_sha256"].as_str().unwrap()
+        );
+        let own = scratch("first-ordinary-job");
+        let image = own.join("1Cv8.1CD");
+        fs::write(&image, &original).unwrap();
+        let args = [
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&own),
+            format!("--platform={profile}").into(),
+            "--dynamic=disable".into(),
+            "--force".into(),
+        ];
+        ok(&run_without_platform(&args));
+        let applied = fs::read(&image).unwrap();
+        let mut stored = ibcmd_filedb::FileDb::open(&image).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(stored.rows("_ScheduledJobs53").unwrap().is_empty());
+        assert_eq!(stored.verify_table_indexes("_ScheduledJobs53").unwrap(), 0);
+        drop(stored);
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(&image).unwrap(), applied);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&own)).unwrap(), original);
+    }
+}
+
+#[test]
 fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,

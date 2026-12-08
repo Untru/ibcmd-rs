@@ -857,8 +857,11 @@ pub(super) fn insert_initial_records(
                     Some(ibcmd_restructure::initial::EMPTY_POSTGRES_DATETIME_PARAMETER.into())
                 }
                 InitialValue::LogicalDateTime(value) => Some(value.sql_text()),
+                InitialValue::Text(value) => Some(value.clone()),
                 InitialValue::Reference(_)
                 | InitialValue::Binary16(_)
+                | InitialValue::GeneratedBinary16(_)
+                | InitialValue::Blob(_)
                 | InitialValue::ZeroReferenceType
                 | InitialValue::UndefinedValueStorage
                 | InitialValue::UndefinedType
@@ -869,9 +872,10 @@ pub(super) fn insert_initial_records(
         params.try_reserve_exact(row.len())?;
         for (value, number) in row.iter().zip(&numbers) {
             params.push(match value {
-                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
-                    SqlParam::Binary(bytes)
-                }
+                InitialValue::Reference(bytes)
+                | InitialValue::Binary16(bytes)
+                | InitialValue::GeneratedBinary16(bytes) => SqlParam::Binary(bytes),
+                InitialValue::Blob(value) => SqlParam::Binary(value),
                 InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
                 InitialValue::UndefinedType => SqlParam::Binary(&[1]),
                 InitialValue::ConstantRecordKey => {
@@ -949,7 +953,9 @@ fn verify_initial_records_at(
         );
         for (index, value) in target.iter().enumerate() {
             let matches = match value {
-                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                InitialValue::Reference(bytes)
+                | InitialValue::Binary16(bytes)
+                | InitialValue::GeneratedBinary16(bytes) => {
                     row.take_binary(index)?.as_slice() == bytes
                 }
                 InitialValue::UnsignedDecimal(number) => {
@@ -963,6 +969,8 @@ fn verify_initial_records_at(
                 }
                 InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
                 InitialValue::EmptyString => row.take_text(index)?.is_empty(),
+                InitialValue::Text(value) => row.take_text(index)? == *value,
+                InitialValue::Blob(value) => row.take_binary(index)? == *value,
                 InitialValue::EmptyFixedString => {
                     let SqlType::NChar(width) = group.columns()[index].sql_type else {
                         anyhow::bail!("fixed string seed column differs")

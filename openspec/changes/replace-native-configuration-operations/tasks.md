@@ -299,6 +299,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   data, the prior-body artifact, export and settled repeat.
   [Design](design-mssql-retained-catalog-template-body-omission.md).
   [Evidence](evidence/mssql-retained-catalog-template-body-omission.md).
+- [x] 7az (#817). Publish declared base ScheduledJob tables and predefined rows on both exact profiles.
+  Verify the File and SQL adapters against the measured typed source and the unchanged repeat.
+  [Design](design-first-scheduled-jobs.md).
+  [Evidence](evidence/first-scheduled-jobs.md).
+- [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
+  Verify stage restoration, exact seed ownership and refusal after text or binary drift.
 - [ ] 7ba (#817, #884). Publish the current node of one empty ordinary
   ExchangePlan on File 8.3.27.2214 and 8.5.1.1529. Verify the complete
   relation and seed, exact backup, settled repeat and refusal before write.
