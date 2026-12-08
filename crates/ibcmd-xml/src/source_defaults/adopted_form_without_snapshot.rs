@@ -7,7 +7,9 @@ use super::adopted_form_commands::{form, snapshot};
 use super::adopted_form_data_paths::field;
 use super::{attr, elements, namespace};
 use crate::source_comparison::source_elements_equal;
-use crate::{Attribute, LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlWriter};
+use crate::{
+    Attribute, AttributeKind, LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlWriter,
+};
 
 const FIRST_EXTENSION_ID: i32 = 1_000_000;
 
@@ -18,12 +20,22 @@ pub fn project_adopted_form_without_snapshot_with_main(
     expected: &[u8],
     main: &[u8],
 ) -> Option<Vec<u8>> {
+    project_adopted_form_without_snapshot_with_translated_main(expected, main, &[])
+}
+
+/// `translated_languages` comes from independently checked, authored EDT ownership.
+/// It authorizes only localized row changes in the selected languages.
+pub fn project_adopted_form_without_snapshot_with_translated_main(
+    expected: &[u8],
+    main: &[u8],
+    translated_languages: &[String],
+) -> Option<Vec<u8>> {
     let main = XmlReader::from_slice(main).ok()?;
     let root = main.root();
     if !form(root) || snapshot(root)?.is_some() {
         return None;
     }
-    project(expected, true, false, Some(root))
+    project(expected, true, false, Some(root), translated_languages)
 }
 
 /// The same projection after the native exporter has numbered the services.
@@ -33,11 +45,11 @@ pub fn project_adopted_form_without_snapshot_readback(
 ) -> Option<Vec<u8>> {
     // Only recognize a skeleton already emitted by the EDT source stage.
     // An authored Designer layout can have no BaseForm and still be complete.
-    let skeleton = project(expected, adopted_extended, false, None)?;
+    let skeleton = project(expected, adopted_extended, false, None, &[])?;
     if !crate::equal_ignoring_source_formatting(expected, &skeleton) {
         return None;
     }
-    project(expected, adopted_extended, true, None)
+    project(expected, adopted_extended, true, None, &[])
 }
 
 fn project(
@@ -45,6 +57,7 @@ fn project(
     adopted_extended: bool,
     numbered: bool,
     main: Option<&XmlElement>,
+    translated_languages: &[String],
 ) -> Option<Vec<u8>> {
     if !adopted_extended {
         return None;
@@ -89,7 +102,7 @@ fn project(
     }
     let mut last_service_id = numbered.then_some(max_id);
     if let Some(main) = main {
-        verify_borrowed_layout(root, main)?;
+        verify_borrowed_layout(root, main, translated_languages)?;
     }
     let replace_features = main.is_some() || numbered;
 
@@ -124,19 +137,38 @@ fn project(
 type LayoutIdentity<'a> = (&'a str, i32);
 type LayoutPath<'a> = Vec<(&'a str, Option<LayoutIdentity<'a>>)>;
 
-fn verify_borrowed_layout(staged: &XmlElement, main: &XmlElement) -> Option<()> {
+fn verify_borrowed_layout(
+    staged: &XmlElement,
+    main: &XmlElement,
+    translated_languages: &[String],
+) -> Option<()> {
+    let typed_rows = |root: &XmlElement| {
+        root.attributes().iter().any(|attribute| {
+            matches!(attribute.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "v8")
+                && attribute.value() == "http://v8.1c.ru/8.1/data/core"
+        })
+    };
+    let translated_languages = if typed_rows(staged) && typed_rows(main) {
+        translated_languages
+    } else {
+        &[]
+    };
     let staged_items = layout_items(staged)?;
     let main_items = layout_items(main)?;
     if let Some(children) = field(staged, "ChildItems")? {
-        verify_present_features(children, field(main, "ChildItems")??)?;
+        verify_present_features(children, field(main, "ChildItems")??, translated_languages)?;
     }
     for (path, item) in staged_items {
-        verify_present_features(item, main_items.get(&path)?)?;
+        verify_present_features(item, main_items.get(&path)?, translated_languages)?;
     }
     Some(())
 }
 
-fn verify_present_features(staged: &XmlElement, main: &XmlElement) -> Option<()> {
+fn verify_present_features(
+    staged: &XmlElement,
+    main: &XmlElement,
+    translated_languages: &[String],
+) -> Option<()> {
     if !same_header(staged, main)
         || staged.children().iter().any(|node| {
             !matches!(node, XmlNode::Element(_))
@@ -149,15 +181,80 @@ fn verify_present_features(staged: &XmlElement, main: &XmlElement) -> Option<()>
     for feature in elements(staged) {
         if feature.name().raw() == "ChildItems" {
             let counterpart = inherited.find(|candidate| same_header(feature, candidate))?;
-            verify_present_features(feature, counterpart)?;
+            verify_present_features(feature, counterpart, translated_languages)?;
         } else if attr(feature, "id").is_some() {
             // The descendant is checked independently through its full layout path.
             inherited.find(|candidate| same_header(feature, candidate))?;
         } else {
-            inherited.find(|candidate| source_elements_equal(feature, candidate))?;
+            inherited.find(|candidate| {
+                source_elements_equal(feature, candidate)
+                    || same_except_translated_rows(feature, candidate, translated_languages)
+            })?;
         }
     }
     Some(())
+}
+
+fn same_except_translated_rows(
+    staged: &XmlElement,
+    main: &XmlElement,
+    translated_languages: &[String],
+) -> bool {
+    if translated_languages.is_empty() || !same_header(staged, main) {
+        return false;
+    }
+    let (Some(mut staged), Some(mut main)) = (localized_rows(staged), localized_rows(main)) else {
+        return false;
+    };
+    let is_untranslated =
+        |lang: &&str, _: &mut &str| !translated_languages.iter().any(|target| target == *lang);
+    staged.retain(is_untranslated);
+    main.retain(is_untranslated);
+    !staged.is_empty() && staged == main
+}
+
+fn localized_rows(node: &XmlElement) -> Option<BTreeMap<&str, &str>> {
+    if !node.attributes().is_empty() {
+        return None;
+    }
+    let nodes = |node: &XmlElement| {
+        node.children().iter().all(|child| {
+            matches!(child, XmlNode::Element(_))
+                || matches!(child, XmlNode::Text(text) if text.value().trim().is_empty())
+        })
+    };
+    if !nodes(node) {
+        return None;
+    }
+    let mut rows = BTreeMap::new();
+    for row in elements(node) {
+        if row.name().raw() != "v8:item" || !row.attributes().is_empty() || !nodes(row) {
+            return None;
+        }
+        let children: Vec<_> = elements(row).collect();
+        let [language, content] = children.as_slice() else {
+            return None;
+        };
+        if language.name().raw() != "v8:lang"
+            || content.name().raw() != "v8:content"
+            || !language.attributes().is_empty()
+            || !content.attributes().is_empty()
+        {
+            return None;
+        }
+        let [XmlNode::Text(language)] = language.children() else {
+            return None;
+        };
+        let value = match content.children() {
+            [] => "",
+            [XmlNode::Text(text)] => text.value(),
+            _ => return None,
+        };
+        if rows.insert(language.value(), value).is_some() {
+            return None;
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 fn same_header(staged: &XmlElement, main: &XmlElement) -> bool {
@@ -397,5 +494,48 @@ mod tests {
             project_adopted_form_without_snapshot_with_main(changed.as_bytes(), main.as_bytes())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn translated_layout_proof_applies_only_to_selected_localized_rows() {
+        let source = std::str::from_utf8(OWN).unwrap().replace(
+            r#"version="2.20">"#,
+            r#"xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">"#,
+        );
+        let title = "<Title><v8:item><v8:lang>en</v8:lang><v8:content>Organization</v8:content></v8:item></Title>";
+        let main = source.replace("</DataPath>", &format!("</DataPath>{title}"));
+        let translated = main.replace(
+            "</Title>",
+            "<v8:item><v8:lang>ro</v8:lang><v8:content>Organizație</v8:content></v8:item></Title>",
+        );
+        let selected = ["ro".to_owned()];
+        assert!(
+            project_adopted_form_without_snapshot_with_main(translated.as_bytes(), main.as_bytes())
+                .is_none()
+        );
+        assert!(
+            project_adopted_form_without_snapshot_with_translated_main(
+                translated.as_bytes(),
+                main.as_bytes(),
+                &selected
+            )
+            .is_some()
+        );
+        for changed in [
+            translated.replace("<v8:lang>ro", "<v8:lang>de"),
+            translated.replace("<v8:content>Organization", "<v8:content>Owned title"),
+            translated.replace("Object.Organization", "Object.Owned"),
+            translated.replace("http://v8.1c.ru/8.1/data/core", "urn:not-localized-data"),
+            translated.replace("<v8:item>", "<v8:item flag='true'>"),
+        ] {
+            assert!(
+                project_adopted_form_without_snapshot_with_translated_main(
+                    changed.as_bytes(),
+                    main.as_bytes(),
+                    &selected
+                )
+                .is_none()
+            );
+        }
     }
 }

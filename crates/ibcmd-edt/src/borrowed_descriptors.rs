@@ -439,9 +439,10 @@ impl BorrowedDescriptors {
         root: &Path,
         version: FormatVersion,
         base_source: Option<&Path>,
+        translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         for (directory, entry) in self.compounds.values() {
-            entry.write_designer(root, directory, version, base_source)?;
+            entry.write_designer(root, directory, version, base_source, translation_proof)?;
         }
         for (source, entry) in &self.descriptors {
             let owner = Path::new(source)

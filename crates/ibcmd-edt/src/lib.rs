@@ -30,6 +30,8 @@ mod project_intent;
 mod provenance;
 mod translation_context;
 
+pub use borrowed_nested_forms::DetachedFormTranslationProof;
+
 pub use directory::{
     DirectoryConversion, DirectoryFileAccounting, DirectorySource, read_directory_project,
     read_directory_source,

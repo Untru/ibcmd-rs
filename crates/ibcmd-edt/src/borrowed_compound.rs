@@ -356,6 +356,7 @@ impl Compound {
         directory: &str,
         version: FormatVersion,
         base_source: Option<&Path>,
+        translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         let path = root.join(directory).join(format!("{}.xml", self.name));
         let bytes = fs::read(&path).map_err(EdtError::source)?;
@@ -424,7 +425,7 @@ impl Compound {
         let base_forms =
             base_source.map(|base| base.join(directory).join(&self.name).join("Forms"));
         self.forms
-            .write_designer(&owner, version, base_forms.as_deref())
+            .write_designer(&owner, version, base_forms.as_deref(), translation_proof)
     }
 }
 

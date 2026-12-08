@@ -12,7 +12,8 @@ use crate::{
     bounded,
 };
 use ibcmd_core::identity::ObjectUuid;
-use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
+use ibcmd_xml::source_tree::SourceTree;
+use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader, source_elements_equal};
 use morph1c_core::{
     ir::{FormBody, MetadataObject, ObjectKind, Uuid},
     version::{FormatVersion, with_source_version},
@@ -32,11 +33,190 @@ pub(crate) struct Forms {
 
 struct AdoptedForm {
     name: String,
+    source_path: String,
     own: ObjectUuid,
     base: ObjectUuid,
     body: Option<Calls>,
     inherited: Option<FormBody>,
     module_only: Option<Vec<u8>>,
+}
+
+/// A read-only proof for authorized target-locale changes during EDT conversion.
+/// It is derived from the authored EDT sources before trusting translations.
+#[derive(Debug, Default)]
+pub struct DetachedFormTranslationProof {
+    forms: BTreeMap<String, (ObjectUuid, ObjectUuid)>,
+    languages: Vec<String>,
+}
+
+impl DetachedFormTranslationProof {
+    pub fn from_authored_sources(
+        extension: &SourceTree,
+        main: &SourceTree,
+        target_languages: &[String],
+    ) -> Self {
+        let main: BTreeMap<_, _> = main
+            .entries()
+            .iter()
+            .map(|entry| (entry.path().as_str(), entry.bytes()))
+            .collect();
+        let extension: BTreeMap<_, _> = extension
+            .entries()
+            .iter()
+            .map(|entry| (entry.path().as_str(), entry.bytes()))
+            .collect();
+        let mut forms = BTreeMap::new();
+        for (path, active) in &extension {
+            let Some(stem) = path.strip_suffix("/Form.form") else {
+                continue;
+            };
+            let Some((owner, name)) = stem.rsplit_once("/Forms/") else {
+                continue;
+            };
+            if !owner.starts_with("src/")
+                || name.contains('/')
+                || extension.contains_key(format!("{stem}/BaseForm/Form.form").as_str())
+            {
+                continue;
+            }
+            let Some(parent) = owner.rsplit('/').next() else {
+                continue;
+            };
+            let owner_descriptor = format!("{owner}/{parent}.mdo");
+            let Some(ids) = authored_form_binding(
+                extension.get(owner_descriptor.as_str()).copied(),
+                main.get(owner_descriptor.as_str()).copied(),
+                name,
+            ) else {
+                continue;
+            };
+            if main
+                .get(path)
+                .is_some_and(|base| authored_layout_is_shared(active, base))
+            {
+                forms.insert((*path).to_owned(), ids);
+            }
+        }
+        let mut languages: Vec<_> = target_languages
+            .iter()
+            .map(|code| code.to_ascii_lowercase())
+            .collect();
+        languages.sort_unstable();
+        languages.dedup();
+        Self { forms, languages }
+    }
+
+    fn languages_for(&self, item: &AdoptedForm) -> &[String] {
+        if self.forms.get(&item.source_path) == Some(&(item.own, item.base)) {
+            &self.languages
+        } else {
+            &[]
+        }
+    }
+}
+
+fn authored_form_binding(
+    extension: Option<&[u8]>,
+    main: Option<&[u8]>,
+    name: &str,
+) -> Option<(ObjectUuid, ObjectUuid)> {
+    let extension = XmlReader::from_slice(extension?).ok()?;
+    let main = XmlReader::from_slice(main?).ok()?;
+    let (extension, main) = (extension.root(), main.root());
+    let active = authored_form_descriptor(extension, name)?;
+    let inherited = authored_form_descriptor(main, name)?;
+    let (own, base, controls) = parse_binding(&[extension], active, "BasicFormExtension").ok()?;
+    let main_id = ObjectUuid::parse(attribute(inherited, "uuid")?).ok()?;
+    (main_id == base
+        && required_text(controls, "form").ok().as_deref() == Some("Extended")
+        && attribute(inherited, "extendedConfigurationObject").is_none()
+        && child(inherited, "objectBelonging").ok()?.is_none())
+    .then_some((own, base))
+}
+
+fn authored_form_descriptor<'a>(owner: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+    let mut forms = owner.children().iter().filter_map(|node| match node {
+        XmlNode::Element(form)
+            if form.name().raw() == "forms"
+                && required_text(form, "name").ok().as_deref() == Some(name) =>
+        {
+            Some(form)
+        }
+        _ => None,
+    });
+    let form = forms.next()?;
+    forms.next().is_none().then_some(form)
+}
+
+fn authored_layout_is_shared(active: &[u8], main: &[u8]) -> bool {
+    let (Ok(active), Ok(main)) = (XmlReader::from_slice(active), XmlReader::from_slice(main))
+    else {
+        return false;
+    };
+    let (active, main) = (active.root(), main.root());
+    let is_form = |root: &XmlElement| {
+        root.name().local() == "Form"
+            && namespace(&[root], root.name().prefix()) == Some("http://g5.1c.ru/v8/dt/form")
+    };
+    if !is_form(active)
+        || !is_form(main)
+        || !active
+            .attributes()
+            .iter()
+            .all(|attr| main.attributes().contains(attr))
+    {
+        return false;
+    }
+    let layout = |node: &XmlNode| match node {
+        XmlNode::Element(node) => matches!(node.name().raw(), "items" | "autoCommandBar"),
+        _ => false,
+    };
+    let mut inherited = main.children().iter().filter(|node| layout(node));
+    active.children().iter().filter(|node| layout(node)).all(|node| {
+        let XmlNode::Element(node) = node else { return false; };
+        inherited.any(|candidate| matches!(candidate, XmlNode::Element(candidate) if authored_visual_features_are_shared(node, candidate)))
+    })
+}
+
+fn authored_visual_features_are_shared(active: &XmlElement, main: &XmlElement) -> bool {
+    if source_elements_equal(active, main) {
+        return true;
+    }
+    if active.name() != main.name()
+        || active.attributes().len() != main.attributes().len()
+        || !active
+            .attributes()
+            .iter()
+            .all(|attr| main.attributes().contains(attr))
+        || !matches!(
+            active.name().raw(),
+            "items"
+                | "autoCommandBar"
+                | "extendedTooltip"
+                | "contextMenu"
+                | "extInfo"
+                | "searchStringAddition"
+                | "viewStatusAddition"
+                | "searchControlAddition"
+        )
+    {
+        return false;
+    }
+    let is_indentation =
+        |node: &XmlNode| matches!(node, XmlNode::Text(text) if text.value().trim().is_empty());
+    let mut inherited = main.children().iter().filter(|node| !is_indentation(node));
+    active
+        .children()
+        .iter()
+        .filter(|node| !is_indentation(node))
+        .all(|node| {
+            inherited.any(|candidate| match (node, candidate) {
+                (XmlNode::Element(node), XmlNode::Element(candidate)) => {
+                    authored_visual_features_are_shared(node, candidate)
+                }
+                _ => node == candidate,
+            })
+        })
 }
 
 impl Forms {
@@ -104,6 +284,7 @@ impl Forms {
             }
             let form = format!("{owner}/Forms/{name}");
             let current = format!("{form}/Form.form");
+            let source_path = format!("src/{current}");
             let sidecar = format!("{form}/Module.bsl");
             let has_body = inventory.contains(current.as_str());
             let has_module = inventory.contains(sidecar.as_str());
@@ -176,6 +357,7 @@ impl Forms {
                     name.clone(),
                     AdoptedForm {
                         name,
+                        source_path,
                         own,
                         base,
                         body,
@@ -196,6 +378,7 @@ impl Forms {
         owner_path: &Path,
         version: FormatVersion,
         base_forms: Option<&Path>,
+        translation_proof: Option<&DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         for item in self.forms.values() {
             let path = owner_path.join("Forms").join(format!("{}.xml", item.name));
@@ -215,7 +398,12 @@ impl Forms {
                         if item.inherited.is_some() {
                             omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
                         } else if !form.join("Form/Items").exists() {
-                            project_borrowed_form_envelopes(&form_xml, base_forms, item)?;
+                            project_borrowed_form_envelopes(
+                                &form_xml,
+                                base_forms,
+                                item,
+                                translation_proof,
+                            )?;
                         }
                     }
                 }
@@ -244,8 +432,9 @@ fn project_borrowed_form_envelopes(
     output: &Path,
     base_forms: &Path,
     item: &AdoptedForm,
+    translation_proof: Option<&DetachedFormTranslationProof>,
 ) -> Result<(), EdtError> {
-    use ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_with_main;
+    use ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_with_translated_main;
 
     // A missing BaseForm resource leaves the EDT item envelopes unresolved.
     // Use the exact adopted form in the main project to identify its controls.
@@ -254,7 +443,10 @@ fn project_borrowed_form_envelopes(
     };
     let original = fs::read(output).map_err(EdtError::source)?;
     let main = fs::read(main).map_err(EdtError::source)?;
-    if let Some(projected) = project_adopted_form_without_snapshot_with_main(&original, &main) {
+    let languages = translation_proof.map_or(&[][..], |proof| proof.languages_for(item));
+    if let Some(projected) =
+        project_adopted_form_without_snapshot_with_translated_main(&original, &main, languages)
+    {
         crate::disk::ordinary(output, false)?;
         fs::write(output, projected).map_err(EdtError::source)?;
     }
@@ -364,6 +556,77 @@ fn is_ordinary_file(path: &Path) -> bool {
             .skip(1)
             .filter(|parent| !parent.as_os_str().is_empty())
             .all(|parent| crate::disk::ordinary(parent, true).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+fn detached_translation_proof_requires_matching_authored_layout_and_form_uuid() {
+    use ibcmd_xml::source_tree::{SourceEntry, SourcePath};
+
+    const DESCRIPTOR: &str = "src/InformationRegisters/Probe/Probe.mdo";
+    const FORM: &str = "src/InformationRegisters/Probe/Forms/Choice/Form.form";
+    const OWN: &str = "f1000000-0000-4000-8000-000000000001";
+    const BASE: &str = "f1000000-0000-4000-8000-000000000002";
+    let metadata = |form: &str| {
+        format!(
+            r#"<md:InformationRegister xmlns:md="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:ext="http://g5.1c.ru/v8/dt/metadata/mdclass/extension">{form}</md:InformationRegister>"#,
+        )
+    };
+    let active_descriptor = metadata(&format!(
+        r#"<forms uuid="{OWN}" extendedConfigurationObject="{BASE}"><name>Choice</name><objectBelonging>Adopted</objectBelonging><extension xsi:type="ext:BasicFormExtension"><extendedConfigurationObject>Checked</extendedConfigurationObject><form>Extended</form></extension></forms>"#,
+    ));
+    let main_descriptor = metadata(&format!(
+        r#"<forms uuid="{BASE}"><name>Choice</name></forms>"#
+    ));
+    let active_form = r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><items><name>Organization</name><id>4</id><title><key>en</key><value>Organization</value></title><extInfo><visible>true</visible></extInfo></items></f:Form>"#;
+    let main_form = active_form.replace(
+        "<visible>true</visible>",
+        "<handlers/><visible>true</visible>",
+    );
+    let tree = |descriptor: &str, form: &str| {
+        SourceTree::new(vec![
+            SourceEntry::from_bytes(
+                SourcePath::new(DESCRIPTOR).unwrap(),
+                descriptor.as_bytes().to_vec(),
+            )
+            .unwrap(),
+            SourceEntry::from_bytes(SourcePath::new(FORM).unwrap(), form.as_bytes().to_vec())
+                .unwrap(),
+        ])
+        .unwrap()
+    };
+    let languages = ["ro".to_owned()];
+    let matching = DetachedFormTranslationProof::from_authored_sources(
+        &tree(&active_descriptor, active_form),
+        &tree(&main_descriptor, &main_form),
+        &languages,
+    );
+    assert_eq!(
+        matching.forms.get(FORM),
+        Some(&(
+            ObjectUuid::parse(OWN).unwrap(),
+            ObjectUuid::parse(BASE).unwrap()
+        ))
+    );
+    for authored in [
+        active_form.replace("<value>Organization", "<value>Custom organization"),
+        active_form.replace("<id>4", "<id>1000000"),
+        active_form.replace("<visible>true", "<visible>false"),
+    ] {
+        let proof = DetachedFormTranslationProof::from_authored_sources(
+            &tree(&active_descriptor, &authored),
+            &tree(&main_descriptor, &main_form),
+            &languages,
+        );
+        assert!(proof.forms.is_empty());
+    }
+    let wrong_uuid = main_descriptor.replace(BASE, "f1000000-0000-4000-8000-000000000003");
+    let proof = DetachedFormTranslationProof::from_authored_sources(
+        &tree(&active_descriptor, active_form),
+        &tree(&wrong_uuid, &main_form),
+        &languages,
+    );
+    assert!(proof.forms.is_empty());
 }
 
 #[cfg(test)]

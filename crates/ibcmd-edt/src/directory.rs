@@ -80,7 +80,7 @@ impl DirectorySource {
         xml_to_edt(self, options)
     }
     pub fn edt_to_xml(&self, options: &ConversionOptions) -> Result<DirectoryConversion, EdtError> {
-        edt_to_xml(self, options, None)
+        edt_to_xml(self, options, None, None)
     }
     /// Convert an extension using the verified base metadata for inherited fields.
     pub fn edt_to_xml_with_base(
@@ -88,7 +88,17 @@ impl DirectorySource {
         options: &ConversionOptions,
         base_source: &Path,
     ) -> Result<DirectoryConversion, EdtError> {
-        edt_to_xml(self, options, Some(base_source))
+        edt_to_xml(self, options, Some(base_source), None)
+    }
+
+    /// Use the pretranslation EDT proof for detached inherited form layouts.
+    pub fn edt_to_xml_with_translated_forms(
+        &self,
+        options: &ConversionOptions,
+        base_source: &Path,
+        proof: &crate::DetachedFormTranslationProof,
+    ) -> Result<DirectoryConversion, EdtError> {
+        edt_to_xml(self, options, Some(base_source), Some(proof))
     }
 }
 impl DirectoryConversion {
@@ -372,6 +382,7 @@ fn edt_to_xml(
     source: &DirectorySource,
     options: &ConversionOptions,
     base_source: Option<&Path>,
+    translation_proof: Option<&crate::DetachedFormTranslationProof>,
 ) -> Result<DirectoryConversion, EdtError> {
     source.require_project()?;
     let version = codec::options(options)?;
@@ -549,7 +560,12 @@ fn edt_to_xml(
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination, version, base_source)?;
+                descriptors.write_designer(
+                    &destination,
+                    version,
+                    base_source,
+                    translation_proof,
+                )?;
                 if version == FormatVersion::new(2, 20) {
                     crate::dcs_defaults::write(
                         &destination,

@@ -549,11 +549,23 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .build_base_source
         .clone()
         .or_else(|| edt_base.as_ref().map(|base| base.stage_root().to_owned()));
+    let translation_proof = edt_base
+        .as_ref()
+        .zip(base.as_ref())
+        .filter(|_| input.mode == TranslationMode::Interface)
+        .map(|(_, base)| {
+            ibcmd_edt::DetachedFormTranslationProof::from_authored_sources(
+                &tree,
+                base,
+                &input.target_languages,
+            )
+        });
     let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage_with_base(
             &staged_source,
             &input.source_profile,
             build_base_source.as_deref(),
+            translation_proof.as_ref(),
         )?)
     } else {
         None
