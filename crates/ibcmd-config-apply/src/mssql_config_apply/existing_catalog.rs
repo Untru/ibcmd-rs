@@ -1,14 +1,16 @@
 //! The independently evidenced exact-1529 existing-configuration subset.
 //! This is an admission proof, not a second planner or executor.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use ibcmd_restructure::service_cache::CATALOG_KIND;
+use sha2::{Digest, Sha256};
 
 use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, Verdict, s1};
 
-use super::model::{RowMeta, RowName, classify_name, quote_string};
+use super::model::{RowMeta, RowName, classify_name, hex_upper};
+use super::sqlgen::{replaced_source_local, staged_source_local};
 
 const CATALOG_COMMENT_PATH: [&str; 2] = ["Properties", "Comment"];
 
@@ -25,41 +27,60 @@ pub(super) fn has_changed_catalog(check: &Verdict) -> bool {
         .any(|object| object.kind == CATALOG_KIND && object.op == ObjectOp::Changed)
 }
 
-pub(super) fn preimage_guard(staged: &[RowMeta], active: &[RowMeta]) -> Result<String> {
-    let held = active
+/// SQL Server hashes an nvarchar value as UTF-16 LE. Sort the digests in
+/// binary order so this binds every original row without a SQL clause per row.
+fn inventory_hash(rows: &[RowMeta]) -> String {
+    let mut hashes = rows
         .iter()
-        .map(|row| (row.key(), row))
-        .collect::<HashMap<_, _>>();
-    let selected = staged
-        .iter()
-        .filter(|row| {
-            held.get(&row.key()).is_none_or(|prior| {
-                prior.sha256 != row.sha256
-                    || prior.data_size != row.data_size
-                    || prior.attributes != row.attributes
-            })
+        .map(|row| {
+            let name_bytes = row.name.encode_utf16().count() * 2;
+            let text = format!(
+                "{name_bytes}:{}|{}|{}|{}|{}|{}|{}|{}",
+                row.name,
+                row.part,
+                row.data_size,
+                row.byte_len,
+                row.attributes,
+                row.creation,
+                row.modified,
+                row.sha256.to_ascii_uppercase()
+            );
+            let bytes = text
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            Sha256::digest(bytes)
         })
-        .map(|row| row.name.to_lowercase())
-        .collect::<BTreeSet<_>>();
-    ensure!(!selected.is_empty(), "missing Catalog preimage rows");
-    let names = selected
-        .iter()
-        .map(|name| format!("N'{}'", quote_string(name)))
         .collect::<Vec<_>>();
-    let filter = format!("FileName IN ({})", names.join(", "));
-    let select = |rows: &[RowMeta]| {
-        rows.iter()
-            .filter(|row| selected.contains(&row.name.to_lowercase()))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let mut sql = super::dynamic_overlay::guard("ConfigSave", &filter, &select(staged));
-    sql.push_str(&super::dynamic_overlay::guard(
-        "Config",
-        &filter,
-        &select(active),
-    ));
-    Ok(sql)
+    hashes.sort_unstable();
+    let mut digest = Sha256::new();
+    for hash in hashes {
+        let ascii_hex = hex_upper(&hash);
+        digest.update(
+            ascii_hex
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+    }
+    hex_upper(&digest.finalize())
+}
+
+pub(super) fn preimage_guard(staged: &[RowMeta], active: &[RowMeta]) -> String {
+    let mut sql = String::new();
+    for (table, source, rows) in [
+        ("ConfigSave", staged_source_local(), staged),
+        ("Config", replaced_source_local(), active),
+    ] {
+        let expected = inventory_hash(rows);
+        sql.push_str(&format!(
+            "IF (SELECT HASHBYTES('SHA2_256', COALESCE(STRING_AGG(CONVERT(nvarchar(max), t.digest), N'') +             WITHIN GROUP (ORDER BY t.digest COLLATE Latin1_General_100_BIN2), N'')) FROM +             (SELECT CONVERT(nvarchar(64), HASHBYTES('SHA2_256', CONCAT(+             CONVERT(nvarchar(max), DATALENGTH(CONVERT(nvarchar(max), s.FileName))), N':', s.FileName, N'|', +             s.PartNo, N'|', CONVERT(bigint, s.DataSize), N'|', DATALENGTH(s.BinaryData), N'|', +             CONVERT(int, s.Attributes), N'|', CONVERT(varchar(27), s.Creation, 121), N'|', +             CONVERT(varchar(27), s.Modified, 121), N'|', +             CONVERT(nvarchar(64), HASHBYTES('SHA2_256', s.BinaryData), 2))), 2) AS digest +             FROM {source}) t) <> 0x{expected} +             THROW 57209, 'Exact Catalog {table} preimage changed', 1;\n"
+        ));
+    }
+    sql.push_str(
+        "IF OBJECT_ID(N'dbo._ExtensionsInfo', N'U') IS NOT NULL\n+         EXEC sys.sp_executesql N'IF EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (TABLOCKX, HOLDLOCK)) +         THROW 57209, ''An extension appeared before Catalog publication'', 1;';\n+         IF OBJECT_ID(N'dbo._ConfigChngR', N'U') IS NOT NULL +         OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps', N'U') IS NOT NULL +         THROW 57209, 'Registration relations appeared before Catalog publication', 1;\n",
+    );
+    sql
 }
 
 /// Require a complete semantic check and matching raw inventory. Harmless
@@ -226,6 +247,22 @@ mod tests {
             },
         });
         (check, staged, active)
+    }
+
+    #[test]
+    fn exact_1529_inventory_hash_covers_headers_and_is_independent_of_row_order() {
+        let (_, mut rows, _) = sample();
+        let mut unchanged = rows[0].clone();
+        unchanged.name = "version".into();
+        rows.push(unchanged);
+        let original = inventory_hash(&rows);
+        rows.reverse();
+        assert_eq!(inventory_hash(&rows), original);
+        rows[0].attributes += 1;
+        assert_ne!(inventory_hash(&rows), original);
+        rows[0].attributes -= 1;
+        rows[0].modified = "2026-12-08 20:00:00".into();
+        assert_ne!(inventory_hash(&rows), original);
     }
 
     #[test]

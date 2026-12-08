@@ -1126,11 +1126,11 @@ fn render_new_registrations(sql: &mut String, input: &ScriptInputs) {
     }
 }
 
-fn staged_source_local() -> String {
+pub(super) fn staged_source_local() -> String {
     "dbo.ConfigSave s".to_owned()
 }
 
-fn replaced_source_local() -> String {
+pub(super) fn replaced_source_local() -> String {
     "dbo.Config s WHERE EXISTS (SELECT 1 FROM dbo.ConfigSave x WHERE x.FileName = s.FileName)"
         .to_owned()
 }

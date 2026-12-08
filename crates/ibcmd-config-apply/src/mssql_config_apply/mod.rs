@@ -1851,7 +1851,7 @@ pub fn plan_with_gate(
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
         catalog_guard_sql: if limited_catalog {
-            existing_catalog::preimage_guard(&staged, &replaced)?
+            existing_catalog::preimage_guard(&staged, &replaced)
         } else {
             String::new()
         },

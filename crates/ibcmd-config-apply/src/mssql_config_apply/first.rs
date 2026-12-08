@@ -115,7 +115,8 @@ fn plan_portable(
     }
     let db = quote_ident(&options.database)?;
     super::require_settled_storage(client, &db)?;
-    require_row_inventory(&source.staged, &staged)?;
+    require_row_inventory(&source.staged, &staged)
+        .context("first publication stage changed since inventory")?;
     let offsets = client.query_rows(&format!("SELECT Offset FROM {db}.dbo._YearOffset"), &[])?;
     ensure!(offsets.len() <= 1, "_YearOffset contains more than one row");
     let offset = offsets.first().map(|r| r.i64(0)).transpose()?;
