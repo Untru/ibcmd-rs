@@ -1,6 +1,8 @@
-//! Chooses translations of adopted EDT choice lists before dictionary edits.
+//! Chooses translations of adopted EDT form properties before dictionary edits.
 
-use crate::inventory::{NamespaceScope, children, edt_form_nested_properties, leaf_text};
+use crate::inventory::{
+    EdtFormProperty, NamespaceScope, children, edt_form_nested_properties, leaf_text,
+};
 use crate::{Inventory, PreviewOptions, PreviewStatus};
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_edt::TranslationSourceFormat;
@@ -31,7 +33,12 @@ pub(super) fn apply(
         let (Some(key), Some(language)) = (&entry.location.key, &entry.target_language) else {
             continue;
         };
-        if !key.contains(".ChoiceList.")
+        if !(key.contains(".ChoiceList.")
+            || key.strip_prefix("Item.").is_some_and(|key| {
+                key.rsplit_once('.').is_some_and(|(_, property)| {
+                    matches!(property, "Format" | "InputHint" | "EditFormat")
+                })
+            }))
             || !matches!(
                 entry.status,
                 PreviewStatus::Translated
@@ -101,7 +108,7 @@ fn form_authority(
     let active = read(extension, active_path)?;
     let saved = read(extension, &format!("{directory}/BaseForm/Form.form"))?;
     let translated_main = read(main, active_path)?;
-    choices_authority(
+    property_authority(
         active.root(),
         saved.root(),
         translated_main.root(),
@@ -171,18 +178,47 @@ struct ChoiceList {
     choices: Vec<Choice>,
 }
 
-fn choices_authority(
+#[derive(Clone, Eq, PartialEq)]
+struct ItemIdentity {
+    model_class: &'static str,
+    kind: Option<String>,
+    id: u32,
+    name: String,
+}
+
+struct SimpleProperty {
+    path: Vec<ItemIdentity>,
+    values: Localized,
+}
+
+#[derive(Default)]
+struct FormProperties {
+    choices: BTreeMap<String, ChoiceList>,
+    simple: BTreeMap<String, SimpleProperty>,
+}
+
+fn property_authority(
     active: &XmlElement,
     saved: &XmlElement,
     main: &XmlElement,
     source_language: &str,
 ) -> Option<Authority> {
-    let active = choice_lists(active)?;
-    let saved = choice_lists(saved)?;
-    let main = choice_lists(main)?;
+    let active = form_properties(active)?;
+    let saved = form_properties(saved)?;
+    let main = form_properties(main)?;
     let mut authority = Authority::new();
-    for (name, active) in active {
-        let (Some(saved), Some(main)) = (saved.get(&name), main.get(&name)) else {
+    for (key, active) in active.simple {
+        if let (Some(saved), Some(main)) = (saved.simple.get(&key), main.simple.get(&key))
+            && active.path == saved.path
+            && active.path == main.path
+            && active.values == saved.values
+            && same_source(&active.values, &main.values, source_language)
+        {
+            authority.insert(key, main.values.clone());
+        }
+    }
+    for (name, active) in active.choices {
+        let (Some(saved), Some(main)) = (saved.choices.get(&name), main.choices.get(&name)) else {
             continue;
         };
         let choices = active.choices.iter().zip(&saved.choices).zip(&main.choices);
@@ -217,24 +253,40 @@ fn same_source(active: &Localized, main: &Localized, source_language: &str) -> b
         })
 }
 
-fn choice_lists(root: &XmlElement) -> Option<BTreeMap<String, ChoiceList>> {
+fn form_properties(root: &XmlElement) -> Option<FormProperties> {
     let scope = NamespaceScope::default().with_element(root);
     if root.name().local() != "Form" || !scope.matches(root, Some(FORM_NS)) {
         return None;
     }
-    let keys = edt_form_nested_properties(root)
-        .ok()?
-        .into_iter()
-        .filter(|property| property.tag == "presentation" && property.key.contains(".ChoiceList."))
-        .map(|property| (std::ptr::from_ref(property.parent), property.key))
-        .collect::<BTreeMap<_, _>>();
-    let mut items = vec![(root, scope)];
+    let mut keys = BTreeMap::new();
+    let mut simple = BTreeMap::<_, Vec<_>>::new();
+    for property in edt_form_nested_properties(root).ok()? {
+        let parent = std::ptr::from_ref(property.parent);
+        match property.tag {
+            "presentation" if property.key.contains(".ChoiceList.") => {
+                keys.insert(parent, property.key);
+            }
+            "format" | "inputHint" | "editFormat" => {
+                simple.entry(parent).or_default().push(property);
+            }
+            _ => (),
+        }
+    }
+    let mut items: Vec<(_, _, Option<Vec<ItemIdentity>>)> = vec![(root, scope, Some(Vec::new()))];
     let mut occurrences = BTreeMap::<String, usize>::new();
-    let mut lists = BTreeMap::new();
-    while let Some((item, scope)) = items.pop() {
+    let mut found = FormProperties::default();
+    while let Some((item, scope, path)) = items.pop() {
+        let path = if item.name().raw() == "items" {
+            path.and_then(|mut path| {
+                path.push(item_identity(item, &scope)?);
+                Some(path)
+            })
+        } else {
+            path
+        };
         items.extend(children(item).filter_map(|child| {
             (child.name().raw() == "items" && scope.matches(child, None))
-                .then(|| (child, scope.with_element(child)))
+                .then(|| (child, scope.with_element(child), path.clone()))
         }));
         let Some(Some(name)) = text(item, "name") else {
             continue;
@@ -243,11 +295,85 @@ fn choice_lists(root: &XmlElement) -> Option<BTreeMap<String, ChoiceList>> {
         if scope.has_type(item, FORM_NS, "FormField")
             && let Some(list) = choice_list(item, &scope, &keys)
         {
-            lists.insert(name, list);
+            found.choices.insert(name, list);
+        }
+        if let (Some(path), Some(ext_info)) = (path, one_child(item, "extInfo"))
+            && let Some(properties) = simple.get(&std::ptr::from_ref(ext_info))
+        {
+            for property in properties {
+                if let Some(values) = simple_values(property, &path) {
+                    found.simple.insert(
+                        property.key.clone(),
+                        SimpleProperty {
+                            path: path.clone(),
+                            values,
+                        },
+                    );
+                }
+            }
         }
     }
-    lists.retain(|name, _| occurrences.get(name) == Some(&1));
-    Some(lists)
+    found
+        .choices
+        .retain(|name, _| occurrences.get(name) == Some(&1));
+    found.simple.retain(|_, property| {
+        property
+            .path
+            .last()
+            .is_some_and(|item| occurrences.get(&item.name) == Some(&1))
+    });
+    Some(found)
+}
+
+fn item_identity(item: &XmlElement, scope: &NamespaceScope<'_>) -> Option<ItemIdentity> {
+    let model_class = ["FormField", "FormGroup", "Table", "Decoration", "Button"]
+        .into_iter()
+        .find(|class| scope.has_type(item, FORM_NS, class))?;
+    Some(ItemIdentity {
+        model_class,
+        kind: text(item, "type")?,
+        id: text(item, "id")??.parse().ok().filter(|id| *id > 0)?,
+        name: text(item, "name")??,
+    })
+}
+
+fn simple_values(property: &EdtFormProperty<'_>, path: &[ItemIdentity]) -> Option<Localized> {
+    let field = path.last()?;
+    if field.model_class != "FormField" || !property.scope.matches(property.parent, None) {
+        return None;
+    }
+    let extension_kind = match (property.tag, field.kind.as_deref()?) {
+        ("format" | "inputHint" | "editFormat", "InputField") => "InputFieldExtInfo",
+        ("format", "LabelField") => "LabelFieldExtInfo",
+        ("editFormat", "CheckBoxField") => "CheckBoxFieldExtInfo",
+        _ => return None,
+    };
+    if !property
+        .scope
+        .has_type(property.parent, FORM_NS, extension_kind)
+    {
+        return None;
+    }
+    let mut values = Localized::new();
+    for pair in children(property.parent).filter(|child| child.name().local() == property.tag) {
+        insert_pair(&mut values, pair, &property.scope)?;
+    }
+    (!values.is_empty()).then_some(values)
+}
+
+fn insert_pair(
+    values: &mut Localized,
+    pair: &XmlElement,
+    scope: &NamespaceScope<'_>,
+) -> Option<()> {
+    if !scope.matches(pair, None)
+        || values
+            .insert(text(pair, "key")??, text(pair, "value")??)
+            .is_some()
+    {
+        return None;
+    }
+    Some(())
 }
 
 fn choice_list(
@@ -293,13 +419,7 @@ fn read_choice(
         if let XmlNode::Element(pair) = node
             && pair.name().local() == "presentation"
         {
-            if !scope.matches(pair, None)
-                || captions
-                    .insert(text(pair, "key")??, text(pair, "value")??)
-                    .is_some()
-            {
-                return None;
-            }
+            insert_pair(&mut captions, pair, scope)?;
         } else {
             typed.push(node.clone());
         }
@@ -373,11 +493,20 @@ mod tests {
             &BTreeMap::from([
                 (
                     "src/Documents/TransferOrder/Forms/DocumentForm/Form_ro.lstr".into(),
-                    b"Item.DeliveryMethod.ChoiceList.0.Presentation=Extension pickup\nItem.DeliveryMethod.ChoiceList.1.Presentation=Extension delivery\n".to_vec(),
+                    concat!(
+                        "Item.DeliveryMethod.ChoiceList.0.Presentation=Extension pickup\n",
+                        "Item.DeliveryMethod.ChoiceList.1.Presentation=Extension delivery\n",
+                        "Item.Amount.Format=NZ=Local\n",
+                        "Item.Amount.InputHint=Extension hint\n",
+                        "Item.Enabled.EditFormat=BF=Local; BT=Local\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
                 ),
                 (
                     "src/Documents/TransferOrder/Forms/DocumentForm/BaseForm/Form_ro.lstr".into(),
-                    b"Item.DeliveryMethod.ChoiceList.0.Presentation=Saved dictionary pickup\n".to_vec(),
+                    b"Item.DeliveryMethod.ChoiceList.0.Presentation=Saved dictionary pickup\n"
+                        .to_vec(),
                 ),
             ]),
             "Ext",
@@ -415,14 +544,14 @@ mod tests {
         );
         let tree = translate(&raw, &raw, &localized_main, MAIN);
         let active = read(&tree, PATH).unwrap();
-        let active = choice_lists(active.root()).unwrap();
-        let choices = &active["DeliveryMethod"].choices;
+        let active = form_properties(active.root()).unwrap();
+        let choices = &active.choices["DeliveryMethod"].choices;
         assert_eq!(choices[0].captions["ro"], "Main pickup");
         assert_eq!(choices[1].captions["ro"], "Main delivery");
         let saved = read(&tree, SNAPSHOT).unwrap();
-        let saved = choice_lists(saved.root()).unwrap();
+        let saved = form_properties(saved.root()).unwrap();
         assert_eq!(
-            saved["DeliveryMethod"].choices[0].captions["ro"],
+            saved.choices["DeliveryMethod"].choices[0].captions["ro"],
             "Saved dictionary pickup"
         );
     }
@@ -462,10 +591,103 @@ mod tests {
         ] {
             let tree = translate(active, saved, main, id);
             let active = read(&tree, PATH).unwrap();
-            let active = choice_lists(active.root()).unwrap();
-            let choices = &active["DeliveryMethod"].choices;
+            let active = form_properties(active.root()).unwrap();
+            let choices = &active.choices["DeliveryMethod"].choices;
             assert_eq!(choices[0].captions["ro"], "Extension pickup");
             assert_eq!(choices[1].captions["ro"], "Extension delivery");
         }
+    }
+
+    fn simple_form(romanian: Option<(&str, &str, &str)>) -> String {
+        let values = |tag: &str, english: &str, romanian: Option<&str>| {
+            let translated = romanian.map_or_else(String::new, |text| {
+                format!("<{tag}><key>ro</key><value>{text}</value></{tag}>")
+            });
+            format!("<{tag}><key>en</key><value>{english}</value></{tag}>{translated}")
+        };
+        let format = values("format", "NZ=Zero", romanian.map(|values| values.0));
+        let hint = values("inputHint", "Enter amount", romanian.map(|values| values.1));
+        let edit = values(
+            "editFormat",
+            "BF=No; BT=Yes",
+            romanian.map(|values| values.2),
+        );
+        format!(
+            r#"<form:Form xmlns:form="{FORM_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <items xsi:type="form:FormGroup"><name>Details</name><id>10</id><type>UsualGroup</type>
+                    <items xsi:type="form:FormField"><name>Amount</name><id>11</id><type>InputField</type>
+                        <extInfo xsi:type="form:InputFieldExtInfo">{format}{hint}</extInfo></items>
+                    <items xsi:type="form:FormField"><name>Enabled</name><id>12</id><type>CheckBoxField</type>
+                        <extInfo xsi:type="form:CheckBoxFieldExtInfo">{edit}</extInfo></items>
+                </items></form:Form>"#
+        )
+    }
+
+    #[test]
+    fn inherits_simple_properties_only_from_the_matching_typed_field_and_ancestor() {
+        const CHECKS: [(&str, &str, &str); 3] = [
+            ("Item.Amount.Format", "NZ=Principal", "NZ=Local"),
+            ("Item.Amount.InputHint", "Main hint", "Extension hint"),
+            (
+                "Item.Enabled.EditFormat",
+                "BF=Nu; BT=Da",
+                "BF=Local; BT=Local",
+            ),
+        ];
+        let raw = simple_form(None);
+        let main = simple_form(Some(("NZ=Principal", "Main hint", "BF=Nu; BT=Da")));
+        let inherited = translate(&raw, &raw, &main, MAIN);
+        let doc = read(&inherited, PATH).unwrap();
+        let props = form_properties(doc.root()).unwrap();
+        for (key, main, _) in CHECKS {
+            assert_eq!(props.simple[key].values["ro"], main);
+        }
+
+        let moved_main = main.replace("<id>10</id>", "<id>20</id>");
+        let different = translate(&raw, &raw, &moved_main, MAIN);
+        let doc = read(&different, PATH).unwrap();
+        let props = form_properties(doc.root()).unwrap();
+        for (key, _, extension) in CHECKS {
+            assert_eq!(props.simple[key].values["ro"], extension);
+        }
+    }
+
+    #[test]
+    fn keeps_authored_simple_property_overrides_and_rejects_a_malformed_field_kind() {
+        let raw = simple_form(None);
+        let main = simple_form(Some(("NZ=Principal", "Main hint", "BF=Nu; BT=Da")));
+        let custom = simple_form(Some(("NZ=Custom", "Custom hint", "BF=Custom; BT=Custom")));
+        let overridden = translate(&custom, &raw, &main, MAIN);
+        let doc = read(&overridden, PATH).unwrap();
+        let props = form_properties(doc.root()).unwrap();
+        for (key, extension) in [
+            ("Item.Amount.Format", "NZ=Local"),
+            ("Item.Amount.InputHint", "Extension hint"),
+            ("Item.Enabled.EditFormat", "BF=Local; BT=Local"),
+        ] {
+            assert_eq!(props.simple[key].values["ro"], extension);
+        }
+
+        // The normal EDT inventory accepts label Format keys, but this
+        // InputField cannot inherit its Format from LabelFieldExtInfo.
+        let malformed = |form: &str| form.replace("InputFieldExtInfo", "LabelFieldExtInfo");
+        let rejected = translate(&malformed(&raw), &malformed(&raw), &malformed(&main), MAIN);
+        let doc = read(&rejected, PATH).unwrap();
+        let root = doc.root();
+        let format = edt_form_nested_properties(root)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.key == "Item.Amount.Format")
+            .unwrap();
+        assert!(children(format.parent).any(|field| {
+            field.name().raw() == "format"
+                && text(field, "value").flatten().as_deref() == Some("NZ=Local")
+        }));
+        let props = form_properties(root).unwrap();
+        assert!(!props.simple.contains_key("Item.Amount.Format"));
+        assert_eq!(
+            props.simple["Item.Enabled.EditFormat"].values["ro"],
+            "BF=Nu; BT=Da"
+        );
     }
 }
