@@ -74,12 +74,31 @@ pub(super) fn preimage_guard(staged: &[RowMeta], active: &[RowMeta]) -> String {
     ] {
         let expected = inventory_hash(rows);
         sql.push_str(&format!(
-            "IF (SELECT HASHBYTES('SHA2_256', COALESCE(STRING_AGG(CONVERT(nvarchar(max), t.digest), N'') +             WITHIN GROUP (ORDER BY t.digest COLLATE Latin1_General_100_BIN2), N'')) FROM +             (SELECT CONVERT(nvarchar(64), HASHBYTES('SHA2_256', CONCAT(+             CONVERT(nvarchar(max), DATALENGTH(CONVERT(nvarchar(max), s.FileName))), N':', s.FileName, N'|', +             s.PartNo, N'|', CONVERT(bigint, s.DataSize), N'|', DATALENGTH(s.BinaryData), N'|', +             CONVERT(int, s.Attributes), N'|', CONVERT(varchar(27), s.Creation, 121), N'|', +             CONVERT(varchar(27), s.Modified, 121), N'|', +             CONVERT(nvarchar(64), HASHBYTES('SHA2_256', s.BinaryData), 2))), 2) AS digest +             FROM {source}) t) <> 0x{expected} +             THROW 57209, 'Exact Catalog {table} preimage changed', 1;\n"
+            concat!(
+                "IF (SELECT HASHBYTES('SHA2_256', COALESCE(STRING_AGG(CONVERT(nvarchar(max), t.digest), N'') ",
+                "WITHIN GROUP (ORDER BY t.digest COLLATE Latin1_General_100_BIN2), N'')) FROM ",
+                "(SELECT CONVERT(nvarchar(64), HASHBYTES('SHA2_256', CONCAT(",
+                "CONVERT(nvarchar(max), DATALENGTH(CONVERT(nvarchar(max), s.FileName))), N':', s.FileName, N'|', ",
+                "s.PartNo, N'|', CONVERT(bigint, s.DataSize), N'|', DATALENGTH(s.BinaryData), N'|', ",
+                "CONVERT(int, s.Attributes), N'|', CONVERT(varchar(27), s.Creation, 121), N'|', ",
+                "CONVERT(varchar(27), s.Modified, 121), N'|', ",
+                "CONVERT(nvarchar(64), HASHBYTES('SHA2_256', s.BinaryData), 2))), 2) AS digest ",
+                "FROM {source}) t) <> 0x{expected} ",
+                "THROW 57209, 'Exact Catalog {table} preimage changed', 1;\n",
+            ),
+            source = source,
+            expected = expected,
+            table = table,
         ));
     }
-    sql.push_str(
-        "IF OBJECT_ID(N'dbo._ExtensionsInfo', N'U') IS NOT NULL\n+         EXEC sys.sp_executesql N'IF EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (TABLOCKX, HOLDLOCK)) +         THROW 57209, ''An extension appeared before Catalog publication'', 1;';\n+         IF OBJECT_ID(N'dbo._ConfigChngR', N'U') IS NOT NULL +         OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps', N'U') IS NOT NULL +         THROW 57209, 'Registration relations appeared before Catalog publication', 1;\n",
-    );
+    sql.push_str(concat!(
+        "IF OBJECT_ID(N'dbo._ExtensionsInfo', N'U') IS NOT NULL\n",
+        "EXEC sys.sp_executesql N'IF EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (TABLOCKX, HOLDLOCK)) ",
+        "THROW 57209, ''An extension appeared before Catalog publication'', 1;';\n",
+        "IF OBJECT_ID(N'dbo._ConfigChngR', N'U') IS NOT NULL ",
+        "OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps', N'U') IS NOT NULL ",
+        "THROW 57209, 'Registration relations appeared before Catalog publication', 1;\n",
+    ));
     sql
 }
 
