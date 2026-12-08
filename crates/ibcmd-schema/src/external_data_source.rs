@@ -10,6 +10,8 @@ pub const COLLECTION: &str = "ExternalDataSources";
 pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
 /// Prospective Files records measured during native first publication.
 pub const FILE_OWNER_PREFIX: &str = "EDB_";
+/// The logical DBNames allocation kind for an external source's virtual table.
+pub const VIRTUAL_TABLE_KIND: &str = "EDBT";
 pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
 /// Empty global parameter relation derived only from root declarations.
 /// First publication neither supplies parameters nor opens connections.
@@ -49,6 +51,15 @@ pub const EMPTY_COLLECTIONS: [&str; 3] = [
     "a98a108a-49a0-4dcf-bfd0-aa4b89eeb3f5",
     "e3403acd-1c95-421b-87e4-4dfa29d38b52",
 ];
+
+/// Measured inline external-source Function record.
+pub mod function {
+    pub const KIND: &str = "Function";
+    pub const WRAPPER_CODE: i64 = 0;
+    pub const EXPRESSION_CODE: i64 = 0;
+    pub const EXPRESSION_FLAGS: [i64; 3] = [0, 0, 0];
+    pub const ITEM_TRAILER: i64 = 0;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedCategory {
