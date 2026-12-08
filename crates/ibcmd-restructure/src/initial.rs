@@ -75,10 +75,16 @@ pub enum InitialValue {
     UnsignedDecimal(u64),
     ZeroDecimal,
     Binary16([u8; 16]),
+    /// An instance identity derived from the original publication generation.
+    GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
     Boolean(bool),
     EmptyString,
+    /// Descriptor-bound variable-width Unicode text.
+    Text(String),
     EmptyFixedString,
+    /// Exact binary value produced by a typed seed encoder.
+    Blob(Vec<u8>),
     UndefinedValueStorage,
     /// A measured logical configuration date, before a backend year offset.
     LogicalDateTime(InitialDateTime),
@@ -163,10 +169,16 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
             (Self::Boolean(_), SqlType::Boolean) => true,
             (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
+            (Self::Text(text), SqlType::NVarChar(width)) => {
+                !text.contains('\0') && text.encode_utf16().count() <= *width as usize
+            }
+            (Self::Text(text), SqlType::NVarCharMax) => !text.contains('\0'),
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
+            (Self::Blob(_), SqlType::VarBinaryMax) => true,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
             (Self::LogicalDateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
