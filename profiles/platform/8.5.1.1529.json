@@ -17,10 +17,12 @@
   },
   "capabilities": {
     "mssql.config.apply.initial": "supported",
+    "mssql.config.apply.existing-catalog": "supported",
     "mssql.config.apply.existing-module.portable": "supported"
   },
   "evidence": [
     "openspec/changes/replace-native-configuration-operations/evidence/initial-mssql-851529-20261203.md",
+    "openspec/changes/replace-native-configuration-operations/design-mssql-retained-catalog-1529.md",
     "openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md",
     "tests/fixtures/external/v85_extension/v85_form/input.cfe",
     "tests/fixtures/external/extension_roots/values_v85/input.cfe",

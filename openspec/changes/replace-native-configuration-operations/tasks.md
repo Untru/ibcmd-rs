@@ -279,6 +279,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   service rows, held physical identity, sealed inverse and drift refusal.
   [Evidence](evidence/postgres-existing-enum-order.md).
   [Design](design-postgres-existing-enum-order.md).
+- [ ] 7av (#817). Transfer the verified 8.5.1.1529 SQL Server retained
+  Catalog comment and additive string-field route. Verify exact physical
+  allocation, records, recovery and refusal on a disposable database.
+  [Design](design-mssql-retained-catalog-1529.md).
+  [Evidence](evidence/mssql-retained-catalog-1529.md).
 - [x] 7aw (#817). Reverse one retained last nullable String field in an
   existing external-source Table on File 8.3.27.2214 and 8.5.1.1529.
   Prove isolated descriptor and cache restoration, prior-image backup,
