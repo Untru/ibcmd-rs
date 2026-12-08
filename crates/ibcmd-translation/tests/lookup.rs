@@ -244,6 +244,74 @@ fn folded_keys_keep_conflicting_alternatives() {
 }
 
 #[test]
+fn edt_interface_context_uses_its_case_setting_and_last_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let settings = ".settings/translation_storages.yml";
+    write(root, settings, "read: [context:interface]\n");
+    let preferences = StoragePreferences::read(root).unwrap().unwrap();
+    assert!(!preferences.interface_context_case_sensitive());
+    write(
+        root,
+        "src/CommonModules/OrderLabels/Module_ro.lstr",
+        "Method.Heading.NStr.Order\\ %1.Lines=Primul\nMethod.Heading.NStr.ORDER\\ %1.Lines=Al doilea\n",
+    );
+    let projects = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut lookup = interface_lookup();
+    lookup.key_case = KeyCase::LanguageToolContext {
+        case_sensitive: false,
+    };
+    let Outcome::Translated(entry) = resolve(&projects, &lookup) else {
+        panic!("case-insensitive context entry missing")
+    };
+    assert_eq!((entry.line, entry.value.as_str()), (2, "Al doilea"));
+
+    write(
+        root,
+        settings,
+        "read: [context:interface]\ncontext:\n  interface:\n    settings:\n      key_case_sensitve: 'true'\n",
+    );
+    let preferences = StoragePreferences::read(root).unwrap().unwrap();
+    assert!(preferences.interface_context_case_sensitive());
+    lookup.key_case = KeyCase::LanguageToolContext {
+        case_sensitive: true,
+    };
+    let Outcome::Translated(entry) = resolve(&projects, &lookup) else {
+        panic!("case-sensitive context entry missing")
+    };
+    assert_eq!((entry.line, entry.value.as_str()), (1, "Primul"));
+}
+
+#[test]
+fn edt_context_does_not_treat_distinct_segment_boundaries_as_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "src/CommonModules/OrderLabels/Module_ro.lstr",
+        r"Method.Heading.NStr.A\.B.Lines=
+Method.Heading.NStr.a.B.Lines=Second
+",
+    );
+    let projects = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut lookup = interface_lookup();
+    lookup.key_case = KeyCase::LanguageToolContext {
+        case_sensitive: false,
+    };
+    lookup.context = Some((
+        "CommonModules/OrderLabels/Module",
+        "Method.Heading.NStr.A.B.Lines",
+    ));
+    let Outcome::Conflict(entries) = resolve(&projects, &lookup) else {
+        panic!("distinct keys with the same flattened spelling must remain ambiguous")
+    };
+    assert_eq!(
+        entries.iter().map(|entry| entry.line).collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
 fn lstr_escapes_match_language_tool() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

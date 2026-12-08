@@ -1,6 +1,6 @@
 use crate::inventory::{
-    DESIGNER_DATA_CORE, canonical_field, child, children, field_key, form_member, leaf_text,
-    metadata_properties, nested_edt_metadata_prefix, preview_selected,
+    DESIGNER_DATA_CORE, canonical_field, child, children, edt_form_nested_properties, field_key,
+    form_member, leaf_text, metadata_properties, nested_edt_metadata_prefix, preview_selected,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
@@ -16,7 +16,8 @@ pub struct XmlTranslation {
     pub inventory: Inventory,
 }
 
-type FieldEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a str)>>;
+type LocalizedEdits<'a> = Vec<(&'a str, Option<&'a str>)>;
+type FieldEdits<'a> = BTreeMap<&'a str, LocalizedEdits<'a>>;
 
 /// Plans and validates supported XML property edits before returning a complete
 /// translated tree. An extension can supply its owning base configuration in
@@ -38,14 +39,17 @@ pub fn apply_xml_translations(
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
         match edit.status {
-            PreviewStatus::Translated => {
-                let (Some(key), Some(lang), Some(value)) = (
+            PreviewStatus::Translated | PreviewStatus::Cleared => {
+                let (Some(key), Some(lang)) = (
                     edit.location.key.as_deref(),
                     edit.target_language.as_deref(),
-                    edit.value.as_deref(),
                 ) else {
                     return Err("incomplete translation plan".into());
                 };
+                let value = edit.value.as_deref();
+                if (edit.status == PreviewStatus::Translated) != value.is_some() {
+                    return Err("inconsistent translation plan action".into());
+                }
                 plans
                     .entry(&edit.location.source_path)
                     .or_default()
@@ -201,7 +205,34 @@ fn apply_file(
         TranslationResourceKind::Form => None,
         _ => return Err("expected XML translation resource".into()),
     };
+    let mut nested = BTreeMap::<_, Vec<_>>::new();
+    if resource.kind == TranslationResourceKind::Form
+        && options.format == TranslationSourceFormat::Edt
+    {
+        for property in edt_form_nested_properties(root)? {
+            nested
+                .entry(std::ptr::from_ref(property.parent))
+                .or_default()
+                .push(property);
+        }
+    }
     let translated = rewrite(root, |node, parent, output| {
+        if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
+            for property in properties {
+                if let Some(edits) = fields.remove(property.key.as_str()) {
+                    update_pairs(
+                        output,
+                        |element| {
+                            element.name().local() == property.tag
+                                && property.scope.matches(element, None)
+                        },
+                        ("key", "value"),
+                        options.source_language,
+                        &edits,
+                    )?;
+                }
+            }
+        }
         let prefix = if let Some(properties) = properties {
             if std::ptr::eq(node, properties) {
                 resource.key_prefix.clone()
@@ -283,15 +314,16 @@ fn apply_template(
         edits
             .values()
             .flatten()
-            .map(|(language, _)| *language)
+            .filter_map(|(language, value)| value.map(|_| *language))
             .filter(|language| !registered.contains(*language))
             .collect::<BTreeSet<_>>()
     } else {
         BTreeSet::new()
     };
-    rewrite(root, |node, _, output| {
+    let mut applied = BTreeSet::new();
+    let translated = rewrite(root, |node, _, output| {
         if let Some((key, scope)) = fields.get(&std::ptr::from_ref(node))
-            && let Some(targets) = edits.remove(key.as_str())
+            && let Some(targets) = edits.get(key.as_str())
         {
             update_pairs(
                 output,
@@ -300,8 +332,16 @@ fn apply_template(
                 },
                 ("lang", "content"),
                 options.source_language,
-                &targets,
+                targets,
             )?;
+            // Removing the last language leaves no content. Keep the empty
+            // value rather than preserving the old entries' indentation.
+            if output.iter().all(|node| {
+                matches!(node, XmlNode::Text(text) if text.value().bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
+            }) {
+                output.clear();
+            }
+            applied.insert(key.as_str());
         }
         if !missing_languages.is_empty()
             && let Some(settings) = &settings
@@ -342,7 +382,9 @@ fn apply_template(
             }
         }
         Ok(())
-    })
+    })?;
+    edits.retain(|key, _| !applied.contains(key));
+    Ok(translated)
 }
 
 pub(crate) fn rewrite(
@@ -393,7 +435,7 @@ fn update_field(
     nodes: &mut Vec<XmlNode>,
     name: &str,
     options: &PreviewOptions<'_>,
-    edits: &[(&str, &str)],
+    edits: &[(&str, Option<&str>)],
 ) -> Result<(), String> {
     let matches = |element: &XmlElement| canonical_field(element.name().local()) == Some(name);
     match options.format {
@@ -429,7 +471,7 @@ fn update_pairs(
     is_pair: impl Fn(&XmlElement) -> bool,
     (lang_tag, text_tag): (&str, &str),
     source: &str,
-    edits: &[(&str, &str)],
+    edits: &[(&str, Option<&str>)],
 ) -> Result<(), String> {
     let mut positions = BTreeMap::new();
     let mut last = None;
@@ -448,27 +490,35 @@ fn update_pairs(
     };
     let prototype = positions
         .get(&source.to_ascii_lowercase())
-        .ok_or("missing original language entry")?;
-    let prototype = as_element_mut(&mut nodes[*prototype])
-        .expect("language entry index points to an element")
-        .clone();
+        .and_then(|index| as_element_mut(&mut nodes[*index]))
+        .cloned();
     let mut additions = Vec::new();
+    let mut removals = Vec::new();
     for &(lang, value) in edits {
-        if let Some(index) = positions.get(lang) {
-            let pair = as_element_mut(&mut nodes[*index]).expect("language entry index");
-            *pair = replace_pair_text(pair, None, lang_tag, text_tag, value);
-        } else {
-            additions.push(replace_pair_text(
-                &prototype,
+        match (positions.get(lang), value) {
+            (Some(index), Some(value)) => {
+                let pair = as_element_mut(&mut nodes[*index]).expect("language entry index");
+                *pair = replace_pair_text(pair, None, lang_tag, text_tag, value);
+            }
+            (Some(index), None) => removals.push(*index),
+            (None, Some(value)) => additions.push(replace_pair_text(
+                prototype
+                    .as_ref()
+                    .ok_or("missing original language entry")?,
                 Some(lang),
                 lang_tag,
                 text_tag,
                 value,
-            ));
+            )),
+            (None, None) => (),
         }
     }
     for pair in additions {
         last = insert_after(nodes, last, pair);
+    }
+    removals.sort_unstable_by(|left, right| right.cmp(left));
+    for index in removals {
+        nodes.remove(index);
     }
     Ok(())
 }

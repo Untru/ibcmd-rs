@@ -137,6 +137,13 @@ output has passed validation.
 - **WHEN** the CLI builds the CFE with the corresponding `--build-base-source` or `--build-extension-source` XML context
 - **THEN** the build resolves the references through the existing CFE compiler while publishing the translated extension and leaving both reference inputs unchanged
 
+#### Scenario: Build a translated extension from the two EDT projects
+
+- **GIVEN** an EDT extension with a declared base project, interface dictionaries, and an adopted information register with absent generated type identities
+- **WHEN** the user builds a CFE with the EDT base project supplied through `--base`
+- **THEN** the build derives the reference context from that project and creates independent version-4 type and value identities for the adopted register
+- **AND** the CFE retains the declared object identities and round-trips without either project being modified
+
 #### Scenario: Strict coverage failure
 
 - **GIVEN** strict coverage is requested and a required translation is missing

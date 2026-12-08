@@ -10,7 +10,7 @@ use ibcmd_edt::{
 use ibcmd_xml::source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -37,6 +37,7 @@ pub struct PreviewOptions<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum PreviewStatus {
     Translated,
+    Cleared,
     Unchanged,
     Missing,
     MissingSource,
@@ -206,10 +207,17 @@ pub(crate) fn preview_selected(
     };
     let caption_targets = selected_targets(InterfacePart::Captions);
     let nstr_targets = selected_targets(InterfacePart::Nstr);
+    let fill_from_source = options.domain == Domain::Interface
+        && options.format == TranslationSourceFormat::Edt
+        && !caption_targets.is_empty()
+        && crate::settings::fills_empty_interface_translations(tree)?;
     let nstr_options = PreviewOptions {
         target_languages: &nstr_targets,
         ..*options
     };
+    let fill_nstr_from_source = options.domain == Domain::Interface
+        && !nstr_targets.is_empty()
+        && crate::fills_empty_nstr_translations(tree, options.format, options.storages)?;
     let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
         if file.kind() == SourceKind::Module {
             !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
@@ -284,6 +292,7 @@ pub(crate) fn preview_selected(
                 context,
                 projects,
                 &nstr_options,
+                fill_nstr_from_source,
             ));
             continue;
         }
@@ -301,6 +310,25 @@ pub(crate) fn preview_selected(
         }
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok((fields, unsupported_commands)) => {
+                let caption = matches!(
+                    resource.kind,
+                    TranslationResourceKind::Metadata | TranslationResourceKind::Form
+                );
+                let spreadsheet = options.format == TranslationSourceFormat::Edt
+                    && file.path().as_str().ends_with(".mxlx");
+                let fill_from_context =
+                    fill_from_source && options.storages.contains(&Storage::Context);
+                let spreadsheet_targets: BTreeSet<&str> = if fill_from_context && spreadsheet {
+                    caption_targets
+                        .iter()
+                        .copied()
+                        .filter(|target| {
+                            crate::has_interface_context(projects, options.owners, target, context)
+                        })
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 for command in unsupported_commands {
                     for &target in &caption_targets {
                         let mut diagnostic = file_diagnostic(
@@ -332,21 +360,91 @@ pub(crate) fn preview_selected(
                             dictionary: Vec::new(),
                             detail: None,
                         };
-                        if let Some(source) = variants
+                        let source = variants
                             .get(&source_language)
-                            .filter(|source| !source.is_empty())
-                        {
+                            .filter(|source| !source.is_empty());
+                        let request = Lookup {
+                            domain: options.domain,
+                            language: target,
+                            owners: options.owners,
+                            storages: options.storages,
+                            key_case: options.key_case,
+                            context: Some((context, &key)),
+                            source: source.map_or("", String::as_str),
+                        };
+                        if let Some(source) = source {
                             entry.source = Some(source.clone());
-                            let request = Lookup {
-                                domain: options.domain,
-                                language: target,
-                                owners: options.owners,
-                                storages: options.storages,
-                                key_case: options.key_case,
-                                context: Some((context, &key)),
-                                source,
-                            };
                             apply_lookup(&mut entry, resolve(projects, &request));
+                            let fallback = if spreadsheet {
+                                spreadsheet_targets.contains(target)
+                            } else {
+                                caption
+                                    || (resource.kind == TranslationResourceKind::Template
+                                        && entry.previous.as_deref().is_none_or(str::is_empty))
+                            };
+                            if fill_from_source
+                                && fallback
+                                && matches!(
+                                    entry.status,
+                                    PreviewStatus::Missing | PreviewStatus::Empty
+                                )
+                            {
+                                let source_translation = if caption {
+                                    // EDT caption import copies the current source value
+                                    // after applying the target languages from storage.
+                                    Outcome::Missing
+                                } else {
+                                    resolve(
+                                        projects,
+                                        &Lookup {
+                                            language: &source_language,
+                                            ..request
+                                        },
+                                    )
+                                };
+                                match source_translation {
+                                    Outcome::Translated(translation) => {
+                                        apply_lookup(&mut entry, Outcome::Translated(translation));
+                                    }
+                                    Outcome::Conflict(origins) => {
+                                        apply_lookup(&mut entry, Outcome::Conflict(origins));
+                                    }
+                                    Outcome::Empty(_) | Outcome::Missing => {
+                                        entry.value = Some(source.clone());
+                                        entry.status = if entry.previous.as_deref() == Some(source)
+                                        {
+                                            PreviewStatus::Unchanged
+                                        } else {
+                                            PreviewStatus::Translated
+                                        };
+                                    }
+                                }
+                            }
+                        } else if entry.previous.is_some()
+                            && ((fill_from_context && caption)
+                                || spreadsheet_targets.contains(target))
+                        {
+                            // A context key does not need source text to identify the field.
+                            if caption {
+                                apply_lookup(
+                                    &mut entry,
+                                    resolve(
+                                        projects,
+                                        &Lookup {
+                                            storages: &[Storage::Context],
+                                            ..request
+                                        },
+                                    ),
+                                );
+                            }
+                            if matches!(
+                                entry.status,
+                                PreviewStatus::MissingSource
+                                    | PreviewStatus::Missing
+                                    | PreviewStatus::Empty
+                            ) {
+                                entry.status = PreviewStatus::Cleared;
+                            }
                         }
                         entries.push(entry);
                     }
@@ -389,6 +487,7 @@ fn preview_module(
     context: &str,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+    fill_from_source: bool,
 ) -> Vec<PreviewEntry> {
     let diagnostic = |status, detail| file_diagnostic(owner, file.path(), context, status, detail);
     if options.domain == Domain::Model {
@@ -409,6 +508,7 @@ fn preview_module(
         storages: options.storages,
         key_case: options.key_case,
         placeholder_policy: options.placeholder_policy,
+        fill_from_source,
     };
     let findings = match preview_nstr(module, projects, &nstr) {
         Ok(findings) => findings,
@@ -598,6 +698,25 @@ impl<'a> NamespaceScope<'a> {
             .filter(|uri| !uri.is_empty());
         uri == expected && (expected.is_some() || prefix.is_none())
     }
+
+    pub(crate) fn has_type(&self, element: &XmlElement, namespace: &str, local: &str) -> bool {
+        element.attributes().iter().any(|attribute| {
+            let AttributeKind::Ordinary(name) = attribute.kind() else {
+                return false;
+            };
+            if name.local() != "type"
+                || name.prefix().and_then(|p| self.0.get(p).copied())
+                    != Some("http://www.w3.org/2001/XMLSchema-instance")
+            {
+                return false;
+            }
+            let (prefix, name) = attribute
+                .value()
+                .split_once(':')
+                .unwrap_or(("", attribute.value()));
+            name == local && self.0.get(prefix).copied() == Some(namespace)
+        })
+    }
 }
 
 fn read_fields(
@@ -679,6 +798,29 @@ fn read_fields(
             }
             let root_scope = NamespaceScope::default().with_element(root);
             add_fields(&mut fields, options.format, root, None, &root_scope)?;
+            if options.format == TranslationSourceFormat::Edt {
+                for property in edt_form_nested_properties(root)? {
+                    let mut slots = BTreeMap::new();
+                    for field in children(property.parent).filter(|node| {
+                        node.name().local() == property.tag && property.scope.matches(node, None)
+                    }) {
+                        save_pair(
+                            &mut slots,
+                            field,
+                            options.format,
+                            &property.scope.with_element(field),
+                            &property.key,
+                        )?;
+                    }
+                    if !slots.is_empty() && fields.insert(property.key.clone(), slots).is_some() {
+                        return Err(format!(
+                            "multiple localized form members for {}",
+                            property.key
+                        )
+                        .into());
+                    }
+                }
+            }
             let mut pending = vec![(root, root_scope)];
             while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
@@ -700,8 +842,19 @@ fn read_fields(
             for (key, property) in template::fields(root)?.fields {
                 let mut variants = BTreeMap::new();
                 read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
-                if !variants.is_empty() && fields.insert(key.clone(), variants).is_some() {
-                    return Err(format!("multiple localized template properties for {key}").into());
+                if variants.is_empty() {
+                    continue;
+                }
+                if let Some(previous) = fields.get(&key) {
+                    if previous != &variants
+                        || !(key.starts_with("DataSet.") || key.starts_with("Formats."))
+                    {
+                        return Err(
+                            format!("multiple localized template properties for {key}").into()
+                        );
+                    }
+                } else {
+                    fields.insert(key, variants);
                 }
             }
         }
@@ -854,6 +1007,106 @@ pub(crate) fn canonical_field(name: &str) -> Option<&'static str> {
         "explanation" | "Explanation" => Some("Explanation"),
         _ => None,
     }
+}
+
+pub(crate) struct EdtFormProperty<'a> {
+    pub key: String,
+    pub parent: &'a XmlElement,
+    pub tag: &'static str,
+    pub scope: NamespaceScope<'a>,
+}
+
+pub(crate) fn edt_form_nested_properties(
+    root: &XmlElement,
+) -> Result<Vec<EdtFormProperty<'_>>, String> {
+    const FORM_NS: &str = "http://g5.1c.ru/v8/dt/form";
+    let scope = NamespaceScope::default().with_element(root);
+    if !scope.matches(root, Some(FORM_NS)) || root.name().local() != "Form" {
+        return Ok(Vec::new());
+    }
+    let mut properties = Vec::new();
+    for attribute in unqualified_children(root, &scope, "attributes") {
+        let attribute_scope = scope.with_element(attribute);
+        for column in unqualified_children(attribute, &attribute_scope, "columns") {
+            let column_scope = attribute_scope.with_element(column);
+            if unqualified_children(column, &column_scope, "title")
+                .next()
+                .is_none()
+            {
+                continue;
+            }
+            let attribute_name = edt_form_node_name(attribute, &attribute_scope)?;
+            let column_name = edt_form_node_name(column, &column_scope)?;
+            properties.push(EdtFormProperty {
+                key: format!("Attribute.{attribute_name}.{column_name}.Title"),
+                parent: column,
+                tag: "title",
+                scope: column_scope,
+            });
+        }
+    }
+    let mut pending = vec![(root, scope)];
+    while let Some((parent, scope)) = pending.pop() {
+        for item in unqualified_children(parent, &scope, "items") {
+            let item_scope = scope.with_element(item);
+            if item_scope.has_type(item, FORM_NS, "FormField") {
+                for extension in unqualified_children(item, &item_scope, "extInfo") {
+                    let extension_scope = item_scope.with_element(extension);
+                    for (index, choice) in
+                        unqualified_children(extension, &extension_scope, "choiceList").enumerate()
+                    {
+                        let choice_scope = extension_scope.with_element(choice);
+                        if unqualified_children(choice, &choice_scope, "presentation")
+                            .next()
+                            .is_some()
+                        {
+                            let name = edt_form_node_name(item, &item_scope)?;
+                            properties.push(EdtFormProperty {
+                                key: format!("Item.{name}.ChoiceList.{index}.Presentation"),
+                                parent: choice,
+                                tag: "presentation",
+                                scope: choice_scope,
+                            });
+                        }
+                    }
+                    if unqualified_children(extension, &extension_scope, "editFormat")
+                        .next()
+                        .is_some()
+                    {
+                        let name = edt_form_node_name(item, &item_scope)?;
+                        properties.push(EdtFormProperty {
+                            key: format!("Item.{name}.EditFormat"),
+                            parent: extension,
+                            tag: "editFormat",
+                            scope: extension_scope,
+                        });
+                    }
+                }
+            }
+            pending.push((item, item_scope));
+        }
+    }
+    Ok(properties)
+}
+
+fn unqualified_children<'a, 'scope>(
+    parent: &'a XmlElement,
+    scope: &'scope NamespaceScope<'a>,
+    tag: &'static str,
+) -> impl Iterator<Item = &'a XmlElement> + use<'a, 'scope> {
+    children(parent).filter(move |node| node.name().local() == tag && scope.matches(node, None))
+}
+
+fn edt_form_node_name<'a>(
+    node: &'a XmlElement,
+    scope: &NamespaceScope<'a>,
+) -> Result<String, String> {
+    unqualified_children(node, scope, "name")
+        .next()
+        .map(leaf_text)
+        .transpose()?
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "localized EDT form member has no name".into())
 }
 
 pub(crate) fn field_key(name: &str, prefix: Option<&str>) -> String {
