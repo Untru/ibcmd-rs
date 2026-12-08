@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::adopted_form_commands::{form, snapshot};
 use super::adopted_form_data_paths::field;
+use super::adopted_form_titles::choice_item;
 use super::{attr, elements, namespace};
 use crate::source_comparison::source_elements_equal;
 use crate::{
@@ -142,24 +143,38 @@ fn verify_borrowed_layout(
     main: &XmlElement,
     translated_languages: &[String],
 ) -> Option<()> {
-    let typed_rows = |root: &XmlElement| {
+    let prefix_matches = |root: &XmlElement, prefix: &str, uri: &str| {
         root.attributes().iter().any(|attribute| {
-            matches!(attribute.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "v8")
-                && attribute.value() == "http://v8.1c.ru/8.1/data/core"
+            matches!(attribute.kind(), AttributeKind::Namespace(Some(name)) if name == prefix)
+                && attribute.value() == uri
         })
     };
-    let translated_languages = if typed_rows(staged) && typed_rows(main) {
+    let common_prefix =
+        |prefix, uri| prefix_matches(staged, prefix, uri) && prefix_matches(main, prefix, uri);
+    let translated_languages = if common_prefix("v8", "http://v8.1c.ru/8.1/data/core") {
         translated_languages
     } else {
         &[]
     };
+    let typed_choice_lists = common_prefix("xr", "http://v8.1c.ru/8.3/xcf/readable")
+        && common_prefix("xsi", "http://www.w3.org/2001/XMLSchema-instance");
     let staged_items = layout_items(staged)?;
     let main_items = layout_items(main)?;
     if let Some(children) = field(staged, "ChildItems")? {
-        verify_present_features(children, field(main, "ChildItems")??, translated_languages)?;
+        verify_present_features(
+            children,
+            field(main, "ChildItems")??,
+            translated_languages,
+            typed_choice_lists,
+        )?;
     }
     for (path, item) in staged_items {
-        verify_present_features(item, main_items.get(&path)?, translated_languages)?;
+        verify_present_features(
+            item,
+            main_items.get(&path)?,
+            translated_languages,
+            typed_choice_lists,
+        )?;
     }
     Some(())
 }
@@ -168,6 +183,7 @@ fn verify_present_features(
     staged: &XmlElement,
     main: &XmlElement,
     translated_languages: &[String],
+    typed_choice_lists: bool,
 ) -> Option<()> {
     if !same_header(staged, main)
         || staged.children().iter().any(|node| {
@@ -181,7 +197,12 @@ fn verify_present_features(
     for feature in elements(staged) {
         if feature.name().raw() == "ChildItems" {
             let counterpart = inherited.find(|candidate| same_header(feature, candidate))?;
-            verify_present_features(feature, counterpart, translated_languages)?;
+            verify_present_features(
+                feature,
+                counterpart,
+                translated_languages,
+                typed_choice_lists,
+            )?;
         } else if attr(feature, "id").is_some() {
             // The descendant is checked independently through its full layout path.
             inherited.find(|candidate| same_header(feature, candidate))?;
@@ -189,6 +210,12 @@ fn verify_present_features(
             inherited.find(|candidate| {
                 source_elements_equal(feature, candidate)
                     || same_except_translated_rows(feature, candidate, translated_languages)
+                    || (typed_choice_lists
+                        && same_except_translated_choice_captions(
+                            feature,
+                            candidate,
+                            translated_languages,
+                        ))
             })?;
         }
     }
@@ -213,8 +240,57 @@ fn same_except_translated_rows(
     !staged.is_empty() && staged == main
 }
 
+fn same_except_translated_choice_captions(
+    staged: &XmlElement,
+    main: &XmlElement,
+    translated_languages: &[String],
+) -> bool {
+    let plain_choice_list = |node: &XmlElement| {
+        node.name().raw() == "ChoiceList"
+            && node.attributes().is_empty()
+            && node.children().iter().all(|child| {
+                matches!(child, XmlNode::Element(_))
+                    || matches!(child, XmlNode::Text(text) if text.value().trim().is_empty())
+            })
+    };
+    if translated_languages.is_empty() || !plain_choice_list(staged) || !plain_choice_list(main) {
+        return false;
+    }
+    let staged_items: Vec<_> = elements(staged).collect();
+    let main_items: Vec<_> = elements(main).collect();
+    staged_items.len() == main_items.len()
+        && staged_items.iter().zip(main_items).all(|(staged, main)| {
+            if source_elements_equal(staged, main) {
+                return true;
+            }
+            let (Some((staged, staged_title)), Some((main, main_title))) =
+                (typed_choice_item(staged), typed_choice_item(main))
+            else {
+                return false;
+            };
+            source_elements_equal(&staged, &main)
+                && same_except_translated_rows(staged_title, main_title, translated_languages)
+        })
+}
+
+fn typed_choice_item(item: &XmlElement) -> Option<(XmlElement, &XmlElement)> {
+    let mut values = elements(item).filter(|child| child.name().raw() == "xr:Value");
+    let value = values.next()?;
+    if values.next().is_some()
+        || value.attributes().len() != 1
+        || attr(value, "xsi:type") != Some("FormChoiceListDesTimeValue")
+    {
+        return None;
+    }
+    let (unlocalized, title) = choice_item(item)?;
+    Some((unlocalized, title?))
+}
+
 fn localized_rows(node: &XmlElement) -> Option<BTreeMap<&str, &str>> {
-    if !node.attributes().is_empty() {
+    let plain_title = node.name().raw() == "Title"
+        && node.attributes().len() == 1
+        && attr(node, "formatted") == Some("false");
+    if !node.attributes().is_empty() && !plain_title {
         return None;
     }
     let nodes = |node: &XmlElement| {
@@ -502,7 +578,7 @@ mod tests {
             r#"version="2.20">"#,
             r#"xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">"#,
         );
-        let title = "<Title><v8:item><v8:lang>en</v8:lang><v8:content>Organization</v8:content></v8:item></Title>";
+        let title = "<Title formatted='false'><v8:item><v8:lang>en</v8:lang><v8:content>Organization</v8:content></v8:item></Title>";
         let main = source.replace("</DataPath>", &format!("</DataPath>{title}"));
         let translated = main.replace(
             "</Title>",
@@ -527,6 +603,7 @@ mod tests {
             translated.replace("Object.Organization", "Object.Owned"),
             translated.replace("http://v8.1c.ru/8.1/data/core", "urn:not-localized-data"),
             translated.replace("<v8:item>", "<v8:item flag='true'>"),
+            translated.replace("formatted='false'", "formatted='true'"),
         ] {
             assert!(
                 project_adopted_form_without_snapshot_with_translated_main(
@@ -536,6 +613,54 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn translated_layout_proof_checks_choice_metadata_separately_from_captions() {
+        let source = std::str::from_utf8(OWN).unwrap().replace(
+            r#"version="2.20">"#,
+            r#"xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#,
+        );
+        let choice = |option: &str| {
+            format!(
+                r#"<xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation><v8:item><v8:lang>en</v8:lang><v8:content>{option}</v8:content></v8:item></Presentation><Value xsi:type="xr:DesignTimeRef">Enum.Method.EnumValue.{option}</Value></xr:Value></xr:Item>"#
+            )
+        };
+        let first = choice("Pickup");
+        let second = choice("Delivery");
+        let translated_first = first.replace(
+            "</Presentation>",
+            "<v8:item><v8:lang>ro</v8:lang><v8:content>Ridicare</v8:content></v8:item></Presentation>",
+        );
+        let form = |choices: &str| {
+            source.replace(
+                "</DataPath>",
+                &format!("</DataPath><ChoiceList>{choices}</ChoiceList>"),
+            )
+        };
+        let main = form(&format!("{first}{second}"));
+        let translated = form(&format!("{translated_first}{second}"));
+        let selected = ["ro".to_owned()];
+        let project = |form: &str| {
+            project_adopted_form_without_snapshot_with_translated_main(
+                form.as_bytes(),
+                main.as_bytes(),
+                &selected,
+            )
+        };
+        assert!(project(&translated).is_some());
+        for changed in [
+            translated.replace("EnumValue.Pickup", "EnumValue.Other"),
+            translated.replace("<v8:content>Pickup", "<v8:content>Other"),
+            translated.replace("<v8:lang>ro", "<v8:lang>de"),
+            translated.replace("<xr:CheckState>0", "<xr:CheckState>1"),
+            translated.replace("FormChoiceListDesTimeValue", "AnotherValue"),
+            translated.replace("http://v8.1c.ru/8.3/xcf/readable", "urn:not-readable"),
+            form(&format!("{second}{translated_first}")),
+            form(&translated_first),
+        ] {
+            assert!(project(&changed).is_none());
         }
     }
 }
