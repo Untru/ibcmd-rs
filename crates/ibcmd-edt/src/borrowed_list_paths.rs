@@ -99,9 +99,11 @@ fn owner_fields(
         return Ok(BTreeSet::new());
     }
     if kind == "ExchangePlan" {
+        // The form's ExchangePlanListPropertyInfoProvider exposes the
+        // metadata attributes and the tabular sections of the main table.
         return child(object, "ChildObjects")?
             .filter(|children| namespace(&[descriptor, object, children], None) == Some(MD_NS))
-            .map(|children| inherited_fields(children, &["Attribute"]))
+            .map(|children| inherited_fields(children, &["Attribute", "TabularSection"]))
             .transpose()
             .map(Option::unwrap_or_default);
     }
@@ -172,8 +174,21 @@ fn inherited_fields(
 ) -> Result<BTreeSet<String>, EdtError> {
     let mut fields = BTreeSet::new();
     for field in elements(children).filter(|node| member_kinds.contains(&node.name().raw())) {
+        let section = field.name().raw() == "TabularSection";
+        if section && namespace(&[children, field], None).is_some_and(|uri| uri != MD_NS) {
+            continue;
+        }
         let properties = child(field, "Properties")?
             .ok_or_else(|| EdtError::new("inherited field has no Properties"))?;
+        if section
+            && (namespace(&[children, field, properties], None).is_some_and(|uri| uri != MD_NS)
+                || child(properties, "Name")?.is_some_and(|name| {
+                    namespace(&[children, field, properties, name], None)
+                        .is_some_and(|uri| uri != MD_NS)
+                }))
+        {
+            continue;
+        }
         // Some compatibility modes exclude password fields from the list
         // provider. Their presence in metadata does not prove availability.
         if child(properties, "PasswordMode")?
@@ -423,15 +438,23 @@ mod tests {
                 </{kind}></MetaDataObject>"
             )
         };
-        let exchange_children = concat!(
+        let exchange_attributes = concat!(
             "<Attribute><Properties><Name>TermsOfSales</Name></Properties></Attribute>",
             "<Attribute><Properties><Name>Password</Name><PasswordMode>1</PasswordMode></Properties></Attribute>",
             "<Attribute><Properties><Name>Secret</Name><PasswordMode>true</PasswordMode></Properties></Attribute>",
             "<Dimension><Properties><Name>Dimension</Name></Properties></Dimension>",
         );
+        let exchange_sections = concat!(
+            "<TabularSection><Properties><Name>TermsOfSales</Name></Properties>",
+            "<ChildObjects><Attribute><Properties><Name>NestedField</Name></Properties></Attribute>",
+            "</ChildObjects></TabularSection>",
+            "<TabularSection xmlns='urn:foreign'><Properties><Name>Foreign</Name></Properties></TabularSection>",
+            "<Dimension><Properties><Name>Dimension</Name></Properties></Dimension>",
+        );
         for (kind, properties, children, restored) in [
             ("Document", "<NumberLength>9</NumberLength>", "", "Number"),
-            ("ExchangePlan", "", exchange_children, "TermsOfSales"),
+            ("ExchangePlan", "", exchange_attributes, "TermsOfSales"),
+            ("ExchangePlan", "", exchange_sections, "TermsOfSales"),
         ] {
             let source = descriptor(kind, properties, children);
             let source = XmlReader::from_slice(source.as_bytes()).unwrap();

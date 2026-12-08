@@ -25455,6 +25455,9 @@ pub fn pack_native_adopted_form_with_bindings(
         inherited_xml,
     );
     let form_xml = inherited_paths.as_deref().unwrap_or(form_xml);
+    let inherited_bindings =
+        ibcmd_xml::source_defaults::project_inherited_form_bindings(form_xml, inherited_xml);
+    let form_xml = inherited_bindings.as_deref().unwrap_or(form_xml);
     let row_pictures =
         ibcmd_xml::source_defaults::project_inherited_form_row_pictures(form_xml, inherited_xml);
     let form_xml = row_pictures.as_deref().unwrap_or(form_xml);
@@ -25466,8 +25469,10 @@ pub fn pack_native_adopted_form_with_bindings(
     let form_xml = picture_decorations.as_deref().unwrap_or(form_xml);
     let titles =
         ibcmd_xml::source_defaults::project_inherited_base_form_titles(form_xml, inherited_xml);
+    let form_xml = titles.as_deref().unwrap_or(form_xml);
+    let layout = ibcmd_xml::source_defaults::project_inherited_form_layout(form_xml, inherited_xml);
     let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
-        titles.as_deref().unwrap_or(form_xml),
+        layout.as_deref().unwrap_or(form_xml),
         module_text,
         source,
         items_root,

@@ -40,6 +40,11 @@ use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_module_blob::{PackedRawDeflatedBlob, deflate_raw, hex_sha256};
 
+// SheetAccessor and the EDT form model use the same JDK simple case mapping.
+#[rustfmt::skip]
+#[path = "../../../../ibcmd-edt/vendor/morph1c/crates/formats-xml/src/form/java_case_fold.rs"]
+mod java_case_fold;
+
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
 const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
@@ -1814,10 +1819,27 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     // -- named items -------------------------------------------------------
 
     fn named_items(&mut self) -> Result<String> {
-        let document = self.document;
-        let mut record = format!("{{{}", document.named_items.len());
-        for item in &document.named_items {
-            let name = required_text(item, "name", "namedItem")?;
+        let mut items = self
+            .document
+            .named_items
+            .iter()
+            .map(|&item| {
+                let name = required_text(item, "name", "namedItem")?;
+                Ok((java_case_fold::fold(name), name, item))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // SheetAccessor.getAllNamedItemsSorted uses String.compareToIgnoreCase.
+        items.sort_by(|left, right| left.0.cmp(&right.0));
+        for pair in items.windows(2) {
+            let (_, left, _) = pair[0];
+            let (_, right, _) = pair[1];
+            ensure!(
+                !java_case_fold::equal(left, right),
+                "<namedItem> entries {left:?} and {right:?} have the same native name"
+            );
+        }
+        let mut record = format!("{{{}", items.len());
+        for (_, name, item) in items {
             match item.xsi_type() {
                 Some("NamedItemCells") => {
                     item.only_children(&["name", "area"], "namedItem")?;
@@ -3205,6 +3227,34 @@ fn report_style_color(name: &str) -> Option<(i32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_items_use_native_case_insensitive_order_without_collapsing_names() {
+        let source = include_str!("../../../tests/fixtures/mxl-parameter-editor-text.xml");
+        let with_names = |names: &[(&str, u32)]| {
+            let areas: String = names
+                .iter()
+                .map(|(name, end_row)| {
+                    format!(
+                        r#"<namedItem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="NamedItemCells"><name>{name}</name><area><type>Rows</type><beginRow>0</beginRow><endRow>{end_row}</endRow><beginColumn>0</beginColumn><endColumn>0</endColumn></area></namedItem>"#,
+                    )
+                })
+                .collect();
+            source.replace("</document>", &format!("{areas}</document>"))
+        };
+        let write =
+            |names: &[(&str, u32)]| write_native_moxel_body(with_names(names).as_bytes(), None);
+        let source_order = [("Șablon", 0), ("Zebra", 1), ("alpha", 2), ("Я", 3)];
+        let native_order = [("alpha", 2), ("Zebra", 1), ("Șablon", 0), ("Я", 3)];
+        let body = write(&source_order).unwrap();
+        assert_eq!(body, write(&native_order).unwrap());
+        for pair in native_order.windows(2) {
+            assert!(body.find(&quote(pair[0].0)).unwrap() < body.find(&quote(pair[1].0)).unwrap());
+        }
+        assert!(write(&[("Straße", 1), ("STRASSE", 2)]).is_ok());
+        let collision = write(&[("İz", 1), ("iz", 2)]).unwrap_err();
+        assert!(collision.to_string().contains("same native name"));
+    }
 
     #[test]
     fn full_column_merge_uses_its_column_span() {

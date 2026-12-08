@@ -277,6 +277,71 @@ fn edt_form_uses_typed_field_and_extended_tooltip_dictionary_keys() {
 }
 
 #[test]
+fn edt_group_captions_and_tooltip_holders_use_form_dictionary_keys() {
+    let path = "src/CommonForms/Details/Form.form";
+    let form = r#"
+<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form" xmlns:x="http://www.w3.org/2001/XMLSchema-instance">
+  <items x:type="f:FormGroup">
+    <name>Filters</name>
+    <extInfo x:type="f:UsualGroupExtInfo">
+      <collapsedRepresentationTitle><key>en</key><value>Date filter</value></collapsedRepresentationTitle>
+      <format><key>en</key><value>DF=HH:mm</value></format>
+    </extInfo>
+    <extendedTooltip><name>FilterHelp</name><title><key>en</key><value>Filter help</value></title></extendedTooltip>
+    <items x:type="f:Button">
+      <name>Show</name>
+      <extendedTooltip><name>ShowHelp</name><title><key>en</key><value>Show help</value></title></extendedTooltip>
+    </items>
+  </items>
+  <items x:type="f:FormGroup">
+    <name>Other</name>
+    <extInfo x:type="f:ButtonGroupExtInfo"><format><key>en</key><value>Keep this</value></format></extInfo>
+  </items>
+</f:Form>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", CONFIG_EDT),
+        entry(path, form),
+    ])
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &std::collections::BTreeMap::from([(
+            "src/CommonForms/Details/Form_ro.lstr".to_owned(),
+            concat!(
+                "Item.Filters.CollapsedRepresentationTitle=Filtru de dată\n",
+                "Item.Filters.Format=ДФ=ЧЧ:мм\n",
+                "Item.FilterHelp.Title=Ajutor pentru filtru\n",
+                "Item.ShowHelp.Title=Ajutor pentru afișare\n",
+                "Item.Other.Format=Unsupported format\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == path)
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    for (tag, expected) in [
+        ("collapsedRepresentationTitle", "Filtru de dată"),
+        ("format", "DF=HH:mm"),
+        ("title", "Ajutor pentru filtru"),
+        ("title", "Ajutor pentru afișare"),
+    ] {
+        assert!(output.contains(&format!(
+            "<{tag}><key>ro</key><value>{expected}</value></{tag}>"
+        )));
+    }
+    assert!(!output.contains("Unsupported format"));
+}
+
+#[test]
 fn edt_dynamic_list_field_title_uses_the_schema_field_name() {
     let path = "src/CommonForms/Details/Form.form";
     let form = r#"

@@ -17,7 +17,7 @@ const LOCALIZED_PROPERTIES: &[&str] = &[
     "Format",
     "EditFormat",
 ];
-const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &["ToolTip", "WarningOnEdit"];
+const ACTIVE_LOCALIZED_PROPERTIES: &[&str] = &["Title", "ToolTip", "WarningOnEdit"];
 
 /// The caller has resolved the main form by the exact adopted metadata UUID.
 /// Only matching controls can inherit localized properties from that form.
@@ -91,7 +91,20 @@ fn inherited_active_property(
     {
         return None;
     }
-    if name == "WarningOnEdit" {
+    if name == "Title" {
+        // EDT tracks a change to the entire localized map. Compare the saved
+        // snapshot before it receives translations from the current main form.
+        if live.name().raw() == "ExtendedTooltip"
+            || !same_localized_variants(&live_variants, &saved_variants)
+        {
+            return None;
+        }
+        main_variants.retain(|main| {
+            live_variants
+                .iter()
+                .any(|live| live.language == main.language)
+        });
+    } else if name == "WarningOnEdit" {
         // The untouched snapshot distinguishes an inherited warning from an
         // extension-specific translation before either layout is rewritten.
         main_variants.retain(|main| {
@@ -156,6 +169,15 @@ fn shares_first_translation(
     variants
         .first()
         .is_some_and(|variant| variant.language == source.language && variant.text == source.text)
+}
+
+fn same_localized_variants(left: &[LocalizedVariant<'_>], right: &[LocalizedVariant<'_>]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|left| {
+            right
+                .iter()
+                .any(|right| right.language == left.language && right.text == left.text)
+        })
 }
 
 fn merge_translations(
@@ -397,6 +419,7 @@ mod tests {
     #[test]
     fn active_tooltip_and_warning_follow_only_the_verified_inheritance_rules() {
         let active_title = title(&[("de", "Rechnung"), ("ro", "Titlu local")]);
+        let saved_title = title(&[("de", "Rechnung"), ("ro", "Titlu salvat")]);
         let main_title = title(&[("de", "Rechnung"), ("ro", "Titlu principal")]);
         let active_tip = localized(
             "ToolTip",
@@ -447,10 +470,7 @@ mod tests {
             "InputField",
             &(active_title.clone() + &active_tip + &active_warning),
         );
-        let saved = layout(
-            "InputField",
-            &(active_title.clone() + &saved_tip + &saved_warning),
-        );
+        let saved = layout("InputField", &(saved_title + &saved_tip + &saved_warning));
         let main = form(
             &layout(
                 "InputField",
@@ -504,6 +524,53 @@ mod tests {
             expected.as_bytes()
         ));
         assert!(project(&completed, main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn active_title_inherits_if_the_entire_saved_translation_map_matches() {
+        let active = layout(
+            "InputField",
+            &title(&[("de", "Rechnung"), ("ro", "Document"), ("ru", "Счёт")]),
+        );
+        let saved_title = title(&[("de", "Rechnung"), ("ru", "Счёт"), ("ro", "Document")]);
+        let main_title = title(&[
+            ("de", "Rechnung"),
+            ("ro", "Factură"),
+            ("ru", "Инвойс"),
+            ("it", "Fattura"),
+        ]);
+        let main = form(&layout("InputField", &main_title), None);
+        let own = form(&active, Some(&layout("InputField", &saved_title)));
+        let completed = project(own.as_bytes(), main.as_bytes()).unwrap();
+        let updated_active = layout(
+            "InputField",
+            &title(&[("de", "Rechnung"), ("ro", "Factură"), ("ru", "Инвойс")]),
+        );
+        let updated_snapshot = layout(
+            "InputField",
+            &title(&[
+                ("de", "Rechnung"),
+                ("ru", "Инвойс"),
+                ("ro", "Factură"),
+                ("it", "Fattura"),
+            ]),
+        );
+        let expected = form(&updated_active, Some(&updated_snapshot));
+        assert!(equal_ignoring_source_formatting(
+            &completed,
+            expected.as_bytes()
+        ));
+
+        // A different Romanian variant marks the whole active property as
+        // changed, even though its Russian variant equals the saved one.
+        let distinct_saved_title = saved_title.replace("Document", "Factură locală");
+        let own = form(&active, Some(&layout("InputField", &distinct_saved_title)));
+        let completed = project(own.as_bytes(), main.as_bytes()).unwrap();
+        let expected = form(&active, Some(&updated_snapshot));
+        assert!(equal_ignoring_source_formatting(
+            &completed,
+            expected.as_bytes()
+        ));
     }
 
     #[test]

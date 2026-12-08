@@ -1,0 +1,223 @@
+//! Refresh model-backed layout properties of a detached adopted form.
+use std::collections::BTreeMap;
+
+use super::adopted_form_commands::{Control, controls, form, rewrite, snapshot};
+use super::adopted_form_data_paths::field;
+use super::{elements, scalar};
+use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
+
+const LAYOUT_PROPERTIES: &[&str] = &[
+    "Enabled",
+    "Visible",
+    "United",
+    "HorizontalStretch",
+    "VerticalStretch",
+    "HorizontalSpacing",
+    "VerticalAlign",
+    "GroupVerticalAlign",
+    "ToolTipRepresentation",
+    "Width",
+    "Height",
+    "AutoMaxWidth",
+    "AutoMaxHeight",
+    "MaxWidth",
+    "MaxHeight",
+    "ShowTitle",
+];
+
+/// The EDT synchronization computer refreshes automatic BaseForm features
+/// from the current main form. Match controls by model name in the same
+/// hierarchy, and project only scalar layout shared by main and active.
+pub fn project_inherited_form_layout(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
+    let expected = XmlReader::from_slice(expected).ok()?;
+    let inherited = XmlReader::from_slice(inherited).ok()?;
+    let (own, main) = (expected.root(), inherited.root());
+    if !form(own) || !form(main) {
+        return None;
+    }
+    let base = snapshot(own)??;
+    let saved_controls = controls(base)?;
+    let own_controls = controls(own)?;
+    let main_controls = controls(main)?;
+    let mut layouts = BTreeMap::new();
+    let mut identities = BTreeMap::new();
+    for saved in &saved_controls {
+        let Some(active) = unique_counterpart(&own_controls, saved) else {
+            continue;
+        };
+        let Some(main) = unique_counterpart(&main_controls, saved) else {
+            continue;
+        };
+        let &(_, saved_id, _) = saved.path.last()?;
+        let &(_, active_id, _) = active.path.last()?;
+        if active.path != main.path || saved_id <= 0 || active_id <= 0 || active_id >= 1_000_000 {
+            continue;
+        }
+        let properties: Vec<_> = LAYOUT_PROPERTIES
+            .iter()
+            .filter_map(|&key| {
+                let previous = scalar_property(saved.node, key)?;
+                let current = scalar_property(active.node, key)?;
+                (previous != current && scalar_property(main.node, key)? == current)
+                    .then_some((key, field(active.node, key)?))
+            })
+            .collect();
+        if !properties.is_empty() {
+            layouts.insert(saved.node as *const XmlElement, (active.node, properties));
+        }
+        // Both current models have the same ID. Keep a snapshot ID if that
+        // current ID is already in use, including by another detached item.
+        if saved_id != active_id
+            && saved_controls.iter().all(|entry| {
+                entry.path.last().is_none_or(|(_, id, _)| *id != active_id)
+            })
+            && active.node.attributes().iter().all(|attr| {
+                matches!(attr.kind(), AttributeKind::Ordinary(name) if matches!(name.raw(), "id" | "name"))
+            })
+            && saved.node.attributes().iter().all(|attr| {
+                matches!(attr.kind(), AttributeKind::Ordinary(name) if matches!(name.raw(), "id" | "name"))
+            })
+        {
+            identities.insert(saved.node as *const XmlElement, active.node);
+        }
+    }
+    if layouts.is_empty() && identities.is_empty() {
+        return None;
+    }
+    let projected_base = rewrite(base, &|node, children| {
+        for (child, original) in children.iter_mut().zip(node.children()) {
+            let (XmlNode::Element(element), XmlNode::Element(original)) = (child, original) else {
+                continue;
+            };
+            if let Some(active) = identities.get(&(original as *const XmlElement)) {
+                *element = XmlElement::with_parts(
+                    element.name().clone(),
+                    active.attributes().to_vec(),
+                    element.children().to_vec(),
+                );
+            }
+        }
+        if let Some((active, properties)) = layouts.get(&(node as *const XmlElement)) {
+            for (name, replacement) in properties {
+                write_property(children, name, *replacement, active);
+            }
+        }
+    });
+    let children = own
+        .children()
+        .iter()
+        .map(|child| match child {
+            XmlNode::Element(element) if std::ptr::eq(element, base) => {
+                XmlNode::Element(projected_base.clone())
+            }
+            _ => child.clone(),
+        })
+        .collect();
+    XmlWriter::to_vec(
+        &expected.with_root(own.with_children(children)),
+        LexicalPolicy::Preserve,
+    )
+    .ok()
+}
+
+fn unique_counterpart<'a, 'xml>(
+    controls: &'a [Control<'xml>],
+    saved: &Control<'_>,
+) -> Option<&'a Control<'xml>> {
+    let &(kind, _, name) = saved.path.last()?;
+    let mut matches = controls.iter().filter(|other| {
+        other
+            .path
+            .last()
+            .is_some_and(|(_, _, other_name)| *other_name == name)
+    });
+    let current = matches.next()?;
+    (matches.next().is_none()
+        && current.path.last()?.0 == kind
+        && current.path.len() == saved.path.len()
+        && current.path.iter().zip(&saved.path).all(
+            |(&(current_kind, _, current_name), &(saved_kind, _, saved_name))| {
+                current_kind == saved_kind && current_name == saved_name
+            },
+        ))
+    .then_some(current)
+}
+
+fn scalar_property<'a>(node: &'a XmlElement, name: &str) -> Option<Option<&'a str>> {
+    match field(node, name)? {
+        Some(_) => scalar(node, name).map(Some),
+        None => Some(None),
+    }
+}
+
+fn write_property(
+    children: &mut Vec<XmlNode>,
+    name: &str,
+    replacement: Option<&XmlElement>,
+    active: &XmlElement,
+) {
+    let is_property =
+        |node: &XmlNode| matches!(node, XmlNode::Element(element) if element.name().raw() == name);
+    if let Some(index) = children.iter().position(is_property) {
+        if let Some(replacement) = replacement {
+            children[index] = XmlNode::Element(replacement.clone());
+        } else {
+            children.remove(index);
+        }
+        return;
+    }
+    if let Some(replacement) = replacement {
+        let successors = elements(active)
+            .skip_while(|element| element.name().raw() != name)
+            .skip(1);
+        let index = successors
+            .filter_map(|next| {
+                children.iter().position(|child| {
+                matches!(child, XmlNode::Element(element) if element.name() == next.name())
+            })
+            })
+            .next()
+            .unwrap_or(children.len());
+        children.insert(index, XmlNode::Element(replacement.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_inherited_form_layout as project;
+
+    #[test]
+    fn refreshes_shared_snapshot_layout_without_replacing_an_active_override() {
+        let wrap = |body: &str| {
+            format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+        };
+        let fields = |id, width, enabled, tip: &str| {
+            format!(
+                "<ChildItems><InputField name='Probe' id='{id}'><Width>{width}</Width><Enabled>{enabled}</Enabled>{tip}</InputField></ChildItems>"
+            )
+        };
+        let active = fields(
+            15,
+            7,
+            true,
+            "<ToolTipRepresentation>Button</ToolTipRepresentation>",
+        );
+        let old = fields(13, 4, true, "");
+        let main = wrap(&fields(
+            15,
+            7,
+            false,
+            "<ToolTipRepresentation>Button</ToolTipRepresentation>",
+        ));
+        let original = wrap(&format!(
+            "{active}<BaseForm version='2.20'>{old}</BaseForm>"
+        ));
+        let result = project(original.as_bytes(), main.as_bytes()).unwrap();
+        let output = String::from_utf8(result).unwrap();
+        let (_, base) = output.split_once("<BaseForm").unwrap();
+        assert!(base.contains("id='15'"));
+        assert!(base.contains("<Width>7</Width>"));
+        assert!(base.contains("<Enabled>true</Enabled>"));
+        assert!(base.contains("<ToolTipRepresentation>Button</ToolTipRepresentation>"));
+    }
+}

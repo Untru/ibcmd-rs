@@ -878,6 +878,11 @@ fn form_source_roundtrip_matches(
                 expected = Cow::Owned(projected);
             }
             if let Some(projected) =
+                source_defaults::project_inherited_form_bindings(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
                 source_defaults::project_inherited_form_row_pictures(&expected, &main)
             {
                 expected = Cow::Owned(projected);
@@ -889,6 +894,11 @@ fn form_source_roundtrip_matches(
             }
             if let Some(projected) =
                 source_defaults::project_inherited_base_form_titles(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_inherited_form_layout(&expected, &main)
             {
                 expected = Cow::Owned(projected);
             }

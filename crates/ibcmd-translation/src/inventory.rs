@@ -1166,7 +1166,32 @@ pub(crate) fn edt_form_nested_properties(
     while let Some((parent, scope)) = pending.pop() {
         for item in unqualified_children(parent, &scope, "items") {
             let item_scope = scope.with_element(item);
-            if item_scope.has_type(item, FORM_NS, "FormField") {
+            let field = item_scope.has_type(item, FORM_NS, "FormField");
+            let group = item_scope.has_type(item, FORM_NS, "FormGroup");
+            if field
+                || group
+                || ["Button", "Decoration", "Table"]
+                    .iter()
+                    .any(|kind| item_scope.has_type(item, FORM_NS, kind))
+            {
+                for tooltip in unqualified_children(item, &item_scope, "extendedTooltip") {
+                    let tooltip_scope = item_scope.with_element(tooltip);
+                    if unqualified_children(tooltip, &tooltip_scope, "title")
+                        .next()
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let name = edt_form_node_name(tooltip, &tooltip_scope)?;
+                    properties.push(EdtFormProperty {
+                        key: format!("Item.{name}.Title"),
+                        parent: tooltip,
+                        tag: "title",
+                        scope: tooltip_scope,
+                    });
+                }
+            }
+            if field {
                 for (tag, property) in [
                     ("footerText", "FooterText"),
                     ("warningOnEdit", "WarningOnEdit"),
@@ -1183,22 +1208,6 @@ pub(crate) fn edt_form_nested_properties(
                         parent: item,
                         tag,
                         scope: item_scope.clone(),
-                    });
-                }
-                for tooltip in unqualified_children(item, &item_scope, "extendedTooltip") {
-                    let tooltip_scope = item_scope.with_element(tooltip);
-                    if unqualified_children(tooltip, &tooltip_scope, "title")
-                        .next()
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let name = edt_form_node_name(tooltip, &tooltip_scope)?;
-                    properties.push(EdtFormProperty {
-                        key: format!("Item.{name}.Title"),
-                        parent: tooltip,
-                        tag: "title",
-                        scope: tooltip_scope,
                     });
                 }
                 for extension in unqualified_children(item, &item_scope, "extInfo") {
@@ -1240,6 +1249,34 @@ pub(crate) fn edt_form_nested_properties(
                             parent: extension,
                             tag,
                             scope: extension_scope.clone(),
+                        });
+                    }
+                }
+            } else if group {
+                for ext_info in unqualified_children(item, &item_scope, "extInfo") {
+                    let ext_scope = item_scope.with_element(ext_info);
+                    let usual = ext_scope.has_type(ext_info, FORM_NS, "UsualGroupExtInfo");
+                    let page = ext_scope.has_type(ext_info, FORM_NS, "PageGroupExtInfo");
+                    for (tag, property) in [
+                        (
+                            "collapsedRepresentationTitle",
+                            "CollapsedRepresentationTitle",
+                        ),
+                        ("format", "Format"),
+                    ] {
+                        if !(usual || page && tag == "format")
+                            || unqualified_children(ext_info, &ext_scope, tag)
+                                .next()
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        let name = edt_form_node_name(item, &item_scope)?;
+                        properties.push(EdtFormProperty {
+                            key: format!("Item.{name}.{property}"),
+                            parent: ext_info,
+                            tag,
+                            scope: ext_scope.clone(),
                         });
                     }
                 }

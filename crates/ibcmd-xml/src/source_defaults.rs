@@ -8,12 +8,14 @@ mod adopted_form_command_sets;
 mod adopted_form_commands;
 pub use adopted_form_button_pictures::project_inherited_button_pngs;
 mod adopted_form_data_paths;
+mod adopted_form_layout;
 mod adopted_form_row_pictures;
 mod adopted_form_titles;
 pub use adopted_form_row_pictures::{
     project_inherited_form_picture_decorations, project_inherited_form_row_pictures,
 };
 mod form_choice_lists;
+mod inherited_form_bindings;
 pub use form_choice_lists::project_choice_list_readback;
 mod spreadsheet_readback;
 mod structural_forms;
@@ -23,7 +25,9 @@ pub use adopted_form_commands::{
     project_stale_base_form_commands,
 };
 pub use adopted_form_data_paths::project_inherited_form_dynamic_list_paths;
+pub use adopted_form_layout::project_inherited_form_layout;
 pub use adopted_form_titles::project_inherited_base_form_titles;
+pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
