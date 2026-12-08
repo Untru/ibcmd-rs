@@ -418,18 +418,18 @@ impl Forms {
                     version,
                     calls,
                 )?;
-                if version == FormatVersion::new(2, 20) {
-                    if let Some(base_forms) = base_forms {
-                        if item.inherited.is_some() {
-                            omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
-                        } else if !form.join("Form/Items").exists() {
-                            project_borrowed_form_envelopes(
-                                &form_xml,
-                                base_forms,
-                                item,
-                                translation_proof,
-                            )?;
-                        }
+                if version == FormatVersion::new(2, 20)
+                    && let Some(base_forms) = base_forms
+                {
+                    if item.inherited.is_some() {
+                        omit_inherited_button_pngs(&form, base_forms, &item.name, item.base)?;
+                    } else if !form.join("Form/Items").exists() {
+                        project_borrowed_form_envelopes(
+                            &form_xml,
+                            base_forms,
+                            item,
+                            translation_proof,
+                        )?;
                     }
                 }
             } else if let Some(module) = &item.module_only {
