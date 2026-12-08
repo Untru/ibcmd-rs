@@ -187,11 +187,9 @@ impl ModelPlan {
                 }
                 owned_kinds.insert(uuid.clone(), kind);
                 owned.push((owner.clone(), kind, uuid.clone()));
-                if matches!(kind, "Subsystem" | "Cube") {
-                    let nested = owned_lists(&uuid);
-                    if !nested.is_empty() {
-                        pending.push((uuid, nested));
-                    }
+                let nested = owned_lists(&uuid);
+                if !nested.is_empty() {
+                    pending.push((uuid, nested));
                 }
             }
         }
@@ -204,6 +202,10 @@ impl ModelPlan {
             owned,
             owned_kinds,
         }
+    }
+
+    pub(super) fn has_root(&self) -> bool {
+        self.root.is_some()
     }
 
     /// The kind of a metadata row: the configuration's own row, a top-level

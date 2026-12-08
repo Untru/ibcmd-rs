@@ -1591,26 +1591,74 @@ pub fn read_base_descriptor_sources(
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
     let type_leaves =
         super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
+    let raw_by_name: BTreeMap<&str, &super::ConfigRow> = rows
+        .iter()
+        .map(|row| (row.file_name.as_str(), row))
+        .collect();
+    let model = if super::model_export::requested(true, false) {
+        let plan = super::model_export::ModelPlan::new(&rows, &texts, version);
+        if plan.has_root() {
+            let predefined_names = plan.predefined_body_file_names();
+            let predefined_rows = if predefined_names.is_empty() {
+                Vec::new()
+            } else {
+                super::fetch::fetch_config_rows(sql, database, "Config", &predefined_names)?
+            };
+            let legacy = super::model_export::LegacyNames {
+                object_refs: &objects.references,
+                type_index: &types.references,
+                form_refs: &forms,
+                template_refs: &templates,
+            };
+            let complete = plan.names_from_rows_alone(&texts);
+            Some(super::model_export::ModelExport::build(
+                plan,
+                &rows,
+                &texts,
+                &predefined_rows,
+                (!complete).then_some(&legacy),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut descriptors = BTreeMap::new();
     for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
-        let source = super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
-            row,
-            &types.references,
-            &types.reference_collisions,
-            &objects.references,
-            &objects.resolutions,
-            &objects.references,
-            &objects.references,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &forms,
-            &templates,
-            &BTreeMap::new(),
-            version,
-            &type_leaves,
-        )
-        .with_context(|| format!("cannot export the active base descriptor {}", row.file_name))?;
+        let modelled = model
+            .as_ref()
+            .and_then(|exporter| {
+                let stored = raw_by_name
+                    .get(row.file_name.as_str())?
+                    .binary_bytes()
+                    .ok()?;
+                exporter.export_row(row, &stored)
+            })
+            .transpose()?;
+        let source = match modelled {
+            Some(extracted) => extracted,
+            None => super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
+                row,
+                &types.references,
+                &types.reference_collisions,
+                &objects.references,
+                &objects.resolutions,
+                &objects.references,
+                &objects.references,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &forms,
+                &templates,
+                &BTreeMap::new(),
+                version,
+                &type_leaves,
+            )
+            .with_context(|| {
+                format!("cannot export the active base descriptor {}", row.file_name)
+            })?,
+        };
         anyhow::ensure!(
             descriptors
                 .insert(row.file_name.clone(), (source.relative_path, source.xml))

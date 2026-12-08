@@ -1229,39 +1229,31 @@ pub fn extract_standalone_metadata_source_xml(
     expected_path: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<(PathBuf, Vec<u8>)> {
-    let object_refs = BTreeMap::new();
-    let object_ref_indexes = MetadataObjectReferenceIndexes::from_legacy(&object_refs);
-    let form_kind = if expected_path.starts_with("CommonForms") {
-        "CommonForm"
-    } else {
-        "Form"
-    };
-    let form_refs = BTreeMap::from([(
-        uuid.to_owned(),
-        FormSourceReference {
-            relative_path: expected_path.to_path_buf(),
-            kind: form_kind,
-        },
-    )]);
-    extract_metadata_source_xml_with_recalculation_refs_with_object_ref_resolutions(
-        blob,
+    use ibcmd_metadata_model::metadata_model::export::export_standalone_form_descriptor;
+    use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
+    use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
+
+    let first_folder = expected_path.iter().next().and_then(|s| s.to_str());
+    let parent_folder = expected_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str());
+    let form_kind = first_folder
+        .and_then(kind_of_collection)
+        .filter(|kind| *kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND)
+        .or_else(|| parent_folder.and_then(kind_of_collection))?;
+    let inflated = inflate_raw_deflate(blob).ok()?;
+    let [major, minor, patch] =
+        ibcmd_platform_spec::platform::of_xml_dialect(source_version.as_str()).release();
+    let xml = export_standalone_form_descriptor(
+        form_kind,
         uuid,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        &object_refs,
-        &object_ref_indexes.resolutions,
-        &object_refs,
-        &object_refs,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &form_refs,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        source_version,
-        &MetadataTypeSetLeafIndex::new(),
+        &inflated,
+        source_version.as_str(),
+        Compat(major, minor, patch),
     )
-    .map(|extracted| (extracted.relative_path, extracted.xml))
+    .ok()?;
+    Some((expected_path.to_path_buf(), xml))
 }
 pub use moxel_entry::{MoxelChartSeriesAutomaticName, try_extract_moxel_spreadsheet_xml};
 #[doc(hidden)]
@@ -4055,44 +4047,6 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
-#[allow(dead_code)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "moved verbatim in #559; cleanup later"
-)]
-fn dump_table_rows_eager(
-    sql: &crate::sql::SqlExec,
-    database: &str,
-    inventory_plan: MssqlExportInventoryPlan,
-    selected_file_names: &BTreeSet<String>,
-    output_dir: &Path,
-    write_binary_rows: bool,
-    inflate: bool,
-    extract_module_text: bool,
-    extract_metadata_xml: bool,
-) -> Result<DumpedTable> {
-    let table = inventory_plan.role().sql_name();
-    let (inventory_scope, source_asset_scope) = inventory_scopes(inventory_plan);
-    let rows = fetch_rows(sql, database, table, selected_file_names)?;
-    dump_table_rows_with_options_mode(
-        output_dir,
-        table,
-        rows,
-        write_binary_rows,
-        inflate,
-        extract_module_text,
-        extract_metadata_xml,
-        InfobaseConfigSourceVersion::V2_20,
-        inventory_scope,
-        source_asset_scope,
-        false,
-        false,
-        inventory_plan.config_dump_info_eligible(),
-        None,
-        None,
-    )
-}
-
 #[derive(Default)]
 struct DumpedTable {
     rows: Vec<MssqlDumpRowManifest>,
@@ -4917,10 +4871,43 @@ fn dump_table_rows_with_options_mode(
     } else {
         output
     };
+    let model_export = if extract_metadata_xml
+        && extension::active().is_none()
+        && foreign.is_none()
+        && model_export::requested(true, false)
+    {
+        let plan = model_export::ModelPlan::new(&rows, metadata_texts, source_version);
+        if plan.has_root() {
+            let predefined_names = plan.predefined_body_file_names();
+            let predefined_rows: Vec<ConfigRow> = rows
+                .iter()
+                .filter(|row| predefined_names.contains(&row.file_name))
+                .cloned()
+                .collect();
+            let legacy = model_export::LegacyNames {
+                object_refs: &object_refs,
+                type_index: &type_index,
+                form_refs: &form_refs,
+                template_refs: &template_refs,
+            };
+            let complete = plan.names_from_rows_alone(metadata_texts);
+            Some(model_export::ModelExport::build(
+                plan,
+                &rows,
+                metadata_texts,
+                &predefined_rows,
+                (!complete).then_some(&legacy),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let context = DumpRowContext {
         output: &output,
-        fail_on_model_fallback: false,
-        model_export: None,
+        fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
+        model_export: model_export.as_ref(),
         eds_export: eds_export.as_ref(),
         type_set_leaves: &type_set_leaves,
         output_dir,
