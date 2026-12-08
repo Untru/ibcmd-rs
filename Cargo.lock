@@ -828,6 +828,7 @@ dependencies = [
  "ibcmd-form-native",
  "ibcmd-form-schema",
  "ibcmd-form-writer",
+ "ibcmd-format-schema",
  "ibcmd-metadata-blob",
  "ibcmd-metadata-model",
  "ibcmd-module-blob",
