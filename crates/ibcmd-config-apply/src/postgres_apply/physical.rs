@@ -84,7 +84,7 @@ pub(super) fn command(connection: &mut PgConnection, sql: &str, expected: &str) 
     Ok(())
 }
 
-fn write_command(
+pub(super) fn write_command(
     connection: &mut PgConnection,
     sql: &str,
     parameters: &[SqlParam<'_>],
@@ -474,6 +474,18 @@ pub(super) struct TableState {
     definition: Definition,
     rows: u64,
     digest: [u8; 32],
+}
+
+impl TableState {
+    pub(super) fn require_same_layout(&self, other: &Self) -> Result<()> {
+        ensure!(
+            self.name == other.name
+                && self.definition == other.definition
+                && self.rows == other.rows,
+            "PostgreSQL Enum permutation changed physical layout or membership"
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {

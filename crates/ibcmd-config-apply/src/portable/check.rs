@@ -12,13 +12,14 @@ use ibcmd_apply_check::apply_check::{
     Inputs, RowProvider,
     roles::{RowName, parse_row_name},
 };
-use ibcmd_compiler::compiler::bodies::rights::decode_compatible_role_rights;
+use ibcmd_compiler::compiler::bodies::rights::{RoleRightsModel, decode_compatible_role_rights};
 use ibcmd_compiler_families::compiler::families::assets::{
     SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, validate_help_plaintext,
 };
 use ibcmd_metadata_model::metadata_model::root::{
     export::configuration_service_facts, validate_service_version_plain,
 };
+use ibcmd_module_blob::{DeletedEntryKind, parse_deleted_plain};
 use ibcmd_restructure::{
     configuration_service::{
         ConfigurationVersions, inflate_complete_row, parse_native_database_versions_plain,
@@ -434,31 +435,33 @@ impl RowProvider for Provider<'_, '_> {
                 owner_kind == ROLE_KIND
                     && SourceAssetRegistry
                         .route_by_suffix(owner_kind, suffix)
-                        .is_some_and(|route| route.role() == SourceAssetRole::Rights)
-                    && self.old.same_attributes(self.staged, name),
-                "retained Role Rights differ in ownership or storage attributes"
+                        .is_some_and(|route| route.role() == SourceAssetRole::Rights),
+                "retained Role Rights differ in ownership"
             );
-            let before = self
-                .old
-                .stored(name)
-                .context("active Role Rights vanished")?;
             let after = self
                 .staged
                 .stored(name)
                 .context("staged Role Rights vanished")?;
-            let before = *decode_compatible_role_rights(&before, false)
-                .context("invalid active Role Rights")?
-                .summary();
             let after = *decode_compatible_role_rights(&after, false)
                 .context("invalid staged Role Rights")?
                 .summary();
-            ensure!(
-                before.set_for_new_objects == after.set_for_new_objects
-                    && before.set_for_attributes_by_default == after.set_for_attributes_by_default
-                    && before.independent_rights_of_child_objects
-                        == after.independent_rights_of_child_objects,
-                "retained Role Rights default policy changed"
-            );
+            if let Some(before) = self.old.stored(name) {
+                ensure!(
+                    self.old.same_attributes(self.staged, name),
+                    "retained Role Rights differ in storage attributes"
+                );
+                let before = *decode_compatible_role_rights(&before, false)
+                    .context("invalid active Role Rights")?
+                    .summary();
+                ensure!(
+                    before.set_for_new_objects == after.set_for_new_objects
+                        && before.set_for_attributes_by_default
+                            == after.set_for_attributes_by_default
+                        && before.independent_rights_of_child_objects
+                            == after.independent_rights_of_child_objects,
+                    "retained Role Rights default policy changed"
+                );
+            }
             self.changed.borrow_mut().insert(name.to_owned());
             return Ok(());
         }
@@ -493,7 +496,12 @@ impl RowProvider for Provider<'_, '_> {
     }
 }
 
-fn checked_inputs(old: &Rows<'_>, staged: &Rows<'_>, profile: BootstrapProfile) -> Result<Inputs> {
+fn checked_inputs(
+    old: &Rows<'_>,
+    staged: &Rows<'_>,
+    profile: BootstrapProfile,
+    file_role_rights: Option<&str>,
+) -> Result<Inputs> {
     let old_versions = old.versions()?;
     let new_versions = staged.versions()?;
     inventory(old, None, &old_versions, Some(profile))?;
@@ -510,7 +518,7 @@ fn checked_inputs(old: &Rows<'_>, staged: &Rows<'_>, profile: BootstrapProfile) 
         versions
             .entries
             .keys()
-            .filter(|name| !is_service(name))
+            .filter(|name| !is_service(name) && file_role_rights != Some(name.as_str()))
             .cloned()
             .collect::<BTreeSet<_>>()
     };
@@ -555,29 +563,27 @@ pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<b
     Ok(false)
 }
 
-/// Select the locked File census only for a changed, retained body of a Role
-/// declared by the active root. The copy provider checks the complete typed
-/// ownership graph again before planning a write.
+/// Select the locked File census for the exact Rights body of one declared Role.
 pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Option<String>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
     let rights = SourceAssetRegistry
         .route(ROLE_KIND, SourceAssetRole::Rights)
         .context("missing Role Rights storage route")?;
-    let candidates = staged
+    let deleted = role_deletions(staged.plain(service::DELETED)?.as_deref())?;
+    let candidates: BTreeSet<_> = staged
         .names()
-        .filter_map(|name| match parse_row_name(name) {
-            RowName::Body { owner, suffix }
-                if rights.suffix().strip_prefix('.') == Some(suffix)
-                    && old.contains(name)
-                    && !old.same_bytes(&staged, name) =>
-            {
-                Some((name, owner))
-            }
-            _ => None,
-        });
-    let mut candidates = candidates.peekable();
-    if candidates.peek().is_none() {
+        .chain(deleted.iter().map(|(name, _)| name))
+        .map(|name| name.to_ascii_lowercase())
+        .filter(|name| {
+            matches!(
+                parse_row_name(name),
+                RowName::Body { suffix, .. }
+                    if rights.suffix().strip_prefix('.') == Some(suffix)
+            ) && !old.same_bytes(&staged, name)
+        })
+        .collect();
+    if candidates.is_empty() {
         return Ok(None);
     }
     let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
@@ -590,8 +596,10 @@ pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Opt
         return Ok(None);
     };
     let roles: BTreeSet<_> = roles.iter().map(|role| role.to_ascii_lowercase()).collect();
-    let mut selected = candidates.filter(|(_, owner)| roles.contains(*owner));
-    let body = selected.next().map(|(name, _)| name.clone());
+    let mut selected = candidates.into_iter().filter(
+        |name| matches!(parse_row_name(name), RowName::Body { owner, .. } if roles.contains(owner)),
+    );
+    let body = selected.next();
     ensure!(
         selected.next().is_none(),
         "existing File Role publication requires one retained Rights body edit"
@@ -599,9 +607,111 @@ pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Opt
     Ok(body)
 }
 
+fn role_deletions(plain: Option<&[u8]>) -> Result<Vec<(String, i64)>> {
+    Ok(plain
+        .map(parse_deleted_plain)
+        .transpose()
+        .context("invalid File deletion marker")?
+        .unwrap_or_default())
+}
+
+/// Bind the optional asset membership, including the exact physical deletion marker.
+fn validate_file_role_rights(
+    old: &Rows<'_>,
+    staged: &Rows<'_>,
+    inputs: &mut Inputs,
+    body: &str,
+) -> Result<bool> {
+    let root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
+    ensure!(
+        root.is_unsigned(),
+        "retained Role Rights require an unsigned File stage"
+    );
+    let RowName::Body { owner, .. } = parse_row_name(body) else {
+        anyhow::bail!("invalid retained Role Rights identity");
+    };
+    let owner_version = inputs
+        .old_versions
+        .get(owner)
+        .context("retained Role descriptor has no active version")?;
+    ensure!(
+        !uuid::Uuid::parse_str(owner_version)?.is_nil(),
+        "retained Role descriptor has a nil active version"
+    );
+    let before = inputs.old_versions.get(body);
+    let after = inputs.new_versions.get(body);
+    ensure!(
+        old.contains(body) == before.is_some()
+            && staged.contains(body) == after.is_some()
+            && (before.is_some() || after.is_some()),
+        "retained Role Rights body and version membership differ"
+    );
+    for version in before.into_iter().chain(after) {
+        ensure!(
+            !uuid::Uuid::parse_str(version)?.is_nil(),
+            "retained Role Rights have a nil version"
+        );
+    }
+    ensure!(
+        old.same_attributes(staged, service::VERSIONS)
+            && inputs
+                .old_versions
+                .keys()
+                .filter(|name| name.as_str() != body)
+                .eq(inputs
+                    .new_versions
+                    .keys()
+                    .filter(|name| name.as_str() != body))
+            && inputs.old_versions.iter().all(|(name, before)| {
+                name == body || is_service(name) || inputs.new_versions.get(name) == Some(before)
+            }),
+        "retained Role Rights stage changes unrelated versions or version storage attributes"
+    );
+
+    let removed = after.is_none();
+    let deleted = role_deletions(inputs.staged_deleted.as_deref())?;
+    if removed {
+        let exact_deletion = matches!(deleted.as_slice(), [(name, flag)]
+            if name.eq_ignore_ascii_case(body)
+                && DeletedEntryKind::from_wire(*flag) == Some(DeletedEntryKind::PhysicalRow));
+        ensure!(
+            exact_deletion,
+            "retained Role Rights removal requires one matching physical deletion"
+        );
+        // Only this proved marker is consumed before the ordinary copy checker.
+        inputs.staged_names.remove(service::DELETED);
+        inputs.staged_deleted = None;
+    } else {
+        ensure!(
+            deleted.is_empty(),
+            "retained Role Rights stage contains an unrelated deletion"
+        );
+    }
+    if before.is_none() || removed {
+        let rows = if removed { old } else { staged };
+        let bytes = rows
+            .stored(body)
+            .context("optional Role Rights body vanished")?;
+        let rights = *decode_compatible_role_rights(&bytes, false)
+            .context("invalid optional Role Rights")?
+            .summary();
+        let defaults = RoleRightsModel::default();
+        ensure!(
+            rights.set_for_new_objects == defaults.set_for_new_objects
+                && rights.set_for_attributes_by_default == defaults.set_for_attributes_by_default
+                && rights.independent_rights_of_child_objects
+                    == defaults.independent_rights_of_child_objects
+                && rows.rows[body].iter().all(|row| row.attributes == 0),
+            "optional Role Rights have unmeasured defaults or storage attributes"
+        );
+    }
+    Ok(removed)
+}
+
 pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
+    allow_addition: bool,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
     use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
@@ -637,10 +747,11 @@ pub(super) fn enum_order(
     if owners.is_empty() {
         return Ok(None);
     }
+    let backend = if allow_addition { "File" } else { "PostgreSQL" };
     let [owner] = owners.as_slice() else {
-        anyhow::bail!("File Enum order requires a single retained Enum");
+        anyhow::bail!("{backend} Enum order requires a single retained Enum");
     };
-    let inputs = checked_inputs(&old, &staged, profile)?;
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
     ensure!(
         old.same_attributes(&staged, owner),
         "staged Enum descriptor attributes differ"
@@ -658,7 +769,10 @@ pub(super) fn enum_order(
             && (old.same_bytes(&staged, name)
                 || name == root_id
                     && staged.plain(name)?.as_deref() == Some(root_bytes.as_slice()));
-        ensure!(unchanged, "File Enum order changes unrelated row {name}");
+        ensure!(
+            unchanged,
+            "{backend} Enum order changes unrelated row {name}"
+        );
     }
     let before = inputs
         .old_versions
@@ -679,7 +793,7 @@ pub(super) fn enum_order(
             let unchanged = inputs.new_versions.get(name) == Some(version);
             ensure!(
                 unchanged,
-                "File Enum order changes unrelated version {name}"
+                "{backend} Enum order changes unrelated version {name}"
             );
         }
     }
@@ -695,7 +809,7 @@ pub(super) fn enum_order(
                     && reason.kind == ENUM_KIND
                     && reason.file_name.eq_ignore_ascii_case(owner)
             }),
-        "File Enum transition requires the bound owner and no unrelated changes: {:?}",
+        "{backend} Enum transition requires the bound owner and no unrelated changes: {:?}",
         verdict.reasons
     );
     let mut adding_value = false;
@@ -703,13 +817,21 @@ pub(super) fn enum_order(
     for reason in &verdict.reasons {
         match (reason.rule, &reason.op) {
             (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added)) if !adding_value => {
+                ensure!(
+                    allow_addition,
+                    "PostgreSQL Enum order requires retained membership"
+                );
                 adding_value = true;
             }
             (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
                 reordered = true;
             }
-            _ => anyhow::bail!(
+            _ if allow_addition => anyhow::bail!(
                 "File Enum transition requires one addition or a retained reorder: {:?}",
+                verdict.reasons
+            ),
+            _ => anyhow::bail!(
+                "PostgreSQL Enum order requires a retained permutation: {:?}",
                 verdict.reasons
             ),
         }
@@ -749,7 +871,12 @@ pub(super) fn check_change(
 ) -> Result<Vec<ServiceRow>> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
-    let inputs = checked_inputs(&old, &staged, profile)?;
+    let mut inputs = checked_inputs(&old, &staged, profile, file_role_rights)?;
+    let removed_rights = if let Some(body) = file_role_rights {
+        validate_file_role_rights(&old, &staged, &mut inputs, body)?
+    } else {
+        false
+    };
     ensure!(
         inputs
             .staged_descriptors
@@ -780,50 +907,31 @@ pub(super) fn check_change(
         }
     }
     ensure!(
-        !changed.is_empty(),
+        !changed.is_empty() || removed_rights,
         "existing module publication has no changed ordinary module body or admitted scalar template"
     );
     if let Some(body) = file_role_rights {
-        let root = parse_root_plain(inputs.old_root.as_deref().context("missing active root")?)?;
         ensure!(
-            root.is_unsigned() && changed.iter().map(String::as_str).eq([body]),
-            "retained Role Rights require one isolated unsigned File body edit"
-        );
-        let RowName::Body { owner, .. } = parse_row_name(body) else {
-            anyhow::bail!("invalid retained Role Rights identity");
-        };
-        for name in [owner, body] {
-            let before = inputs
-                .old_versions
-                .get(name)
-                .context("retained Role descriptor or Rights body has no active version")?;
-            ensure!(
-                !uuid::Uuid::parse_str(before)?.is_nil(),
-                "retained Role descriptor or Rights body has a nil active version"
-            );
-        }
-        ensure!(
-            old.same_attributes(&staged, service::VERSIONS)
-                && inputs.old_versions.keys().eq(inputs.new_versions.keys())
-                && inputs.old_versions.iter().all(|(name, before)| {
-                    name == body
-                        || is_service(name)
-                        || inputs.new_versions.get(name) == Some(before)
-                }),
-            "retained Role Rights stage changes unrelated versions or version storage attributes"
+            if removed_rights {
+                changed.is_empty()
+            } else {
+                changed.iter().map(String::as_str).eq([body])
+            },
+            "retained Role Rights require one isolated File body edit"
         );
     }
     for name in changed.iter() {
-        let before = inputs
-            .old_versions
-            .get(name)
-            .context("changed body has no active version entry")?;
+        let before = inputs.old_versions.get(name);
+        ensure!(
+            before.is_some() || file_role_rights == Some(name.as_str()),
+            "changed body has no active version entry"
+        );
         let after = inputs
             .new_versions
             .get(name)
             .context("changed body has no staged version entry")?;
         ensure!(
-            before != after && !uuid::Uuid::parse_str(after)?.is_nil(),
+            before != Some(after) && !uuid::Uuid::parse_str(after)?.is_nil(),
             "changed body {name} has no new version identity"
         );
     }
@@ -855,7 +963,7 @@ pub(super) fn catalog_addition(
 ) -> Result<(ibcmd_apply_check::apply_check::Verdict, String)> {
     let old = Rows::new(&source.active)?;
     let staged = Rows::new(&source.staged)?;
-    let inputs = checked_inputs(&old, &staged, profile)?;
+    let inputs = checked_inputs(&old, &staged, profile, None)?;
     let changed = inputs
         .staged_descriptors
         .iter()
