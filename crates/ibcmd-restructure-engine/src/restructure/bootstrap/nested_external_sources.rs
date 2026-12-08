@@ -1071,6 +1071,44 @@ fn record_set(d: &Descriptor) -> Result<String> {
         &record,
     ))
 }
+fn table_xdto(d: &Descriptor, g: &Graph) -> Result<String> {
+    let mut content = String::new();
+    let fields = d
+        .members
+        .iter()
+        .map(|m| property(m, g, false))
+        .collect::<Result<Vec<_>>>()?;
+    if d.object_data {
+        let key = d
+            .members
+            .iter()
+            .find(|m| d.keys.contains(&m.header.name))
+            .context("EDS object key")?;
+        let mut value = key.clone();
+        value.header.name = "value".into();
+        content.push_str(&block(
+            &xdto_name(d, "Ref")?,
+            vec![property(&value, g, false)?],
+        ));
+        content.push_str(&block(&xdto_name(d, "Object")?, fields));
+    } else {
+        let keys = d
+            .keys
+            .iter()
+            .map(|k| {
+                d.members
+                    .iter()
+                    .find(|m| m.header.name == *k)
+                    .context("EDS key field")
+                    .and_then(|m| property(m, g, false))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        content.push_str(&block(&xdto_name(d, "RecordKey")?, keys));
+        content.push_str(&block(&xdto_name(d, "Record")?, fields));
+        content.push_str(&record_set(d)?);
+    }
+    Ok(content)
+}
 pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()> {
     if graphs.is_empty() {
         return Ok(());
@@ -1083,41 +1121,7 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             .iter()
             .filter(|n| n.descriptor.kind == eds::TABLE_KIND)
         {
-            let d = &n.descriptor;
-            let fields = d
-                .members
-                .iter()
-                .map(|m| property(m, g, false))
-                .collect::<Result<Vec<_>>>()?;
-            if d.object_data {
-                let key = d
-                    .members
-                    .iter()
-                    .find(|m| d.keys.contains(&m.header.name))
-                    .context("EDS object key")?;
-                let mut value = key.clone();
-                value.header.name = "value".into();
-                content.push_str(&block(
-                    &xdto_name(d, "Ref")?,
-                    vec![property(&value, g, false)?],
-                ));
-                content.push_str(&block(&xdto_name(d, "Object")?, fields));
-            } else {
-                let keys = d
-                    .keys
-                    .iter()
-                    .map(|k| {
-                        d.members
-                            .iter()
-                            .find(|m| m.header.name == *k)
-                            .context("EDS key field")
-                            .and_then(|m| property(m, g, false))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                content.push_str(&block(&xdto_name(d, "RecordKey")?, keys));
-                content.push_str(&block(&xdto_name(d, "Record")?, fields));
-                content.push_str(&record_set(d)?);
-            }
+            content.push_str(&table_xdto(&n.descriptor, g)?);
         }
     }
     for g in graphs {
