@@ -35,10 +35,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
-use super::override_stage::Plan;
+use super::override_stage::{Plan, RetainedTemplateBodyRemoval};
 use super::stage_guard::{Difference, FileDifference, TargetComparison, compare_tree_with_target};
 use super::{PreparedCommonModuleObjectStage, PreparedMetadataObjectStage};
 use crate::cli::MssqlStageSourceObjectsArgs;
@@ -193,6 +193,122 @@ fn removed_object_modules(
     Ok(rows)
 }
 
+/// The complete tree differs only by one body. Its owner and template XML
+/// must have been reproduced by the stored-state exporter.
+fn removed_catalog_template_body(
+    root: &Path,
+    manifest: &SourceManifest,
+    differences: &[FileDifference],
+    original: Option<&super::MetadataSourceContext>,
+) -> Result<Option<RetainedTemplateBodyRemoval>> {
+    use crate::metadata_model::xml::MetadataXml;
+
+    let [missing] = differences else {
+        return Ok(None);
+    };
+    if missing.difference != Difference::OnlyInState {
+        return Ok(None);
+    }
+    let relative = lower(&missing.path);
+    let components = relative.split('/').collect::<Vec<_>>();
+    let [
+        "catalogs",
+        owner,
+        "templates",
+        template,
+        "ext",
+        "template.txt",
+    ] = components.as_slice()
+    else {
+        return Ok(None);
+    };
+    if [*owner, *template]
+        .iter()
+        .any(|part| part.is_empty() || [".", ".."].contains(part))
+    {
+        return Ok(None);
+    }
+    let ext = format!("catalogs/{owner}/templates/{template}/ext/");
+    if manifest
+        .files
+        .iter()
+        .any(|file| lower(&file.path).starts_with(&ext))
+    {
+        return Ok(None);
+    }
+    let descriptor = |relative: &str| -> Result<MetadataXml> {
+        let mut matches = manifest
+            .files
+            .iter()
+            .filter(|file| lower(&file.path) == relative);
+        let file = matches
+            .next()
+            .context("missing retained Template or Catalog descriptor")?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous retained Template or Catalog descriptor"
+        );
+        let bytes = super::read_stage_source(original, &root.join(&file.path))?;
+        ensure!(
+            hex_sha256(&bytes).eq_ignore_ascii_case(&file.sha256),
+            "retained template source changed during import"
+        );
+        MetadataXml::parse(&bytes)
+    };
+    let owner_xml = descriptor(&format!("catalogs/{owner}.xml"))?;
+    let template_xml = descriptor(&format!("catalogs/{owner}/templates/{template}.xml"))?;
+    let catalog = owner_xml.object()?;
+    let member = template_xml.object()?;
+    let Some(catalog_props) = catalog.child("Properties") else {
+        return Ok(None);
+    };
+    let Some(template_props) = member.child("Properties") else {
+        return Ok(None);
+    };
+    let Some(catalog_name) = catalog_props.child("Name") else {
+        return Ok(None);
+    };
+    let Some(template_name) = template_props.child("Name") else {
+        return Ok(None);
+    };
+    let mut kinds = template_props.children_named("TemplateType");
+    if catalog.name != "Catalog"
+        || member.name != "Template"
+        || lower(catalog_name.text.trim()) != *owner
+        || lower(template_name.text.trim()) != *template
+        || !kinds
+            .next()
+            .is_some_and(|kind| kind.text.trim() == "TextDocument")
+        || kinds.next().is_some()
+        || owner_xml.root.children.len() != 1
+        || template_xml.root.children.len() != 1
+        || catalog
+            .child("ChildObjects")
+            .into_iter()
+            .flat_map(|children| children.children_named("Template"))
+            .filter(|entry| entry.text.trim().to_lowercase() == *template)
+            .count()
+            != 1
+    {
+        return Ok(None);
+    }
+    let id = |node: &crate::metadata_model::xml::Element| -> Result<uuid::Uuid> {
+        let id = uuid::Uuid::parse_str(
+            node.attr("uuid")
+                .context("retained descriptor lacks UUID")?,
+        )?;
+        ensure!(!id.is_nil(), "retained template identity is nil");
+        Ok(id)
+    };
+    let owner = id(catalog)?;
+    let descriptor = id(member)?;
+    ensure!(
+        owner != descriptor,
+        "template descriptor aliases its Catalog owner"
+    );
+    Ok(Some(RetainedTemplateBodyRemoval { owner, descriptor }))
+}
+
 /// Compares the tree with the target's export and decides what the stage leaves out.
 ///
 /// `xmls` are the metadata files the stage would prepare (the patch loop's, after the
@@ -211,6 +327,12 @@ pub(super) fn plan(
     if args.path_prefix.is_empty() {
         overrides.removed_modules =
             removed_object_modules(&args.source_root, xmls, &comparison.differences, original)?;
+        overrides.removed_template_body = removed_catalog_template_body(
+            &args.source_root,
+            manifest,
+            &comparison.differences,
+            original,
+        )?;
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
@@ -724,6 +846,69 @@ mod tests {
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
         );
+    }
+
+    #[test]
+    fn retained_catalog_text_template_can_only_omit_its_own_body() {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-template-omission-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("Catalogs/Owner/Templates/Print/Ext")).unwrap();
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let owner_id = uuid::Uuid::from_u128(1);
+        let template_id = uuid::Uuid::from_u128(2);
+        let owner_xml = |children: &str| {
+            format!(
+                "<MetaDataObject><Catalog uuid=\"{owner_id}\"><Properties><Name>Owner</Name></Properties><ChildObjects>{children}</ChildObjects></Catalog></MetaDataObject>"
+            )
+        };
+        let template_xml = |kind: &str| {
+            format!(
+                "<MetaDataObject><Template uuid=\"{template_id}\"><Properties><Name>Print</Name><TemplateType>{kind}</TemplateType></Properties></Template></MetaDataObject>"
+            )
+        };
+        let owner = root.join("Catalogs/Owner.xml");
+        let template = root.join("Catalogs/Owner/Templates/Print.xml");
+        fs::write(&owner, owner_xml("<Template>Print</Template>")).unwrap();
+        fs::write(&template, template_xml("TextDocument")).unwrap();
+        let difference = [FileDifference {
+            path: "Catalogs/Owner/Templates/Print/Ext/Template.txt".to_owned(),
+            difference: Difference::OnlyInState,
+        }];
+        let detect = || {
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            removed_catalog_template_body(&root, &manifest, &difference, None).unwrap()
+        };
+        assert_eq!(
+            detect(),
+            Some(RetainedTemplateBodyRemoval {
+                owner: owner_id,
+                descriptor: template_id
+            })
+        );
+        let old_manifest = crate::source::scan_sources(&root).unwrap();
+        fs::write(&template, template_xml("BinaryData")).unwrap();
+        let changed = removed_catalog_template_body(&root, &old_manifest, &difference, None);
+        assert!(
+            changed
+                .unwrap_err()
+                .to_string()
+                .contains("retained template source changed during import")
+        );
+        assert!(detect().is_none());
+        fs::write(&template, template_xml("TextDocument")).unwrap();
+        fs::write(
+            &owner,
+            owner_xml("<Template>Print</Template><Template>Print</Template>"),
+        )
+        .unwrap();
+        assert!(detect().is_none());
+        fs::write(&owner, owner_xml("<Template>Print</Template>")).unwrap();
+        fs::write(
+            root.join("Catalogs/Owner/Templates/Print/Ext/Template.bin"),
+            b"alternate asset",
+        )
+        .unwrap();
+        assert!(detect().is_none());
     }
 
     #[test]

@@ -14,8 +14,8 @@ use crate::{
     borrowed_predefined::Predefined,
 };
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_format_schema::ProfileId;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
-use morph1c_core::version::FormatVersion;
 use std::{collections::BTreeSet, fs, path::Path};
 
 const MDCLASS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
@@ -179,7 +179,7 @@ impl Compound {
         directory: &str,
         paths: &BTreeSet<&str>,
         source: &Path,
-        version: FormatVersion,
+        profile: ProfileId,
     ) -> Result<Option<Self>, EdtError> {
         let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
         let root = document.root();
@@ -300,6 +300,7 @@ impl Compound {
                 "unsupported property {prop} on adopted {kind}"
             )));
         }
+        let version = crate::ir_pipeline::format_version_from_profile(profile);
         let (staged, forms) =
             Forms::prepare(root, &format!("{directory}/{name}"), source, paths, version)?;
         let (staged, children) = Children::prepare(&staged, kind)?;
@@ -354,7 +355,7 @@ impl Compound {
         &self,
         root: &Path,
         directory: &str,
-        version: FormatVersion,
+        profile: ProfileId,
         base_source: Option<&Path>,
         translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
@@ -422,6 +423,7 @@ impl Compound {
             )?;
         }
         self.predefined.write_designer(&owner)?;
+        let version = crate::ir_pipeline::format_version_from_profile(profile);
         let base_forms =
             base_source.map(|base| base.join(directory).join(&self.name).join("Forms"));
         self.forms

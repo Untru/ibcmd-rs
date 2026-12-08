@@ -241,7 +241,8 @@ impl BorrowedDescriptors {
                     && file.strip_suffix(".mdo") == Some(name)
                 {
                     let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-                    match Compound::read(family, name, &bytes, directory, &paths, root, version) {
+                    let profile = crate::ir_pipeline::profile_from_format_version(version)?;
+                    match Compound::read(family, name, &bytes, directory, &paths, root, profile) {
                         Ok(Some(mut compound)) => {
                             result
                                 .staged_inputs
@@ -447,8 +448,9 @@ impl BorrowedDescriptors {
         base_source: Option<&Path>,
         translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
+        let profile = crate::ir_pipeline::profile_from_format_version(version)?;
         for (directory, entry) in self.compounds.values() {
-            entry.write_designer(root, directory, version, base_source, translation_proof)?;
+            entry.write_designer(root, directory, profile, base_source, translation_proof)?;
         }
         for (source, entry) in &self.descriptors {
             let owner = Path::new(source)
