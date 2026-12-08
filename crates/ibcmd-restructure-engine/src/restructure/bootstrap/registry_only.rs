@@ -53,6 +53,7 @@ pub(super) fn admitted(kind: &str) -> bool {
                 | SUBSYSTEM_KIND
         )
         || kind == information_registers::KIND
+        || kind == super::scheduled_jobs::KIND
         || kind == accumulation_registers::KIND
         || kind == ibcmd_restructure::schema::external_data_source_layout::KIND
         || kind == ibcmd_restructure::schema::common_attribute_layout::KIND
@@ -84,6 +85,7 @@ pub(super) struct VerifiedDescriptor {
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    pub scheduled_job: Option<super::scheduled_jobs::Job>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -539,6 +541,9 @@ pub(super) fn verify(
         let subsystem = (candidate.kind == SUBSYSTEM_KIND)
             .then(|| subsystems::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
+        let scheduled_job = (candidate.kind == super::scheduled_jobs::KIND)
+            .then(|| super::scheduled_jobs::decode(&candidate.xml, &candidate.header))
+            .transpose()?;
         let header = candidate.header;
         ensure!(
             headers
@@ -556,6 +561,7 @@ pub(super) fn verify(
                         command_group,
                         common_command,
                         subsystem,
+                        scheduled_job,
                     }
                 )
                 .is_none(),

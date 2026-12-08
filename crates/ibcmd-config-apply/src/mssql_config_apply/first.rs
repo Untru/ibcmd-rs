@@ -310,13 +310,21 @@ fn identifier(name: &str) -> Result<()> {
 
 fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Result<()> {
     match value {
-        InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
-            write!(sql, "0x{}", hex_upper(bytes))?
-        }
+        InitialValue::Reference(bytes)
+        | InitialValue::Binary16(bytes)
+        | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
         InitialValue::ZeroDecimal => sql.push('0'),
         InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),
         InitialValue::EmptyString | InitialValue::EmptyFixedString => sql.push_str("N''"),
+        InitialValue::Text(value) => {
+            let encoded = value
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            write!(sql, "CONVERT(nvarchar(max),0x{})", hex_upper(&encoded))?;
+        }
+        InitialValue::Blob(value) => write!(sql, "0x{}", hex_upper(value))?,
         InitialValue::ZeroReferenceType => sql.push_str("0x00000000"),
         InitialValue::UndefinedValueStorage => write!(
             sql,
@@ -391,6 +399,26 @@ fn initial_predicate(
     let name = &column.name;
     match value {
         InitialValue::EmptyString => write!(sql, "DATALENGTH({name})=0")?,
+        InitialValue::Text(value) => {
+            let encoded = value
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            write!(
+                sql,
+                "DATALENGTH({name})={} AND CONVERT(varbinary(max),{name})=0x{}",
+                encoded.len(),
+                hex_upper(&encoded)
+            )?;
+        }
+        InitialValue::Blob(value) => {
+            write!(
+                sql,
+                "DATALENGTH({name})={} AND CONVERT(varbinary(max),{name})=0x{}",
+                value.len(),
+                hex_upper(value)
+            )?;
+        }
         InitialValue::EmptyFixedString => {
             let SqlType::NChar(width) = column.sql_type else {
                 anyhow::bail!("fixed seed column differs")
