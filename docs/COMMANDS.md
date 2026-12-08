@@ -1102,7 +1102,6 @@ rows-dir = "rows/demo"          # необязательно: строки Confi
 | `IBCMD_RS_SQL_CONNECTIONS` | Число соединений с SQL Server (по умолчанию 4, не больше 64). |
 | `IBCMD_RS_WORKERS` | Число потоков выгрузки (по умолчанию — число ядер, но не больше 16; явно — до 64). |
 | `IBCMD_RS_VERBOSE=1` | Выгрузка в синтаксисе `ibcmd` печатает в stderr и свои служебные сводки (по умолчанию — только строки штатного `ibcmd`). |
-| `IBCMD_RS_LEGACY_EXPORT=1` | Выгружать описания объектов прежними конвертерами (как до 0.2). |
 | `IBCMD_RS_STAGE_TIMING=1` | Загрузка печатает время своих шагов, в том числе запросов к SQL Server. |
 
 ### Предел собственной реструктуризации (S1-J, #406)
@@ -1185,7 +1184,6 @@ ibcmd-rs mssql-dump-config --database MyBase --extract-metadata-xml ^
 | `--rows-dir <каталог>` | Читать строки Config из файлов `<FileName>__part<N>.bin` без сервера. |
 | `--file-infobase <каталог>` | Читать строки Config (и законченную подготовку в ConfigSave) из файловой базы `1Cv8.1CD` без сервера и платформы. |
 | `--base <файл>`, `--sync` | Собственная [инкрементальная выгрузка](#инкрементальная-выгрузка-custom-api---base---sync), не штатный контракт. Нужны `--extract-metadata-xml --extract-module-text --no-binary-rows`; не сочетаются с `--overwrite`, `--file-name`, `--include-config-save` и строгими проверками `--require-complete-*`. Работают и с `--rows-dir`. В отчёте — раздел `incremental`. |
-| `--legacy-export` | Прежние конвертеры описаний объектов. |
 | `--sqlcmd <путь>`, `--bcp-executable <путь>` | Работать через `sqlcmd` и `bcp`, как версия 0.2. |
 | `--runtime-journal <файл>` | Журнал запросов к SQL Server в JSON (хэши запросов, без текста). |
 | `--inflate`, `--require-complete-root-metadata`, `--require-complete-source-assets`, `--collect-all-source-asset-diagnostics` | Исследовательские: распаковка строк и строгие проверки выгрузки. |
