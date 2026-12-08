@@ -192,6 +192,228 @@ pub const FORM_ITEM_REVISIONS: &[FormItemRevisionSpec] = &[
     },
 ];
 
+/// Bidirectional table of managed-form group discriminator codes (`wrapper 22`).
+pub const FORM_GROUP_TYPE_CODES: &[(&str, &str)] = &[
+    ("0", "CommandBar"),
+    ("1", "Popup"),
+    ("2", "ColumnGroup"),
+    ("3", "Pages"),
+    ("4", "Page"),
+    ("5", "UsualGroup"),
+    ("6", "ButtonGroup"),
+    ("8", "ContextMenu"),
+    ("9", "AutoCommandBar"),
+];
+
+/// Typed classification of managed-form item record wrapper revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormWrapperKind {
+    Group,
+    Decoration,
+    Button,
+    FieldV35,
+    FieldV37,
+    FieldV48,
+    ListAdditionV5,
+    ListAdditionV6,
+    Table,
+}
+
+impl FormWrapperKind {
+    /// Returns the fixed XML tag for single-kind wrappers (`Button`, `Table`).
+    pub const fn single_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Button => Some("Button"),
+            Self::Table => Some("Table"),
+            _ => None,
+        }
+    }
+}
+
+/// Classifies a raw managed-form item wrapper revision tag.
+pub fn form_wrapper_kind(wrapper: &str) -> Option<FormWrapperKind> {
+    match wrapper {
+        "22" => Some(FormWrapperKind::Group),
+        "12" => Some(FormWrapperKind::Decoration),
+        "31" | "34" => Some(FormWrapperKind::Button),
+        "35" => Some(FormWrapperKind::FieldV35),
+        "37" => Some(FormWrapperKind::FieldV37),
+        "48" => Some(FormWrapperKind::FieldV48),
+        "5" => Some(FormWrapperKind::ListAdditionV5),
+        "6" => Some(FormWrapperKind::ListAdditionV6),
+        "55" | "73" => Some(FormWrapperKind::Table),
+        _ => None,
+    }
+}
+
+/// Maps single-kind item wrapper revisions (`31`/`34` -> `Button`, `55`/`73` -> `Table`).
+pub fn form_single_kind_wrapper_tag(wrapper: &str) -> Option<&'static str> {
+    match wrapper {
+        "31" | "34" => Some("Button"),
+        "55" | "73" => Some("Table"),
+        _ => None,
+    }
+}
+
+/// Maps a group record discriminator (`wrapper 22`) to its XML tag.
+pub fn form_group_tag_from_code(code: &str) -> Option<&'static str> {
+    FORM_GROUP_TYPE_CODES
+        .iter()
+        .find_map(|(candidate, tag)| (*candidate == code).then_some(*tag))
+}
+
+/// Maps a group XML tag to its native discriminator code (`wrapper 22`).
+pub fn form_group_code_from_tag(tag: &str) -> Option<&'static str> {
+    FORM_GROUP_TYPE_CODES
+        .iter()
+        .find_map(|(code, candidate)| (*candidate == tag).then_some(*code))
+}
+
+/// Maps a list-addition discriminator (`wrapper 5` / `6`) to its XML tag.
+pub fn form_list_addition_tag_from_code(code: &str) -> Option<&'static str> {
+    match code {
+        "0" => Some("SearchStringAddition"),
+        "1" => Some("ViewStatusAddition"),
+        "2" => Some("SearchControlAddition"),
+        _ => None,
+    }
+}
+
+/// Maps a field record discriminator (`wrapper 35` / `37` / `48`) to its XML tag.
+pub fn form_field_tag_from_discriminator(wrapper: &str, code: &str) -> Option<&'static str> {
+    match code {
+        "1" => Some("LabelField"),
+        "2" => Some("InputField"),
+        "3" => Some("CheckBoxField"),
+        "4" => Some("PictureField"),
+        "5" => Some("RadioButtonField"),
+        "6" => (wrapper == "37").then_some("SpreadSheetDocumentField"),
+        "7" => Some("TextDocumentField"),
+        "8" => (wrapper == "37").then_some("CalendarField"),
+        "14" => (wrapper == "37").then_some("GraphicalSchemaField"),
+        "15" => (wrapper == "37").then_some("HTMLDocumentField"),
+        "16" => (wrapper == "37").then_some("GeographicalSchemaField"),
+        "17" => Some("FormattedDocumentField"),
+        "19" => (wrapper == "37").then_some("PlannerField"),
+        "20" => (wrapper == "37").then_some("PDFDocumentField"),
+        _ => None,
+    }
+}
+
+/// Maps a rev-48 field discriminator handled by the layout patcher (`LabelField`,
+/// `InputField`, `CheckBoxField`, `TextDocumentField`).
+pub fn form_v48_layout_field_tag_from_discriminator(code: &str) -> Option<&'static str> {
+    match code {
+        "1" => Some("LabelField"),
+        "2" => Some("InputField"),
+        "3" => Some("CheckBoxField"),
+        "7" => Some("TextDocumentField"),
+        _ => None,
+    }
+}
+
+/// Whether `tag` is a recognized managed-form child-item XML tag.
+pub fn is_form_child_item_xml_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "InputField"
+            | "LabelField"
+            | "CheckBoxField"
+            | "PictureField"
+            | "RadioButtonField"
+            | "UsualGroup"
+            | "CommandBar"
+            | "AutoCommandBar"
+            | "ColumnGroup"
+            | "Popup"
+            | "Pages"
+            | "Page"
+            | "ButtonGroup"
+            | "ContextMenu"
+            | "Button"
+            | "Table"
+            | "LabelDecoration"
+            | "PictureDecoration"
+            | "SearchStringAddition"
+            | "ViewStatusAddition"
+            | "SearchControlAddition"
+            | "ProgressBarField"
+            | "TrackBarField"
+            | "ChartField"
+            | "GanttChartField"
+            | "PDFDocumentField"
+            | "DendrogramField"
+            | "PlannerField"
+            | "GeographicalSchemaField"
+            | "GraphicalSchemaField"
+            | "PeriodField"
+            | "CalendarField"
+            | "FormattedDocumentField"
+            | "TextDocumentField"
+            | "HTMLDocumentField"
+            | "SpreadSheetDocumentField"
+    )
+}
+
+/// Whether `tag` is a form child item the layout patcher can synthesize fresh
+/// (both top-level and nested).
+pub fn is_form_layout_creatable_item_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "Button"
+            | "CommandBar"
+            | "AutoCommandBar"
+            | "UsualGroup"
+            | "ColumnGroup"
+            | "Popup"
+            | "Pages"
+            | "Page"
+            | "ButtonGroup"
+            | "ContextMenu"
+            | "Table"
+            | "InputField"
+            | "LabelField"
+            | "CheckBoxField"
+            | "TextDocumentField"
+            | "PictureDecoration"
+            | "SearchStringAddition"
+            | "ViewStatusAddition"
+            | "SearchControlAddition"
+    )
+}
+
+/// Whether `tag` is a direct service-child parent (`ContextMenu`, `ExtendedTooltip`)
+/// under the managed-form field/decoration/addition parent rules.
+pub fn is_form_field_direct_service_parent(tag: &str) -> bool {
+    matches!(
+        tag,
+        "PeriodField"
+            | "InputField"
+            | "LabelField"
+            | "LabelDecoration"
+            | "PictureField"
+            | "PictureDecoration"
+            | "CheckBoxField"
+            | "RadioButtonField"
+            | "TextDocumentField"
+            | "FormattedDocumentField"
+            | "CalendarField"
+            | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
+            | "SpreadSheetDocumentField"
+            | "HTMLDocumentField"
+            | "PDFDocumentField"
+            | "PlannerField"
+            | "ProgressBarField"
+            | "TrackBarField"
+            | "ChartField"
+            | "GanttChartField"
+            | "SearchStringAddition"
+            | "ViewStatusAddition"
+            | "SearchControlAddition"
+    )
+}
+
 /// Looks up an item revision spec by its 8.5.1 revision tag.
 pub fn item_revision_from_8_5_1(rev_8_5_1: &str) -> Option<FormItemRevisionSpec> {
     FORM_ITEM_REVISIONS

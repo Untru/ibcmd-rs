@@ -544,20 +544,7 @@ pub(crate) struct ListConfiguration<'a> {
 
 /// Platform type-set ids, for a `<v8:TypeSet>cfg:<X>` naming a whole family.
 fn platform_type_set(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "ExchangePlanRef" => "0a52f9de-73ea-4507-81e8-66217bead73a",
-        "BusinessProcessRoutePointRef" => "11e5f865-1501-40c6-b4d4-022095a296a5",
-        "BusinessProcessRef" => "214fa4d8-6ba4-4748-a5e1-6332b5887780",
-        "DocumentRef" => "38bfd075-3e63-4aaa-a93e-94521380d579",
-        "EnumRef" => "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
-        "ChartOfCalculationTypesRef" => "593cd424-0877-470d-91f9-b90a982059b4",
-        "TaskRef" => "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
-        "ChartOfCharacteristicTypesRef" => "99892482-ed55-4fb5-a7f7-20888820a758",
-        "ChartOfAccountsRef" => "ac606d60-0209-4159-8e4c-794bc091ce38",
-        "CatalogRef" => "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
-        "AnyIBRef" => "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
-        _ => return None,
-    })
+    ibcmd_format_schema::form_commands::platform_type_set_id(name)
 }
 
 /// One `Form.xml` element re-spelled the way the platform's storage writer
@@ -1277,19 +1264,19 @@ fn server_state(
     Ok(format!("{{\"S\",\"{}\"}}", platform_base64(&raw)))
 }
 
-const MAIN_TABLE_REF: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
-const KEY_FIELDS_ARRAY: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
-const LOCALIZED_STRING: &str = "87024738-fc2a-4436-ada1-df79d395c424";
-const KIND_FILTER: &str = "f6841c6b-6c71-4c82-ae9e-d08b49db326c";
-const KIND_ORDER: &str = "11743ff3-2db3-4cfc-9404-90ed8209437f";
-const KIND_APPEARANCE: &str = "93de27ad-a2d8-4b10-a82b-483c9b0648fe";
-const KIND_GROUP: &str = "e2e2f2e9-e309-4212-9c70-3ab32dd93b4d";
-const KIND_DATA_PARAMETERS: &str = "6217eee1-6289-49d2-9315-d87888cd2d62";
-const DEFAULT_FILTER_ID: &str = "dfcece9d-5077-440b-b6b3-45a5cb4538eb";
-const DEFAULT_ORDER_ID: &str = "88619765-ccb3-46c6-ac52-38e9c992ebd4";
-const DEFAULT_APPEARANCE_ID: &str = "b75fecce-942b-4aed-abc9-e6a02e460fb3";
-const ITEMS_DEFAULT_ID: &str = "911b6018-f537-43e8-a417-da56b22f9aec";
-const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
+use ibcmd_format_schema::form_commands::{
+    DYNAMIC_LIST_DEFAULT_APPEARANCE_ID as DEFAULT_APPEARANCE_ID,
+    DYNAMIC_LIST_DEFAULT_FILTER_ID as DEFAULT_FILTER_ID,
+    DYNAMIC_LIST_DEFAULT_ORDER_ID as DEFAULT_ORDER_ID,
+    DYNAMIC_LIST_ITEMS_DEFAULT_ID as ITEMS_DEFAULT_ID,
+    DYNAMIC_LIST_KEY_FIELDS_ARRAY_UUID as KEY_FIELDS_ARRAY,
+    DYNAMIC_LIST_KIND_APPEARANCE_UUID as KIND_APPEARANCE,
+    DYNAMIC_LIST_KIND_DATA_PARAMETERS_UUID as KIND_DATA_PARAMETERS,
+    DYNAMIC_LIST_KIND_FILTER_UUID as KIND_FILTER, DYNAMIC_LIST_KIND_GROUP_UUID as KIND_GROUP,
+    DYNAMIC_LIST_KIND_ORDER_UUID as KIND_ORDER,
+    FORM_LOCALIZED_STRING_TYPE_UUID as LOCALIZED_STRING,
+    FORM_METADATA_OBJECT_REFERENCE_TYPE_UUID as MAIN_TABLE_REF, NIL_UUID as ZERO_UUID,
+};
 
 fn boolean(value: bool) -> String {
     format!("{{\"B\",{}}}", u8::from(value))
