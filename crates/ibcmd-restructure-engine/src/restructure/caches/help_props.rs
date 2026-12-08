@@ -70,6 +70,46 @@ pub struct HelpProps {
 }
 
 impl HelpProps {
+    /// Update the one measured property of a retained Report's HelpProps
+    /// entry, after binding the original value to its complete descriptor.
+    pub fn replace_report_main_schema(
+        &mut self,
+        owner: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<()> {
+        const REPORT_COMPOSITION_PROPERTY: &str = "9";
+        let reference = |id: &str| {
+            Brace::List(vec![
+                Brace::str("#"),
+                Brace::atom(TYPE_REF_CLASS),
+                Brace::atom(id),
+            ])
+        };
+        let mut entries = self
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.key.eq_ignore_ascii_case(owner));
+        let entry = entries.next().context("Report HelpProps owner missing")?;
+        anyhow::ensure!(
+            entry.key == owner && entries.next().is_none(),
+            "ambiguous Report HelpProps owner"
+        );
+        let mut values = entry
+            .props
+            .iter_mut()
+            .filter(|(id, _)| id == REPORT_COMPOSITION_PROPERTY);
+        let (_, value) = values
+            .next()
+            .context("Report HelpProps reference missing")?;
+        anyhow::ensure!(
+            values.next().is_none() && *value == reference(before),
+            "Report HelpProps reference differs from the active descriptor"
+        );
+        *value = reference(after);
+        Ok(())
+    }
+
     pub fn parse(text: &[u8]) -> Result<Self> {
         let tree = parse_row(text).context("c4629235 is not brace text")?;
         let outer = tree.as_list().context("c4629235 is not a list")?;
