@@ -57,8 +57,47 @@ mod tests {
             platform_source: "test".to_string(),
             mask,
             origin: "test".to_string(),
+            trust_server_certificate: false,
+            trust_server_certificate_override: None,
             spec,
         }
+    }
+
+    #[test]
+    fn editor_sql_sessions_honor_trust_server_certificate_from_entry_and_settings() {
+        let mut trusted_entry = entry(false);
+        trusted_entry.trust_server_certificate = true;
+        trusted_entry.trust_server_certificate_override = Some(true);
+        let session =
+            Session::open(&trusted_entry, None, Login::default(), &Settings::default()).unwrap();
+        let ConfigSource::Database { sql, .. } = session.configuration.source() else {
+            panic!("SQL session expected");
+        };
+        assert!(sql.trust_server_certificate());
+
+        let env =
+            |key: &str| (key == crate::settings::ENV_DB_TRUST_CERT).then(|| "true".to_string());
+        let settings = Settings::from_sources(&crate::settings::SettingsSources {
+            env: &env,
+            executable: None,
+            current_dir: None,
+            app_data: None,
+            native_config: None,
+        })
+        .unwrap();
+        let session = Session::open(&entry(false), None, Login::default(), &settings).unwrap();
+        let ConfigSource::Database { sql, .. } = session.configuration.source() else {
+            panic!("SQL session expected");
+        };
+        assert!(sql.trust_server_certificate());
+
+        let mut explicit_false = entry(false);
+        explicit_false.trust_server_certificate_override = Some(false);
+        let session = Session::open(&explicit_false, None, Login::default(), &settings).unwrap();
+        let ConfigSource::Database { sql, .. } = session.configuration.source() else {
+            panic!("SQL session expected");
+        };
+        assert!(!sql.trust_server_certificate());
     }
 
     #[test]
@@ -230,6 +269,11 @@ pub struct Entry {
     pub mask: bool,
     /// `<settings file>:<line>` or `initialize`.
     pub origin: String,
+    /// Whether SQL Server TLS certificate validation is bypassed for this infobase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_server_certificate: bool,
+    #[serde(skip)]
+    pub trust_server_certificate_override: Option<bool>,
     #[serde(skip)]
     pub spec: PlatformSpec,
 }
@@ -245,6 +289,8 @@ pub struct EntryParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_path: Option<PathBuf>,
     pub platform: Option<String>,
+    #[serde(default, alias = "trustCert")]
+    pub trust_server_certificate: Option<bool>,
 }
 
 fn entry_id(server: Option<&str>, name: &str) -> String {
@@ -269,6 +315,14 @@ pub fn entries(settings: &Settings, extra: &[EntryParams]) -> Result<Vec<Entry>>
             if entries.contains_key(&id) {
                 continue;
             }
+            let trust_server_certificate = binding.trust_server_certificate.unwrap_or_else(|| {
+                settings
+                    .trust_server_certificate(DatabaseTarget::new(
+                        binding.server.as_deref(),
+                        &binding.name,
+                    ))
+                    .value
+            });
             order.push(id.clone());
             entries.insert(
                 id.clone(),
@@ -290,6 +344,8 @@ pub fn entries(settings: &Settings, extra: &[EntryParams]) -> Result<Vec<Entry>>
                     platform_source: format!("{}:{}", file.path.display(), binding.line),
                     mask: binding.name.contains('*'),
                     origin: format!("{}:{}", file.path.display(), binding.line),
+                    trust_server_certificate,
+                    trust_server_certificate_override: binding.trust_server_certificate,
                     spec: binding.platform,
                 },
             );
@@ -301,10 +357,13 @@ pub fn entries(settings: &Settings, extra: &[EntryParams]) -> Result<Vec<Entry>>
             return Err(anyhow!("an infobase of initialize has an empty name"));
         }
         if params.db_path.is_some()
-            && (params.rows_dir.is_some() || params.server.is_some() || name.contains('*'))
+            && (params.rows_dir.is_some()
+                || params.server.is_some()
+                || name.contains('*')
+                || params.trust_server_certificate.is_some())
         {
             return Err(anyhow!(
-                "dbPath cannot be combined with rowsDir, server or a database mask"
+                "dbPath cannot be combined with rowsDir, server, trustServerCertificate or a database mask"
             ));
         }
         if params
@@ -331,6 +390,11 @@ pub fn entries(settings: &Settings, extra: &[EntryParams]) -> Result<Vec<Entry>>
             PlatformHint::None,
         )
         .with_context(|| format!("the platform of infobase {id}"))?;
+        let trust_server_certificate = params.trust_server_certificate.unwrap_or_else(|| {
+            settings
+                .trust_server_certificate(DatabaseTarget::new(server, name))
+                .value
+        });
         if !entries.contains_key(&id) {
             order.push(id.clone());
         }
@@ -358,6 +422,8 @@ pub fn entries(settings: &Settings, extra: &[EntryParams]) -> Result<Vec<Entry>>
                 },
                 mask: name.contains('*') && params.rows_dir.is_none(),
                 origin: "initialize".to_string(),
+                trust_server_certificate,
+                trust_server_certificate_override: params.trust_server_certificate,
                 spec: platform.value,
             },
         );
@@ -399,6 +465,7 @@ pub(super) fn editor_sql(
     server: &str,
     user: Option<&str>,
     password: Option<&str>,
+    trust_server_certificate: bool,
 ) -> Result<SqlExec> {
     SqlExec::from_options(SqlOptions {
         sqlcmd: None,
@@ -407,7 +474,7 @@ pub(super) fn editor_sql(
         user,
         password,
         password_env: ENV_DB_PASSWORD,
-        trust_server_certificate: false,
+        trust_server_certificate,
     })
 }
 
@@ -524,14 +591,24 @@ impl Session {
                 }
                 ConfigSource::RowsDir(dir.clone())
             }
-            None => ConfigSource::Database {
-                sql: editor_sql(
-                    &server,
-                    login.user.as_deref(),
-                    login.password.as_ref().map(Secret::expose),
-                )?,
-                database: database.clone(),
-            },
+            None => {
+                let trust = entry.trust_server_certificate_override.unwrap_or_else(|| {
+                    entry.trust_server_certificate
+                        || settings
+                            .trust_server_certificate(DatabaseTarget::new(Some(&server), &database))
+                            .value
+                });
+                entry.trust_server_certificate = trust;
+                ConfigSource::Database {
+                    sql: editor_sql(
+                        &server,
+                        login.user.as_deref(),
+                        login.password.as_ref().map(Secret::expose),
+                        trust,
+                    )?,
+                    database: database.clone(),
+                }
+            }
         };
         Ok(Self {
             configuration: StoredConfiguration::new(source, entry.spec),

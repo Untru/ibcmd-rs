@@ -311,6 +311,7 @@ pub fn roundtrip_config(
             format: config.format,
             legacy_adapter: config.legacy_adapter.clone(),
             xml_version_given: config.xml_version_given,
+            trust_server_certificate: config.trust_server_certificate,
         },
         args.sqlcmd.as_deref(),
         &args.db_pwd_env,
