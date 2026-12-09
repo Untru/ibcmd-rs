@@ -108,6 +108,10 @@ pub const BUNDLED_PROFILES: &[BundledProfile<'static>] = &[
         name: "profiles/edt/2025.2.3-xml-2.21.json",
         json: include_str!("../../../profiles/edt/2025.2.3-xml-2.21.json"),
     },
+    BundledProfile {
+        name: "profiles/edt/2026.2.2-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2026.2.2-xml-2.20.json"),
+    },
 ];
 
 /// Resolves the project-owned seed profiles without filesystem access.
@@ -282,7 +286,7 @@ mod tests {
     #[test]
     fn bundled_seed_profiles_keep_version_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
-        assert_eq!(BUNDLED_PROFILES.len(), 15);
+        assert_eq!(BUNDLED_PROFILES.len(), 16);
         assert_eq!(registry.profiles().len(), BUNDLED_PROFILES.len());
 
         for version in ["2.17", "2.20", "2.21"] {
@@ -398,6 +402,30 @@ mod tests {
                     _ => unreachable!(),
                 }
             );
+        }
+
+        // EDT project-model profiles keep the tool and runtime axes independent
+        // from the XML dialect; the 2026.2.2 model stays experimental.
+        for (id, dialect, tool, runtime) in [
+            ("edt-2025.2.3-xml-2.20", "2.20", "2025.2.3", "8.3.27"),
+            ("edt-2025.2.3-xml-2.21", "2.21", "2025.2.3", "8.5.1"),
+            ("edt-2026.2.2-xml-2.20", "2.20", "2026.2.2", "8.3.27"),
+        ] {
+            let id = ProfileId::parse(id).unwrap();
+            let profile = registry.get(&id).unwrap();
+            assert_eq!(profile.status.value, ProfileStatus::Experimental);
+            assert_eq!(
+                profile.xml_dialect.as_ref().unwrap().value.to_string(),
+                dialect
+            );
+            assert_eq!(profile.constants["edt.project-format"].value, "mdo");
+            assert_eq!(profile.constants["edt.tool-version"].value, tool);
+            assert_eq!(profile.constants["edt.runtime-version"].value, runtime);
+            assert!(profile.platform_build.is_none());
+            assert!(profile.storage_profile.is_none());
+            assert!(profile.container_revision.is_none());
+            assert!(profile.compatibility_mode.is_none());
+            assert!(!profile.evidence.is_empty());
         }
 
         for version in ["8.3.24.1819", "8.3.27.1989", "8.3.27.2214", "8.5.1.1150"] {
