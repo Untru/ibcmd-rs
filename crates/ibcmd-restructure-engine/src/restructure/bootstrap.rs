@@ -241,7 +241,12 @@ pub fn plan_postgres_recovery(
     input: &BootstrapInput,
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
-    plan_with(input, options, NestedExternalSources::RetainedRecovery, None)
+    plan_with(
+        input,
+        options,
+        NestedExternalSources::RetainedRecovery,
+        None,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
