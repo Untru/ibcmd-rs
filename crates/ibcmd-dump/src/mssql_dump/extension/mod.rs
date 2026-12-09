@@ -576,25 +576,12 @@ impl ExtensionContext {
     /// The ordinary descriptor decoder sees normalized headers. Carry the
     /// adoption state separately so that only inherited precision accepts zero.
     pub(super) fn inherited_tabular_line_lengths(&self) -> impl Iterator<Item = &str> {
-        use properties::{Meaning, meaning};
+        use ibcmd_format_schema::extension_properties::tabular_section_inherits_line_number_length;
 
         self.adopted.values().filter_map(|header| {
-            let inherits_length =
-                header
-                    .properties
-                    .iter()
-                    .all(|(guid, _)| match meaning("TabularSection", guid) {
-                        Some(Meaning::ExtendedObject) => true,
-                        Some(
-                            Meaning::Property(name)
-                            | Meaning::PropertyWithState(name)
-                            | Meaning::Block(name)
-                            | Meaning::Multi(name)
-                            | Meaning::Hidden(name)
-                            | Meaning::Group(name),
-                        ) => name != "LineNumberLength",
-                        None => false,
-                    });
+            let inherits_length = tabular_section_inherits_line_number_length(
+                header.properties.iter().map(|(guid, _)| guid.as_str()),
+            );
             inherits_length.then_some(header.uuid.as_str())
         })
     }
