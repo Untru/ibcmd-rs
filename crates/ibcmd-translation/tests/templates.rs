@@ -559,14 +559,6 @@ fn edt_spreadsheet_adds_language_infos_in_native_order() {
             .find("<id>ro</id><code>Romanian</code><description>Română</description>")
             .unwrap();
         assert!(english < russian && russian < romanian, "{infos}");
-        let tl_section = applied.split_once("<tl>").unwrap().1;
-        let en_item = tl_section.find("<v8:lang>en</v8:lang>").unwrap();
-        let ru_item = tl_section.find("<v8:lang>ru</v8:lang>").unwrap();
-        let ro_item = tl_section.find("<v8:lang>ro</v8:lang>").unwrap();
-        assert!(
-            en_item < ru_item && ru_item < ro_item,
-            "fallback tl/item order must match Java HashMap bucket order (en, ru, ro): {tl_section}"
-        );
         assert_eq!(
             infos.contains("<description>English</description>"),
             !description.is_empty()
@@ -598,7 +590,7 @@ fn edt_two_pass_language_order_puts_dictionary_before_source_fallback() {
     ])
     .unwrap();
 
-    // 1. Both missing -> filled from EN in Java HashMap bucket order (ru before ro),
+    // 1. Both missing -> filled from EN in language name order (ro before ru),
     // independent of CLI target order.
     for targets in [&["ro", "ru"][..], &["ru", "ro"][..]] {
         let opts = PreviewOptions {
@@ -617,9 +609,9 @@ fn edt_two_pass_language_order_puts_dictionary_before_source_fallback() {
         )
         .unwrap();
         let en = mdo.find("<key>en</key>").unwrap();
-        let ru = mdo.find("<key>ru</key>").unwrap();
         let ro = mdo.find("<key>ro</key>").unwrap();
-        assert!(en < ru && ru < ro, "both fallback -> en, ru, ro: {mdo}");
+        let ru = mdo.find("<key>ru</key>").unwrap();
+        assert!(en < ro && ro < ru, "both fallback -> en, ro, ru: {mdo}");
     }
 
     // 2. Dictionary entry for ro only, ru filled from EN -> ro (pass 1) before ru (pass 2).

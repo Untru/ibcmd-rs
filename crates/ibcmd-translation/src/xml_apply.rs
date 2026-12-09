@@ -86,11 +86,10 @@ pub fn apply_xml_translations(
     }
 
     if options.format == TranslationSourceFormat::Edt {
-        // Language Tool applies translated targets first (sorted by language
-        // name) and fills missing languages from the inline source in a second
-        // pass iterating Java's HashMap bucket order. Inherited base-form
-        // properties keep the exact language order from the owning base form.
-        let target_count = options.target_languages.len();
+        // Language Tool applies dictionary translations first (sorted by
+        // language name) and fills missing languages from the inline source in
+        // a second pass. Inherited base-form properties keep the exact language
+        // order from the owning base form.
         let language_name = |code: &str| {
             languages
                 .get(code)
@@ -109,12 +108,7 @@ pub fn apply_xml_translations(
                             key.to_owned(),
                             lang.to_owned(),
                         )));
-                        let bucket = if fallback == 1 {
-                            edt_language_bucket(lang, target_count)
-                        } else {
-                            0
-                        };
-                        (inherited_rank, fallback, bucket)
+                        (inherited_rank, fallback)
                     };
                     order_key(left).cmp(&order_key(right)).then_with(|| {
                         language_name(left)
