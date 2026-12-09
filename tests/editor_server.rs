@@ -1676,6 +1676,77 @@ fn editor_apply_requires_consent_and_leaves_file_db_to_client() {
         before,
         "preflight/refusals must not change database bytes"
     );
+    // Extension RPC methods are advertised and enforce validation / consent / fingerprint binding.
+    for method in [
+        "extensions/list",
+        "extensions/export",
+        "extensions/import/prepare",
+        "extensions/import",
+        "extensions/apply/prepare",
+        "extensions/apply",
+    ] {
+        assert!(
+            initialized["capabilities"]["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method)),
+            "missing advertised method {method}"
+        );
+    }
+    let listed = server.ok("extensions/list", json!({"infobase":"apply-file"}));
+    assert_eq!(listed["extensions"], json!([]));
+    assert_eq!(
+        server.error(
+            "extensions/apply/prepare",
+            json!({"infobase":"apply-file","extension":"MissingExt"})
+        ),
+        -32012
+    );
+    assert_eq!(
+        server.error(
+            "extensions/apply",
+            json!({"infobase":"apply-file","extension":"MissingExt","confirm":false})
+        ),
+        -32015
+    );
+    assert_eq!(
+        server.error(
+            "extensions/import/prepare",
+            json!({"infobase":"apply-file","extension":"../bad","cfePath":corpus.root.join("x.cfe")})
+        ),
+        -32602
+    );
+    let fake_cfe = corpus.root.join("candidate.cfe");
+    fs::write(&fake_cfe, b"initial-bytes").unwrap();
+    let prepared = server.ok(
+        "extensions/import/prepare",
+        json!({"infobase":"apply-file","extension":"TestExt","cfePath":fake_cfe}),
+    );
+    assert_eq!(prepared["preflight"]["backend"], "file-db-extension-stage");
+    assert_eq!(prepared["preflight"]["sourceKind"], "cfe");
+    assert_eq!(prepared["preflight"]["ready"], true);
+    let plan_token = prepared["plan"].as_str().unwrap().to_owned();
+    assert_eq!(
+        server.error(
+            "extensions/import",
+            json!({"infobase":"apply-file","plan":plan_token,"confirm":false})
+        ),
+        -32015
+    );
+    // Modifying the prepared file invalidates the content-bound token before staging.
+    fs::write(&fake_cfe, b"tampered-bytes").unwrap();
+    assert_eq!(
+        server.error(
+            "extensions/import",
+            json!({"infobase":"apply-file","plan":plan_token,"confirm":true})
+        ),
+        -32014
+    );
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        before,
+        "extension preflight/refusals must not change database bytes"
+    );
     server.ok("shutdown", json!({}));
     assert_eq!(server.finish(true), 0);
 }
