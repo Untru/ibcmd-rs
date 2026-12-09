@@ -82,6 +82,26 @@ impl TsWrapper {
             .context("tabular section has no numeric line-number length")?;
         LineNumberLength::new(digits)
     }
+
+    /// Raw stored line-number length for XML export, accepting `0` for
+    /// adopted extension tabular sections whose uncontrolled length is omitted.
+    pub fn raw_line_number_length(self, fields: &[Brace]) -> Result<u32> {
+        ensure!(self.matches(fields), "unknown tabular section envelope");
+        let slot = match self {
+            Self::Bare(_) | Self::Use(_) => return Ok(LineNumberLength::LEGACY.digits()),
+            Self::Length(_) => Self::FIRST_PROPERTY_SLOT,
+            Self::UseAndLength(_) => Self::SECOND_PROPERTY_SLOT,
+        };
+        let digits = fields
+            .get(slot)
+            .and_then(Brace::as_atom)
+            .and_then(|value| value.parse::<u64>().ok())
+            .context("tabular section has no numeric line-number length")?;
+        if digits == 0 {
+            return Ok(0);
+        }
+        Ok(LineNumberLength::new(digits)?.digits())
+    }
 }
 
 impl Versioned<TsWrapper> {

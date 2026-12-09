@@ -378,7 +378,13 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .base
         .as_ref()
         .map(|path| {
-            let tree = read_tree(input.source_format, path)?;
+            let tree = if input.mode == TranslationMode::Interface
+                && input.source_format == SourceFormat::Edt
+            {
+                base_reference::read_edt_base_envelope(path)?
+            } else {
+                read_tree(input.source_format, path)?
+            };
             profile.validate(input.source_format, &tree)?;
             Ok::<_, anyhow::Error>(tree)
         })
@@ -529,9 +535,14 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         crate::extension::base_context::require_separate_destination(path, &destination)?;
     }
     let (edt_base, base_error) = match edt_base_path
-        .zip(base.as_ref())
-        .map(|(path, base)| {
-            base_reference::prepare(base, stage.path(), &input.source_profile).with_context(|| {
+        .map(|path| {
+            base_reference::prepare_from_edt_dir(
+                path,
+                &translated,
+                stage.path(),
+                &input.source_profile,
+            )
+            .with_context(|| {
                 format!(
                     "prepare compiler context from EDT project {}",
                     path.display()

@@ -11,7 +11,11 @@ use crate::{
 use ibcmd_core::model::CanonicalConfiguration;
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug)]
 pub struct DirectoryFileAccounting {
@@ -30,6 +34,50 @@ pub struct DirectoryConversion {
     pub canonical: CanonicalConfiguration,
     pub accounting: Vec<DirectoryFileAccounting>,
     pub extensions: Vec<crate::SourceExtensionUse>,
+}
+#[derive(Debug)]
+pub struct BaseReferenceXml {
+    _owner: tempfile::TempDir,
+    root: PathBuf,
+}
+impl BaseReferenceXml {
+    /// Private owned stage root holding the converted base XML descriptors and
+    /// adopted form layouts until dropped.
+    pub fn stage_root(&self) -> &Path {
+        &self.root
+    }
+}
+/// Convert a pruned read-only EDT main configuration staging directory directly
+/// to Designer XML for extension compilation lookup without full-project disk
+/// round-trip accounting.
+pub fn convert_base_reference_edt_to_xml(
+    pruned_project_dir: &Path,
+    options: &ConversionOptions,
+) -> Result<BaseReferenceXml, EdtError> {
+    let version = codec::options(options)?;
+    let manifest_path = pruned_project_dir.join("DT-INF/PROJECT.PMF");
+    disk::ordinary(&manifest_path, false)?;
+    let manifest_bytes = fs::read(&manifest_path).map_err(EdtError::source)?;
+    let base = codec::project_version_bytes(&manifest_bytes, options, version)?;
+    if base.is_some() {
+        return Err(EdtError::new(
+            "base reference must be a main EDT configuration, not an extension",
+        ));
+    }
+    let src_dir = pruned_project_dir.join("src");
+    disk::ordinary(&src_dir.join("Configuration/Configuration.mdo"), false)?;
+    let mut config = codec::read_codec(Format::Edt, &src_dir, version)?;
+    codec::project_designer_script_default(&mut config);
+    let owner = stage()?;
+    let rendered = owner.path().join("rendered");
+    morph1c_core::version::with_roundtrip_target(version, || {
+        morph1c_pipeline::write_config(Format::Designer, &config, &rendered)
+    })
+    .map_err(EdtError::source)?;
+    Ok(BaseReferenceXml {
+        _owner: owner,
+        root: rendered,
+    })
 }
 /// Copies a complete input to a private owned snapshot; no payload-size/file-count validity ceiling.
 pub fn read_directory_source(path: impl AsRef<Path>) -> Result<DirectorySource, EdtError> {
