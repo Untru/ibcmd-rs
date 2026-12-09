@@ -227,6 +227,29 @@ fn build_reference_cfe_with_sections(
     fs::create_dir_all(src.join("Catalogs")).unwrap();
     fs::create_dir_all(src.join("Documents")).unwrap();
 
+    // The tabular-section case needs a modern root that can be exported and
+    // loaded again. Keep the older bootstrap cases' reference bytes intact.
+    let (external_data_source, default_run_mode, use_purposes, block_separator) =
+        if section_storage.is_some() {
+            (
+                r#"
+		<xr:ContainedObject>
+			<xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId>
+			<xr:ObjectId>11111111-1111-4111-8111-111111111118</xr:ObjectId>
+		</xr:ContainedObject>"#,
+                "c6c6cdec-9de1-431f-b17a-e442eebf86c1",
+                "da648ef9-2f12-418f-8e2f-8956bc10a66f",
+                ",\r\n",
+            )
+        } else {
+            (
+                "",
+                "69354557-f02f-4e6f-a847-7d83d2e894c2",
+                "58225777-2816-4f9b-8306-0835128a750a",
+                ",",
+            )
+        };
+
     let cfg_xml = format!(
         r#"{HEAD}
 <Configuration uuid="{cfg_uuid}">
@@ -250,11 +273,7 @@ fn build_reference_cfe_with_sections(
 		<xr:ContainedObject>
 			<xr:ClassId>51f2d5d8-ea4d-4064-8892-82951750031e</xr:ClassId>
 			<xr:ObjectId>11111111-1111-4111-8111-111111111116</xr:ObjectId>
-		</xr:ContainedObject>
-		<xr:ContainedObject>
-			<xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId>
-			<xr:ObjectId>11111111-1111-4111-8111-111111111118</xr:ObjectId>
-		</xr:ContainedObject>
+		</xr:ContainedObject>{external_data_source}
 		<xr:ContainedObject>
 			<xr:ClassId>fb282519-d103-4dd3-bc12-cb271d631dfc</xr:ClassId>
 			<xr:ObjectId>11111111-1111-4111-8111-111111111117</xr:ObjectId>
@@ -628,10 +647,7 @@ fn build_reference_cfe_with_sections(
         EXT_MOD_GROUP_UUID,
         &adopted_tail(
             "00000000-0000-0000-0000-000000000000",
-            &[
-                ("c6c6cdec-9de1-431f-b17a-e442eebf86c1", 2), // DefaultRunMode
-                ("da648ef9-2f12-418f-8e2f-8956bc10a66f", 2), // UsePurposes
-            ],
+            &[(default_run_mode, 2), (use_purposes, 2)],
         ),
     );
 
@@ -690,7 +706,7 @@ fn build_reference_cfe_with_sections(
         manifest_entries.push_str(&format!(",\"{name}\",{}", sha1_base64(bytes)));
     }
     let configinfo = format!(
-        "\u{feff}{{0,{{216,0,{{80327,0}}}}}},\r\n{{2,{cfg_uuid},}},\r\n{{{}{manifest_entries}}}",
+        "\u{feff}{{0,{{216,0,{{80327,0}}}}}}{block_separator}{{2,{cfg_uuid},}}{block_separator}{{{}{manifest_entries}}}",
         packed_rows.len()
     );
 
