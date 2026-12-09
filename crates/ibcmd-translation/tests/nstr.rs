@@ -380,6 +380,47 @@ fn contextual_nstr_literals_are_translated_outside_the_builtin_call() {
 }
 
 #[test]
+fn edt_assignment_does_not_use_the_method_level_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let projects = [dictionary(
+        temp.path(),
+        "Method.Notice.NStr.Operation\\ failed.Lines=Operațiune eșuată\n",
+    )];
+    let source = concat!(
+        "Procedure Notice()\n",
+        "\tFailure = NStr(\"en = 'Operation failed'\");\n",
+        "\tNotification.Text = NStr(\"en = 'Operation failed'\");\n",
+        "\tExplanation = Describe(NStr(\"en = 'Operation failed'\"));\n",
+        "\tRaise NStr(\"en = 'Operation failed'\");\n",
+        "EndProcedure\n",
+    );
+    let options = NstrOptions {
+        key_case: KeyCase::LanguageToolContext {
+            case_sensitive: false,
+        },
+        fill_from_source: true,
+        ..options()
+    };
+    let result = translate_nstr(source, &projects, &options).unwrap();
+    assert_eq!(
+        result.findings[0].key.as_deref(),
+        Some("Method.Notice.Var.Failure.NStr.Operation failed.Lines")
+    );
+    assert_eq!(
+        result.findings[0].value.as_deref(),
+        Some("Operation failed")
+    );
+    assert!(result.findings[0].origins.is_empty());
+    for finding in &result.findings[1..] {
+        assert_eq!(finding.value.as_deref(), Some("Operațiune eșuată"));
+        assert_eq!(
+            finding.key.as_deref(),
+            Some("Method.Notice.NStr.Operation failed.Lines")
+        );
+    }
+}
+
+#[test]
 fn builtin_nstr_uses_the_enclosing_assignment_for_context_keys() {
     let source = concat!(
         "Procedure Heading()\n",

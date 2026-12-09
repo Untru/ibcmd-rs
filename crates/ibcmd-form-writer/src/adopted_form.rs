@@ -155,7 +155,7 @@ pub fn compile_adopted_form_body_base_free(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<Option<String>> {
-    compile_adopted_form_body_with_inherited(form_xml, module_text, source, items_root, None)
+    compile_adopted_form_body_with_inherited(form_xml, module_text, source, items_root, None, false)
 }
 
 pub(super) fn compile_adopted_form_body_with_inherited(
@@ -164,6 +164,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
     inherited_form: Option<&crate::FormXmlBodyProperties>,
+    anonymous_skeleton_services: bool,
 ) -> Result<Option<String>> {
     let xml = std::str::from_utf8(form_xml).context("Form.xml is not UTF-8")?;
     let split = split_form_base_xml(xml)?;
@@ -174,6 +175,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
         }
     }
     let (own_xml, call_types) = without_adoption(xml)?;
+    let anonymous_skeleton_services = anonymous_skeleton_services && split.is_none();
     let compile = |xml: &str, module| {
         if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
             crate::compile_native_form_body_8_3_with_bindings(
@@ -182,6 +184,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
                 source,
                 items_root,
                 inherited_form,
+                anonymous_skeleton_services,
             )
         } else {
             crate::compile_native_form_body_ordinary(xml.as_bytes(), module, source, items_root)
@@ -645,6 +648,62 @@ pub fn with_call_type_blocks(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detached_extended_form_stores_named_services_without_native_ids() -> anyhow::Result<()> {
+        const HEAD: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">"#;
+        let source = format!(
+            r#"{HEAD}<WindowOpeningMode>LockOwnerWindow</WindowOpeningMode><AutoTitle>false</AutoTitle>
+            <AutoCommandBar name="FormCommandBar" id="-1"><ChildItems>
+                <Button name="Accept" id="41"/><Button name="Save" id="23"/>
+            </ChildItems></AutoCommandBar>
+            <ChildItems><UsualGroup name="History" id="72"/><InputField name="Organization" id="32"/>
+                <Pages name="MainPages" id="255"/></ChildItems><Attributes/></Form>"#
+        );
+        let staged = ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_with_main(
+            source.as_bytes(),
+            source.as_bytes(),
+        )
+        .unwrap();
+        let main =
+            format!(r#"{HEAD}<AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/></Form>"#);
+        let pack = |xml: &[u8], edt_stage, adopted_extended| -> anyhow::Result<String> {
+            let packed = crate::pack_native_adopted_form_with_bindings_options(
+                xml,
+                None,
+                None,
+                None,
+                main.as_bytes(),
+                edt_stage,
+                adopted_extended,
+            )?;
+            let raw = ibcmd_module_blob::inflate_raw(&packed.blob)?;
+            let body = ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&raw)?)?;
+            Ok(body.layout)
+        };
+        let names = [
+            ("12", "0", "AcceptExtendedTooltip"),
+            ("12", "0", "SaveExtendedTooltip"),
+            ("12", "0", "HistoryExtendedTooltip"),
+            ("22", "8", "OrganizationContextMenu"),
+            ("12", "0", "OrganizationExtendedTooltip"),
+            ("12", "0", "MainPagesExtendedTooltip"),
+        ];
+        let layout = pack(&staged, true, true)?;
+        let ordinary = pack(&staged, false, true)?;
+        let edt_without_adoption = pack(&staged, true, false)?;
+        assert_eq!(edt_without_adoption, ordinary);
+        let numbered = ibcmd_form_body::form_body::with_unidentified_form_items_numbered(&layout)
+            .expect("the reader numbers the anonymous service records");
+        let identity_class = ibcmd_form_native::FORM_ITEM_NAMESPACE_UUID;
+        for (offset, (kind, code, name)) in names.into_iter().enumerate() {
+            let service = |id: &str| format!("{{{kind},{id},0,0,0,{code},\"{name}\"");
+            assert!(layout.contains(&service("{0}")));
+            assert!(ordinary.contains(&service(&format!("{{0,{identity_class}}}"))));
+            assert!(numbered.contains(&service(&format!("{{{},{identity_class}}}", 256 + offset))));
+        }
+        Ok(())
+    }
+
     #[test]
     fn sparse_form_uses_inherited_command_and_attribute_without_declaring_them()
     -> anyhow::Result<()> {

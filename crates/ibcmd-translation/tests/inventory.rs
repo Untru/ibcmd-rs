@@ -264,12 +264,12 @@ fn nested_form_descriptor_uses_owner_dictionary_and_prefixed_key() {
     }
 }
 
-fn assert_nested_object_command_diagnostic(format: TranslationSourceFormat) {
+fn assert_nested_object_command_captions(format: TranslationSourceFormat) {
     let temp = tempfile::tempdir().unwrap();
     write(
         temp.path(),
         "src/Catalogs/Orders/Orders_ro.lstr",
-        "Synonym=Comenzi\n",
+        "Synonym=Comenzi\nCommand.Print.Synonym=Titlu tipărire\n",
     );
     write(
         temp.path(),
@@ -277,8 +277,7 @@ fn assert_nested_object_command_diagnostic(format: TranslationSourceFormat) {
         "Method.Caption.NStr.Print\\ order.Lines=Tipărește\n",
     );
     let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
-    // Object commands have inline descriptors in both formats; the BSL module
-    // has an independent resource address. No guessed command-caption key.
+    // The owning EDT descriptor and the BSL module use different dictionary addresses.
     let (path, descriptor, module) = match format {
         TranslationSourceFormat::DesignerXml => (
             "Catalogs/Orders.xml",
@@ -302,26 +301,37 @@ fn assert_nested_object_command_diagnostic(format: TranslationSourceFormat) {
     let mut options = interface_options(format);
     options.target_languages = &["ro"];
     let report = preview(&tree, &dictionaries, &options).unwrap();
-    let diagnostics: Vec<_> = report
+    let command = report
         .entries
         .iter()
-        .filter(|entry| entry.status == PreviewStatus::Unsupported)
-        .collect();
-    assert_eq!(diagnostics.len(), 1, "{format:?}: {report}");
-    let command = diagnostics[0];
+        .find(|entry| match format {
+            TranslationSourceFormat::Edt => {
+                entry.location.key.as_deref() == Some("Command.Print.Synonym")
+            }
+            TranslationSourceFormat::DesignerXml => entry.status == PreviewStatus::Unsupported,
+        })
+        .unwrap();
     assert_eq!(command.location.owner, "Main");
-    assert_eq!(command.location.resource, "Catalogs/Orders/Commands/Print");
     assert_eq!(command.location.source_path, path);
-    assert_eq!(command.location.key, None);
     assert_eq!(command.target_language.as_deref(), Some("ro"));
-    assert!(command.dictionary.is_empty() && command.value.is_none());
-    assert!(
-        command
-            .detail
-            .as_ref()
-            .unwrap()
-            .contains("dictionary address")
-    );
+    match format {
+        TranslationSourceFormat::Edt => {
+            assert_eq!(command.location.resource, "Catalogs/Orders/Orders");
+            assert_eq!(command.value.as_deref(), Some("Titlu tipărire"));
+            assert_eq!(command.status, PreviewStatus::Translated);
+        }
+        TranslationSourceFormat::DesignerXml => {
+            assert_eq!(command.location.resource, "Catalogs/Orders/Commands/Print");
+            assert!(command.dictionary.is_empty() && command.value.is_none());
+            assert!(
+                command
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .contains("dictionary address")
+            );
+        }
+    }
     assert!(report.entries.iter().any(|entry| {
         entry.location.resource == "Catalogs/Orders/Orders"
             && entry.value.as_deref() == Some("Comenzi")
@@ -357,27 +367,32 @@ fn assert_nested_object_command_diagnostic(format: TranslationSourceFormat) {
     )
     .unwrap();
     let selected = preview_interface(&tree, &dictionaries, &options, &selection).unwrap();
-    let diagnostics: Vec<_> = selected
+    let commands: Vec<_> = selected
         .entries
         .iter()
-        .filter(|entry| entry.status == PreviewStatus::Unsupported)
+        .filter(|entry| match format {
+            TranslationSourceFormat::Edt => {
+                entry.location.key.as_deref() == Some("Command.Print.Synonym")
+            }
+            TranslationSourceFormat::DesignerXml => entry.status == PreviewStatus::Unsupported,
+        })
         .collect();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].target_language.as_deref(), Some("ru"));
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].target_language.as_deref(), Some("ru"));
 }
 
 #[test]
 fn nested_object_command_designer_reports_unsupported() {
-    assert_nested_object_command_diagnostic(TranslationSourceFormat::DesignerXml);
+    assert_nested_object_command_captions(TranslationSourceFormat::DesignerXml);
 }
 
 #[test]
-fn nested_object_command_edt_reports_unsupported() {
-    assert_nested_object_command_diagnostic(TranslationSourceFormat::Edt);
+fn nested_object_command_edt_uses_owner_dictionary() {
+    assert_nested_object_command_captions(TranslationSourceFormat::Edt);
 }
 
 #[test]
-fn nested_object_command_tooltip_only_reports_unsupported_in_both_formats() {
+fn nested_object_command_tooltip_only_is_inventoried_for_its_scope() {
     for (format, path, source) in [
         (
             TranslationSourceFormat::DesignerXml,
@@ -397,10 +412,22 @@ fn nested_object_command_tooltip_only_reports_unsupported_in_both_formats() {
         let report = preview(&tree, &[], &options).unwrap();
         assert_eq!(report.entries.len(), 1, "{format:?}: {report}");
         let finding = &report.entries[0];
-        assert_eq!(finding.status, PreviewStatus::Unsupported);
-        assert_eq!(finding.location.resource, "Catalogs/Orders/Commands/Print");
+        match format {
+            TranslationSourceFormat::Edt => {
+                assert_eq!(finding.status, PreviewStatus::Missing);
+                assert_eq!(finding.location.resource, "Catalogs/Orders/Orders");
+                assert_eq!(
+                    finding.location.key.as_deref(),
+                    Some("Command.Print.ToolTip")
+                );
+            }
+            TranslationSourceFormat::DesignerXml => {
+                assert_eq!(finding.status, PreviewStatus::Unsupported);
+                assert_eq!(finding.location.resource, "Catalogs/Orders/Commands/Print");
+                assert_eq!(finding.location.key, None);
+            }
+        }
         assert_eq!(finding.location.source_path, path);
-        assert_eq!(finding.location.key, None);
         assert_eq!(finding.target_language.as_deref(), Some("ro"));
         assert!(finding.dictionary.is_empty() && finding.value.is_none());
     }
