@@ -1657,7 +1657,20 @@ fn editor_apply_requires_consent_and_leaves_file_db_to_client() {
     apply["confirm"] = json!(true);
     assert_eq!(server.error("config/apply", apply.clone()), -32013);
     apply["mode"] = json!("dynamic");
-    assert_eq!(server.error("config/apply", apply), -32602);
+    assert_eq!(server.error("config/apply", apply.clone()), -32602);
+    apply["mode"] = json!("exclusive");
+    apply["allowRestructure"] = json!("unknown");
+    assert_eq!(server.error("config/apply", apply.clone()), -32602);
+    apply["allowRestructure"] = json!("s1");
+    apply["iHaveABackup"] = json!(true);
+    apply["recoveryBackup"] = json!(corpus.root.join("backup.bak"));
+    assert_eq!(server.error("config/apply", apply.clone()), -32602);
+    apply.as_object_mut().unwrap().remove("recoveryBackup");
+    apply["exclusivity"] = json!("invalid");
+    assert_eq!(server.error("config/apply", apply.clone()), -32602);
+    apply["exclusivity"] = json!("assumed");
+    // Valid S1 + backup + assumed exclusivity parameters pass validation and reach the backend check.
+    assert_eq!(server.error("config/apply", apply), -32013);
     assert_eq!(
         fs::read(&db).unwrap(),
         before,

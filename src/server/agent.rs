@@ -339,7 +339,13 @@ impl Bound {
             "objects/import" => &["objects", "plan", "confirm"],
             "source/read" => &["path", "objectId"],
             "config/pending" => &["presenceOnly"],
-            "config/apply" => &["mode", "confirm"],
+            "config/apply" => &[
+                "mode",
+                "confirm",
+                "allowRestructure",
+                "iHaveABackup",
+                "exclusivity",
+            ],
             _ => {
                 return Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
