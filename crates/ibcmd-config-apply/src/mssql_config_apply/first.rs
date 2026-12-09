@@ -1070,11 +1070,14 @@ impl PortablePublication {
             }
             let bytes = serde_json::to_vec(&payload)?;
             write("changed-preimages.json", &bytes)?;
-            Some(hex_lower(&Sha256::digest(&bytes)))
+            Some((
+                hex_lower(&Sha256::digest(&bytes)),
+                u64::try_from(bytes.len())?,
+            ))
         } else {
             None
         };
-        let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
+        let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages.as_ref().map(|(digest, _)| digest),"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
         if self.mode != Mode::First {
             manifest["kind"] = serde_json::json!(match self.mode {
                 Mode::ExistingTemplateOmission =>

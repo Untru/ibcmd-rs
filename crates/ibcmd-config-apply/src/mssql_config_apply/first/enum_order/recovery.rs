@@ -5,11 +5,12 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs::{self, Metadata, OpenOptions},
-    io::Write as _,
+    io::{self, BufReader, Read, Seek as _, SeekFrom, Write as _},
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_filedb::ReadDirectory;
 use ibcmd_restructure::initial::InitialTableRows;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ const MANIFEST: &str = "manifest.json";
 const PREIMAGES: &str = "changed-preimages.json";
 const SEAL: &str = "enum-order-seal.json";
 const CONFIRMED: &str = "enum-order-commit-confirmed.json";
+const MAX_HEADER_BYTES: u64 = 2 * 1024 * 1024;
 pub(in crate::mssql_config_apply::first) const KIND: &str =
     "sqlserver_portable_retained_enum_order_preimage";
 const DATABASE_QUERY: &str = "SELECT CAST(database_id AS bigint), name, CONVERT(varchar(33),create_date,126), CONVERT(varchar(36),service_broker_guid) FROM sys.databases WHERE database_id=DB_ID();";
@@ -72,7 +74,7 @@ pub(in crate::mssql_config_apply::first) struct EnumSealInputs {
 
 pub(in crate::mssql_config_apply) struct PreimageReceipt {
     pub(in crate::mssql_config_apply::first) manifest: String,
-    pub(in crate::mssql_config_apply::first) payload: Option<String>,
+    pub(in crate::mssql_config_apply::first) payload: Option<(String, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +128,7 @@ struct Seal {
     post_ordinals_sha256: String,
     manifest_sha256: String,
     preimages_sha256: String,
+    preimages_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,6 +265,82 @@ fn require_roster(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn read_header(directory: &ReadDirectory, name: &str) -> Result<Vec<u8>> {
+    let file = directory.open_file(name)?;
+    let length = file.metadata()?.len();
+    ensure!(
+        length <= MAX_HEADER_BYTES,
+        "retained Enum recovery header exceeds byte budget: {name}"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_HEADER_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len())? == length,
+        "retained Enum recovery header changed extent: {name}"
+    );
+    Ok(bytes)
+}
+
+struct HashedRead<R> {
+    reader: R,
+    digest: Sha256,
+    seen: u64,
+}
+
+impl<R> HashedRead<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            digest: Sha256::new(),
+            seen: 0,
+        }
+    }
+
+    fn verify(self, expected_bytes: u64, expected_digest: &str) -> Result<()> {
+        ensure!(
+            self.seen == expected_bytes,
+            "retained Enum preimage payload extent differs"
+        );
+        ensure!(
+            hex_lower(&self.digest.finalize()) == expected_digest,
+            "retained Enum preimage payload digest differs"
+        );
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for HashedRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        crate::cancel::check().map_err(io::Error::other)?;
+        let count = self.reader.read(buffer)?;
+        self.digest.update(&buffer[..count]);
+        self.seen += count as u64;
+        Ok(count)
+    }
+}
+
+fn read_preimages(directory: &ReadDirectory, seal: &Seal) -> Result<Preimages> {
+    let mut file = directory.open_file(PREIMAGES)?;
+    let expected_bytes = seal.preimages_bytes;
+    ensure!(
+        expected_bytes > 0 && file.metadata()?.len() == expected_bytes,
+        "retained Enum preimage payload extent differs"
+    );
+    let max = expected_bytes
+        .checked_add(1)
+        .context("retained Enum preimage payload extent overflows")?;
+    let mut checked = HashedRead::new((&mut file).take(max));
+    io::copy(&mut checked, &mut io::sink())?;
+    checked.verify(expected_bytes, &seal.preimages_sha256)?;
+    file.seek(SeekFrom::Start(0))?;
+    // Decode only verified bytes and repeat the digest check on the same open file.
+    // A concurrent change can neither redirect the read nor survive verification.
+    let mut decoded = HashedRead::new(file.take(max));
+    let preimages = serde_json::from_reader(BufReader::new(&mut decoded))?;
+    decoded.verify(expected_bytes, &seal.preimages_sha256)?;
+    Ok(preimages)
+}
+
 fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -290,7 +369,7 @@ impl super::super::PortablePublication {
             .publication
             .enum_order()
             .context("missing planned Enum transition")?;
-        let preimages = written
+        let (preimages, preimages_bytes) = written
             .payload
             .context("missing retained Enum preimage payload")?;
         let mut sealed = None;
@@ -318,6 +397,7 @@ impl super::super::PortablePublication {
                     post_ordinals_sha256: digest(&serde_json::to_vec(&order.after)?),
                     manifest_sha256: written.manifest.clone(),
                     preimages_sha256: preimages.clone(),
+                    preimages_bytes,
                 };
                 let bytes = serde_json::to_vec(&seal)?;
                 write_new(dir, SEAL, &bytes)?;
@@ -358,10 +438,11 @@ pub(in crate::mssql_config_apply::first) fn recover(
         "retained Enum recovery requires SQL Server"
     );
     crate::cancel::check()?;
+    let directory = ReadDirectory::open(dir)?;
     require_roster(dir)?;
-    let seal_bytes = fs::read(dir.join(SEAL))?;
+    let seal_bytes = read_header(&directory, SEAL)?;
     let seal: Seal = serde_json::from_slice(&seal_bytes)?;
-    let confirmation: Confirmation = serde_json::from_slice(&fs::read(dir.join(CONFIRMED))?)?;
+    let confirmation: Confirmation = serde_json::from_slice(&read_header(&directory, CONFIRMED)?)?;
     ensure!(
         seal.version == 1
             && seal.relation_id > 0
@@ -371,7 +452,7 @@ pub(in crate::mssql_config_apply::first) fn recover(
             && confirmation.seal_sha256 == digest(&seal_bytes),
         "retained Enum commit confirmation does not match its seal"
     );
-    let manifest_bytes = fs::read(dir.join(MANIFEST))?;
+    let manifest_bytes = read_header(&directory, MANIFEST)?;
     ensure!(
         digest(&manifest_bytes) == seal.manifest_sha256,
         "retained Enum manifest digest differs"
@@ -389,13 +470,8 @@ pub(in crate::mssql_config_apply::first) fn recover(
             && manifest.preimages_sha256 == seal.preimages_sha256,
         "retained Enum preimage manifest differs from its seal"
     );
-    let saved = fs::read(dir.join(PREIMAGES))?;
-    ensure!(
-        digest(&saved) == seal.preimages_sha256,
-        "retained Enum preimage payload digest differs"
-    );
-    let preimages: Preimages = serde_json::from_slice(&saved)?;
-    drop(saved);
+    let preimages = read_preimages(&directory, &seal)?;
+    drop(directory);
     ensure!(
         preimages.published_schema.is_none() && preimages.schema_storage.is_empty(),
         "retained Enum recovery contains a schema mutation"
@@ -525,4 +601,35 @@ pub(in crate::mssql_config_apply::first) fn recover(
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn retained_enum_recovery_refuses_oversized_header_before_decode() {
+        let scratch = TestScratch::adopt(
+            std::env::temp_dir().join(format!("ibcmd-enum-recovery-{}", Uuid::new_v4())),
+        );
+        fs::create_dir(&scratch).unwrap();
+        let header = scratch.join(SEAL);
+        fs::write(&header, b"{}").unwrap();
+        let directory = ReadDirectory::open(&scratch).unwrap();
+        assert_eq!(read_header(&directory, SEAL).unwrap(), b"{}");
+
+        OpenOptions::new()
+            .write(true)
+            .open(header)
+            .unwrap()
+            .set_len(MAX_HEADER_BYTES + 1)
+            .unwrap();
+        let error = read_header(&directory, SEAL).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("recovery header exceeds byte budget")
+        );
+    }
 }
