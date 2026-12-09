@@ -460,6 +460,19 @@ struct ReadParams {
     object_id: Option<String>,
 }
 
+enum PreparedImportPlan {
+    FileDb(crate::file_import::Plan),
+    Mssql(PreparedSqlImport),
+}
+
+struct PreparedSqlImport {
+    source_dir: PathBuf,
+    prefixes: Vec<String>,
+    files: Vec<String>,
+    fingerprints: Vec<(String, [u8; 32])>,
+    verify: bool,
+}
+
 struct State {
     output: Output,
     initialized: bool,
@@ -468,7 +481,7 @@ struct State {
     entries: Vec<Entry>,
     /// Open infobases by id.
     sessions: HashMap<String, Session>,
-    import_plans: HashMap<String, (String, u64, crate::file_import::Plan)>,
+    import_plans: HashMap<String, (String, u64, PreparedImportPlan)>,
     connection_epoch: u64,
     agent: Option<agent::Bound>,
 }
@@ -863,24 +876,137 @@ impl State {
 
     fn prepare_import(&mut self, params: ImportParams) -> Result<Value, RpcError> {
         let session = self.session(&params.infobase)?;
-        let ConfigSource::FileDb(target) = session.configuration.source() else {
-            return Err(RpcError::invalid_params(
-                "safe preflight currently requires a file-db connection",
-            ));
+        let (plan, summary) = match session.configuration.source() {
+            ConfigSource::FileDb(target) => {
+                let plan = crate::file_import::prepare(
+                    target,
+                    &params.source_dir,
+                    &crate::file_import::Selection {
+                        files: params.files,
+                        objects: params.objects,
+                        changed: params.changed,
+                    },
+                    session.configuration.platform(),
+                )
+                .map_err(failure)?;
+                let summary = json!(plan.summary());
+                (PreparedImportPlan::FileDb(plan), summary)
+            }
+            ConfigSource::Database { database, .. } => {
+                let database = database.clone();
+                let server = session.server.clone();
+                let platform = session.configuration.platform();
+                crate::settings::commands::check_tree(platform, &params.source_dir, &database)
+                    .map_err(failure)?;
+                if !params.changed && params.objects.is_empty() && params.files.is_empty() {
+                    return Err(RpcError::invalid_params(
+                        "specify objects, files, or changed: true",
+                    ));
+                }
+                let mut prefixes = Vec::new();
+                for name in &params.objects {
+                    prefixes.extend(objects::source_prefixes(name).ok_or_else(|| {
+                        RpcError::new(
+                            codes::UNKNOWN_OBJECT,
+                            format!("{name} is not an object name"),
+                        )
+                    })?);
+                }
+                let mut files = Vec::new();
+                for file in &params.files {
+                    if !objects::safe_relative_export_path(file) {
+                        return Err(RpcError::invalid_params(format!(
+                            "invalid relative file selector: {file}"
+                        )));
+                    }
+                    files.push(file.replace('\\', "/"));
+                }
+                if params.changed {
+                    let statuses = session
+                        .configuration
+                        .status(None, &params.source_dir, &|_, _, _| {})
+                        .map_err(failure)?;
+                    for status in statuses {
+                        if matches!(
+                            status.status,
+                            objects::StatusKind::Modified | objects::StatusKind::NotInBase
+                        ) && let Some(object_prefixes) = objects::source_prefixes(&status.object)
+                        {
+                            prefixes.extend(object_prefixes);
+                        }
+                    }
+                }
+                let all_files = crate::load::relative_files(&params.source_dir).map_err(failure)?;
+                for file in &files {
+                    if !all_files.contains(file) {
+                        return Err(RpcError::invalid_params(format!(
+                            "selected source file does not exist: {file}"
+                        )));
+                    }
+                }
+                if !prefixes.is_empty() && !files.is_empty() {
+                    for file in files.drain(..) {
+                        if let Some(owner) = objects::object_of_path(&file)
+                            && let Some(owner_prefixes) = objects::source_prefixes(&owner)
+                        {
+                            prefixes.extend(owner_prefixes);
+                        } else {
+                            prefixes.push(file);
+                        }
+                    }
+                }
+                prefixes.sort();
+                prefixes.dedup();
+                files.sort();
+                files.dedup();
+
+                let selectors: Vec<&str> = if prefixes.is_empty() {
+                    files.iter().map(String::as_str).collect()
+                } else {
+                    prefixes.iter().map(String::as_str).collect()
+                };
+                let matched_files: Vec<String> = all_files
+                    .into_iter()
+                    .filter(|path| {
+                        selectors.iter().any(|prefix| {
+                            let clean = prefix.trim_end_matches('/');
+                            path == clean
+                                || path
+                                    .strip_prefix(clean)
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    })
+                    .collect();
+                if matched_files.is_empty() && !params.changed {
+                    return Err(RpcError::invalid_params(
+                        "selected objects or files matched no files in sourceDir",
+                    ));
+                }
+                let fingerprints =
+                    hash_source_files(&params.source_dir, &matched_files).map_err(failure)?;
+                let summary = json!({
+                    "backend": "mssql-configsave",
+                    "target": format!("{server}/{database}"),
+                    "prefixes": selectors,
+                    "files": matched_files,
+                    "missingReferences": [],
+                    "ready": true,
+                });
+                let plan = PreparedImportPlan::Mssql(PreparedSqlImport {
+                    source_dir: params.source_dir,
+                    prefixes,
+                    files,
+                    fingerprints,
+                    verify: params.verify.unwrap_or(true),
+                });
+                (plan, summary)
+            }
+            ConfigSource::RowsDir(_) => {
+                return Err(offline("objects/import/prepare", session));
+            }
         };
-        let plan = crate::file_import::prepare(
-            target,
-            &params.source_dir,
-            &crate::file_import::Selection {
-                files: params.files,
-                objects: params.objects,
-                changed: params.changed,
-            },
-            session.configuration.platform(),
-        )
-        .map_err(failure)?;
         let token = uuid::Uuid::new_v4().to_string();
-        let result = json!({"plan": token, "preflight": plan.summary()});
+        let result = json!({"plan": token, "preflight": summary});
         // One pending confirmation per connection, bounded across the window.
         self.import_plans
             .retain(|_, (id, _, _)| id != &params.infobase);
@@ -897,7 +1023,7 @@ impl State {
             if !params.confirm {
                 return Err(RpcError::new(
                     codes::CONFIRMATION_REQUIRED,
-                    "confirm the prepared file import before publication",
+                    "confirm the prepared import before publication",
                 ));
             }
             let (id, epoch, plan) = self.import_plans.remove(token).ok_or_else(|| {
@@ -909,15 +1035,52 @@ impl State {
                 ));
             }
             let session = self.session(&params.infobase)?;
-            let ConfigSource::FileDb(target) = session.configuration.source() else {
-                return Err(RpcError::invalid_params(
-                    "connection changed since preflight",
-                ));
+            return match plan {
+                PreparedImportPlan::FileDb(plan) => {
+                    let ConfigSource::FileDb(target) = session.configuration.source() else {
+                        return Err(RpcError::invalid_params(
+                            "connection changed since preflight",
+                        ));
+                    };
+                    let report = plan.publish(target).map_err(failure)?;
+                    Ok(
+                        json!({"report": {"backend":"file-db-partial-configsave", "stagedRows":report.rows_after, "backup":report.backup}}),
+                    )
+                }
+                PreparedImportPlan::Mssql(plan) => {
+                    let ConfigSource::Database { .. } = session.configuration.source() else {
+                        return Err(RpcError::invalid_params(
+                            "connection changed since preflight",
+                        ));
+                    };
+                    verify_source_fingerprints(
+                        &plan.source_dir,
+                        &plan.prefixes,
+                        &plan.files,
+                        &plan.fingerprints,
+                    )
+                    .map_err(failure)?;
+                    if plan.prefixes.is_empty() && plan.files.is_empty() {
+                        return Ok(json!({
+                            "report": {
+                                "backend": "mssql-configsave",
+                                "stagedRows": 0,
+                                "skipped": true,
+                            }
+                        }));
+                    }
+                    let report = sql_stage::stage_prepared(
+                        session,
+                        plan.source_dir,
+                        plan.prefixes,
+                        plan.files,
+                        plan.verify,
+                        true,
+                    )
+                    .map_err(failure)?;
+                    Ok(json!({ "report": report }))
+                }
             };
-            let report = plan.publish(target).map_err(failure)?;
-            return Ok(
-                json!({"report": {"backend":"file-db-partial-configsave", "stagedRows":report.rows_after, "backup":report.backup}}),
-            );
         }
         if !params.files.is_empty() || params.changed {
             return Err(RpcError::invalid_params(
@@ -984,6 +1147,52 @@ impl State {
             "verdict": verdict,
         }))
     }
+}
+
+fn hash_source_files(
+    source_dir: &std::path::Path,
+    files: &[String],
+) -> anyhow::Result<Vec<(String, [u8; 32])>> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(files.len());
+    for rel in files {
+        let bytes = std::fs::read(source_dir.join(rel))?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        out.push((rel.clone(), digest));
+    }
+    Ok(out)
+}
+
+fn verify_source_fingerprints(
+    source_dir: &std::path::Path,
+    prefixes: &[String],
+    files: &[String],
+    expected: &[(String, [u8; 32])],
+) -> anyhow::Result<()> {
+    let all_files = crate::load::relative_files(source_dir)?;
+    let selectors: Vec<&str> = if prefixes.is_empty() {
+        files.iter().map(String::as_str).collect()
+    } else {
+        prefixes.iter().map(String::as_str).collect()
+    };
+    let current_files: Vec<String> = all_files
+        .into_iter()
+        .filter(|path| {
+            selectors.iter().any(|prefix| {
+                let clean = prefix.trim_end_matches('/');
+                path == clean
+                    || path
+                        .strip_prefix(clean)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .collect();
+    let current = hash_source_files(source_dir, &current_files)?;
+    anyhow::ensure!(
+        current == expected,
+        "source files changed since objects/import/prepare; prepare again before importing"
+    );
+    Ok(())
 }
 
 fn offline(method: &str, session: &Session) -> RpcError {
