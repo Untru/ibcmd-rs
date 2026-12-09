@@ -355,14 +355,23 @@ fn write_form_bodies_current(
                 write_edt_chart_sidecars(form_dir, body)?;
                 write_edt_planner_sidecars(form_dir, body)?;
                 write_edt_list_settings_sidecars(form_dir, &form.body)?;
-                if !form.body.conditional_appearance.is_empty() {
-                    write_file(
-                        &crate::form_read::conditional_appearance_sidecar_path(form_dir),
-                        &formats_xml::form::write_conditional_appearance_dcssca_with_framing(
+                write_edt_graphical_scheme_sidecars(form_dir, &form.body)?;
+                if form.body.source_conditional_appearance_present {
+                    let bytes = if form.body.conditional_appearance.is_empty() {
+                        formats_xml::form::write_empty_conditional_appearance_dcssca_with_framing(
+                            form.body.ca_envelope_without_lf_pal,
+                            form.body.source_dcssca_lf,
+                        )
+                    } else {
+                        formats_xml::form::write_conditional_appearance_dcssca_with_framing(
                             &form.body.conditional_appearance,
                             form.body.ca_envelope_without_lf_pal,
                             form.body.source_dcssca_lf,
-                        ),
+                        )
+                    };
+                    write_file(
+                        &crate::form_read::conditional_appearance_sidecar_path(form_dir),
+                        &bytes,
                     )?;
                 }
             }
@@ -944,4 +953,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ConvertError::Write { .. }), "got {err:?}");
     }
+}
+
+/// Emit every attached EDT `Attributes/<attr>/ExtInfo/GraphicalScheme.scheme` body verbatim
+/// beside the form body (mirror of `form_read::attach_edt_graphical_scheme_sidecars`). The
+/// typed form codec keeps these bodies verbatim, so a same-dialect write reproduces them.
+fn write_edt_graphical_scheme_sidecars(form_dir: &Path, body: &FormBody) -> Result<(), ConvertError> {
+    for (attr_name, bytes) in &body.source_graphical_schemes {
+        let path = crate::form_read::graphical_scheme_sidecar_path(form_dir, attr_name);
+        write_file(&path, bytes)?;
+    }
+    Ok(())
 }

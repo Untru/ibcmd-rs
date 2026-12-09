@@ -650,6 +650,35 @@ fn inspect(
     Ok((kind, descriptor, uuid))
 }
 
+/// Canonical comparison form of a source path: Unicode NFC.
+///
+/// A directory tree can carry two spellings of the same name: macOS stores an
+/// extracted archive's decomposed (NFD) names, while a freshly written tree
+/// keeps the composed (NFC) spelling the writer was handed. Identity between a
+/// source entry and its regenerated body is the same file, not the same byte
+/// sequence of the name, so accounting matches on the NFC form. The stored
+/// path is never rewritten — physical I/O and the published tree keep the
+/// source spelling. For an all-ASCII path (the overwhelming majority, and every
+/// path on Linux/Windows unless the source itself is decomposed) this is a
+/// borrow/no-op.
+pub(crate) fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.is_ascii() {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    use unicode_normalization::UnicodeNormalization;
+    let normalized = path.nfc().collect::<String>();
+    if normalized == path {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(normalized)
+    }
+}
+
+/// Same file despite a name-spelling difference: equal, or equal after NFC.
+pub(crate) fn paths_equivalent(left: &str, right: &str) -> bool {
+    left == right || normalized_path(left) == normalized_path(right)
+}
+
 pub(crate) fn compare_bodies(
     source: &Inventory,
     rebuilt: &Inventory,
@@ -658,7 +687,7 @@ pub(crate) fn compare_bodies(
 ) -> Result<bool, EdtError> {
     let left = &source.entries[index];
     let right = &rebuilt.entries[other];
-    if left.path != right.path {
+    if !paths_equivalent(&left.path, &right.path) {
         return Ok(false);
     }
     if left.digest == right.digest && left.byte_len == right.byte_len {
@@ -671,6 +700,34 @@ pub(crate) fn compare_bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nfc_paths_match_decomposed_source_spelling_only_by_identity() {
+        // "й" / "у" — the decomposed form macOS stores for a name extracted from an
+        // archive; the composed form is what an EDT writer is handed.
+        let composed = "Catalogs/ВК_ВидыСвязейУправленческойСтруктуры/ObjectModule.bsl";
+        let decomposed =
+            "Catalogs/ВК_ВидыСвязеи\u{0306}Управленческои\u{0306}Структуры/ObjectModule.bsl";
+        assert_ne!(composed, decomposed);
+        assert_eq!(normalized_path(decomposed).as_ref(), composed);
+        assert!(paths_equivalent(composed, decomposed));
+        assert!(paths_equivalent(decomposed, composed));
+        // The ASCII fast path is a borrow and a no-op.
+        assert!(matches!(
+            normalized_path("CommonModules/Модуль/Module.bsl"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            normalized_path("CommonModules/Модуль/Module.bsl"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A genuinely different name is not folded into a match.
+        assert!(!paths_equivalent(
+            "Catalogs/Первый/ObjectModule.bsl",
+            "Catalogs/Второй/ObjectModule.bsl"
+        ));
+    }
+
     #[test]
     #[ignore = "hash-bound genuine opaque SOAP template; read-only source, F owned snapshots"]
     fn genuine_opaque_template_names_remain_byte_exact() {
@@ -786,6 +843,7 @@ mod tests {
             body: Some(original.to_vec()),
             pages: Vec::new(),
             resources: Vec::new(),
+            source_edt_lf: false,
         });
         config.objects.push(template);
         config.objects.push(help_owner);

@@ -1117,6 +1117,14 @@ pub struct Template {
     /// байт-идентичными).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<(String, Vec<u8>)>,
+    /// Source-only lexical framing of the template's verbatim sidecar
+    /// (`TextDocument` body / `HTMLDocument` page manifest): `true` when the EDT
+    /// source spelled every newline as a bare LF. Body values stay authoritative;
+    /// the facet only lets a same-dialect write reproduce the source framing
+    /// byte-for-byte instead of applying the dialect's CRLF export convention.
+    /// Excluded from serialization like other source-only wire facets.
+    #[serde(skip)]
+    pub source_edt_lf: bool,
 }
 
 /// Корень семантического IR — конфигурация как поток объектов (§1.1

@@ -281,6 +281,14 @@ fn accounting(
         Failed(Option<(String, String)>),
     }
     const ACCOUNTING_CHUNK_SIZE: usize = 256;
+    // A regenerated tree carries the writer's composed (NFC) name spelling, while the
+    // source tree may carry the decomposed (NFD) spelling the filesystem stored. Match
+    // the two as the same file; the emitted accounting path stays the source spelling.
+    let rebuilt_index = normalized_body_index(rebuilt)?;
+    let restored_normalized = restored_forms
+        .iter()
+        .map(|path| disk::normalized_path(path).into_owned())
+        .collect::<std::collections::BTreeSet<_>>();
     let mut accounting = Vec::with_capacity(source.entries.len());
     let mut failures = Vec::new();
     let mut count = 0usize;
@@ -297,9 +305,9 @@ fn accounting(
                         Ok(bytes) => bytes,
                         Err(error) => return EntryOutcome::Fatal(error),
                     };
-                    let generated = match rebuilt
-                        .entry(&entry.path)
-                        .map(|i| rebuilt.read_entry(i))
+                    let generated = match rebuilt_index
+                        .get(disk::normalized_path(&entry.path).as_ref())
+                        .map(|other| rebuilt.read_entry(*other))
                         .transpose()
                     {
                         Ok(bytes) => bytes,
@@ -329,17 +337,27 @@ fn accounting(
                         }),
                     };
                 }
-                let result = match rebuilt.entry(&entry.path) {
+                let rebuilt_entry = rebuilt_index
+                    .get(disk::normalized_path(&entry.path).as_ref())
+                    .copied();
+                let result = match rebuilt_entry {
                     Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
                         Ok(Some(Disposition::Converted))
                     }
                     Some(other) => {
                         disk::compare_bodies(source, rebuilt, index, other).map(|same| {
-                            (same || restored_forms.contains(&entry.path))
-                                .then_some(Disposition::Converted)
+                            (same
+                                || restored_normalized
+                                    .contains(disk::normalized_path(&entry.path).as_ref()))
+                            .then_some(Disposition::Converted)
                         })
                     }
                     None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
+                        Ok(Some(Disposition::Retained))
+                    }
+                    None if format == Format::Edt
+                        && orphan_common_module_source(source, &entry.path) =>
+                    {
                         Ok(Some(Disposition::Retained))
                     }
                     None => Ok(None),
@@ -350,14 +368,14 @@ fn accounting(
                         disposition,
                     }),
                     outcome if capture_details => {
-                        let reason =
-                            outcome
-                                .err()
-                                .map(|error| error.to_string())
-                                .unwrap_or_else(|| {
-                                    "source file has no complete regenerated body/descriptor"
-                                        .to_owned()
-                                });
+                        let reason = match outcome {
+                            Err(error) => error.to_string(),
+                            _ if rebuilt_entry.is_none() => {
+                                "source file has no regenerated body/descriptor entry".to_owned()
+                            }
+                            _ => "body codec did not regenerate all source bytes/semantics"
+                                .to_owned(),
+                        };
                         EntryOutcome::Failed(Some((
                             entry.path.clone(),
                             reason.chars().take(1024).collect::<String>(),
@@ -375,7 +393,7 @@ fn accounting(
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| EdtError::new("file failure count overflow"))?;
-                    if failures.len() < 128
+                    if failures.len() < 4096
                         && let Some((path, reason)) = detail
                     {
                         failures.push(format!("{path}: {reason}"));
@@ -386,12 +404,41 @@ fn accounting(
     }
     if count != 0 {
         return Err(EdtError::new(format!(
-            "{count} source files failed complete body accounting (showing first {}):\n{}",
+            "{count} source files failed complete body accounting (showing {}):\n{}",
             failures.len(),
             failures.join("\n")
         )));
     }
     Ok(accounting)
+}
+/// Index a regenerated tree by the NFC form of its paths (see [`disk::normalized_path`]).
+/// Two entries folding to the same file is an ambiguity, not a match: fail closed.
+
+fn normalized_body_index(rebuilt: &Inventory) -> Result<BTreeMap<String, usize>, EdtError> {
+    let mut index = BTreeMap::new();
+    for (position, entry) in rebuilt.entries.iter().enumerate() {
+        let key = disk::normalized_path(&entry.path).into_owned();
+        if index.insert(key, position).is_some() {
+            return Err(EdtError::new(format!(
+                "{}: regenerated tree has two paths that normalize to the same file",
+                entry.path
+            )));
+        }
+    }
+    Ok(index)
+}
+/// A `CommonModules/<name>/Module.bsl` whose directory carries no `<name>.mdo`: the EDT
+/// project holds it as a stray workspace artifact that the roster-driven metadata reader
+/// cannot see (it is absent from `Configuration.mdo`). Both dialects ignore it, so the
+/// conversion accounts it as source-only instead of failing the whole project. A module
+/// belonging to a declared object is still a hard failure when its body cannot regenerate.
+fn orphan_common_module_source(source: &Inventory, path: &str) -> bool {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.len() != 3 || parts[0] != "CommonModules" || parts[2] != "Module.bsl" {
+        return false;
+    }
+    let descriptor = format!("CommonModules/{}/{}.mdo", parts[1], parts[1]);
+    source.entry(&descriptor).is_none()
 }
 fn xml_to_edt(
     source: &DirectorySource,
