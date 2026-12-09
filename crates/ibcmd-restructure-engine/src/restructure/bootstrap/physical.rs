@@ -1021,6 +1021,19 @@ pub(super) fn build(
     })
 }
 
+/// The standalone nested-source projection appends to an empty seed. The
+/// native first publication inserts its reference properties before the
+/// global owner and renders them in the ordinary map iteration order.
+pub(super) fn order_compact_external_help(input: &[u8]) -> Result<Vec<u8>> {
+    let mut entries = HelpProps::parse(input)?.entries;
+    ensure!(
+        entries.first().is_some_and(|entry| entry.key == NIL_UUID),
+        "missing initial global property owner"
+    );
+    entries.rotate_left(1);
+    Ok(ordered_help(entries)?.render())
+}
+
 fn ordered_help(entries: Vec<HelpEntry>) -> Result<HelpProps> {
     let order = iteration_order(entries.iter().map(|entry| entry.key.as_str()))?
         .into_iter()

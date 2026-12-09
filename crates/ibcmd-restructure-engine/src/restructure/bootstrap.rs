@@ -213,7 +213,16 @@ fn normalized<'a>(
 /// physical schema or caches are not implemented is refused before a plan is
 /// returned; callers must not substitute promotion-only success for that error.
 pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
-    plan_with(input, options, false, None)
+    plan_with(input, options, NestedExternalSources::Disabled, None)
+}
+
+/// Plan the measured compact first PostgreSQL external-source cohort.
+/// The executor owns the empty physical preimage and exact target build.
+pub fn plan_postgres_first(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+) -> Result<BootstrapPlan> {
+    plan_with(input, options, NestedExternalSources::CompactFirst, None)
 }
 
 /// Plan the measured empty ExchangePlan on a File target with an exact build.
@@ -225,7 +234,7 @@ pub fn plan_file_exchange(
     plan_with(
         input,
         options,
-        false,
+        NestedExternalSources::Disabled,
         Some(exchange_plan::Seed::File(clock)),
     )
 }
@@ -239,7 +248,7 @@ pub fn plan_mssql_exchange(
     plan_with(
         input,
         options,
-        false,
+        NestedExternalSources::Disabled,
         Some(exchange_plan::Seed::SqlServer(clock)),
     )
 }
@@ -251,13 +260,25 @@ pub fn plan_postgres_recovery(
     input: &BootstrapInput,
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
-    plan_with(input, options, true, None)
+    plan_with(
+        input,
+        options,
+        NestedExternalSources::RetainedRecovery,
+        None,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedExternalSources {
+    Disabled,
+    CompactFirst,
+    RetainedRecovery,
 }
 
 fn plan_with(
     input: &BootstrapInput,
     options: &BootstrapOptions,
-    retained_external_sources: bool,
+    external_source_scope: NestedExternalSources,
     exchange_seed: Option<exchange_plan::Seed>,
 ) -> Result<BootstrapPlan> {
     ensure!(
@@ -572,7 +593,7 @@ fn plan_with(
                     );
                 }
             } else if kind == external_layout::KIND {
-                if retained_external_sources
+                if external_source_scope != NestedExternalSources::Disabled
                     && let Some(graph) = nested_external_sources::index_staged_graph(
                         &row,
                         &names,
@@ -631,6 +652,19 @@ fn plan_with(
                 .any(|(kind, owners)| { kind == external_layout::KIND && owners.len() == 1 }),
             "unmeasured retained external-source owner census"
         );
+        if external_source_scope == NestedExternalSources::CompactFirst {
+            let standalone = root_facts.children.iter().all(|(kind, objects)| {
+                objects.is_empty() || matches!(kind.as_str(), LANGUAGE_KIND | external_layout::KIND)
+            });
+            let has_one_language = root_facts
+                .children
+                .iter()
+                .any(|(kind, objects)| kind == LANGUAGE_KIND && objects.len() == 1);
+            ensure!(
+                standalone && has_one_language,
+                "first PostgreSQL nested external source requires its measured standalone cohort"
+            );
+        }
     }
     context.names.validate_unique_logical_names()?;
     decode_object("Configuration", &root, &context)
@@ -1021,6 +1055,10 @@ fn plan_with(
         generated_owners,
     )?;
     validate_schema_census(&physical.schema)?;
+    if external_source_scope == NestedExternalSources::CompactFirst && !external_graphs.is_empty() {
+        let help = physical::order_compact_external_help(&service[protocol::rows::HELP_PROPS])?;
+        service.insert(protocol::rows::HELP_PROPS, help);
+    }
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {
             CATALOG_KIND => crate::restructure::object::ObjectKind::Catalog,

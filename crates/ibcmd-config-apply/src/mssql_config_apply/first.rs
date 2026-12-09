@@ -23,6 +23,9 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use enum_order::recovery::{EnumPlanning, EnumSealInputs, PreimageReceipt};
 
 use crate::{
     portable::{self, ExistingStructuralBuild, PublicationPlan},
@@ -51,6 +54,7 @@ pub(super) struct PortablePublication {
     source: ConfigurationSnapshot,
     publication: PublicationPlan,
     layout: layout::Layout,
+    enum_seal: Option<EnumSealInputs>,
 }
 
 pub(super) fn plan(
@@ -177,14 +181,14 @@ pub(super) fn try_plan_existing_template_omission(
 }
 
 fn existing_binding(
-    options: &ConfigApplyOptions,
+    database: &str,
+    platform: crate::mssql_platform_profile::MssqlNativePlatformProfile,
     layout: &layout::Layout,
     offset: Option<i64>,
 ) -> String {
     format!(
-        "{}|{}|{}|{offset:?}",
-        options.platform_profile.id(),
-        options.database,
+        "{}|{database}|{}|{offset:?}",
+        platform.id(),
         layout.digest()
     )
 }
@@ -227,6 +231,16 @@ fn plan_portable(
         }
         _ => BootstrapProfile::Platform83,
     };
+    let enum_planning = if let Mode::ExistingEnumOrder(build) = mode {
+        Some(EnumPlanning {
+            build,
+            mobile_generation: Uuid::new_v4().into_bytes(),
+            clock: sql_clock(&now)?.to_owned(),
+            offset,
+        })
+    } else {
+        None
+    };
     let (publication, layout) = match mode {
         Mode::First => {
             let bootstrap = BootstrapOptions {
@@ -264,15 +278,18 @@ fn plan_portable(
             let layout = layout::Layout::read(client, &options.database, storage, false)?;
             let mut context = portable::ChangeContext::verified(
                 &source,
-                existing_binding(options, &layout, offset),
+                existing_binding(&options.database, options.platform_profile, &layout, offset),
                 profile,
                 portable::registration_work(&source)?,
             )?;
             if let Some(omission) = omission {
                 context = context.with_retained_template_omission(omission);
             }
-            if let Mode::ExistingEnumOrder(build) = mode {
-                context = context.with_mssql_enum_order(build);
+            if let Some(planning) = &enum_planning {
+                context = context.with_mssql_enum_order(
+                    planning.build,
+                    Uuid::from_bytes(planning.mobile_generation),
+                );
             }
             let publication = portable::plan_change(&source, &context, &now)?;
             (publication, layout)
@@ -290,6 +307,12 @@ fn plan_portable(
     } else {
         None
     };
+    let enum_seal = enum_planning
+        .zip(ordinal_publication.as_ref())
+        .map(|(planning, ordinals)| EnumSealInputs {
+            planning,
+            relation_id: ordinals.object_id,
+        });
     let script = match mode {
         Mode::First => render(&source, &publication, options, offset, &layout)?,
         Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
@@ -380,7 +403,11 @@ fn plan_portable(
     report
         .warnings
         .extend(publication.warnings().iter().cloned());
-    report.warnings.push(if mode == Mode::First {"First-publication recovery retains only changed preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required."} else {"Portable existing-module recovery retains changed active and staged preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required."}.into());
+    report.warnings.push(match mode {
+        Mode::First => "First-publication recovery retains only changed preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required.",
+        Mode::ExistingEnumOrder(_) => "A committed Enum permutation can be restored with mssql-config-recover when its artifact has a verified commit confirmation.",
+        _ => "Portable existing-module recovery retains changed active and staged preimages; executable post-commit inverse is not supported. Keep an explicit database backup when post-commit recovery is required.",
+    }.into());
     Ok(ConfigApplyPlan {
         report,
         script: Some(script),
@@ -396,6 +423,7 @@ fn plan_portable(
             source,
             publication,
             layout,
+            enum_seal,
         }),
     })
 }
@@ -849,24 +877,25 @@ fn transaction(database: &str) -> Result<String> {
     ))
 }
 
-fn finish(sql: &mut String, rehearse: bool) {
-    sql.push_str(if rehearse {
-        "ROLLBACK TRANSACTION;\n"
-    } else {
-        "COMMIT TRANSACTION;\n"
-    });
+fn finish(sql: &mut String, rehearse: bool, held: bool) {
+    if rehearse {
+        sql.push_str("ROLLBACK TRANSACTION;\n");
+    } else if !held {
+        sql.push_str("COMMIT TRANSACTION;\n");
+    }
     sql.push_str(
         "END TRY\nBEGIN CATCH\nIF @@TRANCOUNT>0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
     );
 }
 
-fn assert_exclusive(sql: &mut String, options: &ConfigApplyOptions) {
-    if options.exclusivity == Exclusivity::SqlSessions {
-        sql.push_str(&crate::mssql_platform_profile::session_visibility_gate(
-            code::NO_VIEW_SERVER_STATE,
-        ));
-        writeln!(sql, "IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process=1 AND session_id<>@@SPID AND database_id=DB_ID() AND ISNULL(host_process_id,-1)<>{}{}) THROW {},'another session is connected to the database',1;",std::process::id(),crate::mssql_platform_profile::session_exemption(&options.own_ras_processes),code::OTHER_SESSIONS).unwrap();
-    }
+fn assert_exclusive(
+    sql: &mut String,
+    own_ras_processes: &[crate::mssql_platform_profile::OwnRasProcess],
+) {
+    sql.push_str(&crate::mssql_platform_profile::session_visibility_gate(
+        code::NO_VIEW_SERVER_STATE,
+    ));
+    writeln!(sql, "IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process=1 AND session_id<>@@SPID AND database_id=DB_ID() AND ISNULL(host_process_id,-1)<>{}{}) THROW {},'another session is connected to the database',1;",std::process::id(),crate::mssql_platform_profile::session_exemption(own_ras_processes),code::OTHER_SESSIONS).unwrap();
 }
 
 fn guarded_begin(
@@ -880,7 +909,14 @@ fn guarded_begin(
     if let Some(original) = &options.source_preimages {
         sql.push_str(&original.precondition_sql(&options.database)?);
     }
-    assert_exclusive(&mut sql, options);
+    if options.exclusivity == Exclusivity::SqlSessions {
+        assert_exclusive(&mut sql, &options.own_ras_processes);
+    }
+    guard_layout(&mut sql, offset, layout);
+    Ok(sql)
+}
+
+fn guard_layout(sql: &mut String, offset: Option<i64>, layout: &layout::Layout) {
     sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
     // An empty main Config cannot bootstrap against pre-existing extensions.
@@ -889,7 +925,6 @@ fn guarded_begin(
         writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57304,'first publication lacks an extension storage table',1; IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK))<>0 THROW 57304,'first publication found existing extension state',1;").unwrap();
     }
     sql.push_str(&layout.guard_sql());
-    Ok(sql)
 }
 
 fn staged_filter(source: &ConfigurationSnapshot) -> String {
@@ -974,7 +1009,7 @@ fn render(
     }
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
-    finish(&mut sql, options.rehearse);
+    finish(&mut sql, options.rehearse, false);
     Ok(sql)
 }
 
@@ -990,7 +1025,12 @@ fn render_existing_module(
     ordinal_publication: Option<&enum_order::Publication<'_>>,
 ) -> Result<String> {
     plan.require_source(source)?;
-    plan.require_context_binding(&existing_binding(options, layout, offset))?;
+    plan.require_context_binding(&existing_binding(
+        &options.database,
+        options.platform_profile,
+        layout,
+        offset,
+    ))?;
     let output = plan.output();
     ensure!(
         !source.active.is_empty()
@@ -1038,17 +1078,21 @@ fn render_existing_module(
     assert_snapshot(&mut sql, output)?;
     sql.push_str(&layout.guard_sql());
     writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module registration preimage changed',1;").unwrap();
-    finish(&mut sql, options.rehearse);
+    finish(&mut sql, options.rehearse, ordinal_publication.is_some());
     Ok(sql)
 }
 
 impl PortablePublication {
+    pub(super) fn seals_enum_commit(&self) -> bool {
+        self.enum_seal.is_some()
+    }
+
     pub(super) fn write_recovery(
         &self,
         options: &ConfigApplyOptions,
         dir: &Path,
         token: &str,
-    ) -> Result<()> {
+    ) -> Result<PreimageReceipt> {
         // Never replace an earlier successful run's preimages.
         fs::create_dir_all(dir.parent().context("recovery directory has no parent")?)?;
         fs::create_dir(dir)
@@ -1099,11 +1143,14 @@ impl PortablePublication {
             }
             let bytes = serde_json::to_vec(&payload)?;
             write("changed-preimages.json", &bytes)?;
-            Some(hex_lower(&Sha256::digest(&bytes)))
+            Some((
+                hex_lower(&Sha256::digest(&bytes)),
+                u64::try_from(bytes.len())?,
+            ))
         } else {
             None
         };
-        let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages,"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
+        let mut manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication_preimage","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&output.fingerprint()?),"physical_layout_sha256":self.layout.digest(),"preimages_sha256":preimages.as_ref().map(|(digest, _)| digest),"changed_params":params,"changed_files":files,"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs,"rehearsal":options.rehearse,"post_commit_inverse":"unsupported pending precommit ownership proof"});
         if self.mode != Mode::First {
             manifest["kind"] = serde_json::json!(match self.mode {
                 Mode::ExistingTemplateOmission =>
@@ -1115,6 +1162,10 @@ impl PortablePublication {
         }
         if let Some(order) = self.publication.enum_order() {
             manifest["enum_relation"] = serde_json::json!(order.before.table());
+            if keeps_blobs {
+                manifest["post_commit_inverse"] =
+                    serde_json::json!("requires verified Enum commit confirmation");
+            }
         }
         if !self.publication.initial_rows().is_empty() {
             manifest["schema_version"] = serde_json::json!(2);
@@ -1124,13 +1175,27 @@ impl PortablePublication {
             "README.txt",
             if self.mode == Mode::First {
                 b"First-publication preimage evidence only. Transaction rollback leaves the database unchanged. An executable post-commit inverse is not emitted because generated table ownership must be proved independently. Retain an explicit SQL backup for post-commit recovery. This artifact intentionally excludes unchanged platform state.\n".as_slice()
+            } else if self.seals_enum_commit() {
+                b"Retained Enum permutation preimages. Run ibcmd-rs mssql-config-recover with the confirmed artifact and the original SQL Server target. Recovery requires the exact committed database postimage.\n".as_slice()
             } else {
                 b"Portable existing-module preimage evidence. The held transaction verifies the full postimage; only an independently confirmed rollback establishes unchanged state. An executable post-commit inverse is not currently emitted. Retain an explicit SQL backup for post-commit recovery.\n".as_slice()
             },
         )?;
-        write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
-        Ok(())
+        let manifest = serde_json::to_vec_pretty(&manifest)?;
+        write("manifest.json", &manifest)?;
+        Ok(PreimageReceipt {
+            manifest: hex_lower(&Sha256::digest(&manifest)),
+            payload: preimages,
+        })
     }
+}
+
+pub(super) fn recover_retained_enum_order(
+    client: &dyn SqlClient,
+    database: &str,
+    artifact: &Path,
+) -> Result<()> {
+    enum_order::recovery::recover(client, database, artifact)
 }
 
 #[cfg(test)]
@@ -1266,6 +1331,7 @@ mod tests {
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),
+                enum_seal: None,
             },
             options,
             dir,
@@ -1369,6 +1435,7 @@ mod tests {
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),
+                enum_seal: None,
             };
             let directory = scratch.join(format!("enum-{profile:?}"));
             first
