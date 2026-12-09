@@ -506,14 +506,26 @@ pub fn apply_overlay<C: OverlayCodec>(
     if let Some(configinfo_index) = plan.configinfo_index {
         let mut changed_payloads = Vec::with_capacity(plan.changed_keys.len());
         for key in &plan.changed_keys {
-            let entry = entries
+            let mut matching = entries
                 .iter()
-                .find(|entry| entry.logical_key().as_str() == key.as_str())
+                .filter(|entry| entry.logical_key().as_str() == key.as_str());
+            let first = matching
+                .next()
                 .ok_or_else(|| OverlayError::ConfigInfoCodec {
                     message: format!("changed entry `{key}` is missing from overlay image"),
                 })?;
-            changed_payloads.push((key.clone(), entry.packed_payload().to_vec()));
+            if matching.next().is_some() || first.multipart().part_count() != 1 {
+                return Err(OverlayError::ConfigInfoCodec {
+                    message: format!(
+                        "CFE configinfo refresh requires single-part entry `{key}` (found {} parts)",
+                        first.multipart().part_count()
+                    ),
+                });
+            }
+            changed_payloads.push((key.clone(), first.packed_payload().to_vec()));
         }
+        let original_before_sha256 =
+            Sha256Digest::for_bytes(base.entries()[configinfo_index].packed_payload()).to_string();
         let packed = codec
             .update_configinfo(&entries[configinfo_index], &changed_payloads)
             .map_err(|message| OverlayError::ConfigInfoCodec { message })?;
@@ -525,6 +537,20 @@ pub fn apply_overlay<C: OverlayCodec>(
             limits,
             &mut changes,
         )?;
+        // If the patch also explicitly replaced `configinfo`, collapse the
+        // intermediate record so the report reflects base -> final directly.
+        if let Some(last) = changes.pop() {
+            if let Some(previous) = changes
+                .iter_mut()
+                .find(|change| change.logical_key == CONFIGINFO_KEY)
+            {
+                previous.source = OverlayChangeSource::ConfigInfo;
+                previous.before_sha256 = original_before_sha256;
+                previous.after_sha256 = last.after_sha256;
+            } else {
+                changes.push(last);
+            }
+        }
     }
 
     // The retained budget the caller derived from its input, not the 512 MiB
@@ -606,14 +632,11 @@ fn preflight(
     let mut blockers = Vec::new();
     let mut entries = Vec::with_capacity(patch.len());
     let mut changed_keys = BTreeSet::<String>::new();
-    let mut explicit_configinfo = false;
     for (patch_index, entry) in patch.entries().iter().enumerate() {
         let target = entry.target();
         let key = target.key().as_str();
         let part = target.multipart().part_index();
-        if key == CONFIGINFO_KEY {
-            explicit_configinfo = true;
-        } else if key != VERSIONS_KEY {
+        if key != VERSIONS_KEY && key != CONFIGINFO_KEY {
             changed_keys.insert(key.to_owned());
         }
         if let StoragePatchOutcome::Unsupported { reason } = entry.outcome() {
@@ -680,7 +703,7 @@ fn preflight(
                 if requires_versions {
                     blockers.push(OverlayBlocker::MissingVersions);
                     (None, None)
-                } else if updates_configinfo && !explicit_configinfo {
+                } else if updates_configinfo {
                     match by_key.get(CONFIGINFO_KEY) {
                         None => (None, None),
                         Some(candidates) if candidates.len() != 1 => {
