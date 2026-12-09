@@ -42,6 +42,15 @@
 //! * **Text** is stored with every line break the XML carries as `\n` written
 //!   `\r\n`, which inverts the export's single `\r\n` -> `\n` replacement: no
 //!   stored condition on either corpus holds a bare `\n` or a bare `\r`.
+//! * **Empty and repeated object entries**: an `<object>` whose right list
+//!   renders empty is not stored (the row's table has no empty entry and the
+//!   exporter never prints one; no grant is lost) and an exact repetition of
+//!   an object block is stored once (the table is keyed by the object uuid).
+//!   Both occur in the installed-EDT 2026.2.2 export of ЗУП 3.1.38: one
+//!   empty `InformationRegister.ВК_КатегорииСотрудниковИспр` object and a
+//!   `DataProcessor.ВК_УстановкаФинансовыхАналитикДляНачислений` block
+//!   repeated three to four times. A repetition with different rights has no
+//!   stored shape and stays refused.
 //! * **Flags**: `setForNewObjects` and `setForAttributesByDefault` are `1` or
 //!   `4294967295`, `independentRightsOfChildObjects` is `1` or `0`.
 
@@ -181,6 +190,7 @@ pub fn source_input_matches(
     }
     let mut expected = parse_rights_xml(expected)?;
     let mut actual = parse_rights_xml(actual)?;
+    expected.objects = collapse_nonprinting_objects(std::mem::take(&mut expected.objects));
     expected
         .objects
         .sort_by(|left, right| left.name.cmp(&right.name));
@@ -208,6 +218,24 @@ pub fn source_input_matches(
     }
     expected.objects = projected;
     Ok(expected == actual)
+}
+
+/// Collapses the object entries a stored rights row cannot carry and the
+/// exporter therefore never prints: an object with no rendered right, and an
+/// exact repetition of an object block. A repetition that differs is kept, so
+/// the comparison still refuses a source the writer could not have stored.
+fn collapse_nonprinting_objects(objects: Vec<RightsObject>) -> Vec<RightsObject> {
+    let mut out: Vec<RightsObject> = Vec::with_capacity(objects.len());
+    for object in objects {
+        if object.rights.is_empty() {
+            continue;
+        }
+        match out.iter().position(|existing| existing.name == object.name) {
+            Some(index) if out[index] == object => continue,
+            _ => out.push(object),
+        }
+    }
+    out
 }
 
 fn source_envelope_supported(xml: &[u8]) -> bool {
@@ -307,18 +335,42 @@ pub fn write_role_rights_document(
     document: &RightsDocument,
     source: &dyn RoleRightsSource,
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
-    let mut names = HashSet::new();
+    // Objects whose right list renders empty are not stored and not printed
+    // again: the row's object table cannot carry a `{0,<uuid>}` entry with no
+    // rights (the exporter refuses it), and it holds no grant to lose. The
+    // installed EDT 2026.2.2 export of ЗУП 3.1.38 prints one such object
+    // (`InformationRegister.ВК_КатегорииСотрудниковИспр` in
+    // `Roles/ВК_ДобавлениеИзменениеКатегорийСотрудников`).
+    //
+    // The same export repeats one object block verbatim several times
+    // (`DataProcessor.ВК_УстановкаФинансовыхАналитикДляНачислений` occurs
+    // three to four times in two `ВК_ДобавлениеИзменениеРегистр…` roles). An
+    // exact repetition carries no second entry: the stored table is keyed by
+    // the object uuid. A repetition that differs is not this shape and stays
+    // refused.
+    let mut retained: Vec<&RightsObject> = Vec::with_capacity(document.objects.len());
+    let mut retained_by_name: BTreeMap<&str, &RightsObject> = BTreeMap::new();
+    for object in &document.objects {
+        if object.rights.is_empty() {
+            continue;
+        }
+        if let Some(existing) = retained_by_name.get(object.name.as_str()) {
+            if *existing != object {
+                return Err(RoleRightsRefusal::new(
+                    "duplicate object with different rights",
+                    object.name.clone(),
+                ));
+            }
+            continue;
+        }
+        retained_by_name.insert(object.name.as_str(), object);
+        retained.push(object);
+    }
     let mut object_refs = BTreeMap::<String, String>::new();
     let mut field_refs = BTreeMap::<String, String>::new();
-    let mut entries = Vec::with_capacity(document.objects.len());
-    let mut hashes = Vec::with_capacity(document.objects.len());
-    for object in &document.objects {
-        if !names.insert(object.name.as_str()) {
-            return Err(RoleRightsRefusal::new(
-                "duplicate object",
-                object.name.clone(),
-            ));
-        }
+    let mut entries = Vec::with_capacity(retained.len());
+    let mut hashes = Vec::with_capacity(retained.len());
+    for object in retained {
         let mut reference = resolve_object(&object.name, source)?;
         reference.adopted = source
             .is_adopted_object(&object.name)
@@ -1525,5 +1577,60 @@ mod tests {
             "{0,900e3c92-6e18-4874-846a-b28780b5b54c,-1,d066966a-ff6a-4a41-bd68-6191cab083bc,1,"
         ));
         assert!(plain.ends_with("\r\n},\r\n{0},1,1,0,4294967295}"));
+    }
+
+    fn object_block(name: &str, right: &str, value: bool) -> String {
+        format!(
+            "\t<object>\r\n\t\t<name>{name}</name>\r\n\t\t<right>\r\n\t\t\t<name>{right}</name>\r\n\t\t\t<value>{}</value>\r\n\t\t</right>\r\n\t</object>\r\n",
+            if value { "true" } else { "false" }
+        )
+    }
+
+    fn rights_document(objects: &str) -> String {
+        format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Rights xmlns=\"http://v8.1c.ru/8.2/roles\" version=\"2.20\">\r\n\t<setForNewObjects>false</setForNewObjects>\r\n\t<setForAttributesByDefault>true</setForAttributesByDefault>\r\n\t<independentRightsOfChildObjects>false</independentRightsOfChildObjects>\r\n{objects}</Rights>"
+        )
+    }
+
+    /// The installed-EDT 2026.2.2 export of ЗУП 3.1.38 carries one object with
+    /// no rights and repeats another object block verbatim. Neither adds a
+    /// stored entry, and the readback self-check has to agree: an empty right
+    /// list grants nothing and the row's table is keyed by the object uuid.
+    #[test]
+    fn empty_and_exactly_repeated_objects_are_stored_once_and_compare_equal() {
+        let duplicated = object_block("Catalog.A", "Read", true).repeat(2);
+        let empty = "\t<object>\r\n\t\t<name>Catalog.A.Attribute.B</name>\r\n\t</object>\r\n";
+        let source = rights_document(&format!("{duplicated}{empty}"));
+        let written = write_role_rights(source.as_bytes(), &Fixed).unwrap();
+        let plain = String::from_utf8(written.plain).unwrap();
+        assert_eq!(
+            plain
+                .matches("aaaaaaaa-0000-4000-8000-000000000001")
+                .count(),
+            1,
+            "the repeated object is stored once"
+        );
+        assert!(
+            !plain.contains("bbbbbbbb-0000-4000-8000-000000000002"),
+            "an object with no rights is not stored"
+        );
+        assert!(plain.contains("{10,\r\n{1,\r\n"));
+        // The exporter prints the single surviving object block.
+        let canonical = rights_document(&object_block("Catalog.A", "Read", true));
+        assert!(
+            source_input_matches(source.as_bytes(), canonical.as_bytes(), &Fixed).unwrap(),
+            "the readback comparison drops the nonprinting entries from the source"
+        );
+    }
+
+    #[test]
+    fn a_repeated_object_with_different_rights_stays_refused() {
+        let source = rights_document(&format!(
+            "{}{}",
+            object_block("Catalog.A", "Read", true),
+            object_block("Catalog.A", "Read", false)
+        ));
+        let refusal = write_role_rights(source.as_bytes(), &Fixed).unwrap_err();
+        assert_eq!(refusal.class, "duplicate object with different rights");
     }
 }
