@@ -696,6 +696,11 @@ pub(crate) fn designer_data_attribute_named(
     if let Some(cs) = &a.chart_settings {
         el.push(super::super::chart::designer_chart_settings(cs)?);
     }
+    // Планировщик — Designer-инлайн `<Settings xmlns:pl=… xsi:type="pl:Planner">` (EDT держит
+    // тело в сайдкаре `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs`, транскодит pipeline).
+    if let Some(ps) = &a.planner_settings {
+        el.push(super::super::planner::write_designer_planner_settings(ps)?);
+    }
     // `<Settings xsi:type="DynamicList">` — динамический список, ПОСЛЕДНИМ (после UseAlways/
     // FunctionalOptions; corpus fact ВыборКонтакта/АдреснаяКнига).
     if let Some(dl) = &a.dynamic_list {

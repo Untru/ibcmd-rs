@@ -1506,6 +1506,15 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 == formats_xml::form::read_chart_sidecar(b).map_err(EdtError::source)?,
         );
     }
+    if chart_sidecar_path && parts.last().copied() == Some("PlannerSettings.pnrs") {
+        // The strict planner codec accounts for every source node and attribute.
+        // Compare the complete typed settings; the sparse EDT sidecar and the dense
+        // Designer inline block are two serializations of the same model.
+        return Ok(
+            formats_xml::form::read_planner_sidecar(a).map_err(EdtError::source)?
+                == formats_xml::form::read_planner_sidecar(b).map_err(EdtError::source)?,
+        );
+    }
     let additional_index_format = match parts.as_slice() {
         [_, _, "AdditionalIndexes.aindex"] => Some(Format::Edt),
         [_, _, "Ext", "AdditionalIndexes.xml"] => Some(Format::Designer),
@@ -2908,6 +2917,46 @@ mod tests {
                 sidecar.as_bytes(),
                 sidecar
                     .replace("</realDataItems>", "<unknown/></realDataItems>")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn planner_sidecar_uses_typed_semantic_comparison() {
+        let path = "src/Catalogs/Probe/Forms/Form/Attributes/Planner/ExtInfo/PlannerSettings.pnrs";
+        let source = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<planner:PlannerSettings xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:planner=\"http://g5.1c.ru/v8/dt/planner/model\">\r\n  <periodicVariantUnit>Day</periodicVariantUnit>\r\n</planner:PlannerSettings>\r\n";
+        assert!(
+            same_body_bytes(
+                path,
+                source.as_bytes(),
+                source.replace("\r\n", "\n").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            !same_body_bytes(
+                path,
+                source.as_bytes(),
+                source.replace("Day", "Month").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            !same_body_bytes(
+                "Other/PlannerSettings.pnrs",
+                source.as_bytes(),
+                source.replace("\r\n", "\n").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            same_body_bytes(
+                path,
+                source.as_bytes(),
+                source
+                    .replace("</periodicVariantUnit>", "</periodicVariantUnit><unknown/>")
                     .as_bytes()
             )
             .is_err()

@@ -861,6 +861,7 @@ pub(crate) fn read_designer_data_attribute(el: &Element) -> Result<FormDataAttri
     let mut dynamic_list = None;
     let mut spreadsheet_settings = None;
     let mut chart_settings = None;
+    let mut planner_settings = None;
     if let Some(s) = el.child("Settings").filter(|c| c.prefix.is_empty()) {
         let xt = s
             .attr("xsi:type")
@@ -881,6 +882,15 @@ pub(crate) fn read_designer_data_attribute(el: &Element) -> Result<FormDataAttri
             "mxl:SpreadsheetDocument" => {
                 xt.claimed.set(true);
                 spreadsheet_settings = Some(read_designer_spreadsheet_settings(s)?);
+            }
+            // Планировщик — Designer-инлайн настроек planner-реквизита (EDT держит тело в
+            // сайдкаре `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs`, транскодит pipeline).
+            "pl:Planner" => {
+                xt.claimed.set(true);
+                if let Some(a) = s.attr("xmlns:pl") {
+                    a.claimed.set(true);
+                }
+                planner_settings = Some(crate::form::read_designer_planner_settings(s)?);
             }
             // Диаграмма/диаграмма Ганта — Designer-инлайн настроек Chart-реквизита (EDT держит
             // их в сайдкаре Attributes/<attr>/ExtInfo/*.chart; ERP-witness'ы: 9 носителей,
@@ -926,6 +936,7 @@ pub(crate) fn read_designer_data_attribute(el: &Element) -> Result<FormDataAttri
     let spreadsheet_ext = is_scalar_spreadsheet_type(&value_type);
     Ok(FormDataAttribute {
         chart_settings,
+        planner_settings,
         name,
         id,
         title,

@@ -27,6 +27,7 @@ pub(crate) fn scalar_marker_ext(vt: &Option<TypeSpec>) -> Option<&'static str> {
                 "GanttChart" => Some("GanttChart"),
                 "GraphicalSchema" => Some("GraphicalSchema"),
                 "GeographicalSchema" => Some("GeographicalSchema"),
+                "Planner" => Some("Planner"),
                 _ => None,
             }
         }

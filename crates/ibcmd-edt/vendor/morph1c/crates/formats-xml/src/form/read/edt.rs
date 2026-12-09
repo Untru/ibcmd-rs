@@ -880,6 +880,7 @@ pub(crate) fn read_edt_data_attribute(el: &Element) -> Result<FormDataAttribute,
     )?;
     Ok(FormDataAttribute {
         chart_settings: None,
+        planner_settings: None,
         name,
         id,
         title,
@@ -1026,6 +1027,19 @@ pub(crate) fn read_edt_attribute_ext_info(
                 ));
             }
             Ok((false, None, false, None, Some("GanttChart")))
+        }
+        // «Планировщик» — тот же класс пустых EDT-only маркеров (реквизит с
+        // `valueType`=Planner). Тело настроек EDT держит в сайдкаре
+        // `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs` (planner_settings, транскодит
+        // pipeline); Designer инлайнит его в `<Settings xsi:type="pl:Planner">`.
+        "form:PlannerExtInfo" => {
+            xt.claimed.set(true);
+            if !ex.children.is_empty() || !ex.text.is_empty() {
+                return Err(FormError::Frame(
+                    "form:PlannerExtInfo: must be empty (§1.0)".into(),
+                ));
+            }
+            Ok((false, None, false, None, Some("Planner")))
         }
         "form:DynamicListExtInfo" => {
             xt.claimed.set(true);
