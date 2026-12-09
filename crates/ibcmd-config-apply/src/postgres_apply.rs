@@ -241,6 +241,9 @@ pub fn apply_with_structural_build(
                 facts=facts.with_structural_facts(populated::facts(connection,source,&context.binding(source)?,&discovered,&renderer)?)
                     .with_structural_build(structural_build)
                     .with_postgres_enum_order(mobile_generation);
+                if let Some(eds) = portable::EdsPublication::plan_postgres_append(source, bootstrap.profile, structural_build)? {
+                    facts = facts.with_eds_field(eds);
+                }
             }
             (None, portable::plan_change(source, &facts, &clock)?)
         } else {
