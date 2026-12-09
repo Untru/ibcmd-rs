@@ -135,6 +135,7 @@ pub(crate) fn edt_data_attribute_named(a: &FormDataAttribute, tag: &str) -> Resu
             "Chart" => "form:ChartExtInfo",
             "GanttChart" => "form:GanttChartExtInfo",
             "GeographicalSchema" => "form:GeographicalSchemaExtInfo",
+            "Planner" => "form:PlannerExtInfo",
             _ => "form:GraphicalSchemeExtInfo",
         };
         el.push(OutElement::self_closing("", "extInfo").attr("xsi:type", xsi));

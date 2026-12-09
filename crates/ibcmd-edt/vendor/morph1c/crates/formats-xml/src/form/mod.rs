@@ -48,6 +48,7 @@ pub(crate) use fields::{
     color_from_designer, color_to_designer, decode_edt_color, render_edt_color,
 };
 mod mxlx;
+mod planner;
 mod picture_defaults;
 mod picture_semantics;
 mod pictures;
@@ -70,6 +71,10 @@ pub use dcss::{
     write_list_settings_section, write_server_state,
 };
 pub use mxlx::{read_spreadsheet_mxlx, write_spreadsheet_mxlx};
+pub use planner::{
+    read_designer_planner_settings, read_planner_sidecar, write_designer_planner_settings,
+    write_planner_sidecar,
+};
 pub use pictures::{PictureSlot, picture_slots, set_sidecar_ext, sidecar_slots};
 pub use read::read_form;
 pub use write::{write_form, write_form_with_context};
