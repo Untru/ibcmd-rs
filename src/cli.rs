@@ -430,6 +430,21 @@ pub struct ConvertArgs {
     /// Native reserved header word for a newly bootstrapped target CF.
     #[arg(long, default_value_t = 0)]
     pub target_reserved: u32,
+    /// Raise the XML source tree's retained-byte limit above the portable
+    /// 1 GiB default (env `IBCMD_MAX_SOURCE_BYTES`). The absolute inventory
+    /// ceiling still applies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_source_bytes: Option<usize>,
+    /// Raise the largest accepted XML source asset above the portable 32 MiB
+    /// default (env `IBCMD_MAX_ASSET_BYTES`). The absolute file ceiling still
+    /// applies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_asset_bytes: Option<usize>,
+    /// Raise the CF assembly's aggregate decoded-payload budget above the
+    /// portable 512 MiB default (env `IBCMD_MAX_CF_PAYLOAD_BYTES`). A real
+    /// configuration stores more than half a gigabyte of unpacked bodies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_cf_payload_bytes: Option<u64>,
 }
 
 #[derive(Debug, Args)]
