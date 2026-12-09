@@ -325,6 +325,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   schema and table identity, rehearsal, drift refusal and settled repeat.
   [Design](design-mssql-retained-enum-order.md).
   [Evidence](evidence/mssql-retained-enum-order.md).
+- [ ] 7bg (#817). Publish the isolated retained ExternalDataSource Table Field
+  append on PostgreSQL 8.3.27.2214 and 8.5.1.1529. Verify the retained stage,
+  descriptor and exact cached owner bytes on a disposable stage witness.
+  [Design](design-postgres-retained-eds-field.md).
+  [Evidence](evidence/postgres-retained-eds-field.md).
 - [ ] 7bi (#817). Publish the first isolated empty ExchangePlan on SQL Server
   8.3.27.2214 and 8.5.1.1529. Verify the full Node schema, exact
   server-assigned rowversion, cache postimages, repeat and refusal.

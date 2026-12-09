@@ -1,13 +1,17 @@
-//! Locked File publication of one appended Field on a retained EDS Table.
+//! Locked publication of a measured retained EDS Table Field transition.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::roles::{RowName, parse_row_name};
 use ibcmd_metadata_model::metadata_model::{
-    external_data_source_children::{is_retained_table_descriptor, root_children},
+    external_data_source_children::{
+        RetainedTableFieldChange, is_retained_table_descriptor, retained_table_field_change,
+        root_children,
+    },
     root::export::configuration_service_facts,
 };
+use ibcmd_module_blob::parse_deleted_plain;
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{inflate_complete_row, parse_root_plain},
@@ -26,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     ExistingStructuralBuild,
-    check::{Rows, is_service},
+    check::{Rows, inventory, is_service},
     structural,
 };
 use crate::snapshot::{ConfigurationSnapshot, StoredTimestamp};
@@ -57,11 +61,32 @@ impl EdsPublication {
         profile: BootstrapProfile,
         build: Option<ExistingStructuralBuild>,
     ) -> Result<Option<Self>> {
+        Self::plan_field(source, profile, build, false)
+    }
+
+    pub(crate) fn plan_postgres_append(
+        source: &ConfigurationSnapshot,
+        profile: BootstrapProfile,
+        build: Option<ExistingStructuralBuild>,
+    ) -> Result<Option<Self>> {
+        Self::plan_field(source, profile, build, true)
+    }
+
+    fn plan_field(
+        source: &ConfigurationSnapshot,
+        profile: BootstrapProfile,
+        build: Option<ExistingStructuralBuild>,
+        postgres_append: bool,
+    ) -> Result<Option<Self>> {
         let active = Rows::new(&source.active)?;
         let staged = Rows::new(&source.staged)?;
         let members = staged
             .names()
-            .filter(|name| !is_service(name))
+            .filter(|name| {
+                !is_service(name)
+                    && (!postgres_append
+                        || name.as_str() != service::DELETED && !active.same_bytes(&staged, name))
+            })
             .collect::<Vec<_>>();
         let [table] = members.as_slice() else {
             return Ok(None);
@@ -75,10 +100,38 @@ impl EdsPublication {
             return Ok(None);
         }
         let old_plain = inflate_complete_row(&old_table)?;
-        if !is_retained_table_descriptor(&parse_row_strict(&old_plain)?, table)
-            || old_plain == inflate_complete_row(&new_table)?
-        {
+        let old_tree = parse_row_strict(&old_plain)?;
+        if !is_retained_table_descriptor(&old_tree, table) {
             return Ok(None);
+        }
+        let new_plain = inflate_complete_row(&new_table)?;
+        if old_plain == new_plain {
+            return Ok(None);
+        }
+        if postgres_append {
+            let change =
+                retained_table_field_change(&old_tree, &parse_row_strict(&new_plain)?, table)?;
+            let appended = matches!(change, Some(RetainedTableFieldChange::Append(_)));
+            ensure!(
+                appended,
+                "PostgreSQL EDS publication requires one appended Field"
+            );
+            if let Some(marker) = staged.plain(service::DELETED)? {
+                ensure!(
+                    parse_deleted_plain(&marker)?.is_empty(),
+                    "PostgreSQL EDS Field append has a nonempty deletion marker"
+                );
+            }
+            for name in staged.names().filter(|name| {
+                name.as_str() != table.as_str()
+                    && name.as_str() != service::DELETED
+                    && !is_service(name)
+            }) {
+                ensure!(
+                    active.same_row_parts(&staged, name),
+                    "PostgreSQL EDS Field append changes unrelated row {name}"
+                );
+            }
         }
         let root = parse_root_plain(
             &active
@@ -127,13 +180,21 @@ impl EdsPublication {
         ensure!(
             active.same_attributes(&staged, table)
                 && [service::ROOT, service::VERSION].iter().all(|name| {
-                    active.same_bytes(&staged, name) && active.same_attributes(&staged, name)
+                    if postgres_append {
+                        active.same_row_parts(&staged, name)
+                    } else {
+                        active.same_bytes(&staged, name) && active.same_attributes(&staged, name)
+                    }
                 })
                 && active.same_attributes(&staged, service::VERSIONS),
             "File EDS Field stage changes descriptor or service storage identity"
         );
         let prior = active.versions()?;
         let next = staged.versions()?;
+        if postgres_append {
+            inventory(&active, None, &prior, Some(profile))?;
+            inventory(&active, Some(&staged), &next, Some(profile))?;
+        }
         let active_generation = Uuid::parse_str(&prior.generation)?;
         let new_generation = Uuid::parse_str(&next.generation)?;
         ensure!(
@@ -156,8 +217,11 @@ impl EdsPublication {
             .filter(|name| *name == table.as_str() || is_service(name))
             .collect::<BTreeSet<_>>();
         ensure!(
-            changed == expected
-                && changed.contains(table.as_str())
+            (if postgres_append {
+                changed.is_subset(&expected)
+            } else {
+                changed == expected
+            }) && changed.contains(table.as_str())
                 && !Uuid::parse_str(&prior.entries[*table])?.is_nil()
                 && changed.iter().all(|name| {
                     Uuid::parse_str(&next.entries[*name]).is_ok_and(|id| !id.is_nil())
