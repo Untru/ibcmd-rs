@@ -469,6 +469,7 @@ struct PreparedSqlImport {
     source_dir: PathBuf,
     prefixes: Vec<String>,
     files: Vec<String>,
+    fingerprints: Vec<(String, [u8; 32])>,
     verify: bool,
 }
 
@@ -935,15 +936,30 @@ impl State {
                         }
                     }
                 }
+                let all_files = crate::load::relative_files(&params.source_dir).map_err(failure)?;
+                for file in &files {
+                    if !all_files.contains(file) {
+                        return Err(RpcError::invalid_params(format!(
+                            "selected source file does not exist: {file}"
+                        )));
+                    }
+                }
                 if !prefixes.is_empty() && !files.is_empty() {
-                    prefixes.extend(files.drain(..));
+                    for file in files.drain(..) {
+                        if let Some(owner) = objects::object_of_path(&file)
+                            && let Some(owner_prefixes) = objects::source_prefixes(&owner)
+                        {
+                            prefixes.extend(owner_prefixes);
+                        } else {
+                            prefixes.push(file);
+                        }
+                    }
                 }
                 prefixes.sort();
                 prefixes.dedup();
                 files.sort();
                 files.dedup();
 
-                let all_files = crate::load::relative_files(&params.source_dir).map_err(failure)?;
                 let selectors: Vec<&str> = if prefixes.is_empty() {
                     files.iter().map(String::as_str).collect()
                 } else {
@@ -961,6 +977,13 @@ impl State {
                         })
                     })
                     .collect();
+                if matched_files.is_empty() && !params.changed {
+                    return Err(RpcError::invalid_params(
+                        "selected objects or files matched no files in sourceDir",
+                    ));
+                }
+                let fingerprints =
+                    hash_source_files(&params.source_dir, &matched_files).map_err(failure)?;
                 let summary = json!({
                     "backend": "mssql-configsave",
                     "target": format!("{server}/{database}"),
@@ -973,6 +996,7 @@ impl State {
                     source_dir: params.source_dir,
                     prefixes,
                     files,
+                    fingerprints,
                     verify: params.verify.unwrap_or(true),
                 });
                 (plan, summary)
@@ -1029,6 +1053,13 @@ impl State {
                             "connection changed since preflight",
                         ));
                     };
+                    verify_source_fingerprints(
+                        &plan.source_dir,
+                        &plan.prefixes,
+                        &plan.files,
+                        &plan.fingerprints,
+                    )
+                    .map_err(failure)?;
                     if plan.prefixes.is_empty() && plan.files.is_empty() {
                         return Ok(json!({
                             "report": {
@@ -1116,6 +1147,52 @@ impl State {
             "verdict": verdict,
         }))
     }
+}
+
+fn hash_source_files(
+    source_dir: &std::path::Path,
+    files: &[String],
+) -> anyhow::Result<Vec<(String, [u8; 32])>> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(files.len());
+    for rel in files {
+        let bytes = std::fs::read(source_dir.join(rel))?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        out.push((rel.clone(), digest));
+    }
+    Ok(out)
+}
+
+fn verify_source_fingerprints(
+    source_dir: &std::path::Path,
+    prefixes: &[String],
+    files: &[String],
+    expected: &[(String, [u8; 32])],
+) -> anyhow::Result<()> {
+    let all_files = crate::load::relative_files(source_dir)?;
+    let selectors: Vec<&str> = if prefixes.is_empty() {
+        files.iter().map(String::as_str).collect()
+    } else {
+        prefixes.iter().map(String::as_str).collect()
+    };
+    let current_files: Vec<String> = all_files
+        .into_iter()
+        .filter(|path| {
+            selectors.iter().any(|prefix| {
+                let clean = prefix.trim_end_matches('/');
+                path == clean
+                    || path
+                        .strip_prefix(clean)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .collect();
+    let current = hash_source_files(source_dir, &current_files)?;
+    anyhow::ensure!(
+        current == expected,
+        "source files changed since objects/import/prepare; prepare again before importing"
+    );
+    Ok(())
 }
 
 fn offline(method: &str, session: &Session) -> RpcError {

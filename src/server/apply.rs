@@ -103,7 +103,7 @@ impl State {
                 ));
             }
             (false, Some(path)) => {
-                if !path.is_absolute() {
+                if !is_sql_host_absolute_path(&path) {
                     return Err(RpcError::invalid_params("recoveryBackup must be absolute"));
                 }
                 crate::mssql_config_apply::BackupPolicy::File(path)
@@ -171,4 +171,20 @@ impl State {
         );
         Ok(json!({"backend": "own", "report": report}))
     }
+}
+
+/// Validates SQL Server host backup paths independently of the editor-server host OS
+/// (Unix absolute `/...`, Windows drive `C:\...` / `C:/...`, or UNC `\\server\share...`).
+fn is_sql_host_absolute_path(path: &std::path::Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return path.is_absolute();
+    };
+    if raw.starts_with('/') || raw.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
