@@ -153,6 +153,16 @@ pub(crate) fn render_edt(
             el.push(OutElement::leaf("", "value", r.clone()));
             el
         }
+        // ОписаниеТипов-параметр кнопки: `<parameter xsi:type="core:TypeDescriptionValue">
+        // <value><types>…</types></value></parameter>` (⟷ Designer `v8:TypeDescription`).
+        (Codec::MdObjectRef, PropertyValue::Type(ts)) => {
+            let mut el = OutElement::branch("", tag).attr("xsi:type", "core:TypeDescriptionValue");
+            el.push(
+                crate::type_codec::encode(crate::TypeDialect::Edt, "", "value", ts)
+                    .map_err(FormError::Frame)?,
+            );
+            el
+        }
         (Codec::CommonBool, PropertyValue::Bool(b)) => {
             if *b {
                 let mut el = OutElement::branch("", tag);

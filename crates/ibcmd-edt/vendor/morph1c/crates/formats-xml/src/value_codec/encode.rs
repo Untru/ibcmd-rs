@@ -75,7 +75,7 @@ pub(crate) fn encode_edt(
     Ok(match spec.kind {
         ValueScalarKind::SystemEnum => {
             let value = require_str(spec, "SystemEnum")?;
-            comparison_member(value)?;
+            validate_system_enum(value)?;
             with_value(EDT_SYSTEM_ENUM, value)
         }
         ValueScalarKind::Undefined => sc().attr(XSI_TYPE, EDT_UNDEFINED),
@@ -126,10 +126,13 @@ pub(crate) fn encode_designer(
         OutElement::leaf(prefix, local, text.to_string()).attr(XSI_TYPE, xsi)
     };
     Ok(match spec.kind {
-        ValueScalarKind::SystemEnum => leaf(
-            DES_COMPARISON_ENUM,
-            comparison_member(require_str(spec, "SystemEnum")?)?,
-        ),
+        ValueScalarKind::SystemEnum => {
+            let value = require_str(spec, "SystemEnum")?;
+            validate_system_enum(value)?;
+            let (family, member) = value.split_once('.').expect("validated above");
+            let f = system_enum_family(family).expect("validated above");
+            leaf(f.designer_xsi, member)
+        }
         ValueScalarKind::Undefined => OutElement::self_closing(prefix, local).attr(XSI_NIL, "true"),
         ValueScalarKind::Str => encode_des_str_ref(prefix, local, DES_STRING, spec, "Str")?,
         ValueScalarKind::Reference => {

@@ -100,6 +100,7 @@ pub(super) fn field_extension_events(kind: &str, modern: bool) -> &'static [&'st
             "BeforeStartEdit",
             "BeforeStartQuickEdit",
             "CommandGenerateProcessing",
+            "DimensionItemClick",
             "Drag",
             "DragCheck",
             "DragEnd",
@@ -109,6 +110,7 @@ pub(super) fn field_extension_events(kind: &str, modern: bool) -> &'static [&'st
             "OnCurrentRepresentationPeriodChange",
             "OnEditEnd",
             "Selection",
+            "TimeScaleItemClick",
         ],
         _ => &[],
     }

@@ -421,22 +421,22 @@ pub(crate) fn read_dcs_item_as(
         }
         "dcsset:StructureItemGroup" => {
             xt.claimed.set(true);
-            let gi = it
-                .child("groupItems")
-                .filter(|c| c.prefix == "dcsset")
-                .ok_or_else(|| {
-                    FormError::Frame("StructureItemGroup: no <dcsset:groupItems> (§1.0)".into())
-                })?;
-            gi.claim();
+            // `groupItems` — ОПЦИОНАЛЕН у ПУСТОЙ группы: current-EDT 2026.2 пишет
+            // `<dcsset:item xsi:type="dcsset:StructureItemGroup"></dcsset:item>` без детей, и
+            // Designer-эталон ZUP (ВК_ФормаПодбораСорудниковГПХ.Форма) делает ТО ЖЕ — пустой
+            // `<groupItems>` НЕ эмитится НИ ОДНИМ диалектом. Отсутствие ⇒ пустой список.
             let mut group_items = Vec::new();
-            for sub in gi
-                .children
-                .iter()
-                .filter(|c| c.local == "item" && c.prefix == "dcsset")
-            {
-                group_items.push(read_dcs_item(sub)?);
+            if let Some(gi) = it.child("groupItems").filter(|c| c.prefix == "dcsset") {
+                gi.claim();
+                for sub in gi
+                    .children
+                    .iter()
+                    .filter(|c| c.local == "item" && c.prefix == "dcsset")
+                {
+                    group_items.push(read_dcs_item(sub)?);
+                }
+                expect_only_dcsset_children(gi, &["item"])?;
             }
-            expect_only_dcsset_children(gi, &["item"])?;
             // ВЛОЖЕННЫЕ под-структуры — прямые `<dcsset:item>`-дети ПОСЛЕ `groupItems`
             // (дерево под-группировок; witness ERP ВидыЦен глубина 5). cf уплощает их в
             // `<GroupItems>`-секции (см. cf-writer); designer/edt держат вложенность.
@@ -449,6 +449,11 @@ pub(crate) fn read_dcs_item_as(
                 nested.push(read_dcs_item(sub)?);
             }
             expect_only_dcsset_children(it, &["groupItems", "item"])?;
+            // ПУСТАЯ группа (без groupItems/вложенных item) — это `<item …>\r\n\t</item>`:
+            // indent-текст НЕ отбрасывается (у элемента нет детей) и должен быть востребован.
+            if group_items.is_empty() && nested.is_empty() {
+                it.claim_text();
+            }
             Ok(DcsItem::StructureGroup {
                 group_items,
                 nested,

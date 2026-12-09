@@ -31,8 +31,9 @@ use serde::{Deserialize, Serialize};
 
 pub use form::{
     AdditionalColumns, AutoCommandBar, ContextMenuBody, ControlKind, DOCUMENT_AUTO_TIME_DEFAULT,
-    DOCUMENT_USE_POSTING_MODE_DEFAULT, DcsAvailableValue, DcsCalculatedField, DcsCorValue,
-    DcsField, DcsItem, DcsListSettings, DcsOrderExpression, DcsParamValue, DcsParameter,
+    DOCUMENT_USE_POSTING_MODE_DEFAULT, DcsAvailableValue, DcsCalculatedField,
+    DcsChoiceParameter, DcsCorValue, DcsField, DcsInputParameter, DcsItem, DcsListSettings,
+    DcsOrderExpression, DcsParamValue, DcsParameter,
     DcsPresentation, DcsRightValue, DcsSelectionField, DcsSettingsGroup, DcsSettingsParameterValue,
     DcsUseRestriction, DecoratorBody, DecoratorRef, DocumentFormInfo, DynamicListAttrExt,
     DynamicListExt, FOLDERS_AND_ITEMS_DEFAULT, FontRef, FormBody, FormCiItem, FormCommand,
@@ -415,6 +416,15 @@ pub struct Schedule {
     pub months: Vec<i64>,
     /// Вложенные детальные суточные расписания (рекурсия).
     pub daily_schedules: Vec<Schedule>,
+    /// SOURCE-ONLY: EDT-сайдкар записан current-EDT 2026.2 «РАЗРЕЖЕННО» — обязательные ранее
+    /// пять атрибутов корня (`beginDate`/`endDate`/`beginTime`/`endTime`/`completionTime`)
+    /// пишутся лишь при не-дефолте (ZUP-witness
+    /// `ВК_ЗакрытиеКвотДляИнвалидовНесовершеннолетних`: `<schedule:Schedule
+    /// daysRepeatPeriod="1" beginTime="01:00:00"/>`). `false` — прежний DENSE-флейвор (все
+    /// 45+258 витнессов SSL/ERP несут все пять). Только для byte-exact re-emit EDT-диалекта;
+    /// не входит в семантику/сериализацию (канон — [`Schedule::platform_default`]).
+    #[serde(skip)]
+    pub source_edt_sparse: bool,
 }
 
 /// Дата расписания в КАНОНЕ `YYYY-MM-DD` (общий текст обоих диалектов; cf кодирует её как
@@ -443,6 +453,7 @@ impl Schedule {
             week_days: Vec::new(),
             months: Vec::new(),
             daily_schedules: Vec::new(),
+            source_edt_sparse: false,
         }
     }
 }
