@@ -1140,109 +1140,115 @@ pub(crate) fn canonical_inventory_with_policy(
             metadata_indices.push(file_index);
         }
     }
-    let decoded: Vec<Result<_, EdtError>> = metadata_indices
-        .into_par_iter()
-        .map(|file_index| {
-            let e = inventory.file(file_index);
-            let bytes = inventory.read(file_index)?;
-            let doc = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
-            // Filesystem paths and diagnostic segments have different bounds.
-            // Use the stable source-tree index; retain the exact physical path in
-            // errors below rather than truncating Cyrillic names or relaxing the
-            // common model's bounded diagnostic strings.
-            let path = ObjectPath::new_with_policy(
-                vec![
-                    PathSegment::name_with_policy("source_files", operation)
-                        .map_err(EdtError::source)?,
-                    PathSegment::index(u32::try_from(file_index).map_err(EdtError::source)?),
-                ],
-                operation,
-            )
-            .map_err(EdtError::source)?;
-            let envelope = ibcmd_xml::decode_source_metadata_envelope_with_policy(
-                &doc,
-                profile.clone(),
-                path,
-                operation,
-            )
-            .map_err(|error| {
-                EdtError::new(format!("{}: canonical metadata bridge: {error}", e.path))
-            })?;
-            let root = envelope.root().identity().uuid();
-            let stem = e.path.strip_suffix(".xml").unwrap_or(e.path);
-            let mut local_named_owners = Vec::new();
-            // Link separately stored metadata only through validated, explicit
-            // ChildObjects references. An incidental neighbouring path is no proof
-            // of ownership. The source decoder above rejects unknown bare kinds.
-            if let Some(descriptor) = doc.root().children().iter().find_map(|node| match node {
-                ibcmd_xml::XmlNode::Element(element) => Some(element),
-                _ => None,
-            }) && descriptor.name().local() != "Configuration"
-            {
-                for child in descriptor
-                    .children()
-                    .iter()
-                    .filter_map(|node| match node {
-                        ibcmd_xml::XmlNode::Element(element)
-                            if element.name().local() == "ChildObjects" =>
-                        {
-                            Some(element)
-                        }
-                        _ => None,
-                    })
-                    .flat_map(|children| children.children())
-                    .filter_map(|node| match node {
-                        ibcmd_xml::XmlNode::Element(element) if element.attributes().is_empty() => {
-                            Some(element)
-                        }
-                        _ => None,
-                    })
-                {
-                    let collection = match child.name().local() {
-                        "Form" => "Forms",
-                        "Template" => "Templates",
-                        "Subsystem" => "Subsystems",
-                        "Recalculation" => "Recalculations",
-                        "Table" => "Tables",
-                        _ => continue,
-                    };
-                    let name = child
-                        .children()
-                        .iter()
-                        .filter_map(|node| match node {
-                            ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
-                            _ => None,
-                        })
-                        .collect::<String>();
-                    if !name.is_empty() {
-                        local_named_owners.push((format!("{stem}/{collection}/{name}"), root));
-                    }
-                }
-            }
-            Ok((e.path, stem.to_string(), envelope, local_named_owners))
-        })
-        .collect();
     let mut objects = Vec::new();
     let mut model_budget = ibcmd_core::model::CanonicalConfigurationBudget::with_policy(operation);
     let mut owners = BTreeMap::new();
     let mut uuids = BTreeSet::new();
     let mut metadata_paths = BTreeSet::new();
     let mut named_owners = Vec::new();
-    for item in decoded {
-        let (file_path, stem, envelope, local_named_owners) = item?;
-        metadata_paths.insert(file_path);
-        let root = envelope.root().identity().uuid();
-        owners.insert(stem, root);
-        named_owners.extend(local_named_owners);
-        for object in std::iter::once(envelope.root()).chain(envelope.descendants()) {
-            if uuids.insert(object.identity().uuid()) {
-                model_budget.add_object(object).map_err(EdtError::source)?;
-                objects.push(object.clone());
-            } else {
-                return Err(EdtError::new(format!(
-                    "{}: duplicate canonical metadata UUID",
-                    file_path
-                )));
+    const DECODE_CHUNK_SIZE: usize = 64;
+    for chunk in metadata_indices.chunks(DECODE_CHUNK_SIZE) {
+        let decoded: Vec<Result<_, EdtError>> = chunk
+            .par_iter()
+            .copied()
+            .map(|file_index| {
+                let e = inventory.file(file_index);
+                let bytes = inventory.read(file_index)?;
+                let doc = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
+                // Filesystem paths and diagnostic segments have different bounds.
+                // Use the stable source-tree index; retain the exact physical path in
+                // errors below rather than truncating Cyrillic names or relaxing the
+                // common model's bounded diagnostic strings.
+                let path = ObjectPath::new_with_policy(
+                    vec![
+                        PathSegment::name_with_policy("source_files", operation)
+                            .map_err(EdtError::source)?,
+                        PathSegment::index(u32::try_from(file_index).map_err(EdtError::source)?),
+                    ],
+                    operation,
+                )
+                .map_err(EdtError::source)?;
+                let envelope = ibcmd_xml::decode_source_metadata_envelope_with_policy(
+                    &doc,
+                    profile.clone(),
+                    path,
+                    operation,
+                )
+                .map_err(|error| {
+                    EdtError::new(format!("{}: canonical metadata bridge: {error}", e.path))
+                })?;
+                let root = envelope.root().identity().uuid();
+                let stem = e.path.strip_suffix(".xml").unwrap_or(e.path);
+                let mut local_named_owners = Vec::new();
+                // Link separately stored metadata only through validated, explicit
+                // ChildObjects references. An incidental neighbouring path is no proof
+                // of ownership. The source decoder above rejects unknown bare kinds.
+                if let Some(descriptor) = doc.root().children().iter().find_map(|node| match node {
+                    ibcmd_xml::XmlNode::Element(element) => Some(element),
+                    _ => None,
+                }) && descriptor.name().local() != "Configuration"
+                {
+                    for child in descriptor
+                        .children()
+                        .iter()
+                        .filter_map(|node| match node {
+                            ibcmd_xml::XmlNode::Element(element)
+                                if element.name().local() == "ChildObjects" =>
+                            {
+                                Some(element)
+                            }
+                            _ => None,
+                        })
+                        .flat_map(|children| children.children())
+                        .filter_map(|node| match node {
+                            ibcmd_xml::XmlNode::Element(element)
+                                if element.attributes().is_empty() =>
+                            {
+                                Some(element)
+                            }
+                            _ => None,
+                        })
+                    {
+                        let collection = match child.name().local() {
+                            "Form" => "Forms",
+                            "Template" => "Templates",
+                            "Subsystem" => "Subsystems",
+                            "Recalculation" => "Recalculations",
+                            "Table" => "Tables",
+                            _ => continue,
+                        };
+                        let name = child
+                            .children()
+                            .iter()
+                            .filter_map(|node| match node {
+                                ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
+                                _ => None,
+                            })
+                            .collect::<String>();
+                        if !name.is_empty() {
+                            local_named_owners.push((format!("{stem}/{collection}/{name}"), root));
+                        }
+                    }
+                }
+                Ok((e.path, stem.to_string(), envelope, local_named_owners))
+            })
+            .collect();
+        for item in decoded {
+            let (file_path, stem, envelope, local_named_owners) = item?;
+            metadata_paths.insert(file_path);
+            let root = envelope.root().identity().uuid();
+            owners.insert(stem, root);
+            named_owners.extend(local_named_owners);
+            for object in std::iter::once(envelope.root()).chain(envelope.descendants()) {
+                if uuids.insert(object.identity().uuid()) {
+                    model_budget.add_object(object).map_err(EdtError::source)?;
+                    objects.push(object.clone());
+                } else {
+                    return Err(EdtError::new(format!(
+                        "{}: duplicate canonical metadata UUID",
+                        file_path
+                    )));
+                }
             }
         }
     }

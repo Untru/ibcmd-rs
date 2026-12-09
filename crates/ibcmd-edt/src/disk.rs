@@ -68,13 +68,29 @@ impl Inventory {
                 bytes = bytes
                     .checked_add(entry.byte_len)
                     .ok_or_else(|| EdtError::new("source byte accounting overflow"))?;
+                let rules_changed = crate::bounded::declared_xml(&entry.path)
+                    != crate::bounded::declared_xml(stripped)
+                    || ibcmd_xml::source_tree::classify_source_path(&entry.path)
+                        != ibcmd_xml::source_tree::classify_source_path(stripped)
+                    || matches!(stripped, "ConfigDumpInfo.xml");
+                let (kind, metadata, uuid) = if rules_changed {
+                    inspect(
+                        stripped,
+                        &sub_root.join(stripped),
+                        entry.byte_len,
+                        entry.digest,
+                    )
+                    .map_err(|error| EdtError::new(format!("{stripped}: {error}")))?
+                } else {
+                    (entry.kind, entry.metadata, entry.uuid)
+                };
                 entries.push(Entry {
                     path: stripped.to_owned(),
-                    kind: entry.kind,
+                    kind,
                     digest: entry.digest,
                     byte_len: entry.byte_len,
-                    metadata: entry.metadata,
-                    uuid: entry.uuid,
+                    metadata,
+                    uuid,
                 });
             }
         }
@@ -232,6 +248,15 @@ fn process_walk_file(
         source_path,
         expected_len,
     } = file;
+    let verified_expected = match mode {
+        WalkMode::Verify(previous) => Some(
+            previous
+                .entry(&relative)
+                .map(|i| &previous.entries[i])
+                .ok_or_else(|| EdtError::new(format!("{relative}: staged inventory changed")))?,
+        ),
+        _ => None,
+    };
     let structured = crate::bounded::declared_xml(&relative);
     let can_buffer_xml = structured
         && !matches!(mode, WalkMode::Verify(_))
@@ -304,10 +329,8 @@ fn process_walk_file(
     ordinary(&source_path, false)?;
     let inspect_path = target.unwrap_or(root).join(&relative);
     let (kind, descriptor, uuid) = match mode {
-        WalkMode::Verify(previous) => {
-            let entry = previous
-                .entry(&relative)
-                .map(|i| &previous.entries[i])
+        WalkMode::Verify(_) => {
+            let entry = verified_expected
                 .filter(|e| e.digest == digest && e.byte_len == byte_len)
                 .ok_or_else(|| EdtError::new(format!("{relative}: staged inventory changed")))?;
             // These facts were bound to every inspection pass at initial scan.
@@ -1287,6 +1310,13 @@ mod tests {
 
         fs::write(root.join("src/one.xml"), b"<broken>").unwrap();
         assert!(Inventory::scan_with_hint(&root.join("src"), &sub).is_err());
+
+        let rebase_root = owner.path().join("rebase");
+        fs::create_dir_all(rebase_root.join("src")).unwrap();
+        fs::write(rebase_root.join("src/.project"), b"<broken>").unwrap();
+        let outer = Inventory::scan(&rebase_root).unwrap();
+        assert!(outer.sub_inventory("src/").is_err());
+        assert!(Inventory::scan(&rebase_root.join("src")).is_err());
     }
 
     #[test]

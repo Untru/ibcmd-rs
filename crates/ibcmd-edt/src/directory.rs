@@ -278,96 +278,108 @@ fn accounting(
     enum EntryOutcome {
         Accounted(DirectoryFileAccounting),
         Fatal(EdtError),
-        Failed(String, String),
+        Failed(Option<(String, String)>),
     }
-    let outcomes: Vec<EntryOutcome> = source
-        .entries
-        .par_iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
-                let original = match source.read_entry(index) {
-                    Ok(bytes) => bytes,
-                    Err(error) => return EntryOutcome::Fatal(error),
-                };
-                let generated = match rebuilt
-                    .entry(&entry.path)
-                    .map(|i| rebuilt.read_entry(i))
-                    .transpose()
-                {
-                    Ok(bytes) => bytes,
-                    Err(error) => return EntryOutcome::Fatal(error),
-                };
-                let typed = match formats_xml::form::compare_native_data_path_annotations(
-                    &original,
-                    generated.as_deref(),
-                    profile,
-                )
-                .map_err(EdtError::source)
-                {
-                    Ok(value) => value,
-                    Err(error) => return EntryOutcome::Fatal(error),
-                };
-                return match typed {
-                    Some(true) => EntryOutcome::Accounted(DirectoryFileAccounting {
-                        path: entry.path.clone(),
-                        disposition: Disposition::Converted,
-                    }),
-                    Some(false) => EntryOutcome::Fatal(EdtError::new(
-                        "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
-                    )),
-                    None => EntryOutcome::Accounted(DirectoryFileAccounting {
-                        path: entry.path.clone(),
-                        disposition: Disposition::Retained,
-                    }),
-                };
-            }
-            let result = match rebuilt.entry(&entry.path) {
-                Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
-                    Ok(Some(Disposition::Converted))
-                }
-                Some(other) => disk::compare_bodies(source, rebuilt, index, other).map(|same| {
-                    (same || restored_forms.contains(&entry.path)).then_some(Disposition::Converted)
-                }),
-                None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
-                    Ok(Some(Disposition::Retained))
-                }
-                None => Ok(None),
-            };
-            match result {
-                Ok(Some(disposition)) => EntryOutcome::Accounted(DirectoryFileAccounting {
-                    path: entry.path.clone(),
-                    disposition,
-                }),
-                outcome => {
-                    let reason =
-                        outcome
-                            .err()
-                            .map(|error| error.to_string())
-                            .unwrap_or_else(|| {
-                                "source file has no complete regenerated body/descriptor".to_owned()
-                            });
-                    EntryOutcome::Failed(
-                        entry.path.clone(),
-                        reason.chars().take(1024).collect::<String>(),
-                    )
-                }
-            }
-        })
-        .collect();
-    let mut accounting = Vec::with_capacity(outcomes.len());
+    const ACCOUNTING_CHUNK_SIZE: usize = 256;
+    let mut accounting = Vec::with_capacity(source.entries.len());
     let mut failures = Vec::new();
     let mut count = 0usize;
-    for outcome in outcomes {
-        match outcome {
-            EntryOutcome::Accounted(item) => accounting.push(item),
-            EntryOutcome::Fatal(error) => return Err(error),
-            EntryOutcome::Failed(path, reason) => {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| EdtError::new("file failure count overflow"))?;
-                if failures.len() < 128 {
-                    failures.push(format!("{path}: {reason}"));
+    for (chunk_idx, chunk) in source.entries.chunks(ACCOUNTING_CHUNK_SIZE).enumerate() {
+        let base_index = chunk_idx * ACCOUNTING_CHUNK_SIZE;
+        let capture_details = failures.len() < 128;
+        let outcomes: Vec<EntryOutcome> = chunk
+            .par_iter()
+            .enumerate()
+            .map(|(offset, entry)| {
+                let index = base_index + offset;
+                if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
+                    let original = match source.read_entry(index) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let generated = match rebuilt
+                        .entry(&entry.path)
+                        .map(|i| rebuilt.read_entry(i))
+                        .transpose()
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let typed = match formats_xml::form::compare_native_data_path_annotations(
+                        &original,
+                        generated.as_deref(),
+                        profile,
+                    )
+                    .map_err(EdtError::source)
+                    {
+                        Ok(value) => value,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    return match typed {
+                        Some(true) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Converted,
+                        }),
+                        Some(false) => EntryOutcome::Fatal(EdtError::new(
+                            "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
+                        )),
+                        None => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Retained,
+                        }),
+                    };
+                }
+                let result = match rebuilt.entry(&entry.path) {
+                    Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
+                        Ok(Some(Disposition::Converted))
+                    }
+                    Some(other) => {
+                        disk::compare_bodies(source, rebuilt, index, other).map(|same| {
+                            (same || restored_forms.contains(&entry.path))
+                                .then_some(Disposition::Converted)
+                        })
+                    }
+                    None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
+                        Ok(Some(Disposition::Retained))
+                    }
+                    None => Ok(None),
+                };
+                match result {
+                    Ok(Some(disposition)) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                        path: entry.path.clone(),
+                        disposition,
+                    }),
+                    outcome if capture_details => {
+                        let reason =
+                            outcome
+                                .err()
+                                .map(|error| error.to_string())
+                                .unwrap_or_else(|| {
+                                    "source file has no complete regenerated body/descriptor"
+                                        .to_owned()
+                                });
+                        EntryOutcome::Failed(Some((
+                            entry.path.clone(),
+                            reason.chars().take(1024).collect::<String>(),
+                        )))
+                    }
+                    _ => EntryOutcome::Failed(None),
+                }
+            })
+            .collect();
+        for outcome in outcomes {
+            match outcome {
+                EntryOutcome::Accounted(item) => accounting.push(item),
+                EntryOutcome::Fatal(error) => return Err(error),
+                EntryOutcome::Failed(detail) => {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EdtError::new("file failure count overflow"))?;
+                    if failures.len() < 128
+                        && let Some((path, reason)) = detail
+                    {
+                        failures.push(format!("{path}: {reason}"));
+                    }
                 }
             }
         }
