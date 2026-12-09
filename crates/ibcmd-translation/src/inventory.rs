@@ -184,6 +184,8 @@ pub fn preview_interface(
     preview_selected(tree, projects, options, Some(selection), |_| true)
 }
 
+pub(crate) type SourceFallbacks = BTreeSet<(String, String, String)>;
+
 pub(crate) fn preview_selected(
     tree: &SourceTree,
     projects: &[DictionaryProject],
@@ -191,6 +193,17 @@ pub(crate) fn preview_selected(
     selection: Option<&InterfaceSelection>,
     include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
+    preview_selected_with_fallbacks(tree, projects, options, selection, include)
+        .map(|(inventory, _)| inventory)
+}
+
+pub(crate) fn preview_selected_with_fallbacks(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: Option<&InterfaceSelection>,
+    include: impl Fn(TranslationResourceKind) -> bool,
+) -> Result<(Inventory, SourceFallbacks), String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
     let source_language = options.source_language.to_ascii_lowercase();
     if !crate::language_code(&source_language) || options.target_languages.is_empty() {
@@ -251,6 +264,7 @@ pub(crate) fn preview_selected(
         .map(|(resource, path)| (path, resource))
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
+    let mut source_fallbacks = SourceFallbacks::new();
     for file in selected_files {
         if options.format == TranslationSourceFormat::Edt
             && file.path().as_str().starts_with(".ibcmd-provenance/")
@@ -430,6 +444,11 @@ pub(crate) fn preview_selected(
                                         {
                                             PreviewStatus::Unchanged
                                         } else {
+                                            source_fallbacks.insert((
+                                                file.path().as_str().to_owned(),
+                                                key.clone(),
+                                                target.to_owned(),
+                                            ));
                                             PreviewStatus::Translated
                                         };
                                     }
@@ -482,10 +501,13 @@ pub(crate) fn preview_selected(
                 b.location.line,
             ))
     });
-    Ok(Inventory {
-        entries,
-        interface_parts: selection.map(|selection| selection.describe(&targets)),
-    })
+    Ok((
+        Inventory {
+            entries,
+            interface_parts: selection.map(|selection| selection.describe(&targets)),
+        },
+        source_fallbacks,
+    ))
 }
 
 fn preview_module(
