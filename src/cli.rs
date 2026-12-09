@@ -209,6 +209,8 @@ pub enum Commands {
     /// restructuring gate does not judge, one file of an object that stays)
     /// is refused whole.
     MssqlConfigApply(MssqlConfigApplyArgs),
+    /// Restore the sealed original stage of a committed SQL Server enumeration permutation.
+    MssqlConfigRecover(crate::mssql_config_recover::MssqlConfigRecoverArgs),
     /// Restore the exact original resident generation of an admitted PostgreSQL Catalog publication.
     PostgresConfigRecover(crate::postgres_config_recover::PostgresConfigRecoverArgs),
     /// Discard only a verified retained original PostgreSQL Catalog generation after acceptance.

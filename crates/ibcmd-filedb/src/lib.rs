@@ -55,6 +55,7 @@ pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
+pub use write_paths::ReadDirectory;
 
 use lock::Mode;
 use pager::Pager;
