@@ -118,6 +118,7 @@ pub fn attach_mxl_bodies(
         name: obj.name.clone(),
         properties: Vec::new(),
         body: Some(body),
+        source_edt_lf: false,
     });
     Ok(())
 }
@@ -176,6 +177,7 @@ fn attach_child_mxl_bodies(
             name: child.name.clone(),
             properties: Vec::new(),
             body: Some(body),
+            source_edt_lf: false,
         });
     }
     Ok(())

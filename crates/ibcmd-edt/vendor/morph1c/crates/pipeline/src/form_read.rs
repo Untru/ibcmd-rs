@@ -556,6 +556,7 @@ fn attach_form_body_current(
                 attach_edt_planner_sidecars(form_dir, kind, &obj.name, &name, &mut body)?;
                 attach_edt_list_settings_sidecars(form_dir, kind, &obj.name, &name, &mut body)?;
                 attach_edt_conditional_appearance(form_dir, kind, &obj.name, &name, &mut body)?;
+                attach_edt_graphical_scheme_sidecars(form_dir, kind, &obj.name, &name, &mut body)?;
             }
         }
 
@@ -675,8 +676,87 @@ fn attach_edt_conditional_appearance(
             }
         })?;
     body.conditional_appearance = document.items;
+    body.source_conditional_appearance_present = true;
     body.ca_envelope_without_lf_pal = document.envelope_without_lf_pal;
     body.source_dcssca_lf = document.source_edt_lf;
+    Ok(())
+}
+
+/// EDT sidecar path of a form attribute graphical-scheme context body, relative to the form dir:
+/// `Attributes/<attr>/ExtInfo/GraphicalScheme.scheme` (mirror of the planner/chart sidecar layout).
+pub(crate) fn graphical_scheme_sidecar_path(form_dir: &Path, attr_name: &str) -> PathBuf {
+    form_dir
+        .join("Attributes")
+        .join(attr_name)
+        .join("ExtInfo")
+        .join("GraphicalScheme.scheme")
+}
+
+/// Attach every `GraphicalScheme.scheme` attribute sidecar under `form_dir` into
+/// [`FormBody::source_graphical_schemes`] (keyed by attribute name) after validating the body.
+///
+/// The typed form codec does not model the flowchart-context settings these bodies carry, so the
+/// sidecar is kept as the canonical verbatim body and re-emitted by the EDT writer. An ORPHAN
+/// sidecar (no matching top-level attribute) is a hard error (§1.0).
+fn attach_edt_graphical_scheme_sidecars(
+    form_dir: &Path,
+    kind: &str,
+    owner: &str,
+    form_name: &str,
+    body: &mut FormBody,
+) -> Result<(), ConvertError> {
+    let object = format!("{owner}.{form_name}");
+    let attrs_dir = form_dir.join("Attributes");
+    if !attrs_dir.is_dir() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&attrs_dir).map_err(|e| ConvertError::Io {
+        path: attrs_dir.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| ConvertError::Io {
+            path: attrs_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let path = entry.path().join("ExtInfo").join("GraphicalScheme.scheme");
+        if !path.is_file() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if !body.data_attributes.iter().any(|a| a.name == dir_name) {
+            return Err(ConvertError::Read {
+                kind: kind.to_string(),
+                object,
+                reason: format!(
+                    "orphan GraphicalScheme.scheme sidecar for unknown attribute {dir_name:?} \
+                     (silent drop forbidden — §1.0)"
+                ),
+            });
+        }
+        let bytes = std::fs::read(&path).map_err(|e| ConvertError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let descriptor = formats_xml::parse(&bytes).map_err(|e| ConvertError::Read {
+            kind: kind.to_string(),
+            object: object.clone(),
+            reason: format!("GraphicalScheme.scheme {}: {e}", path.display()),
+        })?;
+        if descriptor.root.prefix.is_empty() && descriptor.root.local == "GraphicalSchema" {
+            body.source_graphical_schemes.insert(dir_name, bytes);
+        } else {
+            return Err(ConvertError::Read {
+                kind: kind.to_string(),
+                object,
+                reason: format!(
+                    "GraphicalScheme.scheme {}: unexpected root <{}> (want <GraphicalSchema>)",
+                    path.display(),
+                    descriptor.root.local
+                ),
+            });
+        }
+    }
     Ok(())
 }
 

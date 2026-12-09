@@ -32,6 +32,7 @@ fn configuration(body: Vec<u8>) -> morph1c_core::ir::Configuration {
         body: Some(body),
         pages: vec![("ru".into(), b"page".to_vec())],
         resources: vec![("asset".into(), b"bytes".to_vec())],
+        source_edt_lf: false,
     });
     cfg.objects.push(owner);
     cfg

@@ -366,11 +366,15 @@ fn read_designer_body(root: &Element) -> Result<FormBody, FormError> {
         // ФОРМ-уровневое условное оформление — Designer-only `<ConditionalAppearance>` с
         // `dcsset:item`-ами ПОСЛЕ всех `<Attribute>` (EDT — сайдкар `.dcssca`; witness
         // РаботаСФайлами.ВерсияПрисоединенногоФайла). Нормализуется ДО X.
+
+            // The block PRESENCE is data (an empty `<ConditionalAppearance>` is carried by
+            // the platform dump): record it for a same-dialect re-emit.
         if let Some(ca) = attrs
             .child("ConditionalAppearance")
             .filter(|c| c.prefix.is_empty())
         {
             ca.claim();
+            body.source_conditional_appearance_present = true;
             for it in ca
                 .children
                 .iter()

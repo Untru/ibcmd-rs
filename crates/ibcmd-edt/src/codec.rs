@@ -3,7 +3,7 @@ use crate::{
     borrowed_common_modules::BorrowedCommonModules,
     borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
-    bounded, interfaces, provenance,
+    bounded, disk, interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
@@ -665,11 +665,18 @@ fn inventory_accounting_with_profile(
     profile: FormatVersion,
     restored_forms: &BTreeSet<String>,
 ) -> Result<Vec<FileAccounting>, EdtError> {
-    let index = rebuilt
-        .entries()
-        .iter()
-        .map(|e| (e.path().as_str(), e))
-        .collect::<BTreeMap<_, _>>();
+    // A regenerated tree carries the writer's composed (NFC) name spelling while the
+    // source tree may carry a decomposed (NFD) spelling; match them as the same file.
+    let mut index = BTreeMap::<String, &SourceEntry>::new();
+    for entry in rebuilt.entries() {
+        let key = disk::normalized_path(entry.path().as_str()).into_owned();
+        if index.insert(key, entry).is_some() {
+            return Err(EdtError::new(format!(
+                "{}: regenerated tree has two paths that normalize to the same file",
+                entry.path()
+            )));
+        }
+    }
     let mut accounting = Vec::new();
     let mut failure_count = 0usize;
     let mut failures = Vec::new();
@@ -685,7 +692,9 @@ fn inventory_accounting_with_profile(
     for e in source.entries() {
         let path = e.path().as_str();
         if format == Format::Designer && path == "ConfigDumpInfo.xml" {
-            let regenerated = index.get(path).map(|e| e.bytes());
+            let regenerated = index
+                .get(disk::normalized_path(path).as_ref())
+                .map(|e| e.bytes());
             let typed = formats_xml::form::compare_native_data_path_annotations(
                 e.bytes(),
                 regenerated,
@@ -708,7 +717,7 @@ fn inventory_accounting_with_profile(
             }
             continue;
         }
-        if let Some(new) = index.get(path) {
+        if let Some(new) = index.get(disk::normalized_path(path).as_ref()) {
             // Descriptors are parsed with totality checks and regenerated from typed IR.
             // Lexical differences are represented by provenance. Every other artifact
             // must regenerate byte-exactly, so unclaimed body fragments fail closed.
@@ -1405,7 +1414,7 @@ pub(crate) fn body_root(bytes: &[u8]) -> Result<(String, String), EdtError> {
 }
 
 fn same_body(a: &SourceEntry, b: &SourceEntry) -> Result<bool, EdtError> {
-    if a.path() != b.path() {
+    if !disk::paths_equivalent(a.path().as_str(), b.path().as_str()) {
         return Ok(false);
     }
     same_body_bytes(a.path().as_str(), a.bytes(), b.bytes())
@@ -1514,6 +1523,18 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             formats_xml::form::read_planner_sidecar(a).map_err(EdtError::source)?
                 == formats_xml::form::read_planner_sidecar(b).map_err(EdtError::source)?,
         );
+    }
+
+    let list_settings_path =
+        parts.last().copied() == Some("ListSettings.dcss") && parts.contains(&"ExtInfo");
+    if list_settings_path {
+        // The total typed sidecar reader consumes every node; equality of the typed
+        // settings (transient source-spelling facets are serde-skipped) proves the two
+        // spellings carry the same values, including the current-EDT ordering variants.
+        let left = formats_xml::form::read_list_settings_dcss(a).map_err(EdtError::source)?;
+        let right = formats_xml::form::read_list_settings_dcss(b).map_err(EdtError::source)?;
+        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
+            == serde_json::to_value(&right).map_err(EdtError::source)?);
     }
     let additional_index_format = match parts.as_slice() {
         [_, _, "AdditionalIndexes.aindex"] => Some(Format::Edt),
@@ -1912,8 +1933,13 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             "xml".to_string(),
             "http://www.w3.org/XML/1998/namespace".to_string(),
         )]);
-        return Ok(normalized(da.root(), &namespaces, false, &[], false)?
-            == normalized(db.root(), &namespaces, false, &[], false)?);
+        let left = normalized(da.root(), &namespaces, false, &[], false)?;
+        let right = normalized(db.root(), &namespaces, false, &[], false)?;
+        if left == right {
+            return Ok(true);
+        }
+        // Fall through to the typed form equivalence below: a dialect-lexical presence
+        // difference may still carry the same typed form body.
     }
     if path.ends_with(".bsl") || path.ends_with(".html") {
         let normalize = |bytes: &[u8]| {
@@ -1922,6 +1948,30 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 .map(|s| s.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
         };
         return Ok(normalize(a).is_some() && normalize(a) == normalize(b));
+    }
+
+    let form_dialect = if parts.last().copied() == Some("Form.form") {
+        Some(formats_xml::form::FormDialect::Edt)
+    } else if parts.len() >= 2
+        && parts.last().copied() == Some("Form.xml")
+        && parts[parts.len() - 2] == "Ext"
+        && (parts.first().copied() == Some("CommonForms") || parts.contains(&"Forms"))
+    {
+        Some(formats_xml::form::FormDialect::Designer)
+    } else {
+        None
+    };
+    if let Some(dialect) = form_dialect
+        && let (Ok(left), Ok(right)) = (
+            formats_xml::form::read_form(dialect, a),
+            formats_xml::form::read_form(dialect, b),
+        )
+    {
+        // Both bodies are read by the SAME total, node-claiming form reader. Equal typed
+        // bodies (serde-skipped source-spelling facets aside) mean the writer normalized
+        // only dialect-lexical presence spellings — no typed content was lost.
+        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
+            == serde_json::to_value(&right).map_err(EdtError::source)?);
     }
     Ok(false)
 }
