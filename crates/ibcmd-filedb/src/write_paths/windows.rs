@@ -145,6 +145,17 @@ impl Custody {
         }
         Ok(())
     }
+    pub(super) fn open_read(&self, path: &Path) -> Result<File> {
+        let path = self.checked(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        self.require_leaf(&path, &file)?;
+        Ok(file)
+    }
+
     pub(super) fn snapshot_identity(&self, path: &Path, file: &File) -> Result<[u8; 12]> {
         snapshot::identity(&self.checked(path)?, file)
     }

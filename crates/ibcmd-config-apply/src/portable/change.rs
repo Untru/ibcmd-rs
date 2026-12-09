@@ -25,7 +25,7 @@ use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
 /// Exact measured builds for an existing structural transition. A
 /// source dialect, compatibility mode or platform release is not a build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ExistingStructuralBuild {
     Platform83_2214,
     Platform85_1529,
@@ -121,9 +121,14 @@ impl ChangeContext {
         self
     }
 
-    pub(crate) fn with_mssql_enum_order(mut self, build: ExistingStructuralBuild) -> Self {
+    pub(crate) fn with_mssql_enum_order(
+        mut self,
+        build: ExistingStructuralBuild,
+        mobile_generation: Uuid,
+    ) -> Self {
         self.enum_order = EnumOrderBackend::SqlServer;
         self.structural_build = Some(build);
+        self.mobile_generation = mobile_generation;
         self
     }
 
