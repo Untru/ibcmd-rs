@@ -75,8 +75,31 @@ pub(crate) fn read_edt(root: &Element) -> Result<FormBody, FormError> {
                 a.value
             )));
         }
-        a.claimed.set(true);
+        // A declaration is a claim only when the document actually binds the
+        // prefix: an unused extra namespace declaration stays unclaimed and
+        // fails the totality check like any other unwitnessed cell.
+        if tree_mentions_prefix(root, "core_1") {
+            a.claimed.set(true);
+        }
     }
+
+/// Whether any element or attribute value in the subtree references `prefix:`.
+fn tree_mentions_prefix(root: &Element, prefix: &str) -> bool {
+    fn visit(element: &Element, needle: &str) -> bool {
+        if element.prefix == needle {
+            return true;
+        }
+        if element
+            .attrs
+            .iter()
+            .any(|attr| attr.value.contains(needle))
+        {
+            return true;
+        }
+        element.children.iter().any(|child| visit(child, needle))
+    }
+    visit(root, &format!("{prefix}:"))
+}
 
     let mut body = FormBody::new();
 
