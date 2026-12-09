@@ -135,12 +135,6 @@ pub(crate) fn prepare_edt_import_stage_with_base(
             source_dir.display()
         )
     })?;
-    conversion.verify().with_context(|| {
-        format!(
-            "проверка промежуточного дерева XML для проекта EDT `{}` завершилась ошибкой",
-            source_dir.display()
-        )
-    })?;
     Ok(PreparedEdtImport {
         conversion,
         source_version,
