@@ -47,7 +47,8 @@ pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml"
 
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {
-    /// Explicit supported EDT project model version; no latest-version fallback.
+    /// Explicit supported EDT project model version: exactly `2025.2.3`,
+    /// `2025.2.3+30` or `2026.2.2`; no range, prefix or latest-version fallback.
     pub edt_version: String,
     /// Designer XML dialect, currently 2.20 or 2.21.
     pub xml_dialect: String,
