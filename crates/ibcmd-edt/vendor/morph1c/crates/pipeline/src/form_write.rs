@@ -356,7 +356,9 @@ fn write_form_bodies_current(
                 write_edt_planner_sidecars(form_dir, body)?;
                 write_edt_list_settings_sidecars(form_dir, &form.body)?;
                 write_edt_graphical_scheme_sidecars(form_dir, &form.body)?;
-                if form.body.source_conditional_appearance_present {
+                if form.body.source_conditional_appearance_present
+                    || !form.body.conditional_appearance.is_empty()
+                {
                     let bytes = if form.body.conditional_appearance.is_empty() {
                         formats_xml::form::write_empty_conditional_appearance_dcssca_with_framing(
                             form.body.ca_envelope_without_lf_pal,

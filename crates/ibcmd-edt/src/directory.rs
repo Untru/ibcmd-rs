@@ -413,7 +413,6 @@ fn accounting(
 }
 /// Index a regenerated tree by the NFC form of its paths (see [`disk::normalized_path`]).
 /// Two entries folding to the same file is an ambiguity, not a match: fail closed.
-
 fn normalized_body_index(rebuilt: &Inventory) -> Result<BTreeMap<String, usize>, EdtError> {
     let mut index = BTreeMap::new();
     for (position, entry) in rebuilt.entries.iter().enumerate() {

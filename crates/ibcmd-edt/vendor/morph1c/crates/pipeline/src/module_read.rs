@@ -224,23 +224,11 @@ pub(crate) fn read_module_text(path: &Path) -> Result<String, ConvertError> {
 pub(crate) fn reencode_module_for_format(source: &str, format: Format) -> Vec<u8> {
     let signature =
         format == Format::Designer || (format == Format::Edt && source.starts_with(BOM));
-    // Designer writes BSL with CRLF line breaks (every non-empty Designer dump sidecar is
-    // CRLF; the EDT datastore mixes CRLF and LF spellings). The transcode touches only
-    // line-ending bytes — a lone CR is data and stays verbatim. EDT keeps the canonical
-    // body's own framing, so an EDT→EDT pass reproduces the source byte-for-byte.
-    let body: std::borrow::Cow<'_, [u8]> = if format == Format::Designer {
-        std::borrow::Cow::Owned(crate::template_read::normalize_newlines(
-            source.as_bytes(),
-            true,
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(source.as_bytes())
-    };
-    let mut bytes = Vec::with_capacity(body.len() + if signature { 3 } else { 0 });
+    let mut bytes = Vec::with_capacity(source.len() + if signature { 3 } else { 0 });
     if signature {
         bytes.extend_from_slice(&[0xef, 0xbb, 0xbf]);
     }
-    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(source.as_bytes());
     bytes
 }
 

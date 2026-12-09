@@ -111,18 +111,20 @@ pub fn attach_dcs_bodies(
                     reason: e.to_string(),
                 })?;
                 let stripped = bytes.strip_prefix(BOM).unwrap_or(&bytes);
-                // Canonical body = the platform's LF-framed Designer/CF spelling: the
-                // installed EDT 2026.2.2 exports every line break as CRLF, while the Designer
-                // dump of the same configuration spells them as bare LF. Transcoding the line
-                // endings never changes the body VALUE (a lone CR is data and stays verbatim).
+                // Canonical body = the platform Designer/CF spelling: STRUCTURAL line
+                // breaks as CRLF, TEXT-node line breaks as LF (attribute values, CDATA and
+                // lone CRs are data and are never touched). The installed EDT 2026.2.2
+                // writer exports every line break as CRLF, so undo only that convention.
                 let source_lf = format == Format::Edt && current_edt_lf(stripped);
-                let body = match format {
-                    Format::Edt => crate::sdk_body_projection::dcs_alias(
-                        &crate::template_read::normalize_newlines(stripped, false),
-                        false,
-                    )?,
-                    _ => stripped.to_vec(),
+                let canonical = if source_lf {
+                    crate::sdk_body_projection::dcs_structural_newlines(stripped, true)?
+                } else {
+                    stripped.to_vec()
                 };
+                let body = crate::sdk_body_projection::dcs_alias(
+                    &crate::sdk_body_projection::text_newlines(&canonical, false)?,
+                    false,
+                )?;
                 if !obj.templates.is_empty() {
                     return Err(ConvertError::Read {
                         kind: obj.kind.as_str().to_string(),
@@ -169,17 +171,19 @@ pub fn attach_dcs_bodies(
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-        // Canonical body = the platform's LF-framed Designer/CF spelling (see the object-level
-        // branch above); Designer bodies are already in it.
+        // Canonical body = the platform Designer/CF spelling (see the object-level branch):
+        // structural CRLF, text LF; attribute values and lone CRs are data.
         let stripped = bytes.strip_prefix(BOM).unwrap_or(&bytes);
         let source_lf = format == Format::Edt && current_edt_lf(stripped);
-        let body = match format {
-            Format::Edt => crate::sdk_body_projection::dcs_alias(
-                &crate::template_read::normalize_newlines(stripped, false),
-                false,
-            )?,
-            _ => stripped.to_vec(),
+        let canonical = if source_lf {
+            crate::sdk_body_projection::dcs_structural_newlines(stripped, true)?
+        } else {
+            stripped.to_vec()
         };
+        let body = crate::sdk_body_projection::dcs_alias(
+            &crate::sdk_body_projection::text_newlines(&canonical, false)?,
+            false,
+        )?;
         // §1.0: the descriptor read must not populate the child's templates — only this pass does.
         if !child.templates.is_empty() {
             return Err(ConvertError::Read {
@@ -256,10 +260,14 @@ fn current_edt_lf(body: &[u8]) -> bool {
     body.starts_with(EDT_DECLARATION) && !body.contains(&b'\r')
 }
 fn edt_dcs_body(body: &[u8], source_lf: bool) -> Result<Vec<u8>, ConvertError> {
-    // EDT exports every line break as CRLF; a source-only LF framing facet reproduces the
-    // bare-LF spelling of a current-EDT source byte-for-byte instead.
+    // EDT exports every line break as CRLF. A pure bare-LF current source is re-framed
+    // structurally instead, so the write reproduces its own spelling byte-for-byte.
     let bytes = crate::sdk_body_projection::dcs_alias(body, true)?;
-    Ok(crate::template_read::normalize_newlines(&bytes, !source_lf))
+    if source_lf {
+        crate::sdk_body_projection::dcs_structural_newlines(&bytes, false)
+    } else {
+        crate::sdk_body_projection::text_newlines(&bytes, true)
+    }
 }
 
 /// Write-side mirror of [`attach_dcs_bodies`]: emit each DCS template child's schema body beside the
@@ -297,7 +305,11 @@ pub fn write_dcs_bodies(
                 let bytes: Vec<u8> = if format == Format::Designer {
                     let mut v = Vec::with_capacity(BOM.len() + body.len());
                     v.extend_from_slice(BOM);
-                    v.extend_from_slice(body);
+                    // Designer/CF spelling: structural CRLF + text LF are both bare LF.
+                    v.extend_from_slice(&crate::sdk_body_projection::text_newlines(
+                        &crate::sdk_body_projection::dcs_structural_newlines(body, false)?,
+                        false,
+                    )?);
                     v
                 } else {
                     edt_dcs_body(body, obj.source_dcs_edt_lf)?
@@ -327,7 +339,11 @@ pub fn write_dcs_bodies(
             // Designer re-adds the leading BOM (text-sidecar convention, mirror of read-side strip).
             let mut v = Vec::with_capacity(BOM.len() + body.len());
             v.extend_from_slice(BOM);
-            v.extend_from_slice(body);
+            // Designer/CF spelling: structural CRLF + text LF are both bare LF.
+            v.extend_from_slice(&crate::sdk_body_projection::text_newlines(
+                &crate::sdk_body_projection::dcs_structural_newlines(body, false)?,
+                false,
+            )?);
             v
         } else {
             edt_dcs_body(body, child.source_dcs_edt_lf)?

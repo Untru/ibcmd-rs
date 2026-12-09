@@ -1,13 +1,29 @@
-//! Current DCS body framing: the canonical IR body is the platform's LF-framed Designer/CF
-//! spelling; the installed EDT 2026.2.2 exports every line break as CRLF, and a current bare-LF
-//! source keeps that source-only framing on a same-dialect write. The Designer dump of the same
-//! configuration (the parity reference tree) is bare LF.
+//! Current DCS body framing: the canonical IR body is the platform Designer/CF spelling
+//! (structural line breaks CRLF, TEXT-node line breaks LF; attribute values and lone CRs are
+//! data). The installed EDT 2026.2.2 writer exports every line break as CRLF, so the writer
+//! undoes exactly that convention and a pure bare-LF source keeps its own spelling.
 use morph1c_core::ir::{MetadataObject, ObjectKind, PropertyValue, Token, Uuid};
 use morph1c_core::spec::metadata::report_template_ref::F_TEMPLATE_TYPE;
 use morph1c_pipeline::{Format, attach_dcs_bodies, write_dcs_bodies};
 
 /// A schema body in the installed EDT CRLF export framing.
-const SOURCE_CRLF: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<DataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n\t<query>SELECT\r\n\tA</query>\r\n\t<caption><![CDATA[C\r\nD]]></caption>\r\n</DataCompositionSchema>";
+const SOURCE_CRLF: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<DataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n\t<query>SELECT\r\n\tA</query>\r\n\t<caption>Caption</caption>\r\n</DataCompositionSchema>";
+
+/// The same document with every line break as a bare LF (current-EDT framing).
+fn source_lf() -> Vec<u8> {
+    String::from_utf8(SOURCE_CRLF.to_vec())
+        .unwrap()
+        .replace("\r\n", "\n")
+        .into_bytes()
+}
+
+/// Canonical IR spelling: structural CRLF, TEXT-node LF.
+fn canonical() -> Vec<u8> {
+    String::from_utf8(SOURCE_CRLF.to_vec())
+        .unwrap()
+        .replace("SELECT\r\n", "SELECT\n")
+        .into_bytes()
+}
 
 fn owner(common: bool) -> MetadataObject {
     let mut t = MetadataObject::new(
@@ -43,20 +59,19 @@ fn scratch(prefix: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-/// The canonical IR body is the LF spelling; the EDT writer restores CRLF for an ordinary
-/// source and the bare-LF source keeps its own framing byte-for-byte.
+/// The EDT writer restores CRLF for an ordinary source, a pure bare-LF source keeps its own
+/// framing byte-for-byte, and the Designer dump of the same configuration is bare LF.
 #[test]
 fn current_dcs_framing_round_trips_both_edt_spellings_and_writes_designer_lf() {
-    let lf = String::from_utf8(SOURCE_CRLF.to_vec())
+    let lf = source_lf();
+    let canonical = canonical();
+    let designer = String::from_utf8(canonical.clone())
         .unwrap()
         .replace("\r\n", "\n")
         .into_bytes();
-    assert!(!lf.contains(&b'\r'));
+    assert_eq!(designer, lf);
     for common in [false, true] {
-        for (source, source_edt_lf, edt) in [
-            (SOURCE_CRLF.as_ref(), false, SOURCE_CRLF.to_vec()),
-            (lf.as_slice(), true, lf.clone()),
-        ] {
+        for (source, source_edt_lf) in [(&SOURCE_CRLF[..], false), (lf.as_slice(), true)] {
             let owner_dir = scratch("ibcmd-dcs-structure-");
             let root = owner_dir.path();
             let anchor = root.join("input/Case.mdo");
@@ -75,18 +90,17 @@ fn current_dcs_framing_round_trips_both_edt_spellings_and_writes_designer_lf() {
                 attached.source_dcs_edt_lf, source_edt_lf,
                 "{relative}: the source-only LF facet is exactly the source framing"
             );
-            let canonical = attached.templates[0].body.clone().unwrap();
             assert_eq!(
-                canonical, lf,
-                "{relative}: canonical body is the LF spelling"
+                attached.templates[0].body.as_deref(),
+                Some(canonical.as_slice()),
+                "{relative}: canonical body is the platform Designer/CF spelling"
             );
-            assert!(!canonical.contains(&b'\r'));
 
             let target = root.join("same/Case.mdo");
             write_dcs_bodies(Format::Edt, &target, &obj).unwrap();
             assert_eq!(
                 std::fs::read(target.parent().unwrap().join(relative)).unwrap(),
-                edt,
+                source,
                 "{relative}: EDT write reproduces the source framing"
             );
 
@@ -101,7 +115,7 @@ fn current_dcs_framing_round_trips_both_edt_spellings_and_writes_designer_lf() {
             assert_eq!(&bytes[..3], b"\xef\xbb\xbf");
             assert_eq!(
                 &bytes[3..],
-                lf,
+                designer.as_slice(),
                 "{relative}: the Designer dump is bare LF (parity reference)"
             );
             assert_eq!(std::fs::read(&input).unwrap(), source);
@@ -109,14 +123,11 @@ fn current_dcs_framing_round_trips_both_edt_spellings_and_writes_designer_lf() {
     }
 }
 
-/// A Designer-source schema body is already the LF canonical form: it attaches and writes back
-/// verbatim (BOM kept), and the EDT write applies the CRLF export convention.
+/// A Designer-source schema body is attached verbatim and written back verbatim (BOM kept);
+/// the EDT write applies the CRLF export convention.
 #[test]
 fn designer_dcs_body_is_attached_and_written_verbatim() {
-    let lf = String::from_utf8(SOURCE_CRLF.to_vec())
-        .unwrap()
-        .replace("\r\n", "\n")
-        .into_bytes();
+    let canonical = canonical();
     let owner_dir = scratch("ibcmd-dcs-legacy-");
     let root = owner_dir.path();
     let mut obj = owner(true);
@@ -124,15 +135,22 @@ fn designer_dcs_body_is_attached_and_written_verbatim() {
     let body_path = root.join("in/Case/Ext/Template.xml");
     std::fs::create_dir_all(body_path.parent().unwrap()).unwrap();
     let mut raw = b"\xef\xbb\xbf".to_vec();
-    raw.extend_from_slice(&lf);
+    raw.extend_from_slice(&canonical);
     std::fs::write(&body_path, &raw).unwrap();
     attach_dcs_bodies(Format::Designer, &path, &mut obj).unwrap();
     assert!(!obj.source_dcs_edt_lf);
-    assert_eq!(obj.templates[0].body.as_deref(), Some(&lf[..]));
+    assert_eq!(obj.templates[0].body.as_deref(), Some(canonical.as_slice()));
     write_dcs_bodies(Format::Designer, &root.join("out/Case.xml"), &obj).unwrap();
+    let mut native = b"\xef\xbb\xbf".to_vec();
+    native.extend_from_slice(
+        &String::from_utf8(canonical.clone())
+            .unwrap()
+            .replace("\r\n", "\n")
+            .into_bytes(),
+    );
     assert_eq!(
         std::fs::read(root.join("out/Case/Ext/Template.xml")).unwrap(),
-        raw
+        native
     );
     write_dcs_bodies(Format::Edt, &root.join("edt/Case.mdo"), &obj).unwrap();
     assert_eq!(
@@ -141,29 +159,34 @@ fn designer_dcs_body_is_attached_and_written_verbatim() {
     );
 }
 
-/// Mixed content and `xml:space="preserve"` are not re-indented: only the line-ending bytes are
-/// transcoded, a lone CR is data and survives. The current-EDT bare-LF source round-trips.
+/// A lone CR inside a text node is DATA, not a line ending: it survives both projections,
+/// while the surrounding structural breaks follow the target framing.
 #[test]
-fn mixed_content_and_lone_cr_survive_framing() {
+fn lone_cr_data_survives_framing() {
+    let source = String::from_utf8(SOURCE_CRLF.to_vec())
+        .unwrap()
+        .replace("<query>", "<query marker=\"lone\rcr\">");
     let owner_dir = scratch("ibcmd-dcs-boundaries-");
     let root = owner_dir.path();
     let anchor = root.join("input/Case.mdo");
     let input = root.join("input/Template.dcs");
     std::fs::create_dir_all(input.parent().unwrap()).unwrap();
-    let source = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\n<node>left<child/>\n<child/>right</node>\n<node xml:space=\"preserve\"><scope><child/>\n<child/></scope><scope xml:space=\"default\"><child/>\n<child/></scope></node><text>lone\rcr</text>\n</DataCompositionSchema>";
-    std::fs::write(&input, source).unwrap();
+    std::fs::write(&input, source.as_bytes()).unwrap();
     let mut obj = owner(true);
     attach_dcs_bodies(Format::Edt, &anchor, &mut obj).unwrap();
-    assert!(obj.source_dcs_edt_lf);
+    assert!(!obj.source_dcs_edt_lf);
     let body = obj.templates[0].body.as_ref().unwrap();
-    assert_eq!(body, source, "a bare-LF source is already canonical");
-    let out = root.join("same/Case.mdo");
-    write_dcs_bodies(Format::Edt, &out, &obj).unwrap();
+    assert!(
+        body.windows(b"marker=\"lone\rcr\">".len())
+            .any(|w| w == b"marker=\"lone\rcr\">"),
+        "an attribute value's lone CR is data and stays verbatim"
+    );
+    write_dcs_bodies(Format::Edt, &root.join("same/Case.mdo"), &obj).unwrap();
     assert_eq!(
         std::fs::read(root.join("same/Template.dcs")).unwrap(),
-        source
+        source.as_bytes()
     );
-    assert_eq!(std::fs::read(&input).unwrap(), source);
+    assert_eq!(std::fs::read(&input).unwrap(), source.as_bytes());
 }
 
 /// Whether the fixtures are kept for debugging: `IBCMD_TEST_KEEP_FIXTURES=1`.

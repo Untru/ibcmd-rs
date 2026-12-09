@@ -1536,26 +1536,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
         return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
             == serde_json::to_value(&right).map_err(EdtError::source)?);
     }
-    let form_dialect = if parts.last().copied() == Some("Form.form") {
-        Some(formats_xml::form::FormDialect::Edt)
-    } else if parts.len() >= 2
-        && parts.last().copied() == Some("Form.xml")
-        && parts[parts.len() - 2] == "Ext"
-        && (parts.first().copied() == Some("CommonForms") || parts.contains(&"Forms"))
-    {
-        Some(formats_xml::form::FormDialect::Designer)
-    } else {
-        None
-    };
-    if let Some(dialect) = form_dialect {
-        // Both bodies are read by the SAME total, node-claiming form reader. Equal typed
-        // bodies (serde-skipped source-spelling facets aside) mean the writer normalized
-        // only dialect-lexical presence spellings — no typed content was lost.
-        let left = formats_xml::form::read_form(dialect, a).map_err(EdtError::source)?;
-        let right = formats_xml::form::read_form(dialect, b).map_err(EdtError::source)?;
-        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
-            == serde_json::to_value(&right).map_err(EdtError::source)?);
-    }
     let additional_index_format = match parts.as_slice() {
         [_, _, "AdditionalIndexes.aindex"] => Some(Format::Edt),
         [_, _, "Ext", "AdditionalIndexes.xml"] => Some(Format::Designer),
@@ -1953,8 +1933,13 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             "xml".to_string(),
             "http://www.w3.org/XML/1998/namespace".to_string(),
         )]);
-        return Ok(normalized(da.root(), &namespaces, false, &[], false)?
-            == normalized(db.root(), &namespaces, false, &[], false)?);
+        let left = normalized(da.root(), &namespaces, false, &[], false)?;
+        let right = normalized(db.root(), &namespaces, false, &[], false)?;
+        if left == right {
+            return Ok(true);
+        }
+        // Fall through to the typed form equivalence below: a dialect-lexical presence
+        // difference may still carry the same typed form body.
     }
     if path.ends_with(".bsl") || path.ends_with(".html") {
         let normalize = |bytes: &[u8]| {
@@ -1963,6 +1948,30 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 .map(|s| s.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
         };
         return Ok(normalize(a).is_some() && normalize(a) == normalize(b));
+    }
+
+    let form_dialect = if parts.last().copied() == Some("Form.form") {
+        Some(formats_xml::form::FormDialect::Edt)
+    } else if parts.len() >= 2
+        && parts.last().copied() == Some("Form.xml")
+        && parts[parts.len() - 2] == "Ext"
+        && (parts.first().copied() == Some("CommonForms") || parts.contains(&"Forms"))
+    {
+        Some(formats_xml::form::FormDialect::Designer)
+    } else {
+        None
+    };
+    if let Some(dialect) = form_dialect
+        && let (Ok(left), Ok(right)) = (
+            formats_xml::form::read_form(dialect, a),
+            formats_xml::form::read_form(dialect, b),
+        )
+    {
+        // Both bodies are read by the SAME total, node-claiming form reader. Equal typed
+        // bodies (serde-skipped source-spelling facets aside) mean the writer normalized
+        // only dialect-lexical presence spellings — no typed content was lost.
+        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
+            == serde_json::to_value(&right).map_err(EdtError::source)?);
     }
     Ok(false)
 }
