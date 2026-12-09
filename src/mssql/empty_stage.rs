@@ -89,6 +89,7 @@ pub(crate) struct EmptyStageObject {
     pub properties: Option<SimpleMetadataXmlProperties>,
     pub rows: Vec<EmptyStageRow>,
     pub failures: Vec<EmptyStageFailure>,
+    pub warnings: Vec<crate::extension::build::BuildIssue>,
 }
 
 /// What every row of a tree needs besides its own XML.
@@ -105,6 +106,9 @@ pub(crate) struct EmptyStageContext {
     /// The tree's files and folders, listed once (`source_listing::walk`):
     /// every object's writers answer their existence probes from it.
     pub listing: Option<std::sync::Arc<SourceListing>>,
+    /// Optional verified original `.cfe` archive for preserving uncontrolled
+    /// native properties of adopted objects during extension compilation.
+    pub reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
 }
 
 impl EmptyStageContext {
@@ -189,6 +193,7 @@ impl EmptyStageContext {
             descriptors,
             module_group,
             listing,
+            reference_cfe: None,
         })
     }
 
@@ -431,6 +436,7 @@ pub(crate) fn prepare_empty_object(
         properties: None,
         rows: Vec::new(),
         failures: Vec::new(),
+        warnings: Vec::new(),
     };
     let fail = |object: &mut EmptyStageObject, family: &str, error: String| {
         object.failures.push(EmptyStageFailure {
@@ -477,26 +483,33 @@ pub(crate) fn prepare_empty_object(
     let started = stage_timing::start();
     let descriptor = catch(|| {
         if context.extension {
-            crate::extension::build::compile_descriptor(
+            crate::extension::build::compile_descriptor_with_reference(
                 &properties.kind,
                 path,
                 &xml,
                 &context.descriptors,
+                context.reference_cfe.as_deref(),
+                &relative,
             )
         } else {
-            context.compile_descriptor(&properties.kind, path, &xml)
+            context
+                .compile_descriptor(&properties.kind, path, &xml)
+                .map(|plain| (plain, Vec::new()))
         }
     })
-    .and_then(|plain| Ok((deflate_raw(&plain)?, plain)));
+    .and_then(|(plain, warnings)| Ok((deflate_raw(&plain)?, plain, warnings)));
     stage_timing::record(started, "descriptor", &kind, &relative);
     match descriptor {
-        Ok((blob, plain)) => object.rows.push(EmptyStageRow {
-            file_name: properties.uuid.clone(),
-            family: "descriptor".to_string(),
-            source: relative.clone(),
-            blob,
-            plain: keep_plain.then_some(plain),
-        }),
+        Ok((blob, plain, warnings)) => {
+            object.warnings.extend(warnings);
+            object.rows.push(EmptyStageRow {
+                file_name: properties.uuid.clone(),
+                family: "descriptor".to_string(),
+                source: relative.clone(),
+                blob,
+                plain: keep_plain.then_some(plain),
+            });
+        }
         Err(error) => object.failures.push(EmptyStageFailure {
             file_name: Some(properties.uuid.clone()),
             kind: properties.kind.clone(),
@@ -682,6 +695,12 @@ impl EmptyStage {
             .chain(self.stubs.rows.iter())
             .chain(self.service.iter())
     }
+
+    pub fn warnings(&self) -> impl Iterator<Item = &crate::extension::build::BuildIssue> {
+        self.objects
+            .iter()
+            .flat_map(|object| object.warnings.iter())
+    }
 }
 
 /// The rows of the objects `selected` (descriptor XMLs of the tree) alone,
@@ -720,7 +739,7 @@ pub(crate) fn prepare_empty_stage_with_base(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
 ) -> Result<EmptyStage> {
-    prepare_empty_stage_with_source_origin(root, version, base, overrides, false)
+    prepare_empty_stage_with_source_origin(root, version, base, overrides, None, false)
 }
 
 pub(crate) fn prepare_empty_stage_with_source_origin(
@@ -728,6 +747,7 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
     version: Option<&str>,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
+    reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
     edt_stage: bool,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
@@ -747,6 +767,7 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    context.reference_cfe = reference_cfe;
     if edt_stage {
         context.descriptors.source.enable_edt_form_projection();
     }

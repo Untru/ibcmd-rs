@@ -221,6 +221,8 @@ pub struct CfBootstrapReport {
     pub storage_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfBootstrapPublicationReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<CfDiagnostic>,
     pub errors: Vec<CfDiagnostic>,
 }
 
@@ -698,6 +700,7 @@ fn bootstrap(
         for (provided, option) in [
             (args.base_source.is_some(), "--base-source"),
             (args.extension_source.is_some(), "--extension-source"),
+            (args.source_cfe.is_some(), "--source-cfe"),
         ] {
             if provided {
                 return Err(bootstrap_failure(
@@ -895,6 +898,7 @@ fn bootstrap(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
+        warnings: Vec::new(),
         errors: Vec::new(),
     }))
 }
@@ -942,6 +946,7 @@ fn bootstrap_extension(
     for (source, option) in [
         (args.base_source.as_deref(), "--base-source"),
         (args.extension_source.as_deref(), "--extension-source"),
+        (args.source_cfe.as_deref(), "--source-cfe"),
     ] {
         if let Some(source) = source {
             crate::extension::base_context::require_separate_destination(source, &args.output)
@@ -959,6 +964,7 @@ fn bootstrap_extension(
         args.source_version,
         args.base_source.as_deref(),
         args.extension_source.as_deref(),
+        args.source_cfe.as_deref(),
         edt.map(crate::conversion::PreparedEdtImport::empty_subsystem_command_interfaces),
     )
     .map_err(|source| {
@@ -1012,6 +1018,17 @@ fn bootstrap_extension(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
+        warnings: compilation
+            .warnings
+            .into_iter()
+            .map(|issue| CfDiagnostic {
+                code: issue.code,
+                message: issue.message,
+                element: Some(issue.element),
+                expected: None,
+                actual: None,
+            })
+            .collect(),
         errors: Vec::new(),
     }))
 }
@@ -1070,6 +1087,7 @@ fn bootstrap_base_free(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
+        warnings: Vec::new(),
         errors: Vec::new(),
     }))
 }
@@ -1168,6 +1186,7 @@ fn bootstrap_external(
             entries_written: 0,
             entries_validated: 0,
         }),
+        warnings: Vec::new(),
         errors: Vec::new(),
     }))
 }
@@ -1359,6 +1378,7 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
             materialized_form_assets: Vec::new(),
             storage_entries: 0,
             publication: None,
+            warnings: Vec::new(),
             errors,
         })),
     }
@@ -2913,6 +2933,7 @@ mod tests {
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
             base_source: None,
             extension_source: None,
+            source_cfe: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
             revision: CfRevision::Format16,
