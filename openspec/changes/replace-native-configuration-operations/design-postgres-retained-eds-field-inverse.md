@@ -20,3 +20,11 @@ native File streams (12 EDB and two service-cache rows). Also verify the
 historic PostgreSQL owner vector, unchanged relation identities and
 failures, and a settled repeat. Keep archived input and database snapshots
 outside Git.
+
+The scoped candidate `fa0b19f0` matched both profiles. All 29 XML
+payloads, the 14 independent native File streams and the complete
+PostgreSQL owner vector were verified on each profile. An unrelated
+deletion in ConfigSave and an unfinished active row were separately
+refused with the entire preimage unchanged. The repeat was unchanged.
+Both disposable databases, their tablespaces and all scratch were
+removed and checked for absence.
