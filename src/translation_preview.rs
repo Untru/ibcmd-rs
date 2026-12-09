@@ -40,6 +40,8 @@ pub(crate) struct Profile {
     #[serde(default)]
     folded_keys: bool,
     #[serde(default)]
+    fill_empty_from_source: bool,
+    #[serde(default)]
     scopes: Vec<String>,
     #[serde(default = "interface_mode")]
     mode: TranslationMode,
@@ -167,6 +169,7 @@ impl Profile {
             base_owner: self.base_owner,
             scopes: self.scopes,
             folded_keys: self.folded_keys,
+            fill_empty_from_source: self.fill_empty_from_source,
         })
     }
 
@@ -253,6 +256,7 @@ impl Profile {
                 KeyCase::Exact
             },
             scopes: &scopes,
+            fill_empty_from_source: self.fill_empty_from_source,
         };
         match self.mode {
             TranslationMode::Interface => {
