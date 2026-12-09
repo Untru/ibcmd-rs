@@ -311,6 +311,10 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/first-scheduled-jobs.md).
 - [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
   Verify stage restoration, exact seed ownership and refusal after text or binary drift.
+- [ ] 7-file-enum-value-removal (#817). Remove one retained File EnumValue
+  on both exact profiles. Verify typed empty and Undefined conversion,
+  unrelated values, physical indexes, exact staged backup and settled
+  repeat. [Design](design-existing-file-enum-value-removal.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
