@@ -55,11 +55,90 @@ pub(crate) fn read_edt_dcs_field(f: &Element) -> Result<DcsField, FormError> {
         available_values.push(read_edt_dcs_available_value(av)?);
     }
     let order_expressions = f.children.iter().filter(|c| c.local == "orderExpressions" && c.prefix == "").map(read_edt_dcs_order_expression).collect::<Result<Vec<_>, _>>()?;
+    // inputParameters — параметры выбора поля (ПОВТОРЯЕМЫЙ; ZUP-witness DocumentJournal
+    // НесчастныеСлучаи/СпецоценкаУсловийТруда). EDT: `<inputParameters><items><parameter><value>
+    // Имя` + `<values xsi:type="core_1:DataCompositionChoiceParameters"><items><name>…<value>`.
+    let mut input_parameters = Vec::new();
+    for ip in f
+        .children
+        .iter()
+        .filter(|c| c.local == "inputParameters" && c.prefix.is_empty())
+    {
+        ip.claim();
+        for items in ip
+            .children
+            .iter()
+            .filter(|c| c.local == "items" && c.prefix.is_empty())
+        {
+            items.claim();
+            let parameter_el = items
+                .child("parameter")
+                .filter(|c| c.prefix.is_empty())
+                .ok_or_else(|| {
+                    FormError::Frame("<inputParameters><items>: no <parameter> (§1.0)".into())
+                })?;
+            parameter_el.claim();
+            let parameter_value = parameter_el
+                .child("value")
+                .filter(|c| c.prefix.is_empty())
+                .ok_or_else(|| {
+                    FormError::Frame("<inputParameters><parameter>: no <value> (§1.0)".into())
+                })?;
+            parameter_value.claim_with_text();
+            expect_no_children(parameter_value)?;
+            expect_only_children(parameter_el, &["value"])?;
+            let values_el = items
+                .child("values")
+                .filter(|c| c.prefix.is_empty())
+                .ok_or_else(|| {
+                    FormError::Frame("<inputParameters><items>: no <values> (§1.0)".into())
+                })?;
+            values_el.claim();
+            let vxt = values_el.attr("xsi:type").ok_or_else(|| {
+                FormError::Frame("<inputParameters><values>: no xsi:type (§1.0)".into())
+            })?;
+            if vxt.value != "core_1:DataCompositionChoiceParameters" {
+                return Err(FormError::Frame(format!(
+                    "<inputParameters><values> xsi:type={:?}: unmodeled (§1.0)",
+                    vxt.value
+                )));
+            }
+            vxt.claimed.set(true);
+            let mut choice_parameters = Vec::new();
+            for ch in values_el
+                .children
+                .iter()
+                .filter(|c| c.local == "items" && c.prefix.is_empty())
+            {
+                ch.claim();
+                let name = leaf_text(ch, "name")?;
+                let value_el = ch
+                    .child("value")
+                    .filter(|c| c.prefix.is_empty())
+                    .ok_or_else(|| {
+                        FormError::Frame(
+                            "<inputParameters> choice <items>: no <value> (§1.0)".into(),
+                        )
+                    })?;
+                let value = read_edt_dcs_param_value(value_el)?;
+                expect_only_children(ch, &["name", "value"])?;
+                choice_parameters.push(DcsChoiceParameter { name, value });
+            }
+            expect_only_children(values_el, &["items"])?;
+            expect_only_children(items, &["parameter", "values"])?;
+            input_parameters.push(DcsInputParameter {
+                parameter: parameter_value.text.clone(),
+                choice_parameters,
+            });
+        }
+        expect_only_children(ip, &["items"])?;
+    }
     expect_only_children(
         f,
         &[
             "dataPath",
             "field",
+            "inputParameters",
             "presentationExpression",
             "title",
             "orderExpressions",
@@ -75,6 +154,7 @@ pub(crate) fn read_edt_dcs_field(f: &Element) -> Result<DcsField, FormError> {
         nested,
         data_path,
         field,
+        input_parameters,
         presentation_expression,
         title,
         value_type,

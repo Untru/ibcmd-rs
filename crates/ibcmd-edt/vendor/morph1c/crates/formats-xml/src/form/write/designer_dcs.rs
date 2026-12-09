@@ -97,6 +97,34 @@ pub(crate) fn designer_dcs_field(f: &DcsField) -> Result<OutElement, FormError> 
     let mut el = OutElement::branch("", "Field").attr("xsi:type", xt);
     el.push(OutElement::leaf("dcssch", "dataPath", f.data_path.clone()));
     el.push(OutElement::leaf("dcssch", "field", f.field.clone()));
+    // inputParameters — параметры выбора поля (ZUP-witness DocumentJournal.НесчастныеСлучаи:
+    // dcssch:field → dcssch:inputParameters → следующее поле).
+    if !f.input_parameters.is_empty() {
+        let mut ip = OutElement::branch("dcssch", "inputParameters");
+        for p in &f.input_parameters {
+            let mut item = OutElement::branch("dcscor", "item");
+            item.push(OutElement::leaf(
+                "dcscor",
+                "parameter",
+                p.parameter.clone(),
+            ));
+            let mut values = OutElement::branch("dcscor", "value")
+                .attr("xsi:type", "dcscor:ChoiceParameters");
+            for c in &p.choice_parameters {
+                let mut ch = OutElement::branch("dcscor", "item");
+                ch.push(OutElement::leaf(
+                    "dcscor",
+                    "choiceParameter",
+                    c.name.clone(),
+                ));
+                ch.push(designer_dcs_param_value_ns("dcscor", "value", &c.value));
+                values.push(ch);
+            }
+            item.push(values);
+            ip.push(item);
+        }
+        el.push(ip);
+    }
     // Independent native witness places co-present title before presentationExpression.
     // The cf ServerState schema cache uses this same writer.
     if let Some(t) = designer_dcs_title(&f.title) {
@@ -342,29 +370,35 @@ const DCS_COMMON_NS_URI: &str = "http://v8.1c.ru/8.1/data-composition-system/com
 /// самозакрытие. `TypeValue` — инлайн types-ns под авто-префиксом `d6p1` (локус DCS-параметра;
 /// для availableValue не витнесснут).
 pub(crate) fn designer_dcs_param_value(local: &str, v: &DcsParamValue) -> OutElement {
+    designer_dcs_param_value_ns("dcssch", local, v)
+}
+
+/// [`designer_dcs_param_value`] с явным ns-префиксом: `dcssch` у DCS-параметра/availableValue,
+/// `dcscor` у вложенного значения ChoiceParameters (`<dcscor:value xsi:type="xs:boolean">`).
+pub(crate) fn designer_dcs_param_value_ns(prefix: &str, local: &str, v: &DcsParamValue) -> OutElement {
     match v {
         DcsParamValue::DesignTimeValue(text) => designer_dcs_text_value(local, text, "dcscor:DesignTimeValue"),
         DcsParamValue::Undefined => {
-            OutElement::self_closing("dcssch", local).attr("xsi:nil", "true")
+            OutElement::self_closing(prefix, local).attr("xsi:nil", "true")
         }
         DcsParamValue::Boolean(t) => {
-            OutElement::leaf("dcssch", local, t.clone()).attr("xsi:type", "xs:boolean")
+            OutElement::leaf(prefix, local, t.clone()).attr("xsi:type", "xs:boolean")
         }
         DcsParamValue::Str(t) => designer_dcs_text_value(local, t, "xs:string"),
         DcsParamValue::Date(t) => {
-            OutElement::leaf("dcssch", local, t.clone()).attr("xsi:type", "xs:dateTime")
+            OutElement::leaf(prefix, local, t.clone()).attr("xsi:type", "xs:dateTime")
         }
         DcsParamValue::Uuid(t) => {
-            OutElement::leaf("dcssch", local, t.clone()).attr("xsi:type", "v8:UUID")
+            OutElement::leaf(prefix, local, t.clone()).attr("xsi:type", "v8:UUID")
         }
         // xs:decimal ⟷ EDT core:NumberValue (ERP-witness Международный.ФормаСписка).
         DcsParamValue::Decimal(t) => {
-            OutElement::leaf("dcssch", local, t.clone()).attr("xsi:type", "xs:decimal")
+            OutElement::leaf(prefix, local, t.clone()).attr("xsi:type", "xs:decimal")
         }
         // Значение-ТИП ⟷ EDT `core:TypeValue`: инлайн types-ns под авто-префиксом ЛОКУСА (`d6p1`
         // у DCS-параметра, глубина 6; ns-объявление ПЕРЕД xsi:type — байт-порядок витнесса).
         DcsParamValue::TypeValue(name) => {
-            let mut v = OutElement::leaf("dcssch", local, format!("d6p1:{name}"));
+            let mut v = OutElement::leaf(prefix, local, format!("d6p1:{name}"));
             v.attrs.push((
                 "xmlns:d6p1".to_string(),
                 "http://v8.1c.ru/8.2/data/types".to_string(),
@@ -744,11 +778,15 @@ pub(crate) fn designer_dcs_item(it: &DcsItem) -> OutElement {
         } => {
             let mut el =
                 OutElement::branch("dcsset", "item").attr("xsi:type", "dcsset:StructureItemGroup");
-            let mut gi = OutElement::branch("dcsset", "groupItems");
-            for sub in group_items {
-                gi.push(designer_dcs_item(sub));
+            // Пустой `<groupItems>` НЕ эмитится (witness ZUP:
+            // `<dcsset:item xsi:type="dcsset:StructureItemGroup"></dcsset:item>` без детей).
+            if !group_items.is_empty() {
+                let mut gi = OutElement::branch("dcsset", "groupItems");
+                for sub in group_items {
+                    gi.push(designer_dcs_item(sub));
+                }
+                el.push(gi);
             }
-            el.push(gi);
             // ВЛОЖЕННЫЕ под-структуры — прямые дети ПОСЛЕ `groupItems` (рекурсивное дерево).
             for sub in nested {
                 el.push(designer_dcs_item(sub));

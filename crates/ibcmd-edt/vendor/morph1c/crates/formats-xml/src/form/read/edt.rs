@@ -62,22 +62,20 @@ pub(crate) fn read_edt(root: &Element) -> Result<FormBody, FormError> {
         a.claimed.set(true);
     }
 
-    fn uses_dcs_value(el: &Element) -> bool {
-        el.attrs
-            .iter()
-            .any(|a| a.name == "xsi:type" && a.value == "core_1:DesignTimeValueValue")
-            || el.children.iter().any(uses_dcs_value)
-    }
-    match (root.attr("xmlns:core_1"), uses_dcs_value(&root)) {
-        (Some(a), true) if a.value == "http://g5.1c.ru/v8/dt/data-composition-system/core" => {
-            a.claimed.set(true)
+    // `xmlns:core_1` — alias DCS-core-namespace в current-EDT 2026.2 (когда `core` уже занят
+    // mcore). Витнессирован не только на `<DesignTimeValueValue>`, но и на
+    // `<DataCompositionChoiceParameters>` (ZUP DocumentJournal.НесчастныеСлучаи.ФормаСписка:
+    // `<values xsi:type="core_1:DataCompositionChoiceParameters">`); поэтому обязательность
+    // определяется ПРИВЯЗКОЙ префикса к DCS-core URI: объявлен ⇒ должен биндиться к нему.
+    // Восстанавливается на записи из содержимого, в IR не хранится.
+    if let Some(a) = root.attr("xmlns:core_1") {
+        if a.value != "http://g5.1c.ru/v8/dt/data-composition-system/core" {
+            return Err(FormError::Envelope(format!(
+                "root xmlns:core_1={:?} want DCS core namespace",
+                a.value
+            )));
         }
-        (None, false) => {}
-        _ => {
-            return Err(FormError::Envelope(
-                "DCS core namespace must bind interpreted DesignTimeValueValue".into(),
-            ));
-        }
+        a.claimed.set(true);
     }
 
     let mut body = FormBody::new();

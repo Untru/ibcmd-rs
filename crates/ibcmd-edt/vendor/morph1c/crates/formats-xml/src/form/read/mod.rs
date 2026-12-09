@@ -17,7 +17,8 @@ use crate::{EolStyle, parse, type_codec};
 use morph1c_core::ir::value::{PropertyValue, Token};
 use morph1c_core::ir::{
     AdditionalColumns, AutoCommandBar, ContextMenuBody, DcsAvailableValue, DcsCalculatedField,
-    DcsCorValue, DcsField, DcsItem, DcsListSettings, DcsOrderExpression, DcsParamValue,
+    DcsChoiceParameter, DcsCorValue, DcsField, DcsInputParameter, DcsItem, DcsListSettings,
+    DcsOrderExpression, DcsParamValue,
     DcsParameter, DcsPresentation, DcsRightValue, DcsSettingsGroup, DcsSettingsParameterValue,
     DcsUseRestriction, DecoratorBody, DecoratorRef, DocumentFormInfo, DynamicListAttrExt,
     DynamicListExt, FontRef, FormBody, FormCiItem, FormCommand, FormControlKind, FormDataAttribute,
@@ -182,7 +183,15 @@ fn validate_qname_bindings(
             ));
         }
         if let Some((prefix, local)) = attribute.value.split_once(':') {
-            if local.is_empty() || !namespaces.get(prefix).is_some_and(|uri| !uri.is_empty()) {
+            // `core` — ДИАЛЕКТ-ФИКСИРОВАННЫЙ префикс EDT-модели (`http://g5.1c.ru/v8/dt/mcore`;
+            // ридеры сопоставляют литералы `core:…` без QName-резолва). Current-EDT 2026.2
+            // writer ОПУСКАЕТ `xmlns:core` в форме, где core-prefix появляется только на
+            // `picture` команды (`StdPicture.MarkToDelete`; ZUP-witness
+            // ВК_РегистрацияСтороннихЛиц.ФормаДокумента) — принимаем необъявленный `core`
+            // как well-known mcore-namespace, прочие unbound-префиксы по-прежнему §1.0-отказ.
+            let bound = namespaces.get(prefix).is_some_and(|uri| !uri.is_empty())
+                || prefix == "core";
+            if local.is_empty() || !bound {
                 return Err(FormError::Envelope("xsi:type uses an unbound QName".into()));
             }
         }

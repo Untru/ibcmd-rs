@@ -772,6 +772,12 @@ pub(crate) static DES_SPREADSHEET_ORDER: &[DesSlot] = &[
     DesSlot::F(ff::F_EXT_SHOW_GROUPS),
     DesSlot::F(ff::F_EXT_ENABLE_START_DRAG),
     DesSlot::F(ff::F_EXT_ENABLE_DRAG),
+    // PlannerField-хвост: гиперссылки элементов шкалы времени/измерения идут ПОСЛЕ геометрии
+    // (Designer-witness ДиаграммаОтпусков: Height→TimeScaleItemHyperlink→
+    // DimensionItemHyperlink→ContextMenu; Календарь: Height→EnableStartDrag→ContextMenu).
+    // Слоты пропускаются у всех прочих видов (полей нет в их ext-таблицах).
+    DesSlot::F(ff::F_EXT_TIME_SCALE_ITEM_HYPERLINK),
+    DesSlot::F(ff::F_EXT_DIMENSION_ITEM_HYPERLINK),
     // BorderColor — последнее поле перед ContextMenu (witness ПодтверждениеПользователя:
     // SelectionShowMode→BorderColor→ContextMenu).
     DesSlot::F(ff::F_EXT_BORDER_COLOR),
@@ -850,6 +856,9 @@ pub(crate) static DES_CALENDAR_ORDER: &[DesSlot] = &[
     DesSlot::F(ff::F_EXT_AUTO_MAX_WIDTH),
     DesSlot::F(ff::F_EXT_HEIGHT),
     DesSlot::F(ff::F_EXT_AUTO_MAX_HEIGHT),
+    // maxHeight — СРАЗУ после AutoMaxHeight (Designer-witness Календарь:
+    // Height→AutoMaxHeight=false→MaxHeight=17→SelectionMode).
+    DesSlot::F(ff::F_EXT_MAX_HEIGHT),
     DesSlot::F(ff::F_EXT_CALENDAR_SELECTION_MODE),
     DesSlot::F(ff::F_EXT_SHOW_CURRENT_DATE),
     DesSlot::F(ff::F_EXT_HORIZONTAL_STRETCH),

@@ -14,6 +14,28 @@ pub(crate) fn edt_dcs_field(f: &DcsField) -> Result<OutElement, FormError> {
     let mut el = OutElement::branch("", "fields").attr("xsi:type", xt);
     el.push(OutElement::leaf("", "dataPath", f.data_path.clone()));
     el.push(OutElement::leaf("", "field", f.field.clone()));
+    // inputParameters — параметры выбора поля (ZUP-witness DocumentJournal.НесчастныеСлучаи:
+    // dataPath → field → inputParameters → следующее поле).
+    if !f.input_parameters.is_empty() {
+        let mut ip = OutElement::branch("", "inputParameters");
+        for p in &f.input_parameters {
+            let mut items = OutElement::branch("", "items");
+            let mut parameter = OutElement::branch("", "parameter");
+            parameter.push(OutElement::leaf("", "value", p.parameter.clone()));
+            items.push(parameter);
+            let mut values = OutElement::branch("", "values")
+                .attr("xsi:type", "core_1:DataCompositionChoiceParameters");
+            for c in &p.choice_parameters {
+                let mut ch = OutElement::branch("", "items");
+                ch.push(OutElement::leaf("", "name", c.name.clone()));
+                ch.push(edt_dcs_param_value("value", &c.value));
+                values.push(ch);
+            }
+            items.push(values);
+            ip.push(items);
+        }
+        el.push(ip);
+    }
     // Co-present title precedes presentationExpression (genuine UH monitor witness).
 
     if let Some(t) = edt_dcs_title(&f.title) {
