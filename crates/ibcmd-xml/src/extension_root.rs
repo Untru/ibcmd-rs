@@ -1,6 +1,6 @@
 //! Semantic admission of extension root edits; it grants no SQL permission.
 use crate::source_comparison::{documents_equal, source_elements_equal};
-use crate::{QName, XmlDocument, XmlElement, XmlNode, XmlReader};
+use crate::{AttributeKind, QName, XmlDocument, XmlElement, XmlNode, XmlReader};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -8,9 +8,15 @@ pub struct RootChildReference {
     pub kind: String,
     pub name: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRolesEdit {
+    pub old: Option<Vec<String>>,
+    pub new: Option<Vec<String>>,
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExtensionRootEdit {
     pub version: Option<(String, String)>,
+    pub default_roles: Option<DefaultRolesEdit>,
     pub retained_children: Vec<RootChildReference>,
     pub added_children: Vec<RootChildReference>,
     pub removed_children: Vec<RootChildReference>,
@@ -105,6 +111,74 @@ fn version(p: &XmlElement) -> Result<Option<String>, Vec<String>> {
             .collect(),
     ))
 }
+fn default_roles(p: &XmlElement) -> Result<Option<Vec<String>>, Vec<String>> {
+    let found = elements(p)
+        .filter(|e| e.name().raw() == "DefaultRoles")
+        .collect::<Vec<_>>();
+    let e = match found.as_slice() {
+        [] => return Ok(None),
+        [e] => e,
+        _ => return Err(vec!["Properties/DefaultRoles".into()]),
+    };
+    if !e.attributes().is_empty() {
+        return Err(vec!["Properties/DefaultRoles".into()]);
+    }
+    let mut roles = Vec::new();
+    let mut seen = BTreeSet::new();
+    for node in e.children() {
+        match node {
+            XmlNode::Text(text) if text.value().trim().is_empty() => continue,
+            XmlNode::Element(item) => {
+                if item.name().local() != "Item" {
+                    return Err(vec!["Properties/DefaultRoles".into()]);
+                }
+                let mut ordinary_type = None;
+                for attr in item.attributes() {
+                    if let AttributeKind::Ordinary(name) = attr.kind() {
+                        if name.local() == "type" && ordinary_type.is_none() {
+                            ordinary_type = Some(attr.value());
+                        } else {
+                            return Err(vec!["Properties/DefaultRoles".into()]);
+                        }
+                    }
+                }
+                if !ordinary_type.is_some_and(|value| {
+                    value == "xr:MDObjectRef" || value.ends_with(":MDObjectRef")
+                }) {
+                    return Err(vec!["Properties/DefaultRoles".into()]);
+                }
+                if item
+                    .children()
+                    .iter()
+                    .any(|child| !matches!(child, XmlNode::Text(_)))
+                {
+                    return Err(vec!["Properties/DefaultRoles".into()]);
+                }
+                let role: String = item
+                    .children()
+                    .iter()
+                    .filter_map(|child| match child {
+                        XmlNode::Text(text) => Some(text.value()),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(name) = role.strip_prefix("Role.") else {
+                    return Err(vec!["Properties/DefaultRoles".into()]);
+                };
+                if name.is_empty()
+                    || name.contains(['/', '\\', ':', '.'])
+                    || name.chars().any(char::is_whitespace)
+                    || !seen.insert(role.clone())
+                {
+                    return Err(vec!["Properties/DefaultRoles".into()]);
+                }
+                roles.push(role);
+            }
+            _ => return Err(vec!["Properties/DefaultRoles".into()]),
+        }
+    }
+    Ok(Some(roles))
+}
 fn valid_version(value: &str) -> bool {
     value.split('.').count() >= 2
         && value
@@ -120,11 +194,12 @@ fn mask_properties(properties: &XmlElement) -> XmlElement {
     let children = properties
         .children()
         .iter()
-        .map(|node| match node {
+        .filter_map(|node| match node {
             XmlNode::Element(element) if element.name().raw() == "Version" => {
-                placeholder("Version")
+                Some(placeholder("Version"))
             }
-            _ => node.clone(),
+            XmlNode::Element(element) if element.name().raw() == "DefaultRoles" => None,
+            _ => Some(node.clone()),
         })
         .collect();
     properties.with_children(children)
@@ -230,6 +305,15 @@ fn extension_root_edit_with_version(
         }
         Some((old, new))
     };
+    let (old_roles, new_roles) = (default_roles(xp)?, default_roles(yp)?);
+    let default_roles = if old_roles == new_roles {
+        None
+    } else {
+        Some(DefaultRolesEdit {
+            old: old_roles,
+            new: new_roles,
+        })
+    };
     if documents_equal(
         &masked_document(&a, &allowed),
         &masked_document(&b, &allowed),
@@ -238,6 +322,7 @@ fn extension_root_edit_with_version(
         let after = new_children.iter().collect::<BTreeSet<_>>();
         return Ok(ExtensionRootEdit {
             version,
+            default_roles,
             retained_children: old_children
                 .iter()
                 .filter(|child| after.contains(child))
@@ -259,7 +344,7 @@ fn extension_root_edit_with_version(
     let names = elements(xp)
         .chain(elements(yp))
         .map(|e| e.name().raw())
-        .filter(|n| *n != "Version")
+        .filter(|n| *n != "Version" && *n != "DefaultRoles")
         .collect::<BTreeSet<_>>();
     for name in names {
         let a = elements(xp)
@@ -339,5 +424,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_roles_transitions_are_admitted_and_validated() {
+        let base = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Configuration uuid="root"><Properties><Name>Ext</Name><Version>1.0.0.0</Version></Properties><ChildObjects><Role>Basic</Role><Role>Admin</Role></ChildObjects></Configuration></MetaDataObject>"#;
+        let empty = base.replace("<Version>", "<DefaultRoles/><Version>");
+        let populated = base.replace(
+            "<Version>",
+            "<DefaultRoles><xr:Item xsi:type=\"xr:MDObjectRef\">Role.Basic</xr:Item><xr:Item xsi:type=\"xr:MDObjectRef\">Role.Admin</xr:Item></DefaultRoles><Version>",
+        );
+
+        let added_empty =
+            extension_root_edit(base.as_bytes(), empty.as_bytes(), |_| false).unwrap();
+        assert_eq!(
+            added_empty.default_roles,
+            Some(DefaultRolesEdit {
+                old: None,
+                new: Some(vec![]),
+            })
+        );
+
+        let added_roles =
+            extension_root_edit(empty.as_bytes(), populated.as_bytes(), |_| false).unwrap();
+        assert_eq!(
+            added_roles.default_roles,
+            Some(DefaultRolesEdit {
+                old: Some(vec![]),
+                new: Some(vec!["Role.Basic".into(), "Role.Admin".into()]),
+            })
+        );
+
+        let removed =
+            extension_root_edit(populated.as_bytes(), base.as_bytes(), |_| false).unwrap();
+        assert_eq!(
+            removed.default_roles,
+            Some(DefaultRolesEdit {
+                old: Some(vec!["Role.Basic".into(), "Role.Admin".into()]),
+                new: None,
+            })
+        );
+
+        for invalid in [
+            base.replace(
+                "<Version>",
+                "<DefaultRoles><xr:Item xsi:type=\"xr:MDObjectRef\">Catalog.NotRole</xr:Item></DefaultRoles><Version>",
+            ),
+            base.replace(
+                "<Version>",
+                "<DefaultRoles><xr:Item xsi:type=\"xr:MDObjectRef\">Role.Basic</xr:Item><xr:Item xsi:type=\"xr:MDObjectRef\">Role.Basic</xr:Item></DefaultRoles><Version>",
+            ),
+            base.replace(
+                "<Version>",
+                "<DefaultRoles><xr:Item>Role.Basic</xr:Item></DefaultRoles><Version>",
+            ),
+            base.replace(
+                "<Version>",
+                "<DefaultRoles unexpected=\"1\"/> <Version>",
+            ),
+        ] {
+            assert_eq!(
+                extension_root_edit(base.as_bytes(), invalid.as_bytes(), |_| false).unwrap_err(),
+                vec!["Properties/DefaultRoles"]
+            );
+        }
     }
 }

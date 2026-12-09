@@ -259,18 +259,30 @@ fn overlay(
                     change.added_children.is_empty() && change.removed_children.is_empty(),
                     "extension root membership change is not admitted"
                 );
-                if let Some((old, new)) = change.version {
+                if change.version.is_some() || change.default_roles.is_some() {
                     let key = active.manifest.identity().configuration_id.to_string();
                     ensure!(
                         keys.get(&path) == Some(&key) && touched.insert(key.clone()),
                         "ambiguous extension root storage identity"
                     );
-                    let packed = crate::mssql_extension_tree_load::patch_verified_root_scalar(
-                        &rows[&key],
-                        &key,
-                        &old,
-                        &new,
-                    )?;
+                    let mut packed = rows[&key].clone();
+                    if let Some((old, new)) = &change.version {
+                        packed = crate::mssql_extension_tree_load::patch_verified_root_scalar(
+                            &packed, &key, old, new,
+                        )?;
+                    }
+                    if let Some(roles_edit) = &change.default_roles {
+                        let uuids = crate::mssql_extension_tree_load::resolve_default_role_uuids(
+                            edited,
+                            &change,
+                            roles_edit.new.as_deref(),
+                        )?;
+                        packed = crate::mssql_extension_tree_load::patch_root_default_roles(
+                            &packed,
+                            &key,
+                            uuids.as_deref(),
+                        )?;
+                    }
                     rows.insert(key, packed);
                 }
             }
