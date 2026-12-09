@@ -1182,6 +1182,7 @@ mod tests {
             key_case: KeyCase::Exact,
             placeholder_policy: Default::default(),
             scopes: &[],
+            fill_empty_from_source: false,
         };
         apply_xml_translations(
             &tree(ACTIVE, active, Some(saved)),

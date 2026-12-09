@@ -174,6 +174,12 @@ pub struct TranslateArgs {
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
+    /// Allow unmapped non-translatable resources (such as help, templates, and schemas without dictionary addresses) under --strict.
+    #[arg(long, alias = "allow-unsupported")]
+    pub allow_unmapped_resources: bool,
+    /// Fill missing or empty interface translations (captions and BSL NStr) from the source language.
+    #[arg(long)]
+    pub fill_empty_from_source: bool,
     /// Reproduce Language Tool's interface placeholder mismatches and report their provenance.
     #[arg(long, conflicts_with = "strict")]
     pub language_tool_placeholders: bool,
@@ -196,6 +202,7 @@ pub(crate) struct TranslationInput {
     pub(crate) base_owner: Option<String>,
     pub(crate) scopes: Vec<String>,
     pub(crate) folded_keys: bool,
+    pub(crate) fill_empty_from_source: bool,
 }
 
 pub(crate) fn interface_selection(
@@ -268,6 +275,7 @@ impl TranslateArgs {
             base_owner: self.base_owner.clone(),
             scopes: self.scopes.clone(),
             folded_keys: self.folded_keys,
+            fill_empty_from_source: self.fill_empty_from_source,
         })
     }
 }
@@ -339,6 +347,11 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
     let input = args.resolve_input()?;
+    let fill_empty_from_source = args.fill_empty_from_source || input.fill_empty_from_source;
+    ensure!(
+        !fill_empty_from_source || input.mode == TranslationMode::Interface,
+        "--fill-empty-from-source requires interface translation"
+    );
     ensure!(
         !args.language_tool_placeholders || input.mode == TranslationMode::Interface,
         "--language-tool-placeholders requires interface translation"
@@ -440,6 +453,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         } else {
             NstrPlaceholderPolicy::Validate
         },
+        fill_empty_from_source,
     };
     let (translated, localized_base) = match input.mode {
         TranslationMode::Interface => {
@@ -665,6 +679,9 @@ fn check_inventory(
             if writable_owner.is_some_and(|owner| owner != entry.location.owner) {
                 return false;
             }
+            if args.allow_unmapped_resources && is_unmapped_resource(entry) {
+                return false;
+            }
             args.strict
                 && matches!(
                     entry.status,
@@ -692,6 +709,16 @@ fn check_inventory(
         "translation blocked by {blocked} report entries"
     );
     Ok(())
+}
+
+fn is_unmapped_resource(entry: &PreviewEntry) -> bool {
+    entry.status == PreviewStatus::Unsupported
+        && entry.location.key.is_none()
+        && entry.target_language.is_none()
+        && entry
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with("has no dictionary address"))
 }
 
 fn translate_model(
@@ -1018,6 +1045,7 @@ fn localize_adopted_base_form_captions<'a>(
         },
         scopes: &base_scopes,
         placeholder_policy: options.placeholder_policy,
+        fill_empty_from_source: options.fill_empty_from_source,
     };
     let translated =
         apply_xml_translations(&base, None, projects, &base_options).map_err(anyhow::Error::msg)?;
@@ -1049,8 +1077,9 @@ fn translate_interface(
     if nstr.is_empty() {
         return Ok(tree.into_owned());
     }
-    let fill_from_source = fills_empty_nstr_translations(&tree, options.format, options.storages)
-        .map_err(anyhow::Error::msg)?;
+    let fill_from_source = options.fill_empty_from_source
+        || fills_empty_nstr_translations(&tree, options.format, options.storages)
+            .map_err(anyhow::Error::msg)?;
     let mut entries = Vec::with_capacity(tree.entries().len());
     for entry in tree.entries() {
         if entry.kind() != SourceKind::Module {

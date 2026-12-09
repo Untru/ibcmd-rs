@@ -42,6 +42,9 @@ pub struct PreviewOptions<'a> {
     pub placeholder_policy: NstrPlaceholderPolicy,
     /// Logical resource or nested-object prefixes. An empty slice inventories the entire tree.
     pub scopes: &'a [&'a str],
+    /// Fill missing or empty interface translations from the source language even when
+    /// project preferences do not enable `fillEmptyInterfaceTranslationFromSource`.
+    pub fill_empty_from_source: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -232,9 +235,10 @@ pub(crate) fn preview_selected_with_fallbacks(
     let caption_targets = selected_targets(InterfacePart::Captions);
     let nstr_targets = selected_targets(InterfacePart::Nstr);
     let fill_from_source = options.domain == Domain::Interface
-        && options.format == TranslationSourceFormat::Edt
         && !caption_targets.is_empty()
-        && crate::settings::fills_empty_interface_translations(tree)?;
+        && (options.fill_empty_from_source
+            || (options.format == TranslationSourceFormat::Edt
+                && crate::settings::fills_empty_interface_translations(tree)?));
     let english_formats = options.domain == Domain::Interface
         && options.format == TranslationSourceFormat::Edt
         && !caption_targets.is_empty()
@@ -245,7 +249,8 @@ pub(crate) fn preview_selected_with_fallbacks(
     };
     let fill_nstr_from_source = options.domain == Domain::Interface
         && !nstr_targets.is_empty()
-        && crate::fills_empty_nstr_translations(tree, options.format, options.storages)?;
+        && (options.fill_empty_from_source
+            || crate::fills_empty_nstr_translations(tree, options.format, options.storages)?);
     let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
         if file.kind() == SourceKind::Module {
             !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
@@ -352,7 +357,9 @@ pub(crate) fn preview_selected_with_fallbacks(
                     && file.path().as_str().ends_with(".mxlx");
                 let fill_from_context =
                     fill_from_source && options.storages.contains(&Storage::Context);
-                let rebuild_localized = fill_from_context && (caption || spreadsheet);
+                let rebuild_localized = options.format == TranslationSourceFormat::Edt
+                    && fill_from_context
+                    && (caption || spreadsheet);
                 for command in unsupported_commands {
                     for &target in &caption_targets {
                         let mut diagnostic = file_diagnostic(
