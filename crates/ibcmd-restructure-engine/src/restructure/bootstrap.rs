@@ -12,7 +12,7 @@ mod declared_separation;
 mod enumerations;
 mod existing_enum_order;
 pub use existing_enum_order::{
-    EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumValueChange,
+    EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumOrdinals, EnumValueChange,
     project_existing_enum_order,
 };
 mod external_sources;

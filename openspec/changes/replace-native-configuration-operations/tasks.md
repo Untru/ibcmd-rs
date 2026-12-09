@@ -315,6 +315,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   on both exact profiles. Verify typed empty and Undefined conversion,
   unrelated values, physical indexes, exact staged backup and settled
   repeat. [Design](design-existing-file-enum-value-removal.md).
+- [ ] 7bf (#817). Publish one retained SQL Server enumeration permutation on
+  both exact builds. Verify the exact ordinal and cache postimages, unchanged
+  schema and table identity, rehearsal, drift refusal and settled repeat.
+  [Design](design-mssql-retained-enum-order.md).
+  [Evidence](evidence/mssql-retained-enum-order.md).
 - [ ] 7bh (#817). Publish the compact first PostgreSQL ExternalDataSource CF
   cohort on 8.3.27.2214 and 8.5.1.1529. Verify schema, caches, exact
   source export, settled repeat and unchanged state after refusal.

@@ -1,14 +1,9 @@
 //! Exact ordinal update of one retained generated Enum with no DDL.
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use ibcmd_restructure::{
-    initial::{InitialTableRows, InitialValue},
-    postgres::Renderer,
-    schema::SqlType,
-};
-use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
+use ibcmd_restructure::postgres::Renderer;
+use ibcmd_restructure_engine::restructure::bootstrap::{EnumOrderTransition, EnumOrdinals};
 use uuid::Uuid;
 
 use super::{PgConnection, context, physical, populated, recovery};
@@ -27,8 +22,8 @@ use crate::{
 pub(super) struct Permutation<'a> {
     transition: &'a EnumOrderTransition,
     name: String,
-    before: Ordinals,
-    after: Ordinals,
+    before: EnumOrdinals,
+    after: EnumOrdinals,
 }
 
 pub(super) fn recover(client: &PgClient, artifact: &Path) -> Result<()> {
@@ -106,43 +101,6 @@ pub(super) fn recover(client: &PgClient, artifact: &Path) -> Result<()> {
     })
 }
 
-type Ordinals = BTreeMap<[u8; 16], u64>;
-
-fn ordinals(group: &InitialTableRows) -> Result<Ordinals> {
-    group.validate(group.definition())?;
-    let [id, order] = group.columns() else {
-        bail!("Enum order record width differs");
-    };
-    ensure!(
-        id.sql_type == SqlType::Reference
-            && order.sql_type == SqlType::Numeric(10, 0)
-            && !id.nullable
-            && !order.nullable,
-        "Enum order typed columns differ"
-    );
-    let mut values = BTreeMap::new();
-    for row in group.rows() {
-        let [
-            InitialValue::Reference(id),
-            InitialValue::UnsignedDecimal(ordinal),
-        ] = row.as_slice()
-        else {
-            bail!("Enum order typed row differs");
-        };
-        ensure!(
-            values.insert(*id, *ordinal).is_none(),
-            "duplicate Enum reference"
-        );
-    }
-    let mut order = values.values().copied().collect::<Vec<_>>();
-    order.sort_unstable();
-    ensure!(
-        order.into_iter().eq(0..u64::try_from(values.len())?),
-        "Enum ordinal census differs"
-    );
-    Ok(values)
-}
-
 impl<'a> Permutation<'a> {
     pub(super) fn from_plan(
         source: &ConfigurationSnapshot,
@@ -156,16 +114,10 @@ impl<'a> Permutation<'a> {
                 && source.schema_storage == plan.output().schema_storage
                 && plan.structural_plan().is_none()
                 && plan.created_tables().is_empty()
-                && plan.initial_rows().is_empty()
-                && transition.before.definition() == transition.after.definition(),
+                && plan.initial_rows().is_empty(),
             "PostgreSQL Enum permutation changes physical schema"
         );
-        let before = ordinals(&transition.before)?;
-        let after = ordinals(&transition.after)?;
-        ensure!(
-            before.keys().eq(after.keys()) && before != after,
-            "PostgreSQL Enum order requires a retained permutation"
-        );
+        let (before, after) = transition.retained_ordinals()?;
         Ok(Some(Self {
             name: transition.before.table().to_ascii_lowercase(),
             transition,
