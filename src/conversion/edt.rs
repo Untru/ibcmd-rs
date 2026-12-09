@@ -18,6 +18,12 @@ impl PreparedEdtImport {
     pub(crate) fn stage_root(&self) -> &Path {
         self.conversion.stage_root()
     }
+
+    pub(crate) fn empty_subsystem_command_interfaces(
+        &self,
+    ) -> &std::collections::BTreeMap<String, ibcmd_core::identity::ObjectUuid> {
+        self.conversion.empty_subsystem_command_interfaces()
+    }
 }
 
 /// Ephemeral private XML stage produced from a pruned EDT main configuration
@@ -98,20 +104,24 @@ pub(crate) fn prepare_edt_import_stage(
     source_dir: &Path,
     source_profile: &str,
 ) -> Result<PreparedEdtImport> {
-    prepare_edt_import_stage_with_base(source_dir, source_profile, None)
+    prepare_edt_import_stage_with_base(source_dir, source_profile, None, None)
 }
 
 pub(crate) fn prepare_edt_import_stage_with_base(
     source_dir: &Path,
     source_profile: &str,
     base_source: Option<&Path>,
+    translation_proof: Option<&ibcmd_edt::DetachedFormTranslationProof>,
 ) -> Result<PreparedEdtImport> {
     let (options, source_version) = resolve_edt_profile(source_profile)?;
     let project = read_directory_project(source_dir)
         .with_context(|| format!("не удалось прочитать проект EDT `{}`", source_dir.display()))?;
-    let conversion = match base_source {
-        Some(base_source) => project.edt_to_xml_with_base(&options, base_source),
-        None => project.edt_to_xml(&options),
+    let conversion = match (base_source, translation_proof) {
+        (Some(base_source), Some(proof)) => {
+            project.edt_to_xml_with_translated_forms(&options, base_source, proof)
+        }
+        (Some(base_source), None) => project.edt_to_xml_with_base(&options, base_source),
+        (None, _) => project.edt_to_xml(&options),
     }
     .with_context(|| {
         format!(

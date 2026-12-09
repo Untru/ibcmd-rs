@@ -191,6 +191,15 @@ pub(crate) fn collation_name_key(collation: Collation, file_name: &str) -> Resul
     Ok(key)
 }
 
+/// Ordinary indexed text may be empty. The measured empty component has
+/// no secondary weights, but retains both delimiters before the next field.
+pub(crate) fn collation_text_key(collation: Collation, text: &str) -> Result<Vec<u8>> {
+    if text.is_empty() {
+        return Ok(vec![0x01, 0x00]);
+    }
+    collation_name_key(collation, text)
+}
+
 /// Every `(record, key)` of the index in key order.
 #[cfg(test)]
 pub(crate) fn read_entries(object: &[u8], page_size: usize) -> Result<Vec<(u32, Vec<u8>)>> {
@@ -645,6 +654,15 @@ fn leaf_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_ordinary_text_keeps_the_delimiters_without_admitting_empty_filenames() {
+        for collation in [Collation::Posix, Collation::Russian, Collation::English] {
+            assert_eq!(collation_text_key(collation, "").unwrap(), [0x01, 0x00]);
+            assert!(config_key(collation, "", 0).is_err());
+            assert!(legacy_config_key(collation, "").is_err());
+        }
+    }
 
     #[test]
     fn russian_braces_preserve_complete_index_key() {

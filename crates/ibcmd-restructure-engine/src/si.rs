@@ -514,6 +514,78 @@ impl NewRecord {
     }
 }
 
+/// Add or remove an owner's sole leaf with its complete measured Registry
+/// record. Class bindings follow first use and every peer record stays held.
+pub fn transition_single_owned_leaf(
+    text: &[u8],
+    configuration: &str,
+    owner_class: &str,
+    leaf_class: &str,
+    mut leaf: NewRecord,
+    removing: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        canonical_classes(text)? == text,
+        "owned leaf requires canonical active registry class order"
+    );
+    let main = parse(text)?;
+    let owner = main
+        .index_of(&leaf.parent)
+        .ok_or_else(|| anyhow!("owned leaf parent missing from registry"))?;
+    let record = &main.records[owner];
+    let children = main
+        .records
+        .iter()
+        .filter(|record| record.parent == leaf.parent)
+        .map(|record| record.uuid.as_str())
+        .collect::<Vec<_>>();
+    ensure!(
+        record.parent == configuration
+            && main.classes[record.kind] == owner_class
+            && main.records.iter().all(|record| record.parent != leaf.uuid),
+        "owned leaf registry ownership differs from the retained descriptor"
+    );
+    if removing {
+        ensure!(
+            children == [leaf.uuid.as_str()] && main.subtree_end(owner) == owner + 2,
+            "registry parent does not hold the single declared leaf"
+        );
+        let stored = &main.records[owner + 1];
+        leaf.kind = stored.kind;
+        ensure!(
+            stored.uuid == leaf.uuid
+                && main.classes[stored.kind] == leaf_class
+                && &text[stored.start..stored.end] == leaf.render(main.eol).as_bytes(),
+            "owned leaf registry record differs from its complete descriptor"
+        );
+        let next = edit_records(text, &main, &[], &[owner + 1])?;
+        classes::classes_after_leaf_removal(&next, stored.kind)
+    } else {
+        ensure!(
+            children.is_empty()
+                && main.subtree_end(owner) == owner + 1
+                && main.index_of(&leaf.uuid).is_none(),
+            "registry parent or new owned leaf identity is already occupied"
+        );
+        let next = append_classes(text, &[leaf_class])?;
+        let main = parse(&next)?;
+        leaf.kind = main
+            .classes
+            .iter()
+            .position(|class| class == leaf_class)
+            .ok_or_else(|| anyhow!("new registry leaf has no class binding"))?;
+        let inserted = insert_records(
+            &next,
+            &main,
+            &[Insertion {
+                at: owner + 1,
+                records: vec![leaf],
+            }],
+        )?;
+        canonical_classes(&inserted)
+    }
+}
+
 /// Records to put in before the record at `at` (the list's length: at the end).
 #[derive(Debug, Clone)]
 pub struct Insertion {

@@ -8,13 +8,19 @@ mod change;
 mod check;
 mod eds_field;
 mod help_search;
+mod report_main_schema;
 mod structural;
+mod template_omission;
 pub(crate) use change::registration_work;
 pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
 pub(crate) use check::validate_native_inventory_bindings;
 pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retained_role_rights};
 pub(crate) use eds_field::EdsPublication;
+pub(crate) use report_main_schema::ReportSchemaPublication;
 pub(crate) use structural::StructuralFacts;
+pub(crate) use template_omission::{
+    RetainedTemplateOmission, candidate_template_body, retained_template_omission,
+};
 
 use std::collections::BTreeMap;
 
@@ -115,6 +121,32 @@ pub fn plan_first(
     plan_first_with(source, options, now, bootstrap::plan)
 }
 
+pub(crate) fn plan_first_postgres(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+) -> Result<PublicationPlan> {
+    plan_first_with(source, options, now, bootstrap::plan_postgres_first)
+}
+
+pub(crate) fn plan_first_file(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+    build: Option<ExistingStructuralBuild>,
+) -> Result<PublicationPlan> {
+    if !build.is_some_and(|build| build.profile() == options.profile) {
+        return plan_first(source, options, now);
+    }
+    let StoredTimestamp::File(bytes) = now else {
+        anyhow::bail!("exact File first publication requires the File clock");
+    };
+    let clock = ibcmd_restructure::initial::InitialDateTime::from_bcd(*bytes)?;
+    plan_first_with(source, options, now, |input, options| {
+        bootstrap::plan_file_exchange(input, options, clock)
+    })
+}
+
 pub(crate) fn plan_first_postgres_recovery(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
@@ -127,7 +159,7 @@ fn plan_first_with(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
     now: &StoredTimestamp,
-    bootstrap: fn(&BootstrapInput, &BootstrapOptions) -> Result<BootstrapPlan>,
+    bootstrap: impl FnOnce(&BootstrapInput, &BootstrapOptions) -> Result<BootstrapPlan>,
 ) -> Result<PublicationPlan> {
     let state = source.validate()?;
     ensure!(

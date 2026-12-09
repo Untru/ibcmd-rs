@@ -1048,25 +1048,64 @@ pub fn plan_with_gate(
         options.expected_stage.is_none(),
         "created base no longer has an empty active configuration"
     );
-    let limited_catalog = if let Err(generic) =
-        options.platform_profile.require_config_apply_supported()
+    if let Some(mut plan) =
+        first::try_plan_existing_template_omission(client, options, &report, &staged, &storage)?
     {
-        let catalog = if options
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    let generic_support = options.platform_profile.require_config_apply_supported();
+    let may_check_catalog = generic_support.is_err()
+        && options
             .platform_profile
             .require_existing_catalog_apply_supported()
-            .is_ok()
+            .is_ok();
+    let enum_build = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_3_27_2214 => {
+            Some(crate::portable::ExistingStructuralBuild::Platform83_2214)
+        }
+        MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            Some(crate::portable::ExistingStructuralBuild::Platform85_1529)
+        }
+        _ => None,
+    };
+    let has_staged_descriptor = staged.iter().any(|row| {
+        matches!(
+            model::classify_name(&row.name),
+            model::RowName::Descriptor(_)
+        )
+    });
+    let stage_check = if may_check_catalog || (enum_build.is_some() && has_staged_descriptor) {
+        crate::apply_check::check_staged(
+            sql,
+            database,
+            Some(xml_version_of(options.platform_profile)?),
+        )
+        .ok()
+    } else {
+        None
+    };
+    if let Some(build) = enum_build
+        && stage_check.as_ref().is_some_and(|check| {
+            use crate::apply_check::RuleId;
+            matches!(&check.reasons[..], [reason] if reason.rule == RuleId::EnumValuesReordered)
+        })
+    {
+        let mut plan =
+            first::plan_existing_enum_order(client, options, report, staged, &storage, build)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    let limited_catalog = if let Err(generic) = generic_support {
+        if !may_check_catalog
+            || !stage_check
+                .as_ref()
+                .is_some_and(existing_catalog::has_changed_catalog)
         {
-            crate::apply_check::check_staged(
-                sql,
-                database,
-                Some(xml_version_of(options.platform_profile)?),
-            )
-            .ok()
-            .filter(existing_catalog::has_changed_catalog)
-        } else {
-            None
-        };
-        if catalog.is_none() {
             if options
                 .platform_profile
                 .require_portable_existing_module_supported()
@@ -1897,6 +1936,15 @@ pub fn plan_with_gate(
     })
 }
 
+/// Restore the sealed original stage of one committed retained Enum permutation.
+pub fn recover_retained_enum_order(
+    client: &dyn SqlClient,
+    database: &str,
+    artifact: &std::path::Path,
+) -> Result<()> {
+    first::recover_retained_enum_order(client, database, artifact)
+}
+
 /// Plans and, unless `dry_run`, applies the staged configuration.
 pub fn apply_staged_configuration(
     sql: &SqlExec,
@@ -2008,8 +2056,8 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    if let Some(portable) = &plan.portable {
-        portable.write_recovery(options, &dir, &token)?;
+    let preimages = if let Some(portable) = &plan.portable {
+        Some(portable.write_recovery(options, &dir, &token)?)
     } else {
         recovery::write_recovery(
             client,
@@ -2038,28 +2086,51 @@ pub fn apply_with_gate(
                 appended_existing_rows: &[],
             },
         )?;
-    }
-    plan.report.recovery_dir = Some(dir);
+        None
+    };
+    plan.report.recovery_dir = Some(dir.clone());
     plan.report.timings.recovery_ms = ms(started);
 
     let started = Instant::now();
     crate::cancel::check()?;
-    if let Err(error) = client.run_script(&script, ScriptVariables::Refuse) {
-        // the refusals of the transaction's own checks are typed; a drifted
-        // fingerprint or a failed postcondition stays an ordinary failure
-        if let Some((number, message)) = errors::server_error_of(&error)
-            && let Some(typed) =
-                errors::from_transaction_code(number, &message, &options.database, || {
-                    other_sessions(client, &options.database, &options.own_ras_processes)
-                        .unwrap_or_default()
-                })
-        {
-            return Err(typed);
+    let executed = if let Some(portable) = &plan.portable
+        && portable.seals_enum_commit()
+        && !options.rehearse
+    {
+        portable.commit_enum(
+            client,
+            options,
+            &dir,
+            preimages.context("missing retained Enum preimage receipt")?,
+            &script,
+        )
+    } else {
+        client
+            .run_script(&script, ScriptVariables::Refuse)
+            .map(|()| None)
+    };
+    match executed {
+        Ok(Some(warning)) => plan.report.warnings.push(warning),
+        Ok(None) => {}
+        Err(error) => {
+            // the refusals of the transaction's own checks are typed; a drifted
+            // fingerprint or a failed postcondition stays an ordinary failure
+            if let Some((number, message)) = errors::server_error_of(&error)
+                && let Some(typed) =
+                    errors::from_transaction_code(number, &message, &options.database, || {
+                        other_sessions(client, &options.database, &options.own_ras_processes)
+                            .unwrap_or_default()
+                    })
+            {
+                return Err(typed);
+            }
+            if plan.portable.is_some() {
+                return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
+            }
+            return Err(
+                error.context("the config apply transaction failed; the database is unchanged")
+            );
         }
-        if plan.portable.is_some() {
-            return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
-        }
-        return Err(error.context("the config apply transaction failed; the database is unchanged"));
     }
     plan.report.timings.sql_ms = ms(started);
     plan.report.executed = !options.rehearse;

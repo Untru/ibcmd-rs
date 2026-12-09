@@ -31,6 +31,8 @@ mod project_intent;
 mod provenance;
 mod translation_context;
 
+pub use borrowed_nested_forms::DetachedFormTranslationProof;
+
 pub use directory::{
     BaseReferenceXml, DirectoryConversion, DirectoryFileAccounting, DirectorySource,
     convert_base_reference_edt_to_xml, read_directory_project, read_directory_source,

@@ -776,6 +776,51 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
     ])
 }
 
+/// Native main table of the measured empty ExchangePlan without shared fields.
+pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("exchange plan DBNames number is outside the native range");
+    }
+    let table = format!("Node{number}");
+    let field = |name, tag, width| {
+        FieldEntry::new(name, false, vec![TypeEntry::new(tag, width, 0, "", 0)]).to_brace()
+    };
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let variable_width = |width: u32| u64::from(width | 0x8000_0000);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(9),
+            id.to_brace(),
+            field("Version", "V", 0),
+            field("Marked", "L", 0),
+            field("Code", "S", variable_width(9)),
+            field("Description", "S", variable_width(25)),
+            field("SentNo", "N", 10),
+            field("ReceivedNo", "N", 10),
+            field("PredefinedID", "B", 16),
+            field("LastUpdate", "T", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(3),
+            index_brace("PredefinedID", false, &["PredefinedID"]),
+            index_brace("Code", true, &["Code", "ID"]),
+            index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
 /// Adds the declared indexes the platform makes for an attribute that gets `Indexing = Index` (or
 /// `IndexWithAdditionalOrder` with `additional_order`), fixes the count and returns their names. Traced on the
 /// platform (cases d0 and d1):
@@ -1378,6 +1423,109 @@ pub fn field_columns(field: &FieldEntry) -> Result<Vec<Column>> {
         }
     }
     Ok(columns)
+}
+
+/// The native composite discriminator values for Undefined and a reference.
+/// See 1C's storage rules for composite types (ITS i8101828).
+pub const UNDEFINED_DISCRIMINATOR: [u8; 1] = [1];
+pub const REFERENCE_DISCRIMINATOR: [u8; 1] = [7];
+
+/// Bind a logical reference field to its actual physical columns without
+/// guessing by a suffix on arbitrary database columns. A missing target means
+/// the native table-number column specifies the reference type per record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceColumnLayout {
+    pub target: Option<String>,
+    pub id: Column,
+    pub table_type: Option<Column>,
+    pub discriminator: Option<Column>,
+    pub inactive: Vec<Column>,
+}
+
+pub fn reference_column_layout(field: &FieldEntry) -> Result<Option<ReferenceColumnLayout>> {
+    let references = field
+        .types
+        .iter()
+        .filter(|entry| entry.tag == "R")
+        .collect::<Vec<_>>();
+    if references.is_empty() {
+        return Ok(None);
+    }
+    let [reference] = references.as_slice() else {
+        bail!(
+            "field {} has ambiguous physical reference types",
+            field.name
+        );
+    };
+    // Native R/k=2 is the record's own identity, not a dependent field.
+    // Generated identity rows are managed by their relation's own plan.
+    if reference.k == 2 {
+        anyhow::ensure!(
+            field.types.len() == 1,
+            "record identity has a composite reference layout"
+        );
+        return Ok(None);
+    }
+    let mut columns = field_columns(field)?;
+    let multi = field.types.len() > 1;
+    let base = format!("_{}", field.name);
+    let take = |columns: &mut Vec<Column>, name: &str| -> Result<Column> {
+        let hits = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.name == name)
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        let [at] = hits.as_slice() else {
+            bail!(
+                "field {} has ambiguous physical reference component {name}",
+                field.name
+            )
+        };
+        Ok(columns.remove(*at))
+    };
+    let id = take(
+        &mut columns,
+        &format!("{base}{}", if multi { "_RRRef" } else { "RRef" }),
+    )?;
+    let target = (!reference.reference.is_empty()).then(|| reference.reference.clone());
+    let table_type = if target.is_none() {
+        Some(take(
+            &mut columns,
+            &format!("{base}{}", if multi { "_RTRef" } else { "TRef" }),
+        )?)
+    } else {
+        None
+    };
+    let discriminator = if field.types.iter().any(|entry| entry.tag == "E") {
+        Some(take(&mut columns, &format!("{base}_TYPE"))?)
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        id.sql_type
+            == if target.is_some() {
+                SqlType::Reference
+            } else {
+                SqlType::Binary(16)
+            }
+            && table_type
+                .as_ref()
+                .is_none_or(|column| column.sql_type == SqlType::Binary(4))
+            && discriminator
+                .as_ref()
+                .is_none_or(|column| column.sql_type == SqlType::Binary(1))
+            && (!multi || discriminator.is_some()),
+        "field {} has an inconsistent physical reference layout",
+        field.name
+    );
+    Ok(Some(ReferenceColumnLayout {
+        target,
+        id,
+        table_type,
+        discriminator,
+        inactive: columns,
+    }))
 }
 
 /// The columns a field list stands for, plus the sub-table extras when the

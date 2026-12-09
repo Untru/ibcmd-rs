@@ -1356,7 +1356,7 @@ fn tabular_section(
         properties.children.push(block);
     }
     let usage = wrapper.usage_value(wrapped)?;
-    let length = wrapper.raw_line_number_length(wrapped)?;
+    let length = wrapper.line_number_length(wrapped)?;
     for property in spec.section_tail {
         match *property {
             "Use" => {
@@ -1366,9 +1366,8 @@ fn tabular_section(
                     .push(leaf("Use", code_text(usage, ATTRIBUTE_USE)?));
             }
             "LineNumberLength" => {
-                properties
-                    .children
-                    .push(leaf("LineNumberLength", length.to_string()));
+                let length = length.digits().to_string();
+                properties.children.push(leaf("LineNumberLength", length));
             }
             other => bail!("unknown tabular section property {other}"),
         }

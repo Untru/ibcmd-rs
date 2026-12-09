@@ -241,8 +241,13 @@ pub fn apply_with_structural_build(
                 facts=facts.with_structural_facts(populated::facts(connection,source,&context.binding(source)?,&discovered,&renderer)?)
                     .with_structural_build(structural_build)
                     .with_postgres_enum_order(mobile_generation);
+                if let Some(eds) = portable::EdsPublication::plan_postgres_append(source, bootstrap.profile, structural_build)? {
+                    facts = facts.with_eds_field(eds);
+                }
             }
             (None, portable::plan_change(source, &facts, &clock)?)
+        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile) {
+            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock)?)
         } else {
             (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };
@@ -353,6 +358,8 @@ pub fn apply_with_structural_build(
             &plan,
             &preserved,
         )? };
+        let first_metadata_only = !existing && !resume
+            && plan.created_tables().is_empty() && plan.initial_rows().is_empty();
         report.generation = Some(plan.generation().to_string());
         report.created_tables = plan.created_tables().len();
         if let Some(structure)=&mut prepared {
@@ -429,6 +436,9 @@ pub fn apply_with_structural_build(
                     structure.seal(recovery.path())?;
                     return recovery.sync_resident_directories();
                 }
+                if first_metadata_only {
+                    return recovery::first_metadata::seal(connection, recovery, &admitted, &core);
+                }
                 let created = plan
                     .created_tables()
                     .iter()
@@ -486,6 +496,12 @@ fn ddl_tag(statement: &str) -> Result<&'static str> {
 
 /// Restore an exact staged service preimage and its bound physical image.
 pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
+    if artifact
+        .join(recovery::first_metadata::POSTIMAGE)
+        .try_exists()?
+    {
+        return recovery::first_metadata::recover(client, artifact);
+    }
     if artifact.join(recovery::ENUM_POSTIMAGE).try_exists()? {
         return enum_order::recover(client, artifact);
     }

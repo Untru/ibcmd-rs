@@ -84,10 +84,15 @@ pub(super) fn prepare_from_edt_dir(
     prepare_edt_base_reference_stage(&pruned, profile)
 }
 
-/// Reads the minimal EDT base envelope (`DT-INF/PROJECT.PMF`, optional `.project`,
-/// `src/Configuration/Configuration.mdo`, and any `src/Languages/<slot>/<slot>.tlx`)
+/// Reads the minimal EDT base view (`DT-INF/PROJECT.PMF`, optional `.project`,
+/// `src/Configuration/Configuration.mdo`, any `src/Languages/<slot>/<slot>.tlx`,
+/// plus ONLY the base owner `.mdo` and `Form.form` files referenced by the
+/// extension's forms for form translation authority and detached-form proof)
 /// without loading tens of thousands of unrelated base files into RAM.
-pub(super) fn read_edt_base_envelope(base_dir: &Path) -> Result<SourceTree> {
+pub(super) fn read_edt_base_envelope(
+    base_dir: &Path,
+    extension: &SourceTree,
+) -> Result<SourceTree> {
     require_ordinary_dir(base_dir)?;
     let mut entries = Vec::new();
     for (relative, required) in [
@@ -136,6 +141,51 @@ pub(super) fn read_edt_base_envelope(base_dir: &Path) -> Result<SourceTree> {
                 let rel = format!("src/Languages/{slot}/{slot}.tlx");
                 let bytes = fs::read(&tlx_path)?;
                 entries.push(SourceEntry::from_bytes(SourcePath::new(rel)?, bytes)?);
+            }
+        }
+    }
+
+    let mut form_lookup_paths = BTreeSet::new();
+    for entry in extension.entries() {
+        let Some(directory) = entry.path().as_str().strip_suffix("/Form.form") else {
+            continue;
+        };
+        let directory = directory.strip_suffix("/BaseForm").unwrap_or(directory);
+        if let Some(name) = directory.strip_prefix("src/CommonForms/")
+            && !name.contains('/')
+        {
+            form_lookup_paths.insert(format!("{directory}/{name}.mdo"));
+            form_lookup_paths.insert(format!("{directory}/Form.form"));
+        } else if let Some((owner, name)) = directory.rsplit_once("/Forms/")
+            && owner.starts_with("src/")
+            && !name.contains('/')
+            && let Some(parent) = owner.rsplit('/').next()
+        {
+            form_lookup_paths.insert(format!("{owner}/{parent}.mdo"));
+            form_lookup_paths.insert(format!("{directory}/Form.form"));
+        }
+    }
+
+    for relative in form_lookup_paths {
+        if relative == "src/Configuration/Configuration.mdo" {
+            continue;
+        }
+        let full = base_dir.join(&relative);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && !is_redirect(&meta),
+                    "unsafe EDT base form context file {}",
+                    full.display()
+                );
+                let bytes = fs::read(&full)
+                    .with_context(|| format!("read EDT base form context {}", full.display()))?;
+                entries.push(SourceEntry::from_bytes(SourcePath::new(relative)?, bytes)?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read EDT base form context {relative}"));
             }
         }
     }

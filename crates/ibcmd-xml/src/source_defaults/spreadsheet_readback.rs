@@ -1,6 +1,6 @@
 //! The binary spreadsheet stores format and font indices in first-use order.
 //! Compare their definitions and remap the references before comparing the
-//! source trees, keeping all other elements under the normal XML comparison.
+//! source trees. Named areas may also be serialized in name order.
 use super::{elements, scalar};
 use crate::source_comparison::{documents_equal, source_elements_equal};
 use crate::{AttributeKind, QName, XmlDocument, XmlElement, XmlNode, XmlText};
@@ -59,6 +59,18 @@ pub(super) fn equivalent(expected: &XmlDocument, actual: &XmlDocument) -> bool {
     let expected_root = replace_pool(&expected_root, "font", actual_fonts.into_iter().cloned());
     let expected_root = replace_pool(&expected_root, "format", mapped_actual.iter().cloned());
     let actual_root = replace_pool(&actual_root, "format", mapped_actual.into_iter());
+    let expected_named = pool(&expected_root, "namedItem");
+    let actual_named = pool(&actual_root, "namedItem");
+    let Some(named_order) = pool_indices(&actual_named, &expected_named) else {
+        return false;
+    };
+    let expected_root = replace_pool(
+        &expected_root,
+        "namedItem",
+        named_order
+            .into_iter()
+            .map(|index| expected_named[index].clone()),
+    );
     documents_equal(
         &expected.with_root(expected_root),
         &actual.with_root(actual_root),
@@ -268,4 +280,42 @@ fn is_preview(text: &XmlElement) -> bool {
                 && scalar(item, "v8:lang").is_some()
                 && scalar(item, "v8:content").is_some()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::spreadsheet_source_input_equal;
+
+    #[test]
+    fn named_area_order_is_ignored_with_exact_names_and_bounds() {
+        let document = |areas: &[(&str, u32)]| {
+            let areas: String = areas
+                .iter()
+                .map(|(name, end_row)| {
+                    format!(
+                        r#"<namedItem xsi:type="NamedItemCells"><name>{name}</name><area><type>Rows</type><beginRow>0</beginRow><endRow>{end_row}</endRow><beginColumn>0</beginColumn><endColumn>0</endColumn></area></namedItem>"#,
+                    )
+                })
+                .collect();
+            format!(
+                r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{areas}</document>"#,
+            )
+        };
+        let source = document(&[("Zebra", 0), ("alpha", 1), ("ALPHA", 2)]);
+        let exact = document(&[("alpha", 1), ("ALPHA", 2), ("Zebra", 0)]);
+        let changed_bounds = document(&[("alpha", 1), ("ALPHA", 3), ("Zebra", 0)]);
+        let removed_area = document(&[("alpha", 1), ("Zebra", 0)]);
+        assert!(spreadsheet_source_input_equal(
+            source.as_bytes(),
+            exact.as_bytes()
+        ));
+        assert!(!spreadsheet_source_input_equal(
+            source.as_bytes(),
+            changed_bounds.as_bytes(),
+        ));
+        assert!(!spreadsheet_source_input_equal(
+            source.as_bytes(),
+            removed_area.as_bytes(),
+        ));
+    }
 }

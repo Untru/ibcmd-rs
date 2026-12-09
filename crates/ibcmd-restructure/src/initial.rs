@@ -75,10 +75,18 @@ pub enum InitialValue {
     UnsignedDecimal(u64),
     ZeroDecimal,
     Binary16([u8; 16]),
+    /// The first File record's rowversion is bound to the new storage object.
+    FileRowVersion,
+    /// An instance identity derived from the original publication generation.
+    GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
     Boolean(bool),
     EmptyString,
+    /// Descriptor-bound variable-width Unicode text.
+    Text(String),
     EmptyFixedString,
+    /// Exact binary value produced by a typed seed encoder.
+    Blob(Vec<u8>),
     UndefinedValueStorage,
     /// A measured logical configuration date, before a backend year offset.
     LogicalDateTime(InitialDateTime),
@@ -94,6 +102,17 @@ pub enum InitialValue {
 pub struct InitialDateTime([u16; 6]);
 
 impl InitialDateTime {
+    pub fn from_bcd(bytes: [u8; 7]) -> Result<Self> {
+        let mut parts = [0; 7];
+        for (part, byte) in parts.iter_mut().zip(bytes) {
+            let (high, low) = (byte >> 4, byte & 0xf);
+            ensure!(high <= 9 && low <= 9, "invalid BCD initial record clock");
+            *part = u16::from(high) * 10 + u16::from(low);
+        }
+        let [century, year, month, day, hour, minute, second] = parts;
+        Self::new([century * 100 + year, month, day, hour, minute, second])
+    }
+
     pub fn new(parts: [u16; 6]) -> Result<Self> {
         let value = Self(parts);
         ensure!(
@@ -163,10 +182,19 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::FileRowVersion, SqlType::Timestamp) => {
+                column.name.eq_ignore_ascii_case("_Version")
+            }
+            (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
             (Self::Boolean(_), SqlType::Boolean) => true,
             (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
+            (Self::Text(text), SqlType::NVarChar(width)) => {
+                !text.contains('\0') && text.encode_utf16().count() <= *width as usize
+            }
+            (Self::Text(text), SqlType::NVarCharMax) => !text.contains('\0'),
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
+            (Self::Blob(_), SqlType::VarBinaryMax) => true,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
             (Self::LogicalDateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
@@ -266,7 +294,7 @@ impl InitialTableRows {
             ensure!(
                 !column.identity
                     && !column.nullable
-                    && matches!(
+                    && (matches!(
                         column.sql_type,
                         SqlType::Reference
                             | SqlType::Binary(1 | 4 | 16)
@@ -277,7 +305,7 @@ impl InitialTableRows {
                             | SqlType::NChar(1..)
                             | SqlType::DateTime2
                             | SqlType::VarBinaryMax
-                    ),
+                    ) || column.sql_type == SqlType::Timestamp && self.rows.len() == 1),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name

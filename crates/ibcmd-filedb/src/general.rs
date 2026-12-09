@@ -570,7 +570,7 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
                     component.length.min(field.length)
                 };
                 let text: std::string::String = value.chars().take(length as usize).collect();
-                key.extend(index::collation_name_key(collation, &text)?);
+                key.extend(index::collation_text_key(collation, &text)?);
                 capacity += length as usize * 3 + 2;
             }
             _ => {

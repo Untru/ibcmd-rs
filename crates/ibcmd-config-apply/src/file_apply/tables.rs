@@ -74,7 +74,9 @@ pub(super) fn initial_records(
         record.try_reserve_exact(row.len())?;
         for cell in row {
             record.push(match cell {
-                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                InitialValue::Reference(bytes)
+                | InitialValue::Binary16(bytes)
+                | InitialValue::GeneratedBinary16(bytes) => {
                     let mut binary = Vec::new();
                     binary.try_reserve_exact(bytes.len())?;
                     binary.extend_from_slice(bytes);
@@ -90,9 +92,14 @@ pub(super) fn initial_records(
                 }
                 InitialValue::ZeroDecimal => Cell::Number("0".into()),
                 InitialValue::Boolean(value) => Cell::Bool(*value),
+                InitialValue::FileRowVersion => {
+                    Cell::RowVersion(ibcmd_filedb::regenerated_row_version(0)?)
+                }
                 InitialValue::EmptyString | InitialValue::EmptyFixedString => {
                     Cell::String(String::new())
                 }
+                InitialValue::Text(value) => Cell::String(value.clone()),
+                InitialValue::Blob(value) => Cell::Binary(value.clone()),
                 InitialValue::ZeroReferenceType => Cell::Binary(vec![0; 4]),
                 InitialValue::UndefinedValueStorage => {
                     Cell::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES.to_vec())

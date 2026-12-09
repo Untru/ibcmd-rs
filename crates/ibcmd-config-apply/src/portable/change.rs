@@ -23,9 +23,9 @@ use super::{
 use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
-/// Exact measured File builds for an existing structural transition. A
+/// Exact measured builds for an existing structural transition. A
 /// source dialect, compatibility mode or platform release is not a build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ExistingStructuralBuild {
     Platform83_2214,
     Platform85_1529,
@@ -65,7 +65,9 @@ pub struct ChangeContext {
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
     file_role_rights: Option<String>,
-    file_eds_field: Option<EdsPublication>,
+    eds_field: Option<EdsPublication>,
+    file_report_schema: Option<super::ReportSchemaPublication>,
+    retained_template_omission: Option<super::RetainedTemplateOmission>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +75,7 @@ enum EnumOrderBackend {
     Disabled,
     File,
     PostgreSql,
+    SqlServer,
 }
 
 impl ChangeContext {
@@ -92,7 +95,9 @@ impl ChangeContext {
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
             file_role_rights: None,
-            file_eds_field: None,
+            eds_field: None,
+            file_report_schema: None,
+            retained_template_omission: None,
         })
     }
 
@@ -116,18 +121,45 @@ impl ChangeContext {
         self
     }
 
+    pub(crate) fn with_mssql_enum_order(
+        mut self,
+        build: ExistingStructuralBuild,
+        mobile_generation: Uuid,
+    ) -> Self {
+        self.enum_order = EnumOrderBackend::SqlServer;
+        self.structural_build = Some(build);
+        self.mobile_generation = mobile_generation;
+        self
+    }
+
     pub(crate) fn with_file_role_rights(mut self, body: String) -> Self {
         self.file_role_rights = Some(body);
         self
     }
 
-    pub(crate) fn with_file_eds_field(mut self, publication: EdsPublication) -> Self {
-        self.file_eds_field = Some(publication);
+    pub(crate) fn with_eds_field(mut self, publication: EdsPublication) -> Self {
+        self.eds_field = Some(publication);
         self
     }
 
-    pub(crate) fn has_file_eds_field(&self) -> bool {
-        self.file_eds_field.is_some()
+    pub(crate) fn has_eds_field(&self) -> bool {
+        self.eds_field.is_some()
+    }
+
+    pub(crate) fn with_file_report_schema(
+        mut self,
+        publication: super::ReportSchemaPublication,
+    ) -> Self {
+        self.file_report_schema = Some(publication);
+        self
+    }
+
+    pub(crate) fn with_retained_template_omission(
+        mut self,
+        omission: super::RetainedTemplateOmission,
+    ) -> Self {
+        self.retained_template_omission = Some(omission);
+        self
     }
 }
 
@@ -194,21 +226,28 @@ pub fn plan_change(
     );
     let enum_order = match context.enum_order {
         EnumOrderBackend::File if context.structural.is_some() => {
-            super::check::enum_order(source, context.profile, true)?
+            super::check::enum_order(source, context.profile, true, "File")?
         }
         EnumOrderBackend::PostgreSql if context.structural_build.is_some() => {
-            super::check::enum_order(source, context.profile, false)?
+            super::check::enum_order(source, context.profile, false, "PostgreSQL")?
+        }
+        EnumOrderBackend::SqlServer => {
+            super::check::enum_order(source, context.profile, false, "SQL Server")?
         }
         _ => None,
     };
     if enum_order.is_some() {
         context
             .structural_build
-            .context("File Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
+            .context("Enum order requires an exact target build (8.3.27.2214 or 8.5.1.1529)")?
             .name_allocation(context.profile)?;
     }
     let mut help = Vec::new();
-    let mut structural = if enum_order.is_some() || context.has_file_eds_field() {
+    let mut structural = if enum_order.is_some()
+        || context.has_eds_field()
+        || context.file_report_schema.is_some()
+        || context.retained_template_omission.is_some()
+    {
         None
     } else if let Some(facts) = &context.structural {
         Some(structural::decide(
@@ -240,6 +279,9 @@ pub fn plan_change(
         );
     }
     let mut output = source.clone();
+    if let Some(schema) = &context.file_report_schema {
+        schema.retain_stage(&mut output);
+    }
     if let Some(body) = context.file_role_rights.as_deref() {
         // Keep unrelated preimages. The ordinary generation's checked
         // service rows travel with the new Rights body and versions map.
@@ -261,6 +303,15 @@ pub fn plan_change(
     output
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
+    if let Some(omission) = &context.retained_template_omission {
+        let StoredTimestamp::SqlServer(_) = now else {
+            anyhow::bail!("retained Template omission uses the SQL Server executor");
+        };
+        omission.require_source(source)?;
+        output
+            .active
+            .retain(|row| !row.name.eq_ignore_ascii_case(omission.body()));
+    }
     let mut warnings = Vec::new();
     if let Some(plan) = &mut structural {
         structural::publish(source, &mut output, plan, now)?;
@@ -270,8 +321,11 @@ pub fn plan_change(
             structural::replace(&mut output.params, &row.name, &row.bytes, true, now)?;
         }
     }
-    if let Some(eds) = &context.file_eds_field {
+    if let Some(eds) = &context.eds_field {
         eds.publish(&mut output, now)?;
+    }
+    if let Some(schema) = &context.file_report_schema {
+        schema.publish(&mut output, now)?;
     }
     if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
         let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
@@ -293,7 +347,11 @@ pub fn plan_change(
         initial_rows: Vec::new(),
         structural,
         enum_order: enum_order.map(|order| order.transition),
-        preserved_platform_state: vec!["application and extension records"],
+        preserved_platform_state: if matches!(context.enum_order, EnumOrderBackend::SqlServer) {
+            vec!["other application records", "extension records"]
+        } else {
+            vec!["application and extension records"]
+        },
         generation: staged,
         context: Some(context.publication_binding.clone()),
         warnings,

@@ -293,6 +293,51 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   unchanged physical storage and settled repeat, and refusal on drift.
   [Design](design-existing-eds-field-projection.md#inverse-of-one-retained-tail-field),
   [evidence](evidence/retained-eds-file-inverse-7aw.md).
+- [x] 7ax (#817). Add and reverse one primary DataCompositionSchema
+  Template in an existing Report on File 8.3.27.2214 and 8.5.1.1529.
+  Bind the retained owner, exact descriptor/body and cache state, and
+  verify prior-image recovery, unchanged physical storage and repeat.
+  [Design](design-existing-file-report-main-schema.md),
+  [evidence](evidence/retained-report-primary-schema-file-7ax.md).
+- [x] 7ay (#817). Omit one retained Catalog TextDocument template body
+  through whole-source MSSQL import and apply on 8.3.27.2214 and
+  8.5.1.1529. Verify exact SQL rollback, retained metadata and application
+  data, the prior-body artifact, export and settled repeat.
+  [Design](design-mssql-retained-catalog-template-body-omission.md).
+  [Evidence](evidence/mssql-retained-catalog-template-body-omission.md).
+- [x] 7az (#817). Publish declared base ScheduledJob tables and predefined rows on both exact profiles.
+  Verify the File and SQL adapters against the measured typed source and the unchanged repeat.
+  [Design](design-first-scheduled-jobs.md).
+  [Evidence](evidence/first-scheduled-jobs.md).
+- [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
+  Verify stage restoration, exact seed ownership and refusal after text or binary drift.
+- [x] 7ba (#817, #884). Publish the current node of one empty ordinary
+  ExchangePlan on File 8.3.27.2214 and 8.5.1.1529. Verify the complete
+  relation and seed, exact backup, settled repeat and refusal before write.
+  [Design](design-first-empty-file-exchange-plan.md).
+  [Evidence](evidence/first-empty-file-exchange-plan.md).
+- [ ] 7-file-enum-value-removal (#817). Remove one retained File EnumValue
+  on both exact profiles. Verify typed empty and Undefined conversion,
+  unrelated values, physical indexes, exact staged backup and settled
+  repeat. [Design](design-existing-file-enum-value-removal.md).
+- [ ] 7bf (#817). Publish one retained SQL Server enumeration permutation on
+  both exact builds. Verify the exact ordinal and cache postimages, unchanged
+  schema and table identity, rehearsal, drift refusal and settled repeat.
+  [Design](design-mssql-retained-enum-order.md).
+  [Evidence](evidence/mssql-retained-enum-order.md).
+- [ ] 7bf.1 (#884). Restore a committed retained MSSQL Enum permutation from
+  a same-session seal via the built-in client. Verify the exact original
+  stage and ordinals plus tamper, drift and repeated recovery refusals.
+  [Design](design-mssql-retained-enum-recovery.md).
+- [ ] 7bg (#817). Publish the isolated retained ExternalDataSource Table Field
+  append on PostgreSQL 8.3.27.2214 and 8.5.1.1529. Verify the retained stage,
+  descriptor and exact cached owner bytes on a disposable stage witness.
+  [Design](design-postgres-retained-eds-field.md).
+  [Evidence](evidence/postgres-retained-eds-field.md).
+- [ ] 7bh (#817). Publish the compact first PostgreSQL ExternalDataSource CF
+  cohort on 8.3.27.2214 and 8.5.1.1529. Verify schema, caches, exact
+  source export, settled repeat and unchanged state after refusal.
+  [Evidence](evidence/postgres-first-compact-eds-cf.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
