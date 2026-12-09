@@ -23,6 +23,8 @@ struct FileDocument {
     platform: Option<Spanned<String>>,
     db_server: Option<Spanned<String>>,
     db_user: Option<Spanned<String>>,
+    #[serde(default, alias = "trust-cert")]
+    trust_server_certificate: Option<Spanned<bool>>,
     /// A whole number of rows, or a string of digits (S1-J).
     restructure_limit_rows: Option<Spanned<toml::Value>>,
     /// A number of bytes, or a string with a unit (`"4GB"`).
@@ -42,6 +44,8 @@ struct DatabaseDocument {
     db_path: Option<Spanned<String>>,
     #[serde(default)]
     agent_write: bool,
+    #[serde(default, alias = "trust-cert")]
+    trust_server_certificate: Option<Spanned<bool>>,
 }
 
 fn read_text(path: &Path, what: &str) -> Result<String> {
@@ -94,6 +98,10 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         };
     let db_server = text_value(document.db_server, "db-server")?;
     let db_user = text_value(document.db_user, "db-user")?;
+    let trust_server_certificate = document.trust_server_certificate.map(|value| Located {
+        value: *value.get_ref(),
+        line: line_of(&text, value.span()),
+    });
     let limit = |value: Option<Spanned<toml::Value>>,
                  key: &str,
                  bytes: bool|
@@ -174,9 +182,14 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
                 value.to_path_buf()
             }
         });
-        if db_path.is_some() && (rows_dir.is_some() || server.is_some() || name.contains('*')) {
+        if db_path.is_some()
+            && (rows_dir.is_some()
+                || server.is_some()
+                || name.contains('*')
+                || entry.trust_server_certificate.is_some())
+        {
             bail!(
-                "{}:{line}: db-path cannot be combined with rows-dir, server or a database mask",
+                "{}:{line}: db-path cannot be combined with rows-dir, server, trust-server-certificate or a database mask",
                 path.display()
             );
         }
@@ -194,6 +207,7 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
             rows_dir,
             db_path,
             agent_write: entry.agent_write,
+            trust_server_certificate: entry.trust_server_certificate.map(|value| *value.get_ref()),
         });
     }
     Ok(SettingsFile {
@@ -202,6 +216,7 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         platform,
         db_server,
         db_user,
+        trust_server_certificate,
         restructure_limit_rows,
         restructure_limit_bytes,
         databases,

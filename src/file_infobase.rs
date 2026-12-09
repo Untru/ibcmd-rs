@@ -634,6 +634,7 @@ mod tests {
             xml_version_given: true,
             file_infobase: Some(path.clone()),
             postgres_snapshot: None,
+            trust_server_certificate: false,
         };
         let cf = fixture.join("tiny.cf");
         load_cf(&config, &cf).unwrap();

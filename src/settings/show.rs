@@ -48,6 +48,8 @@ pub struct BindingReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_path: Option<PathBuf>,
     pub agent_write: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_server_certificate: Option<bool>,
 }
 
 /// What `settings show` prints.
@@ -61,6 +63,7 @@ pub struct SettingsReport {
     /// Where the password comes from; the password itself is never shown.
     pub db_password: Option<SettingSource>,
     pub dbms: Option<Sourced<String>>,
+    pub trust_server_certificate: Sourced<bool>,
     /// The most rows of tables a restructuring may rebuild (S1-J); `None`: the measured default.
     pub restructure_limit_rows: Option<Sourced<u64>>,
     /// The most bytes of those tables and their indexes; `None`: the measured default.
@@ -122,6 +125,7 @@ pub fn settings_report(
         )
     });
     let resolved = resolve_platform_with_source(platform, settings, target, PlatformHint::None)?;
+    let trust_server_certificate = settings.trust_server_certificate(target);
     let chosen = target.and_then(|target| settings.database_binding(target));
     let databases = settings
         .files()
@@ -138,6 +142,7 @@ pub fn settings_report(
                 rows_dir: binding.rows_dir.clone(),
                 db_path: binding.db_path.clone(),
                 agent_write: binding.agent_write,
+                trust_server_certificate: binding.trust_server_certificate,
             })
         })
         .map(|mut binding| {
@@ -166,6 +171,7 @@ pub fn settings_report(
         db_user: settings.db_user(),
         db_password: settings.db_password().map(|password| password.source),
         dbms: settings.dbms(),
+        trust_server_certificate,
         restructure_limit_rows: settings.restructure_limit_rows()?,
         restructure_limit_bytes: settings.restructure_limit_bytes()?,
         databases,
@@ -234,6 +240,16 @@ pub fn render(report: &SettingsReport) -> String {
         None => line(&mut out, "db-password", "(not set)", None),
     }
     sourced(&mut out, "dbms", &report.dbms);
+    line(
+        &mut out,
+        "trust-cert",
+        if report.trust_server_certificate.value {
+            "true"
+        } else {
+            "false"
+        },
+        Some(&report.trust_server_certificate.source),
+    );
     for (key, value) in [
         ("limit-rows", &report.restructure_limit_rows),
         ("limit-bytes", &report.restructure_limit_bytes),

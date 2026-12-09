@@ -20,6 +20,8 @@ struct Request {
     prefixes: Vec<String>,
     verify: bool,
     confirm: bool,
+    #[serde(default)]
+    trust_server_certificate: bool,
 }
 
 pub(super) fn stage(
@@ -41,6 +43,7 @@ pub(super) fn stage(
         prefixes,
         verify: params.verify.unwrap_or(true),
         confirm: params.confirm,
+        trust_server_certificate: session.entry.trust_server_certificate,
     };
     let bytes = serde_json::to_vec(&request)?;
     crate::cancel::check()?;
@@ -122,11 +125,12 @@ fn compile(request: Request) -> Result<crate::mssql::StageSourceObjectsReport> {
         &request.server,
         request.user.as_deref(),
         request.password.as_deref(),
+        request.trust_server_certificate,
     )?;
     crate::settings::commands::check_tree(platform, &request.source_root, &request.database)?;
     let args = crate::cli::MssqlStageSourceObjectsArgs {
         server: request.server,
-        trust_server_certificate: true,
+        trust_server_certificate: request.trust_server_certificate,
         database: request.database,
         sql_user: None,
         sql_pwd: None,
