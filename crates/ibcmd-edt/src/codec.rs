@@ -1977,7 +1977,7 @@ mod tests {
         // line-separator setting contributes no Designer metadata.
         let witness = b"eclipse.preferences.version=1\nline.separator=\\n\n";
         let path = ".settings/org.eclipse.core.runtime.prefs";
-        assert!(matches!(validate_control(path, witness).unwrap(), None));
+        assert!(validate_control(path, witness).unwrap().is_none());
         assert!(is_workspace_auxiliary(path));
     }
 
