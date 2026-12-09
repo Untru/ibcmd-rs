@@ -1,6 +1,31 @@
 //! Complete source inspection without retaining a document or source buffer.
 use super::*;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
+
+pub(super) fn inspect_slice(input: &[u8]) -> Result<QName, XmlError> {
+    let Ok(text) = std::str::from_utf8(input) else {
+        return Err(error(input, 0, XmlErrorCause::InvalidUtf8));
+    };
+    let mut bom_error = None;
+    for (offset, value) in text.char_indices() {
+        if !valid_xml_char(value) {
+            return Err(error(input, offset, XmlErrorCause::InvalidCharacter));
+        }
+        if value == '\u{feff}' && offset != 0 && bom_error.is_none() {
+            bom_error = Some(offset);
+        }
+    }
+    if let Some(offset) = bom_error {
+        return Err(error(
+            input,
+            offset,
+            XmlErrorCause::Parser("UTF-8 BOM is only allowed once at the beginning".into()),
+        ));
+    }
+    let bom_bytes = usize::from(input.starts_with(UTF8_BOM)) * UTF8_BOM.len();
+    inspect_events(Cursor::new(&input[bom_bytes..]), bom_bytes, input.len())
+        .map_err(|(offset, cause)| error(input, offset, cause))
+}
 
 pub(super) fn inspect<R: BufRead + Seek>(mut input: R) -> Result<QName, XmlError> {
     let origin = input.stream_position().map_err(io_error)?;
@@ -308,6 +333,7 @@ mod tests {
         for &case in cases {
             let expected =
                 XmlReader::from_slice(case).map(|document| document.root().name().clone());
+            assert_eq!(inspect_slice(case), expected, "slice bytes={case:?}");
             for capacity in [1, 2, 3, 7, 65_536] {
                 let actual = inspect(BufReader::with_capacity(
                     capacity,

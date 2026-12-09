@@ -14,6 +14,7 @@ use crate::{
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use morph1c_core::{ir::FormBody, version::FormatVersion};
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -364,23 +365,31 @@ impl BorrowedDescriptors {
                 result.staged_inputs.insert(path.to_owned(), normalized);
             }
         }
-        for path in paths
+        let form_paths: Vec<&str> = paths
             .into_iter()
-            .filter(|path| path.ends_with("/Form.form"))
-        {
-            if result.consumed_asset(path) {
-                continue;
-            }
-            let bytes = match result.staged_inputs.get(path) {
-                Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
-                None => {
-                    std::borrow::Cow::Owned(fs::read(root.join(path)).map_err(EdtError::source)?)
+            .filter(|path| path.ends_with("/Form.form") && !result.consumed_asset(path))
+            .collect();
+        let normalized_forms: Vec<Result<_, EdtError>> = form_paths
+            .into_par_iter()
+            .map(|path| {
+                let bytes = match result.staged_inputs.get(path) {
+                    Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+                    None => std::borrow::Cow::Owned(
+                        fs::read(root.join(path)).map_err(EdtError::source)?,
+                    ),
+                };
+                if let Some(normalized) = borrowed_form::normalize_edt_form(&bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+                {
+                    Ok(Some((path.to_owned(), normalized)))
+                } else {
+                    Ok(None)
                 }
-            };
-            if let Some(normalized) = borrowed_form::normalize_edt_form(&bytes)
-                .map_err(|error| EdtError::new(format!("{path}: {error}")))?
-            {
-                result.staged_inputs.insert(path.to_owned(), normalized);
+            })
+            .collect();
+        for item in normalized_forms {
+            if let Some((path, normalized)) = item? {
+                result.staged_inputs.insert(path, normalized);
             }
         }
         Ok(result)
@@ -449,55 +458,76 @@ impl BorrowedDescriptors {
         translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         let profile = crate::ir_pipeline::profile_from_format_version(version)?;
-        for (directory, entry) in self.compounds.values() {
-            entry.write_designer(root, directory, profile, base_source, translation_proof)?;
+        let compounds: Vec<_> = self.compounds.values().collect();
+        let compound_results: Vec<Result<(), EdtError>> = compounds
+            .into_par_iter()
+            .map(|(directory, entry)| {
+                entry.write_designer(root, directory, profile, base_source, translation_proof)
+            })
+            .collect();
+        for result in compound_results {
+            result?;
         }
-        for (source, entry) in &self.descriptors {
-            let owner = Path::new(source)
-                .parent()
-                .and_then(Path::parent)
-                .ok_or_else(|| EdtError::new("missing generated descriptor collection"))?;
-            let path = root.join(owner).join(format!("{}.xml", entry.name));
-            let bytes = fs::read(&path).map_err(EdtError::source)?;
-            fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
-            for block in known_blocks(entry.shape.kind) {
-                let file = root
-                    .join(entry.shape.directory)
-                    .join(&entry.name)
-                    .join("Ext")
-                    .join(block.output);
-                if file.is_file() != entry.controls.extended_blocks.contains(block.designer) {
-                    return Err(EdtError::new(format!(
-                        "generated adopted {} sidecar disagrees with the declared state",
-                        block.designer
-                    )));
-                }
-                if entry.shape.kind == "Role"
-                    && block.designer == "Rights"
-                    && version == FormatVersion::new(2, 20)
-                    && file.is_file()
-                {
-                    let rights = fs::read(&file).map_err(EdtError::source)?;
-                    if let Some(projected) = adopted_role_rights(&rights)? {
-                        fs::write(file, projected).map_err(EdtError::source)?;
+        let descriptors: Vec<_> = self.descriptors.iter().collect();
+        let descriptor_results: Vec<Result<(), EdtError>> = descriptors
+            .into_par_iter()
+            .map(|(source, entry)| {
+                let owner = Path::new(source)
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| EdtError::new("missing generated descriptor collection"))?;
+                let path = root.join(owner).join(format!("{}.xml", entry.name));
+                let bytes = fs::read(&path).map_err(EdtError::source)?;
+                fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
+                for block in known_blocks(entry.shape.kind) {
+                    let file = root
+                        .join(entry.shape.directory)
+                        .join(&entry.name)
+                        .join("Ext")
+                        .join(block.output);
+                    if file.is_file() != entry.controls.extended_blocks.contains(block.designer) {
+                        return Err(EdtError::new(format!(
+                            "generated adopted {} sidecar disagrees with the declared state",
+                            block.designer
+                        )));
+                    }
+                    if entry.shape.kind == "Role"
+                        && block.designer == "Rights"
+                        && version == FormatVersion::new(2, 20)
+                        && file.is_file()
+                    {
+                        let rights = fs::read(&file).map_err(EdtError::source)?;
+                        if let Some(projected) = adopted_role_rights(&rights)? {
+                            fs::write(file, projected).map_err(EdtError::source)?;
+                        }
                     }
                 }
-            }
-            if entry.shape.kind == "CommonForm" {
-                let base = format!("CommonForms/{}/BaseForm/Form.form", entry.name);
-                let output = root
-                    .join("CommonForms")
-                    .join(&entry.name)
-                    .join("Ext/Form.xml");
-                let snapshot = &self.base_forms[&base];
-                let current = format!("CommonForms/{}/Form.form", entry.name);
-                if let Some(calls) = self.common_form_calls.get(&current) {
-                    borrowed_form::attach_nested(&output, Some(snapshot), entry.own, version, calls)
-                } else {
-                    borrowed_form::attach(&output, snapshot, entry.own, version)
+                if entry.shape.kind == "CommonForm" {
+                    let base = format!("CommonForms/{}/BaseForm/Form.form", entry.name);
+                    let output = root
+                        .join("CommonForms")
+                        .join(&entry.name)
+                        .join("Ext/Form.xml");
+                    let snapshot = &self.base_forms[&base];
+                    let current = format!("CommonForms/{}/Form.form", entry.name);
+                    if let Some(calls) = self.common_form_calls.get(&current) {
+                        borrowed_form::attach_nested(
+                            &output,
+                            Some(snapshot),
+                            entry.own,
+                            version,
+                            calls,
+                        )
+                    } else {
+                        borrowed_form::attach(&output, snapshot, entry.own, version)
+                    }
+                    .map_err(|error| EdtError::new(format!("{base}: {error}")))?;
                 }
-                .map_err(|error| EdtError::new(format!("{base}: {error}")))?;
-            }
+                Ok(())
+            })
+            .collect();
+        for result in descriptor_results {
+            result?;
         }
         Ok(())
     }

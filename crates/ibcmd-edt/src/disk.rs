@@ -2,14 +2,34 @@
 use crate::{EdtError, codec};
 use ibcmd_core::{identity::ObjectUuid, storage::Sha256Digest};
 use ibcmd_xml::source_tree::SourceKind;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufRead, Read, Seek, SeekFrom, Write},
+    io::{BufRead, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+
+/// Structured XML files up to this threshold are hashed and inspected from a
+/// short-lived per-file buffer dropped immediately after inspection, avoiding
+/// redundant reopen + multi-pass SHA-256 disk reads while never retaining
+/// payloads in `Inventory`. Larger files always use streaming `FingerprintReader`.
+const IN_MEMORY_INSPECT_LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum WalkMode<'a> {
+    Fresh,
+    Verify(&'a Inventory),
+    ReuseUnchanged(&'a Inventory),
+}
+
+struct WalkFile {
+    relative: String,
+    source_path: PathBuf,
+    expected_len: u64,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Entry {
@@ -28,20 +48,63 @@ pub(crate) struct Inventory {
 }
 impl Inventory {
     pub fn scan(root: &Path) -> Result<Self, EdtError> {
-        Self::walk(root, None, None)
+        Self::walk(root, None, WalkMode::Fresh)
+    }
+    pub fn scan_with_hint(root: &Path, previous: &Self) -> Result<Self, EdtError> {
+        Self::walk(root, None, WalkMode::ReuseUnchanged(previous))
     }
     pub fn snapshot(root: &Path, target: &Path) -> Result<Self, EdtError> {
         fs::create_dir(target).map_err(EdtError::source)?;
-        Self::walk(root, Some(target), None)
+        Self::walk(root, Some(target), WalkMode::Fresh)
     }
-    fn walk(root: &Path, target: Option<&Path>, trusted: Option<&Self>) -> Result<Self, EdtError> {
+    pub fn sub_inventory(&self, prefix: &str) -> Result<Self, EdtError> {
+        let trimmed = prefix.trim_end_matches('/');
+        let sub_root = self.root.join(trimmed);
+        ordinary(&sub_root, true)?;
+        let mut entries = Vec::new();
+        let mut bytes = 0u64;
+        for entry in &self.entries {
+            if let Some(stripped) = entry.path.strip_prefix(prefix) {
+                bytes = bytes
+                    .checked_add(entry.byte_len)
+                    .ok_or_else(|| EdtError::new("source byte accounting overflow"))?;
+                let rules_changed = crate::bounded::declared_xml(&entry.path)
+                    != crate::bounded::declared_xml(stripped)
+                    || ibcmd_xml::source_tree::classify_source_path(&entry.path)
+                        != ibcmd_xml::source_tree::classify_source_path(stripped)
+                    || matches!(stripped, "ConfigDumpInfo.xml");
+                let (kind, metadata, uuid) = if rules_changed {
+                    inspect(
+                        stripped,
+                        &sub_root.join(stripped),
+                        entry.byte_len,
+                        entry.digest,
+                    )
+                    .map_err(|error| EdtError::new(format!("{stripped}: {error}")))?
+                } else {
+                    (entry.kind, entry.metadata, entry.uuid)
+                };
+                entries.push(Entry {
+                    path: stripped.to_owned(),
+                    kind,
+                    digest: entry.digest,
+                    byte_len: entry.byte_len,
+                    metadata,
+                    uuid,
+                });
+            }
+        }
+        Ok(Self {
+            root: sub_root,
+            entries,
+            bytes,
+        })
+    }
+    fn walk(root: &Path, target: Option<&Path>, mode: WalkMode<'_>) -> Result<Self, EdtError> {
         ordinary(root, true)?;
         let mut pending = vec![root.to_path_buf()];
         let mut folded = BTreeMap::<String, String>::new();
-        let mut entries = Vec::new();
-        let mut identities = BTreeMap::new();
-        let mut provenance_identities = BTreeMap::new();
-        let mut total = 0u64;
+        let mut files = Vec::new();
         while let Some(dir) = pending.pop() {
             ordinary(&dir, true)?;
             let mut children = fs::read_dir(&dir)
@@ -82,64 +145,40 @@ impl Inventory {
                     pending.push(path);
                     continue;
                 }
-                let mut input = File::open(&path).map_err(EdtError::source)?;
-                let mut output = match target {
-                    Some(dest) => Some(
-                        File::options()
-                            .write(true)
-                            .create_new(true)
-                            .open(dest.join(&relative))
-                            .map_err(EdtError::source)?,
-                    ),
-                    None => None,
-                };
-                let (byte_len, digest) = transfer(
-                    &mut input,
-                    output.as_mut().map(|file| file as &mut dyn Write),
-                )?;
-                if let Some(mut file) = output {
-                    file.flush().map_err(EdtError::source)?;
-                }
-                ordinary(&path, false)?;
-                total = total
-                    .checked_add(byte_len)
-                    .ok_or_else(|| EdtError::new("source byte accounting overflow"))?;
-                let inspect_path = target.unwrap_or(root).join(&relative);
-                let (kind, descriptor, uuid) = if let Some(previous) = trusted {
-                    let entry = previous.entry(&relative).map(|i| &previous.entries[i]);
-                    let entry = entry
-                        .filter(|e| e.digest == digest && e.byte_len == byte_len)
-                        .ok_or_else(|| {
-                            EdtError::new(format!("{relative}: staged inventory changed"))
-                        })?;
-                    // These facts were bound to every inspection pass at initial scan.
-                    // Reuse them only after hashing the complete current file again.
-                    (entry.kind, entry.metadata, entry.uuid)
-                } else {
-                    inspect(&relative, &inspect_path, byte_len, digest)
-                        .map_err(|error| EdtError::new(format!("{relative}: {error}")))?
-                };
-                if let Some(uuid) = uuid {
-                    let scope = if relative.starts_with(crate::provenance::PREFIX) {
-                        &mut provenance_identities
-                    } else {
-                        &mut identities
-                    };
-                    if let Some(previous) = scope.insert(uuid, relative.clone()) {
-                        return Err(EdtError::new(format!(
-                            "duplicate source UUID: {previous} / {relative}"
-                        )));
-                    }
-                }
-                entries.push(Entry {
-                    path: relative,
-                    kind,
-                    metadata: descriptor,
-                    uuid,
-                    digest,
-                    byte_len,
+                files.push(WalkFile {
+                    relative,
+                    source_path: path,
+                    expected_len: metadata.len(),
                 });
             }
+        }
+        let processed: Vec<Result<Entry, EdtError>> = files
+            .into_par_iter()
+            .map(|file| process_walk_file(root, target, mode, file))
+            .collect();
+        let mut entries = Vec::with_capacity(processed.len());
+        let mut identities = BTreeMap::new();
+        let mut provenance_identities = BTreeMap::new();
+        let mut total = 0u64;
+        for result in processed {
+            let entry = result?;
+            total = total
+                .checked_add(entry.byte_len)
+                .ok_or_else(|| EdtError::new("source byte accounting overflow"))?;
+            if let Some(uuid) = entry.uuid {
+                let scope = if entry.path.starts_with(crate::provenance::PREFIX) {
+                    &mut provenance_identities
+                } else {
+                    &mut identities
+                };
+                if let Some(previous) = scope.insert(uuid, entry.path.clone()) {
+                    return Err(EdtError::new(format!(
+                        "duplicate source UUID: {previous} / {}",
+                        entry.path
+                    )));
+                }
+            }
+            entries.push(entry);
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
@@ -149,7 +188,7 @@ impl Inventory {
         })
     }
     pub fn verify(&self) -> Result<(), EdtError> {
-        let current = Self::walk(&self.root, None, Some(self))?;
+        let current = Self::walk(&self.root, None, WalkMode::Verify(self))?;
         if current.entries != self.entries || current.bytes != self.bytes {
             return Err(EdtError::new("staged inventory changed"));
         }
@@ -182,13 +221,145 @@ impl Inventory {
             .ok()
     }
     pub fn copy_to(&self, target: &Path) -> Result<Self, EdtError> {
-        self.verify()?;
-        let copied = Self::snapshot(&self.root, target)?;
-        if copied.entries != self.entries {
+        fs::create_dir(target).map_err(EdtError::source)?;
+        let copied = match Self::walk(&self.root, Some(target), WalkMode::Verify(self)) {
+            Ok(copied) => copied,
+            Err(error) => {
+                let _ = fs::remove_dir_all(target);
+                return Err(error);
+            }
+        };
+        if copied.entries != self.entries || copied.bytes != self.bytes {
+            let _ = fs::remove_dir_all(target);
             return Err(EdtError::new("source changed during staged copy"));
         }
         Ok(copied)
     }
+}
+
+fn process_walk_file(
+    root: &Path,
+    target: Option<&Path>,
+    mode: WalkMode<'_>,
+    file: WalkFile,
+) -> Result<Entry, EdtError> {
+    let WalkFile {
+        relative,
+        source_path,
+        expected_len,
+    } = file;
+    let verified_expected = match mode {
+        WalkMode::Verify(previous) => Some(
+            previous
+                .entry(&relative)
+                .map(|i| &previous.entries[i])
+                .ok_or_else(|| EdtError::new(format!("{relative}: staged inventory changed")))?,
+        ),
+        _ => None,
+    };
+    let structured = crate::bounded::declared_xml(&relative);
+    let can_buffer_xml = structured
+        && !matches!(mode, WalkMode::Verify(_))
+        && expected_len <= IN_MEMORY_INSPECT_LIMIT;
+    if can_buffer_xml {
+        let input = File::open(&source_path).map_err(EdtError::source)?;
+        let mut bytes = Vec::with_capacity(expected_len as usize);
+        input
+            .take(IN_MEMORY_INSPECT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(EdtError::source)?;
+        if bytes.len() as u64 <= IN_MEMORY_INSPECT_LIMIT {
+            let byte_len = bytes.len() as u64;
+            let digest = Sha256Digest::for_bytes(&bytes);
+            if let Some(dest) = target {
+                let mut output = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest.join(&relative))
+                    .map_err(EdtError::source)?;
+                output.write_all(&bytes).map_err(EdtError::source)?;
+                output.flush().map_err(EdtError::source)?;
+            }
+            ordinary(&source_path, false)?;
+            let (kind, descriptor, uuid) = match mode {
+                WalkMode::ReuseUnchanged(previous) => {
+                    if let Some(entry) = previous
+                        .entry(&relative)
+                        .map(|i| &previous.entries[i])
+                        .filter(|e| e.digest == digest && e.byte_len == byte_len)
+                    {
+                        (entry.kind, entry.metadata, entry.uuid)
+                    } else {
+                        inspect_bytes(&relative, &bytes)
+                            .map_err(|error| EdtError::new(format!("{relative}: {error}")))?
+                    }
+                }
+                WalkMode::Fresh => inspect_bytes(&relative, &bytes)
+                    .map_err(|error| EdtError::new(format!("{relative}: {error}")))?,
+                WalkMode::Verify(_) => unreachable!("handled outside buffer path"),
+            };
+            return Ok(Entry {
+                path: relative,
+                kind,
+                metadata: descriptor,
+                uuid,
+                digest,
+                byte_len,
+            });
+        }
+    }
+    let mut input = File::open(&source_path).map_err(EdtError::source)?;
+    let mut output = match target {
+        Some(dest) => Some(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(dest.join(&relative))
+                .map_err(EdtError::source)?,
+        ),
+        None => None,
+    };
+    let (byte_len, digest) = transfer(
+        &mut input,
+        output.as_mut().map(|file| file as &mut dyn Write),
+    )?;
+    if let Some(mut file) = output {
+        file.flush().map_err(EdtError::source)?;
+    }
+    ordinary(&source_path, false)?;
+    let inspect_path = target.unwrap_or(root).join(&relative);
+    let (kind, descriptor, uuid) = match mode {
+        WalkMode::Verify(_) => {
+            let entry = verified_expected
+                .filter(|e| e.digest == digest && e.byte_len == byte_len)
+                .ok_or_else(|| EdtError::new(format!("{relative}: staged inventory changed")))?;
+            // These facts were bound to every inspection pass at initial scan.
+            // Reuse them only after hashing the complete current file again.
+            (entry.kind, entry.metadata, entry.uuid)
+        }
+        WalkMode::ReuseUnchanged(previous) => {
+            if let Some(entry) = previous
+                .entry(&relative)
+                .map(|i| &previous.entries[i])
+                .filter(|e| e.digest == digest && e.byte_len == byte_len)
+            {
+                (entry.kind, entry.metadata, entry.uuid)
+            } else {
+                inspect(&relative, &inspect_path, byte_len, digest)
+                    .map_err(|error| EdtError::new(format!("{relative}: {error}")))?
+            }
+        }
+        WalkMode::Fresh => inspect(&relative, &inspect_path, byte_len, digest)
+            .map_err(|error| EdtError::new(format!("{relative}: {error}")))?,
+    };
+    Ok(Entry {
+        path: relative,
+        kind,
+        metadata: descriptor,
+        uuid,
+        digest,
+        byte_len,
+    })
 }
 impl codec::CanonicalInventory for Inventory {
     fn len(&self) -> usize {
@@ -397,6 +568,37 @@ impl<R: BufRead + Seek> Seek for FingerprintReader<R> {
         }
         Ok(self.position)
     }
+}
+
+fn inspect_bytes(
+    path: &str,
+    bytes: &[u8],
+) -> Result<(SourceKind, bool, Option<ObjectUuid>), EdtError> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let mut kind = ibcmd_xml::source_tree::classify_source_path(path);
+    let mut descriptor = false;
+    let mut uuid = None;
+    let root = crate::bounded::validate_xml_source_slice(path, bytes)?;
+    if ext == "xml" {
+        descriptor = root.local() == "MetaDataObject";
+        if kind == SourceKind::OtherXml
+            && matches!(
+                root.local(),
+                "MetaDataObject" | "Configuration" | "DefinedType"
+            )
+        {
+            kind = SourceKind::MetadataXml;
+        }
+        if matches!(
+            kind,
+            SourceKind::ConfigurationRoot | SourceKind::MetadataXml
+        ) {
+            let mut cursor = Cursor::new(bytes);
+            uuid = ibcmd_xml::source_tree::inspect_source_uuid(path, &mut cursor)
+                .map_err(EdtError::source)?;
+        }
+    }
+    Ok((kind, descriptor, uuid))
 }
 
 fn inspect(
@@ -1077,6 +1279,44 @@ mod tests {
         assert!(guarded.finish().is_err());
         assert!(guarded.seek(SeekFrom::Start(0)).is_err());
         assert_eq!(guarded.input.replacements.len(), 1);
+    }
+
+    #[test]
+    fn scan_with_hint_reuses_unchanged_and_re_inspects_modified_xml() {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/one.xml"),
+            b"<MetaDataObject><Catalog uuid='11111111-1111-1111-1111-111111111111'/></MetaDataObject>",
+        )
+        .unwrap();
+        fs::write(root.join("src/body.bin"), b"unchanged").unwrap();
+        let initial = Inventory::scan(&root).unwrap();
+        let sub = initial.sub_inventory("src/").unwrap();
+        let direct_sub = Inventory::scan(&root.join("src")).unwrap();
+        assert_eq!(sub.entries, direct_sub.entries);
+        assert_eq!(sub.bytes, direct_sub.bytes);
+
+        fs::write(
+            root.join("src/two.xml"),
+            b"<MetaDataObject><Catalog uuid='22222222-2222-2222-2222-222222222222'/></MetaDataObject>",
+        )
+        .unwrap();
+        let updated = Inventory::scan_with_hint(&root.join("src"), &sub).unwrap();
+        let fresh = Inventory::scan(&root.join("src")).unwrap();
+        assert_eq!(updated.entries, fresh.entries);
+        assert_eq!(updated.bytes, fresh.bytes);
+
+        fs::write(root.join("src/one.xml"), b"<broken>").unwrap();
+        assert!(Inventory::scan_with_hint(&root.join("src"), &sub).is_err());
+
+        let rebase_root = owner.path().join("rebase");
+        fs::create_dir_all(rebase_root.join("src")).unwrap();
+        fs::write(rebase_root.join("src/.project"), b"<broken>").unwrap();
+        let outer = Inventory::scan(&rebase_root).unwrap();
+        assert!(outer.sub_inventory("src/").is_err());
+        assert!(Inventory::scan(&rebase_root.join("src")).is_err());
     }
 
     #[test]

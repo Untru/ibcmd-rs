@@ -11,6 +11,7 @@ use crate::{
 use ibcmd_core::{identity::ObjectUuid, model::CanonicalConfiguration};
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
+use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     fs,
@@ -212,13 +213,13 @@ fn stage() -> Result<tempfile::TempDir, EdtError> {
         .tempdir()
         .map_err(EdtError::source)
 }
-fn render_with_interfaces(
+fn write_with_interfaces(
     format: Format,
     config: &Configuration,
     dest: &Path,
     version: FormatVersion,
     iface_files: &BTreeMap<String, Vec<u8>>,
-) -> Result<Inventory, EdtError> {
+) -> Result<(), EdtError> {
     morph1c_core::version::with_roundtrip_target(version, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
@@ -226,6 +227,16 @@ fn render_with_interfaces(
     if format == Format::Designer {
         interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
     }
+    Ok(())
+}
+fn render_with_interfaces(
+    format: Format,
+    config: &Configuration,
+    dest: &Path,
+    version: FormatVersion,
+    iface_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<Inventory, EdtError> {
+    write_with_interfaces(format, config, dest, version, iface_files)?;
     Inventory::scan(dest)
 }
 fn read_config(
@@ -233,7 +244,6 @@ fn read_config(
     inventory: &Inventory,
     version: FormatVersion,
 ) -> Result<Configuration, EdtError> {
-    inventory.verify()?;
     let config = codec::read_codec(format, &inventory.root, version)?;
     inventory.verify()?;
     Ok(config)
@@ -265,75 +275,111 @@ fn accounting(
     profile: FormatVersion,
     restored_forms: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<DirectoryFileAccounting>, EdtError> {
-    source.verify()?;
-    rebuilt.verify()?;
-    let mut accounting = Vec::new();
+    enum EntryOutcome {
+        Accounted(DirectoryFileAccounting),
+        Fatal(EdtError),
+        Failed(Option<(String, String)>),
+    }
+    const ACCOUNTING_CHUNK_SIZE: usize = 256;
+    let mut accounting = Vec::with_capacity(source.entries.len());
     let mut failures = Vec::new();
     let mut count = 0usize;
-    for (index, entry) in source.entries.iter().enumerate() {
-        if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
-            let original = source.read_entry(index)?;
-            let generated = rebuilt
-                .entry(&entry.path)
-                .map(|i| rebuilt.read_entry(i))
-                .transpose()?;
-            let typed = formats_xml::form::compare_native_data_path_annotations(
-                &original,
-                generated.as_deref(),
-                profile,
-            )
-            .map_err(EdtError::source)?;
-            match typed {
-                Some(true) => accounting.push(DirectoryFileAccounting {
-                    path: entry.path.clone(),
-                    disposition: Disposition::Converted,
-                }),
-                Some(false) => {
-                    return Err(EdtError::new(
-                        "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
-                    ));
+    for (chunk_idx, chunk) in source.entries.chunks(ACCOUNTING_CHUNK_SIZE).enumerate() {
+        let base_index = chunk_idx * ACCOUNTING_CHUNK_SIZE;
+        let capture_details = failures.len() < 128;
+        let outcomes: Vec<EntryOutcome> = chunk
+            .par_iter()
+            .enumerate()
+            .map(|(offset, entry)| {
+                let index = base_index + offset;
+                if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
+                    let original = match source.read_entry(index) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let generated = match rebuilt
+                        .entry(&entry.path)
+                        .map(|i| rebuilt.read_entry(i))
+                        .transpose()
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let typed = match formats_xml::form::compare_native_data_path_annotations(
+                        &original,
+                        generated.as_deref(),
+                        profile,
+                    )
+                    .map_err(EdtError::source)
+                    {
+                        Ok(value) => value,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    return match typed {
+                        Some(true) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Converted,
+                        }),
+                        Some(false) => EntryOutcome::Fatal(EdtError::new(
+                            "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
+                        )),
+                        None => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Retained,
+                        }),
+                    };
                 }
-                None => accounting.push(DirectoryFileAccounting {
-                    path: entry.path.clone(),
-                    disposition: Disposition::Retained,
-                }),
-            }
-            continue;
-        }
-        let result = match rebuilt.entry(&entry.path) {
-            Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
-                Ok(Some(Disposition::Converted))
-            }
-            Some(other) => disk::compare_bodies(source, rebuilt, index, other).map(|same| {
-                (same || restored_forms.contains(&entry.path)).then_some(Disposition::Converted)
-            }),
-            None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
-                Ok(Some(Disposition::Retained))
-            }
-            None => Ok(None),
-        };
-        match result {
-            Ok(Some(disposition)) => accounting.push(DirectoryFileAccounting {
-                path: entry.path.clone(),
-                disposition,
-            }),
-            outcome => {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| EdtError::new("file failure count overflow"))?;
-                if failures.len() < 128 {
-                    let reason =
-                        outcome
-                            .err()
-                            .map(|error| error.to_string())
-                            .unwrap_or_else(|| {
-                                "source file has no complete regenerated body/descriptor".to_owned()
-                            });
-                    failures.push(format!(
-                        "{}: {}",
-                        entry.path,
-                        reason.chars().take(1024).collect::<String>()
-                    ));
+                let result = match rebuilt.entry(&entry.path) {
+                    Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
+                        Ok(Some(Disposition::Converted))
+                    }
+                    Some(other) => {
+                        disk::compare_bodies(source, rebuilt, index, other).map(|same| {
+                            (same || restored_forms.contains(&entry.path))
+                                .then_some(Disposition::Converted)
+                        })
+                    }
+                    None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
+                        Ok(Some(Disposition::Retained))
+                    }
+                    None => Ok(None),
+                };
+                match result {
+                    Ok(Some(disposition)) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                        path: entry.path.clone(),
+                        disposition,
+                    }),
+                    outcome if capture_details => {
+                        let reason =
+                            outcome
+                                .err()
+                                .map(|error| error.to_string())
+                                .unwrap_or_else(|| {
+                                    "source file has no complete regenerated body/descriptor"
+                                        .to_owned()
+                                });
+                        EntryOutcome::Failed(Some((
+                            entry.path.clone(),
+                            reason.chars().take(1024).collect::<String>(),
+                        )))
+                    }
+                    _ => EntryOutcome::Failed(None),
+                }
+            })
+            .collect();
+        for outcome in outcomes {
+            match outcome {
+                EntryOutcome::Accounted(item) => accounting.push(item),
+                EntryOutcome::Fatal(error) => return Err(error),
+                EntryOutcome::Failed(detail) => {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EdtError::new("file failure count overflow"))?;
+                    if failures.len() < 128
+                        && let Some((path, reason)) = detail
+                    {
+                        failures.push(format!("{path}: {reason}"));
+                    }
                 }
             }
         }
@@ -393,7 +439,7 @@ fn xml_to_edt(
     cleanup_stage(&rebuilt.root)?;
     let project = owner.path().join("project");
     fs::create_dir(&project).map_err(EdtError::source)?;
-    render_with_interfaces(
+    write_with_interfaces(
         Format::Edt,
         &config,
         &project.join("src"),
@@ -405,8 +451,8 @@ fn xml_to_edt(
     codec::write_project_controls(&config, &project, runtime)?;
     let generated = Inventory::scan(&project)?;
     retain(&source.inventory, &generated, options, &config)?;
-    let output = Inventory::scan(&project)?;
-    let returned_source = Inventory::scan(&project.join("src"))?;
+    let output = Inventory::scan_with_hint(&project, &generated)?;
+    let returned_source = output.sub_inventory("src/")?;
     let returned = read_config(Format::Edt, &returned_source, version)?;
     if provenance::semantic_digest(&returned)? != provenance::semantic_digest(&config)? {
         return Err(EdtError::new(
@@ -475,7 +521,7 @@ fn edt_to_xml(
         }
     }
     let owner = stage()?;
-    let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
+    let typed_source = source.inventory.sub_inventory("src/")?;
     let borrowed = if base.is_some() {
         BorrowedLanguages::read(&source.inventory.read_entry(descriptor)?)?
     } else {
@@ -514,7 +560,7 @@ fn edt_to_xml(
         }
         common_modules.write_codec_input(&destination)?;
         descriptors.write_codec_input(&destination)?;
-        Inventory::scan(&destination)?
+        Inventory::scan_with_hint(&destination, &typed_source)?
     } else {
         typed_source
     };
@@ -599,14 +645,14 @@ fn edt_to_xml(
             codec::project_designer_script_default(&mut config);
             codec::project_designer_root_event_order(&mut config);
             let destination = owner.path().join("rendered");
-            let rendered = render_with_interfaces(
-                Format::Designer,
-                &config,
-                &destination,
-                version,
-                &iface_files,
-            )?;
             if base.is_some() {
+                write_with_interfaces(
+                    Format::Designer,
+                    &config,
+                    &destination,
+                    version,
+                    &iface_files,
+                )?;
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
                 descriptors.write_designer(
@@ -616,14 +662,17 @@ fn edt_to_xml(
                     translation_proof,
                 )?;
                 if version == FormatVersion::new(2, 20) {
-                    crate::dcs_defaults::write(
-                        &destination,
-                        rendered.entries.iter().map(|entry| entry.path.as_str()),
-                    )?;
+                    crate::dcs_defaults::write_in_dir(&destination)?;
                 }
                 Inventory::scan(&destination)?
             } else {
-                rendered
+                render_with_interfaces(
+                    Format::Designer,
+                    &config,
+                    &destination,
+                    version,
+                    &iface_files,
+                )?
             }
         }
     };
