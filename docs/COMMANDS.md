@@ -143,7 +143,9 @@ ibcmd infobase create --db-path=/srv/ib/new --platform=8.3.27 --locale=ru_RU
 содержит отдельные `create` и `apply`, также при отказе второго шага.
 Для EDT к `--import` добавьте
 `--source-format=edt --source-profile=edt-2025.2.3-xml-2.20` либо профиль
-`edt-2025.2.3-xml-2.21`. Такой же явный выбор EDT доступен у
+`edt-2025.2.3-xml-2.21`. Для проекта EDT 2026.2.2 с Runtime-Version 8.3.27
+добавлен экспериментальный профиль `edt-2026.2.2-xml-2.20`; его приёмка
+ограничена clean-room/PoC evidence. Такой же явный выбор EDT доступен у
 `infobase config import`; преобразование и проверка исходников происходят
 до открытия целевой базы.
 Обычный EDT-импорт принимает только основную конфигурацию: корректный EDT-проект
@@ -1503,11 +1505,23 @@ native XML-дерева соберите исходники после #422 и �
 
 Для EDT 2025.2.3 укажите профиль `edt-2025.2.3-xml-2.21` (Runtime-Version
 8.5.1) либо `edt-2025.2.3-xml-2.20` (8.3.27), а для XML — соответствующий
-`xml-2.21` либо `xml-2.20`. Установленный EDT для конвертации не требуется.
+`xml-2.21` либо `xml-2.20`. Для EDT 2026.2.2 с Runtime-Version 8.3.27 добавлен
+профиль `edt-2026.2.2-xml-2.20` (tool-version 2026.2.2, XML 2.20) со статусом
+`experimental`: поддержка ограничена clean-room/PoC evidence, полная поддержка
+2026.2.2 не заявлена. Установленный EDT для конвертации не требуется.
+
+Чтобы `.cf` загрузила штатная платформа 8.3.27.2214, конвертация XML → CF
+должна писать контейнер Format15: передайте `--target-revision format15`.
+Контейнер Format16, который `convert` пишет по умолчанию для профиля 8.3.27,
+эта сборка не загружает; отказ записан в
+[evidence](evidence/cf-config-save.md). Тот же Format15 даёт
+`cf bootstrap --base-free --platform 8.3.27.2214`.
 
 ```powershell
 ibcmd-rs convert native-xml edt-project --source-format xml --target-format edt --source-profile xml-2.21 --target-profile edt-2025.2.3-xml-2.21
 ibcmd-rs convert edt-project returned-xml --source-format edt --target-format xml --source-profile edt-2025.2.3-xml-2.21 --target-profile xml-2.21
+ibcmd-rs convert edt-2026-project native-xml --source-format edt --target-format xml --source-profile edt-2026.2.2-xml-2.20 --target-profile xml-2.20
+ibcmd-rs convert native-xml configuration.cf --source-format xml --target-format cf --source-profile xml-2.20 --target-profile platform-8.3.27.2214 --target-revision format15
 ```
 
 ### Перевод исходников и сборка
@@ -1575,7 +1589,7 @@ dictionary-projects = ["model-names"]
 | Поля профиля | Назначение |
 |---|---|
 | `id`, `mode` | Имя профиля и режим. По умолчанию используется `interface`. |
-| `source-root`, `source-format`, `source-profile` | Дерево, формат и профиль исходников. Для XML доступны `xml-2.20` и `xml-2.21`. Для EDT доступны `edt-2025.2.3-xml-2.20` и `edt-2025.2.3-xml-2.21`. |
+| `source-root`, `source-format`, `source-profile` | Дерево, формат и профиль исходников. Для XML доступны `xml-2.20` и `xml-2.21`. Для EDT доступны `edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21` и экспериментальный `edt-2026.2.2-xml-2.20` (EDT 2026.2.2, Runtime-Version 8.3.27; приёмка ограничена clean-room/PoC evidence). |
 | `source-language`, `target-languages`, `interface-parts` | Исходный и целевые языки, выбранные части локализации для каждого целевого языка. |
 | `dictionary-projects`, `owner`, `folded-keys` | Словари в порядке приоритета, имя владельца для поиска в словарях, сравнение ключей без учёта регистра. |
 | `base-root`, `base-owner` | Исходники базовой конфигурации и при необходимости её имя для поиска в словарях. |
