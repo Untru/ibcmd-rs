@@ -298,6 +298,13 @@ pub fn read_conditional_appearance_dcssca_with_framing(
     {
         out.push(read_dcs_item(it)?);
     }
+    // An empty current-EDT carrier keeps the pretty-printing text between the
+    // root tags (`<ConditionalAppearance …>\r\n</ConditionalAppearance>`); the
+    // tokenizer keeps it because the container has no children. It is formatting,
+    // not authored content.
+    if root.children.is_empty() && root.text.trim().is_empty() {
+        root.claim_text();
+    }
     let leftover = root.unclaimed_count();
     if leftover != 0 {
         return Err(FormError::Frame(format!(

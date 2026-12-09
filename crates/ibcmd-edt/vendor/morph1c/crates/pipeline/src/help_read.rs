@@ -594,7 +594,11 @@ fn read_page(
         reason: format!("help page {} is not UTF-8: {e}", path.display()),
     })?;
     let canonical = text.strip_prefix(BOM).unwrap_or(text).replace("\r\n", "\n");
-    if reencode_help_for_format(&canonical, format) != bytes {
+    // Current-EDT writers also emit help pages with bare LF (witnessed ZUP
+    // `Help/ru.html`); older ones used bare CRLF. Both are the same canonical
+    // text, and the Designer output is regenerated with BOM+LF regardless.
+    let bare_lf_edt = format == Format::Edt && canonical.as_bytes() == bytes;
+    if !bare_lf_edt && reencode_help_for_format(&canonical, format) != bytes {
         return Err(ConvertError::Read {
             kind: kind.to_string(),
             object: obj_name.to_string(),

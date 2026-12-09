@@ -243,12 +243,18 @@ pub(crate) fn read_dcs_settings_group(
     };
     g.claim();
     let mut items = Vec::new();
-    for it in g
-        .children
-        .iter()
-        .filter(|c| c.local == "item" && c.prefix == "dcsset")
-    {
-        items.push(read_dcs_item(it)?);
+    for it in g.children.iter().filter(|c| {
+        (c.local == "item" || c.local == "items") && c.prefix == "dcsset"
+    }) {
+        if it.local == "items" {
+            let override_type = it.attr("xsi:type").and_then(|attr| {
+                (!attr.value.contains(':'))
+                    .then(|| format!("dcsset:{}", attr.value))
+            });
+            items.push(read_dcs_item_as(it, override_type.as_deref())?);
+        } else {
+            items.push(read_dcs_item(it)?);
+        }
     }
     let view_mode = dcsset_leaf_text_opt(g, "viewMode");
     let user_setting_id = dcsset_leaf_text_opt(g, "userSettingID");
@@ -257,7 +263,13 @@ pub(crate) fn read_dcs_settings_group(
     let user_setting_presentation = read_dcs_presentation_opt(g, "userSettingPresentation")?;
     expect_only_dcsset_children(
         g,
-        &["item", "viewMode", "userSettingID", "userSettingPresentation"],
+        &[
+            "item",
+            "items",
+            "viewMode",
+            "userSettingID",
+            "userSettingPresentation",
+        ],
     )?;
     Ok(Some(DcsSettingsGroup {
         items,
@@ -270,12 +282,25 @@ pub(crate) fn read_dcs_settings_group(
 /// Прочитать `<dcsset:item>` (диспетч по `xsi:type`; БЕЗ xsi:type — элемент УСЛОВНОГО
 /// ОФОРМЛЕНИЯ). Иной тип — §1.0-ошибка.
 pub(crate) fn read_dcs_item(it: &Element) -> Result<DcsItem, FormError> {
+    read_dcs_item_as(it, None)
+}
+
+/// [`read_dcs_item`] with an explicit item type. Current-EDT list settings spell a
+/// group entry as `<items xsi:type="OrderItemField">` (plural tag, unprefixed type in
+/// the default settings namespace; witnessed ZUP `ListSettings.dcss`); the canonical
+/// item spelling stays `<item xsi:type="dcsset:…">`.
+pub(crate) fn read_dcs_item_as(
+    it: &Element,
+    type_override: Option<&str>,
+) -> Result<DcsItem, FormError> {
     it.claim();
     let Some(xt) = it.attr("xsi:type") else {
         // Элемент условного оформления: selection + filter + appearance.
         return read_dcs_conditional_appearance_item(it);
     };
-    match xt.value.as_str() {
+    xt.claimed.set(true);
+    let type_value = type_override.unwrap_or(xt.value.as_str());
+    match type_value {
         "dcsset:FilterItemComparison" => {
             xt.claimed.set(true);
             let used = dcsset_bool_opt(it, "use")?;
@@ -350,12 +375,23 @@ pub(crate) fn read_dcs_item(it: &Element) -> Result<DcsItem, FormError> {
             let presentation = read_dcs_presentation_opt(it, "presentation")?;
             let view_mode = dcsset_leaf_text_opt(it, "viewMode");
             let user_setting_id = dcsset_leaf_text_opt(it, "userSettingID");
+            let user_setting_presentation =
+                read_dcs_presentation_opt(it, "userSettingPresentation")?;
             expect_only_dcsset_children(
                 it,
-                &["use", "groupType", "item", "presentation", "viewMode", "userSettingID"],
+                &[
+                    "use",
+                    "groupType",
+                    "item",
+                    "presentation",
+                    "viewMode",
+                    "userSettingID",
+                    "userSettingPresentation",
+                ],
             )?;
             Ok(DcsItem::FilterGroup {
                 user_setting_id,
+                user_setting_presentation,
                 used,
                 group_type,
                 items,

@@ -60,8 +60,10 @@ fn witnessed_direct_panels_and_five_definitions_are_modelled_without_synthetic_g
         .unwrap()
         .0;
     let cai = interface(&config);
-    assert!(matches!(&cai.top, Some(CaiRegion::Panel(panel)) if panel.name == "OpenedPanel"));
-    assert!(matches!(&cai.left, Some(CaiRegion::Panel(panel)) if panel.name == "SectionPanel"));
+    assert!(matches!(cai.top.as_slice(), [CaiRegion::Panel(panel)] if panel.name == "OpenedPanel"));
+    assert!(
+        matches!(cai.left.as_slice(), [CaiRegion::Panel(panel)] if panel.name == "SectionPanel")
+    );
     assert_eq!(cai.available_panels.len(), 5);
     assert!(!cai.available_panels.iter().any(|name| name == "ToolsPanel"));
     // Canonical IR serialization must retain direct shape and the declared subset.
@@ -71,8 +73,8 @@ fn witnessed_direct_panels_and_five_definitions_are_modelled_without_synthetic_g
         serde_json::to_value(&restored).unwrap(),
         serde_json::to_value(cai).unwrap()
     );
-    assert!(matches!(&restored.top, Some(CaiRegion::Panel(_))));
-    if let Some(CaiRegion::Panel(panel)) = &mut restored.left {
+    assert!(matches!(restored.top.as_slice(), [CaiRegion::Panel(_)]));
+    if let [CaiRegion::Panel(panel)] = restored.left.as_mut_slice() {
         panel.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned();
     }
     assert_eq!(restored.available_panels, cai.available_panels);
@@ -152,8 +154,11 @@ fn legacy_group_and_full_six_panel_table_remain_exact() {
     let config = read_config(Format::Designer, &source, &ConvertOptions::default())
         .unwrap()
         .0;
-    assert!(interface(&config).top.is_none());
-    assert!(matches!(interface(&config).left, Some(CaiRegion::Group(_))));
+    assert!(interface(&config).top.is_empty());
+    assert!(matches!(
+        interface(&config).left.as_slice(),
+        [CaiRegion::Group(_)]
+    ));
     assert_eq!(interface(&config).available_panels.len(), 6);
     let edt = root.join("edt");
     write_config(Format::Edt, &config, &edt).unwrap();

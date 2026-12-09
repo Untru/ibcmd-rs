@@ -97,6 +97,7 @@ pub(super) fn field_extension_events(kind: &str, modern: bool) -> &'static [&'st
         ("PlannerField", _) => &[
             "BeforeCreate",
             "BeforeDelete",
+            "BeforeStartEdit",
             "BeforeStartQuickEdit",
             "CommandGenerateProcessing",
             "Drag",

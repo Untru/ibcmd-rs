@@ -324,8 +324,27 @@ fn read_hpwa(
             (hp, back)
         }
         Format::Edt => {
-            let hp = parse_hpwa_edt(&bytes).map_err(|r| read_err(obj, &path, r))?;
-            let back = serialize_hpwa_edt(&hp);
+            // Current-EDT writers frame sidecars with LF while older ones used CRLF.
+            // The witnessed byte shape is preserved per source: parse a normalized
+            // CRLF copy, then re-apply the source framing to the self-check bytes.
+            let text = std::str::from_utf8(&bytes).map_err(|e| {
+                read_err(obj, &path, format!("not UTF-8: {e}"))
+            })?;
+            let lf = !text.contains("\r\n");
+            let normalized = if lf {
+                text.replace('\n', "\r\n")
+            } else {
+                text.to_string()
+            };
+            let hp = parse_hpwa_edt(normalized.as_bytes()).map_err(|r| read_err(obj, &path, r))?;
+            let back = if lf {
+                String::from_utf8(serialize_hpwa_edt(&hp))
+                    .expect("hpwa EDT serialization is UTF-8")
+                    .replace("\r\n", "\n")
+                    .into_bytes()
+            } else {
+                serialize_hpwa_edt(&hp)
+            };
             (hp, back)
         }
         Format::Cf => unreachable!("cf returned in the caller"),
@@ -667,6 +686,24 @@ fn designer_panel(cur: &mut Cursor<'_>, indent: &str) -> Result<CaiPanel, String
     })
 }
 
+/// Одна Designer-область (`<top>`/`<left>`): панель либо группа, чьи дети —
+/// вложенные группы с id или анонимные группы с одной панелью.
+fn designer_cai_region(cur: &mut Cursor<'_>) -> Result<CaiRegion, String> {
+    if cur.try_expect("\t\t<panel id=\"") {
+        Ok(CaiRegion::Panel(designer_panel(cur, "\t\t")?))
+    } else {
+        cur.expect("\t\t<group id=\"")?;
+        let id = name_text(cur.until("\">\r\n")?)?;
+        let mut panels = Vec::new();
+        while cur.try_expect("\t\t\t<group>\r\n\t\t\t\t<panel id=\"") {
+            panels.push(designer_panel(cur, "\t\t\t\t")?);
+            cur.expect("\t\t\t</group>\r\n")?;
+        }
+        cur.expect("\t\t</group>\r\n")?;
+        Ok(CaiRegion::Group(CaiGroup { id, panels }))
+    }
+}
+
 fn parse_cai_designer(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     let body = bytes
         .strip_prefix(BOM)
@@ -674,27 +711,15 @@ fn parse_cai_designer(bytes: &[u8]) -> Result<ClientApplicationInterface, String
     let text = std::str::from_utf8(body).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut cur = Cursor::new(text);
     cur.expect(CAI_DESIGNER_HEAD)?;
-    let mut regions = Vec::new();
-    for region in ["top", "left"] {
-        if !cur.try_expect(&format!("\t<{region}>\r\n")) {
-            regions.push(None);
-            continue;
-        }
-        let value = if cur.try_expect("\t\t<panel id=\"") {
-            CaiRegion::Panel(designer_panel(&mut cur, "\t\t")?)
-        } else {
-            cur.expect("\t\t<group id=\"")?;
-            let id = name_text(cur.until("\">\r\n")?)?;
-            let mut panels = Vec::new();
-            while cur.try_expect("\t\t\t<group>\r\n\t\t\t\t<panel id=\"") {
-                panels.push(designer_panel(&mut cur, "\t\t\t\t")?);
-                cur.expect("\t\t\t</group>\r\n")?;
-            }
-            cur.expect("\t\t</group>\r\n")?;
-            CaiRegion::Group(CaiGroup { id, panels })
-        };
-        cur.expect(&format!("\t</{region}>\r\n"))?;
-        regions.push(Some(value));
+    let mut top = Vec::new();
+    while cur.try_expect("\t<top>\r\n") {
+        top.push(designer_cai_region(&mut cur)?);
+        cur.expect("\t</top>\r\n")?;
+    }
+    let mut left = Vec::new();
+    while cur.try_expect("\t<left>\r\n") {
+        left.push(designer_cai_region(&mut cur)?);
+        cur.expect("\t</left>\r\n")?;
     }
     let mut available_panels = Vec::new();
     while cur.try_expect("\t<panelDef id=\"") {
@@ -703,8 +728,6 @@ fn parse_cai_designer(bytes: &[u8]) -> Result<ClientApplicationInterface, String
     }
     cur.expect("</ClientApplicationInterface>")?;
     cur.expect_eof()?;
-    let left = regions.pop().expect("two regions parsed");
-    let top = regions.pop().expect("two regions parsed");
     let cai = ClientApplicationInterface {
         top,
         left,
@@ -732,22 +755,23 @@ fn write_designer_panel(out: &mut String, panel: &CaiPanel, indent: &str) {
 
 fn serialize_cai_designer(cai: &ClientApplicationInterface) -> Vec<u8> {
     let mut out = String::from(CAI_DESIGNER_HEAD);
-    for (region, value) in [("top", &cai.top), ("left", &cai.left)] {
-        let Some(value) = value else { continue };
-        out.push_str(&format!("\t<{region}>\r\n"));
-        match value {
-            CaiRegion::Panel(panel) => write_designer_panel(&mut out, panel, "\t\t"),
-            CaiRegion::Group(group) => {
-                out.push_str(&format!("\t\t<group id=\"{}\">\r\n", group.id));
-                for panel in &group.panels {
-                    out.push_str("\t\t\t<group>\r\n");
-                    write_designer_panel(&mut out, panel, "\t\t\t\t");
-                    out.push_str("\t\t\t</group>\r\n");
+    for (region, regions) in [("top", &cai.top), ("left", &cai.left)] {
+        for value in regions {
+            out.push_str(&format!("\t<{region}>\r\n"));
+            match value {
+                CaiRegion::Panel(panel) => write_designer_panel(&mut out, panel, "\t\t"),
+                CaiRegion::Group(group) => {
+                    out.push_str(&format!("\t\t<group id=\"{}\">\r\n", group.id));
+                    for panel in &group.panels {
+                        out.push_str("\t\t\t<group>\r\n");
+                        write_designer_panel(&mut out, panel, "\t\t\t\t");
+                        out.push_str("\t\t\t</group>\r\n");
+                    }
+                    out.push_str("\t\t</group>\r\n");
                 }
-                out.push_str("\t\t</group>\r\n");
             }
+            out.push_str(&format!("\t</{region}>\r\n"));
         }
-        out.push_str(&format!("\t</{region}>\r\n"));
     }
     for name in &cai.available_panels {
         let uuid = panel_uuid_for_name(name).unwrap_or(name);
@@ -783,6 +807,27 @@ fn edt_panel(cur: &mut Cursor<'_>, eol: &str) -> Result<CaiPanel, String> {
     })
 }
 
+/// Одна EDT-область (`<top>`/`<left>`): панель напрямую либо группа панелей.
+fn edt_cai_region(
+    cur: &mut Cursor<'_>,
+    region: &str,
+    eol: &str,
+) -> Result<Option<CaiRegion>, String> {
+    if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiPanel\" id=\"")) {
+        Ok(Some(CaiRegion::Panel(edt_panel(cur, eol)?)))
+    } else if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiGroup\" id=\"")) {
+        let id = name_text(cur.until(&format!("\">{eol}"))?)?;
+        let mut panels = Vec::new();
+        while cur.try_expect("    <panels id=\"") {
+            panels.push(edt_panel(cur, eol)?);
+        }
+        cur.expect(&format!("  </{region}>{eol}"))?;
+        Ok(Some(CaiRegion::Group(CaiGroup { id, panels })))
+    } else {
+        Ok(None)
+    }
+}
+
 fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     if bytes.starts_with(BOM) {
         return Err("EDT sidecar carries a BOM (witnessed: it does NOT) — §1.0".into());
@@ -793,22 +838,15 @@ fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     let eol = if edt_lf { "\n" } else { "\r\n" };
     let mut cur = Cursor::new(text);
     cur.expect(&CAI_EDT_HEAD.replace("\r\n", eol))?;
-    let mut regions = Vec::new();
-    for region in ["top", "left"] {
-        let value = if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiPanel\" id=\"")) {
-            Some(CaiRegion::Panel(edt_panel(&mut cur, eol)?))
-        } else if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiGroup\" id=\"")) {
-            let id = name_text(cur.until(&format!("\">{eol}"))?)?;
-            let mut panels = Vec::new();
-            while cur.try_expect("    <panels id=\"") {
-                panels.push(edt_panel(&mut cur, eol)?);
-            }
-            cur.expect(&format!("  </{region}>{eol}"))?;
-            Some(CaiRegion::Group(CaiGroup { id, panels }))
-        } else {
-            None
-        };
-        regions.push(value);
+    // Каждый `<top>`/`<left>` — отдельная область; текущие писатели повторяют
+    // область (witnessed ZUP: два `<top>`).
+    let mut top = Vec::new();
+    while let Some(region) = edt_cai_region(&mut cur, "top", eol)? {
+        top.push(region);
+    }
+    let mut left = Vec::new();
+    while let Some(region) = edt_cai_region(&mut cur, "left", eol)? {
+        left.push(region);
     }
     let mut unset = Vec::new();
     while cur.try_expect("  <unset id=\"") {
@@ -821,8 +859,6 @@ fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     }
     cur.expect(&format!("</cai:ClientApplicationInterface>{eol}"))?;
     cur.expect_eof()?;
-    let left = regions.pop().expect("two regions parsed");
-    let top = regions.pop().expect("two regions parsed");
     let placed: Vec<&str> = top
         .iter()
         .chain(&left)
@@ -865,23 +901,24 @@ fn write_edt_panel(out: &mut String, panel: &CaiPanel, eol: &str) {
 fn serialize_cai_edt(cai: &ClientApplicationInterface) -> Vec<u8> {
     let eol = if cai.edt_lf { "\n" } else { "\r\n" };
     let mut out = CAI_EDT_HEAD.replace("\r\n", eol);
-    for (region, value) in [("top", &cai.top), ("left", &cai.left)] {
-        let Some(value) = value else { continue };
-        match value {
+    for (region, regions) in [("top", &cai.top), ("left", &cai.left)] {
+        for value in regions {
+            match value {
             CaiRegion::Panel(panel) => {
                 out.push_str(&format!("  <{region} xsi:type=\"cai:CaiPanel\""));
                 write_edt_panel(&mut out, panel, eol);
             }
-            CaiRegion::Group(group) => {
-                out.push_str(&format!(
-                    "  <{region} xsi:type=\"cai:CaiGroup\" id=\"{}\">{eol}",
-                    group.id
-                ));
-                for panel in &group.panels {
-                    out.push_str("    <panels");
-                    write_edt_panel(&mut out, panel, eol);
+                CaiRegion::Group(group) => {
+                    out.push_str(&format!(
+                        "  <{region} xsi:type=\"cai:CaiGroup\" id=\"{}\">{eol}",
+                        group.id
+                    ));
+                    for panel in &group.panels {
+                        out.push_str("    <panels");
+                        write_edt_panel(&mut out, panel, eol);
+                    }
+                    out.push_str(&format!("  </{region}>{eol}"));
                 }
-                out.push_str(&format!("  </{region}>{eol}"));
             }
         }
     }

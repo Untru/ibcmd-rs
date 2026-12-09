@@ -144,6 +144,7 @@ fn filter_group_user_identity_survives_native_sidecar_and_section() {
         presentation: None,
         view_mode: None,
         user_setting_id: Some("d44f3ae9-0052-4911-8d59-1c14f5d60cf8".into()),
+        user_setting_presentation: None,
     };
     let settings = DcsListSettings {
         filter: Some(DcsSettingsGroup {

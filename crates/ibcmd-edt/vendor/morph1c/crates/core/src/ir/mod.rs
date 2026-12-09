@@ -680,10 +680,12 @@ pub struct HomePageItem {
 /// выводимы из канона (§1.6). cf-тело `<host>.b` — `formats_cf::cai_body`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientApplicationInterface {
-    /// Верхняя группа панелей (`<top>`; cf-секция 1).
-    pub top: Option<CaiRegion>,
-    /// Левая группа панелей (`<left>`; cf-секция 3).
-    pub left: Option<CaiRegion>,
+    /// Верхние области панелей в авторском порядке (`<top>`; cf-секция 1).
+    /// Область может повторяться: текущие EDT/Designer писатели выгружают
+    /// несколько `<top>` (witnessed ZUP: две области, DMIL 3.0.2.7).
+    pub top: Vec<CaiRegion>,
+    /// Левая области панелей в авторском порядке (`<left>`; cf-секция 3).
+    pub left: Vec<CaiRegion>,
     /// Declared standard panel types, in platform order. Some native layouts omit ToolsPanel.
     #[serde(
         default = "standard_client_panel_names",
@@ -698,8 +700,8 @@ pub struct ClientApplicationInterface {
 impl Default for ClientApplicationInterface {
     fn default() -> Self {
         Self {
-            top: None,
-            left: None,
+            top: Vec::new(),
+            left: Vec::new(),
             available_panels: standard_client_panel_names(),
             edt_lf: false,
         }

@@ -94,7 +94,8 @@
     "Source-bound pure-LF empty Russian form-module region scaffolds use native CRLF framing only after complete current syntax revalidation; generic BSL text, current raw semantic identity, same-format bytes, provenance and unknown/executable text remain unchanged",
     "Witnessed current EDT DCS element-only structural LF becomes canonical CRLF with a source-only owner facet restoring same-EDT output; mixed content, CDATA, xml:space scopes and leaf values remain exact and mixed eligible source separators fail closed",
     "Milestone 0.8 1c-fixtures and authentic EDT 2025.2.3+30 parity: orphan Catalog.Characteristics optional types/values, InformationRegister.Resource.BinaryDataStorageLocationUse (8.3.26+), BinaryData primitive and BinaryDataQualifiers/binaryQualifiers, Configuration.usedMobileApplicationFunctionalities/permissionMessage, ClientApplicationInterface panel height, Interfaces Configuration roster and sidecar pairing, PlannerField/ChartField/HTMLDocumentField/GraphicalSchemaField/Table form controls, empty Role/XDTOPackage optional sidecars, and BusinessProcess flowchart item pictures",
-    "Configuration Content uses ValueKind::List and RefList codecs (DesignerItem and EDT content), with authentic EDT implicit defaults Automatic for dataLockControlMode and AutoFree for objectAutonumerationMode"
+    "Configuration Content uses ValueKind::List and RefList codecs (DesignerItem and EDT content), with authentic EDT implicit defaults Automatic for dataLockControlMode and AutoFree for objectAutonumerationMode",
+    "Witnessed current-EDT 2026.2 sparse writer tolerance and form sidecar framing: read_default closes omitted default Undefined minValue/maxValue/fillValue and default levelCount for older writers without changing the write shape; current-EDT standard-attribute format/editFormat, plural <items>, unprefixed xsi:type, repeated <top>, LF hpwa/help framing and reordered standardTabularSections are read with closed typed rules (witnessed ZUP + installed EDT 2026.2.2 export)"
   ],
   "files": [
     {
@@ -123,7 +124,7 @@
     },
     {
       "path": "crates/core/src/engine.rs",
-      "sha256": "b2219af5dc7de657253a1a41400834b8e3618965d8a13f158bff126b2693e726"
+      "sha256": "0b928602289f6edf819603cf30e2a1be6d964efd7bda861c297aadfd9b8f764f"
     },
     {
       "path": "crates/core/src/ir/additional_indexes.rs",
@@ -143,7 +144,7 @@
     },
     {
       "path": "crates/core/src/ir/form/dcs.rs",
-      "sha256": "c3d6af468525fedeb9fcd6f80ea53d68003d9de8e81f8bbb81ac086af1f7f466"
+      "sha256": "abd7ecf5469cc137acee977c1da8854f1ba82b9ee14c96fd4f6c2951a918ce9b"
     },
     {
       "path": "crates/core/src/ir/form/decorations.rs",
@@ -167,7 +168,7 @@
     },
     {
       "path": "crates/core/src/ir/mod.rs",
-      "sha256": "46c77d2937ac84f5db41c5b074a72e353ffc01c25158e636926ea2a947bbc766"
+      "sha256": "9c77fdec49308e8be0ba1c3ec7ecf5638a49586606a1012f4fcb607b63a94d3c"
     },
     {
       "path": "crates/core/src/ir/semantic_view.rs",
@@ -179,7 +180,7 @@
     },
     {
       "path": "crates/core/src/ir/value.rs",
-      "sha256": "a02fe83f0f8479d1d2beae5c8820d9c8eef83f5d1ac3360d63f9582cc091094a"
+      "sha256": "9b67f691ca8c722f870708a714258f7121ba35b530051171b977ba73c4e2a789"
     },
     {
       "path": "crates/core/src/lib.rs",
@@ -203,7 +204,7 @@
     },
     {
       "path": "crates/core/src/spec/common/mod.rs",
-      "sha256": "7cdb557289be55ff78665c1fa182d868be9811f17986a10ebaaab2daffa25c2f"
+      "sha256": "d2bfa65be09742e72074b91480bace4c08b9452980c1ed616b2afadc302a128c"
     },
     {
       "path": "crates/core/src/spec/forms/command.rs",
@@ -255,7 +256,7 @@
     },
     {
       "path": "crates/core/src/spec/ir_child.rs",
-      "sha256": "50ba3d2c43071c088014bddb423a943cdddad9a2c68d6e4832780f2e9843ac12"
+      "sha256": "1c7bf950709482edb1ce773e9190f0424643dad697db8c205f59ac1177a90c20"
     },
     {
       "path": "crates/core/src/spec/metadata/_generated/README.md",
@@ -975,7 +976,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/catalog.rs",
-      "sha256": "8d2a77044de456189b76c4e8c4d19c5e10e6f3521fe774f431b0eae2c02d1294"
+      "sha256": "9e1abb1ad060d37b2a7c98b1f77f486625f66d027a7b7ab91d01d7c5cc772d88"
     },
     {
       "path": "crates/core/src/spec/metadata/catalog_attribute.rs",
@@ -1103,7 +1104,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/common_attribute.rs",
-      "sha256": "b865b45c42cde1b31da86b3a2bf59adc5e91a7cd0ac8607e2504ea170a805d81"
+      "sha256": "e2b09ef73cff8ae4e1e93f9e807e08edb8419ebe0698cffb13955967b20000ae"
     },
     {
       "path": "crates/core/src/spec/metadata/common_command.rs",
@@ -1135,7 +1136,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/constant.rs",
-      "sha256": "5d03b083e209f19ae18df5527ecb77f99e72aeb97d4e36606f27e53d8a044444"
+      "sha256": "a881eee14307b0a5370dd908006c17c8aaee296c347091f46c4f3cb264c2a951"
     },
     {
       "path": "crates/core/src/spec/metadata/data_processor.rs",
@@ -1283,7 +1284,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/external_data_source_table_field.rs",
-      "sha256": "3b7e26ddc2c6cfc36466657d7d913c012c7abe11cc5cf8cf0102027773ae7ee9"
+      "sha256": "203ddb8a70e9f0378317154fafb464e4e7943389114099c8790537eea987760c"
     },
     {
       "path": "crates/core/src/spec/metadata/filter_criterion.rs",
@@ -1691,7 +1692,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/dcss/form_settings.rs",
-      "sha256": "4c4a493e51dd3e123e3d34bbfb150029dd9cf65f767778adea2d663e332e06c6"
+      "sha256": "6682fd0b00bf6c74d69598d50001c3efe62a80aff4cb5f477053b34abf6cb006"
     },
     {
       "path": "crates/formats-xml/src/form/dcss/list_settings.rs",
@@ -1719,7 +1720,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/event_catalog.rs",
-      "sha256": "bdd67f5b2433936759fc3ea8b6cebcfa872e75fe7e70cc89a4ab833be7e3873c"
+      "sha256": "401491ce7f7f6ed715987a9860b8277e6b6db76a976a71f3607ee2efdf65a909"
     },
     {
       "path": "crates/formats-xml/src/form/event_owners.rs",
@@ -1799,7 +1800,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/read/dcs_settings.rs",
-      "sha256": "04dbaf6dc84020ba0b70cc47828532b3f8e46584c74b5b0ae62dafc6b585df7c"
+      "sha256": "bacf450e8517379e0f1329b5f00cf6ac489cbd83a8f9be3da9b3bca6bec40a3b"
     },
     {
       "path": "crates/formats-xml/src/form/read/designer.rs",
@@ -1911,7 +1912,7 @@
     },
     {
       "path": "crates/formats-xml/src/form/write/designer_dcs.rs",
-      "sha256": "bf4b316fbbb4f5940f7493bc0bcc08ef36e825b17aa06e49898e137f915ac850"
+      "sha256": "e76a0140ca4eb0fd077e3b32e91e8a0631453fd06a76acae0ea2f69e5cd0f9f2"
     },
     {
       "path": "crates/formats-xml/src/form/write/edt.rs",
@@ -2055,7 +2056,7 @@
     },
     {
       "path": "crates/formats-xml/src/std_attrs_generic/edt.rs",
-      "sha256": "db80764aba985f65772d766a7bd692ca59fb38fbf07b8dcd6db766575f7998f4"
+      "sha256": "75eba94c41d0a1ed930830d4b52d1bd69e602976ddff8cb95b6b44159ccb88a3"
     },
     {
       "path": "crates/formats-xml/src/std_attrs_generic/mod.rs",
@@ -2067,7 +2068,7 @@
     },
     {
       "path": "crates/formats-xml/src/std_tabular_sections.rs",
-      "sha256": "400f8b32a3d82f4fb436243be9fbb69574a23220692568ba7cd0fbf4e89aae40"
+      "sha256": "5379128b76dfc98b340c9208eda7f0a872144ac3f9e39af734a7b8a489a5d0c8"
     },
     {
       "path": "crates/formats-xml/src/style_value_codec/decode_designer.rs",
@@ -2131,7 +2132,7 @@
     },
     {
       "path": "crates/formats-xml/src/type_codec/tables.rs",
-      "sha256": "2350fefdf548523646facf853254f752eb9da9f0fd4d1ac34f3035fda572f9e8"
+      "sha256": "84c07b14fcf6cadcd2f0eee51acc80def8568223762657fac8da2bbb126899c4"
     },
     {
       "path": "crates/formats-xml/src/type_codec/tests.rs",
@@ -2627,7 +2628,7 @@
     },
     {
       "path": "crates/pipeline/src/config_interface_read.rs",
-      "sha256": "6775a103b3ff8079436f95faaf36939136cc2d1ff6e983701ddb600bb0e640a0"
+      "sha256": "5cf42e09b01aa4e0dca258afc498fa86908cb3eee9a42eec1d33c35142bc3a24"
     },
     {
       "path": "crates/pipeline/src/convert.rs",
@@ -2683,7 +2684,7 @@
     },
     {
       "path": "crates/pipeline/src/help_read.rs",
-      "sha256": "aa44cf3344ec90ef107807c444101a66aa854f3684bce426f739a4d83eb0a4fb"
+      "sha256": "d8d22c5f0321f0d73967823b987c8cfeaf3f4080a6a452057294d7aed95552dd"
     },
     {
       "path": "crates/pipeline/src/language_read.rs",

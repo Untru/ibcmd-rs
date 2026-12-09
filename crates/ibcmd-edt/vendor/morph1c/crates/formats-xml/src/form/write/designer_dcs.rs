@@ -615,6 +615,7 @@ pub(crate) fn designer_dcs_item(it: &DcsItem) -> OutElement {
             presentation,
             view_mode,
             user_setting_id,
+            user_setting_presentation,
         } => {
             let mut el =
                 OutElement::branch("dcsset", "item").attr("xsi:type", "dcsset:FilterItemGroup");
@@ -636,6 +637,9 @@ pub(crate) fn designer_dcs_item(it: &DcsItem) -> OutElement {
                 el.push(OutElement::leaf("dcsset", "viewMode", v.clone()));
             }
             if let Some(id) = user_setting_id { el.push(OutElement::leaf("dcsset", "userSettingID", id.clone())); }
+            if let Some(p) = user_setting_presentation {
+                el.push(designer_dcs_presentation("userSettingPresentation", p));
+            }
             el
         }
         DcsItem::OrderAuto => {

@@ -96,3 +96,45 @@ The upstream vendor baseline and all other manifest records remain unchanged.
 - `Configuration` `F_CONTENT` uses `ValueKind::List` with `Codec::RefList` (`DesignerItem` in Designer XML and repeated `<content>` elements in EDT `Configuration.mdo`, placed after `reportsVariantsStorage` and before `defaultReportForm`).
 - `F_DATA_LOCK_CONTROL_MODE` and `F_OBJECT_AUTONUMERATION_MODE` use the authentic EDT implicit defaults (`Automatic` and `AutoFree`), omitting those tags in `Configuration.mdo` when equal to default and restoring them on `EDT -> XML`.
 - Positive and rejection coverage is enforced by `ibcmd-edt` unit/integration tests and `tests/legacy_compat81_parity.rs` (`configuration_content_lock_mode_and_autonumeration_round_trip_8327_and_851`).
+
+## Additional approved scope: current-EDT 2026.2 sparse writer (2026-12-09, PoC)
+
+The repository owner explicitly requested finishing a real ЗУП (ЗУП КОРП 3.1.38.92,
+runtime 8.3.27) EDT-project conversion; the pinned 2025.2.3+30 model refused the
+project's current-writer shapes. This scope is approved for the local PoC and is
+**not** an upstream merge approval: an upstream contribution needs the maintainer's
+explicit approval of this exact path/behavior/commit scope, as required above.
+The upstream vendor baseline and all other manifest records remain unchanged.
+
+Changed source paths are listed together with their approved SHA-256 in
+`LOCAL-FILES.json`. Behaviour (all closed, fail-closed rules):
+
+- `FieldSpec::read_default` (+ engine read fallback): a writer may omit a
+  default-valued field that the write shape still emits explicitly. Used for the
+  witnessed omission of `minValue`/`maxValue`/`fillValue` (Undefined) on
+  attribute/resource/constant/CommonAttribute/ExternalDataSourceTableField kinds
+  and for the default `levelCount` (Int 2, DesignerView default) — older writers
+  keep their byte-identical dense output.
+- Current-EDT standard-attribute leaves: witnessed `format`/`editFormat`
+  (localized) on Catalog standard attributes, sparse `ReqValue`/
+  `ConstValueUndef` leaves, and plural `<items>` with unprefixed `xsi:type` in
+  DCS list settings; `FilterItemGroup.userSettingPresentation` added to the typed
+  DCS model.
+- Current-EDT sidecar framing: LF `HomePageWorkArea.hpwa` and bare-LF help pages
+  keep their source framing for the self-check while Designer output is
+  regenerated canonically; repeated `<top>` regions in
+  `ClientApplicationInterface.cai` are modelled as an ordered list (witnessed
+  ZUP two-top form and installed-EDT 2026.2.2 Designer export).
+- `standardTabularSections` are matched to their declared section names (the
+  2026.2 writer emits the fixed set in a different physical order; witnessed ZUP
+  `Начисления`).
+- `Planner` type id maps to Designer `pl:Planner` with the witnessed inline
+  namespace; the `PlannerField` event catalog accepts the witnessed
+  `BeforeStartEdit` event.
+
+Remaining known gap: current-EDT control `extInfo` models for rare control kinds
+(CalendarField, ChartField, FlowchartField, FormattedDocumentField, HtmlField,
+PeriodField, PlannerField, PDFDocumentField, ProgressBarField, TextDocumentField,
+SpreadsheetDocumentField, TrackBarField, ImageField) and the planner settings
+sidecar (`PlannerSettings.pnrs`) are not yet modelled; those controls still fail
+closed. They are outside this approved scope and require a separate change.

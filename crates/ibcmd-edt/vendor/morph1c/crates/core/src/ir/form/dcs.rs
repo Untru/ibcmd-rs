@@ -535,6 +535,11 @@ pub enum DcsItem {
         /// Ordered group identity, present in UH native and EDT sidecar.
         #[serde(default)]
         user_setting_id: Option<String>,
+        /// Представление пользовательской настройки группы (`dcsset:userSettingPresentation`;
+        /// witnessed current-EDT ZUP ListSettings). `None` ⇒ отсутствует. Позиция: ПОСЛЕ
+        /// `userSettingID` (последний ребёнок).
+        #[serde(default)]
+        user_setting_presentation: Option<DcsPresentation>,
     },
     /// `dcsset:OrderItemAuto`: авто-упорядочивание — ПУСТОЙ самозакрытый
     /// `<dcsset:item xsi:type="dcsset:OrderItemAuto"/>` (witness ERP — 23/23 без детей).
