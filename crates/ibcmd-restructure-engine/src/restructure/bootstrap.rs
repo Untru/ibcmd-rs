@@ -960,6 +960,10 @@ fn plan_with_external_sources(
         generated_owners,
     )?;
     validate_schema_census(&physical.schema)?;
+    if external_source_scope == NestedExternalSources::CompactFirst && !external_graphs.is_empty() {
+        let help = physical::order_compact_external_help(&service[protocol::rows::HELP_PROPS])?;
+        service.insert(protocol::rows::HELP_PROPS, help);
+    }
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {
             CATALOG_KIND => crate::restructure::object::ObjectKind::Catalog,
