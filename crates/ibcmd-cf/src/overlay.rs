@@ -29,6 +29,7 @@ use crate::{
 };
 
 const VERSIONS_KEY: &str = "versions";
+const CONFIGINFO_KEY: &str = "configinfo";
 
 /// Caller-owned bridge to source-family codecs that remain outside `ibcmd-cf`.
 ///
@@ -57,6 +58,23 @@ pub trait OverlayCodec {
     fn requires_versions(&self) -> bool {
         true
     }
+
+    /// Whether a base without `versions` that carries a `configinfo` entry
+    /// should refresh its `configinfo` SHA-1 digests for all changed entries
+    /// in the same overlay pass.
+    fn updates_configinfo(&self) -> bool {
+        false
+    }
+
+    /// Updates the native CFE `configinfo` manifest entry using the final
+    /// packed payloads of every changed entry (`(logical_key, packed_bytes)`).
+    fn update_configinfo(
+        &mut self,
+        _base: &StorageEntry,
+        _changed_entries: &[(String, Vec<u8>)],
+    ) -> Result<Vec<u8>, String> {
+        Err("configinfo update is not supported by this overlay codec".to_owned())
+    }
 }
 
 /// One payload changed by an overlay plan.
@@ -76,6 +94,8 @@ pub enum OverlayChangeSource {
     Compiled,
     NeedsBase,
     Versions,
+    #[serde(rename = "configinfo")]
+    ConfigInfo,
 }
 
 /// Stable summary of an in-memory overlay.
@@ -87,6 +107,7 @@ pub struct OverlayReport {
     pub preserved_entries: usize,
     pub requested_entries: usize,
     pub versions_updated: bool,
+    pub configinfo_updated: bool,
     pub patch_sha256: String,
     pub output_image_sha256: String,
     pub changes: Vec<OverlayChangeReport>,
@@ -124,6 +145,9 @@ pub enum OverlayBlocker {
     MultipartVersions {
         parts: usize,
     },
+    MultipartConfigInfo {
+        parts: usize,
+    },
 }
 
 impl OverlayBlocker {
@@ -140,11 +164,12 @@ impl OverlayBlocker {
             Self::AmbiguousRequiredBase { .. } => "overlay_required_base_ambiguous",
             Self::MissingVersions => "overlay_versions_missing",
             Self::MultipartVersions { .. } => "overlay_versions_multipart",
+            Self::MultipartConfigInfo { .. } => "overlay_configinfo_multipart",
         }
     }
 
     /// Overlay target this blocker is attributable to, when it is attributable
-    /// to one target.  The two `versions` blockers describe the base image as a
+    /// to one target.  The service-entry blockers describe the base image as a
     /// whole and have none.
     #[must_use]
     pub fn logical_key(&self) -> Option<&str> {
@@ -154,7 +179,9 @@ impl OverlayBlocker {
             | Self::MultipartMismatch { logical_key, .. }
             | Self::MissingRequiredBase { logical_key, .. }
             | Self::AmbiguousRequiredBase { logical_key, .. } => Some(logical_key.as_str()),
-            Self::MissingVersions | Self::MultipartVersions { .. } => None,
+            Self::MissingVersions
+            | Self::MultipartVersions { .. }
+            | Self::MultipartConfigInfo { .. } => None,
         }
     }
 
@@ -233,6 +260,10 @@ impl Display for OverlayBlocker {
                 formatter,
                 "overlay requires one physical `versions` entry but the base contains {parts} parts"
             ),
+            Self::MultipartConfigInfo { parts } => write!(
+                formatter,
+                "overlay requires one physical `configinfo` entry but the base contains {parts} parts"
+            ),
         }
     }
 }
@@ -272,6 +303,9 @@ pub enum OverlayError {
         message: String,
     },
     VersionsCodec {
+        message: String,
+    },
+    ConfigInfoCodec {
         message: String,
     },
     UnsupportedCompression {
@@ -314,6 +348,12 @@ impl Display for OverlayError {
                     "failed to update overlay `versions` entry: {message}"
                 )
             }
+            Self::ConfigInfoCodec { message } => {
+                write!(
+                    formatter,
+                    "failed to update overlay `configinfo` entry: {message}"
+                )
+            }
             Self::UnsupportedCompression {
                 logical_key,
                 compression,
@@ -341,6 +381,7 @@ impl Error for OverlayError {
             Self::Storage(source) => Some(source),
             Self::NeedsBaseCodec { .. }
             | Self::VersionsCodec { .. }
+            | Self::ConfigInfoCodec { .. }
             | Self::UnsupportedCompression { .. } => None,
         }
     }
@@ -404,8 +445,13 @@ pub fn apply_overlay<C: OverlayCodec>(
     codec: &mut C,
     limits: ResourceLimits,
 ) -> Result<(StorageImage, OverlayReport), OverlayError> {
-    let plan =
-        preflight(base, patch, codec.requires_versions()).map_err(OverlayError::Preflight)?;
+    let plan = preflight(
+        base,
+        patch,
+        codec.requires_versions(),
+        codec.updates_configinfo(),
+    )
+    .map_err(OverlayError::Preflight)?;
     let mut entries = base.entries().to_vec();
     let mut changes = Vec::with_capacity(patch.len().saturating_add(1));
 
@@ -457,6 +503,30 @@ pub fn apply_overlay<C: OverlayCodec>(
         )?;
     }
 
+    if let Some(configinfo_index) = plan.configinfo_index {
+        let mut changed_payloads = Vec::with_capacity(plan.changed_keys.len());
+        for key in &plan.changed_keys {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.logical_key().as_str() == key.as_str())
+                .ok_or_else(|| OverlayError::ConfigInfoCodec {
+                    message: format!("changed entry `{key}` is missing from overlay image"),
+                })?;
+            changed_payloads.push((key.clone(), entry.packed_payload().to_vec()));
+        }
+        let packed = codec
+            .update_configinfo(&entries[configinfo_index], &changed_payloads)
+            .map_err(|message| OverlayError::ConfigInfoCodec { message })?;
+        replace_payload(
+            &mut entries,
+            configinfo_index,
+            packed,
+            OverlayChangeSource::ConfigInfo,
+            limits,
+            &mut changes,
+        )?;
+    }
+
     // The retained budget the caller derived from its input, not the 512 MiB
     // floor: a 187 MB configuration retains more (2.1.34.1.cf: 537 MB).
     let image = StorageImage::with_retained_byte_limit(entries, limits.max_retained_bytes_usize())?;
@@ -472,6 +542,7 @@ pub fn apply_overlay<C: OverlayCodec>(
         preserved_entries: image.len().saturating_sub(changed_physical),
         requested_entries: patch.len(),
         versions_updated: plan.versions_index.is_some(),
+        configinfo_updated: plan.configinfo_index.is_some(),
         patch_sha256: patch.sha256().to_string(),
         output_image_sha256: image.sha256().to_string(),
         changes,
@@ -510,12 +581,14 @@ struct OverlayPlan {
     entries: Vec<OverlayPlanEntry>,
     changed_keys: Vec<String>,
     versions_index: Option<usize>,
+    configinfo_index: Option<usize>,
 }
 
 fn preflight(
     base: &StorageImage,
     patch: &StoragePatch,
     requires_versions: bool,
+    updates_configinfo: bool,
 ) -> Result<OverlayPlan, OverlayPreflightError> {
     let mut exact = BTreeMap::<(&str, u32), usize>::new();
     let mut by_key = BTreeMap::<&str, Vec<usize>>::new();
@@ -533,11 +606,14 @@ fn preflight(
     let mut blockers = Vec::new();
     let mut entries = Vec::with_capacity(patch.len());
     let mut changed_keys = BTreeSet::<String>::new();
+    let mut explicit_configinfo = false;
     for (patch_index, entry) in patch.entries().iter().enumerate() {
         let target = entry.target();
         let key = target.key().as_str();
         let part = target.multipart().part_index();
-        if key != VERSIONS_KEY {
+        if key == CONFIGINFO_KEY {
+            explicit_configinfo = true;
+        } else if key != VERSIONS_KEY {
             changed_keys.insert(key.to_owned());
         }
         if let StoragePatchOutcome::Unsupported { reason } = entry.outcome() {
@@ -596,23 +672,36 @@ fn preflight(
         });
     }
 
-    let versions_index = if changed_keys.is_empty() {
-        None
+    let (versions_index, configinfo_index) = if changed_keys.is_empty() {
+        (None, None)
     } else {
         match by_key.get(VERSIONS_KEY) {
             None => {
                 if requires_versions {
                     blockers.push(OverlayBlocker::MissingVersions);
+                    (None, None)
+                } else if updates_configinfo && !explicit_configinfo {
+                    match by_key.get(CONFIGINFO_KEY) {
+                        None => (None, None),
+                        Some(candidates) if candidates.len() != 1 => {
+                            blockers.push(OverlayBlocker::MultipartConfigInfo {
+                                parts: candidates.len(),
+                            });
+                            (None, None)
+                        }
+                        Some(candidates) => (None, Some(candidates[0])),
+                    }
+                } else {
+                    (None, None)
                 }
-                None
             }
             Some(candidates) if candidates.len() != 1 => {
                 blockers.push(OverlayBlocker::MultipartVersions {
                     parts: candidates.len(),
                 });
-                None
+                (None, None)
             }
-            Some(candidates) => Some(candidates[0]),
+            Some(candidates) => (Some(candidates[0]), None),
         }
     };
 
@@ -621,6 +710,7 @@ fn preflight(
             entries,
             changed_keys: changed_keys.into_iter().collect(),
             versions_index,
+            configinfo_index,
         })
     } else {
         Err(OverlayPreflightError { blockers })
@@ -828,5 +918,92 @@ mod tests {
         assert!(matches!(error, OverlayError::Preflight(_)));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(base.entries()[0].packed_payload(), b"old");
+    }
+
+    struct ExtensionCodec {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl OverlayCodec for ExtensionCodec {
+        fn resolve_needs_base(
+            &mut self,
+            _target: &StoragePatchTarget,
+            _required: &StorageKey,
+            base: &StorageEntry,
+        ) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(base.packed_payload().to_vec())
+        }
+
+        fn update_versions(
+            &mut self,
+            _base: &StorageEntry,
+            _changed_keys: &[String],
+        ) -> Result<Vec<u8>, String> {
+            Err("versions should not be called for CFE".to_owned())
+        }
+
+        fn requires_versions(&self) -> bool {
+            false
+        }
+
+        fn updates_configinfo(&self) -> bool {
+            true
+        }
+
+        fn update_configinfo(
+            &mut self,
+            base: &StorageEntry,
+            changed_entries: &[(String, Vec<u8>)],
+        ) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = base.packed_payload().to_vec();
+            for (key, payload) in changed_entries {
+                bytes.extend_from_slice(format!("|{key}={}", payload.len()).as_bytes());
+            }
+            Ok(bytes)
+        }
+    }
+
+    #[test]
+    fn updates_configinfo_when_extension_has_no_versions() {
+        let base = StorageImage::new(vec![
+            storage_entry("untouched.0", b"opaque"),
+            storage_entry("module.0", b"old-module"),
+            storage_entry("configinfo", b"manifest"),
+        ])
+        .unwrap();
+        let patch = StoragePatch::new(vec![StoragePatchEntry::new(
+            target("module.0"),
+            StoragePatchOutcome::compiled(b"new-module-body".to_vec()).unwrap(),
+        )])
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut codec = ExtensionCodec {
+            calls: Arc::clone(&calls),
+        };
+
+        let (image, report) =
+            apply_overlay(&base, &patch, &mut codec, ResourceLimits::default()).unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(image.entries()[0], base.entries()[0]);
+        assert_eq!(image.entries()[1].packed_payload(), b"new-module-body");
+        assert_eq!(image.entries()[2].packed_payload(), b"manifest|module.0=15");
+        assert_eq!(report.preserved_entries, 1);
+        assert!(!report.versions_updated);
+        assert!(report.configinfo_updated);
+        assert_eq!(report.output_image_sha256, image.sha256().to_string());
+        assert_eq!(
+            report
+                .changes
+                .iter()
+                .map(|entry| (entry.logical_key.as_str(), entry.source))
+                .collect::<Vec<_>>(),
+            [
+                ("module.0", OverlayChangeSource::Compiled),
+                ("configinfo", OverlayChangeSource::ConfigInfo),
+            ]
+        );
     }
 }

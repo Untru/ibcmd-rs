@@ -1096,7 +1096,10 @@ fn refresh_configinfo(
 
 /// `text` (configinfo) with the digest after each `"<entry>",` replaced;
 /// an entry it does not list exactly once is refused.
-fn with_configinfo_digests(text: &str, digests: &BTreeMap<String, String>) -> Result<String> {
+pub(crate) fn with_configinfo_digests(
+    text: &str,
+    digests: &BTreeMap<String, String>,
+) -> Result<String> {
     let mut text = text.to_owned();
     for (entry, digest) in digests {
         let marker = format!("\"{entry}\",");
@@ -1112,6 +1115,30 @@ fn with_configinfo_digests(text: &str, digests: &BTreeMap<String, String>) -> Re
         text.replace_range(start + skip..start + skip + len, digest);
     }
     Ok(text)
+}
+
+/// Refreshes the base64 SHA-1 digests of `changed_entries` in a CFE `configinfo`
+/// entry, validating the resulting manifest and re-encoding it with the same
+/// compression as `base`.
+pub(crate) fn update_configinfo_entry(
+    base: &StorageEntry,
+    changed_entries: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    use sha1::{Digest, Sha1};
+
+    let text = std::str::from_utf8(base.unpacked_payload()).context("configinfo is not UTF-8")?;
+    let mut digests = BTreeMap::new();
+    for (key, packed) in changed_entries {
+        digests.insert(key.clone(), encode_base64(&Sha1::digest(packed)));
+    }
+    let updated = with_configinfo_digests(text, &digests)?;
+    crate::mssql_extension_stage::validate_container_configinfo_manifest(updated.as_bytes())
+        .context("updated configinfo manifest is invalid")?;
+    match base.compression().as_str() {
+        "stored" => Ok(updated.into_bytes()),
+        "raw-deflate" => crate::module_blob::deflate_raw(updated.as_bytes()),
+        other => anyhow::bail!("unsupported configinfo compression `{other}`"),
+    }
 }
 
 /// Output path → storage key, from an export report.
