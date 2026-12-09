@@ -1218,7 +1218,7 @@ fn resolve_connection_with_guard(
         None => (None, None),
     };
 
-    let trust_server_certificate = if dbms.eq_ignore_ascii_case("MSSQLServer") {
+    let trust_server_certificate = if ensure_mssql(&dbms).is_ok() {
         defaults.trust_server_certificate(DatabaseTarget::new(Some(&db_server), &db_name))?
     } else {
         false

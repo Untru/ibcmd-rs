@@ -98,6 +98,48 @@ mod tests {
             panic!("SQL session expected");
         };
         assert!(!sql.trust_server_certificate());
+
+        let scratch = std::env::temp_dir().join(format!(
+            "ibcmd-rs-mask-trust-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let cfg = scratch.join("ibcmd-rs.toml");
+        std::fs::write(
+            &cfg,
+            "[[database]]\nserver = \"sql01\"\nname = \"demo_prod\"\nplatform = \"8.3.27.2214\"\ntrust-server-certificate = false\n",
+        )
+        .unwrap();
+        let cfg_str = cfg.display().to_string();
+        let mask_env = |key: &str| match key {
+            crate::settings::ENV_DB_TRUST_CERT => Some("true".to_string()),
+            crate::settings::ENV_CONFIG => Some(cfg_str.clone()),
+            _ => None,
+        };
+        let mask_settings = Settings::from_sources(&crate::settings::SettingsSources {
+            env: &mask_env,
+            executable: None,
+            current_dir: None,
+            app_data: None,
+            native_config: None,
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        let mut mask_entry = entry(true);
+        mask_entry.trust_server_certificate = true;
+        mask_entry.trust_server_certificate_override = None;
+        let prod = Session::open(
+            &mask_entry,
+            Some("demo_prod"),
+            Login::default(),
+            &mask_settings,
+        )
+        .unwrap();
+        let ConfigSource::Database { sql, .. } = prod.configuration.source() else {
+            panic!("SQL session expected");
+        };
+        assert!(!sql.trust_server_certificate());
     }
 
     #[test]
@@ -593,10 +635,9 @@ impl Session {
             }
             None => {
                 let trust = entry.trust_server_certificate_override.unwrap_or_else(|| {
-                    entry.trust_server_certificate
-                        || settings
-                            .trust_server_certificate(DatabaseTarget::new(Some(&server), &database))
-                            .value
+                    settings
+                        .trust_server_certificate(DatabaseTarget::new(Some(&server), &database))
+                        .value
                 });
                 entry.trust_server_certificate = trust;
                 ConfigSource::Database {
