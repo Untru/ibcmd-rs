@@ -84,7 +84,17 @@ pub(crate) fn lock_read_descriptor(file: &File) -> Result<()> {
             _ => Error::Io(error),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match file.try_lock_shared() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(Error::Busy("file database descriptor is busy".into()))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         Err(Error::Refused(
