@@ -1,4 +1,4 @@
-//! The empty ExternalDataSource native layout, both directions. The canonical
+//! ExternalDataSource roots and inline functions in both directions. The canonical
 //! XML adapter admits namespaces/identities; the schema owns physical slots.
 
 use std::collections::BTreeSet;
@@ -8,7 +8,9 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
-use ibcmd_xml::{XmlReader, decode_empty_external_data_source, metadata::MetadataEnvelope};
+use ibcmd_xml::{
+    XmlReader, decode_external_data_source_with_functions, metadata::MetadataEnvelope,
+};
 
 use super::brace::{Brace, NIL_UUID, parse_row};
 use super::common::Header;
@@ -35,7 +37,7 @@ struct Record {
 /// Exact original source admission precedes the legacy local-name DOM.
 pub(crate) fn validate_source(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
     let document = XmlReader::from_slice(xml)?;
-    Ok(decode_empty_external_data_source(
+    Ok(decode_external_data_source_with_functions(
         &document,
         ProfileId::parse(&format!("xml-{version}"))?,
         ObjectPath::root(),
@@ -56,12 +58,12 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
     // calls compile_admitted directly, without losing inherited namespaces.
     let bytes = write_document(object.element, &context.version);
     let document = XmlReader::from_slice(bytes.as_bytes())?;
-    let canonical = decode_empty_external_data_source(
+    let canonical = decode_external_data_source_with_functions(
         &document,
         ProfileId::parse(&format!("xml-{}", context.version))?,
         ObjectPath::root(),
     )?;
-    compile_admitted(object, &canonical)
+    compile_admitted(object, &canonical, context)
 }
 
 /// Encode the same canonical envelope admitted from the original source.
@@ -69,6 +71,7 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
 pub(crate) fn compile_admitted(
     object: &ObjectXml<'_>,
     canonical: &MetadataEnvelope,
+    context: &DescriptorContext,
 ) -> Result<Brace> {
     let head = Header::of(object)?;
     if head.uuid != canonical.root().identity().uuid().to_string() || head.name != object.name {
@@ -96,19 +99,45 @@ pub(crate) fn compile_admitted(
             .unwrap_or_default(),
     )
     .ok_or_else(|| anyhow!("ExternalDataSource unknown DataLockControlMode"))?;
-    if object
-        .child_objects()
-        .is_some_and(|children| !children.children.is_empty())
-    {
-        bail!("ExternalDataSource children are exported but not compiled yet");
+    let mut unclaimed: BTreeSet<_> = canonical
+        .descendants()
+        .iter()
+        .map(|function| function.identity().uuid().to_string())
+        .collect();
+    let mut functions = Vec::new();
+    if let Some(children) = object.child_objects() {
+        for child in &children.children {
+            ensure!(
+                child.name == schema::function::KIND,
+                "unsupported ExternalDataSource child {}",
+                child.name
+            );
+            let name = child
+                .path(&["Properties", "Name"])
+                .context("ExternalDataSource Function has no name")?;
+            ensure!(
+                ibcmd_1c_text::is_source_path_segment(&name.text),
+                "ExternalDataSource Function name is not a source name"
+            );
+            let (identity, function) = compile_inline_function(child, context)?;
+            ensure!(
+                unclaimed.remove(&identity),
+                "ExternalDataSource Function identity differs from the source envelope"
+            );
+            functions.push(function);
+        }
     }
+    ensure!(
+        unclaimed.is_empty(),
+        "ExternalDataSource Function inventory differs from the source envelope"
+    );
     Ok(Record {
         head,
         generated,
         lock_mode,
         cubes: Vec::new(),
         tables: Vec::new(),
-        functions: Vec::new(),
+        functions,
     }
     .to_brace())
 }
@@ -360,7 +389,7 @@ fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
     ))
 }
 
-fn reconstruct_staged_function(
+fn compile_inline_function(
     descriptor: &Element,
     context: &DescriptorContext,
 ) -> Result<(String, Brace)> {
@@ -432,7 +461,7 @@ pub fn verify_staged_root(
     }
     for item in &mut record.functions {
         let (id, reconstructed) =
-            reconstruct_staged_function(&function_element(item, names)?, context)?;
+            compile_inline_function(&function_element(item, names)?, context)?;
         ensure!(
             identities.insert(id),
             "aliased external-source Function identity"
@@ -571,7 +600,7 @@ mod tests {
                 .child(leaf("ReturnValue", "true"))
                 .child(leaf("ExpressionInDataSource", "1")),
         );
-        let (_, function) = reconstruct_staged_function(&function, &context)?;
+        let (_, function) = compile_inline_function(&function, &context)?;
         let mut record = Record {
             head: Header {
                 uuid: id(1),
