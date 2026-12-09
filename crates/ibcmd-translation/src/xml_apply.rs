@@ -1,7 +1,7 @@
 use crate::inventory::{
     DESIGNER_DATA_CORE, NamespaceScope, canonical_field, child, children,
     edt_form_nested_properties, edt_metadata_field, edt_metadata_members, field_key, form_member,
-    leaf_text, metadata_properties, preview_selected, xml_template_fields,
+    leaf_text, metadata_properties, preview_selected_with_fallbacks, xml_template_fields,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
@@ -32,13 +32,22 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let mut inventory = preview_selected(tree, projects, options, None, |kind| {
-        kind != TranslationResourceKind::Module
-    })?;
+    let (mut inventory, mut source_fallbacks) =
+        preview_selected_with_fallbacks(tree, projects, options, None, |kind| {
+            kind != TranslationResourceKind::Module
+        })?;
     let languages = interface_languages(tree, base, options)?;
-    if let Some(base) = base {
-        crate::form_translation_authority::apply(tree, base, options, &mut inventory);
-    }
+    let inherited_orders = if let Some(base) = base {
+        crate::form_translation_authority::apply(
+            tree,
+            base,
+            options,
+            &mut inventory,
+            &mut source_fallbacks,
+        )
+    } else {
+        BTreeMap::new()
+    };
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
@@ -73,6 +82,41 @@ pub fn apply_xml_translations(
                 ));
             }
             _ => (),
+        }
+    }
+
+    if options.format == TranslationSourceFormat::Edt {
+        // Language Tool applies dictionary translations first (sorted by
+        // language name) and fills missing languages from the inline source in
+        // a second pass. Inherited base-form properties keep the exact language
+        // order from the owning base form.
+        let language_name = |code: &str| {
+            languages
+                .get(code)
+                .map_or("", |language| language.name.as_str())
+        };
+        for (&source_path, fields) in &mut plans {
+            for (&key, edits) in fields.iter_mut() {
+                let inherited = inherited_orders.get(&(source_path.to_owned(), key.to_owned()));
+                edits.sort_by(|(left, _), (right, _)| {
+                    let order_key = |lang: &str| {
+                        let inherited_rank = inherited
+                            .and_then(|order| order.iter().position(|item| item == lang))
+                            .unwrap_or(usize::MAX);
+                        let fallback = usize::from(source_fallbacks.contains(&(
+                            source_path.to_owned(),
+                            key.to_owned(),
+                            lang.to_owned(),
+                        )));
+                        (inherited_rank, fallback)
+                    };
+                    order_key(left).cmp(&order_key(right)).then_with(|| {
+                        language_name(left)
+                            .encode_utf16()
+                            .cmp(language_name(right).encode_utf16())
+                    })
+                });
+            }
         }
     }
 

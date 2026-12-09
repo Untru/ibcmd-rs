@@ -567,6 +567,125 @@ fn edt_spreadsheet_adds_language_infos_in_native_order() {
 }
 
 #[test]
+fn edt_two_pass_language_order_puts_dictionary_before_source_fallback() {
+    let config = r#"<Configuration>
+  <languages><name>English</name><languageCode>en</languageCode></languages>
+  <languages><name>Romanian</name><languageCode>ro</languageCode></languages>
+  <languages><name>Russian</name><languageCode>ru</languageCode></languages>
+</Configuration>"#;
+    let descriptor = r#"<mdclass:CommonTemplate xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001">
+  <name>Sheet</name>
+  <synonym>
+    <key>en</key>
+    <value>Invoice</value>
+  </synonym>
+</mdclass:CommonTemplate>"#;
+    let tree = SourceTree::new(vec![
+        entry("src/Configuration/Configuration.mdo", config),
+        entry("src/CommonTemplates/Sheet/Sheet.mdo", descriptor),
+        entry(
+            ".settings/com.e1c.langtool.v8.dt.prefs",
+            "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+        ),
+    ])
+    .unwrap();
+
+    // 1. Both missing -> filled from EN in language name order (ro before ru),
+    // independent of CLI target order.
+    for targets in [&["ro", "ru"][..], &["ru", "ro"][..]] {
+        let opts = PreviewOptions {
+            target_languages: targets,
+            ..options(Edt)
+        };
+        let translated = apply_xml_translations(&tree, None, &[], &opts).unwrap();
+        let mdo = std::str::from_utf8(
+            translated
+                .tree
+                .entries()
+                .iter()
+                .find(|e| e.path().as_str().ends_with("Sheet.mdo"))
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
+        let en = mdo.find("<key>en</key>").unwrap();
+        let ro = mdo.find("<key>ro</key>").unwrap();
+        let ru = mdo.find("<key>ru</key>").unwrap();
+        assert!(en < ro && ro < ru, "both fallback -> en, ro, ru: {mdo}");
+    }
+
+    // 2. Dictionary entry for ro only, ru filled from EN -> ro (pass 1) before ru (pass 2).
+    let temp = tempfile::tempdir().unwrap();
+    let ro_dir = temp.path().join("dict-ro");
+    let ro_file = ro_dir.join("src/CommonTemplates/Sheet/Sheet_ro.lstr");
+    fs::create_dir_all(ro_file.parent().unwrap()).unwrap();
+    fs::write(&ro_file, "Synonym=Factură\n").unwrap();
+    let ro_dict = DictionaryProject::read(&ro_dir, "Main").unwrap();
+
+    let ru_dir = temp.path().join("dict-ru");
+    let ru_file = ru_dir.join("src/CommonTemplates/Sheet/Sheet_ru.lstr");
+    fs::create_dir_all(ru_file.parent().unwrap()).unwrap();
+    fs::write(&ru_file, "Synonym=Счет\n").unwrap();
+    let ru_dict = DictionaryProject::read(&ru_dir, "Main").unwrap();
+
+    let opts = PreviewOptions {
+        target_languages: &["ru", "ro"],
+        ..options(Edt)
+    };
+    let ro_only =
+        apply_xml_translations(&tree, None, std::slice::from_ref(&ro_dict), &opts).unwrap();
+    let mdo_ro = std::str::from_utf8(
+        ro_only
+            .tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str().ends_with("Sheet.mdo"))
+            .unwrap()
+            .bytes(),
+    )
+    .unwrap();
+    assert!(
+        mdo_ro.find("<key>ro</key>").unwrap() < mdo_ro.find("<key>ru</key>").unwrap(),
+        "ro from dict before ru fallback: {mdo_ro}"
+    );
+
+    // 3. Dictionary entry for ru only, ro filled from EN -> ru (pass 1) before ro (pass 2).
+    let ru_only =
+        apply_xml_translations(&tree, None, std::slice::from_ref(&ru_dict), &opts).unwrap();
+    let mdo_ru = std::str::from_utf8(
+        ru_only
+            .tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str().ends_with("Sheet.mdo"))
+            .unwrap()
+            .bytes(),
+    )
+    .unwrap();
+    assert!(
+        mdo_ru.find("<key>ru</key>").unwrap() < mdo_ru.find("<key>ro</key>").unwrap(),
+        "ru from dict before ro fallback: {mdo_ru}"
+    );
+
+    // 4. Both in dictionary -> ordered by language name (Romanian < Russian => ro, ru),
+    // even when CLI passes ["ru", "ro"].
+    let both = apply_xml_translations(&tree, None, &[ro_dict, ru_dict], &opts).unwrap();
+    let mdo_both = std::str::from_utf8(
+        both.tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str().ends_with("Sheet.mdo"))
+            .unwrap()
+            .bytes(),
+    )
+    .unwrap();
+    assert!(
+        mdo_both.find("<key>ro</key>").unwrap() < mdo_both.find("<key>ru</key>").unwrap(),
+        "both from dict -> language name order (ro, ru): {mdo_both}"
+    );
+}
+
+#[test]
 fn sparse_mxl_and_dcs_use_the_same_dictionary_in_both_formats() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(temp.path())];

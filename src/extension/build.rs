@@ -678,7 +678,15 @@ fn fill_uncontrolled(e: &mut Element) {
                 let value = match p.child_text("Type") {
                     Some("Color") => Element {
                         name: "Value".into(),
-                        text: "web:Black".into(),
+                        text: "#000000".into(),
+                        ..Default::default()
+                    },
+                    Some("Font") => Element {
+                        name: "Value".into(),
+                        attrs: vec![
+                            ("ref".into(), "style:TextFont".into()),
+                            ("kind".into(), "StyleItem".into()),
+                        ],
                         ..Default::default()
                     },
                     _ => Element {
@@ -1195,7 +1203,67 @@ mod tests {
             element
                 .path(&["Properties", "Value"])
                 .map(|x| x.text.as_str()),
-            Some("web:Black")
+            Some("#000000")
+        );
+    }
+
+    #[test]
+    fn adopted_style_items_use_native_uncontrolled_color_and_font_values() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.20").unwrap();
+
+        let color_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><StyleItem uuid="10000000-0000-4000-8000-000000000011"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>AdoptedColor</Name><Comment/><ExtendedConfigurationObject>20000000-0000-4000-8000-000000000011</ExtendedConfigurationObject><Type>Color</Type></Properties></StyleItem></MetaDataObject>"#;
+        let color_bytes = compile_descriptor(
+            "StyleItem",
+            &root.0.join("StyleItems/AdoptedColor.xml"),
+            color_xml.as_bytes(),
+            &context,
+        )
+        .unwrap();
+        let color_text = String::from_utf8(color_bytes).unwrap().replace("\r\n", "");
+        assert!(
+            color_text.contains("{3,0,{\"#\",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,0,{0}}}"),
+            "adopted color must store RGB #000000 {{3,0,{{0}}}}: {color_text}"
+        );
+        assert!(
+            !color_text.contains("{3,2,{8}}"),
+            "adopted color must not store named web:Black {{3,2,{{8}}}}: {color_text}"
+        );
+
+        let font_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><StyleItem uuid="10000000-0000-4000-8000-000000000012"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>AdoptedFont</Name><Comment/><ExtendedConfigurationObject>20000000-0000-4000-8000-000000000012</ExtendedConfigurationObject><Type>Font</Type></Properties></StyleItem></MetaDataObject>"#;
+        let font_bytes = compile_descriptor(
+            "StyleItem",
+            &root.0.join("StyleItems/AdoptedFont.xml"),
+            font_xml.as_bytes(),
+            &context,
+        )
+        .unwrap();
+        let font_text = String::from_utf8(font_bytes).unwrap().replace("\r\n", "");
+        assert!(
+            font_text.contains(
+                "{3,1,{\"#\",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,0,{-20},1,100},0}"
+            ),
+            "adopted font must store style:TextFont {{7,2,0,{{-20}},1,100}}: {font_text}"
+        );
+        assert!(
+            !font_text.contains("{7,3,0,1,100}"),
+            "adopted font must not store AutoFont {{7,3,0,1,100}}: {font_text}"
+        );
+
+        let explicit_color_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20"><StyleItem uuid="10000000-0000-4000-8000-000000000013"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>ExplicitColor</Name><Comment/><ExtendedConfigurationObject>20000000-0000-4000-8000-000000000013</ExtendedConfigurationObject><Type>Color</Type><Value xsi:type="v8ui:Color">#112233</Value></Properties></StyleItem></MetaDataObject>"#;
+        let explicit_bytes = compile_descriptor(
+            "StyleItem",
+            &root.0.join("StyleItems/ExplicitColor.xml"),
+            explicit_color_xml.as_bytes(),
+            &context,
+        )
+        .unwrap();
+        let explicit_text = String::from_utf8(explicit_bytes)
+            .unwrap()
+            .replace("\r\n", "");
+        assert!(
+            explicit_text.contains("{3,0,{17,34,51}}") || explicit_text.contains("{3,0,{3351057}}"),
+            "explicit adopted color must be preserved: {explicit_text}"
         );
     }
 
