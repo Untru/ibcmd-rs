@@ -1146,9 +1146,10 @@ mod tests {
                 item(base)
             )
         };
-        let authored = form(&layout(&edited, original));
+        let inherited = form(&layout(original, original));
+        let overridden = form(&layout(&edited, original));
         let readback = form(&layout("", ""));
-        let compare = |context: &DescriptorContext| {
+        let compare = |authored: &str, context: &DescriptorContext| {
             form_source_roundtrip_matches(
                 &root.0,
                 RELATIVE,
@@ -1157,9 +1158,10 @@ mod tests {
                 context,
             )
         };
-        assert!(!compare(&context)?);
+        assert!(!compare(&inherited, &context)?);
         context.source.enable_edt_form_projection();
-        assert!(compare(&context)?);
+        assert!(compare(&inherited, &context)?);
+        assert!(!compare(&overridden, &context)?);
         Ok(())
     }
 
