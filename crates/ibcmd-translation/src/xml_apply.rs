@@ -1,13 +1,14 @@
 use crate::inventory::{
-    DESIGNER_DATA_CORE, canonical_field, child, children, edt_form_nested_properties, field_key,
-    form_member, leaf_text, metadata_properties, nested_edt_metadata_prefix, preview_selected,
+    DESIGNER_DATA_CORE, NamespaceScope, canonical_field, child, children,
+    edt_form_nested_properties, edt_metadata_field, edt_metadata_members, field_key, form_member,
+    leaf_text, metadata_properties, preview_selected, xml_template_fields,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
-use ibcmd_xml::{LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter};
+use ibcmd_xml::{LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct XmlTranslation {
@@ -31,10 +32,13 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let inventory = preview_selected(tree, projects, options, None, |kind| {
+    let mut inventory = preview_selected(tree, projects, options, None, |kind| {
         kind != TranslationResourceKind::Module
     })?;
     let languages = interface_languages(tree, base, options)?;
+    if let Some(base) = base {
+        crate::form_translation_authority::apply(tree, base, options, &mut inventory);
+    }
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
@@ -103,15 +107,20 @@ pub fn validate_interface_languages(
     interface_languages(tree, base, options).map(drop)
 }
 
+struct RegisteredLanguage {
+    name: String,
+    presentation: String,
+}
+
 fn interface_languages(
     tree: &SourceTree,
     base: Option<&SourceTree>,
     options: &PreviewOptions<'_>,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut languages = registered_languages(tree, options.format)?;
+) -> Result<BTreeMap<String, RegisteredLanguage>, String> {
+    let mut languages = language_definitions(tree, options.format)?;
     if let Some(base) = base {
-        for (code, name) in registered_languages(base, options.format)? {
-            languages.entry(code).or_insert(name);
+        for (code, language) in language_definitions(base, options.format)? {
+            languages.entry(code).or_insert(language);
         }
     }
     for target in options.target_languages {
@@ -128,6 +137,16 @@ pub(crate) fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
 ) -> Result<BTreeMap<String, String>, String> {
+    Ok(language_definitions(tree, format)?
+        .into_iter()
+        .map(|(code, language)| (code, language.name))
+        .collect())
+}
+
+fn language_definitions(
+    tree: &SourceTree,
+    format: TranslationSourceFormat,
+) -> Result<BTreeMap<String, RegisteredLanguage>, String> {
     let config_path = match format {
         TranslationSourceFormat::Edt => "src/Configuration/Configuration.mdo",
         TranslationSourceFormat::DesignerXml => "Configuration.xml",
@@ -157,7 +176,22 @@ pub(crate) fn registered_languages(
                         .map(leaf_text)
                         .transpose()?
                         .unwrap_or_else(|| code.clone());
-                    codes.insert(code, name);
+                    let mut presentation = String::new();
+                    // The imported TLX's presentation is its synonym in the language's own code.
+                    for synonym in
+                        children(language).filter(|item| item.name().local() == "synonym")
+                    {
+                        if let Some(key) = child(synonym, "key")
+                            && leaf_text(key)?.trim().eq_ignore_ascii_case(&code)
+                        {
+                            presentation = child(synonym, "value")
+                                .map(leaf_text)
+                                .transpose()?
+                                .unwrap_or_default();
+                            break;
+                        }
+                    }
+                    codes.insert(code, RegisteredLanguage { name, presentation });
                 }
             }
         }
@@ -176,7 +210,13 @@ pub(crate) fn registered_languages(
                     if let Some(code) = child(description, "Properties")
                         .and_then(|properties| child(properties, "LanguageCode"))
                     {
-                        codes.insert(leaf_text(code)?.trim().to_ascii_lowercase(), name);
+                        codes.insert(
+                            leaf_text(code)?.trim().to_ascii_lowercase(),
+                            RegisteredLanguage {
+                                presentation: name.clone(),
+                                name,
+                            },
+                        );
                     }
                 }
             }
@@ -189,7 +229,7 @@ fn apply_file(
     file: &SourceEntry,
     mut fields: FieldEdits<'_>,
     options: &PreviewOptions<'_>,
-    languages: &BTreeMap<String, String>,
+    languages: &BTreeMap<String, RegisteredLanguage>,
 ) -> Result<SourceEntry, String> {
     let resource = translation_resource(options.format, options.owners[0], file.path())
         .map_err(|error| error.to_string())?
@@ -197,13 +237,27 @@ fn apply_file(
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
     if resource.kind == TranslationResourceKind::Template {
-        let translated = apply_template(root, &mut fields, options, languages)?;
+        let template = xml_template_fields(root, &resource).map_err(|error| error.to_string())?;
+        let translated = apply_template(root, template, &mut fields, options, languages)?;
         return write_file(file, &document, translated, &fields);
     }
     let properties = match resource.kind {
         TranslationResourceKind::Metadata => Some(metadata_properties(root, options.format)?),
         TranslationResourceKind::Form => None,
         _ => return Err("expected XML translation resource".into()),
+    };
+    let (metadata_scope, metadata_members) = if let Some(properties) =
+        properties.filter(|_| options.format == TranslationSourceFormat::Edt)
+    {
+        (
+            Some(NamespaceScope::default().with_element(properties)),
+            edt_metadata_members(properties)?
+                .into_iter()
+                .map(|member| (std::ptr::from_ref(member.element), member))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    } else {
+        (None, BTreeMap::new())
     };
     let mut nested = BTreeMap::<_, Vec<_>>::new();
     if resource.kind == TranslationResourceKind::Form
@@ -233,16 +287,11 @@ fn apply_file(
                 }
             }
         }
-        let prefix = if let Some(properties) = properties {
+        let (prefix, scope) = if let Some(properties) = properties {
             if std::ptr::eq(node, properties) {
-                resource.key_prefix.clone()
-            } else if options.format == TranslationSourceFormat::Edt
-                && parent.is_some_and(|parent| std::ptr::eq(parent, properties))
-            {
-                let Some(prefix) = nested_edt_metadata_prefix(node)? else {
-                    return Ok(());
-                };
-                Some(prefix)
+                (resource.key_prefix.clone(), metadata_scope.as_ref())
+            } else if let Some(member) = metadata_members.get(&std::ptr::from_ref(node)) {
+                (Some(member.prefix.clone()), Some(&member.scope))
             } else {
                 return Ok(());
             }
@@ -250,15 +299,24 @@ fn apply_file(
             let Some(prefix) = form_member(options.format, parent, node)? else {
                 return Ok(());
             };
-            Some(prefix)
+            (Some(prefix), None)
         } else {
-            None
+            (None, None)
         };
-        for field in children(node).filter_map(|field| canonical_field(field.name().local())) {
+        let field_name = |field: &XmlElement| match scope {
+            Some(scope) => edt_metadata_field(field, scope),
+            None => canonical_field(field.name().local()),
+        };
+        for field in children(node).filter_map(field_name) {
             let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str()) else {
                 continue;
             };
-            update_field(output, field, options, &edits)?;
+            update_field(
+                output,
+                |element| field_name(element) == Some(field),
+                options,
+                &edits,
+            )?;
         }
         Ok(())
     })?;
@@ -285,11 +343,11 @@ fn write_file(
 
 fn apply_template(
     root: &XmlElement,
+    template: template::TemplateFields<'_>,
     edits: &mut FieldEdits<'_>,
     options: &PreviewOptions<'_>,
-    languages: &BTreeMap<String, String>,
+    languages: &BTreeMap<String, RegisteredLanguage>,
 ) -> Result<XmlElement, String> {
-    let template = template::fields(root).map_err(|error| error.to_string())?;
     let fields = template
         .fields
         .into_iter()
@@ -304,7 +362,7 @@ fn apply_template(
                 .ok_or("localized spreadsheet is missing language settings")
         })
         .transpose()?;
-    let missing_languages = if let Some(settings) = &settings {
+    let mut missing_languages = if let Some(settings) = &settings {
         let registered = settings
             .children(MXL_NAMESPACE)
             .filter(|item| item.element.name().local() == "languageInfo")
@@ -317,9 +375,26 @@ fn apply_template(
             .filter_map(|(language, value)| value.map(|_| *language))
             .filter(|language| !registered.contains(*language))
             .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
     } else {
-        BTreeSet::new()
+        Vec::new()
     };
+    if options.format == TranslationSourceFormat::Edt {
+        // MoxelLoadingPostprocessor appends new descriptors in Java HashMap
+        // iteration order after collecting the target languages by code.
+        let count = options.target_languages.len();
+        let name = |code: &str| {
+            languages
+                .get(code)
+                .map_or("", |language| language.name.as_str())
+        };
+        missing_languages.sort_by(|left, right| {
+            edt_language_bucket(left, count)
+                .cmp(&edt_language_bucket(right, count))
+                .then_with(|| name(left).encode_utf16().cmp(name(right).encode_utf16()))
+        });
+    }
     let mut applied = BTreeSet::new();
     let translated = rewrite(root, |node, _, output| {
         if let Some((key, scope)) = fields.get(&std::ptr::from_ref(node))
@@ -362,20 +437,38 @@ fn apply_template(
                 })
                 .ok_or("spreadsheet language settings have no language descriptor")?;
             for &code in &missing_languages {
-                let name = languages
+                let language = languages
                     .get(code)
                     .ok_or("spreadsheet language is not registered")?;
                 let mut properties = prototype.element.children().to_vec();
+                if options.format == TranslationSourceFormat::Edt
+                    && prototype.child(MXL_NAMESPACE, "description").is_none()
+                {
+                    let name = prototype.element.name().prefix().map_or_else(
+                        || "description".to_owned(),
+                        |prefix| format!("{prefix}:description"),
+                    );
+                    properties.push(XmlNode::Element(XmlElement::with_parts(
+                        QName::new(name)?,
+                        Vec::new(),
+                        Vec::new(),
+                    )));
+                }
                 for property in properties.iter_mut().filter_map(as_element_mut) {
                     if !prototype.scope.matches(property, Some(MXL_NAMESPACE)) {
                         continue;
                     }
                     let value = match property.name().local() {
                         "id" => code,
-                        "code" | "description" => name.as_str(),
+                        "code" => language.name.as_str(),
+                        "description" => language.presentation.as_str(),
                         _ => continue,
                     };
-                    *property = with_text(property, value);
+                    *property = if property.name().local() == "description" && value.is_empty() {
+                        property.with_children(Vec::new())
+                    } else {
+                        with_text(property, value)
+                    };
                 }
                 let language = prototype.element.with_children(properties);
                 position = insert_after(output, position, language);
@@ -385,6 +478,19 @@ fn apply_template(
     })?;
     edits.retain(|key, _| !applied.contains(key));
     Ok(translated)
+}
+
+fn edt_language_bucket(code: &str, count: usize) -> usize {
+    // Java's default table starts at 16 buckets and grows at a 0.75 load.
+    let capacity = count
+        .saturating_mul(4)
+        .div_ceil(3)
+        .next_power_of_two()
+        .max(16);
+    let hash = code.encode_utf16().fold(0u32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(unit))
+    });
+    ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
 }
 
 pub(crate) fn rewrite(
@@ -433,11 +539,10 @@ pub(crate) fn rewrite(
 
 fn update_field(
     nodes: &mut Vec<XmlNode>,
-    name: &str,
+    matches: impl Fn(&XmlElement) -> bool,
     options: &PreviewOptions<'_>,
     edits: &[(&str, Option<&str>)],
 ) -> Result<(), String> {
-    let matches = |element: &XmlElement| canonical_field(element.name().local()) == Some(name);
     match options.format {
         TranslationSourceFormat::Edt => update_pairs(
             nodes,

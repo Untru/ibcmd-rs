@@ -149,13 +149,28 @@ pub fn initial_object_records(
     Ok(records)
 }
 
-fn object_records_with(
+/// Bind the sole registry header after the caller has proved all owned
+/// metadata collections are empty.
+pub(crate) fn initial_empty_object_record(
+    classes: &mut Vec<String>,
+    kind: &str,
+    facts: &ObjectFacts,
+    owner: &str,
+) -> Result<NewRecord> {
+    object_header_with(
+        &mut |class| initial_class(classes, class),
+        kind,
+        facts,
+        owner,
+    )
+}
+
+fn object_header_with(
     resolve: &mut dyn FnMut(&str) -> Result<usize>,
     kind: &str,
     facts: &ObjectFacts,
-    members: &Members,
     owner: &str,
-) -> Result<Vec<NewRecord>> {
+) -> Result<NewRecord> {
     let class = class_of_kind(kind).with_context(|| format!("no root class for {kind}"))?;
     let flag = |name: &str| -> Result<u8> {
         match facts.number(name)? {
@@ -164,14 +179,25 @@ fn object_records_with(
             other => bail!("{name} of {kind} {} is {other}, not a flag", facts.name),
         }
     };
-    let mut out = vec![NewRecord {
+    let flags = (flag("IncludeHelpInContents")?, flag("UseStandardCommands")?);
+    Ok(NewRecord {
         uuid: facts.uuid.clone(),
         parent: owner.to_owned(),
         kind: resolve(class)?,
         name: facts.name.clone(),
         synonyms: synonyms(&facts.synonym),
-        flags: (flag("IncludeHelpInContents")?, flag("UseStandardCommands")?),
-    }];
+        flags,
+    })
+}
+
+fn object_records_with(
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+    kind: &str,
+    facts: &ObjectFacts,
+    members: &Members,
+    owner: &str,
+) -> Result<Vec<NewRecord>> {
+    let mut out = vec![object_header_with(resolve, kind, facts, owner)?];
     let attributes = attribute_class(kind).context("the kind has no attribute class")?;
     for attribute in &members.attributes {
         out.push(attribute_record(

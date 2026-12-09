@@ -1,6 +1,6 @@
-//! EDT's detached BaseForm can retain an obsolete symbolic command name.
-//! The native adopted control then carries the empty command tuple in both
-//! snapshots, while the live button's actual binding belongs to the main form.
+//! EDT's detached BaseForm can retain symbolic bindings that resolve only
+//! in the main form. A borrowed button can inherit such a binding without
+//! either extension layout storing a native command tuple.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,6 +9,8 @@ use crate::{LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const FORM_NS: &str = "http://v8.1c.ru/8.3/xcf/logform";
 const LOCAL_COMMAND_PREFIX: &str = "Form.Command.";
+const FORM_STANDARD_COMMAND_PREFIX: &str = "Form.StandardCommand.";
+const ITEM_STANDARD_COMMAND_SEPARATOR: &str = ".StandardCommand.";
 const COMMAND_NAME: &str = "CommandName";
 
 pub(super) type ItemIdentity<'a> = (&'a str, i64, &'a str);
@@ -271,9 +273,34 @@ fn project_button_command_readback(
 }
 
 /// Surface the native zero command for an unresolved name in an embedded
-/// snapshot. The caller supplies the main form resolved by the adopted form's
-/// exact metadata UUID, never by the file name alone.
+/// snapshot. The caller has resolved the exact adopted UUID.
 pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Option<Vec<u8>> {
+    project_base_form_commands(expected, inherited, false)
+}
+
+pub(super) fn project_base_form_commands(
+    expected: &[u8],
+    inherited: &[u8],
+    edt_stage: bool,
+) -> Option<Vec<u8>> {
+    project_base_form_commands_in_scope(expected, inherited, edt_stage, false)
+}
+
+/// Refresh unchanged inherited commands after the snapshot's item IDs have
+/// been synchronized with the active and live main forms.
+pub(super) fn project_refreshed_base_form_commands(
+    expected: &[u8],
+    inherited: &[u8],
+) -> Option<Vec<u8>> {
+    project_base_form_commands_in_scope(expected, inherited, true, true)
+}
+
+fn project_base_form_commands_in_scope(
+    expected: &[u8],
+    inherited: &[u8],
+    edt_stage: bool,
+    refreshed: bool,
+) -> Option<Vec<u8>> {
     let own = XmlReader::from_slice(expected).ok()?;
     let main = XmlReader::from_slice(inherited).ok()?;
     if !form(own.root()) || !form(main.root()) {
@@ -288,36 +315,80 @@ pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Op
     let main_controls = controls(main.root())?;
     let mut replacements = BTreeSet::new();
     for button in &snapshot_controls {
-        let Some(stale) = local_command(button.node) else {
+        let Some(binding) = command_value(button.node) else {
             continue;
         };
         let Some(own_button) = same_button(&own_controls, button) else {
             continue;
         };
-        if has_command(own_button) || same_button(&snapshot_controls, button).is_none() {
+        if same_button(&snapshot_controls, button).is_none() {
             continue;
         }
-        let Some(current) = same_button(&main_controls, button).and_then(local_command) else {
+        let Some(main_button) = same_button(&main_controls, button) else {
+            continue;
+        };
+        let button_type = scalar(button.node, "Type");
+        if has_command(own_button) {
+            // The saved button still binds the main form's Write command.
+            // Its separate active command belongs to the extension and must
+            // survive. Only the unchanged snapshot binding is unreachable.
+            if refreshed
+                && attr(snapshot, "version") == Some("2.20")
+                && binding == "Form.StandardCommand.Write"
+                && command_value(main_button) == Some(binding)
+                && scalar(own_button, "Type") == button_type
+                && scalar(main_button, "Type") == button_type
+                && local_command(own_button)
+                    .is_some_and(|own| own_commands.iter().any(|&(name, id)| name == own && id > 0))
+            {
+                replacements.insert(button.node as *const XmlElement);
+            }
+            continue;
+        }
+        if edt_stage
+            && !refreshed
+            && attr(snapshot, "version") == Some("2.20")
+            && command_value(main_button) == Some(binding)
+            && scalar(own_button, "Type") == button_type
+            && scalar(main_button, "Type") == button_type
+            && standard_targets_match(binding, &snapshot_controls, &own_controls, &main_controls)
+        {
+            // The EDT extension writer emits zero for an unchanged inherited
+            // FormStandardCommand. The active form still inherits its binding.
+            replacements.insert(button.node as *const XmlElement);
+            continue;
+        }
+        let (Some(stale), Some(current)) = (
+            binding.strip_prefix(LOCAL_COMMAND_PREFIX),
+            local_command(main_button),
+        ) else {
+            continue;
+        };
+        if refreshed
+            && (stale != current
+                || scalar(own_button, "Type") != button_type
+                || scalar(main_button, "Type") != button_type)
+        {
+            continue;
+        }
+        let Some(&(_, command_id)) = main_commands
+            .iter()
+            .find(|&&(name, id)| name == current && id > 0)
+        else {
             continue;
         };
         if own_commands
             .iter()
             .chain(&snapshot_commands)
-            .chain(&main_commands)
-            .any(|&(name, _)| stale == name)
+            .any(|&(name, id)| name == stale || name == current || id == command_id)
+            || (stale != current && main_commands.iter().any(|&(name, _)| name == stale))
+            || (stale == current && (!edt_stage || attr(snapshot, "version") != Some("2.20")))
         {
             continue;
         }
-        if main_commands.iter().any(|&(name, id)| {
-            name == current
-                && id > 0
-                && own_commands
-                    .iter()
-                    .chain(&snapshot_commands)
-                    .all(|&(other_name, other_id)| other_name != name && other_id != id)
-        }) {
+        replacements.insert(button.node as *const XmlElement);
+        if stale != current {
             replacements.insert(own_button as *const XmlElement);
-            replacements.insert(button.node as *const XmlElement);
         }
     }
     if replacements.is_empty() {
@@ -329,6 +400,45 @@ pub fn project_stale_base_form_commands(expected: &[u8], inherited: &[u8]) -> Op
         }
     }));
     XmlWriter::to_vec(&expected, LexicalPolicy::Preserve).ok()
+}
+
+fn standard_targets_match(
+    binding: &str,
+    snapshot: &[Control<'_>],
+    own: &[Control<'_>],
+    main: &[Control<'_>],
+) -> bool {
+    if let Some(command) = binding.strip_prefix(FORM_STANDARD_COMMAND_PREFIX) {
+        return is_identifier(command);
+    }
+    let Some((name, command)) = binding
+        .strip_prefix("Form.Item.")
+        .and_then(|path| path.split_once(ITEM_STANDARD_COMMAND_SEPARATOR))
+    else {
+        return false;
+    };
+    if !is_identifier(name) || !is_identifier(command) {
+        return false;
+    }
+    let Some(target) = snapshot.iter().find(|control| {
+        control
+            .path
+            .last()
+            .is_some_and(|&(_, _, candidate)| candidate == name)
+    }) else {
+        return false;
+    };
+    [snapshot, own, main]
+        .into_iter()
+        .all(|scope| matching_control(scope, target).is_some())
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|character| character == '_' || character.is_alphabetic())
+        && characters.all(|character| character == '_' || character.is_alphanumeric())
 }
 
 pub(super) fn rewrite(
@@ -380,6 +490,75 @@ mod tests {
     use super::*;
     use crate::equal_ignoring_source_formatting;
 
+    #[test]
+    fn refreshed_button_identity_zeros_only_an_unchanged_snapshot_command() {
+        let form =
+            |children: &str| format!(r#"<Form xmlns="{FORM_NS}" version="2.20">{children}</Form>"#);
+        let button = |id, binding: &str| {
+            format!(r#"<ChildItems><Button name="Load" id="{id}">{binding}</Button></ChildItems>"#)
+        };
+        let inherited = "<CommandName>Form.Command.Load</CommandName>";
+        let main = form(&format!(
+            r#"{}<Commands><Command name="Load" id="5"/></Commands>"#,
+            button(8, inherited)
+        ));
+        let source = form(&format!(
+            r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+            button(8, ""),
+            button(7, inherited)
+        ));
+        let asserted = form(&format!(
+            r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+            button(8, ""),
+            button(8, "<CommandName>0</CommandName>")
+        ));
+        let projected = super::super::project_adopted_form_inheritance(
+            source.as_bytes(),
+            main.as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            asserted.as_bytes()
+        ));
+
+        let stale = source.replace("Form.Command.Load", "Form.Command.Unknown");
+        assert!(project_refreshed_base_form_commands(stale.as_bytes(), main.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn inherited_write_stays_zero_in_snapshot_when_live_button_uses_its_own_command() {
+        let form =
+            |children: &str| format!(r#"<Form xmlns="{FORM_NS}" version="2.20">{children}</Form>"#);
+        let button = |binding| {
+            format!(
+                r#"<AutoCommandBar name="FormCommandBar" id="-1"><ChildItems><Button name="Save" id="8"><CommandName>{binding}</CommandName></Button></ChildItems></AutoCommandBar>"#
+            )
+        };
+        let standard = "Form.StandardCommand.Write";
+        let active = button("Form.Command.SaveFromExtension");
+        let declaration = r#"<Commands><Command name="SaveFromExtension" id="5"/></Commands>"#;
+        let snapshot = button(standard);
+        let main = form(&snapshot);
+        let source = form(&format!(
+            r#"{active}{declaration}<BaseForm version="2.20">{snapshot}</BaseForm>"#
+        ));
+        let projected =
+            project_refreshed_base_form_commands(source.as_bytes(), main.as_bytes()).unwrap();
+        assert!(equal_ignoring_source_formatting(
+            &projected,
+            source.replace(standard, "0").as_bytes()
+        ));
+        let unknown = "Form.StandardCommand.Unrecognized";
+        let invalid = source.replace(standard, unknown);
+        let invalid_main = main.replace(standard, unknown);
+        assert!(
+            project_refreshed_base_form_commands(invalid.as_bytes(), invalid_main.as_bytes())
+                .is_none()
+        );
+    }
+
     fn sample(command: &str) -> Vec<u8> {
         let button = format!(
             r#"<ChildItems><Button name="OpenItem" id="2"><Type>UsualButton</Type>{command}<ExtendedTooltip name="Tip" id="3"/></Button></ChildItems>"#,
@@ -421,6 +600,138 @@ mod tests {
             .unwrap()
             .replace("id=\"2\"", "id=\"8\"");
         assert!(project_implicit_button_command_names(&source, moved.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn unchanged_main_only_command_uses_zero_in_the_detached_snapshot() {
+        let outline = |content| format!("<Form xmlns='{FORM_NS}' version='2.20'>{content}</Form>");
+        let button = |binding| {
+            format!(
+                "<ChildItems><UsualGroup name='Actions' id='7'><ChildItems><Button name='AcceptButton' id='9'>{binding}</Button></ChildItems></UsualGroup></ChildItems>"
+            )
+        };
+        let binding = "<CommandName>Form.Command.Accept</CommandName>";
+        let definition = "<Commands><Command name='Accept' id='3'/></Commands>";
+        let inherited = outline(format!("{}{definition}", button(binding)));
+        let source = outline(format!(
+            "{}<BaseForm version='2.20'>{}</BaseForm>",
+            button(""),
+            button(binding),
+        ));
+        let project = |source: &str, main: &str| {
+            project_base_form_commands(source.as_bytes(), main.as_bytes(), true)
+        };
+        assert!(
+            project_stale_base_form_commands(source.as_bytes(), inherited.as_bytes()).is_none()
+        );
+        let actual = project(&source, &inherited)
+            .expect("main-only local command belongs to the inherited button");
+        let expected = source.replace(binding, "<CommandName>0</CommandName>");
+        assert!(equal_ignoring_source_formatting(
+            &actual,
+            expected.as_bytes()
+        ));
+        assert!(project_base_form_commands(&actual, inherited.as_bytes(), true).is_none());
+
+        for changed in [
+            source.replacen("id='9'>", &format!("id='9'>{binding}"), 1),
+            source.replacen("id='9'>", "id='9'><CommandName>0</CommandName>", 1),
+            source.replacen("<BaseForm ", &format!("{definition}<BaseForm "), 1),
+            source.replace("</BaseForm>", &format!("{definition}</BaseForm>")),
+            source.replace(
+                "</BaseForm>",
+                "<Commands><Command name='Other' id='3'/></Commands></BaseForm>",
+            ),
+            source.replacen("id='9'", "id='8'", 1),
+            source.replace("Form.Command.Accept", "Form.StandardCommand.Accept"),
+        ] {
+            assert!(project(&changed, &inherited).is_none());
+        }
+        for changed in [
+            inherited.replace(definition, ""),
+            inherited.replace("id='3'", "id='0'"),
+            inherited.replace("id='7'", "id='6'"),
+        ] {
+            assert!(project(&source, &changed).is_none());
+        }
+
+        let former = source.replace("Form.Command.Accept", "Form.Command.Former");
+        let reprojected = project_stale_base_form_commands(former.as_bytes(), inherited.as_bytes())
+            .expect("stale symbolic references remain supported");
+        let expected = expected.replacen(
+            "id='9'></Button>",
+            "id='9'><CommandName>0</CommandName></Button>",
+            1,
+        );
+        assert!(equal_ignoring_source_formatting(
+            &reprojected,
+            expected.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn identical_standard_bindings_are_zeroed_only_in_the_detached_snapshot() {
+        let outline = |content| format!("<Form xmlns='{FORM_NS}' version='2.20'>{content}</Form>");
+        let layout = |binding: &str| {
+            format!(
+                "<AutoCommandBar name='FormCommandBar' id='-1'><ChildItems><Button name='ApplyButton' id='9'><Type>CommandBarButton</Type>{binding}</Button></ChildItems></AutoCommandBar><ChildItems><Table name='Rows' id='7'/></ChildItems>"
+            )
+        };
+        for command in [
+            "Form.StandardCommand.Help",
+            "Form.Item.Rows.StandardCommand.Choose",
+        ] {
+            let binding = format!("<CommandName>{command}</CommandName>");
+            let inherited = outline(layout(&binding));
+            let source = outline(format!(
+                "{}<BaseForm version='2.20'>{}</BaseForm>",
+                layout(""),
+                layout(&binding),
+            ));
+            let expected = source.replace(&binding, "<CommandName>0</CommandName>");
+            assert!(
+                super::super::project_adopted_form_inheritance(
+                    source.as_bytes(),
+                    inherited.as_bytes(),
+                    false,
+                )
+                .is_none()
+            );
+            let project = |source: &str, main: &str| {
+                project_base_form_commands(source.as_bytes(), main.as_bytes(), true)
+            };
+            let projected = project(&source, &inherited).unwrap();
+            assert!(equal_ignoring_source_formatting(
+                &projected,
+                expected.as_bytes()
+            ));
+
+            for (extension, main) in [
+                (
+                    source.replacen("</Button>", &format!("{binding}</Button>"), 1),
+                    inherited.clone(),
+                ),
+                (source.replacen("id='9'", "id='8'", 1), inherited.clone()),
+                (
+                    source.replacen("CommandBarButton", "Hyperlink", 1),
+                    inherited.clone(),
+                ),
+                (
+                    source.clone(),
+                    inherited.replace(command, "Form.StandardCommand.Close"),
+                ),
+                (
+                    source.clone(),
+                    inherited.replace("id='9'><Type>", "id='8'><Type>"),
+                ),
+            ] {
+                assert!(project(&extension, &main).is_none());
+            }
+            if command.starts_with("Form.Item.") {
+                let moved_target = source.replacen("name='Rows' id='7'", "name='Rows' id='6'", 1);
+                assert!(project(&moved_target, &inherited).is_none());
+            }
+        }
     }
 
     #[test]

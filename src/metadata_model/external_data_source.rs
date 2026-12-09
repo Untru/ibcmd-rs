@@ -394,20 +394,23 @@ mod tests {
                 ),
             ];
             let context = DescriptorContext::with_files(root, version, &files).unwrap();
-            // Preserve the original incomplete fixture as a negative witness:
-            // child names alone do not authorize seven contained root IDs.
-            let start = config.find("<InternalInfo>").unwrap();
-            let end =
-                config[start..].find("</InternalInfo>").unwrap() + start + "</InternalInfo>".len();
+            // Omitted InternalInfo permits generated identities. An explicit
+            // declaration must still include every contained root class.
+            let start = config.find("<xr:ContainedObject>").unwrap();
+            let closing = "</xr:ContainedObject>";
+            let end = start + config[start..].find(closing).unwrap() + closing.len();
             let incomplete = format!("{}{}", &config[..start], &config[end..]);
+            let error = compile_descriptor(
+                "Configuration",
+                &root.join("Configuration.xml"),
+                incomplete.as_bytes(),
+                &context,
+            )
+            .unwrap_err();
             assert!(
-                compile_descriptor(
-                    "Configuration",
-                    &root.join("Configuration.xml"),
-                    incomplete.as_bytes(),
-                    &context,
-                )
-                .is_err()
+                error
+                    .to_string()
+                    .contains("Configuration has no <xr:ContainedObject>")
             );
             let row = parse_row(
                 &compile_descriptor(

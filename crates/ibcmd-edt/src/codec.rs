@@ -188,6 +188,69 @@ pub(crate) fn project_designer_script_default(config: &mut Configuration) {
     }
 }
 
+pub(crate) fn project_designer_root_event_order(config: &mut Configuration) {
+    fn visit(object: &mut morph1c_core::ir::MetadataObject) {
+        for form in &mut object.form_bodies {
+            project_form_root_event_order(&mut form.body);
+        }
+        for child in &mut object.children {
+            visit(child);
+        }
+    }
+
+    for object in &mut config.objects {
+        visit(object);
+    }
+}
+
+fn project_form_root_event_order(body: &mut morph1c_core::ir::FormBody) {
+    use ibcmd_core::identity::ObjectUuid;
+    use ibcmd_format_schema::form_events::form_event_uuid;
+    use morph1c_core::ir::form::NativeFormEventOrder;
+
+    if body.native_event_order.is_some() || body.events.len() < 2 {
+        return;
+    }
+    let extension_kind = body.root_ext_info.as_ref().map(|info| info.kind.as_str());
+    if body
+        .root_ext_info
+        .as_ref()
+        .is_some_and(|info| !info.events.is_empty())
+    {
+        // Both owners are already ordered by UUID when they are merged.
+        return;
+    }
+    let event_class = if extension_kind == Some("form:DocumentFormExtInfo") {
+        "cfg:DocumentObject"
+    } else {
+        ""
+    };
+    let Some(mut keyed) = body
+        .events
+        .iter()
+        .map(|event| {
+            let identity = form_event_uuid("Form", event_class, &event.name)?;
+            Some((ObjectUuid::parse(identity).ok()?, event.name.as_str()))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    if keyed.is_sorted_by_key(|(uuid, _)| *uuid) {
+        return;
+    }
+
+    // Clean EDT sources can list a single owner's bindings in editor order.
+    // The native managed form record orders the event groups by identifier.
+    keyed.sort_by_key(|(uuid, _)| *uuid);
+    body.native_event_order = Some(NativeFormEventOrder {
+        extension_kind: extension_kind.map(str::to_owned),
+        merged: keyed.into_iter().map(|(_, name)| name.to_owned()).collect(),
+        root: body.events.iter().map(|event| event.name.clone()).collect(),
+        extension: Vec::new(),
+    });
+}
+
 // These files describe the workspace and do not contribute Designer metadata.
 pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
     matches!(
@@ -988,13 +1051,14 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         }
         None => {
             project_designer_script_default(&mut config);
+            project_designer_root_event_order(&mut config);
             let destination = stage.path().join("xml");
             let rendered =
                 render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination, v, None)?;
+                descriptors.write_designer(&destination, v, None, None)?;
                 if v == FormatVersion::new(2, 20) {
                     crate::dcs_defaults::write(
                         &destination,
@@ -1814,6 +1878,62 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_edt_orders_single_owner_native_event_groups_by_identifier() {
+        use morph1c_core::ir::{FormBody, FormEvent, form::NativeFormEventOrder};
+
+        let mut body = FormBody::new();
+        body.events = ["OnCreateAtServer", "ChoiceProcessing"]
+            .into_iter()
+            .map(|name| FormEvent {
+                name: name.to_owned(),
+                handler: format!("Handle{name}"),
+            })
+            .collect();
+        let original_events = body.events.clone();
+        project_form_root_event_order(&mut body);
+        let order = body.native_event_order.as_ref().unwrap();
+        assert_eq!(order.root, ["OnCreateAtServer", "ChoiceProcessing"]);
+        assert_eq!(order.merged, ["ChoiceProcessing", "OnCreateAtServer"]);
+        assert_eq!(body.events, original_events);
+
+        let native_source_order = NativeFormEventOrder {
+            merged: order.root.clone(),
+            ..order.clone()
+        };
+        body.native_event_order = Some(native_source_order.clone());
+        project_form_root_event_order(&mut body);
+        assert_eq!(body.native_event_order, Some(native_source_order));
+
+        body.native_event_order = None;
+        body.events[1].name = "UnknownEvent".to_owned();
+        project_form_root_event_order(&mut body);
+        assert!(body.native_event_order.is_none());
+    }
+
+    #[test]
+    fn clean_edt_uses_the_managed_record_identifier_for_activation_processing() {
+        use morph1c_core::ir::{FormBody, FormEvent};
+
+        let mut body = FormBody::new();
+        body.events = ["OnCreateAtServer", "ActivationProcessing"]
+            .into_iter()
+            .map(|name| FormEvent {
+                name: name.to_owned(),
+                handler: format!("Handle{name}"),
+            })
+            .collect();
+        project_form_root_event_order(&mut body);
+        assert!(body.native_event_order.is_none());
+
+        body.events.reverse();
+        project_form_root_event_order(&mut body);
+        assert_eq!(
+            body.native_event_order.unwrap().merged,
+            ["OnCreateAtServer", "ActivationProcessing"],
+        );
+    }
 
     #[test]
     fn compares_adjacent_edt_form_text_across_entity_boundaries() {

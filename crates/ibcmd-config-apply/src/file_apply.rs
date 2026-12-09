@@ -13,7 +13,7 @@ use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open
 use serde::Serialize;
 
 use crate::portable::{
-    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first,
+    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first_file,
 };
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
@@ -102,7 +102,7 @@ pub fn apply_with_structural_build(
     };
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
-        plan_first(&source.configuration, &options, &now)?
+        plan_first_file(&source.configuration, &options, &now, structural_build)?
     } else {
         let context =
             read_change_context_with_build(&mut session, &source, profile, structural_build)?;
