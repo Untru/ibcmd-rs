@@ -1737,6 +1737,7 @@ struct OverlaySource {
 
 struct CliOverlayCodec<'a> {
     sources: BTreeMap<&'a str, &'a OverlaySource>,
+    is_extension: bool,
 }
 
 impl OverlayCodec for CliOverlayCodec<'_> {
@@ -1753,6 +1754,16 @@ impl OverlayCodec for CliOverlayCodec<'_> {
             .copied()
             .ok_or_else(|| format!("no source was retained for `{key}`"))?;
         let packed = match source.family {
+            OverlaySourceFamily::Module => Err(anyhow::anyhow!(
+                "{} source unexpectedly requested a base entry",
+                source.family.label()
+            )),
+            OverlaySourceFamily::RawAsset | OverlaySourceFamily::CompiledAsset => {
+                Err(anyhow::anyhow!(
+                    "{} source unexpectedly requested a base entry",
+                    source.family.label()
+                ))
+            }
             OverlaySourceFamily::MetadataXml => {
                 compile_or_patch_descriptor_blob(base.packed_payload(), &source.bytes, None)
                     .map(|packed| packed.blob)
@@ -1769,12 +1780,6 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                 pack_form_body_blob_from_form_xml(base.packed_payload(), &source.bytes, None)
                     .map(|packed| packed.blob)
             }
-            OverlaySourceFamily::Module
-            | OverlaySourceFamily::RawAsset
-            | OverlaySourceFamily::CompiledAsset => Err(anyhow::anyhow!(
-                "{} source unexpectedly requested a base entry",
-                source.family.label()
-            )),
         };
         packed.map_err(|error| format!("{error:#}"))
     }
@@ -1786,6 +1791,23 @@ impl OverlayCodec for CliOverlayCodec<'_> {
     ) -> Result<Vec<u8>, String> {
         patch_versions_blob_bytes_allowing_additions(base.packed_payload(), changed_keys, true)
             .map(|patched| patched.blob)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn requires_versions(&self) -> bool {
+        !self.is_extension
+    }
+
+    fn updates_configinfo(&self) -> bool {
+        self.is_extension
+    }
+
+    fn update_configinfo(
+        &mut self,
+        base: &StorageEntry,
+        changed_entries: &[(String, Vec<u8>)],
+    ) -> Result<Vec<u8>, String> {
+        crate::load::update_configinfo_entry(base, changed_entries)
             .map_err(|error| format!("{error:#}"))
     }
 }
@@ -1920,11 +1942,20 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to decode base CF archive: {source}"),
         )
     })?;
+    let has_entry = |name: &str| {
+        archive
+            .image()
+            .entries()
+            .iter()
+            .any(|entry| entry.logical_key().as_str() == name)
+    };
+    let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
         sources: sources
             .iter()
             .map(|source| (source.key.as_str(), source))
             .collect(),
+        is_extension,
     };
     let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
         .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
