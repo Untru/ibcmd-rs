@@ -88,6 +88,22 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// Full-source staging may renew timestamps on otherwise identical rows.
+    pub(super) fn same_row_parts(&self, other: &Self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        let (Some(left), Some(right)) = (self.rows.get(&key), other.rows.get(&key)) else {
+            return false;
+        };
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(before, after)| {
+                before.name == after.name
+                    && before.part == after.part
+                    && before.attributes == after.attributes
+                    && before.data_size == after.data_size
+                    && before.bytes == after.bytes
+            })
+    }
+
     /// Structural metadata does not change physical attribute flags on an
     /// unrelated or already retained row. Timestamps are stage-owned.
     pub(super) fn same_attributes(&self, other: &Self, name: &str) -> bool {

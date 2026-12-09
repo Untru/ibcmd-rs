@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     ExistingStructuralBuild,
-    check::{Rows, is_service},
+    check::{Rows, inventory, is_service},
     structural,
 };
 use crate::snapshot::{ConfigurationSnapshot, StoredTimestamp};
@@ -128,7 +128,7 @@ impl EdsPublication {
                     && !is_service(name)
             }) {
                 ensure!(
-                    active.same_bytes(&staged, name) && active.same_attributes(&staged, name),
+                    active.same_row_parts(&staged, name),
                     "PostgreSQL EDS Field append changes unrelated row {name}"
                 );
             }
@@ -180,13 +180,21 @@ impl EdsPublication {
         ensure!(
             active.same_attributes(&staged, table)
                 && [service::ROOT, service::VERSION].iter().all(|name| {
-                    active.same_bytes(&staged, name) && active.same_attributes(&staged, name)
+                    if postgres_append {
+                        active.same_row_parts(&staged, name)
+                    } else {
+                        active.same_bytes(&staged, name) && active.same_attributes(&staged, name)
+                    }
                 })
                 && active.same_attributes(&staged, service::VERSIONS),
             "File EDS Field stage changes descriptor or service storage identity"
         );
         let prior = active.versions()?;
         let next = staged.versions()?;
+        if postgres_append {
+            inventory(&active, None, &prior, Some(profile))?;
+            inventory(&active, Some(&staged), &next, Some(profile))?;
+        }
         let active_generation = Uuid::parse_str(&prior.generation)?;
         let new_generation = Uuid::parse_str(&next.generation)?;
         ensure!(
