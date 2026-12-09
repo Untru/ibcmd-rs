@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::restructure::caches::{
     facts::ObjectFacts,
     plan::reference_type_slots,
-    slots::{RecordMap, owner_record},
+    slots::{OwnerSlotRole, RecordMap, owner_record},
 };
 
 pub(super) use crate::restructure::caches::root::EXCHANGE_PLAN_KIND as KIND;
@@ -43,9 +43,13 @@ pub(super) fn validate_wire(tree: &Brace) -> Result<Uuid> {
         map.slot(record, "BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
         "unmeasured ExchangePlan BasedOn service consequences"
     );
-    let this_node = map
-        .slot(record, "ThisNode")?
-        .as_atom()
+    let inspected = RecordMap::inspect(KIND, record)?;
+    let this_node = inspected
+        .shared_present_slots()
+        .find_map(|slot| match (slot.role(), slot.actual()) {
+            (OwnerSlotRole::ThisNode, [value]) => value.as_atom(),
+            _ => None,
+        })
         .context("missing ExchangePlan ThisNode")?;
     let this_node = super::wire_uuid(this_node)?;
     ensure!(
