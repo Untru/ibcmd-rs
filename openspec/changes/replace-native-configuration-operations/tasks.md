@@ -316,6 +316,15 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   relation and seed, exact backup, settled repeat and refusal before write.
   [Design](design-first-empty-file-exchange-plan.md).
   [Evidence](evidence/first-empty-file-exchange-plan.md).
+- [ ] 7-file-enum-value-removal (#817). Remove one retained File EnumValue
+  on both exact profiles. Verify typed empty and Undefined conversion,
+  unrelated values, physical indexes, exact staged backup and settled
+  repeat. [Design](design-existing-file-enum-value-removal.md).
+- [ ] 7bf (#817). Publish one retained SQL Server enumeration permutation on
+  both exact builds. Verify the exact ordinal and cache postimages, unchanged
+  schema and table identity, rehearsal, drift refusal and settled repeat.
+  [Design](design-mssql-retained-enum-order.md).
+  [Evidence](evidence/mssql-retained-enum-order.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

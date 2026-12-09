@@ -725,7 +725,8 @@ fn validate_file_role_rights(
 pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
-    allow_addition: bool,
+    file_membership: bool,
+    backend: &str,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
     use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
@@ -733,7 +734,7 @@ pub(super) fn enum_order(
         service_cache::{DB_NAMES, ENUM_KIND, rows},
     };
     use ibcmd_restructure_engine::restructure::bootstrap::{
-        EnumOrderRequest, project_existing_enum_order,
+        EnumOrderRequest, EnumValueChange, project_existing_enum_order,
     };
 
     let old = Rows::new(&source.active)?;
@@ -761,7 +762,6 @@ pub(super) fn enum_order(
     if owners.is_empty() {
         return Ok(None);
     }
-    let backend = if allow_addition { "File" } else { "PostgreSQL" };
     let [owner] = owners.as_slice() else {
         anyhow::bail!("{backend} Enum order requires a single retained Enum");
     };
@@ -826,30 +826,41 @@ pub(super) fn enum_order(
         "{backend} Enum transition requires the bound owner and no unrelated changes: {:?}",
         verdict.reasons
     );
-    let mut adding_value = false;
+    let mut value_change = EnumValueChange::Reorder;
     let mut reordered = false;
     for reason in &verdict.reasons {
         match (reason.rule, &reason.op) {
-            (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added)) if !adding_value => {
+            (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Added))
+                if value_change == EnumValueChange::Reorder =>
+            {
                 ensure!(
-                    allow_addition,
-                    "PostgreSQL Enum order requires retained membership"
+                    file_membership,
+                    "{backend} Enum order requires retained membership"
                 );
-                adding_value = true;
+                value_change = EnumValueChange::Add;
+            }
+            (RuleId::EnumValueAddedOrDropped, Some(ChangeOp::Removed))
+                if file_membership && value_change == EnumValueChange::Reorder =>
+            {
+                value_change = EnumValueChange::Remove;
             }
             (RuleId::EnumValuesReordered, Some(ChangeOp::Reordered)) if !reordered => {
                 reordered = true;
             }
-            _ if allow_addition => anyhow::bail!(
-                "File Enum transition requires one addition or a retained reorder: {:?}",
+            _ if file_membership => anyhow::bail!(
+                "File Enum transition requires one addition, one removal or a retained reorder: {:?}",
                 verdict.reasons
             ),
             _ => anyhow::bail!(
-                "PostgreSQL Enum order requires a retained permutation: {:?}",
+                "{backend} Enum order requires a retained permutation: {:?}",
                 verdict.reasons
             ),
         }
     }
+    ensure!(
+        value_change != EnumValueChange::Remove || !reordered,
+        "File Enum removal also reorders retained values"
+    );
     provider.validate_template_versions(&inputs)?;
     let params = Rows::new(&source.params)?;
     let param = |name| {
@@ -857,7 +868,7 @@ pub(super) fn enum_order(
             .stored(name)
             .with_context(|| format!("missing retained Enum service row {name}"))
     };
-    project_existing_enum_order(&EnumOrderRequest {
+    let projection = project_existing_enum_order(&EnumOrderRequest {
         profile,
         compatibility: facts.compatibility,
         root: root_id,
@@ -868,13 +879,48 @@ pub(super) fn enum_order(
         staged: &staged
             .stored(owner)
             .context("missing staged Enum descriptor")?,
-        adding_value,
+        value_change,
         schema: &DbSchema::parse_strict(&source.published_schema)?,
         db_names: &param(DB_NAMES)?,
         registry: &param(rows::REGISTRY)?,
         xdto: &param(rows::XDTO)?,
-    })
-    .map(Some)
+    })?;
+    if let Some(removed) = projection.transition.removed {
+        require_no_removed_enum_reference(&old, &staged, removed)?;
+    }
+    Ok(Some(projection))
+}
+
+fn require_no_removed_enum_reference(
+    old: &Rows<'_>,
+    staged: &Rows<'_>,
+    removed: uuid::Uuid,
+) -> Result<()> {
+    use ibcmd_restructure::initial::reference_storage_bytes;
+
+    let literal = removed.to_string();
+    let stored = reference_storage_bytes(removed.as_bytes());
+    let little = removed.to_bytes_le();
+    let effective = old.names().chain(staged.names()).collect::<BTreeSet<_>>();
+    for name in effective {
+        if is_service(name) {
+            continue;
+        }
+        let rows = if staged.contains(name) { staged } else { old };
+        let bytes = rows
+            .plain(name)?
+            .with_context(|| format!("missing effective metadata row {name}"))?;
+        ensure!(
+            !bytes
+                .windows(literal.len())
+                .any(|part| part.eq_ignore_ascii_case(literal.as_bytes()))
+                && !bytes
+                    .windows(stored.len())
+                    .any(|part| part == removed.as_bytes() || part == stored || part == little),
+            "effective metadata row {name} references removed EnumValue {removed}"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn check_change(
