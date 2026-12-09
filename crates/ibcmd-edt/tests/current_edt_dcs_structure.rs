@@ -71,7 +71,7 @@ fn current_dcs_framing_round_trips_both_edt_spellings_and_writes_designer_lf() {
         .into_bytes();
     assert_eq!(designer, lf);
     for common in [false, true] {
-        for (source, source_edt_lf) in [(&SOURCE_CRLF[..], false), (lf.as_slice(), true)] {
+        for (source, source_edt_lf) in [(SOURCE_CRLF, false), (lf.as_slice(), true)] {
             let owner_dir = scratch("ibcmd-dcs-structure-");
             let root = owner_dir.path();
             let anchor = root.join("input/Case.mdo");
