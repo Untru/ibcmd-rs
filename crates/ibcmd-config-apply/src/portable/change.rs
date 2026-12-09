@@ -25,7 +25,7 @@ use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
 /// Exact measured builds for an existing structural transition. A
 /// source dialect, compatibility mode or platform release is not a build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ExistingStructuralBuild {
     Platform83_2214,
     Platform85_1529,
@@ -65,7 +65,7 @@ pub struct ChangeContext {
     structural_build: Option<ExistingStructuralBuild>,
     enum_order: EnumOrderBackend,
     file_role_rights: Option<String>,
-    file_eds_field: Option<EdsPublication>,
+    eds_field: Option<EdsPublication>,
     file_report_schema: Option<super::ReportSchemaPublication>,
     retained_template_omission: Option<super::RetainedTemplateOmission>,
 }
@@ -95,7 +95,7 @@ impl ChangeContext {
             structural_build: None,
             enum_order: EnumOrderBackend::Disabled,
             file_role_rights: None,
-            file_eds_field: None,
+            eds_field: None,
             file_report_schema: None,
             retained_template_omission: None,
         })
@@ -121,9 +121,14 @@ impl ChangeContext {
         self
     }
 
-    pub(crate) fn with_mssql_enum_order(mut self, build: ExistingStructuralBuild) -> Self {
+    pub(crate) fn with_mssql_enum_order(
+        mut self,
+        build: ExistingStructuralBuild,
+        mobile_generation: Uuid,
+    ) -> Self {
         self.enum_order = EnumOrderBackend::SqlServer;
         self.structural_build = Some(build);
+        self.mobile_generation = mobile_generation;
         self
     }
 
@@ -132,13 +137,13 @@ impl ChangeContext {
         self
     }
 
-    pub(crate) fn with_file_eds_field(mut self, publication: EdsPublication) -> Self {
-        self.file_eds_field = Some(publication);
+    pub(crate) fn with_eds_field(mut self, publication: EdsPublication) -> Self {
+        self.eds_field = Some(publication);
         self
     }
 
-    pub(crate) fn has_file_eds_field(&self) -> bool {
-        self.file_eds_field.is_some()
+    pub(crate) fn has_eds_field(&self) -> bool {
+        self.eds_field.is_some()
     }
 
     pub(crate) fn with_file_report_schema(
@@ -239,7 +244,7 @@ pub fn plan_change(
     }
     let mut help = Vec::new();
     let mut structural = if enum_order.is_some()
-        || context.has_file_eds_field()
+        || context.has_eds_field()
         || context.file_report_schema.is_some()
         || context.retained_template_omission.is_some()
     {
@@ -316,7 +321,7 @@ pub fn plan_change(
             structural::replace(&mut output.params, &row.name, &row.bytes, true, now)?;
         }
     }
-    if let Some(eds) = &context.file_eds_field {
+    if let Some(eds) = &context.eds_field {
         eds.publish(&mut output, now)?;
     }
     if let Some(schema) = &context.file_report_schema {

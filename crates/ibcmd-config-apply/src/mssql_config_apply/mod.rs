@@ -1936,6 +1936,15 @@ pub fn plan_with_gate(
     })
 }
 
+/// Restore the sealed original stage of one committed retained Enum permutation.
+pub fn recover_retained_enum_order(
+    client: &dyn SqlClient,
+    database: &str,
+    artifact: &std::path::Path,
+) -> Result<()> {
+    first::recover_retained_enum_order(client, database, artifact)
+}
+
 /// Plans and, unless `dry_run`, applies the staged configuration.
 pub fn apply_staged_configuration(
     sql: &SqlExec,
@@ -2047,8 +2056,8 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    if let Some(portable) = &plan.portable {
-        portable.write_recovery(options, &dir, &token)?;
+    let preimages = if let Some(portable) = &plan.portable {
+        Some(portable.write_recovery(options, &dir, &token)?)
     } else {
         recovery::write_recovery(
             client,
@@ -2077,28 +2086,51 @@ pub fn apply_with_gate(
                 appended_existing_rows: &[],
             },
         )?;
-    }
-    plan.report.recovery_dir = Some(dir);
+        None
+    };
+    plan.report.recovery_dir = Some(dir.clone());
     plan.report.timings.recovery_ms = ms(started);
 
     let started = Instant::now();
     crate::cancel::check()?;
-    if let Err(error) = client.run_script(&script, ScriptVariables::Refuse) {
-        // the refusals of the transaction's own checks are typed; a drifted
-        // fingerprint or a failed postcondition stays an ordinary failure
-        if let Some((number, message)) = errors::server_error_of(&error)
-            && let Some(typed) =
-                errors::from_transaction_code(number, &message, &options.database, || {
-                    other_sessions(client, &options.database, &options.own_ras_processes)
-                        .unwrap_or_default()
-                })
-        {
-            return Err(typed);
+    let executed = if let Some(portable) = &plan.portable
+        && portable.seals_enum_commit()
+        && !options.rehearse
+    {
+        portable.commit_enum(
+            client,
+            options,
+            &dir,
+            preimages.context("missing retained Enum preimage receipt")?,
+            &script,
+        )
+    } else {
+        client
+            .run_script(&script, ScriptVariables::Refuse)
+            .map(|()| None)
+    };
+    match executed {
+        Ok(Some(warning)) => plan.report.warnings.push(warning),
+        Ok(None) => {}
+        Err(error) => {
+            // the refusals of the transaction's own checks are typed; a drifted
+            // fingerprint or a failed postcondition stays an ordinary failure
+            if let Some((number, message)) = errors::server_error_of(&error)
+                && let Some(typed) =
+                    errors::from_transaction_code(number, &message, &options.database, || {
+                        other_sessions(client, &options.database, &options.own_ras_processes)
+                            .unwrap_or_default()
+                    })
+            {
+                return Err(typed);
+            }
+            if plan.portable.is_some() {
+                return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
+            }
+            return Err(
+                error.context("the config apply transaction failed; the database is unchanged")
+            );
         }
-        if plan.portable.is_some() {
-            return Err(error.context("the portable publication transaction failed; verify rollback or commit before retrying"));
-        }
-        return Err(error.context("the config apply transaction failed; the database is unchanged"));
     }
     plan.report.timings.sql_ms = ms(started);
     plan.report.executed = !options.rehearse;

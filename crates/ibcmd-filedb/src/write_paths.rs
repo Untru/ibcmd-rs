@@ -21,6 +21,91 @@ pub(crate) struct WritePaths {
     #[cfg(windows)]
     custody: windows::Custody,
 }
+/// Opens regular adjacent files relative to a held directory.
+pub struct ReadDirectory {
+    paths: WritePaths,
+}
+
+impl ReadDirectory {
+    /// Open a directory without following links in the directory chain.
+    pub fn open(path: &Path) -> Result<Self> {
+        let absolute = std::path::absolute(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let ancestors = absolute.ancestors().collect::<Vec<_>>();
+            let mut ancestors = ancestors.into_iter().rev();
+            let root = ancestors
+                .next()
+                .ok_or_else(|| Error::Refused("missing read directory root".into()))?;
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(root)?;
+            let mut paths = WritePaths {
+                parent: root.to_owned(),
+                directory,
+            };
+            for path in ancestors {
+                let directory = paths.open_at(path, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                paths = WritePaths {
+                    parent: path.to_owned(),
+                    directory,
+                };
+            }
+            Ok(Self { paths })
+        }
+        #[cfg(windows)]
+        {
+            let custody = windows::Custody::open(&absolute)?;
+            Ok(Self {
+                paths: WritePaths {
+                    parent: absolute,
+                    custody,
+                },
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = absolute;
+            Err(Error::Refused(
+                "descriptor-bound directory reads are unsupported on this OS".into(),
+            ))
+        }
+    }
+
+    /// Open a regular file by its single adjacent basename.
+    pub fn open_file(&self, name: &str) -> Result<File> {
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+            || name.contains(['/', '\\', ':'])
+        {
+            return Err(Error::Refused(
+                "read requires a single adjacent basename".into(),
+            ));
+        }
+        let path = self.paths.parent.join(name);
+        #[cfg(unix)]
+        {
+            let file = self
+                .paths
+                .open_at(&path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            self.paths.require_binding(&path, &file)?;
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            self.paths.custody.open_read(&path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(Error::Refused(
+                "descriptor-bound file reads are unsupported on this OS".into(),
+            ))
+        }
+    }
+}
+
 impl WritePaths {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let parent = parent(path).to_path_buf();

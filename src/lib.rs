@@ -61,6 +61,7 @@ pub mod mssql_extension_stage;
 pub mod mssql_extension_tree_load;
 pub mod mssql_extensions;
 pub(crate) use ibcmd_mssql_live::mssql_live_artifact;
+pub mod mssql_config_recover;
 pub mod mssql_live_gate;
 pub mod mssql_main_activation;
 mod mssql_managed_worker;

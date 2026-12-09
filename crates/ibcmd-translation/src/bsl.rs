@@ -276,7 +276,8 @@ fn plan_nstr(
             if !uses_context || header.body_start > literal_index {
                 return None;
             }
-            let receiver = literal_assignment(module, &tokens[header.body_start..literal_index])?;
+            let (receiver, direct) =
+                literal_assignment(module, &tokens[header.body_start..literal_index])?;
             let kind = if header.parameters.iter().any(|parameter| {
                 parameter
                     .chars()
@@ -287,9 +288,8 @@ fn plan_nstr(
             } else {
                 "Var"
             };
-            Some(format!(
-                "Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines"
-            ))
+            let key = format!("Method.{name}.{kind}.{receiver}.NStr.{source_key}.Lines");
+            Some((key, direct))
         });
         let module_level = method.is_none();
         let method_key = match method.as_ref() {
@@ -333,12 +333,13 @@ fn plan_nstr(
                 source: &source,
             };
             let mut key = &method_key;
-            if let Some(assignment_key) = &assignment_key {
+            if let Some((assignment_key, direct)) = &assignment_key {
                 let assignment = Lookup {
                     context: Some((options.resource, assignment_key)),
                     ..request
                 };
-                if inferred
+                if *direct && matches!(options.key_case, KeyCase::LanguageToolContext { .. })
+                    || inferred
                     || !matches!(
                         resolve(
                             projects,
@@ -569,7 +570,7 @@ fn formal_parameter<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
     (rest.is_empty() || rest[0].is_punctuation('=')).then_some(name)
 }
 
-fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<&'a str> {
+fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<(&'a str, bool)> {
     let start = tokens
         .iter()
         .enumerate()
@@ -594,15 +595,26 @@ fn literal_assignment<'a>(module: &str, tokens: &[Token<'a>]) -> Option<&'a str>
     let TokenKind::Identifier(name) = first.kind else {
         return None;
     };
+    let qualified = rest.first().is_some_and(|token| token.is_punctuation('.'));
     while let [dot, field, tail @ ..] = rest
         && dot.is_punctuation('.')
         && matches!(field.kind, TokenKind::Identifier(_))
     {
         rest = tail;
     }
-    rest.first()
-        .is_some_and(|token| token.is_punctuation('='))
-        .then_some(name)
+    let (equal, rhs) = rest.split_first()?;
+    if !equal.is_punctuation('=') {
+        return None;
+    }
+    // A simple variable directly assigned a literal has its own context.
+    // Qualified and nested expressions can also have keys at method level.
+    let direct = !qualified
+        && (rhs.is_empty()
+            || matches!(rhs, [function, open]
+                if matches!(function.kind, TokenKind::Identifier(name)
+                    if name.eq_ignore_ascii_case("NStr") || name.to_lowercase() == "нстр")
+                    && open.is_punctuation('(')));
+    Some((name, direct))
 }
 
 fn unsupported(line: usize, reason: &str) -> NstrFinding {

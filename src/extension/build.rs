@@ -9,6 +9,7 @@ use crate::metadata_model::xml::{Element, MetadataXml};
 use crate::metadata_model::{DescriptorContext, ObjectXml};
 use crate::mssql_dump::extension::properties::guid_for;
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
@@ -68,7 +69,7 @@ pub(crate) struct Compilation {
 }
 #[cfg(test)]
 fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_context(root, version, None, None)
+    patch_with_context(root, version, None, None, None)
 }
 
 pub(crate) fn patch_with_context(
@@ -76,8 +77,16 @@ pub(crate) fn patch_with_context(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
+    edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
-    patch_with_context_in(root, version, base_source, extension_source, None)
+    patch_with_source_origin(
+        root,
+        version,
+        base_source,
+        extension_source,
+        None,
+        edt_empty_subsystem_interfaces,
+    )
 }
 
 pub(crate) fn patch_with_context_in(
@@ -86,6 +95,24 @@ pub(crate) fn patch_with_context_in(
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
     scratch_parent: Option<&Path>,
+) -> Result<Compilation> {
+    patch_with_source_origin(
+        root,
+        version,
+        base_source,
+        extension_source,
+        scratch_parent,
+        None,
+    )
+}
+
+fn patch_with_source_origin(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+    extension_source: Option<&Path>,
+    scratch_parent: Option<&Path>,
+    edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
@@ -105,11 +132,12 @@ pub(crate) fn patch_with_context_in(
             message: error.clone(),
         })
         .collect::<Vec<_>>();
-    let stage = match crate::mssql::empty_stage::prepare_empty_stage_with_base(
+    let stage = match crate::mssql::empty_stage::prepare_empty_stage_with_source_origin(
         root,
         Some(version.as_str()),
         base.as_ref(),
         Some(&overrides),
+        edt_empty_subsystem_interfaces.is_some(),
     ) {
         Ok(stage) => stage,
         Err(error) if issues.is_empty() => return Err(error),
@@ -163,6 +191,9 @@ pub(crate) fn patch_with_context_in(
             retained_export: None,
         }
         .into());
+    }
+    if let Some(interfaces) = edt_empty_subsystem_interfaces {
+        append_empty_subsystem_interfaces(&mut entries, interfaces)?;
     }
     let identity = crate::mssql_extension_stage::ConfigInfoIdentity {
         storage_format: stage.context.facts.compatibility,
@@ -232,6 +263,34 @@ pub(crate) fn patch_with_context_in(
         non_source_files,
         materialized_form_assets,
     })
+}
+
+/// Native Designer XML omits the file for a stored command interface with no sections.
+fn append_empty_subsystem_interfaces(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    interfaces: &BTreeMap<String, ObjectUuid>,
+) -> Result<()> {
+    use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+    use ibcmd_compiler_families::compiler::bodies::command_interface::{
+        CommandInterfaceModel, command_interface_plaintext,
+    };
+
+    let route = SourceAssetRegistry
+        .route("Subsystem", SourceAssetRole::CommandInterface)
+        .context("missing Subsystem command-interface route")?;
+    for (source, id) in interfaces {
+        let owner = id.to_string();
+        if !entries.contains_key(&owner) {
+            bail!("missing compiled Subsystem descriptor for {source}");
+        }
+        let Entry::Vacant(row) = entries.entry(format!("{owner}{}", route.suffix())) else {
+            bail!("conflicting Subsystem command-interface body for {source}");
+        };
+        row.insert(crate::module_blob::deflate_raw(
+            &command_interface_plaintext(&CommandInterfaceModel::default())?,
+        )?);
+    }
+    Ok(())
 }
 
 /// Extension descriptors retain the ordinary kind's representation; only the
@@ -825,10 +884,19 @@ pub(crate) fn verify_source(
                 "unexpected file in the exported source",
             ),
         };
+        let message = if path.ends_with("/Ext/Form.xml")
+            && let (Some(expected), Some(actual)) = (expected.get(path), actual.get(path))
+        {
+            form_readback_diagnostic(root, path, expected, actual, descriptors)
+                .map(|detail| format!("{message} ({detail})"))
+                .unwrap_or_else(|| message.to_owned())
+        } else {
+            message.to_owned()
+        };
         issues.push(BuildIssue {
             code,
             element: path.clone(),
-            message: message.into(),
+            message,
         });
     }
     if !issues.is_empty() {
@@ -849,11 +917,71 @@ fn form_source_roundtrip_matches(
     descriptors: &DescriptorContext,
 ) -> Result<bool> {
     use ibcmd_xml::{equal_ignoring_source_formatting, source_defaults};
-    use std::borrow::Cow;
 
     if equal_ignoring_source_formatting(expected, actual) {
         return Ok(true);
     }
+    let expected = project_form_readback(root, relative, expected, actual, descriptors)?;
+    let exact_form = |expected: &[u8]| {
+        equal_ignoring_source_formatting(expected, actual)
+            || source_defaults::form_source_input_equal(expected, actual)
+    };
+    Ok(exact_form(&expected)
+        || source_defaults::project_implicit_form_control_services(&expected)
+            .is_some_and(|projected| exact_form(&projected)))
+}
+
+fn form_readback_diagnostic(
+    root: &Path,
+    relative: &str,
+    expected: &[u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Option<String> {
+    let projected = project_form_readback(root, relative, expected, actual, descriptors).ok()?;
+    let projected = ibcmd_xml::source_defaults::project_implicit_form_control_services(&projected)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(projected);
+    let expected = crate::plan::parse_indexed_xml_values(&projected).ok()?;
+    let actual = crate::plan::parse_indexed_xml_values(actual).ok()?;
+    let describe = |value: Option<&str>| {
+        value.map_or_else(
+            || "absent".to_string(),
+            |text| {
+                let sample: String = text.chars().take(100).collect();
+                format!("{sample:?}")
+            },
+        )
+    };
+    let details = crate::plan::diff_indexed_xml_values(&expected, &actual, &[])
+        .into_iter()
+        .take(6)
+        .map(|diff| {
+            format!(
+                "{}: expected {}, exported {}",
+                diff.path,
+                describe(diff.left.as_deref()),
+                describe(diff.right.as_deref()),
+            )
+        })
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        Some("XML element order or markup differs".into())
+    } else {
+        Some(details.join(" | "))
+    }
+}
+
+fn project_form_readback<'a>(
+    root: &Path,
+    relative: &str,
+    expected: &'a [u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    use ibcmd_xml::source_defaults;
+    use std::borrow::Cow;
+
     let mut expected = Cow::Borrowed(expected);
     if descriptors.source.has_external_form_sources()
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
@@ -862,18 +990,16 @@ fn form_source_roundtrip_matches(
         if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
             && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
         {
-            if let Some(projected) =
-                source_defaults::project_stale_base_form_commands(&expected, &main)
+            let edt_stage = descriptors.source.uses_edt_form_projection();
+            if edt_stage
+                && super::inherited_form_body::is_adopted_extended_managed_form(&descriptor)?
+                && let Some(projected) =
+                    source_defaults::project_adopted_form_without_snapshot_readback(&expected, true)
             {
                 expected = Cow::Owned(projected);
             }
             if let Some(projected) =
-                source_defaults::project_inherited_form_dynamic_list_paths(&expected, &main)
-            {
-                expected = Cow::Owned(projected);
-            }
-            if let Some(projected) =
-                source_defaults::project_inherited_form_row_pictures(&expected, &main)
+                source_defaults::project_adopted_form_inheritance(&expected, &main, edt_stage)
             {
                 expected = Cow::Owned(projected);
             }
@@ -917,18 +1043,35 @@ fn form_source_roundtrip_matches(
     ) {
         expected = Cow::Owned(projected);
     }
-    let exact_form = |expected: &[u8]| {
-        equal_ignoring_source_formatting(expected, actual)
-            || source_defaults::form_source_input_equal(expected, actual)
-    };
-    Ok(exact_form(&expected)
-        || source_defaults::project_implicit_form_control_services(&expected)
-            .is_some_and(|projected| exact_form(&projected)))
+    Ok(expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_empty_subsystem_interface_is_a_stored_body() -> Result<()> {
+        let explicit = "ee000000-0000-4000-8000-00000000012c";
+        let inherited = "ee000000-0000-4000-8000-00000000012d";
+        let interfaces = BTreeMap::from([(
+            "Subsystems/Area/Subsystems/Nested/CommandInterface.cmi".into(),
+            explicit.parse()?,
+        )]);
+        let mut entries = BTreeMap::from([
+            (explicit.into(), Vec::new()),
+            (inherited.into(), Vec::new()),
+        ]);
+        assert!(append_empty_subsystem_interfaces(&mut BTreeMap::new(), &interfaces).is_err());
+        append_empty_subsystem_interfaces(&mut entries, &interfaces)?;
+        assert_eq!(
+            crate::module_blob::inflate_raw(&entries[&format!("{explicit}.1")])?,
+            b"\xef\xbb\xbf{7,0,0,0,0,0,0}"
+        );
+        assert!(!entries.contains_key(&format!("{inherited}.1")));
+        assert!(append_empty_subsystem_interfaces(&mut entries, &interfaces).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {
@@ -964,6 +1107,62 @@ mod tests {
         assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
         assert!(!compare(&native.replace(">0<", ">1<")));
         assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
+
+    #[test]
+    fn cfe_readback_omits_borrowed_pictures_only_for_edt_stages() -> Result<()> {
+        const BASE_UUID: &str = "10000000-0000-4000-8000-000000000002";
+        const RELATIVE: &str = "CommonForms/Example/Ext/Form.xml";
+        let root = source_fixture();
+        let mut context = DescriptorContext::new(&root.0, "2.21")?;
+        std::fs::create_dir_all(root.0.join("CommonForms"))?;
+        std::fs::write(
+            root.0.join("CommonForms/Example.xml"),
+            format!(
+                r#"<MetaDataObject version="2.20"><CommonForm uuid="10000000-0000-4000-8000-000000000003"><Properties><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{BASE_UUID}</ExtendedConfigurationObject><FormType>Managed</FormType></Properties><InternalInfo><PropertyState><Property>Form</Property><State>Extended</State></PropertyState></InternalInfo></CommonForm></MetaDataObject>"#
+            ),
+        )?;
+        let form = |body: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">{body}</Form>"#
+            )
+        };
+        let item = |picture: &str| {
+            format!(
+                r#"<ChildItems><PictureDecoration id="1" name="Logo">{picture}</PictureDecoration></ChildItems>"#
+            )
+        };
+        let original = "<Picture><xr:Ref>CommonPicture.Logo</xr:Ref><xr:LoadTransparent>false</xr:LoadTransparent></Picture>";
+        let edited = original.replace("CommonPicture.Logo", "StdPicture.Information");
+        let main = root.0.join("main-form.xml");
+        std::fs::write(&main, form(&item(original)))?;
+        context
+            .source
+            .set_external_form_sources(BTreeMap::from([(BASE_UUID.to_owned(), main)]));
+        let layout = |active, base| {
+            format!(
+                r#"{}<BaseForm version="2.20">{}</BaseForm>"#,
+                item(active),
+                item(base)
+            )
+        };
+        let inherited = form(&layout(original, original));
+        let overridden = form(&layout(&edited, original));
+        let readback = form(&layout("", ""));
+        let compare = |authored: &str, context: &DescriptorContext| {
+            form_source_roundtrip_matches(
+                &root.0,
+                RELATIVE,
+                authored.as_bytes(),
+                readback.as_bytes(),
+                context,
+            )
+        };
+        assert!(!compare(&inherited, &context)?);
+        context.source.enable_edt_form_projection();
+        assert!(compare(&inherited, &context)?);
+        assert!(!compare(&overridden, &context)?);
+        Ok(())
     }
 
     #[test]

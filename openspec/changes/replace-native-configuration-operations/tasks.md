@@ -325,6 +325,15 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   schema and table identity, rehearsal, drift refusal and settled repeat.
   [Design](design-mssql-retained-enum-order.md).
   [Evidence](evidence/mssql-retained-enum-order.md).
+- [ ] 7bf.1 (#884). Restore a committed retained MSSQL Enum permutation from
+  a same-session seal via the built-in client. Verify the exact original
+  stage and ordinals plus tamper, drift and repeated recovery refusals.
+  [Design](design-mssql-retained-enum-recovery.md).
+- [ ] 7bg (#817). Publish the isolated retained ExternalDataSource Table Field
+  append on PostgreSQL 8.3.27.2214 and 8.5.1.1529. Verify the retained stage,
+  descriptor and exact cached owner bytes on a disposable stage witness.
+  [Design](design-postgres-retained-eds-field.md).
+  [Evidence](evidence/postgres-retained-eds-field.md).
 - [ ] 7bh (#817). Publish the compact first PostgreSQL ExternalDataSource CF
   cohort on 8.3.27.2214 and 8.5.1.1529. Verify schema, caches, exact
   source export, settled repeat and unchanged state after refusal.
