@@ -38,6 +38,43 @@ impl PreparedBaseReferenceImport {
     }
 }
 
+/// Whether a profile carries the independent coordinates of an EDT project
+/// profile: an XML dialect, the MDO project format and an exact tool version.
+fn is_edt_project_profile(profile: &EffectiveProfile) -> bool {
+    profile.xml_dialect.is_some()
+        && profile
+            .constants
+            .get("edt.project-format")
+            .is_some_and(|entry| entry.value == "mdo")
+        && profile.constants.contains_key("edt.tool-version")
+}
+
+/// Renders the EDT project profiles the registry can offer for an explicit
+/// `--source-profile`, in identifier order.
+fn supported_edt_profiles(profiles: &ProfileRegistry) -> String {
+    let mut ids = profiles
+        .profiles()
+        .values()
+        .filter(|profile| is_edt_project_profile(profile))
+        .map(|profile| profile.id.to_string())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.join(", ")
+}
+
+/// Rejects an EDT project profile that declares no evidence. Such a profile
+/// cannot be selected: the refusal happens before any input is read and names
+/// both the profile and the missing field.
+pub(crate) fn require_edt_profile_evidence(profile: &EffectiveProfile) -> Result<()> {
+    if profile.evidence.is_empty() {
+        bail!(
+            "edt-profile-evidence-missing: профиль EDT `{}` не объявляет evidence",
+            profile.id
+        );
+    }
+    Ok(())
+}
+
 fn resolve_edt_profile(
     source_profile: &str,
 ) -> Result<(ConversionOptions, InfobaseConfigSourceVersion)> {
@@ -47,22 +84,20 @@ fn resolve_edt_profile(
         .map_err(|error| anyhow::anyhow!("некорректный профиль EDT `{source_profile}`: {error}"))?;
     let profile = profiles.get(&profile_id).ok_or_else(|| {
         anyhow::anyhow!(
-            "профиль EDT `{source_profile}` не найден (поддерживаются edt-2025.2.3-xml-2.20 и edt-2025.2.3-xml-2.21)"
+            "профиль EDT `{source_profile}` не найден (поддерживаются: {})",
+            supported_edt_profiles(&profiles)
         )
     })?;
-    let is_edt_profile = profile.xml_dialect.is_some()
+    let is_edt_profile = is_edt_project_profile(profile)
         && profile.platform_build.is_none()
-        && profile.storage_profile.is_none()
-        && profile
-            .constants
-            .get("edt.project-format")
-            .is_some_and(|entry| entry.value == "mdo")
-        && profile.constants.contains_key("edt.tool-version");
+        && profile.storage_profile.is_none();
     if !is_edt_profile {
         bail!(
-            "профиль `{source_profile}` не является профилем проекта EDT (ожидается edt-2025.2.3-xml-2.20 или edt-2025.2.3-xml-2.21)"
+            "профиль `{source_profile}` не является профилем проекта EDT (поддерживаются: {})",
+            supported_edt_profiles(&profiles)
         );
     }
+    require_edt_profile_evidence(profile)?;
     let edt_version = profile
         .constants
         .get("edt.tool-version")
@@ -466,4 +501,43 @@ pub(super) fn convert(
     }
     report.ok = true;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_profile_resolves_to_independent_axes() {
+        let (options, source_version) = resolve_edt_profile("edt-2026.2.2-xml-2.20").unwrap();
+        assert_eq!(options.edt_version, "2026.2.2");
+        assert_eq!(options.xml_dialect, "2.20");
+        assert_eq!(options.runtime_version.as_deref(), Some("8.3.27"));
+        assert_eq!(source_version, InfobaseConfigSourceVersion::V2_20);
+    }
+
+    #[test]
+    fn legacy_profiles_still_resolve_through_the_evidence_gate() {
+        let (options, source_version) = resolve_edt_profile("edt-2025.2.3-xml-2.20").unwrap();
+        assert_eq!(options.edt_version, "2025.2.3");
+        assert_eq!(options.xml_dialect, "2.20");
+        assert_eq!(options.runtime_version.as_deref(), Some("8.3.27"));
+        assert_eq!(source_version, InfobaseConfigSourceVersion::V2_20);
+
+        let (options, source_version) = resolve_edt_profile("edt-2025.2.3-xml-2.21").unwrap();
+        assert_eq!(options.edt_version, "2025.2.3");
+        assert_eq!(options.xml_dialect, "2.21");
+        assert_eq!(options.runtime_version.as_deref(), Some("8.5.1"));
+        assert_eq!(source_version, InfobaseConfigSourceVersion::V2_21);
+    }
+
+    #[test]
+    fn unknown_profile_diagnostic_lists_registry_profiles() {
+        let error = resolve_edt_profile("unknown-edt-profile")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("edt-2025.2.3-xml-2.20"), "{error}");
+        assert!(error.contains("edt-2025.2.3-xml-2.21"), "{error}");
+        assert!(error.contains("edt-2026.2.2-xml-2.20"), "{error}");
+    }
 }

@@ -417,10 +417,8 @@ fn require_profile_coordinate(
                 && profile.constants.contains_key("edt.tool-version")
         }
     };
-    if valid {
-        Ok(())
-    } else {
-        Err(failure(
+    if !valid {
+        return Err(failure(
             report,
             PHASE_DECODE,
             "conversion.profile-format-mismatch",
@@ -430,8 +428,22 @@ fn require_profile_coordinate(
                 format.as_str()
             ),
             None,
-        ))
+        ));
     }
+    if format == ConversionFormat::Edt {
+        // Covers external `--profile-dir` profiles too: an evidence-free EDT
+        // profile must be refused before any input is read.
+        edt::require_edt_profile_evidence(profile).map_err(|error| {
+            failure(
+                report,
+                PHASE_DECODE,
+                "conversion.edt-profile-evidence-missing",
+                error.to_string(),
+                None,
+            )
+        })?;
+    }
+    Ok(())
 }
 
 enum DecodedXmlEntry {
