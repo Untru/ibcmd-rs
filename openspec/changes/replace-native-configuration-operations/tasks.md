@@ -330,6 +330,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   descriptor and exact cached owner bytes on a disposable stage witness.
   [Design](design-postgres-retained-eds-field.md).
   [Evidence](evidence/postgres-retained-eds-field.md).
+- [ ] 7bj (#817). Remove the measured trailing nullable String Field from a
+  retained PostgreSQL ExternalDataSource Table on both exact builds. Verify
+  restored Registry, XDTO, EDB and owner vector, retained relation identity,
+  unchanged refusals and settled repeat.
+  [Design](design-postgres-retained-eds-field-inverse.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
