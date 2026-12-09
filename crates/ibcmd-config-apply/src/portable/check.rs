@@ -726,6 +726,7 @@ pub(super) fn enum_order(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     file_membership: bool,
+    backend: &str,
 ) -> Result<Option<ibcmd_restructure_engine::restructure::bootstrap::EnumOrderProjection>> {
     use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId};
     use ibcmd_restructure::{
@@ -761,11 +762,6 @@ pub(super) fn enum_order(
     if owners.is_empty() {
         return Ok(None);
     }
-    let backend = if file_membership {
-        "File"
-    } else {
-        "PostgreSQL"
-    };
     let [owner] = owners.as_slice() else {
         anyhow::bail!("{backend} Enum order requires a single retained Enum");
     };
@@ -839,7 +835,7 @@ pub(super) fn enum_order(
             {
                 ensure!(
                     file_membership,
-                    "PostgreSQL Enum order requires retained membership"
+                    "{backend} Enum order requires retained membership"
                 );
                 value_change = EnumValueChange::Add;
             }
@@ -856,7 +852,7 @@ pub(super) fn enum_order(
                 verdict.reasons
             ),
             _ => anyhow::bail!(
-                "PostgreSQL Enum order requires a retained permutation: {:?}",
+                "{backend} Enum order requires a retained permutation: {:?}",
                 verdict.reasons
             ),
         }
