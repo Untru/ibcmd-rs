@@ -634,19 +634,97 @@ fn nested_object_command_designer_strict_refusal() {
 }
 
 #[test]
-fn nested_object_command_edt_strict_refusal() {
-    assert_nested_object_command_strict_refusal("edt");
+fn nested_object_command_edt_strict_translation_round_trips() {
+    let scratch = crate::common::temp_dir("translation-cli-object-command-edt");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    let output = scratch.join("translated");
+    source(&input, "edt");
+    dictionary(&dict, DICTIONARY);
+    let path = "src/Catalogs/Orders/Orders.mdo";
+    let sibling = r#"<commands uuid="10000000-0000-4000-8000-000000000012"><name>Cancel</name><synonym><key>en</key><value>Cancel order</value></synonym></commands>"#;
+    write(
+        &input,
+        path,
+        &format!(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000010"><name>Orders</name><commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><synonym><key>en</key><value>Print order</value></synonym><toolTip><key>en</key><value>Print order hint</value></toolTip></commands>{sibling}</mdclass:Catalog>"#,
+        ),
+    );
+    let before_input = crate::common::files(&input);
+    let command = |source: &Path| {
+        let mut cmd = interface_command(source, &dict, "edt");
+        cmd.args(["--scope", "Catalogs/Orders/Commands/Print", "--strict"]);
+        cmd
+    };
+    let refused = report(
+        command(&input)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap(),
+        false,
+    );
+    let entries = refused["inventory"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry["status"] == "missing"));
+    assert!(!output.exists());
+
+    write(
+        &dict,
+        "src/Catalogs/Orders/Orders_ro.lstr",
+        "Command.Print.Synonym=Tipărire comandă\nCommand.Print.ToolTip=Tipăriți comanda\nCommand.Cancel.Synonym=Anulare comandă\n",
+    );
+    let before_dict = crate::common::files(&dict);
+    let preview = report(command(&input).arg("--dry-run").output().unwrap(), true);
+    let applied = report(
+        command(&input)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(preview["inventory"], applied["inventory"]);
+    let entries = applied["inventory"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (key, value) in [
+        ("Command.Print.Synonym", "Tipărire comandă"),
+        ("Command.Print.ToolTip", "Tipăriți comanda"),
+    ] {
+        assert!(entries.iter().any(|entry| entry["status"] == "translated"
+            && entry["location"]["resource"] == "Catalogs/Orders/Orders"
+            && entry["location"]["source_path"] == path
+            && entry["location"]["key"] == key
+            && entry["target_language"] == "ro"
+            && entry["value"] == value));
+    }
+
+    let saved = fs::read_to_string(output.join(path)).unwrap();
+    assert!(saved.contains(sibling));
+    assert!(!saved.contains("Anulare comandă"));
+    assert!(saved.contains("<value>Print order</value>"));
+    assert!(saved.contains("<value>Print order hint</value>"));
+    let reopened = report(command(&output).arg("--dry-run").output().unwrap(), true);
+    let entries = reopened["inventory"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["status"] == "unchanged" && entry["value"] == entry["previous"])
+    );
+    assert_eq!(crate::common::files(&input), before_input);
+    assert_eq!(crate::common::files(&dict), before_dict);
 }
 
 #[test]
-fn nested_object_command_non_strict_preserves_descriptor_while_translating_supported_resources() {
+fn nested_object_command_non_strict_translates_supported_resources_by_format() {
     let scratch = crate::common::temp_dir("translation-cli-object-command-nonstrict");
     let dict = scratch.join("dictionary");
     dictionary(&dict, DICTIONARY);
     write(
         &dict,
         "src/Catalogs/Orders/Orders_ro.lstr",
-        "Synonym=Comenzi\n",
+        "Synonym=Comenzi\nCommand.Print.Synonym=Tipărire comandă\nCommand.Print.ToolTip=Tipăriți comanda\n",
     );
     write(
         &dict,
@@ -700,11 +778,25 @@ fn nested_object_command_non_strict_preserves_descriptor_while_translating_suppo
         let applied = report(run().arg("--output").arg(&dest).output().unwrap(), true);
         assert_eq!(preview["inventory"], applied["inventory"]);
         let entries = applied["inventory"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 3, "{format}: {applied}");
-        assert!(entries.iter().any(|entry| entry["status"] == "unsupported"
-            && entry["location"]["resource"] == "Catalogs/Orders/Commands/Print"
-            && entry["location"]["source_path"] == path
-            && entry["location"]["key"].is_null()));
+        if format == "xml" {
+            assert_eq!(entries.len(), 3, "{format}: {applied}");
+            assert!(entries.iter().any(|entry| entry["status"] == "unsupported"
+                && entry["location"]["resource"] == "Catalogs/Orders/Commands/Print"
+                && entry["location"]["source_path"] == path
+                && entry["location"]["key"].is_null()));
+        } else {
+            assert_eq!(entries.len(), 4, "{format}: {applied}");
+            for (key, caption) in [
+                ("Command.Print.Synonym", "Tipărire comandă"),
+                ("Command.Print.ToolTip", "Tipăriți comanda"),
+            ] {
+                assert!(entries.iter().any(|entry| entry["status"] == "translated"
+                    && entry["location"]["resource"] == "Catalogs/Orders/Orders"
+                    && entry["location"]["source_path"] == path
+                    && entry["location"]["key"] == key
+                    && entry["value"] == caption));
+            }
+        }
         assert!(entries.iter().any(|entry| entry["status"] == "translated"
             && entry["location"]["resource"] == "Catalogs/Orders/Orders"
             && entry["value"] == "Comenzi"));
@@ -722,11 +814,18 @@ fn nested_object_command_non_strict_preserves_descriptor_while_translating_suppo
             }
         }
         let translated_descriptor = std::str::from_utf8(&after[path]).unwrap();
-        assert_eq!(
-            translated_descriptor.matches(command).count(),
-            1,
-            "the complete inline command must remain byte-identical"
-        );
+        if format == "xml" {
+            assert_eq!(
+                translated_descriptor.matches(command).count(),
+                1,
+                "the complete Designer inline command must remain byte-identical"
+            );
+        } else {
+            assert!(translated_descriptor.contains("<value>Tipărire comandă</value>"));
+            assert!(translated_descriptor.contains("<value>Tipăriți comanda</value>"));
+            assert!(translated_descriptor.contains("<value>Print order</value>"));
+            assert!(translated_descriptor.contains("<value>Print order hint</value>"));
+        }
         assert!(translated_descriptor.contains("Order labels"));
         assert!(translated_descriptor.contains("Comenzi"));
         assert!(!translated_descriptor.contains("Nu traduce comanda"));
