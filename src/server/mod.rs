@@ -22,6 +22,7 @@
 
 mod agent;
 mod apply;
+mod extensions;
 mod sql_stage;
 pub use agent::{AgentArgs, run_agent};
 pub use sql_stage::run_worker as run_sql_stage_worker;
@@ -66,6 +67,12 @@ pub const METHODS: &[&str] = &[
     "config/pending",
     "config/apply",
     "config/apply/prepare",
+    "extensions/list",
+    "extensions/export",
+    "extensions/import/prepare",
+    "extensions/import",
+    "extensions/apply/prepare",
+    "extensions/apply",
     "translation/list",
     "translation/preview",
 ];
@@ -276,6 +283,7 @@ fn work(
         entries: Vec::new(),
         sessions: HashMap::new(),
         import_plans: HashMap::new(),
+        extension_import_plans: HashMap::new(),
         connection_epoch: 0,
         agent,
     };
@@ -482,6 +490,7 @@ struct State {
     /// Open infobases by id.
     sessions: HashMap<String, Session>,
     import_plans: HashMap<String, (String, u64, PreparedImportPlan)>,
+    extension_import_plans: HashMap<String, (String, u64, extensions::PreparedExtensionImport)>,
     connection_epoch: u64,
     agent: Option<agent::Bound>,
 }
@@ -515,6 +524,7 @@ impl State {
             if mapped.publication {
                 self.sessions.clear();
                 self.import_plans.clear();
+                self.extension_import_plans.clear();
                 self.connection_epoch = self.connection_epoch.wrapping_add(1);
             }
             if let (Ok(value), Some(stage)) = (&mut result, mapped.stage) {
@@ -539,6 +549,7 @@ impl State {
                 self.shutdown.store(true, Ordering::SeqCst);
                 self.sessions.clear();
                 self.import_plans.clear();
+                self.extension_import_plans.clear();
                 Ok(Value::Null)
             }
             "infobases/list" => self.list(),
@@ -553,6 +564,12 @@ impl State {
             "config/pending" => self.pending(parse(params)?),
             "config/apply" => self.apply_config(parse(params)?),
             "config/apply/prepare" => self.prepare_apply(parse(params)?),
+            "extensions/list" => self.list_extensions(parse(params)?),
+            "extensions/export" => self.export_extension(parse(params)?),
+            "extensions/import/prepare" => self.prepare_extension_import(parse(params)?),
+            "extensions/import" => self.import_extension(parse(params)?),
+            "extensions/apply/prepare" => self.prepare_extension_apply(parse(params)?),
+            "extensions/apply" => self.apply_extension(parse(params)?),
             "translation/list" => self.translation_list(),
             "translation/preview" => self.translation_preview(parse(params)?),
             other => Err(RpcError::new(

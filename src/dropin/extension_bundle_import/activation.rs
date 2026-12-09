@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Serialize)]
-pub(in crate::dropin) struct Report {
+pub(crate) struct Report {
     extension: String,
     pub no_op: bool,
     applied: bool,
@@ -89,6 +89,22 @@ pub(in crate::dropin) fn run_cli(
         }
         Err(error) => report.fail(APPLY, &format!("{error:#}")),
     }
+}
+
+pub(crate) fn apply_direct(common: &Common) -> Result<Report> {
+    use super::super::parse::{ApplyRequest, DynamicMode, ExclusivityMode, SessionTerminate};
+    let request = ApplyRequest {
+        common: common.clone(),
+        force: false,
+        dynamic: DynamicMode::Disable,
+        session_terminate: SessionTerminate::Disable,
+        session_terminate_message: None,
+        exclusivity: ExclusivityMode::Sql,
+        backup: crate::mssql_config_apply::BackupPolicy::None,
+        expected_stage: None,
+    };
+    let config = resolve(common)?;
+    run(&request, &config)
 }
 
 fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -> Result<Report> {

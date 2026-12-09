@@ -1,5 +1,5 @@
 //! Existing local extension staging, never registration or activation.
-pub(super) mod activation;
+pub(crate) mod activation;
 mod file;
 mod mssql;
 mod physical_census;
@@ -504,7 +504,7 @@ fn resolve(common: &Common) -> Result<ConnectionConfig> {
 }
 
 #[derive(Serialize)]
-pub(super) struct Report {
+pub(crate) struct Report {
     source_version: String,
     changed: Vec<String>,
     unchanged: Vec<String>,
@@ -580,7 +580,7 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
     })
 }
 
-pub(super) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
+pub(crate) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let input = Input::Bundle(SourceBundle::open(&request.path)?);
     run(&request.common, input)
@@ -602,7 +602,7 @@ pub(super) fn run_all(mut request: ImportAllExtensionsRequest) -> i32 {
     }
 }
 
-pub(super) fn load(request: &LoadRequest) -> Result<Report> {
+pub(crate) fn load(request: &LoadRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let name = request
         .common

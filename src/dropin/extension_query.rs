@@ -50,7 +50,7 @@ pub(super) fn run(mut common: Common, name: Option<String>) -> i32 {
     }
 }
 
-fn read(common: &Common) -> Result<Vec<NativeRegistryEntry>> {
+pub(crate) fn read(common: &Common) -> Result<Vec<NativeRegistryEntry>> {
     let _engine = ibcmd_cancel::engine();
     let config = postgres_apply::resolve(common)?;
     if let Some(path) = &config.file_infobase {

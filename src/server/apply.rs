@@ -165,6 +165,7 @@ impl State {
         .map_err(failure)?;
         // Do not turn a successful publication into a cancellation afterwards.
         self.import_plans.clear();
+        self.extension_import_plans.clear();
         output.log(
             "info",
             format!("config/apply: {mode_label} apply completed"),
