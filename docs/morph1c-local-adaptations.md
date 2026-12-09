@@ -138,3 +138,35 @@ PeriodField, PlannerField, PDFDocumentField, ProgressBarField, TextDocumentField
 SpreadsheetDocumentField, TrackBarField, ImageField) and the planner settings
 sidecar (`PlannerSettings.pnrs`) are not yet modelled; those controls still fail
 closed. They are outside this approved scope and require a separate change.
+
+## Additional approved scope: current-EDT forms/planner/body framing (2026-12-09/10, PoC)
+
+The repository owner asked to finish the real ЗУП conversion ("добивай"). The
+exact committed adaptation paths and SHA-256 values are recorded in
+`LOCAL-FILES.json` (45 refreshed entries and 3 added files at the time of
+writing). This remains a local PoC scope; an upstream merge needs the
+maintainer's explicit approval of the exact paths, behaviour and commit scope.
+Behaviour is closed (unknown node/attribute/value → typed error):
+
+- Current-EDT control `extInfo` model completion for 18 rare control/family
+  kinds (CalendarField `maxHeight`, ProgressBarField `borderColor`,
+  PlannerField drag/hyperlink fields, InputField/LabelField auto-font ref 0,
+  SysEnum `ComparisonType`, Button `core:TypeDescriptionValue`, DCS
+  `inputParameters`, empty `StructureItemGroup`, `xmlns:core_1` binding and the
+  witnessed unbound `core` prefix, FormField without `<type>`, zero-width and
+  empty-extInfo handling), each matched against the installed-EDT 2026.2.2
+  Designer reference.
+- Typed planner-settings sidecar: new `ir/form/planner.rs` and
+  `formats-xml/form/planner.rs` model the EDT `PlannerSettings.pnrs` and the
+  Designer `<Settings xsi:type="pl:Planner">` block, with pipeline attach/emit,
+  `form:PlannerExtInfo` marker and typed sidecar comparison; 6/6 witnessed ZUP
+  pairs round-trip byte-for-byte.
+- Body accounting/framing for the ZUP project: NFC path matching for macOS NFD
+  source names, source-only LF facets for DCS-template, TextDocument,
+  HTMLDocument-manifest, ConditionalAppearance and GraphicalScheme bodies,
+  Designer BSL line endings, typed-semantic accounting for form bodies and
+  list-settings sidecars, and orphan-module retention; `convert` of the ZUP
+  project now completes (exit 0).
+- One new dependency: `unicode-normalization = "0.1"` for the NFC path match. The
+  package was already present transitively in the dependency graph
+  (stringprep/ibcmd-postgres), so no new package or version enters the SBOM.
