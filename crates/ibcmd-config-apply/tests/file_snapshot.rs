@@ -6,10 +6,25 @@ use std::{
 };
 
 use ibcmd_config_apply::{
+    file_apply::apply_with_structural_build,
+    portable::ExistingStructuralBuild,
     restructure::bootstrap::BootstrapProfile,
     snapshot::{ActiveConfiguration, StoredTimestamp, file},
 };
-use ibcmd_filedb::{ConfigRow, FileDb, Timestamp, open_for_write};
+use ibcmd_filedb::{Cell, ConfigRow, FileDb, Timestamp, open_for_write};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    names::DbNames,
+    service_cache::{CACHE_C77BC206, DB_NAMES, rows},
+};
+use ibcmd_restructure_engine::{
+    restructure::caches::{
+        help_props::HelpProps, names_tables::NamesTables, type_index::TypeIndex,
+        xdto_types::XdtoModel,
+    },
+    si,
+};
+use sha2::{Digest, Sha256};
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -18,7 +33,7 @@ impl Drop for Scratch {
     }
 }
 
-fn fixture(name: &str) -> Scratch {
+fn scratch() -> Scratch {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ibcmd-file-snapshot-{}-{}",
@@ -26,7 +41,11 @@ fn fixture(name: &str) -> Scratch {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&path).unwrap();
-    let scratch = Scratch(path);
+    Scratch(path)
+}
+
+fn fixture(name: &str) -> Scratch {
+    let scratch = scratch();
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../tests/fixtures/file-infobase/{name}.1CD.gz"));
     let mut bytes = Vec::new();
@@ -35,6 +54,252 @@ fn fixture(name: &str) -> Scratch {
         .unwrap();
     fs::write(scratch.0.join("1Cv8.1CD"), bytes).unwrap();
     scratch
+}
+
+fn check_first_empty_exchange_node(
+    profile: BootstrapProfile,
+    build: ExistingStructuralBuild,
+    fixture_version: &str,
+    expected_stage: &str,
+    expected_applied: &str,
+) {
+    let fixture_root = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_EMPTY_EXCHANGE_ORACLE")
+            .expect("point IBCMD_TEST_EMPTY_EXCHANGE_ORACLE to the checked first-exchange corpus"),
+    )
+    .join(fixture_version)
+    .join("one-empty");
+    let staged = fixture_root.join("staged.1CD");
+    let applied = fixture_root.join("applied.1CD");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(staged).unwrap())),
+        expected_stage
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&applied).unwrap())),
+        expected_applied
+    );
+    let input = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_EMPTY_EXCHANGE_INPUT")
+            .expect("provide the freshly staged own ExchangePlan/Language projection"),
+    );
+    let bytes = fs::read(input).unwrap();
+    let scratch = scratch();
+    let database = scratch.0.join("1Cv8.1CD");
+    fs::write(&database, &bytes).unwrap();
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    let mut baseline = FileDb::open(&database).unwrap();
+    assert!(baseline.config_rows("CONFIG").unwrap().is_empty());
+    assert!(!baseline.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(baseline.table("_Node53").is_none());
+    let baseline_tables = baseline
+        .tables()
+        .map(|table| table.name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    drop(baseline);
+
+    let refusal = apply_with_structural_build(&scratch.0, Some(profile), None, None).unwrap_err();
+    assert!(format!("{refusal:#}").contains("schema/service generation for ExchangePlan"));
+    assert_eq!(fs::read(&database).unwrap(), bytes);
+    assert!(!backup.exists());
+
+    let report = apply_with_structural_build(&scratch.0, Some(profile), None, Some(build))
+        .unwrap_or_else(|error| {
+            assert_eq!(fs::read(&database).unwrap(), bytes);
+            assert!(!backup.exists());
+            panic!("first ExchangePlan publication refused before writing: {error:#}");
+        });
+    assert!(!report.nothing_to_apply && report.created_tables == 1);
+    assert_eq!(fs::read(&backup).unwrap(), bytes);
+
+    let mut expected = FileDb::open(&applied).unwrap();
+    let mut actual = FileDb::open(&database).unwrap();
+    let node = "_Node53";
+    let native_table = expected.table(node).unwrap();
+    let actual_table = actual.table(node).unwrap();
+    let actual_tables = actual
+        .tables()
+        .map(|table| table.name.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        actual_tables
+            .difference(&baseline_tables)
+            .collect::<Vec<_>>(),
+        vec![&actual_table.name]
+    );
+    assert!(baseline_tables.is_subset(&actual_tables));
+    assert_eq!(actual_table.fields, native_table.fields);
+    assert_eq!(actual_table.indexes, native_table.indexes);
+    let expected_rows = expected.rows(node).unwrap();
+    let actual_rows = actual.rows(node).unwrap();
+    let [native] = expected_rows.as_slice() else {
+        panic!("expected one native current node");
+    };
+    let [row] = actual_rows.as_slice() else {
+        panic!("expected one published current node");
+    };
+    assert_eq!(row.len(), 9);
+    assert_eq!(row[1..8], native[1..8]);
+    let Cell::Binary(reference) = &row[0] else {
+        panic!("expected stored current node reference");
+    };
+    assert!(reference.len() == 16 && reference.iter().any(|byte| *byte != 0));
+    assert_ne!(row[0], native[0], "current node requires a new identity");
+    assert_ne!(
+        row[0], row[7],
+        "physical reference must differ from ThisNode"
+    );
+    assert!(matches!(&row[8], Cell::DateTime(time) if time.0 != [0; 7]));
+    assert_ne!(
+        row[8], native[8],
+        "current node requires the publication clock"
+    );
+    assert_eq!(actual.verify_table_indexes(node).unwrap(), 4);
+    assert_eq!(expected.verify_table_indexes(node).unwrap(), 4);
+    check_exchange_services(&mut actual, &mut expected);
+    assert!(!actual.config_rows("CONFIG").unwrap().is_empty());
+    assert!(actual.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(actual);
+
+    let before_repeat = fs::read(&database).unwrap();
+    let repeated =
+        apply_with_structural_build(&scratch.0, Some(profile), None, Some(build)).unwrap();
+    assert!(repeated.nothing_to_apply);
+    assert_eq!(fs::read(database).unwrap(), before_repeat);
+    assert_eq!(fs::read(backup).unwrap(), bytes);
+}
+
+fn check_exchange_services(actual: &mut FileDb, oracle: &mut FileDb) {
+    const OWNER: &str = "669b0d42-64bf-5bb6-ae8c-98636030efc1";
+    let read = |database: &mut FileDb| {
+        database
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.file_name.to_lowercase(), row))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let actual = read(actual);
+    let oracle = read(oracle);
+    for service in [
+        rows::TYPE_INDEX,
+        rows::NAMES_TABLES,
+        rows::HELP_PROPS,
+        rows::XDTO,
+        rows::REGISTRY,
+        CACHE_C77BC206,
+        DB_NAMES,
+    ] {
+        let key = service.to_lowercase();
+        assert_eq!(actual[&key].part_no, 0);
+        assert_eq!(oracle[&key].part_no, 0);
+        let observed = inflate_complete_row(&actual[&key].binary).unwrap();
+        let native = inflate_complete_row(&oracle[&key].binary).unwrap();
+        match service {
+            rows::TYPE_INDEX => {
+                let find = |content: &[u8]| {
+                    TypeIndex::parse(content)
+                        .unwrap()
+                        .sections
+                        .into_iter()
+                        .flat_map(|section| section.entries)
+                        .find(|entry| entry.object == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::NAMES_TABLES => {
+                let find = |content: &[u8]| {
+                    NamesTables::parse(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.object == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::HELP_PROPS => {
+                let find = |content: &[u8]| {
+                    HelpProps::parse(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.key == OWNER)
+                        .unwrap()
+                };
+                assert_eq!(find(&observed).props, find(&native).props);
+            }
+            rows::REGISTRY => {
+                let find = |content: &[u8]| {
+                    let registry = si::parse(content).unwrap();
+                    let record = registry
+                        .records
+                        .iter()
+                        .find(|record| record.uuid == OWNER)
+                        .unwrap();
+                    (
+                        record.parent.clone(),
+                        record.name.clone(),
+                        registry.classes[record.kind].clone(),
+                    )
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            DB_NAMES => {
+                let find = |content: &[u8]| {
+                    DbNames::parse_strict(content)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.uuid == OWNER && entry.kind == "Node")
+                        .unwrap()
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            rows::XDTO => {
+                let find = |content: &[u8]| {
+                    let xml = XdtoModel::parse(content).unwrap().xml;
+                    let reference = xml
+                        .lines()
+                        .find(|line| line.contains("ExchangePlanRef.CovTemplate"))
+                        .unwrap();
+                    let (_, tail) = xml
+                        .split_once("<objectType name=\"ExchangePlanObject.CovTemplate\">")
+                        .unwrap();
+                    let (body, _) = tail.split_once("</objectType>").unwrap();
+                    (reference.to_owned(), body.to_owned())
+                };
+                assert_eq!(find(&observed), find(&native));
+            }
+            CACHE_C77BC206 => assert_eq!(observed, native),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the explicit frozen 8.3.27.2214 exchange-plan oracle"]
+fn first_empty_exchange_node_file_83() {
+    check_first_empty_exchange_node(
+        BootstrapProfile::Platform83,
+        ExistingStructuralBuild::Platform83_2214,
+        "8.3.27.2214",
+        "bb29b5832eb6f756b998e609aed21b78b1ddf0c0f1d32928f4aa33880ec1d5b1",
+        "0233a294caeeedd5c153aaf639f5f60f8eee0ce146c1c14ab4f40d21e4b91ab0",
+    );
+}
+
+#[test]
+#[ignore = "requires the explicit frozen 8.5.1.1529 exchange-plan oracle"]
+fn first_empty_exchange_node_file_85() {
+    check_first_empty_exchange_node(
+        BootstrapProfile::Platform85,
+        ExistingStructuralBuild::Platform85_1529,
+        "8.5.1.1529",
+        "41c7f15a001e5ef7f861c13e93bd5ca274b1fde7c961731174ae52873b0db935",
+        "ef758bcabb42d37ef6ed281fc65d79c43d7bcb80188a8108bb356b0184979f67",
+    );
 }
 
 fn staged_tiny() -> Scratch {

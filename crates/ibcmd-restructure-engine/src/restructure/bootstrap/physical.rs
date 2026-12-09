@@ -17,8 +17,8 @@ use crate::restructure::caches::{
     type_sets::TypeSets,
     xdto_types::{
         Family, InitialEnumeration, InitialObject, RefNames, XdtoModel, attribute_property,
-        document_standard_properties, section_property_line, section_row_block,
-        standard_properties,
+        document_standard_properties, exchange_plan_standard_properties, section_property_line,
+        section_row_block, standard_properties,
     },
 };
 use crate::restructure::{
@@ -38,8 +38,8 @@ use ibcmd_restructure::service_cache::{
 use std::collections::BTreeMap;
 
 use super::{
-    accumulation_registers, constants, external_sources, generated_types, information_registers,
-    nested_external_sources, type_dependencies::Dependencies,
+    accumulation_registers, constants, exchange_plan, external_sources, generated_types,
+    information_registers, nested_external_sources, type_dependencies::Dependencies,
 };
 
 pub(super) struct PhysicalBootstrap {
@@ -71,6 +71,10 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
+    pub exchange_plan: Option<(
+        &'a exchange_plan::ExchangePlan,
+        ibcmd_restructure::initial::InitialDateTime,
+    )>,
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub publication_identity: uuid::Uuid,
     pub constants: &'a [super::constants::Constant],
@@ -97,6 +101,7 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
+        exchange_plan,
         scheduled_jobs,
         publication_identity,
         constants,
@@ -160,6 +165,7 @@ pub(super) fn build(
     }
     if created.is_empty()
         && enumerations.is_empty()
+        && exchange_plan.is_none()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
@@ -340,6 +346,7 @@ pub(super) fn build(
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
+        .and_then(|count| count.checked_add(usize::from(exchange_plan.is_some())))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(register_allocations))
         .and_then(|count| count.checked_add(accumulation_allocations))
@@ -364,6 +371,13 @@ pub(super) fn build(
     }
     // First application allocates all main tables before each owner's
     // attributes and sections. Incremental creation has a different order.
+    if let Some((exchange, _)) = exchange_plan {
+        ensure!(
+            common.applying(&exchange.facts.uuid).is_empty(),
+            "unmeasured common attribute on initial empty File ExchangePlan"
+        );
+        running.allocate(&exchange.facts.uuid, exchange_plan::TABLE_KIND)?;
+    }
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
     }
@@ -436,6 +450,29 @@ pub(super) fn build(
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+    let exchange_number = exchange_plan
+        .map(|(exchange, _)| {
+            running
+                .names_after
+                .number_of(&exchange.facts.uuid, exchange_plan::TABLE_KIND)
+                .context("initial ExchangePlan has no Node number")
+        })
+        .transpose()?;
+    if let Some(((exchange, _), table_number)) = exchange_plan.zip(exchange_number) {
+        let facts = &exchange.facts;
+        table_names.entries.push(
+            NewTable {
+                kind: &facts.kind,
+                name: &facts.name,
+                object: &facts.uuid,
+                table_number,
+                ref_type_id: &facts.generated_type("Ref")?.type_id,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
+    }
     for item in &created {
         let number = running
             .names_after
@@ -550,6 +587,12 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
+    if let Some(((exchange, clock), number)) = exchange_plan.zip(exchange_number) {
+        let generated = exchange.initial_node(number, publication_identity, clock)?;
+        schema.insert_rebuilt(generated.schema_entry);
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
+    }
     super::scheduled_jobs::append_tables(
         scheduled_jobs,
         &running.names_after,
@@ -604,6 +647,46 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
+    if let Some((exchange, _)) = exchange_plan {
+        let facts = &exchange.facts;
+        let types = reference_type_slots(facts)?;
+        sets.add_object(
+            exchange_plan::KIND,
+            &types
+                .iter()
+                .map(|slot| (slot.index, slot.type_id.clone()))
+                .collect::<Vec<_>>(),
+        )?;
+        sections.push(Section {
+            class: class_of_kind(exchange_plan::KIND)
+                .context("missing ExchangePlan class")?
+                .to_owned(),
+            entries: vec![Entry {
+                object: facts.uuid.clone(),
+                types,
+            }],
+        });
+        help.entries.push(HelpProps::exchange_plan_entry(facts)?);
+        for property in [
+            "ListPresentation",
+            "ExtendedListPresentation",
+            "ObjectPresentation",
+            "ExtendedObjectPresentation",
+            "Explanation",
+        ] {
+            let pairs = facts.localized(property)?;
+            if !pairs.is_empty() {
+                synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+            }
+        }
+        xdto.push(InitialObject {
+            family: Family::ExchangePlan,
+            name: &facts.name,
+            standard_lines: exchange_plan_standard_properties(&facts.name),
+            attribute_lines: Vec::new(),
+            section_blocks: Vec::new(),
+        });
+    }
     for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
         let kind = object_kind.metadata_kind();
         let items = created

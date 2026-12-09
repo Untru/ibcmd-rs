@@ -75,6 +75,8 @@ pub enum InitialValue {
     UnsignedDecimal(u64),
     ZeroDecimal,
     Binary16([u8; 16]),
+    /// The first File record's rowversion is bound to the new storage object.
+    FileRowVersion,
     /// An instance identity derived from the original publication generation.
     GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
@@ -100,6 +102,17 @@ pub enum InitialValue {
 pub struct InitialDateTime([u16; 6]);
 
 impl InitialDateTime {
+    pub fn from_bcd(bytes: [u8; 7]) -> Result<Self> {
+        let mut parts = [0; 7];
+        for (part, byte) in parts.iter_mut().zip(bytes) {
+            let (high, low) = (byte >> 4, byte & 0xf);
+            ensure!(high <= 9 && low <= 9, "invalid BCD initial record clock");
+            *part = u16::from(high) * 10 + u16::from(low);
+        }
+        let [century, year, month, day, hour, minute, second] = parts;
+        Self::new([century * 100 + year, month, day, hour, minute, second])
+    }
+
     pub fn new(parts: [u16; 6]) -> Result<Self> {
         let value = Self(parts);
         ensure!(
@@ -169,6 +182,9 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::FileRowVersion, SqlType::Timestamp) => {
+                column.name.eq_ignore_ascii_case("_Version")
+            }
             (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => column.name.ends_with("_RTRef"),
             (Self::Boolean(_), SqlType::Boolean) => true,
@@ -278,7 +294,7 @@ impl InitialTableRows {
             ensure!(
                 !column.identity
                     && !column.nullable
-                    && matches!(
+                    && (matches!(
                         column.sql_type,
                         SqlType::Reference
                             | SqlType::Binary(1 | 4 | 16)
@@ -289,7 +305,7 @@ impl InitialTableRows {
                             | SqlType::NChar(1..)
                             | SqlType::DateTime2
                             | SqlType::VarBinaryMax
-                    ),
+                    ) || column.sql_type == SqlType::Timestamp && self.rows.len() == 1),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name

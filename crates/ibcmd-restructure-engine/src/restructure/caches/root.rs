@@ -100,12 +100,16 @@ pub fn collection_of<'a>(collections: &'a [Collection], class: &str) -> Result<&
 pub const CATALOG_CLASS: &str = ibcmd_format_schema::configuration_root::CATALOG_CLASS_ID;
 /// The collection of the documents.
 pub const DOCUMENT_CLASS: &str = ibcmd_format_schema::configuration_root::DOCUMENT_CLASS_ID;
+pub(crate) const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
 
 /// The root collection of a kind (the inverse of [`kind_of_class`] for the kinds the caches know).
 pub fn class_of_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_CLASS),
         "Document" => Some(DOCUMENT_CLASS),
+        EXCHANGE_PLAN_KIND => ibcmd_format_schema::configuration_root::ROOT_CLASSES
+            .iter()
+            .find_map(|&(class, stored_kind)| (stored_kind == kind).then_some(class)),
         _ => None,
     }
 }

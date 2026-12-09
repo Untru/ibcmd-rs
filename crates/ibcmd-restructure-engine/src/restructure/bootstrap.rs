@@ -10,6 +10,7 @@ mod common_commands;
 mod constants;
 mod declared_separation;
 mod enumerations;
+mod exchange_plan;
 mod existing_enum_order;
 pub use existing_enum_order::{
     EnumOrderProjection, EnumOrderRequest, EnumOrderTransition, EnumOrdinals, EnumValueChange,
@@ -212,7 +213,16 @@ fn normalized<'a>(
 /// physical schema or caches are not implemented is refused before a plan is
 /// returned; callers must not substitute promotion-only success for that error.
 pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
-    plan_with_retained_external_sources(input, options, false)
+    plan_with(input, options, false, None)
+}
+
+/// Plan the measured empty ExchangePlan on a File target with an exact build.
+pub fn plan_file_exchange(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    clock: ibcmd_restructure::initial::InitialDateTime,
+) -> Result<BootstrapPlan> {
+    plan_with(input, options, false, Some(clock))
 }
 
 /// Reconstruct the complete known external-source service graph for held
@@ -222,13 +232,14 @@ pub fn plan_postgres_recovery(
     input: &BootstrapInput,
     options: &BootstrapOptions,
 ) -> Result<BootstrapPlan> {
-    plan_with_retained_external_sources(input, options, true)
+    plan_with(input, options, true, None)
 }
 
-fn plan_with_retained_external_sources(
+fn plan_with(
     input: &BootstrapInput,
     options: &BootstrapOptions,
     retained_external_sources: bool,
+    exchange_clock: Option<ibcmd_restructure::initial::InitialDateTime>,
 ) -> Result<BootstrapPlan> {
     ensure!(
         input.active_rows.is_empty(),
@@ -391,7 +402,8 @@ fn plan_with_retained_external_sources(
                 | ENUM_KIND
                 | COMMON_PICTURE_KIND
                 | COMMON_TEMPLATE_KIND
-        ) || registry_only::admitted(kind);
+        ) || registry_only::admitted(kind)
+            || kind == exchange_plan::KIND && exchange_clock.is_some();
         ensure!(
             supported_kind,
             "first-application schema/service generation for {kind} is not implemented"
@@ -402,6 +414,17 @@ fn plan_with_retained_external_sources(
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let row = inflate_complete_row(blob)?;
             let tree = parse_row_strict(&row)?;
+            if kind == exchange_plan::KIND {
+                ensure!(
+                    objects.len() == 1,
+                    "only one initial empty File ExchangePlan is measured"
+                );
+                let this_node = exchange_plan::validate_wire(&tree)?;
+                ensure!(
+                    identities.insert(this_node),
+                    "ExchangePlan ThisNode aliases another metadata identity"
+                );
+            }
             let names = object_names(kind, &tree)?;
             ensure!(
                 names.uuid == *object,
@@ -597,6 +620,7 @@ fn plan_with_retained_external_sources(
     let mut physical_objects = Vec::new();
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
+    let mut exchange_plan = None;
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
     let mut command_groups = Vec::new();
@@ -717,6 +741,23 @@ fn plan_with_retained_external_sources(
                     }
                     verified.header
                 }
+                exchange_plan::KIND => {
+                    let exchange = exchange_plan::decode(blob, &context)?;
+                    ensure!(
+                        exchange.facts.uuid == object,
+                        "ExchangePlan identity differs from staged row"
+                    );
+                    records.push(
+                        crate::restructure::caches::registry::initial_empty_object_record(
+                            &mut classes,
+                            &kind,
+                            &exchange.facts,
+                            &uuid,
+                        )?,
+                    );
+                    exchange_plan = Some(exchange);
+                    continue;
+                }
                 ENUM_KIND => {
                     let enumeration = enumerations::decode(blob, &context)?;
                     ensure!(
@@ -819,6 +860,15 @@ fn plan_with_retained_external_sources(
                 kind != ENUM_KIND,
                 "initial enumeration assets are not implemented"
             );
+            if kind == exchange_plan::KIND {
+                ensure!(
+                    suffix == exchange_plan::CONTENT_SUFFIX,
+                    "initial empty ExchangePlan has an unmeasured asset {name}"
+                );
+                exchange_plan::validate_content(staged[name])?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
@@ -912,6 +962,7 @@ fn plan_with_retained_external_sources(
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            exchange_plan: exchange_plan.as_ref().zip(exchange_clock),
             scheduled_jobs: &scheduled_jobs,
             publication_identity: wire_uuid(&staged_versions.generation)?,
             constants: &constants,

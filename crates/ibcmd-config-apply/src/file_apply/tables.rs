@@ -92,6 +92,9 @@ pub(super) fn initial_records(
                 }
                 InitialValue::ZeroDecimal => Cell::Number("0".into()),
                 InitialValue::Boolean(value) => Cell::Bool(*value),
+                InitialValue::FileRowVersion => {
+                    Cell::RowVersion(ibcmd_filedb::regenerated_row_version(0)?)
+                }
                 InitialValue::EmptyString | InitialValue::EmptyFixedString => {
                     Cell::String(String::new())
                 }

@@ -776,6 +776,51 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
     ])
 }
 
+/// Native main table of the measured empty ExchangePlan without shared fields.
+pub fn empty_exchange_node_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("exchange plan DBNames number is outside the native range");
+    }
+    let table = format!("Node{number}");
+    let field = |name, tag, width| {
+        FieldEntry::new(name, false, vec![TypeEntry::new(tag, width, 0, "", 0)]).to_brace()
+    };
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let variable_width = |width: u32| u64::from(width | 0x8000_0000);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(9),
+            id.to_brace(),
+            field("Version", "V", 0),
+            field("Marked", "L", 0),
+            field("Code", "S", variable_width(9)),
+            field("Description", "S", variable_width(25)),
+            field("SentNo", "N", 10),
+            field("ReceivedNo", "N", 10),
+            field("PredefinedID", "B", 16),
+            field("LastUpdate", "T", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(3),
+            index_brace("PredefinedID", false, &["PredefinedID"]),
+            index_brace("Code", true, &["Code", "ID"]),
+            index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
 /// Adds the declared indexes the platform makes for an attribute that gets `Indexing = Index` (or
 /// `IndexWithAdditionalOrder` with `additional_order`), fixes the count and returns their names. Traced on the
 /// platform (cases d0 and d1):
