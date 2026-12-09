@@ -325,6 +325,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   schema and table identity, rehearsal, drift refusal and settled repeat.
   [Design](design-mssql-retained-enum-order.md).
   [Evidence](evidence/mssql-retained-enum-order.md).
+- [ ] 7bi (#817). Publish the first isolated empty ExchangePlan on SQL Server
+  8.3.27.2214 and 8.5.1.1529. Verify the full Node schema, exact
+  server-assigned rowversion, cache postimages, repeat and refusal.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

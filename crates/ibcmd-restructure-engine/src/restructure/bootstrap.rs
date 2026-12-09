@@ -222,7 +222,26 @@ pub fn plan_file_exchange(
     options: &BootstrapOptions,
     clock: ibcmd_restructure::initial::InitialDateTime,
 ) -> Result<BootstrapPlan> {
-    plan_with(input, options, false, Some(clock))
+    plan_with(
+        input,
+        options,
+        false,
+        Some(exchange_plan::Seed::File(clock)),
+    )
+}
+
+/// Plan the measured empty ExchangePlan on an exact SQL Server target.
+pub fn plan_mssql_exchange(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    clock: ibcmd_restructure::initial::InitialDateTime,
+) -> Result<BootstrapPlan> {
+    plan_with(
+        input,
+        options,
+        false,
+        Some(exchange_plan::Seed::SqlServer(clock)),
+    )
 }
 
 /// Reconstruct the complete known external-source service graph for held
@@ -239,7 +258,7 @@ fn plan_with(
     input: &BootstrapInput,
     options: &BootstrapOptions,
     retained_external_sources: bool,
-    exchange_clock: Option<ibcmd_restructure::initial::InitialDateTime>,
+    exchange_seed: Option<exchange_plan::Seed>,
 ) -> Result<BootstrapPlan> {
     ensure!(
         input.active_rows.is_empty(),
@@ -381,6 +400,26 @@ fn plan_with(
             "bootstrap found an existing external parameter relation"
         );
     }
+    if matches!(exchange_seed, Some(exchange_plan::Seed::SqlServer(_)))
+        && root_facts
+            .children
+            .iter()
+            .any(|(kind, objects)| kind == exchange_plan::KIND && !objects.is_empty())
+    {
+        let mut declared = root_facts
+            .children
+            .iter()
+            .filter(|(_, objects)| !objects.is_empty());
+        ensure!(
+            declared.clone().count() == 2
+                && declared.all(|(kind, objects)| {
+                    matches!(kind.as_str(), LANGUAGE_KIND | exchange_plan::KIND)
+                        && objects.len() == 1
+                })
+                && root_facts.compatibility == options.profile.version_and_newest().1,
+            "first SQL Server ExchangePlan requires the measured standalone cohort and compatibility"
+        );
+    }
     let declared = declared_separation::inspect(&root_facts, &staged)?;
     if !declared.is_empty() {
         return Err(MissingSeparationPhysicalLifecycle {
@@ -403,7 +442,7 @@ fn plan_with(
                 | COMMON_PICTURE_KIND
                 | COMMON_TEMPLATE_KIND
         ) || registry_only::admitted(kind)
-            || kind == exchange_plan::KIND && exchange_clock.is_some();
+            || kind == exchange_plan::KIND && exchange_seed.is_some();
         ensure!(
             supported_kind,
             "first-application schema/service generation for {kind} is not implemented"
@@ -417,7 +456,7 @@ fn plan_with(
             if kind == exchange_plan::KIND {
                 ensure!(
                     objects.len() == 1,
-                    "only one initial empty File ExchangePlan is measured"
+                    "only one initial empty ExchangePlan is measured"
                 );
                 let this_node = exchange_plan::validate_wire(&tree)?;
                 ensure!(
@@ -962,7 +1001,7 @@ fn plan_with(
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
-            exchange_plan: exchange_plan.as_ref().zip(exchange_clock),
+            exchange_plan: exchange_plan.as_ref().zip(exchange_seed),
             scheduled_jobs: &scheduled_jobs,
             publication_identity: wire_uuid(&staged_versions.generation)?,
             constants: &constants,

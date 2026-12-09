@@ -71,10 +71,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
-    pub exchange_plan: Option<(
-        &'a exchange_plan::ExchangePlan,
-        ibcmd_restructure::initial::InitialDateTime,
-    )>,
+    pub exchange_plan: Option<(&'a exchange_plan::ExchangePlan, exchange_plan::Seed)>,
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub publication_identity: uuid::Uuid,
     pub constants: &'a [super::constants::Constant],
@@ -374,7 +371,7 @@ pub(super) fn build(
     if let Some((exchange, _)) = exchange_plan {
         ensure!(
             common.applying(&exchange.facts.uuid).is_empty(),
-            "unmeasured common attribute on initial empty File ExchangePlan"
+            "unmeasured common attribute on initial empty ExchangePlan"
         );
         running.allocate(&exchange.facts.uuid, exchange_plan::TABLE_KIND)?;
     }
@@ -587,8 +584,8 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
-    if let Some(((exchange, clock), number)) = exchange_plan.zip(exchange_number) {
-        let generated = exchange.initial_node(number, publication_identity, clock)?;
+    if let Some(((exchange, seed), number)) = exchange_plan.zip(exchange_number) {
+        let generated = exchange.initial_node(number, publication_identity, seed)?;
         schema.insert_rebuilt(generated.schema_entry);
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);

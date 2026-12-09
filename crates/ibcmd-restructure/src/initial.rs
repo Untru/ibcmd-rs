@@ -77,6 +77,8 @@ pub enum InitialValue {
     Binary16([u8; 16]),
     /// The first File record's rowversion is bound to the new storage object.
     FileRowVersion,
+    /// SQL Server assigns this token; the publisher binds the actual value.
+    SqlServerRowVersion,
     /// An instance identity derived from the original publication generation.
     GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
@@ -182,7 +184,7 @@ impl InitialValue {
                 *precision > 0 && *scale <= *precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
-            (Self::FileRowVersion, SqlType::Timestamp) => {
+            (Self::FileRowVersion | Self::SqlServerRowVersion, SqlType::Timestamp) => {
                 column.name.eq_ignore_ascii_case("_Version")
             }
             (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],

@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
-    initial::{InitialTableRows, InitialValue},
+    initial::{InitialDateTime, InitialTableRows, InitialValue},
     schema::{Column, PhysicalTable, SqlType, create_index_sql, create_table_sql},
     service_cache::configuration_rows,
 };
@@ -229,14 +229,24 @@ fn plan_portable(
     };
     let (publication, layout) = match mode {
         Mode::First => {
-            let publication = portable::plan_first(
-                &source,
-                &BootstrapOptions {
-                    profile,
-                    ..Default::default()
-                },
-                &now,
-            )?;
+            let bootstrap = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            use crate::mssql_platform_profile::MssqlNativePlatformProfile as Platform;
+            let publication = if matches!(
+                options.platform_profile,
+                Platform::Platform8_3_27_2214 | Platform::Platform8_5_1_1529
+            ) {
+                portable::plan_first_mssql_exchange(
+                    &source,
+                    &bootstrap,
+                    &now,
+                    logical_seed_clock(&now, offset_value)?,
+                )?
+            } else {
+                portable::plan_first(&source, &bootstrap, &now)?
+            };
             let layout = layout::Layout::read(
                 client,
                 &options.database,
@@ -442,6 +452,9 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
         | InitialValue::Binary16(bytes)
         | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
         InitialValue::FileRowVersion => anyhow::bail!("File rowversion in SQL Server seed"),
+        InitialValue::SqlServerRowVersion => {
+            anyhow::bail!("SQL Server rowversion must be assigned by the server")
+        }
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
         InitialValue::ZeroDecimal => sql.push('0'),
         InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),
@@ -482,6 +495,14 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
     Ok(())
 }
 
+fn server_rowversion_column(group: &InitialTableRows) -> Option<usize> {
+    let [row] = group.rows() else {
+        return None;
+    };
+    row.iter()
+        .position(|value| matches!(value, InitialValue::SqlServerRowVersion))
+}
+
 fn insert_initial_records(
     sql: &mut String,
     group: &InitialTableRows,
@@ -489,23 +510,36 @@ fn insert_initial_records(
 ) -> Result<()> {
     group.validate(group.definition())?;
     identifier(group.table())?;
+    let rowversion = server_rowversion_column(group);
     let columns = group
         .columns()
         .iter()
-        .map(|column| {
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != rowversion)
+        .map(|(_, column)| {
             identifier(&column.name)?;
             Ok(column.name.as_str())
         })
         .collect::<Result<Vec<_>>>()?;
-    let prefix = format!(
-        "INSERT INTO dbo.{} ({}) VALUES(",
-        group.table(),
-        columns.join(",")
-    );
+    let mut prefix = format!("INSERT INTO dbo.{} ({})", group.table(), columns.join(","));
+    if let Some(index) = rowversion {
+        let column = &group.columns()[index].name;
+        identifier(column)?;
+        sql.push_str("DECLARE @initial_rowversion TABLE (token binary(8) NOT NULL);\n");
+        write!(
+            prefix,
+            " OUTPUT CONVERT(binary(8),inserted.{column}) INTO @initial_rowversion(token)"
+        )?;
+    }
+    prefix.push_str(" VALUES(");
     for row in group.rows() {
         crate::cancel::check()?;
         sql.push_str(&prefix);
-        for (index, value) in row.iter().enumerate() {
+        let values = row
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != rowversion);
+        for (index, (_, value)) in values.enumerate() {
             if index != 0 {
                 sql.push(',');
             }
@@ -527,6 +561,9 @@ fn initial_predicate(
     // the collation's equality. Likewise bind the whole variable blob.
     let name = &column.name;
     match value {
+        InitialValue::SqlServerRowVersion => {
+            write!(sql, "CONVERT(binary(8),{name})=@seed_version")?
+        }
         InitialValue::EmptyString => write!(sql, "DATALENGTH({name})=0")?,
         InitialValue::Text(value) => {
             let encoded = value
@@ -641,7 +678,18 @@ fn assert_initial_records(
             )?;
         }
     }
-    writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
+    if group.and_then(server_rowversion_column).is_some() {
+        sql.push_str(
+            "IF (SELECT COUNT_BIG(*) FROM @initial_rowversion)<>1 OR EXISTS(SELECT 1 FROM @initial_rowversion WHERE token=0x0000000000000000) THROW 57304,'missing generated seed rowversion',1;\nDECLARE @expected_seed_version binary(8)=(SELECT token FROM @initial_rowversion);\n",
+        );
+        writeln!(
+            sql,
+            "EXEC sys.sp_executesql N'{}',N'@seed_version binary(8)',@seed_version=@expected_seed_version;",
+            quote_string(&proof)
+        )?;
+    } else {
+        writeln!(sql, "EXEC sys.sp_executesql N'{}';", quote_string(&proof))?;
+    }
     if group.is_some() {
         assert_seed_target(sql, table)?;
     } else {
@@ -659,6 +707,30 @@ fn sql_clock(value: &StoredTimestamp) -> Result<&str> {
         "invalid SQL timestamp"
     );
     Ok(value)
+}
+
+fn logical_seed_clock(value: &StoredTimestamp, year_offset: i64) -> Result<InitialDateTime> {
+    let text = sql_clock(value)?;
+    let mut fields = text.split(['-', 'T', ':']);
+    let mut parts = [0; 6];
+    for part in &mut parts {
+        *part = fields
+            .next()
+            .context("incomplete SQL publication clock")?
+            .parse()?;
+    }
+    let stored = InitialDateTime::new(parts)?;
+    ensure!(
+        fields.next().is_none() && stored.sql_text() == text,
+        "noncanonical SQL publication clock"
+    );
+    // Date-like seed values receive the offset when rendered, so the
+    // typed seed must carry the corresponding logical date.
+    stored.with_year_offset(
+        year_offset
+            .checked_neg()
+            .context("invalid SQL year offset")?,
+    )
 }
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
@@ -1084,6 +1156,63 @@ mod tests {
         sql.clear();
         assert!(initial_value(&mut sql, &InitialValue::LogicalDateTime(date), 6001).is_err());
         assert!(sql.is_empty());
+    }
+
+    #[test]
+    fn empty_exchange_seed_binds_the_server_assigned_rowversion() -> Result<()> {
+        use ibcmd_restructure::schema::{TableView, empty_exchange_node_entry, physical_tables};
+
+        let node = empty_exchange_node_entry(53)?;
+        let tables = physical_tables(&TableView::new(&node)?)?;
+        let [table] = tables.as_slice() else {
+            anyhow::bail!("expected one typed ExchangePlan Node relation");
+        };
+        let stored_clock = StoredTimestamp::SqlServer("4026-12-03T10:30:00".into());
+        let logical = logical_seed_clock(&stored_clock, 2000)?;
+        assert_eq!(logical.sql_text(), "2026-12-03T10:30:00");
+        assert!(
+            logical_seed_clock(
+                &StoredTimestamp::SqlServer("4026-12-03T10:30:00.000".into()),
+                2000
+            )
+            .is_err()
+        );
+        let row = vec![
+            InitialValue::reference(&[1; 16]),
+            InitialValue::SqlServerRowVersion,
+            InitialValue::Boolean(false),
+            InitialValue::EmptyString,
+            InitialValue::EmptyString,
+            InitialValue::ZeroDecimal,
+            InitialValue::ZeroDecimal,
+            InitialValue::Binary16([2; 16]),
+            InitialValue::LogicalDateTime(logical),
+        ];
+        let group = InitialTableRows::new(table, vec![row.clone()])?;
+        let mut sql = String::new();
+        insert_initial_records(&mut sql, &group, 2000)?;
+        assert!(sql.contains(
+            "(_IDRRef,_Marked,_Code,_Description,_SentNo,_ReceivedNo,_PredefinedID,_LastUpdate)"
+        ));
+        assert!(sql.contains(
+            "OUTPUT CONVERT(binary(8),inserted._Version) INTO @initial_rowversion(token)"
+        ));
+        assert!(sql.contains("CONVERT(datetime2(0),N'4026-12-03T10:30:00',126)"));
+        assert_initial_records(&mut sql, table, Some(&group), 2000)?;
+        assert!(sql.contains("CONVERT(binary(8),_Version)=@seed_version"));
+        assert!(sql.contains("@seed_version=@expected_seed_version"));
+
+        assert!(InitialTableRows::new(table, vec![row.clone(), row.clone()]).is_err());
+        let mut file_row = row;
+        file_row[1] = InitialValue::FileRowVersion;
+        let file = InitialTableRows::new(table, vec![file_row])?;
+        assert!(
+            insert_initial_records(&mut String::new(), &file, 2000)
+                .unwrap_err()
+                .to_string()
+                .contains("File rowversion in SQL Server seed")
+        );
+        Ok(())
     }
 
     #[derive(Debug)]
