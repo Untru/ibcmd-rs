@@ -88,6 +88,7 @@ mod tests {
         let order = EnumOrderTransition {
             before: enumeration(42, &[[1; 16], [2; 16], [3; 16]])?.records,
             after: enumeration(42, &[[2; 16], [1; 16], [3; 16]])?.records,
+            removed: None,
         };
         let mut sql = String::new();
         Publication {
@@ -112,6 +113,7 @@ mod tests {
         let order = EnumOrderTransition {
             before: enumeration(42, &[[1; 16], [2; 16]])?.records,
             after: enumeration(42, &[[2; 16], [3; 16]])?.records,
+            removed: None,
         };
         let mut sql = String::new();
         let error = Publication {
