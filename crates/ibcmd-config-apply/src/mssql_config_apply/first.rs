@@ -3,6 +3,7 @@
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
 
+mod enum_order;
 mod layout;
 
 use std::{
@@ -24,7 +25,7 @@ use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, Bootstr
 use sha2::{Digest, Sha256};
 
 use crate::{
-    portable::{self, PublicationPlan},
+    portable::{self, ExistingStructuralBuild, PublicationPlan},
     snapshot::{self, ConfigurationSnapshot, StoredRow, StoredTimestamp},
     sql::SqlClient,
 };
@@ -42,6 +43,7 @@ enum Mode {
     First,
     ExistingModule,
     ExistingTemplateOmission,
+    ExistingEnumOrder(ExistingStructuralBuild),
 }
 
 pub(super) struct PortablePublication {
@@ -82,6 +84,33 @@ pub(super) fn plan_existing_module(
         staged,
         storage,
         Mode::ExistingModule,
+        None,
+    )
+}
+
+pub(super) fn plan_existing_enum_order(
+    client: &dyn SqlClient,
+    options: &ConfigApplyOptions,
+    report: ConfigApplyReport,
+    staged: Vec<RowMeta>,
+    storage: &crate::mssql_platform_profile::MssqlStorageVerification,
+    build: ExistingStructuralBuild,
+) -> Result<ConfigApplyPlan> {
+    ensure!(
+        options.exclusivity == Exclusivity::SqlSessions,
+        "retained Enum order requires direct exclusive SQL access"
+    );
+    ensure!(
+        options.rehearse || options.dry_run || options.recovery_blobs == RecoveryBlobs::Changed,
+        "retained Enum order requires preserving the previous ordinal rows"
+    );
+    plan_portable(
+        client,
+        options,
+        report,
+        staged,
+        storage,
+        Mode::ExistingEnumOrder(build),
         None,
     )
 }
@@ -216,7 +245,7 @@ fn plan_portable(
             )?;
             (publication, layout)
         }
-        Mode::ExistingModule | Mode::ExistingTemplateOmission => {
+        Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
             let registration = client.query_rows(&format!("USE {db}; SELECT CAST(CASE WHEN {NO_REGISTRATION_OBJECTS} THEN 1 ELSE 0 END AS bigint);"), &[])?;
             ensure!(
                 registration.len() == 1 && registration[0].i64(0)? == 1,
@@ -232,14 +261,36 @@ fn plan_portable(
             if let Some(omission) = omission {
                 context = context.with_retained_template_omission(omission);
             }
+            if let Mode::ExistingEnumOrder(build) = mode {
+                context = context.with_mssql_enum_order(build);
+            }
             let publication = portable::plan_change(&source, &context, &now)?;
             (publication, layout)
         }
     };
+    let ordinal_publication = if matches!(mode, Mode::ExistingEnumOrder(_)) {
+        let order = publication
+            .enum_order()
+            .context("held snapshot has no retained Enum permutation")?;
+        Some(enum_order::Publication::bind(
+            client,
+            &options.database,
+            order,
+        )?)
+    } else {
+        None
+    };
     let script = match mode {
         Mode::First => render(&source, &publication, options, offset, &layout)?,
-        Mode::ExistingModule | Mode::ExistingTemplateOmission => {
-            render_existing_module(&source, &publication, options, offset, &layout)?
+        Mode::ExistingModule | Mode::ExistingTemplateOmission | Mode::ExistingEnumOrder(_) => {
+            render_existing_module(
+                &source,
+                &publication,
+                options,
+                offset,
+                &layout,
+                ordinal_publication.as_ref(),
+            )?
         }
     };
     let sha = hex_lower(&Sha256::digest(script.as_bytes()));
@@ -307,6 +358,9 @@ fn plan_portable(
     report
         .tables_touched
         .extend(publication.created_tables().iter().map(|t| t.name.clone()));
+    if let Some(order) = publication.enum_order() {
+        report.tables_touched.push(order.before.table().to_owned());
+    }
     report.not_written.extend(
         publication
             .preserved_platform_state()
@@ -853,13 +907,14 @@ fn render(
 
 /// Use the SAME held SQL snapshot/physical/transaction proof as the first
 /// executor, but copy the exact ordinary stage over its actual active byte
-/// identities. No schema or application mutation is rendered in this mode.
+/// identities. The retained Enum route supplies its bound ordinal work here.
 fn render_existing_module(
     source: &ConfigurationSnapshot,
     plan: &PublicationPlan,
     options: &ConfigApplyOptions,
     offset: Option<i64>,
     layout: &layout::Layout,
+    ordinal_publication: Option<&enum_order::Publication<'_>>,
 ) -> Result<String> {
     plan.require_source(source)?;
     plan.require_context_binding(&existing_binding(options, layout, offset))?;
@@ -868,7 +923,7 @@ fn render_existing_module(
         !source.active.is_empty()
             && !source.staged.is_empty()
             && output.staged.is_empty()
-            && source.params == output.params
+            && (ordinal_publication.is_some() || source.params == output.params)
             && source.published_schema == output.published_schema
             && source.schema_storage == output.schema_storage
             && plan.created_tables().is_empty()
@@ -878,6 +933,10 @@ fn render_existing_module(
     );
     let mut sql = guarded_begin(source, options, offset, layout)?;
     writeln!(sql, "IF NOT ({NO_REGISTRATION_OBJECTS}) THROW 57304,'portable existing module has registration relations',1;").unwrap();
+    if let Some(ordinals) = ordinal_publication {
+        ordinals.append(&mut sql)?;
+        services(&mut sql, "Params", &source.params, &output.params)?;
+    }
     let staged_names = source
         .staged
         .iter()
@@ -962,6 +1021,9 @@ impl PortablePublication {
                 payload["active_config"] =
                     serde_json::to_value(encode_changed(&self.source.active, &active)?)?;
             }
+            if let Some(order) = self.publication.enum_order() {
+                payload["enum_ordinal_preimage"] = serde_json::to_value(&order.before)?;
+            }
             let bytes = serde_json::to_vec(&payload)?;
             write("changed-preimages.json", &bytes)?;
             Some(hex_lower(&Sha256::digest(&bytes)))
@@ -973,9 +1035,13 @@ impl PortablePublication {
             manifest["kind"] = serde_json::json!(match self.mode {
                 Mode::ExistingTemplateOmission =>
                     "sqlserver_portable_retained_template_omission_preimage",
+                Mode::ExistingEnumOrder(_) => "sqlserver_portable_retained_enum_order_preimage",
                 _ => "sqlserver_portable_existing_module_preimage",
             });
             manifest["changed_active_config"] = serde_json::to_value(&active)?;
+        }
+        if let Some(order) = self.publication.enum_order() {
+            manifest["enum_relation"] = serde_json::json!(order.before.table());
         }
         if !self.publication.initial_rows().is_empty() {
             manifest["schema_version"] = serde_json::json!(2);
