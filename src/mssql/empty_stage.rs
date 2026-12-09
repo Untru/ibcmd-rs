@@ -720,6 +720,16 @@ pub(crate) fn prepare_empty_stage_with_base(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
 ) -> Result<EmptyStage> {
+    prepare_empty_stage_with_source_origin(root, version, base, overrides, false)
+}
+
+pub(crate) fn prepare_empty_stage_with_source_origin(
+    root: &Path,
+    version: Option<&str>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
+    edt_stage: bool,
+) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = source_listing::walk(root);
@@ -737,6 +747,9 @@ pub(crate) fn prepare_empty_stage_with_base(
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    if edt_stage {
+        context.descriptors.source.enable_edt_form_projection();
+    }
     let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
     let mut preparation_failures = Vec::new();
     if let Some(base) = base {

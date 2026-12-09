@@ -403,14 +403,22 @@ fn templates_resolve_inherited_prefixes_and_leave_foreign_fields_alone() {
 }
 
 #[test]
-fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let context = temp
-        .path()
-        .join("src/CommonTemplates/Sheet/Template_ro.lstr");
-    fs::create_dir_all(context.parent().unwrap()).unwrap();
-    fs::write(context, "#Translations for: interface\n").unwrap();
-    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+fn language_tool_rebuilds_spreadsheet_targets_even_without_a_context_file() {
+    let dictionaries = [DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &BTreeMap::from([
+            (
+                "src/CommonTemplates/Sheet/Template_ro.lstr".into(),
+                b"Row.4.Cell.5.Content=From dictionary\n".to_vec(),
+            ),
+            (
+                "src/CommonTemplates/Sheet/Template_en.lstr".into(),
+                b"Row.4.Cell.3.Content=Do not override the source\n".to_vec(),
+            ),
+        ]),
+        "Main",
+    )
+    .unwrap()];
     let declared = CELL
         .replace(
             "<v8:content>Static</v8:content></v8:item></tl>",
@@ -419,6 +427,10 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
         .replace(
             "<parameter>SameName</parameter>",
             "<tl>\n <v8:item><v8:lang>ro</v8:lang><v8:content>Target only</v8:content></v8:item>\n</tl>",
+        )
+        .replace(
+            "</row>",
+            "<c><c><f>2</f><tl><v8:item><v8:lang>ro</v8:lang><v8:content>Target to update</v8:content></v8:item></tl></c></c></row>",
         );
     let unbound = "src/CommonTemplates/Unbound/Template.mxlx";
     let tree = SourceTree::new(
@@ -447,6 +459,7 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
     assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
     assert!(!content.contains("Stale"));
     assert!(!content.contains("Target only"));
+    assert!(content.contains("<v8:lang>ro</v8:lang><v8:content>From dictionary</v8:content>"));
     assert!(
         content.contains("<tl/>") || content.contains("<tl></tl>"),
         "{content}"
@@ -458,8 +471,17 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
             .iter()
             .any(|edit| edit.status == PreviewStatus::Cleared)
     );
+    let unbound_sheet = translated
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == unbound)
+        .unwrap();
+    let unbound_content = std::str::from_utf8(unbound_sheet.bytes()).unwrap();
+    assert!(unbound_content.contains("<v8:lang>ro</v8:lang><v8:content>Static</v8:content>"));
+    assert!(unbound_content.contains("<languageInfo><id>ro</id>"));
     assert!(
-        !translated
+        translated
             .changed
             .iter()
             .any(|path| path.as_str() == unbound)
@@ -488,6 +510,60 @@ fn language_tool_rebuilds_spreadsheet_targets_only_for_matching_context_files() 
             .iter()
             .any(|path| path.as_str() == unbound)
     );
+}
+
+#[test]
+fn edt_spreadsheet_adds_language_infos_in_native_order() {
+    let config = r#"<Configuration>
+  <languages><name>Romanian</name><languageCode>ro</languageCode>
+    <synonym><key>ro</key><value>Română</value></synonym>
+  </languages>
+  <languages><name>Russian</name><languageCode>ru</languageCode>
+    <synonym><key>en</key><value>Russian in English</value></synonym>
+  </languages>
+</Configuration>"#;
+    let options = PreviewOptions {
+        target_languages: &["ro", "ru"],
+        ..options(Edt)
+    };
+    let path = "src/CommonTemplates/Sheet/Template.mxlx";
+    for description in ["<description>English</description>", ""] {
+        let cell = CELL.replace("<description>English</description>", description);
+        let tree = SourceTree::new(vec![
+            entry("src/Configuration/Configuration.mdo", config),
+            entry(path, &cell),
+            entry(
+                ".settings/com.e1c.langtool.v8.dt.prefs",
+                "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+            ),
+        ])
+        .unwrap();
+        let translated = apply_xml_translations(&tree, None, &[], &options).unwrap();
+        let sheet = translated
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        let applied = std::str::from_utf8(sheet.bytes()).unwrap();
+        let infos = applied.split_once("</languageSettings>").unwrap().0;
+        let english = infos.find("<id>en</id><code>English</code>").unwrap();
+        let russian_info = "<id>ru</id><code>Russian</code>";
+        let russian = infos.find(russian_info).unwrap();
+        let russian_description = &infos[russian + russian_info.len()..];
+        assert!(
+            russian_description.starts_with("<description/>")
+                || russian_description.starts_with("<description></description>")
+        );
+        let romanian = infos
+            .find("<id>ro</id><code>Romanian</code><description>Română</description>")
+            .unwrap();
+        assert!(english < russian && russian < romanian, "{infos}");
+        assert_eq!(
+            infos.contains("<description>English</description>"),
+            !description.is_empty()
+        );
+    }
 }
 
 #[test]
@@ -630,14 +706,152 @@ fn repeated_spreadsheet_rows_are_reported_without_partial_edits() {
 }
 
 #[test]
-fn nested_union_titles_are_reported_without_partially_editing_the_schema() {
+fn edt_spreadsheet_localizes_cell_notes_and_text_drawings() {
+    let sheet = CELL
+        .replace(
+            "</tl></c></c>",
+            "</tl><note><drawingType>Comment</drawingType><text><v8:item><v8:lang>en</v8:lang><v8:content>Cell tip</v8:content></v8:item></text></note></c></c>",
+        )
+        .replace(
+            "</document>",
+            r#"<drawing><drawingType>Picture</drawingType><id>33</id></drawing>
+<drawing><drawingType>Text</drawingType><id>42</id>
+ <text><v8:item><v8:lang>en</v8:lang><v8:content>Heading</v8:content></v8:item></text>
+</drawing></document>"#,
+        );
+    let tree = SourceTree::new(
+        source(Edt, &sheet)
+            .entries()
+            .iter()
+            .cloned()
+            .chain([entry(
+                ".settings/com.e1c.langtool.v8.dt.prefs",
+                "translationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+            )])
+            .collect(),
+    )
+    .unwrap();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &BTreeMap::from([(
+            "src/CommonTemplates/Sheet/Template_ro.lstr".to_owned(),
+            b"Drawings.1.Content=Titlu\n".to_vec(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    let result = apply_xml_translations(&tree, None, &[dictionary], &options(Edt)).unwrap();
+    for (key, value) in [
+        ("Row.4.Cell.3.NoteDrawing.Content", "Cell tip"),
+        ("Drawings.1.Content", "Titlu"),
+    ] {
+        assert!(result.inventory.entries.iter().any(|field| {
+            field.location.key.as_deref() == Some(key)
+                && field.value.as_deref() == Some(value)
+                && field.status == PreviewStatus::Translated
+        }));
+    }
+    let output = result
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str().ends_with("Sheet/Template.mxlx"))
+        .unwrap();
+    let output = std::str::from_utf8(output.bytes()).unwrap();
+    assert!(output.contains("<v8:lang>ro</v8:lang><v8:content>Cell tip</v8:content>"));
+    assert!(output.contains("<v8:lang>ro</v8:lang><v8:content>Titlu</v8:content>"));
+    assert!(output.contains("<drawingType>Text</drawingType><id>42</id>"));
+}
+
+#[test]
+fn union_member_titles_use_named_dataset_paths() {
+    let union = r#"<dataSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="DataSetUnion">
+    <name>Root</name>
+    <field><field>Value</field><title><v8:item><v8:lang>en</v8:lang><v8:content>Main value</v8:content></v8:item></title></field>
+    <item xsi:type="DataSetObject"><name>Objects</name>
+      <field><field>Value</field><title><v8:item><v8:lang>en</v8:lang><v8:content>Object value</v8:content></v8:item></title></field>
+    </item>
+    <item xsi:type="DataSetUnion"><name>Nested</name>
+      <item xsi:type="DataSetQuery"><name>Query</name>
+        <field><field>Value</field><title><v8:item><v8:lang>en</v8:lang><v8:content>Query value</v8:content></v8:item></title></field>
+      </item>
+    </item>
+</dataSet>"#;
+    let schema = COMPOSITION.replace(
+        "</DataCompositionSchema>",
+        &format!("{union}</DataCompositionSchema>"),
+    );
+    let expected = [
+        (
+            "DataSet.Root.Field.Value.Title.Content",
+            "Valoare principala",
+        ),
+        (
+            "DataSet.Root.Objects.Field.Value.Title.Content",
+            "Valoare obiect",
+        ),
+        (
+            "DataSet.Root.Nested.Query.Field.Value.Title.Content",
+            "Valoare interogare",
+        ),
+    ];
+    let context = expected
+        .iter()
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .collect::<String>();
+    let dictionary = DictionaryProject::read_snapshot(
+        Path::new("dictionary"),
+        &BTreeMap::from([(
+            "src/Reports/Report/Templates/Schema/Template_ro.lstr".to_owned(),
+            context.into_bytes(),
+        )]),
+        "Main",
+    )
+    .unwrap();
+    for (format, path) in [
+        (Edt, "src/Reports/Report/Templates/Schema/Template.dcs"),
+        (
+            DesignerXml,
+            "Reports/Report/Templates/Schema/Ext/Template.xml",
+        ),
+    ] {
+        let tree = source_with_templates(format, CELL, &schema);
+        let applied = apply_xml_translations(
+            &tree,
+            None,
+            std::slice::from_ref(&dictionary),
+            &options(format),
+        )
+        .unwrap();
+        let output = applied
+            .tree
+            .entries()
+            .iter()
+            .find(|file| file.path().as_str() == path)
+            .unwrap();
+        let output = std::str::from_utf8(output.bytes()).unwrap();
+        for (key, value) in expected {
+            assert!(applied.inventory.entries.iter().any(|field| {
+                field.location.key.as_deref() == Some(key)
+                    && field.status == PreviewStatus::Translated
+                    && field.value.as_deref() == Some(value)
+            }));
+            assert!(output.contains(&format!(
+                "<v8:lang>ro</v8:lang><v8:content>{value}</v8:content>"
+            )));
+        }
+    }
+}
+
+#[test]
+fn unrecognized_union_titles_are_reported_without_partially_editing_the_schema() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(temp.path())];
     let schema = |title: &str| {
         let union = format!(
             r#"<dataSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="DataSetUnion">
                 <name>UnionRows</name><item xsi:type="DataSetUnion"><name>NestedUnion</name>
-                    <item xsi:type="DataSetQuery"><name>Member</name>
+                    <item xsi:type="UnknownDataSet"><name>Member</name>
                         <field xsi:type="DataSetFieldField"><dataPath>MemberLabel</dataPath>
                             <field>MemberName</field>{title}
                         </field><query>SELECT 1 AS MemberName</query>

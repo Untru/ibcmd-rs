@@ -169,7 +169,6 @@ pub(crate) struct Compound {
     children: Children,
     predefined: Predefined,
     pub(crate) forms: Forms,
-    pub(crate) auxiliary: BTreeSet<String>,
 }
 
 impl Compound {
@@ -248,20 +247,12 @@ impl Compound {
         {
             return Err(EdtError::new("inconsistent adopted register controls"));
         }
-        let mut auxiliary = BTreeSet::new();
         for rule in rules(kind) {
             if module_file(rule.designer) {
                 let sidecar = format!("{directory}/{name}/{}.bsl", rule.designer);
-                if paths.contains(sidecar.as_str()) && !flags.contains(rule.designer) {
-                    let bytes = fs::read(source.join(&sidecar)).map_err(EdtError::source)?;
-                    if !bytes.is_empty() {
-                        return Err(EdtError::new(format!(
-                            "adopted {} has source without an Extended control",
-                            rule.designer
-                        )));
-                    }
-                    // EDT can leave an empty workspace file for an inherited module.
-                    auxiliary.insert(sidecar);
+                // EDT synchronizes an existing module as Extended even if its BSL is empty.
+                if paths.contains(sidecar.as_str()) {
+                    flags.insert(rule.designer);
                 }
             } else if rule.edt == "synonym"
                 && flags.contains(rule.designer)
@@ -357,7 +348,6 @@ impl Compound {
             children,
             predefined,
             forms,
-            auxiliary,
         }))
     }
 
@@ -367,6 +357,7 @@ impl Compound {
         directory: &str,
         profile: ProfileId,
         base_source: Option<&Path>,
+        translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         let path = root.join(directory).join(format!("{}.xml", self.name));
         let bytes = fs::read(&path).map_err(EdtError::source)?;
@@ -422,14 +413,21 @@ impl Compound {
         let written = serialize(&document.with_root(replace_child(root_node, object)))?;
         fs::write(path, written).map_err(EdtError::source)?;
         let owner = root.join(directory).join(&self.name);
-        if self.kind == "InformationRegister"
-            && let Some(base_source) = base_source
-        {
-            crate::borrowed_list_paths::write(base_source, &owner, &self.name, self.base)?;
+        if let Some(base_source) = base_source {
+            crate::borrowed_list_paths::write(
+                base_source,
+                &owner,
+                self.kind,
+                &self.name,
+                self.base,
+            )?;
         }
         self.predefined.write_designer(&owner)?;
         let version = crate::ir_pipeline::format_version_from_profile(profile);
-        self.forms.write_designer(&owner, version)
+        let base_forms =
+            base_source.map(|base| base.join(directory).join(&self.name).join("Forms"));
+        self.forms
+            .write_designer(&owner, version, base_forms.as_deref(), translation_proof)
     }
 }
 

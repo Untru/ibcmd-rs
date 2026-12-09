@@ -2481,27 +2481,67 @@ fn initial_inline_members_refuse_malformed_counts_duplicate_ids_and_unknown_refe
         brace::{Brace, parse_row, serialize_row},
         export::object_names,
     };
+    use ibcmd_restructure_engine::restructure::caches::facts::DOCUMENT_TABULAR_SECTIONS;
+
+    fn document_section(tree: &mut Brace) -> &mut [Brace] {
+        let Brace::List(fields) = tree else {
+            unreachable!()
+        };
+        let sections = fields
+            .iter_mut()
+            .find_map(|field| match field {
+                Brace::List(parts)
+                    if parts.first().and_then(Brace::as_atom)
+                        == Some(DOCUMENT_TABULAR_SECTIONS) =>
+                {
+                    Some(parts)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let Brace::List(section) = &mut sections[2] else {
+            unreachable!()
+        };
+        section
+    }
+
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let mut opts = options();
         opts.profile = profile;
-        let build = |digits| {
-            member_source_input(
-                profile,
-                false,
-                Some(1),
-                true,
-                Some(MemberSource {
-                    line_length: digits,
-                    full_types: true,
-                }),
-            )
-        };
-        for digits in [0, 4, 10, u32::MAX] {
-            assert!(plan(&build(digits), &opts).is_err());
-        }
-        let initial = build(9);
+        let initial = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            Some(MemberSource {
+                line_length: 5,
+                full_types: true,
+            }),
+        );
         let document = descriptor_names(&initial, "Document").pop().unwrap();
         let catalog = descriptor_names(&initial, "Catalog").pop().unwrap();
+        let original = inflate(&initial.staged_rows[&document]).unwrap();
+        for digits in [0, 4, 10, u32::MAX] {
+            // Compile valid XML first, then isolate malformed input to the
+            // stored descriptor boundary exercised by the planner.
+            let mut tree = parse_row(&original).unwrap();
+            let Brace::List(envelope) = &mut document_section(&mut tree)[0] else {
+                unreachable!()
+            };
+            let [_, _, precision] = envelope.as_mut_slice() else {
+                unreachable!()
+            };
+            assert_eq!(precision.as_atom(), Some("5"));
+            *precision = Brace::num(i64::from(digits));
+            let mut damaged = initial.clone();
+            damaged
+                .staged_rows
+                .insert(document.clone(), deflate(&serialize_row(&tree)).unwrap());
+            assert!(
+                format!("{:#}", plan(&damaged, &opts).unwrap_err())
+                    .contains("invalid tabular line-number length")
+            );
+        }
         let mut damaged = initial.clone();
         let raw = String::from_utf8(inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
         damaged.staged_rows.insert(
@@ -2570,18 +2610,7 @@ fn initial_inline_members_refuse_malformed_counts_duplicate_ids_and_unknown_refe
 
         let mut damaged = initial.clone();
         let mut tree = parse_row(&inflate(&damaged.staged_rows[&document]).unwrap()).unwrap();
-        let Brace::List(fields) = &mut tree else {
-            unreachable!()
-        };
-        let sections = fields.iter_mut().find_map(|field| match field {
-            Brace::List(parts)
-                if parts.first().and_then(Brace::as_atom) == Some(ibcmd_restructure_engine::restructure::caches::facts::DOCUMENT_TABULAR_SECTIONS) => Some(parts),
-            _ => None,
-        }).unwrap();
-        let Brace::List(section) = &mut sections[2] else {
-            unreachable!()
-        };
-        let Brace::List(attributes) = &mut section[2] else {
+        let Brace::List(attributes) = &mut document_section(&mut tree)[2] else {
             unreachable!()
         };
         let link = Uuid::from_u128(20026).to_string();

@@ -1330,6 +1330,7 @@ struct NativeDataPaths<'a> {
     form: DataPathForm,
     source: Option<&'a dyn MetadataSource>,
     implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
+    anonymous_skeleton_services: bool,
 }
 
 impl NativeDataPaths<'_> {
@@ -2100,6 +2101,14 @@ fn native_context_menu(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    if data_paths.anonymous_skeleton_services
+        && menu.autofill.is_none()
+        && menu.child_items.is_empty()
+        && let Some(record) =
+            ibcmd_form_native::format_anonymous_empty_context_menu(&menu.id, &menu.name)
+    {
+        return Ok(record);
+    }
     let mut children = Vec::new();
     for child in &menu.child_items {
         children.push(format_native_child_item(
@@ -2147,8 +2156,13 @@ fn format_native_child_item(
         })?;
     let title = format_form_title_value(&item.title);
     let tooltip_title = format_form_title_value(&item.tooltip);
-    let extended_tooltip =
-        native_item_extended_tooltip(item, main_attribute_class, source, items_root)?;
+    let extended_tooltip = native_item_extended_tooltip(
+        item,
+        main_attribute_class,
+        source,
+        items_root,
+        data_paths.anonymous_skeleton_services,
+    )?;
 
     // A <ContextMenu> is itself a child item; a field keeps it in a member of
     // its own rather than among its children.
@@ -2845,7 +2859,13 @@ fn format_native_table_record(
 
     let title = format_form_title_value(&item.title);
     let tooltip_title = format_form_title_value(&item.tooltip);
-    let own_tooltip = native_item_extended_tooltip(item, main_attribute_class, source, items_root)?;
+    let own_tooltip = native_item_extended_tooltip(
+        item,
+        main_attribute_class,
+        source,
+        items_root,
+        data_paths.anonymous_skeleton_services,
+    )?;
     let implicit_services = if own_tooltip.is_none()
         && !nested_in_gantt_chart
         && item.id.parse::<u64>().is_ok_and(|id| id > 0)
@@ -3137,6 +3157,7 @@ fn format_native_table_record(
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
+    anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
     empty_group_list: bool,
     empty_custom_settings_folder: bool,
@@ -3762,9 +3783,14 @@ fn native_table_addition(
         )?,
         None => return Err(anyhow!("an addition with no context menu is not measured")),
     };
-    let extended_tooltip =
-        native_item_extended_tooltip(item, main_attribute_class, source, items_root)?
-            .ok_or_else(|| anyhow!("an addition with no extended tooltip is not measured"))?;
+    let extended_tooltip = native_item_extended_tooltip(
+        item,
+        main_attribute_class,
+        source,
+        items_root,
+        data_paths.anonymous_skeleton_services,
+    )?
+    .ok_or_else(|| anyhow!("an addition with no extended tooltip is not measured"))?;
     // Member 19 names the item the addition serves, which is not always the
     // table it sits in: 392 of the corpus's additions live elsewhere.
     //
@@ -5953,12 +5979,23 @@ fn native_item_extended_tooltip(
     main_attribute_class: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    anonymous_skeleton_services: bool,
 ) -> Result<Option<String>> {
     use ibcmd_form_native as native;
     let Some(tooltip) = item.extended_tooltip.as_ref() else {
         return Ok(None);
     };
     let Some(tip) = item.extended_tooltip_item.as_deref() else {
+        if anonymous_skeleton_services
+            && tooltip.display_importance.is_none()
+            && let Some(record) = native::format_anonymous_empty_extended_tooltip(
+                &tooltip.id,
+                &tooltip.name,
+                &item.name,
+            )
+        {
+            return Ok(Some(record));
+        }
         let display_importance = native::native_display_importance(
             tooltip.display_importance.as_deref(),
         )
@@ -6982,6 +7019,7 @@ fn format_native_form_body_with_bindings(
     let data_paths = NativeDataPaths {
         form: native_data_path_form(bindings, binding_lists),
         source,
+        anonymous_skeleton_services: defaults.anonymous_skeleton_services,
         implicit_label_columns: properties
             .child_items
             .iter()
@@ -7532,14 +7570,19 @@ fn compile_native_form_body_8_3_with_bindings(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
     inherited_form: Option<&FormXmlBodyProperties>,
+    anonymous_skeleton_services: bool,
 ) -> Result<String> {
+    let defaults = RootPatchDefaults {
+        anonymous_skeleton_services,
+        ..RootPatchDefaults::for_adopted_form()
+    };
     compile_native_form_body_8_3_inner(
         form_xml,
         module_text,
         source,
         items_root,
         inherited_form,
-        RootPatchDefaults::for_adopted_form(),
+        defaults,
     )
 }
 
@@ -25015,27 +25058,53 @@ pub fn pack_native_adopted_form_with_bindings(
     items_root: Option<&Path>,
     inherited_xml: &[u8],
 ) -> Result<PackedRawDeflatedBlob> {
+    pack_native_adopted_form_with_bindings_options(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        inherited_xml,
+        false,
+        false,
+    )
+}
+
+/// Apply EDT inheritance rules for a verified conversion stage. Detached
+/// service records also require an adopted, managed, extended descriptor.
+pub fn pack_native_adopted_form_with_bindings_options(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_xml: &[u8],
+    edt_stage: bool,
+    adopted_extended: bool,
+) -> Result<PackedRawDeflatedBlob> {
     if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
         return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
     }
     validate_form_xml_document(inherited_xml)?;
     let inherited = parse_form_xml_body_properties(inherited_xml)?;
-    let projected =
-        ibcmd_xml::source_defaults::project_stale_base_form_commands(form_xml, inherited_xml);
-    let form_xml = projected.as_deref().unwrap_or(form_xml);
-    let inherited_paths = ibcmd_xml::source_defaults::project_inherited_form_dynamic_list_paths(
+    // Zero XML IDs in this skeleton stand for the native anonymous identity
+    // `{0}`. A normal item identity with ID zero is omitted on export.
+    let anonymous_skeleton_services = edt_stage
+        && ibcmd_xml::source_defaults::project_adopted_form_without_snapshot_readback(
+            form_xml,
+            adopted_extended,
+        )
+        .is_some();
+    let projected = ibcmd_xml::source_defaults::project_adopted_form_inheritance(
         form_xml,
         inherited_xml,
+        edt_stage,
     );
-    let form_xml = inherited_paths.as_deref().unwrap_or(form_xml);
-    let row_pictures =
-        ibcmd_xml::source_defaults::project_inherited_form_row_pictures(form_xml, inherited_xml);
     let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
-        row_pictures.as_deref().unwrap_or(form_xml),
+        projected.as_deref().unwrap_or(form_xml),
         module_text,
         source,
         items_root,
         Some(&inherited),
+        anonymous_skeleton_services,
     )?
     .context("an adopted form with inherited declarations was not compiled")?;
     pack_native_compiled_form_body(&body)

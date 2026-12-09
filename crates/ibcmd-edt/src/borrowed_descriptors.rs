@@ -175,7 +175,7 @@ pub(crate) struct BorrowedDescriptors {
     ide_suppressions: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
     common_form_calls: BTreeMap<String, Calls>,
-    empty_command_interfaces: BTreeSet<String>,
+    empty_command_interfaces: BTreeMap<String, ObjectUuid>,
 }
 
 struct Descriptor {
@@ -250,9 +250,6 @@ impl BorrowedDescriptors {
                             result
                                 .adopted_compound_assets
                                 .append(&mut compound.forms.consumed);
-                            result
-                                .adopted_compound_assets
-                                .append(&mut compound.auxiliary);
                             result
                                 .compounds
                                 .insert(path.to_owned(), (directory.to_owned(), compound));
@@ -329,13 +326,15 @@ impl BorrowedDescriptors {
                         }
                     }
                 }
-                if shape.kind == "Subsystem" {
+                if shape.kind == "Subsystem" && descriptor.controls.extended_command_interface {
                     let sidecar = format!("{owner_path}/CommandInterface.cmi");
                     if paths.contains(sidecar.as_str()) {
                         let bytes = fs::read(root.join(&sidecar)).map_err(EdtError::source)?;
                         validate_empty_command_interface(&bytes)
                             .map_err(|error| EdtError::new(format!("{sidecar}: {error}")))?;
-                        result.empty_command_interfaces.insert(sidecar);
+                        result
+                            .empty_command_interfaces
+                            .insert(sidecar, descriptor.own);
                     }
                 }
                 for block in known_blocks(shape.kind) {
@@ -409,7 +408,7 @@ impl BorrowedDescriptors {
     pub(crate) fn consumed_asset_paths(&self) -> impl Iterator<Item = &str> {
         self.base_forms
             .keys()
-            .chain(&self.empty_command_interfaces)
+            .chain(self.empty_command_interfaces.keys())
             .chain(&self.adopted_compound_assets)
             .chain(&self.ide_suppressions)
             .map(String::as_str)
@@ -417,9 +416,13 @@ impl BorrowedDescriptors {
 
     pub(crate) fn consumed_asset(&self, path: &str) -> bool {
         self.base_forms.contains_key(path)
-            || self.empty_command_interfaces.contains(path)
+            || self.empty_command_interfaces.contains_key(path)
             || self.adopted_compound_assets.contains(path)
             || self.ide_suppressions.contains(path)
+    }
+
+    pub(crate) fn into_empty_command_interfaces(self) -> BTreeMap<String, ObjectUuid> {
+        self.empty_command_interfaces
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
@@ -443,10 +446,11 @@ impl BorrowedDescriptors {
         root: &Path,
         version: FormatVersion,
         base_source: Option<&Path>,
+        translation_proof: Option<&crate::DetachedFormTranslationProof>,
     ) -> Result<(), EdtError> {
         let profile = crate::ir_pipeline::profile_from_format_version(version)?;
         for (directory, entry) in self.compounds.values() {
-            entry.write_designer(root, directory, profile, base_source)?;
+            entry.write_designer(root, directory, profile, base_source, translation_proof)?;
         }
         for (source, entry) in &self.descriptors {
             let owner = Path::new(source)
