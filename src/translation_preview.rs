@@ -19,7 +19,7 @@ use crate::commands::translate::{
     interface_selection, is_extension_source, owner_name, plan_model, read_tree, validate_edt_base,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const STORAGE_SETTINGS: &str = ".settings/translation_storages.yml";
 
 #[derive(Clone, Deserialize)]
