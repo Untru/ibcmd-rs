@@ -6,7 +6,8 @@
 
 mod edt;
 pub(crate) use edt::{
-    PreparedEdtImport, prepare_edt_import_stage_with_base, prepare_edt_main_import_stage,
+    PreparedBaseReferenceImport, PreparedEdtImport, prepare_edt_base_reference_stage,
+    prepare_edt_import_stage_with_base, prepare_edt_main_import_stage,
 };
 
 use std::{

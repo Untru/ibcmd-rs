@@ -1,8 +1,8 @@
 //! EDT is another format adapter. Profiles, reports and publication stay here.
 use super::*;
 use ibcmd_edt::{
-    ConversionOptions, DirectoryConversion, Disposition, read_directory_project,
-    read_directory_source,
+    BaseReferenceXml, ConversionOptions, DirectoryConversion, Disposition,
+    convert_base_reference_edt_to_xml, read_directory_project, read_directory_source,
 };
 use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
 
@@ -26,21 +26,21 @@ impl PreparedEdtImport {
     }
 }
 
-/// Validates and converts an EDT project into a private owned temporary XML
-/// stage before any target infobase is opened or created.
-pub(crate) fn prepare_edt_import_stage(
-    source_dir: &Path,
-    source_profile: &str,
-) -> Result<PreparedEdtImport> {
-    prepare_edt_import_stage_with_base(source_dir, source_profile, None, None)
+/// Ephemeral private XML stage produced from a pruned EDT main configuration
+/// for extension compilation context lookup.
+pub(crate) struct PreparedBaseReferenceImport {
+    conversion: BaseReferenceXml,
 }
 
-pub(crate) fn prepare_edt_import_stage_with_base(
-    source_dir: &Path,
+impl PreparedBaseReferenceImport {
+    pub(crate) fn stage_root(&self) -> &Path {
+        self.conversion.stage_root()
+    }
+}
+
+fn resolve_edt_profile(
     source_profile: &str,
-    base_source: Option<&Path>,
-    translation_proof: Option<&ibcmd_edt::DetachedFormTranslationProof>,
-) -> Result<PreparedEdtImport> {
+) -> Result<(ConversionOptions, InfobaseConfigSourceVersion)> {
     let profiles = load_profile_registry(BUNDLED_PROFILES, None, ProfileRegistryLimits::default())
         .context("failed to load bundled conversion profiles")?;
     let profile_id = ProfileId::parse(source_profile)
@@ -95,6 +95,25 @@ pub(crate) fn prepare_edt_import_stage_with_base(
         xml_dialect,
         runtime_version: Some(runtime_version),
     };
+    Ok((options, source_version))
+}
+
+/// Validates and converts an EDT project into a private owned temporary XML
+/// stage before any target infobase is opened or created.
+pub(crate) fn prepare_edt_import_stage(
+    source_dir: &Path,
+    source_profile: &str,
+) -> Result<PreparedEdtImport> {
+    prepare_edt_import_stage_with_base(source_dir, source_profile, None, None)
+}
+
+pub(crate) fn prepare_edt_import_stage_with_base(
+    source_dir: &Path,
+    source_profile: &str,
+    base_source: Option<&Path>,
+    translation_proof: Option<&ibcmd_edt::DetachedFormTranslationProof>,
+) -> Result<PreparedEdtImport> {
+    let (options, source_version) = resolve_edt_profile(source_profile)?;
     let project = read_directory_project(source_dir)
         .with_context(|| format!("не удалось прочитать проект EDT `{}`", source_dir.display()))?;
     let conversion = match (base_source, translation_proof) {
@@ -152,6 +171,40 @@ pub(crate) fn prepare_edt_main_import_stage(
         ),
         other => {
             bail!("EDT main configuration import requires a configuration package, got {other:?}")
+        }
+    }
+}
+
+/// Converts a pruned EDT main configuration directly to Designer XML for
+/// read-only extension compilation context lookup.
+pub(crate) fn prepare_edt_base_reference_stage(
+    source_dir: &Path,
+    source_profile: &str,
+) -> Result<PreparedBaseReferenceImport> {
+    let (options, _) = resolve_edt_profile(source_profile)?;
+    let conversion =
+        convert_base_reference_edt_to_xml(source_dir, &options).with_context(|| {
+            format!(
+                "не удалось преобразовать базовый контекст EDT `{}` (профиль `{source_profile}`)",
+                source_dir.display()
+            )
+        })?;
+    let descriptor = conversion.stage_root().join("Configuration.xml");
+    let bytes = fs::read(&descriptor).with_context(|| {
+        format!(
+            "failed to read staged EDT base descriptor `{}`",
+            descriptor.display()
+        )
+    })?;
+    let document =
+        XmlReader::from_slice(&bytes).context("failed to parse staged EDT base descriptor")?;
+    match inspect_package_intent(&document).context("failed to identify staged EDT base package")? {
+        Some(PackageIntent::Configuration) => Ok(PreparedBaseReferenceImport { conversion }),
+        Some(PackageIntent::Extension) => {
+            bail!("EDT extension project cannot be used as a main configuration base reference")
+        }
+        other => {
+            bail!("EDT base reference requires a configuration package, got {other:?}")
         }
     }
 }
