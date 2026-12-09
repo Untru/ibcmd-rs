@@ -138,10 +138,90 @@ fn generated_type_xml(name: &str, category: &str, type_id: &str, value_id: &str)
     )
 }
 
+const CATALOG_SECTION: u128 = 10_000;
+const DOCUMENT_SECTION: u128 = 20_000;
+
+#[derive(Clone, Copy)]
+struct SectionStorage {
+    adopted: bool,
+    digits: i64,
+}
+
+fn sample_section(owner: &str, id: u128, usage: &str) -> String {
+    let uuid = uuid::Uuid::from_u128;
+    let table = generated_type_xml(
+        &format!("{owner}.Rows"),
+        "TabularSection",
+        &uuid(id + 1).to_string(),
+        &uuid(id + 2).to_string(),
+    );
+    let row = generated_type_xml(
+        &format!("{owner}.Rows"),
+        "TabularSectionRow",
+        &uuid(id + 3).to_string(),
+        &uuid(id + 4).to_string(),
+    );
+    format!(
+        "<TabularSection uuid=\"{}\"><InternalInfo>{table}{row}</InternalInfo>\
+         <Properties><Name>Rows</Name><Synonym/><Comment>Section marker</Comment>\
+         <FillChecking>DontCheck</FillChecking>{usage}<LineNumberLength>7</LineNumberLength>\
+         </Properties><ChildObjects/></TabularSection>",
+        uuid(id)
+    )
+}
+
+fn set_section_storage(row: &mut Brace, id: u128, storage: SectionStorage) {
+    fn replace_length(tree: &mut Brace, id: &str, digits: i64) -> bool {
+        let Some(fields) = tree.as_list_mut() else {
+            return false;
+        };
+        if fields.first().and_then(Brace::as_atom) == Some("2")
+            && fields
+                .get(1)
+                .and_then(|record| record.at(&[0]))
+                .and_then(Brace::as_atom)
+                == Some("11")
+            && fields
+                .get(1)
+                .and_then(|record| record.at(&[5, 1, 1, 2]))
+                .and_then(Brace::as_atom)
+                == Some(id)
+        {
+            let length = fields.last_mut().unwrap();
+            assert_eq!(length.as_atom(), Some("7"));
+            *length = Brace::num(digits);
+            return true;
+        }
+        fields
+            .iter_mut()
+            .any(|field| replace_length(field, id, digits))
+    }
+
+    let section = uuid::Uuid::from_u128(id).to_string();
+    assert!(replace_length(row, &section, storage.digits));
+    if storage.adopted {
+        let extended = uuid::Uuid::from_u128(id + 5).to_string();
+        replace_header_tail(
+            row,
+            &section,
+            &adopted_tail(&extended, &[(EXTENDED_OBJECT_PROP_GUID, 2)]),
+        );
+    }
+}
+
 /// Builds a valid `.cfe` archive whose adopted Catalog and Document store
 /// explicit non-default uncontrolled native properties (omitted when exported
 /// to 1C extension XML).
 fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
+    build_reference_cfe_with_sections(scratch, cfg_uuid, output_cfe, None);
+}
+
+fn build_reference_cfe_with_sections(
+    scratch: &Path,
+    cfg_uuid: &str,
+    output_cfe: &Path,
+    section_storage: Option<SectionStorage>,
+) {
     let src = scratch.join(format!("seed-{cfg_uuid}"));
     fs::create_dir_all(src.join("Languages")).unwrap();
     fs::create_dir_all(src.join("Catalogs")).unwrap();
@@ -170,6 +250,10 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
 		<xr:ContainedObject>
 			<xr:ClassId>51f2d5d8-ea4d-4064-8892-82951750031e</xr:ClassId>
 			<xr:ObjectId>11111111-1111-4111-8111-111111111116</xr:ObjectId>
+		</xr:ContainedObject>
+		<xr:ContainedObject>
+			<xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId>
+			<xr:ObjectId>11111111-1111-4111-8111-111111111118</xr:ObjectId>
 		</xr:ContainedObject>
 		<xr:ContainedObject>
 			<xr:ClassId>fb282519-d103-4dd3-bc12-cb271d631dfc</xr:ClassId>
@@ -490,6 +574,22 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
     let lang_path = src.join("Languages/Russian.xml");
     let cat_path = src.join("Catalogs/SampleItems.xml");
     let doc_path = src.join("Documents/SampleReceipt.xml");
+    let (catalog_xml, document_xml) = if section_storage.is_some() {
+        let catalog = sample_section("Catalog.SampleItems", CATALOG_SECTION, "<Use>ForItem</Use>");
+        let document = sample_section("Document.SampleReceipt", DOCUMENT_SECTION, "");
+        (
+            catalog_xml.replace(
+                "\n\t</ChildObjects>\n</Catalog>",
+                &format!("{catalog}\n\t</ChildObjects>\n</Catalog>"),
+            ),
+            document_xml.replace(
+                "\n\t<ChildObjects/>\n</Document>",
+                &format!("<ChildObjects>{document}</ChildObjects>\n</Document>"),
+            ),
+        )
+    } else {
+        (catalog_xml, document_xml)
+    };
     fs::write(&cfg_path, &cfg_xml).unwrap();
     fs::write(&lang_path, &lang_xml).unwrap();
     fs::write(&cat_path, &catalog_xml).unwrap();
@@ -529,8 +629,8 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
         &adopted_tail(
             "00000000-0000-0000-0000-000000000000",
             &[
-                ("69354557-f02f-4e6f-a847-7d83d2e894c2", 2), // DefaultRunMode
-                ("58225777-2816-4f9b-8306-0835128a750a", 2), // UsePurposes
+                ("c6c6cdec-9de1-431f-b17a-e442eebf86c1", 2), // DefaultRunMode
+                ("da648ef9-2f12-418f-8e2f-8956bc10a66f", 2), // UsePurposes
             ],
         ),
     );
@@ -574,6 +674,10 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
         DOC_UUID,
         &adopted_tail(BASE_DOC_UUID, &[(EXTENDED_OBJECT_PROP_GUID, 2)]),
     );
+    if let Some(storage) = section_storage {
+        set_section_storage(&mut cat_row, CATALOG_SECTION, storage);
+        set_section_storage(&mut doc_row, DOCUMENT_SECTION, storage);
+    }
 
     let mut packed_rows = BTreeMap::<String, Vec<u8>>::new();
     packed_rows.insert(cfg_uuid.to_owned(), deflate(&serialize_row(&cfg_row)));
@@ -586,7 +690,7 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
         manifest_entries.push_str(&format!(",\"{name}\",{}", sha1_base64(bytes)));
     }
     let configinfo = format!(
-        "\u{feff}{{0,{{216,0,{{80327,0}}}}}},{{2,{cfg_uuid},}},{{{}{manifest_entries}}}",
+        "\u{feff}{{0,{{216,0,{{80327,0}}}}}},\r\n{{2,{cfg_uuid},}},\r\n{{{}{manifest_entries}}}",
         packed_rows.len()
     );
 
@@ -602,7 +706,7 @@ fn build_reference_cfe(scratch: &Path, cfg_uuid: &str, output_cfe: &Path) {
     fs::write(output_cfe, bytes).unwrap();
 }
 
-fn decode_native_object(cfe_path: &Path, kind: &str, uuid: &str) -> (String, Vec<u8>) {
+fn native_descriptor(cfe_path: &Path, uuid: &str) -> Vec<u8> {
     let bytes = fs::read(cfe_path).unwrap();
     let archive = decode_archive_uniform(
         Cursor::new(&bytes),
@@ -612,11 +716,15 @@ fn decode_native_object(cfe_path: &Path, kind: &str, uuid: &str) -> (String, Vec
         PayloadEncoding::RawDeflate,
     )
     .unwrap();
-    let plain = archive
+    archive
         .entry(uuid)
         .unwrap_or_else(|| panic!("missing `{uuid}` in `{}`", cfe_path.display()))
         .unpacked_payload()
-        .to_vec();
+        .to_vec()
+}
+
+fn decode_native_object(cfe_path: &Path, kind: &str, uuid: &str) -> (String, Vec<u8>) {
+    let plain = native_descriptor(cfe_path, uuid);
     let mut name_index = NameIndex::default();
     let tree = parse_row(&plain).unwrap();
     if let Ok(names) = object_names(kind, &tree) {
@@ -644,6 +752,157 @@ fn prop_text(xml: &str, path: &[&str]) -> Option<String> {
     let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
     let obj = doc.object().unwrap();
     obj.path(path).map(|e| e.text.trim().to_owned())
+}
+
+fn export_indexed_cfe(input: &Path, output: &Path) -> std::process::Output {
+    run_ibcmd(&[
+        "cf",
+        "export",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--platform",
+        "8.3.27.2214",
+        "--index",
+    ])
+}
+
+#[test]
+fn borrowed_tabular_sections_with_inherited_precision_survive_unchanged_cfe_load() {
+    let dir = common::temp_dir("cfe-adopted-tabular-inherited");
+    let original = dir.join("original.cfe");
+    let xml = dir.join("xml");
+    let loaded = dir.join("loaded.cfe");
+    let repeated = dir.join("repeated");
+    build_reference_cfe_with_sections(
+        &dir,
+        EXT_CFG_UUID,
+        &original,
+        Some(SectionStorage {
+            adopted: true,
+            digits: 0,
+        }),
+    );
+    let first = export_indexed_cfe(&original, &xml);
+    let first_error = String::from_utf8_lossy(&first.stderr);
+    let rejected_length: Vec<_> = first_error
+        .lines()
+        .filter(|line| line.contains("invalid tabular line-number length"))
+        .collect();
+    assert!(rejected_length.is_empty(), "{rejected_length:?}");
+    assert!(first.status.success(), "{first_error}");
+    for (path, parent, table) in [
+        ("Catalogs/SampleItems.xml", BASE_CAT_UUID, CATALOG_SECTION),
+        (
+            "Documents/SampleReceipt.xml",
+            BASE_DOC_UUID,
+            DOCUMENT_SECTION,
+        ),
+    ] {
+        let source = fs::read_to_string(xml.join(path)).unwrap();
+        assert_eq!(
+            prop_text(&source, &["Properties", "ObjectBelonging"]).as_deref(),
+            Some("Adopted")
+        );
+        assert_eq!(
+            prop_text(&source, &["Properties", "ExtendedConfigurationObject"]).as_deref(),
+            Some(parent)
+        );
+        let expected_base_section = uuid::Uuid::from_u128(table + 5).to_string();
+        let section_property = |name| {
+            prop_text(
+                &source,
+                &["ChildObjects", "TabularSection", "Properties", name],
+            )
+        };
+        assert_eq!(section_property("Name").as_deref(), Some("Rows"));
+        assert_eq!(
+            section_property("Comment").as_deref(),
+            Some("Section marker")
+        );
+        assert_eq!(
+            section_property("ObjectBelonging").as_deref(),
+            Some("Adopted")
+        );
+        assert_eq!(
+            section_property("ExtendedConfigurationObject").as_deref(),
+            Some(expected_base_section.as_str())
+        );
+        assert_eq!(section_property("LineNumberLength"), None);
+    }
+    // A comment change on the root gives cf load an edit to apply while the
+    // two tested descriptors must be retained exactly as they were.
+    let configuration = xml.join("Configuration.xml");
+    let root = fs::read_to_string(&configuration).unwrap();
+    let edited_root = root.replacen("<Comment/>", "<Comment>Round trip</Comment>", 1);
+    assert_ne!(root, edited_root);
+    fs::write(configuration, edited_root).unwrap();
+    let load = run_ibcmd(&[
+        "cf",
+        "load",
+        xml.to_str().unwrap(),
+        loaded.to_str().unwrap(),
+        "--base",
+        original.to_str().unwrap(),
+        "--platform",
+        "8.3.27.2214",
+    ]);
+    assert!(
+        load.status.success(),
+        "{}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+    for uuid in [CAT_UUID, DOC_UUID] {
+        assert_eq!(
+            native_descriptor(&original, uuid),
+            native_descriptor(&loaded, uuid)
+        );
+    }
+    let again = export_indexed_cfe(&loaded, &repeated);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    for path in ["Catalogs/SampleItems.xml", "Documents/SampleReceipt.xml"] {
+        assert_eq!(
+            fs::read(xml.join(path)).unwrap(),
+            fs::read(repeated.join(path)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn invalid_tabular_section_precision_is_reported_in_cfe_export() {
+    let dir = common::temp_dir("cfe-invalid-tabular-precision");
+    for storage in [
+        SectionStorage {
+            adopted: false,
+            digits: 0,
+        },
+        SectionStorage {
+            adopted: true,
+            digits: 4,
+        },
+    ] {
+        let case = dir.join(storage.digits.to_string());
+        let input = case.join("original.cfe");
+        let output = case.join("xml");
+        build_reference_cfe_with_sections(&case, EXT_CFG_UUID, &input, Some(storage));
+        let export = export_indexed_cfe(&input, &output);
+        let stderr = String::from_utf8_lossy(&export.stderr);
+        for (uuid, path) in [
+            (CAT_UUID, "Catalogs/SampleItems.xml"),
+            (DOC_UUID, "Documents/SampleReceipt.xml"),
+        ] {
+            assert!(
+                stderr.contains(&format!(
+                    "model export: {uuid}: invalid tabular line-number length"
+                )),
+                "{stderr}"
+            );
+            assert!(!output.join(path).exists());
+        }
+    }
 }
 
 #[test]
