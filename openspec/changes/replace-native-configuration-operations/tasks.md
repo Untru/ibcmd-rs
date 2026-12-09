@@ -315,6 +315,9 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   on both exact profiles. Verify typed empty and Undefined conversion,
   unrelated values, physical indexes, exact staged backup and settled
   repeat. [Design](design-existing-file-enum-value-removal.md).
+- [ ] 7bh (#817). Publish the compact first PostgreSQL ExternalDataSource CF
+  cohort on 8.3.27.2214 and 8.5.1.1529. Verify schema, caches, exact
+  source export, settled repeat and unchanged state after refusal.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

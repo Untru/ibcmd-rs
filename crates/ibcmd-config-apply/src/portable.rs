@@ -121,6 +121,14 @@ pub fn plan_first(
     plan_first_with(source, options, now, bootstrap::plan)
 }
 
+pub(crate) fn plan_first_postgres(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+) -> Result<PublicationPlan> {
+    plan_first_with(source, options, now, bootstrap::plan_postgres_first)
+}
+
 pub(crate) fn plan_first_postgres_recovery(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,

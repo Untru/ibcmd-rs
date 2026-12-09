@@ -243,6 +243,8 @@ pub fn apply_with_structural_build(
                     .with_postgres_enum_order(mobile_generation);
             }
             (None, portable::plan_change(source, &facts, &clock)?)
+        } else if structural_build.is_some_and(|build| build.profile() == bootstrap.profile) {
+            (None, portable::plan_first_postgres(transaction.snapshot(), bootstrap, &clock)?)
         } else {
             (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };
