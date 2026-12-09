@@ -266,7 +266,25 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
             | ".settings/com.e1c.v8codestyle.autosort.prefs"
             | ".settings/com.e1c.v8codestyle.bsl.prefs"
             | ".settings/com.e1c.v8codestyle.prefs"
+            | ".settings/org.eclipse.core.runtime.prefs"
+            // Finder OS metadata; EDT does not write it and it carries no
+            // 1C metadata. Only this exact name is ignored, never a prefix.
+            | ".DS_Store"
     ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
+}
+
+/// Project roots and workspace controls that the EDT lane accounts without
+/// contributing Designer metadata. Anything else outside `src/` fails closed.
+fn is_known_project_control(path: &str) -> bool {
+    matches!(
+        path,
+        "DT-INF/PROJECT.PMF"
+            | ".project"
+            | ".settings/org.eclipse.core.resources.prefs"
+            | crate::TRANSLATION_STORAGES_PATH
+    ) || is_workspace_auxiliary(path)
+        || path.starts_with(provenance::PREFIX)
+        || interfaces::is_edt_interface_path(path)
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -291,6 +309,16 @@ pub(crate) fn validate_control(
                 return Err(EdtError::new(
                     "unsupported Eclipse project encoding/settings",
                 ));
+            }
+        }
+        ".settings/org.eclipse.core.runtime.prefs" => {
+            let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
+            let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
+            if lines.len() != 2
+                || !lines.contains(&"eclipse.preferences.version=1")
+                || !lines.contains(&"line.separator=\\n")
+            {
+                return Err(EdtError::new("unsupported Eclipse workspace runtime prefs"));
             }
         }
         ".project" => return Ok(eclipse_project(bytes, true)?.nature),
@@ -981,16 +1009,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         .iter()
         .filter(|e| !e.path().as_str().starts_with("src/"))
     {
-        if !matches!(
-            e.path().as_str(),
-            "DT-INF/PROJECT.PMF"
-                | ".project"
-                | ".settings/org.eclipse.core.resources.prefs"
-                | crate::TRANSLATION_STORAGES_PATH
-        ) && !is_workspace_auxiliary(e.path().as_str())
-            && !e.path().as_str().starts_with(provenance::PREFIX)
-            && !interfaces::is_edt_interface_path(e.path().as_str())
-        {
+        if !is_known_project_control(e.path().as_str()) {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
                 e.path()
@@ -1950,6 +1969,61 @@ mod tests {
             error.to_string().contains("unsupported XML dialect"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn accepts_the_witnessed_eclipse_workspace_runtime_prefs_control() {
+        // Witnessed in a genuine EDT 2026.2.x project: the Eclipse workspace
+        // line-separator setting contributes no Designer metadata.
+        let witness = b"eclipse.preferences.version=1\nline.separator=\\n\n";
+        let path = ".settings/org.eclipse.core.runtime.prefs";
+        assert!(matches!(validate_control(path, witness).unwrap(), None));
+        assert!(is_workspace_auxiliary(path));
+    }
+
+    #[test]
+    fn refuses_unwitnessed_eclipse_workspace_runtime_prefs_controls() {
+        let path = ".settings/org.eclipse.core.runtime.prefs";
+        for bytes in [
+            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.key=1\n".as_slice(),
+            b"eclipse.preferences.version=1\nline.separator=crlf\n".as_slice(),
+            b"line.separator=\\n\n".as_slice(),
+            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.line\n".as_slice(),
+        ] {
+            assert!(
+                validate_control(path, bytes).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_finder_metadata_without_ignoring_settings_controls() {
+        // `.DS_Store` is Finder OS metadata, not a 1C source. Only the exact
+        // name is accepted; `.settings/*` stays content-gated fail-closed.
+        assert!(is_workspace_auxiliary(".DS_Store"));
+        assert!(is_known_project_control(".DS_Store"));
+        for path in [
+            "DT-INF/PROJECT.PMF",
+            ".project",
+            ".settings/org.eclipse.core.resources.prefs",
+        ] {
+            assert!(is_known_project_control(path), "{path}");
+        }
+        assert!(!is_workspace_auxiliary(".settings"));
+        assert!(!is_known_project_control(".settings/unknown.prefs"));
+        assert!(!is_known_project_control(".DS_Store.bak"));
+        assert!(!is_known_project_control("notes.bin"));
+        // Project controls are never Designer metadata, so they cannot enter
+        // the XML output tree as a descriptor or interface source.
+        let store = SourceEntry::from_bytes(
+            SourcePath::new(".DS_Store").unwrap(),
+            b"\0\0\0\x01Bud1".to_vec(),
+        )
+        .unwrap();
+        assert!(!metadata_file(&store).unwrap());
+        assert!(!interfaces::is_edt_interface_path(".DS_Store"));
     }
 
     #[test]
