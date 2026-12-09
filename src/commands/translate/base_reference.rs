@@ -12,7 +12,7 @@
 //! - ONLY the form directories (`Form.form` + form-local sidecars, excluding
 //!   `.bsl`) whose base UUID is actually adopted by the extension.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,13 +31,20 @@ pub(super) fn prepare_from_edt_dir(
     extension: &SourceTree,
     scratch: &Path,
     profile: &str,
+    base_overrides: Option<&SourceTree>,
 ) -> Result<PreparedBaseReferenceImport> {
     let adopted_forms = collect_adopted_form_uuids(extension)?;
+    let overrides: BTreeMap<&str, &[u8]> = base_overrides
+        .into_iter()
+        .flat_map(|tree| tree.entries().iter())
+        .map(|entry| (entry.path().as_str(), entry.bytes()))
+        .collect();
     let pruned = scratch.join("base-reference-project");
     let pruned_src = pruned.join("src");
     fs::create_dir_all(&pruned_src)?;
 
     // Copy required project manifest and optional Eclipse descriptor.
+    require_no_redirect_ancestors(base_dir, "DT-INF/PROJECT.PMF")?;
     copy_required_file(
         &base_dir.join("DT-INF/PROJECT.PMF"),
         &pruned.join("DT-INF/PROJECT.PMF"),
@@ -62,8 +69,14 @@ pub(super) fn prepare_from_edt_dir(
     let form_dir_groups: Vec<Vec<String>> = mdo_files
         .par_iter()
         .map(|rel| {
-            stage_mdo_and_collect_adopted_forms(&base_src, &pruned_src, rel, &adopted_forms)
-                .with_context(|| format!("EDT base src/{rel}"))
+            stage_mdo_and_collect_adopted_forms(
+                &base_src,
+                &pruned_src,
+                rel,
+                &adopted_forms,
+                &overrides,
+            )
+            .with_context(|| format!("EDT base src/{rel}"))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -77,8 +90,13 @@ pub(super) fn prepare_from_edt_dir(
         if !src_form_dir.try_exists()? {
             return Ok::<(), anyhow::Error>(());
         }
-        copy_form_assets_dir(&src_form_dir, &pruned_src.join(form_dir_rel))
-            .with_context(|| format!("EDT base adopted form src/{form_dir_rel}"))
+        copy_form_assets_dir(
+            &src_form_dir,
+            &pruned_src.join(form_dir_rel),
+            form_dir_rel,
+            &overrides,
+        )
+        .with_context(|| format!("EDT base adopted form src/{form_dir_rel}"))
     })?;
 
     prepare_edt_base_reference_stage(&pruned, profile)
@@ -98,8 +116,16 @@ pub(super) fn read_edt_base_envelope(
     for (relative, required) in [
         ("DT-INF/PROJECT.PMF", true),
         (".project", false),
+        (".settings/com.e1c.langtool.v8.dt.prefs", false),
+        (".settings/translation_storages.yml", false),
         ("src/Configuration/Configuration.mdo", true),
     ] {
+        if !require_no_redirect_ancestors_if_present(base_dir, relative)? {
+            if required {
+                anyhow::bail!("missing EDT base {relative}");
+            }
+            continue;
+        }
         let full = base_dir.join(relative);
         match fs::symlink_metadata(&full) {
             Ok(meta) => {
@@ -119,28 +145,30 @@ pub(super) fn read_edt_base_envelope(
         }
     }
 
-    let languages_dir = base_dir.join("src/Languages");
-    if let Ok(meta) = fs::symlink_metadata(&languages_dir)
-        && meta.is_dir()
-        && !is_redirect(&meta)
-    {
-        for child in fs::read_dir(&languages_dir)? {
-            let child = child?;
-            let child_meta = fs::symlink_metadata(child.path())?;
-            if !child_meta.is_dir() || is_redirect(&child_meta) {
-                continue;
-            }
-            let Some(slot) = child.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let tlx_path = child.path().join(format!("{slot}.tlx"));
-            if let Ok(tlx_meta) = fs::symlink_metadata(&tlx_path)
-                && tlx_meta.is_file()
-                && !is_redirect(&tlx_meta)
-            {
-                let rel = format!("src/Languages/{slot}/{slot}.tlx");
-                let bytes = fs::read(&tlx_path)?;
-                entries.push(SourceEntry::from_bytes(SourcePath::new(rel)?, bytes)?);
+    if require_no_redirect_ancestors_if_present(base_dir, "src/Languages/placeholder")? {
+        let languages_dir = base_dir.join("src/Languages");
+        if let Ok(meta) = fs::symlink_metadata(&languages_dir)
+            && meta.is_dir()
+            && !is_redirect(&meta)
+        {
+            for child in fs::read_dir(&languages_dir)? {
+                let child = child?;
+                let child_meta = fs::symlink_metadata(child.path())?;
+                if !child_meta.is_dir() || is_redirect(&child_meta) {
+                    continue;
+                }
+                let Some(slot) = child.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let tlx_path = child.path().join(format!("{slot}.tlx"));
+                if let Ok(tlx_meta) = fs::symlink_metadata(&tlx_path)
+                    && tlx_meta.is_file()
+                    && !is_redirect(&tlx_meta)
+                {
+                    let rel = format!("src/Languages/{slot}/{slot}.tlx");
+                    let bytes = fs::read(&tlx_path)?;
+                    entries.push(SourceEntry::from_bytes(SourcePath::new(rel)?, bytes)?);
+                }
             }
         }
     }
@@ -168,6 +196,9 @@ pub(super) fn read_edt_base_envelope(
 
     for relative in form_lookup_paths {
         if relative == "src/Configuration/Configuration.mdo" {
+            continue;
+        }
+        if !require_no_redirect_ancestors_if_present(base_dir, &relative)? {
             continue;
         }
         let full = base_dir.join(&relative);
@@ -265,8 +296,13 @@ fn stage_mdo_and_collect_adopted_forms(
     pruned_src: &Path,
     rel: &str,
     adopted_forms: &BTreeSet<String>,
+    overrides: &BTreeMap<&str, &[u8]>,
 ) -> Result<Vec<String>> {
-    let bytes = fs::read(base_src.join(rel))?;
+    let source_key = format!("src/{rel}");
+    let bytes: std::borrow::Cow<'_, [u8]> = match overrides.get(source_key.as_str()) {
+        Some(overridden) => std::borrow::Cow::Borrowed(overridden),
+        None => std::borrow::Cow::Owned(fs::read(base_src.join(rel))?),
+    };
     let family = rel.split_once('/').map(|(family, _)| family).unwrap_or("");
     let needs_family_project = matches!(
         family,
@@ -310,6 +346,10 @@ fn stage_mdo_and_collect_adopted_forms(
                     && let Some(name) = direct_child_text(form_el, "name")
                     && !name.is_empty()
                 {
+                    ensure!(
+                        !name.contains('/') && !name.contains('\\') && name != "." && name != "..",
+                        "invalid nested form name {name:?} in EDT base descriptor"
+                    );
                     matched_form_dirs.push(format!("{parent}/Forms/{name}"));
                 }
             }
@@ -470,10 +510,19 @@ fn copy_configuration_pictures(src_cfg: &Path, dst_cfg: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_form_assets_dir(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+fn copy_form_assets_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    form_dir_rel: &str,
+    overrides: &BTreeMap<&str, &[u8]>,
+) -> Result<()> {
     require_ordinary_dir(src_dir)?;
-    let mut stack = vec![(src_dir.to_path_buf(), dst_dir.to_path_buf())];
-    while let Some((src, dst)) = stack.pop() {
+    let mut stack = vec![(
+        src_dir.to_path_buf(),
+        dst_dir.to_path_buf(),
+        format!("src/{form_dir_rel}"),
+    )];
+    while let Some((src, dst, rel_prefix)) = stack.pop() {
         for entry in fs::read_dir(&src)? {
             let entry = entry?;
             let path = entry.path();
@@ -486,18 +535,23 @@ fn copy_form_assets_dir(src_dir: &Path, dst_dir: &Path) -> Result<()> {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             let dest_path = dst.join(&name);
+            let child_rel = format!("{rel_prefix}/{name_str}");
             if meta.is_dir() {
                 if name_str == "Help" {
                     continue;
                 }
-                stack.push((path, dest_path));
+                stack.push((path, dest_path, child_rel));
             } else if meta.is_file() {
                 // Skip .bsl modules (not needed for layout/bindings) and .mdo (already staged).
                 if name_str.ends_with(".bsl") || name_str.ends_with(".mdo") {
                     continue;
                 }
-                let bytes = fs::read(&path)?;
-                write_file_lazy_parent(&dest_path, &bytes)?;
+                if let Some(overridden) = overrides.get(child_rel.as_str()) {
+                    write_file_lazy_parent(&dest_path, overridden)?;
+                } else {
+                    let bytes = fs::read(&path)?;
+                    write_file_lazy_parent(&dest_path, &bytes)?;
+                }
             }
         }
     }
@@ -522,6 +576,37 @@ fn write_file_lazy_parent(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     fs::write(path, bytes)?;
     Ok(())
+}
+
+fn require_no_redirect_ancestors(base_dir: &Path, relative: &str) -> Result<()> {
+    ensure!(
+        require_no_redirect_ancestors_if_present(base_dir, relative)?,
+        "missing EDT base ancestor directory for {relative}"
+    );
+    Ok(())
+}
+
+fn require_no_redirect_ancestors_if_present(base_dir: &Path, relative: &str) -> Result<bool> {
+    let mut current = base_dir.to_path_buf();
+    let components: Vec<&str> = relative.split('/').collect();
+    for dir in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(dir);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir() && !is_redirect(&meta),
+                    "unsafe EDT base directory {}",
+                    current.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect EDT base directory {}", current.display()));
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn require_ordinary_dir(path: &Path) -> Result<()> {

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -18,8 +18,8 @@ use ibcmd_translation::{
     KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
     PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
     apply_edt_languages, apply_xml_translations, fills_empty_nstr_translations,
-    is_edt_language_manifest, preview_interface, resolve, translate_model_trees, translate_nstr,
-    validate_interface_languages,
+    is_edt_language_manifest, preview_interface, registered_languages, resolve,
+    translate_model_trees, translate_nstr, validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -441,7 +441,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             NstrPlaceholderPolicy::Validate
         },
     };
-    let translated = match input.mode {
+    let (translated, localized_base) = match input.mode {
         TranslationMode::Interface => {
             let (source, base) = if input.source_format == SourceFormat::Edt {
                 let source =
@@ -449,9 +449,22 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
                 let base = base
                     .as_ref()
                     .zip(base_owner.as_deref())
-                    .map(|(tree, owner)| apply_edt_languages(tree, &projects, owner))
-                    .transpose()
-                    .map_err(anyhow::Error::msg)?;
+                    .map(|(base_tree, base_owner)| -> Result<Cow<'_, SourceTree>> {
+                        let base_with_languages =
+                            apply_edt_languages(base_tree, &projects, base_owner)
+                                .map_err(anyhow::Error::msg)?;
+                        localize_adopted_base_form_captions(
+                            &tree,
+                            base_with_languages,
+                            input.base.as_deref(),
+                            base_owner,
+                            &projects,
+                            &options,
+                            &input.selection,
+                            input.folded_keys,
+                        )
+                    })
+                    .transpose()?;
                 (source, base)
             } else {
                 (Cow::Borrowed(&tree), base.as_ref().map(Cow::Borrowed))
@@ -464,13 +477,15 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             if args.dry_run {
                 return Ok(None);
             }
-            translate_interface(
+            let translated = translate_interface(
                 &source,
                 base.as_deref(),
                 &projects,
                 &options,
                 &input.selection,
-            )?
+            )?;
+            let localized_base = base.map(Cow::into_owned);
+            (translated, localized_base)
         }
         TranslationMode::Model => {
             let translated = translate_model(
@@ -484,7 +499,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             if args.dry_run {
                 return Ok(None);
             }
-            translated
+            (translated, None)
         }
     };
     let translated = if input.source_format == SourceFormat::Edt {
@@ -541,6 +556,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
                 &translated,
                 stage.path(),
                 &input.source_profile,
+                localized_base.as_ref(),
             )
             .with_context(|| {
                 format!(
@@ -913,6 +929,99 @@ fn in_scope(resource: &str, scopes: &[&str]) -> bool {
                     .strip_prefix(scope)
                     .is_some_and(|suffix| suffix.starts_with('/'))
         })
+}
+
+/// Localizes captions of the owning base configuration's adopted forms in
+/// memory when `--base` and a matching `base_owner` dictionary are supplied.
+///
+/// Only forms paired with a `BaseForm/Form.form` snapshot in the extension are
+/// translated (detached forms stay untouched so authored-layout proof matches
+/// the original base form). This removes the need to pre-translate and rewrite
+/// the entire main EDT configuration to disk before translating an extension.
+#[allow(clippy::too_many_arguments)]
+fn localize_adopted_base_form_captions<'a>(
+    extension: &SourceTree,
+    base: Cow<'a, SourceTree>,
+    base_dir: Option<&Path>,
+    base_owner: &str,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: &InterfaceSelection,
+    folded_keys: bool,
+) -> Result<Cow<'a, SourceTree>> {
+    if !projects.iter().any(|project| project.owner() == base_owner) {
+        return Ok(base);
+    }
+    let captions = selection.targets_for(options.target_languages, InterfacePart::Captions);
+    if captions.is_empty() {
+        return Ok(base);
+    }
+    let base_registered =
+        registered_languages(&base, TranslationSourceFormat::Edt).map_err(anyhow::Error::msg)?;
+    let base_targets: Vec<&str> = captions
+        .into_iter()
+        .filter(|code| base_registered.contains_key(&code.to_ascii_lowercase()))
+        .collect();
+    if base_targets.is_empty() {
+        return Ok(base);
+    }
+    let base_entries: BTreeSet<&str> = base
+        .entries()
+        .iter()
+        .map(|entry| entry.path().as_str())
+        .collect();
+    let mut scope_strings = Vec::new();
+    for entry in extension.entries() {
+        let Some(stem) = entry.path().as_str().strip_suffix("/BaseForm/Form.form") else {
+            continue;
+        };
+        let Some(relative) = stem.strip_prefix("src/") else {
+            continue;
+        };
+        let base_form_path = format!("{stem}/Form.form");
+        if !base_entries.contains(base_form_path.as_str()) {
+            continue;
+        }
+        let scope = format!("{relative}/Form");
+        if in_scope(&scope, options.scopes) {
+            scope_strings.push(scope);
+        }
+    }
+    if scope_strings.is_empty() {
+        return Ok(base);
+    }
+    let base_preferences = base_dir
+        .map(StoragePreferences::read)
+        .transpose()?
+        .flatten();
+    let base_storages = base_preferences.as_ref().map_or_else(
+        || default_storages(Domain::Interface),
+        |value| value.for_domain(Domain::Interface),
+    );
+    let base_owners = [base_owner];
+    let base_scopes: Vec<&str> = scope_strings.iter().map(String::as_str).collect();
+    let base_options = PreviewOptions {
+        format: TranslationSourceFormat::Edt,
+        owners: &base_owners,
+        domain: Domain::Interface,
+        source_language: options.source_language,
+        target_languages: &base_targets,
+        storages: base_storages,
+        key_case: if folded_keys {
+            KeyCase::Folded
+        } else {
+            KeyCase::LanguageToolContext {
+                case_sensitive: base_preferences
+                    .as_ref()
+                    .is_some_and(StoragePreferences::interface_context_case_sensitive),
+            }
+        },
+        scopes: &base_scopes,
+        placeholder_policy: options.placeholder_policy,
+    };
+    let translated =
+        apply_xml_translations(&base, None, projects, &base_options).map_err(anyhow::Error::msg)?;
+    Ok(Cow::Owned(translated.tree))
 }
 
 fn translate_interface(

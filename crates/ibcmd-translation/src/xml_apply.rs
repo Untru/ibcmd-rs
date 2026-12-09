@@ -133,7 +133,7 @@ fn interface_languages(
     Ok(languages)
 }
 
-pub(crate) fn registered_languages(
+pub fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
 ) -> Result<BTreeMap<String, String>, String> {
