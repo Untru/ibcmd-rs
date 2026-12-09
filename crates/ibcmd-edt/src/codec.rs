@@ -31,7 +31,10 @@ pub(crate) fn large_limits() -> ReaderLimits {
 }
 
 pub(crate) fn options(o: &ConversionOptions) -> Result<FormatVersion, EdtError> {
-    if o.edt_version != "2025.2.3" && o.edt_version != "2025.2.3+30" {
+    if !matches!(
+        o.edt_version.as_str(),
+        "2025.2.3" | "2025.2.3+30" | "2026.2.2"
+    ) {
         return Err(EdtError::new(format!(
             "unsupported explicit EDT version {}",
             o.edt_version
@@ -1898,6 +1901,56 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admission_options(edt_version: &str, xml_dialect: &str) -> ConversionOptions {
+        ConversionOptions {
+            edt_version: edt_version.to_owned(),
+            xml_dialect: xml_dialect.to_owned(),
+            runtime_version: None,
+        }
+    }
+
+    #[test]
+    fn admits_the_exact_2026_2_2_project_model() {
+        let version = options(&admission_options("2026.2.2", "2.20")).unwrap();
+        assert_eq!((version.major, version.minor), (2, 20));
+    }
+
+    #[test]
+    fn keeps_admitting_the_existing_2025_project_models() {
+        for edt_version in ["2025.2.3", "2025.2.3+30"] {
+            for (dialect, expected) in [("2.20", (2, 20)), ("2.21", (2, 21))] {
+                let version = options(&admission_options(edt_version, dialect)).unwrap();
+                assert_eq!(
+                    (version.major, version.minor),
+                    expected,
+                    "{edt_version}/{dialect}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_non_exact_edt_model_spellings() {
+        for edt_version in ["latest", "2026.2", "2026.2.2.x", "2025.9.9", ""] {
+            let error = options(&admission_options(edt_version, "2.20")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported explicit EDT version"),
+                "{edt_version:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_unsupported_xml_dialect_for_an_admitted_model() {
+        let error = options(&admission_options("2026.2.2", "2.19")).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported XML dialect"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn clean_edt_orders_single_owner_native_event_groups_by_identifier() {
