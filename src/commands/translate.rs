@@ -31,7 +31,7 @@ use ibcmd_xml::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    cli::{CfArgs, CfBootstrapArgs, CfCommands, CfRevision},
+    cli::{CfBootstrapArgs, CfRevision},
     conversion::{TemporaryDirectory, prepare_edt_import_stage_with_base},
     legacy_version::InfobaseConfigSourceVersion,
     platform::PlatformSpec,
@@ -549,21 +549,31 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .build_base_source
         .clone()
         .or_else(|| edt_base.as_ref().map(|base| base.stage_root().to_owned()));
+    let translation_proof = edt_base
+        .as_ref()
+        .zip(base.as_ref())
+        .filter(|_| input.mode == TranslationMode::Interface)
+        .map(|(_, base)| {
+            ibcmd_edt::DetachedFormTranslationProof::from_authored_sources(
+                &tree,
+                base,
+                &translated,
+                &input.target_languages,
+            )
+        });
     let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage_with_base(
             &staged_source,
             &input.source_profile,
             build_base_source.as_deref(),
+            translation_proof.as_ref(),
         )?)
     } else {
         None
     };
-    let build_source = edt
-        .as_ref()
-        .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
-    let build = super::cf::run(CfArgs {
-        command: CfCommands::Bootstrap(CfBootstrapArgs {
-            source_dir: build_source.to_owned(),
+    let build = super::cf::run_bootstrap(
+        CfBootstrapArgs {
+            source_dir: staged_source,
             output: destination,
             platform: Some(platform),
             source_version: profile.xml,
@@ -576,8 +586,9 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             page_size: None,
             reserved: 0,
             base_free: true,
-        }),
-    });
+        },
+        edt.as_ref(),
+    );
     if let Some(error) = base_error {
         if build.is_ok() {
             report

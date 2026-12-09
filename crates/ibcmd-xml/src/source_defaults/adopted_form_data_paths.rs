@@ -53,9 +53,16 @@ pub(super) fn attributes(root: &XmlElement) -> Option<Vec<(&str, i64, &XmlElemen
     if declares_namespace(collection) {
         return None;
     }
+    // Form-scoped DCS settings are serialized alongside declarations.
+    // They do not introduce a form attribute or consume an attribute ID.
+    let appearance = field(collection, "ConditionalAppearance")?;
+    if appearance.is_some_and(|node| !node.attributes().is_empty()) {
+        return None;
+    }
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
     elements(collection)
+        .filter(|node| !appearance.is_some_and(|appearance| std::ptr::eq(*node, appearance)))
         .map(|attribute| {
             let id = attr(attribute, "id")?.parse::<i64>().ok()?;
             let name = attr(attribute, "name").filter(|name| !name.is_empty())?;

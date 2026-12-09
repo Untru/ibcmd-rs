@@ -737,7 +737,7 @@ impl<'a> Obj<'a> {
                         &[("ForItem", 0), ("ForFolder", 1), ("ForFolderAndItem", 2)],
                     )
                 };
-                let length = || number_of(properties, "LineNumberLength");
+                let length = || tabular_section_line_number_length(properties);
                 let wrapped = match wrapper {
                     TsWrapper::Bare(version) => brace_list![num(version), record],
                     TsWrapper::Use(version) => brace_list![num(version), record, usage()?],
@@ -966,6 +966,24 @@ fn number_of(properties: &Element, name: &str) -> Result<Brace> {
         .parse()
         .with_context(|| format!("<{name}> is {text:?}, not a number"))?;
     Ok(num(value))
+}
+
+fn tabular_section_line_number_length(properties: &Element) -> Result<Brace> {
+    if crate::metadata_model::absent_on_adopted(properties, "LineNumberLength") {
+        // The native CFE still has a precision slot for an unchecked property.
+        // Adopted Catalog, Document and ExchangePlan sections store 9 there.
+        // The adoption header determines whether the property is published.
+        return Ok(num(9));
+    }
+    let text = properties
+        .child_text("LineNumberLength")
+        .context("Tabular section line number length is missing")?
+        .trim();
+    let digits = text
+        .parse()
+        .with_context(|| format!("Line number length {text:?} must be an integer"))?;
+    let length = ibcmd_restructure::descriptor::LineNumberLength::new(digits)?;
+    Ok(num(i64::from(length.digits())))
 }
 
 fn code_of(properties: &Element, name: &str, table: &[(&str, i64)]) -> Result<Brace> {
@@ -1322,6 +1340,7 @@ pub(crate) mod shared {
 mod tests {
     use super::*;
     use crate::metadata_model::brace::serialize;
+    use std::path::Path;
 
     fn text(node: &Brace) -> String {
         serialize(node).replace("\r\n", "")
@@ -1353,6 +1372,87 @@ mod tests {
         assert_eq!(Compat::parse("Version8_5_1"), Some(Compat(8, 5, 1)));
         assert_eq!(Compat::parse("DontUse"), None);
         assert!(Compat(8, 3, 24) < Compat(8, 3, 27));
+    }
+
+    #[test]
+    fn modern_borrowed_sections_store_native_precision_for_an_omitted_property() -> Result<()> {
+        let fixture = |kind, controls, precision| {
+            format!(
+                r#"<MetaDataObject><{kind}><Properties><Name>Owner</Name></Properties><ChildObjects>
+  <TabularSection uuid="e5000000-0000-4000-8000-000000000001">
+    <InternalInfo>
+      <GeneratedType category="TabularSection">
+        <TypeId>e5000000-0000-4000-8000-000000000002</TypeId>
+        <ValueId>e5000000-0000-4000-8000-000000000003</ValueId>
+      </GeneratedType>
+      <GeneratedType category="TabularSectionRow">
+        <TypeId>e5000000-0000-4000-8000-000000000004</TypeId>
+        <ValueId>e5000000-0000-4000-8000-000000000005</ValueId>
+      </GeneratedType>
+    </InternalInfo>
+    <Properties><Name>Rows</Name><FillChecking>DontCheck</FillChecking>{controls}{precision}</Properties>
+    <ChildObjects/>
+  </TabularSection>
+</ChildObjects></{kind}></MetaDataObject>"#
+            )
+        };
+        let context = DescriptorContext::standalone("2.20");
+        let compile = |kind: &str, wrapper: TsWrapper, source: String| {
+            let source = MetadataXml::parse(source.as_bytes())?;
+            let object = ObjectXml {
+                element: source.object()?,
+                kind,
+                uuid: "e5000000-0000-4000-8000-000000000006".into(),
+                name: "Owner".into(),
+                path: Path::new("Owner.xml"),
+            };
+            Obj::new(&object, &context)?.tabular_sections(
+                wrapper,
+                "e5000000-0000-4000-8000-000000000007",
+                AttributeWrapper::TabularSection,
+            )
+        };
+        let adopted = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        for (kind, wrapper) in [
+            ("Catalog", TsWrapper::UseAndLength(2)),
+            ("Document", TsWrapper::Length(2)),
+            ("ExchangePlan", TsWrapper::Length(1)),
+        ] {
+            for (controls, precision, digits) in [
+                (adopted, "", 9),
+                (adopted, "<LineNumberLength>5</LineNumberLength>", 5),
+                (adopted, "<LineNumberLength>9</LineNumberLength>", 9),
+                (
+                    "<Use>ForItem</Use>",
+                    "<LineNumberLength>7</LineNumberLength>",
+                    7,
+                ),
+            ] {
+                let sections = compile(kind, wrapper, fixture(kind, controls, precision))?;
+                let fields = sections[0].as_list().unwrap()[0].as_list().unwrap();
+                let line_length = wrapper.line_number_length(fields)?;
+                assert_eq!(
+                    line_length.digits(),
+                    digits,
+                    "{kind}: {controls}{precision}"
+                );
+            }
+            assert!(compile(kind, wrapper, fixture(kind, "<Use>ForItem</Use>", "")).is_err());
+            assert!(
+                compile(
+                    kind,
+                    wrapper,
+                    fixture(kind, adopted, "<LineNumberLength>0</LineNumberLength>")
+                )
+                .is_err()
+            );
+        }
+        let wrapper = TsWrapper::Use(1);
+        let sections = compile("Catalog", wrapper, fixture("Catalog", adopted, ""))?;
+        let fields = sections[0].as_list().unwrap()[0].as_list().unwrap();
+        assert_eq!(wrapper.line_number_length(fields)?.digits(), 5);
+        assert_eq!(fields.len(), 3);
+        Ok(())
     }
 
     #[test]

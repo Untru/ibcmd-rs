@@ -13,7 +13,7 @@ use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open
 use serde::Serialize;
 
 use crate::portable::{
-    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first,
+    ChangeContext, ExistingStructuralBuild, PublicationPlan, plan_change, plan_first_file,
 };
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
@@ -102,7 +102,7 @@ pub fn apply_with_structural_build(
     };
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
-        plan_first(&source.configuration, &options, &now)?
+        plan_first_file(&source.configuration, &options, &now, structural_build)?
     } else {
         let context =
             read_change_context_with_build(&mut session, &source, profile, structural_build)?;
@@ -172,7 +172,7 @@ pub fn read_change_context_with_build(
         )?;
         structural::require_relation_inventory(session, &schema)?;
         source.require_current(session)?;
-        Ok(context.with_file_eds_field(eds))
+        Ok(context.with_eds_field(eds))
     } else if let Some(report) = crate::portable::ReportSchemaPublication::plan(
         &source.configuration,
         profile,
@@ -207,7 +207,7 @@ pub fn preflight_retained_eds_stage(
     let context =
         read_change_context_with_build(session, &prospective, build.profile(), Some(build))?;
     ensure!(
-        context.has_file_eds_field(),
+        context.has_eds_field(),
         "selected EDS descriptor did not produce a supported File publication"
     );
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);

@@ -378,7 +378,7 @@ fn strict_sql_main_selection_keeps_its_scope_with_an_immutable_offline_snapshot(
 }
 
 #[test]
-fn selected_validation_preserves_each_backends_original_configuration_writer() {
+fn selected_validation_preserves_configuration_bytes_for_each_backend() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/external/upgrade/exchange_plan/current.cf");
     let limits =
@@ -415,7 +415,7 @@ fn selected_validation_preserves_each_backends_original_configuration_writer() {
             .unwrap()
             .remove(0);
         // A diagnostic cache is not a typed-value proof; point reads must
-        // revalidate without changing either backend's established writer.
+        // revalidate while preserving each backend's full export bytes.
         let (read, path) = config
             .main_view_mut()
             .read_file("Configuration.xml")
@@ -451,8 +451,8 @@ fn selected_validation_preserves_each_backends_original_configuration_writer() {
         }
         descriptors.push(observed.files["Configuration.xml"].clone());
     }
-    assert_ne!(
+    assert_eq!(
         descriptors[0], descriptors[1],
-        "fixture must actually distinguish the pre-existing model/legacy writer defaults"
+        "the shared XML writer must match for both backends on identical rows"
     );
 }

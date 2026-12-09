@@ -311,6 +311,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   [Evidence](evidence/first-scheduled-jobs.md).
 - [ ] 7az.1 (#884). Restore a proved first publication with scheduled jobs.
   Verify stage restoration, exact seed ownership and refusal after text or binary drift.
+- [x] 7ba (#817, #884). Publish the current node of one empty ordinary
+  ExchangePlan on File 8.3.27.2214 and 8.5.1.1529. Verify the complete
+  relation and seed, exact backup, settled repeat and refusal before write.
+  [Design](design-first-empty-file-exchange-plan.md).
+  [Evidence](evidence/first-empty-file-exchange-plan.md).
 - [ ] 7-file-enum-value-removal (#817). Remove one retained File EnumValue
   on both exact profiles. Verify typed empty and Undefined conversion,
   unrelated values, physical indexes, exact staged backup and settled
@@ -324,6 +329,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   a same-session seal via the built-in client. Verify the exact original
   stage and ordinals plus tamper, drift and repeated recovery refusals.
   [Design](design-mssql-retained-enum-recovery.md).
+- [ ] 7bg (#817). Publish the isolated retained ExternalDataSource Table Field
+  append on PostgreSQL 8.3.27.2214 and 8.5.1.1529. Verify the retained stage,
+  descriptor and exact cached owner bytes on a disposable stage witness.
+  [Design](design-postgres-retained-eds-field.md).
+  [Evidence](evidence/postgres-retained-eds-field.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
