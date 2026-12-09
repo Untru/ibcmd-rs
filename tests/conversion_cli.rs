@@ -237,6 +237,64 @@ fn xml_cf_xml_roundtrip_is_offline_and_atomic() {
     );
 }
 
+/// The XML-to-CF adapter honours an explicit physical revision and falls back
+/// to the documented Format16 default only when the flag is absent.
+#[test]
+fn xml_to_cf_target_revision_is_explicit_or_format16() {
+    let temp = TempDirectory::new("xml-cf-revision");
+    let input = bootstrap_fixture();
+
+    let format15 = temp.path().join("format15.cf");
+    let to_format15 = convert(&[
+        input.to_str().unwrap(),
+        format15.to_str().unwrap(),
+        "--source-format",
+        "xml",
+        "--target-format",
+        "cf",
+        "--source-profile",
+        "xml-2.20",
+        "--target-profile",
+        "platform-8.3.27.1989",
+        "--target-revision",
+        "format15",
+    ]);
+    assert!(
+        to_format15.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&to_format15.stdout),
+        String::from_utf8_lossy(&to_format15.stderr)
+    );
+    let report: Value = serde_json::from_slice(&to_format15.stdout).unwrap();
+    assert_eq!(report["output_published"], true);
+    assert_eq!(report["publication"]["cf_revision"], "format15");
+    assert!(format15.is_file());
+
+    let default = temp.path().join("default.cf");
+    let to_default = convert(&[
+        input.to_str().unwrap(),
+        default.to_str().unwrap(),
+        "--source-format",
+        "xml",
+        "--target-format",
+        "cf",
+        "--source-profile",
+        "xml-2.20",
+        "--target-profile",
+        "platform-8.3.27.1989",
+    ]);
+    assert!(
+        to_default.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&to_default.stdout),
+        String::from_utf8_lossy(&to_default.stderr)
+    );
+    let report: Value = serde_json::from_slice(&to_default.stdout).unwrap();
+    assert_eq!(report["output_published"], true);
+    assert_eq!(report["publication"]["cf_revision"], "format16");
+    assert!(default.is_file());
+}
+
 /// Platform 8.5 (Untru/ibcmd-rs#354): the configuration 8.5.1.1529 saved
 /// (`external/home_page/one_column_v85/input.cf`, compatibility 8.3.27) read
 /// as XML 2.21, with a common module of the platform's own 2.21 spelling
