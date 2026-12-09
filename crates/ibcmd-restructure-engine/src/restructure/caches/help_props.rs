@@ -248,6 +248,27 @@ impl HelpProps {
         })
     }
 
+    /// Ref, optional QuickChoice, then EditType for a first ExchangePlan.
+    pub fn exchange_plan_entry(facts: &ObjectFacts) -> Result<Entry> {
+        let mut props = vec![ref_type_property(facts)?];
+        match facts.number("QuickChoice")? {
+            0 => {}
+            1 => props.push((
+                "10".into(),
+                Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+            )),
+            _ => bail!("invalid exchange plan quick-choice flag"),
+        }
+        props.push((
+            "2".into(),
+            Brace::List(vec![Brace::str("N"), Brace::num(facts.number("EditType")?)]),
+        ));
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// Adds an entry where the table puts a key inserted **last**: before the first entry of its
     /// bucket (4096 buckets and up, see [`bucket_count`]), or at the end. Not byte-exact against the
     /// platform, whose order depends on the whole insertion history (see the module docs).

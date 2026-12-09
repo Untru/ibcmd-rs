@@ -688,6 +688,7 @@ impl XdtoModel {
 pub enum Family {
     Catalog,
     Document,
+    ExchangePlan,
 }
 
 impl Family {
@@ -695,6 +696,7 @@ impl Family {
         match self {
             Family::Catalog => "CatalogRef",
             Family::Document => "DocumentRef",
+            Family::ExchangePlan => "ExchangePlanRef",
         }
     }
 
@@ -702,6 +704,7 @@ impl Family {
         match self {
             Family::Catalog => "CatalogObject",
             Family::Document => "DocumentObject",
+            Family::ExchangePlan => "ExchangePlanObject",
         }
     }
 
@@ -709,6 +712,7 @@ impl Family {
         match self {
             Family::Catalog => "CatalogTabularSectionRow",
             Family::Document => "DocumentTabularSectionRow",
+            Family::ExchangePlan => "ExchangePlanTabularSectionRow",
         }
     }
 }
@@ -973,6 +977,19 @@ fn attribute_property_with_binary(
 pub struct DocumentShape {
     /// 0 number, 1 string. Only the string number is measured (all 25 documents of the corpus).
     pub number_type: i64,
+}
+
+/// Native standard XDTO properties of an empty ExchangePlan with Code and Description.
+pub fn exchange_plan_standard_properties(name: &str) -> Vec<String> {
+    vec![
+        reference_property("Ref", &format!("ExchangePlanRef.{name}"), false),
+        primitive_property("DeletionMark", "xs:boolean", false),
+        primitive_property("Code", "xs:string", false),
+        primitive_property("Description", "xs:string", false),
+        primitive_property("SentNo", "xs:decimal", false),
+        primitive_property("ReceivedNo", "xs:decimal", false),
+        primitive_property("ThisNode", "xs:boolean", false),
+    ]
 }
 
 /// The standard property lines of `DocumentObject.<name>`: `Ref`, `DeletionMark`, `Date`, `Number`, `Posted`.
