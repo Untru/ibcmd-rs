@@ -348,6 +348,17 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         .open(dir.join(name))?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    #[cfg(unix)]
+    {
+        // The artifact and its parents may have been created for this commit.
+        let absolute =
+            fs::canonicalize(dir).context("resolve Enum recovery directory for flush")?;
+        for directory in absolute.ancestors() {
+            fs::File::open(directory)?.sync_all().with_context(|| {
+                format!("flush Enum recovery directory {}", directory.display())
+            })?;
+        }
+    }
     Ok(())
 }
 

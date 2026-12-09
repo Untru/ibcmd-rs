@@ -14,3 +14,7 @@ The preimage payload's byte count and SHA-256 are part of the commit seal.
 Recovery checks the payload extent and streams its digest before decoding,
 then rechecks the digest on the same descriptor after decoding. The payload
 uses the extent emitted for that publication.
+
+Both platforms sync the artifact files. Unix also syncs the artifact directory
+and its ancestors after writing each commit record. The portable recovery
+contract covers normal processes and transactions.
