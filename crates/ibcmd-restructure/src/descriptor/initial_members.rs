@@ -203,6 +203,54 @@ impl Layout {
         Ok(())
     }
 
+    /// Remove one inline value without moving or changing any survivor.
+    pub fn remove_existing_enumeration_value(
+        &self,
+        row: &mut Brace,
+        wanted: &[Uuid],
+        with_color: bool,
+    ) -> Result<Uuid> {
+        let active = self.initial_enumeration_values(row, with_color)?;
+        let class = active.class;
+        let identities = active
+            .values
+            .iter()
+            .map(|value| Uuid::parse_str(value.uuid))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure!(
+            wanted.len() + 1 == identities.len(),
+            "Enum removal requires exactly one missing value"
+        );
+        let at = identities
+            .iter()
+            .zip(wanted)
+            .position(|(old, new)| old != new)
+            .unwrap_or(wanted.len());
+        let removed = identities[at];
+        ensure!(
+            !removed.is_nil()
+                && identities[..at] == wanted[..at]
+                && identities[at + 1..] == wanted[at..]
+                && !wanted.contains(&removed),
+            "Enum removal changes or reorders retained value identities"
+        );
+        let Some([_, _, _, collections @ ..]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+            bail!("invalid enumeration descriptor envelope");
+        };
+        let fields = collections
+            .iter_mut()
+            .filter_map(Brace::as_list_mut)
+            .find(|fields| fields.first().and_then(Brace::as_atom) == Some(class))
+            .context("enumeration value collection vanished")?;
+        ensure!(
+            fields.len() == identities.len() + 2,
+            "enumeration value collection count changed"
+        );
+        fields.remove(at + 2);
+        fields[1] = Brace::atom(wanted.len());
+        Ok(removed)
+    }
+
     /// Insert one compiled value record while retaining the original records
     /// of every existing value.
     pub fn insert_existing_enumeration_value(

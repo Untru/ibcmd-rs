@@ -2,7 +2,7 @@
 
 ### Requirement: Publish one appended retained ExternalDataSource table field on PostgreSQL
 
-Ordinary PostgreSQL publication on 8.3.27.2214 and 8.5.1.1529 SHALL support one measured nullable scalar field appended to an existing ExternalDataSource Table. The publisher SHALL bind the staged descriptor, its retained owner, the exact physical inventory and the complete cache preimages before committing the projected configuration and service rows together.
+Ordinary PostgreSQL publication on 8.3.27.2214 and 8.5.1.1529 SHALL support one measured nullable String field appended to an existing ExternalDataSource Table. The publisher SHALL bind the staged descriptor, its retained owner, the exact physical inventory and the complete cache preimages before committing the projected configuration and service rows together.
 
 #### Scenario: Publish the isolated append on a settled database
 
