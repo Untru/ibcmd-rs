@@ -17,9 +17,11 @@ use ibcmd_core::storage::{
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::adopted_type_witness::{self, DescriptorOverrides};
 use super::inherited_form_body::ProjectedForms;
+use super::reference_cfe::ReferenceCfe;
 
 pub(crate) mod source_equivalence;
 
@@ -66,10 +68,11 @@ pub(crate) struct Compilation {
     pub asset_files: usize,
     pub non_source_files: usize,
     pub materialized_form_assets: Vec<String>,
+    pub warnings: Vec<BuildIssue>,
 }
 #[cfg(test)]
 fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_context(root, version, None, None, None)
+    patch_with_context(root, version, None, None, None, None)
 }
 
 pub(crate) fn patch_with_context(
@@ -77,6 +80,7 @@ pub(crate) fn patch_with_context(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
+    source_cfe: Option<&Path>,
     edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
     patch_with_source_origin(
@@ -84,6 +88,7 @@ pub(crate) fn patch_with_context(
         version,
         base_source,
         extension_source,
+        source_cfe,
         None,
         edt_empty_subsystem_interfaces,
     )
@@ -101,6 +106,7 @@ pub(crate) fn patch_with_context_in(
         version,
         base_source,
         extension_source,
+        None,
         scratch_parent,
         None,
     )
@@ -111,12 +117,17 @@ fn patch_with_source_origin(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
     extension_source: Option<&Path>,
+    source_cfe: Option<&Path>,
     scratch_parent: Option<&Path>,
     edt_empty_subsystem_interfaces: Option<&BTreeMap<String, ObjectUuid>>,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
+    let reference_cfe = source_cfe
+        .map(|path| ReferenceCfe::load(path, root, version, base.as_ref()))
+        .transpose()?
+        .map(Arc::new);
     let prepared = adopted_type_witness::prepare(root, extension_source, base.as_ref(), version)?;
     let overrides = prepared.overrides;
     let mut issues = prepared
@@ -137,6 +148,7 @@ fn patch_with_source_origin(
         Some(version.as_str()),
         base.as_ref(),
         Some(&overrides),
+        reference_cfe,
         edt_empty_subsystem_interfaces.is_some(),
     ) {
         Ok(stage) => stage,
@@ -254,6 +266,21 @@ fn patch_with_source_origin(
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut warnings = stage
+        .warnings()
+        .map(|warning| BuildIssue {
+            code: warning.code,
+            element: warning.element.clone(),
+            message: warning.message.clone(),
+        })
+        .collect::<Vec<_>>();
+    warnings.sort_by(|left, right| {
+        (left.element.as_str(), left.code, left.message.as_str()).cmp(&(
+            right.element.as_str(),
+            right.code,
+            right.message.as_str(),
+        ))
+    });
     Ok(Compilation {
         patch: StoragePatch::with_retained_byte_limit(patch, retained.saturating_mul(2))?,
         retained,
@@ -262,6 +289,7 @@ fn patch_with_source_origin(
         asset_files: source_files.saturating_sub(metadata_files),
         non_source_files,
         materialized_form_assets,
+        warnings,
     })
 }
 
@@ -295,29 +323,105 @@ fn append_empty_subsystem_interfaces(
 
 /// Extension descriptors retain the ordinary kind's representation; only the
 /// metadata header and the configuration's extension coordinates differ.
+#[cfg(test)]
 pub(crate) fn compile_descriptor(
     kind: &str,
     path: &Path,
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Vec<u8>> {
+    compile_descriptor_with_reference(kind, path, xml, context, None, "").map(|(bytes, _)| bytes)
+}
+
+/// Extension descriptor compilation with optional reference `.cfe` preservation
+/// of uncontrolled adopted-object properties and explicit limitation warnings
+/// whenever missing adopted properties had to be synthesized from defaults.
+pub(crate) fn compile_descriptor_with_reference(
+    kind: &str,
+    path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+    reference_cfe: Option<&ReferenceCfe>,
+    relative: &str,
+) -> Result<(Vec<u8>, Vec<BuildIssue>)> {
     crate::metadata_model::validate_orphan_characteristics_source(kind, xml, context)?;
     let doc = MetadataXml::parse(xml)?;
     let original = doc.object()?;
     let mut element = original.clone();
     normalize_values(&mut element);
-    fill_uncontrolled(&mut element);
-    if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
-        element
-            .children
-            .iter_mut()
-            .find(|e| e.name == "Properties")
-            .context("Language Properties")?
-            .children
-            .push(Element {
-                name: "LanguageCode".into(),
-                ..Default::default()
+
+    let uuid = original
+        .attr("uuid")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = original
+        .path(&["Properties", "Name"])
+        .map(|e| e.text.clone())
+        .unwrap_or_default();
+    let mut warnings = Vec::new();
+
+    if kind != "Configuration" && has_adopted_nodes(&element) {
+        let mut found_in_reference = false;
+        if let Some(ref_cfe) = reference_cfe {
+            let extended_uuid = original
+                .path(&["Properties", "ExtendedConfigurationObject"])
+                .map(|e| e.text.as_str());
+            if let Some(ref_element) =
+                ref_cfe.decode_adopted_object(kind, &uuid, is_adopted(&element), extended_uuid)?
+            {
+                found_in_reference = true;
+                merge_uncontrolled_properties(&mut element, &ref_element)?;
+            }
+        }
+        let mut synthesized = fill_uncontrolled(&mut element);
+        if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
+            element
+                .children
+                .iter_mut()
+                .find(|e| e.name == "Properties")
+                .context("Language Properties")?
+                .children
+                .push(Element {
+                    name: "LanguageCode".into(),
+                    ..Default::default()
+                });
+            synthesized.push("LanguageCode".to_owned());
+        }
+        if !synthesized.is_empty() {
+            let preview = format_synthesized_properties(&synthesized);
+            let reason = if reference_cfe.is_none() {
+                "and no --source-cfe was provided; synthetic defaults were used. Pass --source-cfe <original.cfe> to preserve original native properties."
+            } else if !found_in_reference {
+                "and this object is absent from --source-cfe; synthetic defaults were used."
+            } else {
+                "not present in --source-cfe; synthetic defaults were used."
+            };
+            warnings.push(BuildIssue {
+                code: "adopted_properties_synthesized",
+                element: if relative.is_empty() {
+                    path.to_string_lossy().replace('\\', "/")
+                } else {
+                    relative.to_owned()
+                },
+                message: format!(
+                    "adopted {kind} `{name}` ({uuid}) omits uncontrolled native properties in XML ({preview}) {reason}"
+                ),
             });
+        }
+    } else {
+        let _ = fill_uncontrolled(&mut element);
+        if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
+            element
+                .children
+                .iter_mut()
+                .find(|e| e.name == "Properties")
+                .context("Language Properties")?
+                .children
+                .push(Element {
+                    name: "LanguageCode".into(),
+                    ..Default::default()
+                });
+        }
     }
     // Auto has a third extension-only representation; the ordinary root
     // encoder accepts the first two. Replace its field after encoding.
@@ -335,14 +439,8 @@ pub(crate) fn compile_descriptor(
     let object = ObjectXml {
         element: &element,
         kind,
-        uuid: original
-            .attr("uuid")
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-        name: original
-            .path(&["Properties", "Name"])
-            .map(|e| e.text.clone())
-            .unwrap_or_default(),
+        uuid,
+        name,
         path,
     };
     let mut row = crate::metadata_model::compile_object(&object, context)?;
@@ -386,7 +484,7 @@ pub(crate) fn compile_descriptor(
         }
     }
     replace_headers(&mut row, &headers)?;
-    Ok(serialize_row(&row))
+    Ok((serialize_row(&row), warnings))
 }
 
 fn packed_version(text: &str) -> Result<u32> {
@@ -588,11 +686,114 @@ pub(crate) fn is_adopted(object: &Element) -> bool {
         .is_some_and(|property| property.text.trim() == "Adopted")
 }
 
+fn has_adopted_nodes(object: &Element) -> bool {
+    if is_adopted(object) {
+        return true;
+    }
+    object
+        .children
+        .iter()
+        .filter(|child| child.name == "ChildObjects")
+        .flat_map(|group| group.children.iter())
+        .any(has_adopted_nodes)
+}
+
+fn format_synthesized_properties(names: &[String]) -> String {
+    const LIMIT: usize = 6;
+    if names.len() <= LIMIT {
+        names.join(", ")
+    } else {
+        format!(
+            "{} (+{} more)",
+            names[..LIMIT].join(", "),
+            names.len() - LIMIT
+        )
+    }
+}
+
+/// Preserves uncontrolled native properties of adopted objects and adopted
+/// child objects (matched by UUID) from a verified reference CFE element while
+/// keeping every explicit XML override and every `<ChildObjects>` addition,
+/// edit, or removal.
+fn merge_uncontrolled_properties(target: &mut Element, reference: &Element) -> Result<()> {
+    if is_adopted(target) && target.name != "Configuration" {
+        if let (Some(target_props), Some(ref_props)) = (
+            target.children.iter_mut().find(|c| c.name == "Properties"),
+            reference.child("Properties"),
+        ) {
+            let skip_style_value = target.name == "StyleItem"
+                && target_props
+                    .child_text("Type")
+                    .zip(ref_props.child_text("Type"))
+                    .is_some_and(|(lhs, rhs)| lhs.trim() != rhs.trim());
+            for ref_prop in &ref_props.children {
+                if matches!(
+                    ref_prop.name.as_str(),
+                    "ObjectBelonging" | "Name" | "Comment" | "ExtendedConfigurationObject"
+                ) {
+                    continue;
+                }
+                if skip_style_value && ref_prop.name == "Value" {
+                    continue;
+                }
+                if target_props.child(&ref_prop.name).is_none() {
+                    target_props.children.push(ref_prop.clone());
+                }
+            }
+        }
+    }
+
+    let Some(ref_children_group) = reference.child("ChildObjects") else {
+        return Ok(());
+    };
+    let ref_children: BTreeMap<(String, String), &Element> = ref_children_group
+        .children
+        .iter()
+        .filter_map(|child| {
+            let uuid = child.attr("uuid")?.to_ascii_lowercase();
+            Some(((child.name.clone(), uuid), child))
+        })
+        .collect();
+
+    if let Some(target_children_group) = target
+        .children
+        .iter_mut()
+        .find(|c| c.name == "ChildObjects")
+    {
+        for child in &mut target_children_group.children {
+            if !has_adopted_nodes(child) {
+                continue;
+            }
+            let Some(child_uuid) = child.attr("uuid").map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            if let Some(ref_child) = ref_children.get(&(child.name.clone(), child_uuid)) {
+                merge_uncontrolled_properties(child, ref_child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The absent fields of an adopted object are not checks on its base object.
 /// Fill those private encoder inputs from the kind's typed slot definitions;
 /// only the original XML determines which properties the header controls.
-fn fill_uncontrolled(e: &mut Element) {
+/// Returns the names of properties synthesized on adopted nodes.
+fn fill_uncontrolled(e: &mut Element) -> Vec<String> {
+    let mut synthesized = Vec::new();
+    fill_uncontrolled_into(e, "", &mut synthesized);
+    synthesized
+}
+
+fn fill_uncontrolled_into(e: &mut Element, prefix: &str, synthesized: &mut Vec<String>) {
     if is_adopted(e) {
+        let mut record = |name: &str| {
+            if prefix.is_empty() {
+                synthesized.push(name.to_owned());
+            } else {
+                synthesized.push(format!("{prefix}.{name}"));
+            }
+        };
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             // The native XML importer writes initial numbering values for
             // these unchecked slots. They are independent of the values in
@@ -643,6 +844,7 @@ fn fill_uncontrolled(e: &mut Element) {
                         text: value.into(),
                         ..Default::default()
                     });
+                    record(name);
                 }
             }
             if e.name == "StyleItem" && p.child("Type").is_none() && p.child("Value").is_none() {
@@ -653,6 +855,7 @@ fn fill_uncontrolled(e: &mut Element) {
                     text: "Color".into(),
                     ..Default::default()
                 });
+                record("Type");
             }
             if matches!(
                 e.name.as_str(),
@@ -673,6 +876,7 @@ fn fill_uncontrolled(e: &mut Element) {
                     children: input_fields,
                     ..Default::default()
                 });
+                record("InputByString");
             }
             if e.name == "StyleItem" && p.child("Value").is_none() {
                 let value = match p.child_text("Type") {
@@ -695,12 +899,13 @@ fn fill_uncontrolled(e: &mut Element) {
                     },
                 };
                 p.children.push(value);
+                record("Value");
             }
         }
         if let Some(layout) = crate::metadata_model::objects::layout(&e.name) {
             if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
                 for slot in layout.slots {
-                    fill_slot(p, slot);
+                    fill_slot(p, slot, prefix, synthesized);
                 }
             }
         }
@@ -708,19 +913,33 @@ fn fill_uncontrolled(e: &mut Element) {
     for c in &mut e.children {
         if c.name == "ChildObjects" {
             for child in &mut c.children {
-                fill_uncontrolled(child);
+                let child_name = child
+                    .path(&["Properties", "Name"])
+                    .map(|n| n.text.as_str())
+                    .unwrap_or(child.name.as_str());
+                let child_prefix = if prefix.is_empty() {
+                    format!("{}.{child_name}", child.name)
+                } else {
+                    format!("{prefix}.{}.{child_name}", child.name)
+                };
+                fill_uncontrolled_into(child, &child_prefix, synthesized);
             }
         }
     }
 }
-fn fill_slot(p: &mut Element, slot: &crate::metadata_model::objects::parts::Slot) {
+fn fill_slot(
+    p: &mut Element,
+    slot: &crate::metadata_model::objects::parts::Slot,
+    prefix: &str,
+    synthesized: &mut Vec<String>,
+) {
     use crate::metadata_model::objects::parts::Slot;
     let (name, value) = match slot {
         Slot::Flag(name) => (*name, "false"),
         Slot::Number(name) => (*name, "0"),
         Slot::Code(name, table) => (*name, table.first().map(|v| v.0).unwrap_or_default()),
         Slot::Modern(inner) | Slot::Since8_5_1(inner) => {
-            fill_slot(p, inner);
+            fill_slot(p, inner, prefix, synthesized);
             return;
         }
         _ => return,
@@ -731,6 +950,11 @@ fn fill_slot(p: &mut Element, slot: &crate::metadata_model::objects::parts::Slot
             text: value.into(),
             ..Default::default()
         });
+        if prefix.is_empty() {
+            synthesized.push(name.to_owned());
+        } else {
+            synthesized.push(format!("{prefix}.{name}"));
+        }
     }
 }
 

@@ -44,6 +44,7 @@ mod cf_roundtrip;
 mod cf_standard_attribute_presence;
 mod cf_update;
 mod cf_websocket_client;
+mod cfe_adopted_properties_bootstrap;
 mod cfe_source_roundtrip;
 mod choice_list_dates;
 mod closed_modules;

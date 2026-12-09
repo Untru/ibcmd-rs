@@ -685,6 +685,11 @@ pub struct CfBootstrapArgs {
     /// type UUIDs omitted by EDT; no reference objects or properties are copied.
     #[arg(long, value_name = "DIR")]
     pub extension_source: Option<PathBuf>,
+    /// Read-only original .cfe archive of the same extension. Preserves
+    /// uncontrolled native properties of adopted objects omitted from 1C XML
+    /// while keeping explicit XML overrides and child-object changes.
+    #[arg(long, alias = "reference-cfe", value_name = "FILE")]
+    pub source_cfe: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.

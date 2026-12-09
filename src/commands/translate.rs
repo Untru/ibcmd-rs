@@ -171,6 +171,9 @@ pub struct TranslateArgs {
     /// Read-only Designer XML of this extension for generated register type IDs.
     #[arg(long, requires = "build")]
     pub build_extension_source: Option<PathBuf>,
+    /// Read-only original .cfe archive of this extension to preserve uncontrolled native properties of adopted objects.
+    #[arg(long, alias = "build-reference-cfe", requires = "build")]
+    pub build_source_cfe: Option<PathBuf>,
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
@@ -620,6 +623,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             source_version: profile.xml,
             base_source: build_base_source,
             extension_source: args.build_extension_source.clone(),
+            source_cfe: args.build_source_cfe.clone(),
             target_profile: String::new(),
             profile_dir: None,
             revision: CfRevision::Format16,
@@ -639,7 +643,11 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             report.errors.push(format!("{error:#}"));
         }
     }
-    build?;
+    if let super::cf::CfCommandReport::Bootstrap(bootstrap) = build? {
+        for warning in bootstrap.warnings {
+            report.warnings.push(warning.message);
+        }
+    }
     Ok(Some(output.clone()))
 }
 
