@@ -682,6 +682,44 @@ mod tests {
     }
 
     #[test]
+    fn bundled_edt_profiles_parse_into_typed_axes_with_witnessed_tool_versions() {
+        let registry = load_bundled_profile_registry().unwrap();
+        let mut edt_profiles = registry
+            .profiles()
+            .values()
+            .filter(|profile| profile.constants.contains_key("edt.project-format"))
+            .collect::<Vec<_>>();
+        edt_profiles.sort_by(|left, right| left.id.cmp(&right.id));
+        assert_eq!(
+            edt_profiles.len(),
+            3,
+            "a new EDT profile needs its own evidence and an `EdtToolVersion::WITNESSED` update"
+        );
+        for profile in edt_profiles {
+            let axes = ibcmd_format_schema::edt::EdtProfileAxes::from_constants(
+                profile
+                    .constants
+                    .iter()
+                    .map(|(key, entry)| (key.as_str(), entry.value.as_str())),
+            )
+            .unwrap_or_else(|error| {
+                panic!("profile `{}` has invalid EDT axes: {error}", profile.id)
+            });
+            assert!(
+                axes.tool_version.is_witnessed(),
+                "profile `{}` declares unwitnessed EDT tool version {}",
+                profile.id,
+                axes.tool_version
+            );
+            assert!(
+                axes.tool_version.model_generation().is_some(),
+                "witnessed EDT tool version {} must map to a model generation",
+                axes.tool_version
+            );
+        }
+    }
+
+    #[test]
     fn bundled_detection_keeps_xml_and_platform_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
         let legacy_xml_observations =

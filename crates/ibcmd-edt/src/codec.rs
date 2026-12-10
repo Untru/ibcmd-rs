@@ -9,6 +9,7 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
 use ibcmd_core::diagnostic::{ObjectPath, PathSegment};
 use ibcmd_core::model::{CanonicalConfiguration, CanonicalObject, CanonicalObjectParts};
+use ibcmd_format_schema::edt::EdtToolVersion;
 use ibcmd_xml::source_tree::{
     ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, publish_new_with_limits,
 };
@@ -31,10 +32,15 @@ pub(crate) fn large_limits() -> ReaderLimits {
 }
 
 pub(crate) fn options(o: &ConversionOptions) -> Result<FormatVersion, EdtError> {
-    if !matches!(
-        o.edt_version.as_str(),
-        "2025.2.3" | "2025.2.3+30" | "2026.2.2"
-    ) {
+    // The admission list is typed and lives in `ibcmd-format-schema::edt`; a
+    // valid spelling outside `EdtToolVersion::WITNESSED` is still refused.
+    let edt_version = EdtToolVersion::parse(&o.edt_version).map_err(|error| {
+        EdtError::new(format!(
+            "unsupported explicit EDT version {} ({error})",
+            o.edt_version
+        ))
+    })?;
+    if !edt_version.is_witnessed() {
         return Err(EdtError::new(format!(
             "unsupported explicit EDT version {}",
             o.edt_version
@@ -2010,7 +2016,9 @@ mod tests {
 
     #[test]
     fn refuses_non_exact_edt_model_spellings() {
-        for edt_version in ["latest", "2026.2", "2026.2.2.x", "2025.9.9", ""] {
+        // `2025.9.9` and `2026.9.1` are canonical spellings outside the
+        // witnessed admission list; the rest are not versions of this axis.
+        for edt_version in ["latest", "2026.2", "2026.2.2.x", "2025.9.9", "2026.9.1", ""] {
             let error = options(&admission_options(edt_version, "2.20")).unwrap_err();
             assert!(
                 error

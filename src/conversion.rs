@@ -413,11 +413,6 @@ fn require_profile_coordinate(
             profile.xml_dialect.is_some()
                 && profile.platform_build.is_none()
                 && profile.storage_profile.is_none()
-                && profile
-                    .constants
-                    .get("edt.project-format")
-                    .is_some_and(|entry| entry.value == "mdo")
-                && profile.constants.contains_key("edt.tool-version")
         }
     };
     if !valid {
@@ -434,14 +429,23 @@ fn require_profile_coordinate(
         ));
     }
     if format == ConversionFormat::Edt {
-        // Covers external `--profile-dir` profiles too: an evidence-free EDT
-        // profile must be refused before any input is read.
+        // Covers external `--profile-dir` profiles too: an evidence-free or
+        // badly declared EDT axis must be refused before any input is read.
         edt::require_edt_profile_evidence(profile).map_err(|error| {
             failure(
                 report,
                 PHASE_DECODE,
                 "conversion.edt-profile-evidence-missing",
                 error.to_string(),
+                None,
+            )
+        })?;
+        edt::require_edt_profile_axes(profile).map_err(|diagnostic| {
+            failure(
+                report,
+                PHASE_DECODE,
+                format!("conversion.{}", diagnostic.code),
+                diagnostic.message,
                 None,
             )
         })?;

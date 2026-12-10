@@ -90,6 +90,15 @@ EDT .mdo / .form / сайдкары     ◀─┘  EdtCodec(ProfileId, EdtToolVe
   `.schedule`, `.hpwa`, help-страницы);
 - поведение кодировщика при экспорте (BOM, CRLF/LF, порядок элементов).
 
+Типизированное ядро оси живёт в [`crates/ibcmd-format-schema/src/edt.rs`](crates/ibcmd-format-schema/src/edt.rs):
+`EdtToolVersion` (точная грамматика `N.N.N`/`N.N.N+B`, `Display`,
+упорядоченность), `EdtModelGeneration`, `EdtProjectFormat` и `EdtProfileAxes`
+для констант профиля. Единственный admission-список —
+`EdtToolVersion::WITNESSED` (`2025.2.3`, `2025.2.3+30`, `2026.2.2`); его
+используют admission в `ibcmd-edt` и проверка профильных констант.
+Декларативные `EdtProfileDelta` и версионный `EdtBinding` пока не выделены и
+остаются follow-up Strangler Fig.
+
 Правила оси EDT:
 
 1. `edt.tool-version` — точная строка; `latest`, `2026.2`, `x.y.z.w` и пустая
@@ -117,8 +126,10 @@ EDT .mdo / .form / сайдкары     ◀─┘  EdtCodec(ProfileId, EdtToolVe
    `edt.tool-version`/`edt.runtime-version`/`edt.project-format` и непустым
    `evidence`.
 2. Внести профиль в `BUNDLED_PROFILES` и обновить тест состава реестра.
-3. Добавить точную admission-строку в `crates/ibcmd-edt/src/codec.rs` (и
-   негативные тесты: `latest`, префикс, неизвестное поколение).
+3. Добавить точное поколение в `EdtToolVersion::WITNESSED`
+   (`ibcmd-format-schema::edt`) — единый admission-список, который используют
+   кодек и профильная валидация; добавить негативные тесты (`latest`, префикс,
+   неизвестное поколение).
 4. Снять эталон установленной EDT нужного поколения (инвентаризация модели,
    экспорт проекта) и положить evidence-отчёт в `openspec/changes/`.
 5. Закрыть обнаруженные дельты модели/форм/сайдкаров: сначала детерминированные

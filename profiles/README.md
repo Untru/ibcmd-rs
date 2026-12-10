@@ -35,7 +35,10 @@ dialect as independent axes. `edt-2026.2.2-xml-2.20` (tool `2026.2.2`, runtime
 `8.3.27`, XML `2.20`) is `experimental`: its acceptance is limited to the
 clean-room/PoC evidence listed in the profile, it does not claim full 2026.2.2
 model coverage, and it reuses the pinned 2025.2.3+30 writer rules instead of
-rules re-extracted from 2026.2.2.
+rules re-extracted from 2026.2.2. The typed axis (`EdtToolVersion`,
+`EdtModelGeneration`, `EdtProjectFormat`, `EdtProfileAxes` and the single
+`WITNESSED` admission list) lives in `ibcmd-format-schema::edt` and validates
+these constants.
 
 A new EDT generation is a new profile with its own evidence, never a relabel of
 an existing one. See [ARCHITECTURE.md](../ARCHITECTURE.md) for the EDT version

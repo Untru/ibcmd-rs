@@ -506,6 +506,75 @@ fn edt_external_evidence_free_profile_is_refused_before_publication() {
     assert!(!output.exists());
 }
 
+/// An external `--profile-dir` profile is validated through the typed EDT axes:
+/// a malformed, missing or unwitnessed axis is refused before any input is read.
+#[test]
+fn edt_external_bad_edt_axis_is_refused_before_input() {
+    let temp = Temp::new("bad-axis");
+    for (index, (id, constants, expected_code)) in [
+        (
+            "edt-2026.9.1-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.9.1","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-tool-version-not-witnessed",
+        ),
+        (
+            "edt-latest-tool-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"latest","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-tool-version-invalid",
+        ),
+        (
+            "edt-bad-project-format-xml-2.20-x",
+            r#"{"edt.project-format":"xml","edt.tool-version":"2026.2.2","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-project-format-unsupported",
+        ),
+        (
+            "edt-missing-project-format-xml-2.20-x",
+            r#"{"edt.tool-version":"2026.2.2","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-project-format-missing",
+        ),
+        (
+            "edt-bad-runtime-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.2.2","edt.runtime-version":"8.3"}"#,
+            "conversion.edt-profile-runtime-version-invalid",
+        ),
+        (
+            "edt-missing-runtime-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.2.2"}"#,
+            "conversion.edt-profile-runtime-version-missing",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let profiles = temp.0.join(format!("profiles-{index}"));
+        fs::create_dir(&profiles).unwrap();
+        fs::write(
+            profiles.join(format!("{id}.json")),
+            format!(
+                r#"{{"schema_version":1,"id":"{id}","status":"experimental","xml_dialect":"2.20","constants":{constants},"evidence":["docs/edt/current-model-inventory.md"]}}"#
+            ),
+        )
+        .unwrap();
+        let output = temp.0.join(format!("project-{index}"));
+        let rejected = run_profiles(
+            &temp.0.join("absent-edt-project"),
+            &output,
+            "edt",
+            "xml",
+            (id, "xml-2.20"),
+            &["--profile-dir", profiles.to_str().unwrap()],
+        );
+        assert!(
+            !rejected.status.success(),
+            "external profile `{id}` was accepted"
+        );
+        let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(report["errors"][0]["code"], expected_code, "profile `{id}`");
+        assert_eq!(report["output_published"], false);
+        assert!(!output.exists());
+    }
+}
+
 /// EDT to CF has no verified direct adapter; the refusal names only the
 /// supported XML route and publishes nothing.
 #[test]
