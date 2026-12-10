@@ -940,6 +940,12 @@ fn plan_search_info(
     }
 
     // Where each new record (and any embedded child subtree) goes.
+    let mut occupied: HashSet<String> = main
+        .records
+        .iter()
+        .map(|record| record.uuid.to_ascii_lowercase())
+        .chain(objects.iter().map(|object| object.uuid.clone()))
+        .collect();
     let mut pending: BTreeMap<usize, Vec<(usize, Vec<NewRecord>)>> = BTreeMap::new();
     for (owner, delta) in owner_deltas {
         for group in &delta.staged_groups {
@@ -1023,6 +1029,12 @@ fn plan_search_info(
                     flags,
                 });
                 for child in &info.children {
+                    anyhow::ensure!(
+                        occupied.insert(child.uuid.clone()),
+                        "embedded child {} ({}) collides with an existing or duplicate search-information UUID",
+                        child.name,
+                        child.uuid,
+                    );
                     let child_kind = main.kind_of_class(child.class).ok_or_else(|| {
                         anyhow!(
                             "the search information has no class {} for the embedded child {} of {}",
