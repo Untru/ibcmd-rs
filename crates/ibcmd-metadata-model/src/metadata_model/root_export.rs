@@ -419,7 +419,7 @@ pub fn root_collection_groups(
     else {
         return Vec::new();
     };
-    if items.len() != 3 + section_count + 1 {
+    if section_count != items.len() - 4 {
         return Vec::new();
     }
     let class_map: std::collections::HashMap<&str, &'static str> =
@@ -469,7 +469,10 @@ pub fn root_collection_groups(
             else {
                 return Vec::new();
             };
-            if members.len() != count + 2 || !members[2..].iter().all(|m| m.as_atom().is_some()) {
+            if members.len() < 2
+                || count != members.len() - 2
+                || !members[2..].iter().all(|m| m.as_atom().is_some())
+            {
                 return Vec::new();
             }
             if !seen_classes.insert(class_id) {
@@ -516,7 +519,7 @@ pub fn remove_root_collection_members(
     else {
         return 0;
     };
-    if items.len() != 3 + section_count + 1 {
+    if section_count != items.len() - 4 {
         return 0;
     }
     let class_map: std::collections::HashMap<&str, &'static str> =
@@ -576,7 +579,10 @@ pub fn remove_root_collection_members(
             else {
                 continue;
             };
-            if members.len() != count + 2 || !members[2..].iter().all(|m| m.as_atom().is_some()) {
+            if members.len() < 2
+                || count != members.len() - 2
+                || !members[2..].iter().all(|m| m.as_atom().is_some())
+            {
                 continue;
             }
             let before = members.len() - 2;
@@ -651,6 +657,13 @@ pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFa
             .map(|(_, kind, objects)| (kind, objects))
             .collect(),
     })
+}
+
+/// Stored `Version` and `Comment` strings of a `Configuration` root descriptor.
+pub fn configuration_version_and_comment(row: &Brace) -> Result<(String, String)> {
+    let root = read_row(row)?;
+    let version = string(item(root.tuple, 15)?)?.to_owned();
+    Ok((version, root.properties_header.comment))
 }
 
 /// What the Configuration row contributes to a name index: itself (under

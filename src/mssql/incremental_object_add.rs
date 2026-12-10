@@ -42,8 +42,9 @@ use super::{
     StageSourceObjectsReport, decode_hex, default_stage_script_path,
     fetch_classified_versions_blob, fetch_config_blob, fetch_config_blobs_for_files,
     is_configuration_metadata_xml, legacy_non_xml_compile_axes, read_stage_source,
-    source_relative_path, source_stage_change_ids, stage_source_rows_bulk,
-    staged_metadata_object_report, storage_table_stats, unqueried_storage_table_stats,
+    source_relative_path, source_stage_change_ids, source_xml_version_from_bytes,
+    stage_source_rows_bulk, staged_metadata_object_report, storage_table_stats,
+    unqueried_storage_table_stats,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
@@ -52,10 +53,11 @@ use crate::metadata_model::export::{ExportContext, NameIndex, export_descriptor}
 use crate::metadata_model::index::ROOT_COLLECTIONS;
 use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::root::export::{
-    configuration_service_facts, patch_root_collections, remove_root_collection_members,
-    root_collection_groups, root_configuration_uuid, top_level_objects,
+    configuration_service_facts, configuration_version_and_comment, patch_root_collections,
+    remove_root_collection_members, root_collection_groups, root_configuration_uuid, stored_shape,
+    top_level_objects,
 };
-use crate::metadata_model::root::{ConfigurationFacts, ConfigurationShape};
+use crate::metadata_model::root::{ConfigurationFacts, configuration_facts};
 use crate::metadata_model::xml::MetadataXml;
 use crate::module_blob::{
     MetadataSourceContext, SimpleMetadataXmlProperties, deflate_raw, hex_sha256, inflate_raw,
@@ -94,13 +96,21 @@ pub(super) fn try_stage_new_objects(
     metadata_xmls: &[PathBuf],
     common_module_xmls: &[PathBuf],
 ) -> Result<Option<StageSourceObjectsReport>> {
+    let selection_has_cfg = selection.is_some_and(|sel| {
+        sel.files()
+            .iter()
+            .any(|file| is_configuration_metadata_xml(file))
+    });
     if args.per_row || args.path_prefix.is_empty() {
+        if selection_has_cfg {
+            return Err(FilesRefused::configuration_xml_unsupported().into());
+        }
         return Ok(None);
     }
 
     // Collect non-Configuration candidate XML paths, deduplicated and sorted so
     // parent objects appear before their nested children.
-    let mut explicit_cfg_xml = false;
+    let mut explicit_cfg_xml = selection_has_cfg;
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
     let mut seen_rel: HashSet<String> = HashSet::new();
     for path in metadata_xmls.iter().chain(common_module_xmls.iter()) {
@@ -113,12 +123,6 @@ pub(super) fn try_stage_new_objects(
             candidate_paths.push(path.clone());
         }
     }
-    let selection_has_cfg = selection.is_some_and(|sel| {
-        sel.files()
-            .iter()
-            .any(|file| is_configuration_metadata_xml(file))
-    });
-    explicit_cfg_xml |= selection_has_cfg;
 
     if candidate_paths.is_empty() {
         return Ok(None);
@@ -240,7 +244,7 @@ pub(super) fn try_stage_new_objects(
     let fallback_facts = ConfigurationFacts {
         uuid: cfg_facts.uuid.clone(),
         compatibility: cfg_facts.compatibility,
-        shape: ConfigurationShape::for_compatibility(cfg_facts.compatibility),
+        shape: stored_shape(&active_cfg_tree)?,
         features: Vec::new(),
     };
     let mut tier1_files: Vec<(PathBuf, Arc<Vec<u8>>)> = Vec::new();
@@ -282,13 +286,10 @@ pub(super) fn try_stage_new_objects(
         }
     }
 
-    let to_compile: Vec<&CandidateObject> = candidates
-        .iter()
-        .filter(|c| {
-            !existing_blobs.contains_key(&c.uuid)
-                || !existing_parent_rels.contains(&c.relative_xml.to_ascii_lowercase())
-        })
-        .collect();
+    // Compile every candidate (including any co-selected existing parent of a
+    // new Form/Template so edits to the parent's body files are not dropped;
+    // the parent's descriptor row itself still comes from the in-place patch).
+    let to_compile: Vec<&CandidateObject> = candidates.iter().collect();
 
     let (context, compiled_objects) = compile_candidates_two_tier(
         &args.source_root,
@@ -472,12 +473,41 @@ pub(super) fn try_stage_new_objects(
     }
 
     // 3. Collect compiled objects (trimmed to file selection if active).
+    let staged_uuid_set: HashSet<String> = candidates
+        .iter()
+        .map(|c| c.uuid.clone())
+        .chain(existing_blobs.keys().cloned())
+        .collect();
     let mut verify_descriptors: Vec<(&CandidateObject, Vec<u8>, Vec<(PathBuf, String, Vec<u8>)>)> =
         Vec::new();
     for (candidate, empty_obj) in to_compile.iter().zip(compiled_objects) {
         let is_new = !existing_blobs.contains_key(&candidate.uuid);
+        let is_patched_existing_parent =
+            !is_new && existing_parent_rels.contains(&candidate.relative_xml.to_ascii_lowercase());
         let mut prepared = into_prepared(&args.source_root, empty_obj)?;
         let descriptor_plain = inflate_raw(&prepared.metadata_blob)?;
+        if is_new {
+            let compiled_tree = parse_row(&descriptor_plain)?;
+            for group in owned_groups(&compiled_tree) {
+                for child_uuid in &group.members {
+                    ensure!(
+                        staged_uuid_set.contains(child_uuid),
+                        "new {}.{} references nested {} {} which is not included in the selection; add its XML file to the import",
+                        candidate.kind,
+                        candidate.name,
+                        group.kind,
+                        child_uuid
+                    );
+                }
+            }
+        }
+        if is_patched_existing_parent {
+            // The parent's descriptor row was already staged via in-place patch
+            // above; retain only any co-selected body rows (e.g. ObjectModule.bsl).
+            prepared.metadata_blob.clear();
+            prepared.metadata_blob_sha256.clear();
+            prepared.metadata_plain_bytes = 0;
+        }
         if let Some(sel) = selection {
             let listed_lower: Vec<String> = sel.files().iter().map(|f| f.to_lowercase()).collect();
             let wants_xml = listed_lower
@@ -528,9 +558,23 @@ pub(super) fn try_stage_new_objects(
             },
             bsl_bodies,
         ));
-        if !prepared.metadata_blob.is_empty() || !prepared.body_rows.is_empty() {
+        if is_patched_existing_parent {
+            if !prepared.body_rows.is_empty() {
+                if let Some(existing_stage) = metadata_objects
+                    .iter_mut()
+                    .find(|stage| stage.object_id.eq_ignore_ascii_case(&candidate.uuid))
+                {
+                    existing_stage.body_rows.extend(prepared.body_rows);
+                } else {
+                    metadata_objects.push(prepared);
+                }
+            }
+        } else if !prepared.metadata_blob.is_empty() || !prepared.body_rows.is_empty() {
             metadata_objects.push(prepared);
         }
+    }
+    if let Some(sel) = selection {
+        ensure_all_selected_files_claimed(&args.source_root, sel, &metadata_objects)?;
     }
 
     // 4. Round-trip verification before writing anything to ConfigSave.
@@ -560,13 +604,16 @@ pub(super) fn try_stage_new_objects(
         }
 
         let compat = compat_from_packed(cfg_facts.compatibility);
-        let export_ctx = ExportContext {
-            names: NameIndex::from_config_index(&context.descriptors.index),
-            version: context.version.clone(),
-            compat,
-        };
+        let shared_names = NameIndex::from_config_index(&context.descriptors.index);
         for (candidate, plain, bsl_bodies) in &verify_descriptors {
             if !plain.is_empty() {
+                let candidate_version = source_xml_version_from_bytes(&candidate.raw_xml)?
+                    .unwrap_or_else(|| context.version.clone());
+                let export_ctx = ExportContext {
+                    names: shared_names.clone(),
+                    version: candidate_version,
+                    compat,
+                };
                 let exact = verify_object_descriptor(
                     &candidate.kind,
                     &candidate.raw_xml,
@@ -977,16 +1024,34 @@ pub(crate) fn parse_and_validate_configuration_xml(
 
     if strict {
         let stored_facts = configuration_service_facts(active_cfg_tree)?;
-        if let Some(xml_name) = root
-            .child("Properties")
-            .and_then(|props| props.child_text("Name"))
-            .map(str::trim)
-        {
+        let (stored_version, stored_comment) = configuration_version_and_comment(active_cfg_tree)?;
+        if let Some(props) = root.child("Properties") {
+            if let Some(xml_name) = props.child_text("Name").map(str::trim) {
+                ensure!(
+                    xml_name == stored_facts.name,
+                    "Configuration.xml changes Properties/Name ({} -> {xml_name}); partial Configuration.xml import only supports adding selected objects",
+                    stored_facts.name
+                );
+            }
+            let xml_version = props.child_text("Version").unwrap_or_default().trim();
             ensure!(
-                xml_name == stored_facts.name,
-                "Configuration.xml changes Properties/Name ({} -> {xml_name}); partial Configuration.xml import only supports adding selected objects",
-                stored_facts.name
+                xml_version == stored_version,
+                "Configuration.xml changes Properties/Version ({stored_version:?} -> {xml_version:?}); partial Configuration.xml import only supports adding selected objects"
             );
+            let xml_comment = props.child_text("Comment").unwrap_or_default().trim();
+            ensure!(
+                xml_comment == stored_comment.trim(),
+                "Configuration.xml changes Properties/Comment; partial Configuration.xml import only supports adding selected objects"
+            );
+            if props.child("CompatibilityMode").is_some() {
+                let xml_facts = configuration_facts(cfg_xml_bytes)?;
+                ensure!(
+                    xml_facts.compatibility == stored_facts.compatibility,
+                    "Configuration.xml changes Properties/CompatibilityMode ({} -> {}); partial Configuration.xml import only supports adding selected objects",
+                    stored_facts.compatibility,
+                    xml_facts.compatibility
+                );
+            }
         }
     }
 
@@ -1081,7 +1146,7 @@ fn append_owned_group_members(node: &mut Brace, class_id: &str, additions: &[Str
         && let Some(count) = members[1]
             .as_atom()
             .and_then(|value| value.parse::<usize>().ok())
-        && members.len() == count + 2
+        && count == members.len() - 2
         && members[2..].iter().all(|m| m.as_atom().is_some())
     {
         for uuid in additions {
@@ -1180,9 +1245,58 @@ fn verify_module_body(
     Ok(false)
 }
 
+fn ensure_all_selected_files_claimed(
+    root: &Path,
+    selection: &FilesSelection,
+    objects: &[PreparedMetadataObjectStage],
+) -> Result<()> {
+    let listed: Vec<String> = selection
+        .files()
+        .iter()
+        .map(|file| file.to_lowercase())
+        .collect();
+    let mut claimed = vec![false; listed.len()];
+    let mut claim = |source: &Path, folder_too: bool| {
+        let rel = source_relative_path(root, source).to_lowercase();
+        let folder = folder_too.then(|| source_folder(&rel)).flatten();
+        for (index, file) in listed.iter().enumerate() {
+            let inside = folder
+                .as_deref()
+                .is_some_and(|dir| file.starts_with(&format!("{dir}/")));
+            if *file == rel || inside {
+                claimed[index] = true;
+            }
+        }
+    };
+    for object in objects {
+        if !object.metadata_blob.is_empty() {
+            claim(&object.xml, false);
+        }
+        for body in &object.body_rows {
+            claim(&body.path, true);
+        }
+    }
+    let unplaced: Vec<&str> = selection
+        .files()
+        .iter()
+        .zip(&claimed)
+        .filter(|(_, claimed)| !**claimed)
+        .map(|(file, _)| file.as_str())
+        .collect();
+    if !unplaced.is_empty() {
+        return Err(FilesRefused::unsupported_message(format!(
+            "Загрузка невозможна: файл(ы) {} не соответствуют ни одной подготовленной строке конфигурации",
+            unplaced.join(", ")
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata_model::root::ConfigurationShape;
 
     const MOD_A: &str = "11111111-2222-4333-8444-555555555551";
     const MOD_B: &str = "11111111-2222-4333-8444-555555555552";

@@ -163,18 +163,20 @@ impl EmptyStageContext {
         if configuration_path.is_file() {
             return Self::for_patch(root, version, files, listing);
         }
-        let version = version.unwrap_or("2.20").to_owned();
+        let declared_version = files
+            .iter()
+            .find_map(|(_, bytes)| source_xml_version_from_bytes(bytes).ok().flatten());
+        let version = version
+            .map(str::to_owned)
+            .or(declared_version)
+            .unwrap_or_else(|| "2.20".to_owned());
         let platform = crate::platform::of_xml_dialect(&version);
         let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let layout_8_5_1 = xml_2_21
-            && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
-            && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
+        let layout_8_5_1 =
+            fallback_facts.shape == crate::metadata_model::root::ConfigurationShape::V76;
         crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
             .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
-        let mut facts = fallback_facts;
-        if layout_8_5_1 {
-            facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
-        }
+        let facts = fallback_facts;
         let mut descriptors = DescriptorContext::with_files(root, &version, files)?;
         if descriptors.index.configuration_uuid.is_none() {
             descriptors.index.configuration_uuid = Some(facts.uuid.clone());
