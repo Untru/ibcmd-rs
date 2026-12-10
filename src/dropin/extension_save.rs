@@ -268,6 +268,25 @@ pub(super) fn require_settled_schema(
     Ok(())
 }
 
+pub(super) fn require_settled_extension_schema(
+    id: i64,
+    status: i64,
+    current: &[u8],
+    created: &[u8],
+    dropped: &[u8],
+) -> Result<()> {
+    use crate::restructure::storage::{EMPTY_GENERATION, STATUS_IDLE};
+    ensure!(
+        id == 1
+            && status == STATUS_IDLE
+            && created == EMPTY_GENERATION
+            && dropped == EMPTY_GENERATION
+            && !current.is_empty(),
+        "unfinished or inconsistent active extension schema generation"
+    );
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub(super) struct SaveReport {
     extension: String,
