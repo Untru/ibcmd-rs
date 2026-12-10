@@ -40,6 +40,7 @@ EDT_SOURCE_IDS = (
     b"org.eclipse.xtext.ui.shared.xtextbuilder",
     b"org.eclipse.xtext.ui.shared.xtextnature",
     b".settings/org.eclipse.core.resources.prefs",
+    b".settings/org.eclipse.core.runtime.prefs",
 )
 
 # This is an identity-only exception for the already-reviewed 8.3.27.2342

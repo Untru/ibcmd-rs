@@ -25,6 +25,7 @@ const EDT_SOURCE_IDS: &[&[u8]] = &[
     b"org.eclipse.xtext.ui.shared.xtextBuilder",
     b"org.eclipse.xtext.ui.shared.xtextNature",
     b".settings/org.eclipse.core.resources.prefs",
+    b".settings/org.eclipse.core.runtime.prefs",
 ];
 
 fn exclude_declarative_edt_ids(bytes: &mut [u8]) {
