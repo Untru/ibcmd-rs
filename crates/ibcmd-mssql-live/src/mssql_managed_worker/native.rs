@@ -538,7 +538,7 @@ fn is_incomplete_shutdown_helper(failure: &CensusCollectorFailure) -> bool {
     )
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn root_marked_shutdown_helper(failure: &CensusCollectorFailure) -> Option<(u32, u64)> {
     match failure {
         CensusCollectorFailure::Incomplete {
