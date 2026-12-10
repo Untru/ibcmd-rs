@@ -1783,6 +1783,15 @@ struct NormalizedRow {
     root_identity: Option<String>,
 }
 
+/// Rewrites every adopted metadata header in an inflated descriptor text to its
+/// ordinary 9-field tail so standard metadata decoders can read full native
+/// properties from a reference `.cfe` container.
+#[doc(hidden)]
+pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Ok(normalize_descriptor(body)?.text)
+}
+
 /// Check the standalone CFE configuration root before using its manifest.
 pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
     let root = normalize_row(packed)
