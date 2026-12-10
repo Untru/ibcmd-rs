@@ -49,8 +49,9 @@ EDT .mdo / .form / сайдкары     ◀─┘  EdtCodec(ProfileId, EdtToolVe
   диалект);
 - `StorageProfile` — логическая раскладка нативного хранилища;
 - `ContainerRevision` — физический CF-контейнер (Format15/Format16);
-- **`EdtToolVersion`** — поколение модели/писателя EDT, давшее evidence
-  (`2025.2.3`, `2025.2.3+30`, `2026.2.2`, …);
+- **`EdtToolVersion`** — серия (`MAJOR.MINOR`: `2025.1`, `2025.2`, `2026.1`,
+  `2026.2`) или конкретная сборка (`2025.2.3`, `2025.2.3+30`, `2026.2.2`, …)
+  поколения EDT, давшего evidence;
 - **`EdtProjectFormat`** — формат EDT-проекта (`mdo`);
 - **`EdtRuntimeVersion`** — runtime-версия, под которую EDT-проект собран
   (`8.3.27`, `8.5.1`, …).
@@ -76,9 +77,14 @@ EDT .mdo / .form / сайдкары     ◀─┘  EdtCodec(ProfileId, EdtToolVe
 
 | Профиль | `edt.tool-version` | `edt.runtime-version` | `edt.project-format` | целевой XML | статус |
 | --- | --- | --- | --- | --- | --- |
-| `edt-2025.2.3-xml-2.20` | `2025.2.3` | `8.3.27` | `mdo` | `2.20` | experimental, evidence есть |
-| `edt-2025.2.3-xml-2.21` | `2025.2.3` | `8.5.1` | `mdo` | `2.21` | experimental, evidence есть |
-| `edt-2026.2.2-xml-2.20` | `2026.2.2` | `8.3.27` | `mdo` | `2.20` | experimental, evidence этого change (`add-edt-2026-2-2-profile`) |
+| `edt-2025.1-xml-2.20` | `2025.1` | `8.3.27` | `mdo` | `2.20` | experimental, серия `2025.1.*` |
+| `edt-2025.2-xml-2.20` | `2025.2` | `8.3.27` | `mdo` | `2.20` | experimental, серия `2025.2.*` |
+| `edt-2025.2-xml-2.21` | `2025.2` | `8.5.1` | `mdo` | `2.21` | experimental, серия `2025.2.*` |
+| `edt-2026.1-xml-2.20` | `2026.1` | `8.3.27` | `mdo` | `2.20` | experimental, серия `2026.1.*` |
+| `edt-2026.1-xml-2.21` | `2026.1` | `8.5.1` | `mdo` | `2.21` | experimental, серия `2026.1.*` |
+| `edt-2026.2-xml-2.20` | `2026.2` | `8.3.27` | `mdo` | `2.20` | experimental, серия `2026.2.*` |
+| `edt-2026.2-xml-2.21` | `2026.2` | `8.5.1` | `mdo` | `2.21` | experimental, серия `2026.2.*` |
+| `edt-2025.2.3-xml-2.20` / `2.21`, `edt-2026.2.2-xml-2.20` | `2025.2.3` / `2026.2.2` | `8.3.27` / `8.5.1` | `mdo` | `2.20` / `2.21` | experimental, legacy patch-pinned профили |
 
 Поколение EDT меняет:
 
@@ -91,18 +97,24 @@ EDT .mdo / .form / сайдкары     ◀─┘  EdtCodec(ProfileId, EdtToolVe
 - поведение кодировщика при экспорте (BOM, CRLF/LF, порядок элементов).
 
 Типизированное ядро оси живёт в [`crates/ibcmd-format-schema/src/edt.rs`](crates/ibcmd-format-schema/src/edt.rs):
-`EdtToolVersion` (точная грамматика `N.N.N`/`N.N.N+B`, `Display`,
-упорядоченность), `EdtModelGeneration`, `EdtProjectFormat` и `EdtProfileAxes`
+`EdtToolVersion` (каноническая грамматика `N.N` / `N.N.N` / `N.N.N+B`, `Display`,
+упорядоченность), `EdtModelGeneration` (`V2025_1`, `V2025_2`, `V2026_1`,
+`V2026_2` по паре `(major, minor)`), `EdtProjectFormat` и `EdtProfileAxes`
 для констант профиля. Единственный admission-список —
-`EdtToolVersion::WITNESSED` (`2025.2.3`, `2025.2.3+30`, `2026.2.2`); его
-используют admission в `ibcmd-edt` и проверка профильных констант.
+`EdtToolVersion::WITNESSED` (`2025.1`, `2025.2`, `2026.1`, `2026.2`); его
+используют admission в `ibcmd-edt` и проверка профильных констант. Патч-версии
+внутри подтверждённой серии (например `2025.1.5`, `2025.2.6`, `2026.1.3`,
+`2026.2.2`) разделяют модель серии и допускаются без создания профиля на каждый
+патч, а неизвестные серии (`2024.2`, `2027.1`) отклоняются fail-closed.
 Декларативные `EdtProfileDelta` и версионный `EdtBinding` пока не выделены и
 остаются follow-up Strangler Fig.
 
 Правила оси EDT:
 
-1. `edt.tool-version` — точная строка; `latest`, `2026.2`, `x.y.z.w` и пустая
-   строка отклоняются (admission в `crates/ibcmd-edt/src/codec.rs`).
+1. `edt.tool-version` — каноническая серия `N.N` либо сборка `N.N.N`/`N.N.N+B`
+   из подтверждённого списка `EdtToolVersion::WITNESSED`; `latest`, один год
+   (`2026`), маски (`2026.2.x`), `x.y.z.w`, неизвестные серии и пустая строка
+   отклоняются (admission в `crates/ibcmd-edt/src/codec.rs`).
 2. Профили EDT лежат в [`profiles/edt/`](profiles/edt) и встроены в реестр
    `BUNDLED_PROFILES`; загрузка профиля ничего не выбирает автоматически.
 3. Для каждого поколения нужен **собственный evidence**: созданный этим

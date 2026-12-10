@@ -115,7 +115,7 @@ fn axes_diagnostic(profile: &EffectiveProfile, error: EdtProfileAxesError) -> Ed
         EdtProfileAxesError::InvalidToolVersion(value) => EdtAxesDiagnostic {
             code: "edt-profile-tool-version-invalid",
             message: format!(
-                "профиль EDT `{id}` задаёт недопустимый {EDT_TOOL_VERSION_CONSTANT} `{value}`: ожидается точная версия N.N.N или N.N.N+B без ведущих нулей"
+                "профиль EDT `{id}` задаёт недопустимый {EDT_TOOL_VERSION_CONSTANT} `{value}`: ожидается линейка N.N или точная версия N.N.N / N.N.N+B без ведущих нулей"
             ),
         },
         EdtProfileAxesError::MissingRuntimeVersion => EdtAxesDiagnostic {
@@ -621,12 +621,75 @@ mod tests {
     }
 
     #[test]
-    fn new_profile_resolves_to_independent_axes() {
-        let (options, source_version) = resolve_edt_profile("edt-2026.2.2-xml-2.20").unwrap();
-        assert_eq!(options.edt_version, "2026.2.2");
-        assert_eq!(options.xml_dialect, "2.20");
-        assert_eq!(options.runtime_version.as_deref(), Some("8.3.27"));
-        assert_eq!(source_version, InfobaseConfigSourceVersion::V2_20);
+    fn series_and_legacy_profiles_resolve_to_independent_axes() {
+        for (profile_id, expected_edt, expected_xml, expected_runtime, expected_source) in [
+            (
+                "edt-2025.1-xml-2.20",
+                "2025.1",
+                "2.20",
+                "8.3.27",
+                InfobaseConfigSourceVersion::V2_20,
+            ),
+            (
+                "edt-2025.2-xml-2.20",
+                "2025.2",
+                "2.20",
+                "8.3.27",
+                InfobaseConfigSourceVersion::V2_20,
+            ),
+            (
+                "edt-2025.2-xml-2.21",
+                "2025.2",
+                "2.21",
+                "8.5.1",
+                InfobaseConfigSourceVersion::V2_21,
+            ),
+            (
+                "edt-2026.1-xml-2.20",
+                "2026.1",
+                "2.20",
+                "8.3.27",
+                InfobaseConfigSourceVersion::V2_20,
+            ),
+            (
+                "edt-2026.1-xml-2.21",
+                "2026.1",
+                "2.21",
+                "8.5.1",
+                InfobaseConfigSourceVersion::V2_21,
+            ),
+            (
+                "edt-2026.2-xml-2.20",
+                "2026.2",
+                "2.20",
+                "8.3.27",
+                InfobaseConfigSourceVersion::V2_20,
+            ),
+            (
+                "edt-2026.2-xml-2.21",
+                "2026.2",
+                "2.21",
+                "8.5.1",
+                InfobaseConfigSourceVersion::V2_21,
+            ),
+            (
+                "edt-2026.2.2-xml-2.20",
+                "2026.2.2",
+                "2.20",
+                "8.3.27",
+                InfobaseConfigSourceVersion::V2_20,
+            ),
+        ] {
+            let (options, source_version) = resolve_edt_profile(profile_id).unwrap();
+            assert_eq!(options.edt_version, expected_edt, "{profile_id}");
+            assert_eq!(options.xml_dialect, expected_xml, "{profile_id}");
+            assert_eq!(
+                options.runtime_version.as_deref(),
+                Some(expected_runtime),
+                "{profile_id}"
+            );
+            assert_eq!(source_version, expected_source, "{profile_id}");
+        }
     }
 
     #[test]
@@ -649,9 +712,23 @@ mod tests {
         let error = resolve_edt_profile("unknown-edt-profile")
             .unwrap_err()
             .to_string();
-        assert!(error.contains("edt-2025.2.3-xml-2.20"), "{error}");
-        assert!(error.contains("edt-2025.2.3-xml-2.21"), "{error}");
-        assert!(error.contains("edt-2026.2.2-xml-2.20"), "{error}");
+        for profile_id in [
+            "edt-2025.1-xml-2.20",
+            "edt-2025.2-xml-2.20",
+            "edt-2025.2-xml-2.21",
+            "edt-2025.2.3-xml-2.20",
+            "edt-2025.2.3-xml-2.21",
+            "edt-2026.1-xml-2.20",
+            "edt-2026.1-xml-2.21",
+            "edt-2026.2-xml-2.20",
+            "edt-2026.2-xml-2.21",
+            "edt-2026.2.2-xml-2.20",
+        ] {
+            assert!(
+                error.contains(profile_id),
+                "{profile_id} missing in {error}"
+            );
+        }
     }
 
     #[test]
@@ -680,11 +757,13 @@ mod tests {
             "{}",
             diagnostic.message
         );
-        assert!(
-            diagnostic.message.contains("2025.2.3"),
-            "{}",
-            diagnostic.message
-        );
+        for series in ["2025.1", "2025.2", "2026.1", "2026.2"] {
+            assert!(
+                diagnostic.message.contains(series),
+                "{series} missing in {}",
+                diagnostic.message
+            );
+        }
     }
 
     #[test]

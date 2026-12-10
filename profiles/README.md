@@ -16,11 +16,14 @@ future names do not require a code change. Dotted versions contain two to eight
 canonical decimal `u32` components (`0` through `4294967295`) without leading
 zeroes.
 
-The repository embeds sixteen minimal experimental seed profiles: five XML
+The repository embeds twenty-three minimal experimental seed profiles: five XML
 dialects (`2.17` through `2.21`), eight exact platform builds
 (`8.3.24.1819`, `8.3.25.1633`, `8.3.26.1656`, `8.3.27.1989`, `8.3.27.2214`,
-`8.3.27.2342`, `8.5.1.1150`, and `8.5.1.1529`), and three EDT project-model
-profiles (`edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21`, and
+`8.3.27.2342`, `8.5.1.1150`, and `8.5.1.1529`), and ten EDT project-model
+profiles — seven `MAJOR.MINOR` series profiles (`edt-2025.1-xml-2.20`,
+`edt-2025.2-xml-2.20`, `edt-2025.2-xml-2.21`, `edt-2026.1-xml-2.20`,
+`edt-2026.1-xml-2.21`, `edt-2026.2-xml-2.20`, `edt-2026.2-xml-2.21`) plus three
+legacy patch-pinned profiles (`edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21`,
 `edt-2026.2.2-xml-2.20`). The XML profiles form a parent-first `2.17` → `2.20`
 → `2.21` baseline/delta chain, with `2.18` and `2.19` as further deltas off
 `2.17`. Platform profiles stay independent with one evidenced exception:
@@ -31,14 +34,15 @@ XCF evidence and the 2.21 profile declares only confirmed feature deltas;
 platform seeds deliberately contain no invented fingerprints or capabilities.
 
 The EDT project-model profiles keep the tool version, runtime version, and XML
-dialect as independent axes. `edt-2026.2.2-xml-2.20` (tool `2026.2.2`, runtime
-`8.3.27`, XML `2.20`) is `experimental`: its acceptance is limited to the
-clean-room/PoC evidence listed in the profile, it does not claim full 2026.2.2
-model coverage, and it reuses the pinned 2025.2.3+30 writer rules instead of
-rules re-extracted from 2026.2.2. The typed axis (`EdtToolVersion`,
-`EdtModelGeneration`, `EdtProjectFormat`, `EdtProfileAxes` and the single
-`WITNESSED` admission list) lives in `ibcmd-format-schema::edt` and validates
-these constants.
+dialect as independent axes. Admission is keyed by witnessed `MAJOR.MINOR`
+series (`2025.1`, `2025.2`, `2026.1`, `2026.2`), so patch builds within a
+series share the series profile without requiring a new profile per patch, while
+unwitnessed series (`2024.2`, `2027.1`) and non-canonical spellings (`latest`,
+`2026.2.x`) fail closed. All EDT profiles remain `experimental`: their
+acceptance is bounded by the clean-room evidence listed in each profile. The
+typed axis (`EdtToolVersion`, `EdtModelGeneration`, `EdtProjectFormat`,
+`EdtProfileAxes` and the single `WITNESSED` admission list) lives in
+`ibcmd-format-schema::edt` and validates these constants.
 
 A new EDT generation is a new profile with its own evidence, never a relabel of
 an existing one. See [ARCHITECTURE.md](../ARCHITECTURE.md) for the EDT version

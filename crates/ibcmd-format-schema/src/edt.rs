@@ -2,69 +2,75 @@
 //!
 //! The EDT project model is an independent version axis (see `ARCHITECTURE.md`
 //! §3): an EDT tool version is neither a platform build nor an XML dialect, and
-//! one tool generation may target different Designer dialects. This module is
-//! the single source of truth for the exact tool versions the repository
-//! admits, the model generations those versions witness, and the profile
-//! constants (`edt.tool-version`, `edt.runtime-version`, `edt.project-format`)
-//! that describe an EDT endpoint.
+//! one tool generation (`MAJOR.MINOR`, such as `2025.1`, `2025.2`, `2026.1`,
+//! `2026.2`) may target different Designer dialects. Patch updates inside a
+//! witnessed `MAJOR.MINOR` series (for example `2025.2.3`, `2025.2.3+30`,
+//! `2025.2.6`, `2026.2.2`, `2026.2.3`) share the series' project model and are
+//! admitted by generation rather than requiring a new profile for every patch.
 //!
 //! Codecs and profile validation consume these types instead of re-spelling
-//! accepted strings: [`EdtToolVersion::WITNESSED`] is the only admission list,
-//! and [`EdtProfileAxes::from_constants`] is the typed parser for the admission
-//! path; raw constant reads remain in callers that only test presence.
+//! accepted strings: [`EdtModelGeneration::ALL`] / [`EdtToolVersion::WITNESSED`]
+//! are the single admission source of truth, and [`EdtProfileAxes::from_constants`]
+//! is the typed parser for the admission path.
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 /// Profile constant naming the EDT project format.
 pub const EDT_PROJECT_FORMAT_CONSTANT: &str = "edt.project-format";
-/// Profile constant naming the exact EDT tool version.
+/// Profile constant naming the EDT tool series or exact tool build.
 pub const EDT_TOOL_VERSION_CONSTANT: &str = "edt.tool-version";
 /// Profile constant naming the runtime the EDT project is bound to.
 pub const EDT_RUNTIME_VERSION_CONSTANT: &str = "edt.runtime-version";
 
-/// A canonical EDT tool version: exactly `MAJOR.MINOR.PATCH`, optionally
-/// suffixed with `+BUILD`.
+/// A canonical EDT tool version: either a series (`MAJOR.MINOR`, e.g. `2026.2`)
+/// or a specific build (`MAJOR.MINOR.PATCH`, optionally suffixed with `+BUILD`).
 ///
 /// Every component is a canonical decimal `u32`: digits only, no leading
-/// zeroes (`0` itself is allowed). `latest`, version ranges, prefixes and
-/// four-component spellings are not versions of this axis.
+/// zeroes (`0` itself is allowed). `latest`, single-component years, version
+/// ranges, wildcards (`2026.2.x`) and four-component spellings are rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct EdtToolVersion {
     major: u32,
     minor: u32,
-    patch: u32,
+    patch: Option<u32>,
     build: Option<u32>,
 }
 
 impl EdtToolVersion {
-    /// Every EDT tool version with evidenced project-model support.
+    /// Every witnessed EDT model series (`MAJOR.MINOR`) with evidenced support.
     ///
-    /// This is the single admission list: adding a generation means adding a
-    /// profile with its own evidence and an entry here, never a string literal
-    /// in a codec.
+    /// Admission is keyed on `(major, minor)` via [`Self::model_generation`], so
+    /// both series spellings (`2026.2`) and patch spellings (`2026.2.2`,
+    /// `2026.2.3`, `2025.2.3+30`) inside a witnessed generation are accepted.
     pub const WITNESSED: &'static [EdtToolVersion] = &[
         EdtToolVersion {
             major: 2025,
-            minor: 2,
-            patch: 3,
+            minor: 1,
+            patch: None,
             build: None,
         },
         EdtToolVersion {
             major: 2025,
             minor: 2,
-            patch: 3,
-            build: Some(30),
+            patch: None,
+            build: None,
+        },
+        EdtToolVersion {
+            major: 2026,
+            minor: 1,
+            patch: None,
+            build: None,
         },
         EdtToolVersion {
             major: 2026,
             minor: 2,
-            patch: 2,
+            patch: None,
             build: None,
         },
     ];
 
-    /// Parses a canonical `N.N.N` or `N.N.N+B` spelling.
+    /// Parses a canonical `N.N`, `N.N.N`, or `N.N.N+B` spelling.
     pub fn parse(input: &str) -> Result<Self, EdtToolVersionError> {
         let (version, build) = match input.split_once('+') {
             Some((version, build)) => (version, Some(build)),
@@ -73,10 +79,21 @@ impl EdtToolVersion {
         let mut components = version.split('.');
         let major = components.next().and_then(canonical_u32);
         let minor = components.next().and_then(canonical_u32);
-        let patch = components.next().and_then(canonical_u32);
+        let third = components.next();
         let trailing = components.next();
-        let (Some(major), Some(minor), Some(patch), None) = (major, minor, patch, trailing) else {
+        let (Some(major), Some(minor), None) = (major, minor, trailing) else {
             return Err(EdtToolVersionError::new(input));
+        };
+        let patch = match third {
+            Some(raw_patch) => {
+                Some(canonical_u32(raw_patch).ok_or_else(|| EdtToolVersionError::new(input))?)
+            }
+            None => {
+                if build.is_some() {
+                    return Err(EdtToolVersionError::new(input));
+                }
+                None
+            }
         };
         let build = match build {
             Some(build) => {
@@ -102,8 +119,8 @@ impl EdtToolVersion {
         self.minor
     }
 
-    /// Patch component.
-    pub const fn patch(self) -> u32 {
+    /// Patch component, if a specific patch release was spelled.
+    pub const fn patch(self) -> Option<u32> {
         self.patch
     }
 
@@ -112,20 +129,23 @@ impl EdtToolVersion {
         self.build
     }
 
-    /// Whether this exact spelling is evidenced by [`Self::WITNESSED`].
-    pub fn is_witnessed(self) -> bool {
-        Self::WITNESSED.contains(&self)
+    /// Whether this tool version belongs to a witnessed [`EdtModelGeneration`].
+    pub const fn is_witnessed(self) -> bool {
+        self.model_generation().is_some()
     }
 
-    /// Project-model generation this tool version belongs to.
+    /// Project-model generation (`MAJOR.MINOR`) this tool version belongs to.
     ///
-    /// A `+BUILD` suffix never changes the generation: `2025.2.3` and
-    /// `2025.2.3+30` are the same model generation. A valid but unknown tool
-    /// version has no generation.
+    /// Patch numbers and `+BUILD` suffixes never change the generation:
+    /// `2025.2`, `2025.2.3`, `2025.2.3+30`, and `2025.2.6` all map to
+    /// [`EdtModelGeneration::V2025_2`]. An unknown `(major, minor)` pair maps
+    /// to `None` (fail-closed).
     pub const fn model_generation(self) -> Option<EdtModelGeneration> {
-        match (self.major, self.minor, self.patch) {
-            (2025, 2, 3) => Some(EdtModelGeneration::V2025_2_3),
-            (2026, 2, 2) => Some(EdtModelGeneration::V2026_2_2),
+        match (self.major, self.minor) {
+            (2025, 1) => Some(EdtModelGeneration::V2025_1),
+            (2025, 2) => Some(EdtModelGeneration::V2025_2),
+            (2026, 1) => Some(EdtModelGeneration::V2026_1),
+            (2026, 2) => Some(EdtModelGeneration::V2026_2),
             _ => None,
         }
     }
@@ -133,7 +153,10 @@ impl EdtToolVersion {
 
 impl Display for EdtToolVersion {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        write!(formatter, "{}.{}", self.major, self.minor)?;
+        if let Some(patch) = self.patch {
+            write!(formatter, ".{patch}")?;
+        }
         if let Some(build) = self.build {
             write!(formatter, "+{build}")?;
         }
@@ -172,7 +195,7 @@ impl Display for EdtToolVersionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "invalid EDT tool version `{}`: expected N.N.N or N.N.N+B with canonical decimal components without leading zeroes",
+            "invalid EDT tool version `{}`: expected N.N, N.N.N or N.N.N+B with canonical decimal components without leading zeroes",
             self.input
         )
     }
@@ -180,24 +203,32 @@ impl Display for EdtToolVersionError {
 
 impl Error for EdtToolVersionError {}
 
-/// Project-model generation of the EDT tool versions with evidenced support.
+/// Project-model generation (`MAJOR.MINOR`) of the EDT tool series with
+/// evidenced support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum EdtModelGeneration {
-    /// EDT 2025.2.x project model (tool versions `2025.2.3`, `2025.2.3+30`).
-    V2025_2_3,
-    /// EDT 2026.2.x project model (tool version `2026.2.2`).
-    V2026_2_2,
+    /// EDT 2025.1.x project model series.
+    V2025_1,
+    /// EDT 2025.2.x project model series.
+    V2025_2,
+    /// EDT 2026.1.x project model series.
+    V2026_1,
+    /// EDT 2026.2.x project model series.
+    V2026_2,
 }
 
 impl EdtModelGeneration {
     /// Every declared generation in ascending order.
-    pub const ALL: &'static [EdtModelGeneration] = &[Self::V2025_2_3, Self::V2026_2_2];
+    pub const ALL: &'static [EdtModelGeneration] =
+        &[Self::V2025_1, Self::V2025_2, Self::V2026_1, Self::V2026_2];
 
-    /// Stable name of the generation's tool series.
+    /// Stable name of the generation's `MAJOR.MINOR` series.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::V2025_2_3 => "2025.2.3",
-            Self::V2026_2_2 => "2026.2.2",
+            Self::V2025_1 => "2025.1",
+            Self::V2025_2 => "2025.2",
+            Self::V2026_1 => "2026.1",
+            Self::V2026_2 => "2026.2",
         }
     }
 }
@@ -266,7 +297,7 @@ impl Error for EdtProjectFormatError {}
 /// The independent axes of one EDT endpoint, parsed from profile constants.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct EdtProfileAxes {
-    /// Exact tool version (`edt.tool-version`).
+    /// Tool series or build (`edt.tool-version`).
     pub tool_version: EdtToolVersion,
     /// Runtime series the project is bound to (`edt.runtime-version`), kept as
     /// its canonical text.
@@ -335,7 +366,7 @@ pub enum EdtProfileAxesError {
     UnsupportedProjectFormat(String),
     /// `edt.tool-version` is absent.
     MissingToolVersion,
-    /// `edt.tool-version` is not a canonical `N.N.N`/`N.N.N+B` spelling.
+    /// `edt.tool-version` is not a canonical `N.N`, `N.N.N`, or `N.N.N+B` spelling.
     InvalidToolVersion(String),
     /// `edt.runtime-version` is absent.
     MissingRuntimeVersion,
@@ -361,7 +392,7 @@ impl Display for EdtProfileAxesError {
             }
             Self::InvalidToolVersion(value) => write!(
                 formatter,
-                "invalid `{EDT_TOOL_VERSION_CONSTANT}` constant `{value}`: expected N.N.N or N.N.N+B with canonical decimal components without leading zeroes"
+                "invalid `{EDT_TOOL_VERSION_CONSTANT}` constant `{value}`: expected N.N, N.N.N or N.N.N+B"
             ),
             Self::MissingRuntimeVersion => {
                 write!(
@@ -371,7 +402,7 @@ impl Display for EdtProfileAxesError {
             }
             Self::InvalidRuntimeVersion(value) => write!(
                 formatter,
-                "invalid `{EDT_RUNTIME_VERSION_CONSTANT}` constant `{value}`: expected N.N.N or N.N.N.N with canonical decimal components without leading zeroes"
+                "invalid `{EDT_RUNTIME_VERSION_CONSTANT}` constant `{value}`: expected N.N.N or N.N.N.N"
             ),
         }
     }
@@ -389,52 +420,74 @@ mod tests {
 
     const VALID_AXES: [(&str, &str); 3] = [
         (EDT_PROJECT_FORMAT_CONSTANT, "mdo"),
-        (EDT_TOOL_VERSION_CONSTANT, "2026.2.2"),
+        (EDT_TOOL_VERSION_CONSTANT, "2026.2"),
         (EDT_RUNTIME_VERSION_CONSTANT, "8.3.27"),
     ];
 
     #[test]
-    fn every_witnessed_version_parses_display_and_maps_to_a_generation() {
+    fn every_witnessed_series_and_patch_maps_to_its_generation() {
         assert_eq!(
             EdtToolVersion::WITNESSED,
             [
-                version("2025.2.3"),
-                version("2025.2.3+30"),
-                version("2026.2.2"),
+                version("2025.1"),
+                version("2025.2"),
+                version("2026.1"),
+                version("2026.2"),
             ]
         );
         for witnessed in EdtToolVersion::WITNESSED {
             assert!(witnessed.is_witnessed());
             assert_eq!(version(&witnessed.to_string()), *witnessed);
         }
-        assert_eq!(
-            version("2025.2.3").model_generation(),
-            Some(EdtModelGeneration::V2025_2_3)
-        );
-        assert_eq!(
-            version("2025.2.3+30").model_generation(),
-            Some(EdtModelGeneration::V2025_2_3)
-        );
-        assert_eq!(
-            version("2026.2.2").model_generation(),
-            Some(EdtModelGeneration::V2026_2_2)
-        );
-        assert_eq!(version("2026.9.1").model_generation(), None);
-        assert!(!version("2026.9.1").is_witnessed());
-        assert_eq!(EdtModelGeneration::ALL.len(), 2);
-        assert_eq!(EdtModelGeneration::V2025_2_3.to_string(), "2025.2.3");
-        assert_eq!(EdtModelGeneration::V2026_2_2.to_string(), "2026.2.2");
+        for (spelling, expected) in [
+            ("2025.1", EdtModelGeneration::V2025_1),
+            ("2025.1.5", EdtModelGeneration::V2025_1),
+            ("2025.2", EdtModelGeneration::V2025_2),
+            ("2025.2.3", EdtModelGeneration::V2025_2),
+            ("2025.2.3+30", EdtModelGeneration::V2025_2),
+            ("2025.2.6", EdtModelGeneration::V2025_2),
+            ("2026.1", EdtModelGeneration::V2026_1),
+            ("2026.1.3", EdtModelGeneration::V2026_1),
+            ("2026.2", EdtModelGeneration::V2026_2),
+            ("2026.2.2", EdtModelGeneration::V2026_2),
+            ("2026.2.99", EdtModelGeneration::V2026_2),
+        ] {
+            let parsed = version(spelling);
+            assert_eq!(parsed.model_generation(), Some(expected), "{spelling}");
+            assert!(parsed.is_witnessed(), "{spelling}");
+        }
+        for unknown in ["2024.2", "2024.2.6", "2025.3", "2026.9.1", "2027.1"] {
+            let parsed = version(unknown);
+            assert_eq!(parsed.model_generation(), None, "{unknown}");
+            assert!(!parsed.is_witnessed(), "{unknown}");
+        }
+        assert_eq!(EdtModelGeneration::ALL.len(), 4);
+        assert_eq!(EdtModelGeneration::V2025_1.to_string(), "2025.1");
+        assert_eq!(EdtModelGeneration::V2025_2.to_string(), "2025.2");
+        assert_eq!(EdtModelGeneration::V2026_1.to_string(), "2026.1");
+        assert_eq!(EdtModelGeneration::V2026_2.to_string(), "2026.2");
     }
 
     #[test]
-    fn build_suffix_is_preserved_and_ordered_after_the_base_version() {
+    fn build_suffix_and_patch_ordering_are_preserved() {
+        let series = version("2025.2");
+        let patch = version("2025.2.3");
         let build = version("2025.2.3+30");
-        assert_eq!((build.major(), build.minor(), build.patch()), (2025, 2, 3));
+        assert_eq!(
+            (series.major(), series.minor(), series.patch()),
+            (2025, 2, None)
+        );
+        assert_eq!(
+            (build.major(), build.minor(), build.patch()),
+            (2025, 2, Some(3))
+        );
         assert_eq!(build.build(), Some(30));
+        assert_eq!(series.to_string(), "2025.2");
+        assert_eq!(patch.to_string(), "2025.2.3");
         assert_eq!(build.to_string(), "2025.2.3+30");
-        assert_eq!(version("2025.2.3").build(), None);
-        assert!(version("2025.2.3") < build);
-        assert!(version("2025.2.3+30") < version("2026.2.2"));
+        assert!(series < patch);
+        assert!(patch < build);
+        assert!(build < version("2026.2"));
     }
 
     #[test]
@@ -442,10 +495,14 @@ mod tests {
         for spelling in [
             "",
             "latest",
-            "2026.2",
+            "2026",
+            "2026.2+1",
+            "2026.2.x",
             "2026.2.2.x",
             "2026.2.2.1",
+            "01.2",
             "01.2.3",
+            "2026.02",
             "2026.02.2",
             "2026.2.02",
             "2026.2.2+",
@@ -465,6 +522,7 @@ mod tests {
             );
         }
         assert!(EdtToolVersion::parse("2026.2.2+0").is_ok());
+        assert!(EdtToolVersion::parse("0.0").is_ok());
         assert!(EdtToolVersion::parse("0.0.0").is_ok());
     }
 
@@ -486,7 +544,7 @@ mod tests {
     #[test]
     fn profile_axes_are_parsed_from_independent_constants() {
         let axes = EdtProfileAxes::from_constants(VALID_AXES).unwrap();
-        assert_eq!(axes.tool_version, version("2026.2.2"));
+        assert_eq!(axes.tool_version, version("2026.2"));
         assert_eq!(axes.runtime_version, "8.3.27");
         assert_eq!(axes.project_format, EdtProjectFormat::Mdo);
         assert!(axes.tool_version.is_witnessed());
@@ -574,7 +632,7 @@ mod tests {
         for accepted in ["8.3.27", "8.5.1", "8.3.27.1", "0.0.0"] {
             let constants = [
                 (EDT_PROJECT_FORMAT_CONSTANT, "mdo"),
-                (EDT_TOOL_VERSION_CONSTANT, "2026.2.2"),
+                (EDT_TOOL_VERSION_CONSTANT, "2026.2"),
                 (EDT_RUNTIME_VERSION_CONSTANT, accepted),
             ];
             let axes = EdtProfileAxes::from_constants(constants).unwrap();
@@ -594,7 +652,7 @@ mod tests {
         ] {
             let constants = [
                 (EDT_PROJECT_FORMAT_CONSTANT, "mdo"),
-                (EDT_TOOL_VERSION_CONSTANT, "2026.2.2"),
+                (EDT_TOOL_VERSION_CONSTANT, "2026.2"),
                 (EDT_RUNTIME_VERSION_CONSTANT, rejected),
             ];
             assert_eq!(

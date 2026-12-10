@@ -33,29 +33,32 @@ name.
 - **WHEN** `--source-format edt` is supplied without an explicit `--source-profile`
 - **THEN** the command exits non-zero before reading the input and lists the supported EDT profiles from the registry
 
-### Requirement: Exact EDT tool-model admission
+### Requirement: Witnessed EDT series model admission
 
 The system SHALL admit an EDT project model version only when the explicitly
-selected profile declares that exact version and the codec lists it verbatim; it
-SHALL NOT accept a version range, prefix, nearest version or a `latest` fallback.
+selected profile declares a canonical `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+`MAJOR.MINOR.PATCH+BUILD` version belonging to a witnessed `MAJOR.MINOR`
+generation (`2025.1`, `2025.2`, `2026.1`, `2026.2`); it SHALL NOT accept an
+unwitnessed series, wildcard, version range, nearest version or a `latest`
+fallback.
 
-#### Scenario: Listed model version is admitted
+#### Scenario: Witnessed series and patch builds are admitted
 
-- **GIVEN** a profile declaring `edt.tool-version` `2026.2.2`
+- **GIVEN** a profile declaring `edt.tool-version` `2026.2` or `2026.2.2` (or `2025.1`, `2025.2`, `2026.1` and their patches)
 - **WHEN** conversion starts
-- **THEN** the exact value passes codec admission and is reported unchanged in the conversion report and provenance
+- **THEN** the declared value passes codec admission and is reported unchanged in the conversion report and provenance
 
-#### Scenario: Unknown EDT version fails closed
+#### Scenario: Unknown EDT series fails closed
 
-- **GIVEN** a profile whose `edt.tool-version` is `2026.3.0`
+- **GIVEN** a profile whose `edt.tool-version` is `2024.2`, `2026.3.0`, or `2027.1`
 - **WHEN** conversion starts
-- **THEN** it fails with an `unsupported explicit EDT version` diagnostic naming the declared value and the admitted set, and nothing is published
+- **THEN** it fails with an `unsupported explicit EDT version` diagnostic naming the declared value and the admitted series set, and nothing is published
 
-#### Scenario: Version range or fallback is refused
+#### Scenario: Non-canonical spelling or fallback is refused
 
-- **GIVEN** declared values such as `2026.2`, `2026.2.2.x`, `latest` or an empty version
+- **GIVEN** declared values such as `2026`, `2026.2.2.x`, `latest` or an empty version
 - **WHEN** conversion starts
-- **THEN** each is refused by exact admission instead of being resolved to `2026.2.2` or `2025.2.3`
+- **THEN** each is refused by typed admission instead of being resolved to a witnessed series
 
 ### Requirement: Runtime and XML dialect stay coherent
 

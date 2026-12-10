@@ -1995,9 +1995,21 @@ mod tests {
     }
 
     #[test]
-    fn admits_the_exact_2026_2_2_project_model() {
-        let version = options(&admission_options("2026.2.2", "2.20")).unwrap();
-        assert_eq!((version.major, version.minor), (2, 20));
+    fn admits_all_witnessed_2025_and_2026_series_and_patch_variants() {
+        for edt_version in [
+            "2025.1",
+            "2025.1.5",
+            "2025.2",
+            "2025.2.6",
+            "2026.1",
+            "2026.1.3",
+            "2026.2",
+            "2026.2.2",
+            "2026.2.2+21",
+        ] {
+            let version = options(&admission_options(edt_version, "2.20")).unwrap();
+            assert_eq!((version.major, version.minor), (2, 20), "{edt_version}");
+        }
     }
 
     #[test]
@@ -2015,10 +2027,20 @@ mod tests {
     }
 
     #[test]
-    fn refuses_non_exact_edt_model_spellings() {
-        // `2025.9.9` and `2026.9.1` are canonical spellings outside the
-        // witnessed admission list; the rest are not versions of this axis.
-        for edt_version in ["latest", "2026.2", "2026.2.2.x", "2025.9.9", "2026.9.1", ""] {
+    fn refuses_unwitnessed_or_malformed_edt_model_spellings() {
+        // `2024.2`, `2025.9.9`, `2026.9.1`, and `2027.1` are canonical spellings
+        // outside the admitted series (`2025.1`, `2025.2`, `2026.1`, `2026.2`);
+        // the rest are not valid versions of this axis.
+        for edt_version in [
+            "latest",
+            "2026",
+            "2026.2.2.x",
+            "2024.2",
+            "2025.9.9",
+            "2026.9.1",
+            "2027.1",
+            "",
+        ] {
             let error = options(&admission_options(edt_version, "2.20")).unwrap_err();
             assert!(
                 error

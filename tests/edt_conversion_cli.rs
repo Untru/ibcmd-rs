@@ -425,12 +425,28 @@ fn edt_unknown_profile_fails_closed_and_lists_registry_profiles() {
     assert!(!imports.status.success());
     let diagnostic = String::from_utf8_lossy(&imports.stderr);
     assert!(
+        diagnostic.contains("edt-2025.1-xml-2.20"),
+        "registry listing is missing 2025.1 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2025.2-xml-2.20"),
+        "registry listing is missing 2025.2 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2026.1-xml-2.20"),
+        "registry listing is missing 2026.1 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2026.2-xml-2.20"),
+        "registry listing is missing 2026.2 series profile: {diagnostic}"
+    );
+    assert!(
         diagnostic.contains("edt-2025.2.3-xml-2.20"),
         "registry listing is missing legacy profile: {diagnostic}"
     );
     assert!(
         diagnostic.contains("edt-2026.2.2-xml-2.20"),
-        "registry listing is missing current profile: {diagnostic}"
+        "registry listing is missing legacy 2026.2.2 profile: {diagnostic}"
     );
 }
 
@@ -440,7 +456,10 @@ fn edt_unknown_profile_fails_closed_and_lists_registry_profiles() {
 fn edt_version_ranges_and_latest_are_not_resolved() {
     let temp = Temp::new("version-fallbacks");
     let source = xml_220_fixture();
-    for (index, profile) in ["latest", "edt-2026.2-xml-2.20"].iter().enumerate() {
+    for (index, profile) in ["latest", "edt-2026.2.x-xml-2.20", "edt-2024.2-xml-2.20"]
+        .iter()
+        .enumerate()
+    {
         let output = temp.0.join(format!("output-{index}"));
         let rejected = run_profiles(&source, &output, "xml", "edt", ("xml-2.20", profile), &[]);
         assert!(
