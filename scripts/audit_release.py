@@ -48,7 +48,7 @@ EDT_SOURCE_IDS = (
 # must be explicitly reviewed before this narrow release exception can recur.
 WINDOWS_OBSERVER_NATIVE_SOURCE = "crates/ibcmd-mssql-live/src/mssql_managed_worker/native.rs"
 WINDOWS_OBSERVER_PINNED_SOURCES = {
-    WINDOWS_OBSERVER_NATIVE_SOURCE: "2c736ffe660b188ad01a02ccee6b28f15b47ea170f25f919307ce47c42434f5c",
+    WINDOWS_OBSERVER_NATIVE_SOURCE: "7fb629959463773c044610d6e9bb1c47b1c0e31839d307aec0e7bf625d970262",
     "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/observer.rs": "23d4bfbd9b7cf0f09606d1b2f44486ee3c2df671905f073227a206836225f831",
     "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/quarantine.rs": "c6add454d2cc3a89950b90eb40c9f27ee1cad6443a82fae01dc0667e3b2f8449",
     "crates/ibcmd-mssql-live/src/mssql_managed_worker/native/listeners.rs": "c0ee3c3367406372f105ddd4caf7471196dec88f8f3c5ee48877dd28d038b0df",
