@@ -26840,6 +26840,7 @@ mod reference_alias_tests {
             &refs,
             Some(&declarations),
             None,
+            false,
         )
         .unwrap();
         let mut paths = facts.use_always("Список", Some(&settings));
@@ -27029,9 +27030,15 @@ mod reference_alias_tests {
         let bag = r#"{0,7,"ManualQuery",{"B",1},"QueryText",{"S","SELECT 1 AS Marker FROM Catalog.CorpusList AS T"},"FieldsMapItemId0",{"N",1},"FieldsMapItemName0",{"S","ПометкаУдаления"},"FieldsMapItemId1",{"N",2},"FieldsMapItemName1",{"S","ПометкаУдаления"},"ReqMapFieldId0",{"N",2}}"#;
         let mut settings = parse_form_dynamic_list_settings(bag, &refs).unwrap();
         settings.main_table = Some("Catalog.CorpusList".into());
-        let facts =
-            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, Some(&declarations), None)
-                .unwrap();
+        let facts = FormDynamicListFieldFacts::read(
+            bag,
+            Some(&settings),
+            &refs,
+            Some(&declarations),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(facts.shadowed_item_ids.contains("2"));
         assert_eq!(
             facts.use_always("List", Some(&settings)),
@@ -27042,9 +27049,15 @@ mod reference_alias_tests {
         let bag = r#"{0,5,"ManualQuery",{"B",1},"QueryText",{"S","SELECT T.ПометкаУдаления AS DeletionMark FROM Catalog.CorpusList AS T"},"FieldsMapItemId0",{"N",14},"FieldsMapItemName0",{"S","deletionmark"},"ReqMapFieldId0",{"N",14}}"#;
         let mut settings = parse_form_dynamic_list_settings(bag, &refs).unwrap();
         settings.main_table = Some("Catalog.CorpusList".into());
-        let facts =
-            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, Some(&declarations), None)
-                .unwrap();
+        let facts = FormDynamicListFieldFacts::read(
+            bag,
+            Some(&settings),
+            &refs,
+            Some(&declarations),
+            None,
+            false,
+        )
+        .unwrap();
         let owners = BTreeMap::from([(
             "26".into(),
             FormAttributeMetadataOwner {
@@ -27215,10 +27228,34 @@ mod reference_alias_tests {
             &object_refs,
             Some(&declarations),
             None,
+            false,
         )
         .unwrap();
         assert!(facts.universe.is_some());
         facts.use_always("List", Some(&settings))
+    }
+
+    #[test]
+    fn extension_auto_dynamic_list_does_not_mark_unadopted_base_fields_with_tilde() {
+        let refs = BTreeMap::from([(
+            "c548c6d4-ec97-4e61-85b1-a58a372cf508".into(),
+            "InformationRegister.SampleAdoptedRegister".into(),
+        )]);
+        let bag = r#"{0,5,"ManualQuery",{"B",0},"FieldsMapItemId0",{"N",2},"FieldsMapItemName0",{"S","Product"},"FieldsMapItemId1",{"N",3},"FieldsMapItemName1",{"S","SalesChannel"}}"#;
+        let mut settings = parse_form_dynamic_list_settings(bag, &refs).unwrap();
+        settings.main_table = Some("InformationRegister.SampleAdoptedRegister".into());
+
+        // Ordinary main-config export with no declared dimensions marks them unresolvable.
+        let main_facts =
+            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, None, None, false)
+                .unwrap();
+        assert!(main_facts.unresolvable_item_ids().contains("2"));
+        assert!(main_facts.unresolvable_item_ids().contains("3"));
+
+        // Extension export cannot assume all base dimensions are adopted into the extension.
+        let ext_facts =
+            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, None, None, true).unwrap();
+        assert!(ext_facts.unresolvable_item_ids().is_empty());
     }
 
     #[test]
