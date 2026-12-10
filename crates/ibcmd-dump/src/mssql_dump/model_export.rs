@@ -614,6 +614,9 @@ impl ModelExport {
         }
         if let Some(ext) = extension_context {
             index.set_raw_unresolved_refs(true);
+            for uuid in ext.inherited_tabular_line_lengths() {
+                index.insert_inherited_tabular_line_length(uuid);
+            }
             if let Some(base) = ext.base_indexes() {
                 for key in base.object_refs.keys() {
                     if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {

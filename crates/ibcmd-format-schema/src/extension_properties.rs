@@ -439,6 +439,18 @@ pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
         .map(|entry| entry.meaning)
 }
 
+/// A borrowed tabular section inherits precision when its header has no
+/// control for that property. An unknown control prevents that conclusion.
+pub fn tabular_section_inherits_line_number_length<'a>(
+    controlled_properties: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let element = "TabularSection";
+    let length = guid_for(element, "LineNumberLength");
+    controlled_properties
+        .into_iter()
+        .all(|guid| Some(guid) != length && meaning(element, guid).is_some())
+}
+
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     if name == "ExtendedConfigurationObject" {
