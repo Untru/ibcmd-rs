@@ -29,6 +29,7 @@ use crate::metadata_model::export::names::{
     OwnedGroup, owned_groups, remove_owned, root_class_kinds,
 };
 use crate::sql::{SqlClient, SqlParam, SqlValue};
+use ibcmd_schema::metadata_kind::{COMMON_MODULE_KIND, FORM_KIND, TEMPLATE_KIND};
 
 use super::gate::GateBlocker;
 use super::model::{RowMeta, RowName, classify_name, quote_ident};
@@ -215,7 +216,7 @@ struct OwnerDelta {
 fn common_module_class() -> &'static str {
     root_class_kinds()
         .iter()
-        .find_map(|&(class, kind)| (kind == "CommonModule").then_some(class))
+        .find_map(|&(class, kind)| (kind == COMMON_MODULE_KIND).then_some(class))
         .expect("CommonModule is a top-level metadata class")
 }
 
@@ -223,11 +224,22 @@ fn common_module_class() -> &'static str {
 /// (`{2, {<cfg>}, ..., {section0_class, {1, props, count, ..., {0fe48980-..., N, ...}}}, ...}`).
 fn root_common_module_group(row: &Brace) -> Option<OwnedGroup> {
     let items = row.as_list()?;
-    if items.first().and_then(Brace::as_atom) != Some("2") {
+    if items
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|value| value.parse::<u8>().ok())
+        != Some(2)
+    {
         return None;
     }
     let body = items.get(3)?.as_list()?.get(1)?.as_list()?;
-    if body.first().and_then(Brace::as_atom) != Some("1") || body.len() <= 3 {
+    if body
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|value| value.parse::<u8>().ok())
+        != Some(1)
+        || body.len() <= 3
+    {
         return None;
     }
     let class = common_module_class();
@@ -252,7 +264,7 @@ fn root_common_module_group(row: &Brace) -> Option<OwnedGroup> {
         }
         found = Some(OwnedGroup {
             class: class.to_owned(),
-            kind: "CommonModule",
+            kind: COMMON_MODULE_KIND,
             members: members[2..]
                 .iter()
                 .filter_map(Brace::as_atom)
@@ -269,7 +281,12 @@ fn remove_root_common_modules(row: &mut Brace, remove: &HashSet<String>) -> usiz
     let Some(items) = row.as_list_mut() else {
         return 0;
     };
-    if items.first().and_then(Brace::as_atom) != Some("2") {
+    if items
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|value| value.parse::<u8>().ok())
+        != Some(2)
+    {
         return 0;
     }
     let Some(body) = items
@@ -280,7 +297,13 @@ fn remove_root_common_modules(row: &mut Brace, remove: &HashSet<String>) -> usiz
     else {
         return 0;
     };
-    if body.first().and_then(Brace::as_atom) != Some("1") || body.len() <= 3 {
+    if body
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|value| value.parse::<u8>().ok())
+        != Some(1)
+        || body.len() <= 3
+    {
         return 0;
     }
     let class = common_module_class();
@@ -487,7 +510,7 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
                     ok = false;
                     continue;
                 }
-                if !matches!(group.kind, "Form" | "Template" | "CommonModule") {
+                if ![FORM_KIND, TEMPLATE_KIND, COMMON_MODULE_KIND].contains(&group.kind) {
                     blocker(
                         &mut blockers,
                         member,
@@ -582,10 +605,12 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
             .map(|(row, _, suffix)| (*row, suffix.as_str()))
             .collect();
         bodies.sort_by_key(|(_, suffix)| suffix.to_owned());
-        let (allowed, require_zero): (&[&str], bool) = match kind {
-            "Form" => (&["0", "1"], true),
-            "CommonModule" => (&["0"], false),
-            _ => (&["0"], true),
+        let (allowed, require_zero): (&[&str], bool) = if kind == FORM_KIND {
+            (&["0", "1"], true)
+        } else if kind == COMMON_MODULE_KIND {
+            (&["0"], false)
+        } else {
+            (&["0"], true)
         };
         let suffixes: Vec<&str> = bodies.iter().map(|(_, suffix)| *suffix).collect();
         if (require_zero && !suffixes.contains(&"0"))
