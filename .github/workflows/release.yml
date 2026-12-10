@@ -260,5 +260,9 @@ jobs:
             if [ -f "$notes" ]; then
               notes_args=(--notes-file "$notes")
             fi
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${notes_args[@]}" --title "ibcmd-rs $GITHUB_REF_NAME"
+            prerelease_args=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              prerelease_args=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${notes_args[@]}" "${prerelease_args[@]}" --title "ibcmd-rs $GITHUB_REF_NAME"
           fi

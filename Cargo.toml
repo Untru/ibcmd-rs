@@ -1,6 +1,6 @@
 [package]
 name = "ibcmd-rs"
-version = "0.9.0"
+version = "0.0.1-alpha"
 edition = "2024"
 license = "MIT"
 # tests/integration.rs builds the integration suites as one binary; the
