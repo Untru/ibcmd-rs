@@ -294,11 +294,52 @@ pub fn scrub_secrets(text: &str) -> String {
             rest = after_val;
             continue;
         }
+        if let Some(after_home) = scrub_user_home_prefix(rest) {
+            out.push_str("<USER_HOME>");
+            rest = after_home;
+            continue;
+        }
         let ch = rest.chars().next().expect("non-empty str");
         out.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
     out
+}
+
+fn scrub_user_home_prefix(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    // Windows absolute home path: `C:\Users\<name>`, `C:\\Users\\<name>`, `C:/Users/<name>`
+    let after_marker = if bytes.len() >= 10 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let tail = &text[2..];
+        strip_ascii_prefix_ignore_case(tail, "\\\\Users\\\\")
+            .or_else(|| strip_ascii_prefix_ignore_case(tail, "\\Users\\"))
+            .or_else(|| strip_ascii_prefix_ignore_case(tail, "/Users/"))
+    } else if text.starts_with("/Users/") {
+        Some(&text[7..])
+    } else if text.starts_with("/home/") {
+        Some(&text[6..])
+    } else {
+        None
+    }?;
+    let user_len = after_marker
+        .char_indices()
+        .take_while(|(_, ch)| {
+            !matches!(ch, '\\' | '/' | '"' | '\'' | ';' | ',' | ')' | ']') && !ch.is_whitespace()
+        })
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .last()?;
+    Some(&after_marker[user_len..])
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 fn scrub_prefix_token<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1344,5 +1385,19 @@ mod tests {
         assert!(!report.error_details.contains("секрет"));
         let url = build_prefilled_issue_url(&report);
         assert!(url.starts_with(GITHUB_NEW_ISSUE_URL));
+    }
+
+    #[test]
+    fn scrub_secrets_redacts_os_user_home_paths_including_json_escaped_windows_paths() {
+        let input = r#"{"input":"C:\\Users\\alice\\work\\cfg","alt":"D:\Users\bob\proj","mac":"/Users/carol/repo","lin":"/home/dave/src"}"#;
+        let scrubbed = scrub_secrets(input);
+        assert!(!scrubbed.contains("alice"), "{scrubbed}");
+        assert!(!scrubbed.contains("bob"), "{scrubbed}");
+        assert!(!scrubbed.contains("carol"), "{scrubbed}");
+        assert!(!scrubbed.contains("dave"), "{scrubbed}");
+        assert!(scrubbed.contains(r#"<USER_HOME>\\work\\cfg"#), "{scrubbed}");
+        assert!(scrubbed.contains(r#"<USER_HOME>\proj"#), "{scrubbed}");
+        assert!(scrubbed.contains("<USER_HOME>/repo"), "{scrubbed}");
+        assert!(scrubbed.contains("<USER_HOME>/src"), "{scrubbed}");
     }
 }
