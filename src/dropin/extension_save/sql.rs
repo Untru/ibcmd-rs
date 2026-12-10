@@ -1,7 +1,7 @@
 //! Same-snapshot ordinary relation readers for active CFE capture.
 use super::{
     ActiveArchive, CasPart, Version, all_digests, read_archive, require_no_dynamic,
-    require_settled_schema, selected_digest,
+    require_settled_extension_schema, require_settled_schema, selected_digest,
 };
 use crate::{
     dropin::{
@@ -126,20 +126,28 @@ pub(in crate::dropin) fn mssql_settled(
     client: &mut dyn SqlSession,
     counts: &BTreeMap<&'static str, u64>,
 ) -> Result<()> {
-    mssql_settled_state(client, counts, false)
+    mssql_settled_state(client, counts, false, false)
 }
 
 pub(in crate::dropin) fn mssql_settled_for_activation(
     client: &mut dyn SqlSession,
     counts: &BTreeMap<&'static str, u64>,
 ) -> Result<()> {
-    mssql_settled_state(client, counts, true)
+    mssql_settled_state(client, counts, true, false)
+}
+
+fn mssql_settled_for_read(
+    client: &mut dyn SqlSession,
+    counts: &BTreeMap<&'static str, u64>,
+) -> Result<()> {
+    mssql_settled_state(client, counts, false, true)
 }
 
 fn mssql_settled_state(
     client: &mut dyn SqlSession,
     counts: &BTreeMap<&'static str, u64>,
     allow_prepared_extension: bool,
+    allow_settled_extension_data: bool,
 ) -> Result<()> {
     for table in [
         "ConfigSave",
@@ -149,6 +157,11 @@ fn mssql_settled_state(
         "_ExtensionsRestructNGS",
     ] {
         if allow_prepared_extension && table == "ConfigCASSave" {
+            continue;
+        }
+        if allow_settled_extension_data
+            && matches!(table, "_ExtensionsRestruct" | "_ExtensionsRestructNGS")
+        {
             continue;
         }
         ensure!(
@@ -178,8 +191,11 @@ fn mssql_settled_state(
             "metadata census differs from held count"
         );
     }
+    let schema_count = counts.get("SchemaStorage").copied();
     ensure!(
-        counts.get("DBSchema") == Some(&1) && counts.get("SchemaStorage") == Some(&1),
+        counts.get("DBSchema") == Some(&1)
+            && (schema_count == Some(1)
+                || (allow_settled_extension_data && schema_count == Some(2))),
         "unclassified schema storage count"
     );
     let published = client.query_rows(
@@ -189,22 +205,44 @@ fn mssql_settled_state(
     let [published] = published.as_slice() else {
         bail!("missing published schema");
     };
-    let state=client.query_rows("SELECT CONVERT(bigint,SchemaID),CONVERT(bigint,Status),CONVERT(varbinary(max),CurrentSchema),CONVERT(varbinary(max),NewGenCreated),CONVERT(varbinary(max),NewGenDropped) FROM dbo.SchemaStorage OPTION (EXPAND VIEWS)",&[])?;
-    let [state] = state.as_slice() else {
-        bail!("unclassified schema generation count");
-    };
+    let states = client.query_rows("SELECT CONVERT(bigint,SchemaID),CONVERT(bigint,Status),CONVERT(varbinary(max),CurrentSchema),CONVERT(varbinary(max),NewGenCreated),CONVERT(varbinary(max),NewGenDropped) FROM dbo.SchemaStorage OPTION (EXPAND VIEWS)", &[])?;
     ensure!(
-        published.values.len() == 1 && state.values.len() == 5,
-        "unclassified schema generation receipt"
+        published.values.len() == 1 && u64::try_from(states.len())? == schema_count.unwrap_or(0),
+        "unclassified schema generation count"
     );
-    require_settled_schema(
-        state.i64(0)?,
-        state.i64(1)?,
-        state.binary(2)?,
-        state.binary(3)?,
-        state.binary(4)?,
-        published.binary(0)?,
-    )
+    let mut main_checked = false;
+    let mut ext_checked = false;
+    for state in &states {
+        ensure!(
+            state.values.len() == 5,
+            "unclassified schema generation receipt"
+        );
+        let id = state.i64(0)?;
+        if id == 0 && !main_checked {
+            require_settled_schema(
+                id,
+                state.i64(1)?,
+                state.binary(2)?,
+                state.binary(3)?,
+                state.binary(4)?,
+                published.binary(0)?,
+            )?;
+            main_checked = true;
+        } else if allow_settled_extension_data && id == 1 && !ext_checked {
+            require_settled_extension_schema(
+                id,
+                state.i64(1)?,
+                state.binary(2)?,
+                state.binary(3)?,
+                state.binary(4)?,
+            )?;
+            ext_checked = true;
+        } else {
+            bail!("unclassified schema generation count");
+        }
+    }
+    ensure!(main_checked, "missing main schema generation");
+    Ok(())
 }
 
 fn pg_count(reader: &mut PostgresMetadataReader<'_>, query: &str) -> Result<u64> {
@@ -425,7 +463,7 @@ fn read_mssql(
         .context("active CFE save requires a held own MSSQL reader")?;
     let mut reader = ClientReadSession(client);
     mssql_layout(&mut reader)?;
-    mssql_settled(&mut reader, counts)?;
+    mssql_settled_for_read(&mut reader, counts)?;
     let root = selected_digest(
         &mssql_inventory(sql, counts["_ExtensionsInfo"], counts["_ExtensionsInfoNGS"])?,
         name,
@@ -460,7 +498,7 @@ fn read_mssql_bundle(
         .context("extension bundle requires a held own MSSQL reader")?;
     let mut reader = ClientReadSession(client);
     mssql_layout(&mut reader)?;
-    mssql_settled(&mut reader, counts)?;
+    mssql_settled_for_read(&mut reader, counts)?;
     let roots = all_digests(&mssql_inventory(
         sql,
         counts["_ExtensionsInfo"],

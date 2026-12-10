@@ -5038,6 +5038,7 @@ fn parse_form_attribute_with_dcs_type_index(
             object_refs,
             declarations,
             object_ref_index,
+            extension_export,
         )
     });
     if settings_bag.is_some() {
@@ -6529,9 +6530,16 @@ pub(super) fn parse_form_attribute_use_always(
     object_refs: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
 ) -> Vec<String> {
-    FormDynamicListFieldFacts::read(settings_field, settings, object_refs, declarations, None)
-        .map(|facts| facts.use_always(attribute_name, settings))
-        .unwrap_or_default()
+    FormDynamicListFieldFacts::read(
+        settings_field,
+        settings,
+        object_refs,
+        declarations,
+        None,
+        false,
+    )
+    .map(|facts| facts.use_always(attribute_name, settings))
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -6570,6 +6578,7 @@ impl<'s> FormDynamicListFieldFacts<'s> {
         object_refs: &BTreeMap<String, String>,
         declarations: Option<&MetadataFieldDeclarationIndex>,
         object_ref_index: Option<&FormObjectRefIndex<'_>>,
+        extension_export: bool,
     ) -> Option<Self> {
         let settings_fields = split_1c_braced_fields(settings_field.trim(), 0)?;
         let field_names = parse_form_dynamic_list_field_name_by_item_id(&settings_fields);
@@ -6592,6 +6601,7 @@ impl<'s> FormDynamicListFieldFacts<'s> {
             object_refs,
             declarations,
             object_ref_index,
+            extension_export,
         );
         let (universe, deletion_mark_names) = match built {
             Some(built) => (Some(built.names), built.handled),
@@ -7707,6 +7717,7 @@ fn form_dynamic_list_use_always_universe(
     object_refs: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
+    extension_export: bool,
 ) -> Option<FormDynamicListUniverse> {
     let settings = settings?;
     let mut handled = None;
@@ -7778,6 +7789,12 @@ fn form_dynamic_list_use_always_universe(
             }
         }
     } else {
+        if extension_export {
+            // An extension's own object-reference index omits unadopted fields
+            // of adopted main tables (and base common attributes), so it cannot
+            // prove an auto-list field unresolvable without false `~` markers.
+            return None;
+        }
         let main_table = settings.main_table.as_deref()?;
         let (kind, rest) = main_table.split_once('.')?;
         if rest.contains('.') {
