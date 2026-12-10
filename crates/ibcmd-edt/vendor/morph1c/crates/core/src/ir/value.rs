@@ -262,6 +262,15 @@ pub struct ValueSpec {
     pub scalar: Option<Box<PropertyValue>>,
 }
 
+/// Canonical nullable scalar with no value: EDT `core:UndefinedValue` /
+/// Designer `xsi:nil="true"` (see [`ValueScalarKind::Undefined`]).
+pub fn undefined_value() -> PropertyValue {
+    PropertyValue::Value(ValueSpec {
+        kind: ValueScalarKind::Undefined,
+        scalar: None,
+    })
+}
+
 /// xsi-вид скаляра [`ValueSpec`] — формат-нейтральный канон (один у edt и designer).
 ///
 /// Каждый вид ⇒ ОДНА пара edt/designer xsi-кодировок (см. `value_codec`). Домен — ровно

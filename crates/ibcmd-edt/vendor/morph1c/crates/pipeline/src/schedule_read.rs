@@ -228,7 +228,15 @@ pub fn attach_schedule(
     let (schedule, back) = match format {
         Format::Edt => {
             let s = parse_edt(&doc.root, &ctx).map_err(read_err)?;
-            let back = serialize_edt(&s);
+            // current-EDT 2026.2 пишет EDT-сайдкар с LF (ZUP-witness
+            // ВК_ЗакрытиеКвотДляИнвалидовНесовершеннолетних; прежние 45+258 SSL/ERP-витнессов —
+            // CRLF). §1.0-roundtrip сверяется в ИСХОДНОЙ EOL-конвенции файла.
+            let eol = if bytes.windows(2).any(|w| w == b"\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let back = serialize_edt_with_eol(&s, eol);
             (s, back)
         }
         Format::Designer => {
@@ -319,7 +327,14 @@ fn parse_edt(root: &Element, ctx: &str) -> Result<Schedule, String> {
             root.local
         ));
     }
-    parse_edt_node(root, ctx, false)
+    let mut s = parse_edt_node(root, ctx, false)?;
+    // current-EDT 2026.2 пишет корень РАЗРЕЖЕННО: пять «всегда-атрибутов» опускаются при
+    // дефолте (ZUP-witness ВК_ЗакрытиеКвотДляИнвалидовНесовершеннолетних). Фиксируем
+    // source-флейвор, чтобы EDT-райтер воспроизвёл исходные байты; канон не меняется.
+    s.source_edt_sparse = EDT_ROOT_ALWAYS
+        .iter()
+        .any(|edt| root.attr(edt).is_none());
+    Ok(s)
 }
 
 /// Один EDT-узел расписания (корень либо вложенный `<dailySchedules>`). `nested` включает
@@ -465,15 +480,24 @@ pub(crate) fn serialize(format: Format, s: &Schedule) -> Vec<u8> {
 /// Пять «всегда-атрибутов» пишутся всегда; ЧИСЛОВЫЕ — только при значении ≠ 0
 /// ([`edt_root_omission_default`]; witnessed SSL 45/45 + ERP 258/258).
 fn serialize_edt(s: &Schedule) -> Vec<u8> {
+    serialize_edt_with_eol(s, "\r\n")
+}
+
+/// [`serialize_edt`] с явным EOL источника (current-EDT 2026.2 пишет `\n`; witness-классика — `\r\n`).
+fn serialize_edt_with_eol(s: &Schedule, eol: &str) -> Vec<u8> {
     let mut out = String::new();
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n");
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    out.push_str(eol);
     out.push_str("<schedule:Schedule xmlns:schedule=\"http://g5.1c.ru/v8/dt/schedule\"");
     let def = edt_root_omission_default();
     for edt in EDT_ROOT_ORDER {
         let canon = canon_of_edt(edt).expect("EDT_ROOT_ORDER names are canonical");
         let v = field_value(s, canon);
-        // Пять «всегда-атрибутов» пишутся даже с дефолтом; прочие — только при ≠ омиссии.
-        if !EDT_ROOT_ALWAYS.contains(edt) && v == field_value(&def, canon) {
+        // Пять «всегда-атрибутов» DENSE-флейвора пишутся даже с дефолтом; в SPARSE-флейворе
+        // current-EDT 2026.2 (source_edt_sparse) они опускаются как прочие при == омиссии.
+        // Прочие поля — всегда только при ≠ омиссии.
+        let always = EDT_ROOT_ALWAYS.contains(edt) && !s.source_edt_sparse;
+        if !always && v == field_value(&def, canon) {
             continue;
         }
         out.push_str(&format!(" {edt}=\"{v}\""));
@@ -481,19 +505,19 @@ fn serialize_edt(s: &Schedule) -> Vec<u8> {
     // БЕЗДЕТНЫЙ корень — САМОЗАКРЫТЫЙ тег (witnessed ERP: 11 файлов `…/>` без
     // `</schedule:Schedule>`; в SSL бездетных корней нет).
     if s.week_days.is_empty() && s.months.is_empty() && s.daily_schedules.is_empty() {
-        out.push_str("/>\r\n");
+        out.push_str("/>"); out.push_str(eol);
         return out.into_bytes();
     }
-    out.push_str(">\r\n");
+    out.push_str(">"); out.push_str(eol);
     for d in &s.week_days {
         out.push_str(&format!(
-            "  <weekDays>{}</weekDays>\r\n",
+            "  <weekDays>{}</weekDays>{eol}",
             EDT_WEEK_DAYS[(*d - 1) as usize]
         ));
     }
     for m in &s.months {
         out.push_str(&format!(
-            "  <months>{}</months>\r\n",
+            "  <months>{}</months>{eol}",
             EDT_MONTHS[(*m - 1) as usize]
         ));
     }
@@ -512,9 +536,9 @@ fn serialize_edt(s: &Schedule) -> Vec<u8> {
                 out.push_str(&format!(" {edt}=\"{v}\""));
             }
         }
-        out.push_str("/>\r\n");
+        out.push_str("/>"); out.push_str(eol);
     }
-    out.push_str("</schedule:Schedule>\r\n");
+    out.push_str("</schedule:Schedule>"); out.push_str(eol);
     out.into_bytes()
 }
 

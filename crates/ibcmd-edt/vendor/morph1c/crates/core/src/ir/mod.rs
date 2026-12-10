@@ -31,8 +31,9 @@ use serde::{Deserialize, Serialize};
 
 pub use form::{
     AdditionalColumns, AutoCommandBar, ContextMenuBody, ControlKind, DOCUMENT_AUTO_TIME_DEFAULT,
-    DOCUMENT_USE_POSTING_MODE_DEFAULT, DcsAvailableValue, DcsCalculatedField, DcsCorValue,
-    DcsField, DcsItem, DcsListSettings, DcsOrderExpression, DcsParamValue, DcsParameter,
+    DOCUMENT_USE_POSTING_MODE_DEFAULT, DcsAvailableValue, DcsCalculatedField,
+    DcsChoiceParameter, DcsCorValue, DcsField, DcsInputParameter, DcsItem, DcsListSettings,
+    DcsOrderExpression, DcsParamValue, DcsParameter,
     DcsPresentation, DcsRightValue, DcsSelectionField, DcsSettingsGroup, DcsSettingsParameterValue,
     DcsUseRestriction, DecoratorBody, DecoratorRef, DocumentFormInfo, DynamicListAttrExt,
     DynamicListExt, FOLDERS_AND_ITEMS_DEFAULT, FontRef, FormBody, FormCiItem, FormCommand,
@@ -415,6 +416,15 @@ pub struct Schedule {
     pub months: Vec<i64>,
     /// Вложенные детальные суточные расписания (рекурсия).
     pub daily_schedules: Vec<Schedule>,
+    /// SOURCE-ONLY: EDT-сайдкар записан current-EDT 2026.2 «РАЗРЕЖЕННО» — обязательные ранее
+    /// пять атрибутов корня (`beginDate`/`endDate`/`beginTime`/`endTime`/`completionTime`)
+    /// пишутся лишь при не-дефолте (ZUP-witness
+    /// `ВК_ЗакрытиеКвотДляИнвалидовНесовершеннолетних`: `<schedule:Schedule
+    /// daysRepeatPeriod="1" beginTime="01:00:00"/>`). `false` — прежний DENSE-флейвор (все
+    /// 45+258 витнессов SSL/ERP несут все пять). Только для byte-exact re-emit EDT-диалекта;
+    /// не входит в семантику/сериализацию (канон — [`Schedule::platform_default`]).
+    #[serde(skip)]
+    pub source_edt_sparse: bool,
 }
 
 /// Дата расписания в КАНОНЕ `YYYY-MM-DD` (общий текст обоих диалектов; cf кодирует её как
@@ -443,6 +453,7 @@ impl Schedule {
             week_days: Vec::new(),
             months: Vec::new(),
             daily_schedules: Vec::new(),
+            source_edt_sparse: false,
         }
     }
 }
@@ -680,10 +691,12 @@ pub struct HomePageItem {
 /// выводимы из канона (§1.6). cf-тело `<host>.b` — `formats_cf::cai_body`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientApplicationInterface {
-    /// Верхняя группа панелей (`<top>`; cf-секция 1).
-    pub top: Option<CaiRegion>,
-    /// Левая группа панелей (`<left>`; cf-секция 3).
-    pub left: Option<CaiRegion>,
+    /// Верхние области панелей в авторском порядке (`<top>`; cf-секция 1).
+    /// Область может повторяться: текущие EDT/Designer писатели выгружают
+    /// несколько `<top>` (witnessed ZUP: две области, DMIL 3.0.2.7).
+    pub top: Vec<CaiRegion>,
+    /// Левая области панелей в авторском порядке (`<left>`; cf-секция 3).
+    pub left: Vec<CaiRegion>,
     /// Declared standard panel types, in platform order. Some native layouts omit ToolsPanel.
     #[serde(
         default = "standard_client_panel_names",
@@ -698,8 +711,8 @@ pub struct ClientApplicationInterface {
 impl Default for ClientApplicationInterface {
     fn default() -> Self {
         Self {
-            top: None,
-            left: None,
+            top: Vec::new(),
+            left: Vec::new(),
             available_panels: standard_client_panel_names(),
             edt_lf: false,
         }
@@ -1104,6 +1117,14 @@ pub struct Template {
     /// байт-идентичными).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<(String, Vec<u8>)>,
+    /// Source-only lexical framing of the template's verbatim sidecar
+    /// (`TextDocument` body / `HTMLDocument` page manifest): `true` when the EDT
+    /// source spelled every newline as a bare LF. Body values stay authoritative;
+    /// the facet only lets a same-dialect write reproduce the source framing
+    /// byte-for-byte instead of applying the dialect's CRLF export convention.
+    /// Excluded from serialization like other source-only wire facets.
+    #[serde(skip)]
+    pub source_edt_lf: bool,
 }
 
 /// Корень семантического IR — конфигурация как поток объектов (§1.1

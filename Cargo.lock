@@ -753,6 +753,7 @@ dependencies = [
  "ibcmd-1c-vocab",
  "ibcmd-cf",
  "ibcmd-core",
+ "ibcmd-format-schema",
  "ibcmd-module-blob",
  "ibcmd-schema",
  "ibcmd-xml",
@@ -890,6 +891,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1207,6 +1209,7 @@ dependencies = [
  "ibcmd-form-native",
  "ibcmd-form-schema",
  "ibcmd-form-writer",
+ "ibcmd-format-schema",
  "ibcmd-metadata-blob",
  "ibcmd-metadata-model",
  "ibcmd-metadata-source",

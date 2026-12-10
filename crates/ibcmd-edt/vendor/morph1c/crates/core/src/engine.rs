@@ -218,7 +218,7 @@ pub trait Projection {
 /// 2. движок проверяет `value_kind` (§1.6) — несовпадение = ошибка;
 /// 3. движок применяет `FieldSpec.normalize` — внутри-видовую канонизацию (§1.6),
 ///    чтобы X-равенство было СТРУКТУРНЫМ (напр. сорт языков `Localized` по lang);
-/// 4. отсутствие → `default` (если есть) либо `MissingRequired`;
+/// 4. отсутствие → `default`/`read_default` (если есть) либо `MissingRequired`;
 /// 5. (нормализованное) значение, равное дефолту, в bag НЕ кладётся (§1.1 «дефолты
 ///    не хранятся»): IR каноничен и РАЗРЕЖЕН независимо от того, эмитил ли формат
 ///    дефолт явно — так sparse-EDT и dense-Designer схлопываются в ОДИН IR (§1.6).
@@ -248,7 +248,11 @@ pub fn read<P: Projection>(
             // задаёт (форм-дивергенция, §1.6), иначе канонический `fs.default`. Полученное
             // значение дальше нормализуется и СЖИМАЕТСЯ против КАНОНИЧЕСКОГО `fs.default`
             // (ниже), поэтому оба формата дают РАВНЫЙ разрежённый bag.
-            Decoded::Absent => match proj.field_default(fs.id).or_else(|| fs.default.clone()) {
+            Decoded::Absent => match proj
+                .field_default(fs.id)
+                .or_else(|| fs.default.clone())
+                .or_else(|| fs.read_default.clone())
+            {
                 Some(v) => v,
                 None => {
                     return Err(EngineError::MissingRequired {

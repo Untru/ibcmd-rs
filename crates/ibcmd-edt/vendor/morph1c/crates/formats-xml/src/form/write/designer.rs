@@ -213,14 +213,19 @@ pub(crate) fn designer_root(body: &FormBody) -> Result<OutElement, FormError> {
     // сверено по корпусу: форма без реквизитов несёт `<Attributes/>`). ФОРМ-уровневое
     // условное оформление (`<ConditionalAppearance>` c dcsset:item) — ПОСЛЕ всех Attribute
     // ВНУТРИ `<Attributes>` (witness РаботаСФайлами.ВерсияПрисоединенногоФайла).
-    if body.data_attributes.is_empty() && body.conditional_appearance.is_empty() {
+    if body.data_attributes.is_empty()
+        && body.conditional_appearance.is_empty()
+        && !body.source_conditional_appearance_present
+    {
         root.push(OutElement::self_closing("", "Attributes"));
     } else {
         let mut attrs = OutElement::branch("", "Attributes");
         for a in &body.data_attributes {
             attrs.push(designer_data_attribute(a)?);
         }
-        if !body.conditional_appearance.is_empty() {
+        if !body.conditional_appearance.is_empty()
+            || body.source_conditional_appearance_present
+        {
             let mut ca = OutElement::branch("", "ConditionalAppearance");
             for it in &body.conditional_appearance {
                 ca.push(designer_dcs_item(it));

@@ -20,7 +20,7 @@
 //! `xs:`/`xsi:nil`/текст) держит общий `formats_xml::value_codec` — оба формата дают
 //! РАВНЫЙ канонический [`crate::ir::value::ValueSpec`] (X by construction).
 
-use crate::ir::value::{PropertyValue, Token, ValueKind};
+use crate::ir::value::{PropertyValue, Token, ValueKind, undefined_value};
 use crate::ir::FieldId;
 use crate::spec::common::{EntitySpec, FieldSpec, Normalize};
 
@@ -140,8 +140,10 @@ fn build_fields() -> Vec<FieldSpec> {
         bool_false(F_MULTI_LINE, "multiLine"),
         bool_false(F_EXTENDED_EDIT, "extendedEdit"),
         // minValue/maxValue — Value-вид, host present всегда → required (без дефолта).
-        FieldSpec::required(F_MIN_VALUE, "minValue", ValueKind::Value),
-        FieldSpec::required(F_MAX_VALUE, "maxValue", ValueKind::Value),
+        FieldSpec::required(F_MIN_VALUE, "minValue", ValueKind::Value)
+            .tolerating_absent(undefined_value()),
+        FieldSpec::required(F_MAX_VALUE, "maxValue", ValueKind::Value)
+            .tolerating_absent(undefined_value()),
         enum_field(F_FILL_CHECKING, "fillChecking", "DontCheck"),
         enum_field(F_CHOICE_FOLDERS_AND_ITEMS, "choiceFoldersAndItems", "Items"),
         // choiceParameterLinks/choiceParameters: БЫЛИ Str-плейсхолдерами (SSL не задавал) —

@@ -3,12 +3,13 @@ use crate::{
     borrowed_common_modules::BorrowedCommonModules,
     borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
-    bounded, interfaces, provenance,
+    bounded, disk, interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
 use ibcmd_core::diagnostic::{ObjectPath, PathSegment};
 use ibcmd_core::model::{CanonicalConfiguration, CanonicalObject, CanonicalObjectParts};
+use ibcmd_format_schema::edt::EdtToolVersion;
 use ibcmd_xml::source_tree::{
     ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, publish_new_with_limits,
 };
@@ -31,7 +32,15 @@ pub(crate) fn large_limits() -> ReaderLimits {
 }
 
 pub(crate) fn options(o: &ConversionOptions) -> Result<FormatVersion, EdtError> {
-    if o.edt_version != "2025.2.3" && o.edt_version != "2025.2.3+30" {
+    // The admission list is typed and lives in `ibcmd-format-schema::edt`; a
+    // valid spelling outside `EdtToolVersion::WITNESSED` is still refused.
+    let edt_version = EdtToolVersion::parse(&o.edt_version).map_err(|error| {
+        EdtError::new(format!(
+            "unsupported explicit EDT version {} ({error})",
+            o.edt_version
+        ))
+    })?;
+    if !edt_version.is_witnessed() {
         return Err(EdtError::new(format!(
             "unsupported explicit EDT version {}",
             o.edt_version
@@ -263,7 +272,25 @@ pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
             | ".settings/com.e1c.v8codestyle.autosort.prefs"
             | ".settings/com.e1c.v8codestyle.bsl.prefs"
             | ".settings/com.e1c.v8codestyle.prefs"
+            | ".settings/org.eclipse.core.runtime.prefs"
+            // Finder OS metadata; EDT does not write it and it carries no
+            // 1C metadata. Only this exact name is ignored, never a prefix.
+            | ".DS_Store"
     ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
+}
+
+/// Project roots and workspace controls that the EDT lane accounts without
+/// contributing Designer metadata. Anything else outside `src/` fails closed.
+fn is_known_project_control(path: &str) -> bool {
+    matches!(
+        path,
+        "DT-INF/PROJECT.PMF"
+            | ".project"
+            | ".settings/org.eclipse.core.resources.prefs"
+            | crate::TRANSLATION_STORAGES_PATH
+    ) || is_workspace_auxiliary(path)
+        || path.starts_with(provenance::PREFIX)
+        || interfaces::is_edt_interface_path(path)
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -288,6 +315,16 @@ pub(crate) fn validate_control(
                 return Err(EdtError::new(
                     "unsupported Eclipse project encoding/settings",
                 ));
+            }
+        }
+        ".settings/org.eclipse.core.runtime.prefs" => {
+            let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
+            let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
+            if lines.len() != 2
+                || !lines.contains(&"eclipse.preferences.version=1")
+                || !lines.contains(&"line.separator=\\n")
+            {
+                return Err(EdtError::new("unsupported Eclipse workspace runtime prefs"));
             }
         }
         ".project" => return Ok(eclipse_project(bytes, true)?.nature),
@@ -634,11 +671,18 @@ fn inventory_accounting_with_profile(
     profile: FormatVersion,
     restored_forms: &BTreeSet<String>,
 ) -> Result<Vec<FileAccounting>, EdtError> {
-    let index = rebuilt
-        .entries()
-        .iter()
-        .map(|e| (e.path().as_str(), e))
-        .collect::<BTreeMap<_, _>>();
+    // A regenerated tree carries the writer's composed (NFC) name spelling while the
+    // source tree may carry a decomposed (NFD) spelling; match them as the same file.
+    let mut index = BTreeMap::<String, &SourceEntry>::new();
+    for entry in rebuilt.entries() {
+        let key = disk::normalized_path(entry.path().as_str()).into_owned();
+        if index.insert(key, entry).is_some() {
+            return Err(EdtError::new(format!(
+                "{}: regenerated tree has two paths that normalize to the same file",
+                entry.path()
+            )));
+        }
+    }
     let mut accounting = Vec::new();
     let mut failure_count = 0usize;
     let mut failures = Vec::new();
@@ -654,7 +698,9 @@ fn inventory_accounting_with_profile(
     for e in source.entries() {
         let path = e.path().as_str();
         if format == Format::Designer && path == "ConfigDumpInfo.xml" {
-            let regenerated = index.get(path).map(|e| e.bytes());
+            let regenerated = index
+                .get(disk::normalized_path(path).as_ref())
+                .map(|e| e.bytes());
             let typed = formats_xml::form::compare_native_data_path_annotations(
                 e.bytes(),
                 regenerated,
@@ -677,7 +723,7 @@ fn inventory_accounting_with_profile(
             }
             continue;
         }
-        if let Some(new) = index.get(path) {
+        if let Some(new) = index.get(disk::normalized_path(path).as_ref()) {
             // Descriptors are parsed with totality checks and regenerated from typed IR.
             // Lexical differences are represented by provenance. Every other artifact
             // must regenerate byte-exactly, so unclaimed body fragments fail closed.
@@ -978,16 +1024,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         .iter()
         .filter(|e| !e.path().as_str().starts_with("src/"))
     {
-        if !matches!(
-            e.path().as_str(),
-            "DT-INF/PROJECT.PMF"
-                | ".project"
-                | ".settings/org.eclipse.core.resources.prefs"
-                | crate::TRANSLATION_STORAGES_PATH
-        ) && !is_workspace_auxiliary(e.path().as_str())
-            && !e.path().as_str().starts_with(provenance::PREFIX)
-            && !interfaces::is_edt_interface_path(e.path().as_str())
-        {
+        if !is_known_project_control(e.path().as_str()) {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
                 e.path()
@@ -1383,7 +1420,7 @@ pub(crate) fn body_root(bytes: &[u8]) -> Result<(String, String), EdtError> {
 }
 
 fn same_body(a: &SourceEntry, b: &SourceEntry) -> Result<bool, EdtError> {
-    if a.path() != b.path() {
+    if !disk::paths_equivalent(a.path().as_str(), b.path().as_str()) {
         return Ok(false);
     }
     same_body_bytes(a.path().as_str(), a.bytes(), b.bytes())
@@ -1483,6 +1520,27 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             formats_xml::form::read_chart_sidecar(a).map_err(EdtError::source)?
                 == formats_xml::form::read_chart_sidecar(b).map_err(EdtError::source)?,
         );
+    }
+    if chart_sidecar_path && parts.last().copied() == Some("PlannerSettings.pnrs") {
+        // The strict planner codec accounts for every source node and attribute.
+        // Compare the complete typed settings; the sparse EDT sidecar and the dense
+        // Designer inline block are two serializations of the same model.
+        return Ok(
+            formats_xml::form::read_planner_sidecar(a).map_err(EdtError::source)?
+                == formats_xml::form::read_planner_sidecar(b).map_err(EdtError::source)?,
+        );
+    }
+
+    let list_settings_path =
+        parts.last().copied() == Some("ListSettings.dcss") && parts.contains(&"ExtInfo");
+    if list_settings_path {
+        // The total typed sidecar reader consumes every node; equality of the typed
+        // settings (transient source-spelling facets are serde-skipped) proves the two
+        // spellings carry the same values, including the current-EDT ordering variants.
+        let left = formats_xml::form::read_list_settings_dcss(a).map_err(EdtError::source)?;
+        let right = formats_xml::form::read_list_settings_dcss(b).map_err(EdtError::source)?;
+        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
+            == serde_json::to_value(&right).map_err(EdtError::source)?);
     }
     let additional_index_format = match parts.as_slice() {
         [_, _, "AdditionalIndexes.aindex"] => Some(Format::Edt),
@@ -1881,8 +1939,13 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             "xml".to_string(),
             "http://www.w3.org/XML/1998/namespace".to_string(),
         )]);
-        return Ok(normalized(da.root(), &namespaces, false, &[], false)?
-            == normalized(db.root(), &namespaces, false, &[], false)?);
+        let left = normalized(da.root(), &namespaces, false, &[], false)?;
+        let right = normalized(db.root(), &namespaces, false, &[], false)?;
+        if left == right {
+            return Ok(true);
+        }
+        // Fall through to the typed form equivalence below: a dialect-lexical presence
+        // difference may still carry the same typed form body.
     }
     if path.ends_with(".bsl") || path.ends_with(".html") {
         let normalize = |bytes: &[u8]| {
@@ -1892,12 +1955,143 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
         };
         return Ok(normalize(a).is_some() && normalize(a) == normalize(b));
     }
+
+    let form_dialect = if parts.last().copied() == Some("Form.form") {
+        Some(formats_xml::form::FormDialect::Edt)
+    } else if parts.len() >= 2
+        && parts.last().copied() == Some("Form.xml")
+        && parts[parts.len() - 2] == "Ext"
+        && (parts.first().copied() == Some("CommonForms") || parts.contains(&"Forms"))
+    {
+        Some(formats_xml::form::FormDialect::Designer)
+    } else {
+        None
+    };
+    if let Some(dialect) = form_dialect
+        && let (Ok(left), Ok(right)) = (
+            formats_xml::form::read_form(dialect, a),
+            formats_xml::form::read_form(dialect, b),
+        )
+    {
+        // Both bodies are read by the SAME total, node-claiming form reader. Equal typed
+        // bodies (serde-skipped source-spelling facets aside) mean the writer normalized
+        // only dialect-lexical presence spellings — no typed content was lost.
+        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
+            == serde_json::to_value(&right).map_err(EdtError::source)?);
+    }
     Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admission_options(edt_version: &str, xml_dialect: &str) -> ConversionOptions {
+        ConversionOptions {
+            edt_version: edt_version.to_owned(),
+            xml_dialect: xml_dialect.to_owned(),
+            runtime_version: None,
+        }
+    }
+
+    #[test]
+    fn admits_the_exact_2026_2_2_project_model() {
+        let version = options(&admission_options("2026.2.2", "2.20")).unwrap();
+        assert_eq!((version.major, version.minor), (2, 20));
+    }
+
+    #[test]
+    fn keeps_admitting_the_existing_2025_project_models() {
+        for edt_version in ["2025.2.3", "2025.2.3+30"] {
+            for (dialect, expected) in [("2.20", (2, 20)), ("2.21", (2, 21))] {
+                let version = options(&admission_options(edt_version, dialect)).unwrap();
+                assert_eq!(
+                    (version.major, version.minor),
+                    expected,
+                    "{edt_version}/{dialect}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_non_exact_edt_model_spellings() {
+        // `2025.9.9` and `2026.9.1` are canonical spellings outside the
+        // witnessed admission list; the rest are not versions of this axis.
+        for edt_version in ["latest", "2026.2", "2026.2.2.x", "2025.9.9", "2026.9.1", ""] {
+            let error = options(&admission_options(edt_version, "2.20")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported explicit EDT version"),
+                "{edt_version:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_unsupported_xml_dialect_for_an_admitted_model() {
+        let error = options(&admission_options("2026.2.2", "2.19")).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported XML dialect"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn accepts_the_witnessed_eclipse_workspace_runtime_prefs_control() {
+        // Witnessed in a genuine EDT 2026.2.x project: the Eclipse workspace
+        // line-separator setting contributes no Designer metadata.
+        let witness = b"eclipse.preferences.version=1\nline.separator=\\n\n";
+        let path = ".settings/org.eclipse.core.runtime.prefs";
+        assert!(validate_control(path, witness).unwrap().is_none());
+        assert!(is_workspace_auxiliary(path));
+    }
+
+    #[test]
+    fn refuses_unwitnessed_eclipse_workspace_runtime_prefs_controls() {
+        let path = ".settings/org.eclipse.core.runtime.prefs";
+        for bytes in [
+            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.key=1\n".as_slice(),
+            b"eclipse.preferences.version=1\nline.separator=crlf\n".as_slice(),
+            b"line.separator=\\n\n".as_slice(),
+            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.line\n".as_slice(),
+        ] {
+            assert!(
+                validate_control(path, bytes).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_finder_metadata_without_ignoring_settings_controls() {
+        // `.DS_Store` is Finder OS metadata, not a 1C source. Only the exact
+        // name is accepted; `.settings/*` stays content-gated fail-closed.
+        assert!(is_workspace_auxiliary(".DS_Store"));
+        assert!(is_known_project_control(".DS_Store"));
+        for path in [
+            "DT-INF/PROJECT.PMF",
+            ".project",
+            ".settings/org.eclipse.core.resources.prefs",
+        ] {
+            assert!(is_known_project_control(path), "{path}");
+        }
+        assert!(!is_workspace_auxiliary(".settings"));
+        assert!(!is_known_project_control(".settings/unknown.prefs"));
+        assert!(!is_known_project_control(".DS_Store.bak"));
+        assert!(!is_known_project_control("notes.bin"));
+        // Project controls are never Designer metadata, so they cannot enter
+        // the XML output tree as a descriptor or interface source.
+        let store = SourceEntry::from_bytes(
+            SourcePath::new(".DS_Store").unwrap(),
+            b"\0\0\0\x01Bud1".to_vec(),
+        )
+        .unwrap();
+        assert!(!metadata_file(&store).unwrap());
+        assert!(!interfaces::is_edt_interface_path(".DS_Store"));
+    }
 
     #[test]
     fn clean_edt_orders_single_owner_native_event_groups_by_identifier() {
@@ -2781,6 +2975,46 @@ mod tests {
                 sidecar.as_bytes(),
                 sidecar
                     .replace("</realDataItems>", "<unknown/></realDataItems>")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn planner_sidecar_uses_typed_semantic_comparison() {
+        let path = "src/Catalogs/Probe/Forms/Form/Attributes/Planner/ExtInfo/PlannerSettings.pnrs";
+        let source = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<planner:PlannerSettings xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:planner=\"http://g5.1c.ru/v8/dt/planner/model\">\r\n  <periodicVariantUnit>Day</periodicVariantUnit>\r\n</planner:PlannerSettings>\r\n";
+        assert!(
+            same_body_bytes(
+                path,
+                source.as_bytes(),
+                source.replace("\r\n", "\n").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            !same_body_bytes(
+                path,
+                source.as_bytes(),
+                source.replace("Day", "Month").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            !same_body_bytes(
+                "Other/PlannerSettings.pnrs",
+                source.as_bytes(),
+                source.replace("\r\n", "\n").as_bytes()
+            )
+            .unwrap()
+        );
+        assert!(
+            same_body_bytes(
+                path,
+                source.as_bytes(),
+                source
+                    .replace("</periodicVariantUnit>", "</periodicVariantUnit><unknown/>")
                     .as_bytes()
             )
             .is_err()

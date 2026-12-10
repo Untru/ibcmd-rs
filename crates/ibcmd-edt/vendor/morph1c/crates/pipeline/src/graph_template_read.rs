@@ -163,6 +163,7 @@ fn attach_one(
         name: target.name.clone(),
         properties: Vec::new(),
         body: Some(canon),
+        source_edt_lf: false,
     });
     Ok(())
 }

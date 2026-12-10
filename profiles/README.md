@@ -16,16 +16,33 @@ future names do not require a code change. Dotted versions contain two to eight
 canonical decimal `u32` components (`0` through `4294967295`) without leading
 zeroes.
 
-The repository embeds seven minimal experimental seed profiles: three XML
-dialects (`2.17`, `2.20`, and `2.21`) and four exact platform builds
-(`8.3.24.1819`, `8.3.27.1989`, `8.3.27.2214`, and `8.5.1.1150`). The XML
-profiles form a parent-first `2.17` → `2.20` → `2.21` baseline/delta chain.
-Platform profiles stay independent with one evidenced exception: `8.3.27.2214`
-extends `8.3.27.1989` because a full native export comparison re-confirmed the
-same storage constants on that build. No compatibility, storage, container, or
-DBMS value is inferred. XML fingerprints record observed XCF evidence and the
-2.21 profile declares only confirmed feature deltas; platform seeds
-deliberately contain no invented fingerprints or capabilities.
+The repository embeds sixteen minimal experimental seed profiles: five XML
+dialects (`2.17` through `2.21`), eight exact platform builds
+(`8.3.24.1819`, `8.3.25.1633`, `8.3.26.1656`, `8.3.27.1989`, `8.3.27.2214`,
+`8.3.27.2342`, `8.5.1.1150`, and `8.5.1.1529`), and three EDT project-model
+profiles (`edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21`, and
+`edt-2026.2.2-xml-2.20`). The XML profiles form a parent-first `2.17` → `2.20`
+→ `2.21` baseline/delta chain, with `2.18` and `2.19` as further deltas off
+`2.17`. Platform profiles stay independent with one evidenced exception:
+`8.3.27.2214` extends `8.3.27.1989` because a full native export comparison
+re-confirmed the same storage constants on that build. No compatibility,
+storage, container, or DBMS value is inferred. XML fingerprints record observed
+XCF evidence and the 2.21 profile declares only confirmed feature deltas;
+platform seeds deliberately contain no invented fingerprints or capabilities.
+
+The EDT project-model profiles keep the tool version, runtime version, and XML
+dialect as independent axes. `edt-2026.2.2-xml-2.20` (tool `2026.2.2`, runtime
+`8.3.27`, XML `2.20`) is `experimental`: its acceptance is limited to the
+clean-room/PoC evidence listed in the profile, it does not claim full 2026.2.2
+model coverage, and it reuses the pinned 2025.2.3+30 writer rules instead of
+rules re-extracted from 2026.2.2. The typed axis (`EdtToolVersion`,
+`EdtModelGeneration`, `EdtProjectFormat`, `EdtProfileAxes` and the single
+`WITNESSED` admission list) lives in `ibcmd-format-schema::edt` and validates
+these constants.
+
+A new EDT generation is a new profile with its own evidence, never a relabel of
+an existing one. See [ARCHITECTURE.md](../ARCHITECTURE.md) for the EDT version
+axis and the add-a-version checklist.
 
 Native MSSQL write policy is declared by these profiles, not by code.
 `8.3.27.2214` declares `mssql.main.write` and `mssql.extension.write` as

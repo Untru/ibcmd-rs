@@ -300,8 +300,24 @@ fn build_flowchart_ext_fields() -> Vec<FieldSpec> {
     ]
 }
 
+/// extInfo PlannerField (`form:PlannerFieldExtInfo`): геометрия ChartField + `enableStartDrag`
+/// (Bool, Symmetric; EDT-witness Календарь: …verticalStretch→enableStartDrag) + гиперссылки
+/// элементов шкалы времени/измерения (Bool, Symmetric; EDT-witness ДиаграммаОтпусков:
+/// …verticalStretch→timeScaleItemHyperlink→dimensionItemHyperlink). Порядок = EDT-эмиссия.
 fn build_planner_ext_fields() -> Vec<FieldSpec> {
-    build_chart_ext_fields()
+    vec![
+        nt(F_EXT_WIDTH, "width"),
+        bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
+        nt(F_EXT_MAX_WIDTH, "maxWidth"),
+        nt(F_EXT_HEIGHT, "height"),
+        bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
+        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
+        bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
+        bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
+        bl(F_EXT_ENABLE_START_DRAG, "enableStartDrag"),
+        bl(F_EXT_TIME_SCALE_ITEM_HYPERLINK, "timeScaleItemHyperlink"),
+        bl(F_EXT_DIMENSION_ITEM_HYPERLINK, "dimensionItemHyperlink"),
+    ]
 }
 
 /// extInfo ProgressBarField (`form:ProgressBarFieldExtInfo`): геометрия + `verticalStretch`
@@ -319,6 +335,9 @@ fn build_progress_ext_fields() -> Vec<FieldSpec> {
         en(F_EXT_PROGRESS_REPRESENTATION, "representation"),
         bl(F_EXT_SHOW_PERCENT, "showPercent"),
         en(F_EXT_ORIENTATION, "orientation"),
+        // borderColor — тип-специфичный хвост (EDT-witness НачальнаяНастройкаПрограммы:
+        // …maxValue→borderColor; Designer Width→BorderColor).
+        rf(F_EXT_BORDER_COLOR, "borderColor"),
     ]
 }
 
@@ -448,6 +467,9 @@ fn build_calendar_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
+        // maxHeight — после autoMaxHeight (метамодель #7; EDT-witness Календарь:
+        // height→maxHeight→horizontalStretch).
+        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         en(F_EXT_CALENDAR_SELECTION_MODE, "selectionMode"),

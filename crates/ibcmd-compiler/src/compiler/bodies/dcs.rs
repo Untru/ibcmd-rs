@@ -11,8 +11,9 @@ use ibcmd_schema::{
     dcs_picture_values::EmptyPictureSpelling, metadata_record_upgrades::ConfigurationScriptVariant,
 };
 use ibcmd_xml::{
-    DcsSchemaTemplateError, DcsStorageTypeResolver, DcsStorageTypeSpelling,
-    analyze_dcs_schema_template_documents_with_references, compile_dcs_schema_storage_documents,
+    AttributeKind, DcsSchemaTemplateError, DcsStorageTypeResolver, DcsStorageTypeSpelling,
+    XmlElement, XmlNode, XmlReader, analyze_dcs_schema_template_documents_with_references,
+    compile_dcs_schema_storage_documents,
 };
 use quick_xml::NsReader;
 use quick_xml::events::Event;
@@ -250,7 +251,7 @@ pub(crate) fn compile_evidenced_dcs_with_source_policy(
                 }
             }
             let xml = stored.as_deref().map_or(xml, str::as_bytes);
-            let (plain, type_index, object_refs) = compile_schema_plain(
+            let (plain, type_index, object_refs, source_edt_lf) = compile_schema_plain(
                 xml,
                 style_reference_types,
                 types,
@@ -258,7 +259,14 @@ pub(crate) fn compile_evidenced_dcs_with_source_policy(
             )?;
             let blob = deflate_bytes(&plain)?;
             let body = decode_strict_with_references(kind, &blob, style_reference_types)?;
-            verify_schema_round_trip(xml, &body, &type_index, &object_refs, policy.script)?;
+            verify_schema_round_trip(
+                xml,
+                &body,
+                &type_index,
+                &object_refs,
+                policy.script,
+                source_edt_lf,
+            )?;
             Ok(blob)
         }
     }
@@ -269,18 +277,25 @@ pub(crate) fn compile_evidenced_dcs_with_source_policy(
 type SchemaReadBackIndexes = (DcsTypeIndex, BTreeMap<String, String>);
 
 /// A compiled schema's framed plaintext, with the type index and object
-/// references the writer resolved for it.
-type CompiledSchemaPlain = (Vec<u8>, DcsTypeIndex, BTreeMap<String, String>);
+/// references the writer resolved for it, and the source's own framing facet
+/// (see [`ibcmd_xml::dcs_source_is_current_edt_lf`]).
+type CompiledSchemaPlain = (Vec<u8>, DcsTypeIndex, BTreeMap<String, String>, bool);
 
 /// Proves the compiled body reads back as the source: the exporter's own
 /// normalizer, given the body and the resolutions the writer made, has to
 /// reproduce the source document after its BOM and XML declaration.
+///
+/// Storage and the exporter always write CRLF; a current-EDT source is framed
+/// with bare LF, so the export is re-framed to the source's line breaks
+/// before the comparison (`source_edt_lf`). The source itself is never
+/// normalized: the bytes checked are the bytes the source carries.
 fn verify_schema_round_trip(
     source: &[u8],
     body: &DcsBody,
     type_index: &DcsTypeIndex,
     object_refs: &BTreeMap<String, String>,
     script: ConfigurationScriptVariant,
+    source_edt_lf: bool,
 ) -> Result<(), DcsCodecError> {
     let export = |dialect: &str| {
         ibcmd_form_body::normalize_data_composition_schema_template_documents_with_profiles(
@@ -296,25 +311,43 @@ fn verify_schema_round_trip(
             DcsCodecError::RoundTrip(format!("the compiled body does not export: {error}"))
         })
     };
+    let in_source_framing = |document: Vec<u8>| {
+        if source_edt_lf {
+            reencode_crlf_as_source_lf(document)
+        } else {
+            document
+        }
+    };
     let expected = document_without_shell(source);
-    let exported = export("xml-2.20")?;
+    let exported = in_source_framing(export("xml-2.20")?);
     let actual = document_without_shell(&exported);
     if expected == actual {
         return Ok(());
     }
     // A platform 8.5 source is written in dialect 2.21, which declares the
     // palette namespace beside the style one; it reads back under 2.21.
-    let exported_xml_2_21 =
-        ibcmd_1c_text::declare_palette_namespace_beside_style(export("xml-2.21")?);
+    let exported_xml_2_21 = in_source_framing(
+        ibcmd_1c_text::declare_palette_namespace_beside_style(export("xml-2.21")?),
+    );
     let actual_xml_2_21 = document_without_shell(&exported_xml_2_21);
     if expected == actual_xml_2_21 {
+        return Ok(());
+    }
+    // The installed EDT 2026.2.2 Designer export states a few values the
+    // platform's own source writer normalizes (see
+    // [`source_dialect_equivalent`]); accept a reading whose only differences
+    // are those dialect spellings. Everything else still has to match.
+    if dcs_source_dialect_equivalent(expected, actual)
+        || dcs_source_dialect_equivalent(expected, actual_xml_2_21)
+    {
         return Ok(());
     }
     if script == ConfigurationScriptVariant::English {
         for exported in [&exported, &exported_xml_2_21] {
             let english = ibcmd_xml::dcs_parameters::with_english_parameter_names(exported)
                 .map_err(|error| DcsCodecError::RoundTrip(error.to_string()))?;
-            if expected == document_without_shell(&english) {
+            let english = document_without_shell(&english);
+            if expected == english || dcs_source_dialect_equivalent(expected, english) {
                 return Ok(());
             }
         }
@@ -355,6 +388,234 @@ fn verify_schema_round_trip(
         window(expected),
         window(actual),
     )))
+}
+
+/// Re-frames a canonical CRLF document as the current-EDT source writer frames
+/// it: every `\r\n` becomes a bare `\n`. Nothing else is touched, so a byte
+/// the source would not carry (a bare `\r`, a lone newline difference) still
+/// makes the round trip differ.
+fn reencode_crlf_as_source_lf(document: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(document.len());
+    let mut index = 0usize;
+    while index < document.len() {
+        if document[index] == b'\r' && document.get(index + 1) == Some(&b'\n') {
+            index += 1;
+            continue;
+        }
+        out.push(document[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Whether two schema documents differ only in the current-EDT source
+/// dialect's spelling of values the platform writer normalizes:
+///
+/// * an absent `SettingsParameterValue` value: the installed-EDT 2026.2.2
+///   export omits the `dcscor:value` child, while the platform's writer
+///   publishes it as `<dcscor:value xsi:nil="true"/>` (the storage's
+///   empty-value spelling);
+/// * an empty localized item: the installed-EDT export carries
+///   `<v8:item><v8:lang>…</v8:lang><v8:content/></v8:item>`, which the
+///   platform's writer drops -- measured over the eight stand corpora, no
+///   published `<v8:content/>` and no `<v8:item>` without a content survives;
+/// * empty-element spelling, attribute order and element-only indentation,
+///   none of which carries XML data.
+///
+/// Names, attribute values and scalar text have to match exactly, in order.
+/// This runs only after both byte-exact readings failed, so it never accepts
+/// what the strict check already accepted.
+fn dcs_source_dialect_equivalent(source: &[u8], exported: &[u8]) -> bool {
+    let (Ok(source), Ok(exported)) = (
+        XmlReader::from_slice(source),
+        XmlReader::from_slice(exported),
+    ) else {
+        return false;
+    };
+    equivalent_elements(source.root(), exported.root(), false)
+}
+
+/// `true` when parent and child structure only carry formatting: every child
+/// is an element (or comment/instruction) or whitespace-only text.
+fn formatting_only(element: &XmlElement) -> bool {
+    element.children().iter().all(|node| match node {
+        XmlNode::Element(_) | XmlNode::Comment(_) | XmlNode::ProcessingInstruction(_) => true,
+        XmlNode::Text(text) => text.value().bytes().all(is_xml_whitespace),
+        _ => false,
+    })
+}
+
+fn is_xml_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// `true` when the element carries a `value` child that spells an absent
+/// value -- the platform writer's `xsi:nil="true"` spelling.
+fn is_absent_settings_parameter_value(element: &XmlElement) -> bool {
+    element.name().local() == "value"
+        && element.children().is_empty()
+        && element.attributes().len() == 1
+        && matches!(element.attributes()[0].kind(), AttributeKind::Ordinary(name) if name.local() == "nil")
+        && element.attributes()[0].value() == "true"
+}
+
+/// `true` when the element is a localized item the exporter drops: a `v8:item`
+/// whose only children are `v8:lang` and an empty `v8:content`.
+fn is_empty_localized_item(element: &XmlElement) -> bool {
+    if element.name().prefix() != Some("v8") || element.name().local() != "item" {
+        return false;
+    }
+    let mut has_lang = false;
+    let mut has_empty_content = false;
+    for child in element.children() {
+        match child {
+            XmlNode::Element(child) if child.name().prefix() == Some("v8") => {
+                match child.name().local() {
+                    "lang" => has_lang = true,
+                    "content" if child.children().is_empty() => has_empty_content = true,
+                    _ => return false,
+                }
+            }
+            XmlNode::Text(text) if text.value().bytes().all(is_xml_whitespace) => {}
+            _ => return false,
+        }
+    }
+    has_lang && has_empty_content
+}
+
+/// The children that take part in the dialect comparison: the source's empty
+/// localized items and the export's absent-value spellings are not values of
+/// their own. Element-only formatting is filtered when `structural`.
+fn projected_nodes(
+    element: &XmlElement,
+    structural: bool,
+    project_empty_items: bool,
+    project_absent_values: bool,
+) -> Vec<&XmlNode> {
+    element
+        .children()
+        .iter()
+        .filter(|node| {
+            if structural
+                && let XmlNode::Text(text) = node
+                && text.value().bytes().all(is_xml_whitespace)
+            {
+                return false;
+            }
+            match node {
+                XmlNode::Element(child) => {
+                    !(project_empty_items && is_empty_localized_item(child)
+                        || project_absent_values && is_absent_settings_parameter_value(child))
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+fn preserves_space(element: &XmlElement) -> bool {
+    element
+        .attributes()
+        .iter()
+        .find_map(|attribute| match attribute.kind() {
+            AttributeKind::Ordinary(name) if name.raw() == "xml:space" => {
+                Some(attribute.value() != "default")
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Attribute order is not XML data, so compare by (kind, value).
+fn equivalent_attributes(left: &XmlElement, right: &XmlElement) -> bool {
+    fn key(attribute: &ibcmd_xml::Attribute) -> (String, String) {
+        let kind = match attribute.kind() {
+            AttributeKind::Ordinary(name) => format!("a:{}", name.raw()),
+            AttributeKind::Namespace(prefix) => format!("n:{}", prefix.as_deref().unwrap_or("")),
+        };
+        (kind, attribute.value().to_owned())
+    }
+    let mut left = left.attributes().iter().map(key).collect::<Vec<_>>();
+    let mut right = right.attributes().iter().map(key).collect::<Vec<_>>();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
+fn equivalent_elements(left: &XmlElement, right: &XmlElement, inherited_space: bool) -> bool {
+    if left.name() != right.name() || !equivalent_attributes(left, right) {
+        return false;
+    }
+    let preserve = inherited_space || preserves_space(left) || preserves_space(right);
+    let structural = !preserve
+        && formatting_only(left)
+        && formatting_only(right)
+        && (left
+            .children()
+            .iter()
+            .any(|node| matches!(node, XmlNode::Element(_)))
+            || right
+                .children()
+                .iter()
+                .any(|node| matches!(node, XmlNode::Element(_))));
+    // Each side states its spelling only where the other side has no
+    // counterpart: the exporter drops an empty localized item the source
+    // carries, and adds the nil value the source omits. A value both sides
+    // spell the same way stays an ordinary element and has to match.
+    let source_empty_items = left
+        .children()
+        .iter()
+        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
+        .count();
+    let export_empty_items = right
+        .children()
+        .iter()
+        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
+        .count();
+    let source_absent_values = left
+        .children()
+        .iter()
+        .filter(|node| {
+            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
+        })
+        .count();
+    let export_absent_values = right
+        .children()
+        .iter()
+        .filter(|node| {
+            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
+        })
+        .count();
+    let left_nodes = projected_nodes(
+        left,
+        structural,
+        source_empty_items > export_empty_items,
+        source_absent_values > export_absent_values,
+    );
+    let right_nodes = projected_nodes(
+        right,
+        structural,
+        export_empty_items > source_empty_items,
+        export_absent_values > source_absent_values,
+    );
+    if left_nodes.len() != right_nodes.len() {
+        return false;
+    }
+    left_nodes
+        .into_iter()
+        .zip(right_nodes)
+        .all(|(left, right)| match (left, right) {
+            (XmlNode::Element(left), XmlNode::Element(right)) => {
+                equivalent_elements(left, right, preserve)
+            }
+            (XmlNode::Text(left), XmlNode::Text(right)) => left.value() == right.value(),
+            (XmlNode::CData(left), XmlNode::CData(right)) => left.value() == right.value(),
+            (XmlNode::Comment(left), XmlNode::Comment(right)) => left.value() == right.value(),
+            (XmlNode::ProcessingInstruction(left), XmlNode::ProcessingInstruction(right)) => {
+                left.value() == right.value()
+            }
+            _ => false,
+        })
 }
 
 /// A document after an optional UTF-8 BOM and XML declaration: the export
@@ -486,6 +747,7 @@ fn compile_schema_plain(
                 .map(|(uuid, name)| (uuid.clone(), name.clone())),
         );
     }
+    let source_edt_lf = compiled.source_edt_lf();
     let documents = compiled.into_documents();
     let borrowed = std::iter::once(documents.primary_schema_file())
         .chain(documents.settings().iter().map(Vec::as_slice))
@@ -547,7 +809,7 @@ fn compile_schema_plain(
         plain.extend_from_slice(&document);
     }
     plain.extend_from_slice(third);
-    Ok((plain, type_index, object_refs))
+    Ok((plain, type_index, object_refs, source_edt_lf))
 }
 
 /// The exporter's view of the references one compiled body carries: every
@@ -1077,6 +1339,80 @@ mod tests {
             export_body(&first, &BTreeMap::new(), &BTreeMap::new()),
             source
         );
+    }
+
+    /// The installed EDT 2026.2.2 writes its Designer-layout XML with LF line
+    /// breaks where the legacy dump and CF storage use CRLF. That framing is
+    /// source-only: the compile must accept it, keep the identical canonical
+    /// CRLF storage body, and prove the round trip on the source's own
+    /// framing rather than normalizing the source to CRLF.
+    #[test]
+    fn current_edt_lf_schema_source_compiles_to_the_same_canonical_storage_body() {
+        let crlf_source = simple_schema();
+        let lf_source = String::from_utf8(crlf_source.clone())
+            .unwrap()
+            .replace("\r\n", "\n")
+            .into_bytes();
+        assert!(ibcmd_xml::dcs_source_is_current_edt_lf(&lf_source));
+        assert!(!ibcmd_xml::dcs_source_is_current_edt_lf(&crlf_source));
+        // Any CR byte disqualifies the re-framing: an in-text CRLF is data, and
+        // the strict CRLF comparison has to decide that source.
+        let mixed = String::from_utf8(lf_source.clone())
+            .unwrap()
+            .replacen('\n', "\r\n", 1)
+            .into_bytes();
+        assert!(!ibcmd_xml::dcs_source_is_current_edt_lf(&mixed));
+
+        let profile = DcsCodecProfile::fixture();
+        let crlf_blob = compile_dcs(&profile, DcsTemplateKind::Schema, &crlf_source).unwrap();
+        let lf_blob = compile_dcs(&profile, DcsTemplateKind::Schema, &lf_source).unwrap();
+        assert_eq!(
+            lf_blob, crlf_blob,
+            "the source framing is not baked into the platform's canonical storage"
+        );
+        // The exporter reads the body back in the canonical CRLF framing.
+        assert_eq!(
+            export_body(&lf_blob, &BTreeMap::new(), &BTreeMap::new()),
+            crlf_source
+        );
+    }
+
+    /// The installed-EDT 2026.2.2 export states three things the platform
+    /// writer normalizes: an absent `SettingsParameterValue` value (published
+    /// as `xsi:nil`), an empty localized item (dropped), and the
+    /// open/close spelling of an empty element. The source-dialect reading
+    /// accepts exactly those, and still refuses any data difference.
+    #[test]
+    fn current_edt_source_dialect_equivalences_are_accepted_but_data_is_not() {
+        let equivalent = |source: &str, exported: &str| {
+            dcs_source_dialect_equivalent(source.as_bytes(), exported.as_bytes())
+        };
+
+        let nil_source = r#"<r xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcscor:item xsi:type="dcsset:SettingsParameterValue"><dcscor:parameter>X</dcscor:parameter><dcsset:userSettingID>u</dcsset:userSettingID></dcscor:item></r>"#;
+        let nil_exported = r#"<r xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcscor:item xsi:type="dcsset:SettingsParameterValue"><dcscor:parameter>X</dcscor:parameter><dcscor:value xsi:nil="true"/><dcsset:userSettingID>u</dcsset:userSettingID></dcscor:item></r>"#;
+        assert!(equivalent(nil_source, nil_exported));
+
+        let item_source = r#"<r xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:v8="http://v8.1c.ru/8.1/data/core"><dcscor:value xsi:type="v8:LocalStringType"><v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item></dcscor:value></r>"#;
+        let item_exported = r#"<r xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:v8="http://v8.1c.ru/8.1/data/core"><dcscor:value xsi:type="v8:LocalStringType"/></r>"#;
+        assert!(equivalent(item_source, item_exported));
+
+        // Empty-element spelling and attribute order are not data.
+        assert!(equivalent(
+            r#"<r a="1" b="2"><value xsi:type="v8:Null"></value></r>"#,
+            r#"<r b="2" a="1"><value xsi:type="v8:Null"/></r>"#
+        ));
+
+        // Scalar text, element presence and whitespace-only scalar values are.
+        assert!(!equivalent(r#"<r><a>1</a></r>"#, r#"<r><a>2</a></r>"#));
+        assert!(!equivalent(
+            r#"<r><a>1</a><b>2</b></r>"#,
+            r#"<r><a>1</a></r>"#
+        ));
+        assert!(!equivalent(r#"<r><a> </a></r>"#, r#"<r><a/></r>"#));
+        assert!(!equivalent(
+            r#"<r><v8:item xmlns:v8="http://v8.1c.ru/8.1/data/core"><v8:lang>ru</v8:lang><v8:content>text</v8:content></v8:item></r>"#,
+            r#"<r/>"#
+        ));
     }
 
     #[test]

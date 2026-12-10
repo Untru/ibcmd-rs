@@ -442,6 +442,7 @@ pub(crate) fn declared_xml(path: &str) -> bool {
                 | "dcssca"
                 | "chart"
                 | "mxlx"
+                | "pnrs"
                 | "dcsat"
                 | "schedule"
                 | "wsdl"

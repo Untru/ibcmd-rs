@@ -65,7 +65,10 @@ const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const DOCUMENT_HEAD: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
+/// The XML declaration a source `Template.xml` opens with, after its BOM.
+const SOURCE_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const SCHEMA_FILE_OPEN: &str = "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">";
 const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 1_000_000;
@@ -162,6 +165,23 @@ pub enum DcsStorageTypeSpelling {
     Kept,
 }
 
+/// Whether a source `Template.xml` is framed by the current EDT writer: a
+/// BOM, the XML declaration, a bare `\n`, and no `\r` byte anywhere in the
+/// document.
+///
+/// The installed EDT 2026.2.2 writes its Designer-layout XML with LF line
+/// breaks where the CF storage and the legacy Designer dump use CRLF. That
+/// framing is a property of the source only: storage documents below are
+/// always the canonical CRLF run the platform keeps, so the compile's
+/// round-trip check has to re-frame the export to the source's own line
+/// breaks instead of normalising the source. A source with any `\r` byte is
+/// not this dialect (an in-text CRLF would not survive the re-framing), so it
+/// keeps the strict CRLF comparison.
+pub fn dcs_source_is_current_edt_lf(source: &[u8]) -> bool {
+    let body = source.strip_prefix(UTF8_BOM).unwrap_or(source);
+    body.starts_with(SOURCE_DECLARATION.as_bytes()) && !body.contains(&b'\r')
+}
+
 /// The storage documents of one schema template, plus every reference the
 /// writer resolved while writing them.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +189,7 @@ pub struct DcsStorageDocuments {
     documents: DcsSchemaTemplateOwnedDocuments,
     type_ids: BTreeMap<String, DcsStorageTypeSpelling>,
     style_items: BTreeMap<String, String>,
+    source_edt_lf: bool,
 }
 
 impl DcsStorageDocuments {
@@ -178,6 +199,14 @@ impl DcsStorageDocuments {
 
     pub fn into_documents(self) -> DcsSchemaTemplateOwnedDocuments {
         self.documents
+    }
+
+    /// The source-only framing facet (see [`dcs_source_is_current_edt_lf`]):
+    /// `true` when the source `Template.xml` uses the current EDT LF framing,
+    /// which the compile's round-trip check compares against instead of the
+    /// exporter's canonical CRLF.
+    pub const fn source_edt_lf(&self) -> bool {
+        self.source_edt_lf
     }
 
     /// Lowercase `TypeId` -> the spelling the source gives it.
@@ -206,6 +235,7 @@ pub fn compile_dcs_schema_storage_documents(
 ) -> Result<DcsStorageDocuments, DcsSchemaTemplateError> {
     let text = std::str::from_utf8(source)
         .map_err(|_| DcsSchemaTemplateError::Malformed("DCS source is not UTF-8".to_string()))?;
+    let source_edt_lf = dcs_source_is_current_edt_lf(source);
     let body = strip_shell(text)?;
     let root = parse_document(body)?;
     if root.name != "DataCompositionSchema" {
@@ -338,6 +368,7 @@ pub fn compile_dcs_schema_storage_documents(
         ),
         type_ids: writer.type_ids,
         style_items: writer.used_style_items,
+        source_edt_lf,
     })
 }
 
