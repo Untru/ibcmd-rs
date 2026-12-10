@@ -65,6 +65,34 @@ pub fn compile_common_module_descriptor_blob(
     })
 }
 
+/// Compile a new `CommonModule` metadata descriptor through `ibcmd-metadata-model`
+/// without requiring an existing base row.
+pub fn compile_new_common_module_descriptor_blob(
+    xml: &[u8],
+) -> Result<PackedCommonModuleMetadataBlob> {
+    let properties = parse_common_module_xml_properties(xml)?;
+    let doc = parse_xml_with_inherited_namespaces(xml)?;
+    let element = doc.object()?;
+    let object = ObjectXml {
+        element,
+        kind: COMMON_MODULE_KIND,
+        uuid: properties.uuid.clone(),
+        name: properties.name.clone(),
+        path: Path::new(""),
+    };
+    let mut tree = CommonModule::from_xml(&object)?.to_brace();
+    common::crlf_strings(&mut tree);
+    let plain = serialize_row(&tree);
+    let blob = deflate_raw(&plain)?;
+    let output_sha256 = hex_sha256(&blob);
+    Ok(PackedCommonModuleMetadataBlob {
+        properties,
+        blob,
+        plain_bytes: plain.len(),
+        output_sha256,
+    })
+}
+
 /// Compile or patch a metadata descriptor row against `base_blob`.
 ///
 /// `Constant`, `DefinedType`, `CommonCommand`, and `CommandGroup` compile
