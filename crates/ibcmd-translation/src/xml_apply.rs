@@ -314,56 +314,67 @@ fn apply_file(
                 .push(property);
         }
     }
-    let translated = rewrite(root, |node, parent, output| {
-        if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
-            for property in properties {
-                if let Some(edits) = fields.remove(property.key.as_str()) {
-                    update_pairs(
-                        output,
-                        |element| {
-                            element.name().local() == property.tag
-                                && property.scope.matches(element, None)
-                        },
-                        ("key", "value"),
-                        options.source_language,
-                        &edits,
-                    )?;
+    let skip_base_form =
+        properties.is_none() && options.format == TranslationSourceFormat::DesignerXml;
+    let translated = rewrite_with_skip(
+        root,
+        |node, parent| {
+            skip_base_form
+                && parent.is_some_and(|p| std::ptr::eq(p, root))
+                && node.name().local() == "BaseForm"
+        },
+        |node, parent, output| {
+            if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
+                for property in properties {
+                    if let Some(edits) = fields.remove(property.key.as_str()) {
+                        update_pairs(
+                            output,
+                            |element| {
+                                element.name().local() == property.tag
+                                    && property.scope.matches(element, None)
+                            },
+                            ("key", "value"),
+                            options.source_language,
+                            &edits,
+                        )?;
+                    }
                 }
             }
-        }
-        let (prefix, scope) = if let Some(properties) = properties {
-            if std::ptr::eq(node, properties) {
-                (resource.key_prefix.clone(), metadata_scope.as_ref())
-            } else if let Some(member) = metadata_members.get(&std::ptr::from_ref(node)) {
-                (Some(member.prefix.clone()), Some(&member.scope))
+            let (prefix, scope) = if let Some(properties) = properties {
+                if std::ptr::eq(node, properties) {
+                    (resource.key_prefix.clone(), metadata_scope.as_ref())
+                } else if let Some(member) = metadata_members.get(&std::ptr::from_ref(node)) {
+                    (Some(member.prefix.clone()), Some(&member.scope))
+                } else {
+                    return Ok(());
+                }
+            } else if let Some(parent) = parent {
+                let Some(prefix) = form_member(options.format, parent, node)? else {
+                    return Ok(());
+                };
+                (Some(prefix), None)
             } else {
-                return Ok(());
+                (None, None)
+            };
+            let field_name = |field: &XmlElement| match scope {
+                Some(scope) => edt_metadata_field(field, scope),
+                None => canonical_field(field.name().local()),
+            };
+            for field in children(node).filter_map(field_name) {
+                let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str())
+                else {
+                    continue;
+                };
+                update_field(
+                    output,
+                    |element| field_name(element) == Some(field),
+                    options,
+                    &edits,
+                )?;
             }
-        } else if let Some(parent) = parent {
-            let Some(prefix) = form_member(options.format, parent, node)? else {
-                return Ok(());
-            };
-            (Some(prefix), None)
-        } else {
-            (None, None)
-        };
-        let field_name = |field: &XmlElement| match scope {
-            Some(scope) => edt_metadata_field(field, scope),
-            None => canonical_field(field.name().local()),
-        };
-        for field in children(node).filter_map(field_name) {
-            let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str()) else {
-                continue;
-            };
-            update_field(
-                output,
-                |element| field_name(element) == Some(field),
-                options,
-                &edits,
-            )?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     write_file(file, &document, translated, &fields)
 }
 
@@ -539,6 +550,14 @@ fn edt_language_bucket(code: &str, count: usize) -> usize {
 
 pub(crate) fn rewrite(
     root: &XmlElement,
+    transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
+) -> Result<XmlElement, String> {
+    rewrite_with_skip(root, |_, _| false, transform)
+}
+
+fn rewrite_with_skip(
+    root: &XmlElement,
+    skip: impl Fn(&XmlElement, Option<&XmlElement>) -> bool,
     mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
 ) -> Result<XmlElement, String> {
     struct Frame<'a> {
@@ -557,8 +576,20 @@ pub(crate) fn rewrite(
     }
     let mut stack = vec![Frame::new(root)];
     loop {
-        match stack.last_mut().expect("root frame").remaining.next() {
-            Some(XmlNode::Element(child)) => stack.push(Frame::new(child)),
+        let next = stack.last_mut().expect("root frame").remaining.next();
+        match next {
+            Some(XmlNode::Element(child)) => {
+                let parent_el = stack.last().expect("parent frame").element;
+                if skip(child, Some(parent_el)) {
+                    stack
+                        .last_mut()
+                        .expect("parent frame")
+                        .output
+                        .push(XmlNode::Element(child.clone()));
+                } else {
+                    stack.push(Frame::new(child));
+                }
+            }
             Some(node) => stack
                 .last_mut()
                 .expect("parent frame")
