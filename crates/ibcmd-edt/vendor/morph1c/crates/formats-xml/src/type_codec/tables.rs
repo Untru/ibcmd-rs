@@ -237,6 +237,14 @@ const PLATFORM_ALIASES: &[(&str, &str)] = &[
     // `<v8:Type>` (is_type_set=false). NB: sibling `ent:AccountType` (вид счёта) живёт в
     // form-value-кодеке (`ir::value::PropertyValue::AccountType`) — ДРУГОЙ host, не Type-набор.
     ("AccountingRecordType", "ent:AccountingRecordType"),
+    // EDT `Planner` ↔ Designer `pl:Planner` (фикс-префикс `pl:`, local-name СОВПАДАЕТ; host
+    // `<v8:Type>` несёт ИНЛАЙН-объявление `xmlns:pl="http://v8.1c.ru/8.3/data/planner"` —
+    // тот же паттерн, что `mxl:SpreadsheetDocument`/`pdfdoc:PDFDocument`; поэтому в
+    // PLATFORM_ALIASES + INLINE_NS_QNAMES). Тип «Планировщик», value-type реквизита формы
+    // (backing PlannerField). Witness: installed-EDT 2026.2.2 export of ZUP
+    // `Catalogs/ЗаписиРабочегоКалендаря/Forms/ВыборВремени` — EDT `<valueType><types>Planner
+    // </types>` ↔ Designer `<v8:Type xmlns:pl="…/data/planner">pl:Planner</v8:Type>`.
+    ("Planner", "pl:Planner"),
 ];
 
 /// QName Designer-типов, которые хостятся `<v8:Type>` с ИНЛАЙН-объявлением ns на самом
@@ -265,6 +273,10 @@ const INLINE_NS_QNAMES: &[(&str, (&str, &str))] = &[
     (
         "pdfdoc:PDFDocument",
         ("xmlns:pdfdoc", "http://v8.1c.ru/8.3/data/pdf"),
+    ),
+    (
+        "pl:Planner",
+        ("xmlns:pl", "http://v8.1c.ru/8.3/data/planner"),
     ),
 ];
 

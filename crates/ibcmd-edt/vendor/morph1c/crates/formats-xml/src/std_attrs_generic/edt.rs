@@ -80,14 +80,17 @@ pub(crate) fn decode_edt_block(
                 take_opt_lbt(&mut it, tag, &mut rec[*i], lbt_item(attr.name))?
             }
             EdtLeaf::ReqValue(tag, i) => {
-                let fv = it
-                    .next()
-                    .filter(|c| c.local == *tag && c.prefix.is_empty())
-                    .ok_or_else(|| {
-                        format!("{} standardAttributes: expected <{tag}>", decl.label)
-                    })?;
-                fv.claim();
-                rec[*i] = value_codec::decode(ValueDialect::Edt, fv)?;
+                // Sparse current-EDT writers omit the default Undefined value; older
+                // writers emit it explicitly. Absence keeps the declared default and
+                // does not consume a different leaf.
+                if it
+                    .peek()
+                    .is_some_and(|c| c.local == *tag && c.prefix.is_empty())
+                {
+                    let fv = it.next().expect("peeked required value");
+                    fv.claim();
+                    rec[*i] = value_codec::decode(ValueDialect::Edt, fv)?;
+                }
             }
             EdtLeaf::NameConst { tag, which, omit } => {
                 let want = name_const(attr, *which);
@@ -96,7 +99,28 @@ pub(crate) fn decode_edt_block(
                 }
             }
             EdtLeaf::ConstValueUndef { tag } => {
-                expect_value_undefined(decl, &mut it, tag, ValueDialect::Edt)?
+                // Same sparse-writer tolerance: an omitted constant-Undefined leaf is
+                // the undefined value, not a missing required field.
+                if it
+                    .peek()
+                    .is_some_and(|c| c.local == *tag && c.prefix.is_empty())
+                {
+                    let el = it.next().expect("peeked undefined value");
+                    el.claim();
+                    match value_codec::decode(ValueDialect::Edt, el)? {
+                        PropertyValue::Value(ValueSpec {
+                            kind: ValueScalarKind::Undefined,
+                            ..
+                        }) => {}
+                        other => {
+                            return Err(format!(
+                                "{} standardAttributes <{tag}>: expected Undefined, got {:?}",
+                                decl.label,
+                                other.kind()
+                            ))
+                        }
+                    }
+                }
             }
         }
     }
@@ -428,36 +452,6 @@ fn expect_text_leaf<'a, I: Iterator<Item = &'a Element>>(
     el.claim_with_text();
     Ok(())
 }
-
-fn expect_value_undefined<'a, I: Iterator<Item = &'a Element>>(
-    decl: &StdAttrsDecl,
-    it: &mut std::iter::Peekable<I>,
-    tag: &str,
-    dialect: ValueDialect,
-) -> Result<(), String> {
-    let el = it
-        .next()
-        .ok_or_else(|| format!("{} standardAttributes: missing <{tag}>", decl.label))?;
-    if el.local != tag || !el.prefix.is_empty() {
-        return Err(format!(
-            "{} standardAttributes: expected <{tag}>, got <{}>",
-            decl.label, el.local
-        ));
-    }
-    el.claim();
-    match value_codec::decode(dialect, el)? {
-        PropertyValue::Value(ValueSpec {
-            kind: ValueScalarKind::Undefined,
-            ..
-        }) => Ok(()),
-        other => Err(format!(
-            "{} standardAttributes <{tag}>: expected Undefined, got {:?}",
-            decl.label,
-            other.kind()
-        )),
-    }
-}
-
 /// EDT localized container `<synonym>/<toolTip>/…` (`<key>/<value>`). Claim'ит.
 /// pub(crate): переиспользуется STS-кодеком ([`crate::std_tabular_sections`]).
 pub(crate) fn take_localized(el: &Element) -> Result<PropertyValue, String> {

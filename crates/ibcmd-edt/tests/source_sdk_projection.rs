@@ -24,6 +24,7 @@ fn config(body: &[u8]) -> morph1c_core::ir::Configuration {
         pages: vec![],
         resources: vec![],
         body: Some(body.to_vec()),
+        source_edt_lf: false,
     });
     cfg.objects.push(object);
     cfg

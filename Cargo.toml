@@ -73,6 +73,7 @@ tiberius = { version = "0.13", default-features = false, features = ["tds73", "r
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "rt-multi-thread"] }
 ibcmd-sql = { path = "crates/ibcmd-sql" }
 ibcmd-core = { path = "crates/ibcmd-core" }
+ibcmd-format-schema = { path = "crates/ibcmd-format-schema" }
 ibcmd-cf = { path = "crates/ibcmd-cf" }
 ibcmd-schema = { path = "crates/ibcmd-schema" }
 ibcmd-v8 = { path = "crates/ibcmd-v8" }

@@ -52,8 +52,18 @@ fn kind(d: FormDialect, local: &str, xsi: Option<&str>, ty: Option<&str>) -> Opt
             return None;
         }
         match xsi {
-            Some("form:FormField") if tables::field_kind(ty.unwrap_or("")).is_some() => {
-                return ty.map(str::to_owned);
+            // Поле БЕЗ `<type>` (и `<type>None</type>`) — это InputField-проекция (так его читает
+            // `read_edt_form_field`: `<type>` отсутствует ⇒ ftype=None ⇒ field_kind("InputField")).
+            // Без этой нормализации wire-order не находил контроль ⇒ его `<extInfo>` получал
+            // scope родителя (`root:ext`), и форма с двумя такими полями падала на dup-identity.
+            Some("form:FormField") => {
+                let t = match ty {
+                    None | Some("None") => "InputField",
+                    Some(t) => t,
+                };
+                if tables::field_kind(t).is_some() {
+                    return Some(t.to_owned());
+                }
             }
             Some("form:FormGroup") => {
                 let t = ty.unwrap_or("ButtonGroup");

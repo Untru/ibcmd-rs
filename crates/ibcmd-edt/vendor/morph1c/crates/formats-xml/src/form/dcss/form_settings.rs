@@ -298,6 +298,13 @@ pub fn read_conditional_appearance_dcssca_with_framing(
     {
         out.push(read_dcs_item(it)?);
     }
+    // An empty current-EDT carrier keeps the pretty-printing text between the
+    // root tags (`<ConditionalAppearance …>\r\n</ConditionalAppearance>`); the
+    // tokenizer keeps it because the container has no children. It is formatting,
+    // not authored content.
+    if root.children.is_empty() && root.text.trim().is_empty() {
+        root.claim_text();
+    }
     let leftover = root.unclaimed_count();
     if leftover != 0 {
         return Err(FormError::Frame(format!(
@@ -345,4 +352,34 @@ pub fn write_conditional_appearance_dcssca_with_framing(
         envelope.eol = "\n";
     }
     render(&envelope, &root)
+}
+
+/// Emit a PRESENT-but-empty `.dcssca` carrier. Presence itself is data: the Designer dump
+/// keeps an empty `<ConditionalAppearance>` block for it, and the EDT sidecar exists on
+/// disk. Byte-exact to the EDT carrier spelling (declaration, full ns block, then the
+/// closing tag on its own line).
+pub fn write_empty_conditional_appearance_dcssca_with_framing(
+    without_lf_pal: bool,
+    source_edt_lf: bool,
+) -> Vec<u8> {
+    let eol = if source_edt_lf { "\n" } else { "\r\n" };
+    let mut out = String::new();
+    out.push_str(DCSS_DECL);
+    out.push_str(eol);
+    out.push_str("<ConditionalAppearance");
+    for (name, uri) in DCSSCA_ROOT_NS {
+        if without_lf_pal && DCSSCA_OPTIONAL_NS.contains(name) {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(uri);
+        out.push('"');
+    }
+    out.push('>');
+    out.push_str(eol);
+    out.push_str("</ConditionalAppearance>");
+    out.push_str(eol);
+    out.into_bytes()
 }

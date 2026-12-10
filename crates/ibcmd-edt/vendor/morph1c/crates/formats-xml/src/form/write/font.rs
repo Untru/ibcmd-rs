@@ -120,6 +120,10 @@ pub(crate) fn canon_font_ref_to_designer(canon: &str) -> String {
 
 /// Выводимый `kind` по префиксу канон-ссылки (сверяется на read; здесь — реконструируется).
 pub(crate) fn font_kind_for(canon: &str) -> &'static str {
+    // Сентинел "0" — наследуемый автошрифт (Designer `ref="0" kind="AutoFont"`).
+    if canon == "0" {
+        return "AutoFont";
+    }
     if canon.starts_with("System.") {
         "WindowsFont"
     } else {

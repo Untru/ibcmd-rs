@@ -176,6 +176,17 @@ pub(crate) fn render_designer(
         (Codec::MdObjectRef, PropertyValue::Ref(r)) => {
             OutElement::leaf("", tag, r.clone()).attr("xsi:type", "xr:MDObjectRef")
         }
+        // ОписаниеТипов-параметр кнопки: `<Parameter xsi:type="v8:TypeDescription">` +
+        // `<v8:Type>cfg:…</v8:Type>` (⟷ EDT `core:TypeDescriptionValue`).
+        (Codec::MdObjectRef, PropertyValue::Type(ts)) => crate::type_codec::encode_scoped(
+            crate::TypeDialect::Designer,
+            "",
+            tag,
+            ts,
+            crate::form::DESIGNER_FORM_NS,
+        )
+        .map_err(FormError::Frame)?
+        .attr("xsi:type", "v8:TypeDescription"),
         (Codec::CommonBool, PropertyValue::Bool(b)) => {
             if *b {
                 // Designer опускает true — политика Keep не должна была дать сюда true.

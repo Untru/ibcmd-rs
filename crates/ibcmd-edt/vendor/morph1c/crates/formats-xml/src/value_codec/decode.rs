@@ -7,7 +7,7 @@ pub(crate) fn decode_edt(host: &Element) -> Result<PropertyValue, String> {
     let spec = match xsi.as_str() {
         EDT_SYSTEM_ENUM => {
             let value = edt_require_value_child(host, EDT_SYSTEM_ENUM)?;
-            comparison_member(&value)?;
+            validate_system_enum(&value)?;
             str_spec(ValueScalarKind::SystemEnum, value)
         }
         EDT_UNDEFINED => {
@@ -104,12 +104,16 @@ pub(crate) fn decode_designer(host: &Element) -> Result<PropertyValue, String> {
             ensure_no_children(host)?;
             host.claim_text();
             let text = host.text.clone();
+            // Системные enum-значения: Designer xsi:type семейства + текст-член ⇒ канон
+            // `<Family>.<Member>` (обратная операция к [`validate_system_enum`]).
+            if let Some(f) = system_enum_family_by_xsi(&xsi) {
+                validate_system_enum_member(f, &text)?;
+                return Ok(PropertyValue::Value(str_spec(
+                    ValueScalarKind::SystemEnum,
+                    format!("{}.{}", f.family, text),
+                )));
+            }
             match xsi.as_str() {
-                DES_COMPARISON_ENUM => {
-                    let qualified = format!("DataCompositionComparisonType.{text}");
-                    comparison_member(&qualified)?;
-                    str_spec(ValueScalarKind::SystemEnum, qualified)
-                }
                 DES_STRING => str_spec(ValueScalarKind::Str, text),
                 DES_REFERENCE => str_spec(ValueScalarKind::Reference, text),
                 DES_DECIMAL => str_spec(ValueScalarKind::Number, text),

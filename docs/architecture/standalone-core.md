@@ -31,19 +31,36 @@ infer the others:
 - `PlatformBuild` identifies a concrete platform build or supported build
   range whose behavior supplied compatibility evidence.
 - `XmlDialect` identifies the XML/XCF schema and serialization dialect, such as
-  2.17, 2.20, or 2.21.
+  2.17, 2.20, 2.21, or 2.22.
 - `CompatibilityMode` is an open value describing configuration behavior; it
   is not the platform build or XML dialect.
 - `StorageProfile` identifies the logical native-storage layout, including the
   relevant `Config`/`ConfigSave` and DBMS representation.
 - `ContainerRevision` identifies the physical CF/container format and its
   parameters, including Format15 and Format16 families.
+- `EdtToolVersion` identifies a concrete EDT model/writer generation whose
+  `.mdo`/`.form`/sidecar spelling supplied compatibility evidence, for example
+  `2025.2.3`, `2025.2.3+30`, or `2026.2.2`. It is neither the platform build nor
+  the target XML dialect.
+- `EdtProjectFormat` identifies the EDT project format (currently `mdo`).
+- `EdtRuntimeVersion` identifies the runtime version the EDT project targets,
+  for example `8.3.27` or `8.5.1`.
 
 Profiles MUST declare their supported axes and evidence explicitly. Detection
 MUST report `exact`, `ambiguous`, or `unknown` together with its evidence. A
 reader may inspect an ambiguous or unknown artifact, but every write requires
 one unambiguous target profile. Rewriting only an XML root `version` is never a
 migration.
+
+EDT generations are versioned independently of platform builds and XML
+dialects. A newer EDT executable does not imply support for its model, and a
+schema witness from one generation MUST NOT be relabeled for another. Each
+`edt.tool-version` requires its own evidence and exact admission: `latest`,
+version prefixes, and unknown generations are refused before reading the input.
+Per-generation model, writer-order, implicit-default, and sidecar-spelling
+deltas belong to the declarative schema/profile layer or to an explicitly
+recorded vendor adaptation; they MUST NOT be resolved by an implicit fallback
+or by silently converting to a "nearest" spelling. See `ARCHITECTURE.md` §3.
 
 ## Lossless and opaque data
 

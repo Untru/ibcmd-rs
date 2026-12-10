@@ -68,7 +68,8 @@ pub use dcs_schema::{
 };
 pub use dcs_storage::{
     DcsStorageDocuments, DcsStorageTypeResolver, DcsStorageTypeSpelling,
-    compile_dcs_schema_storage_documents,
+    compile_dcs_schema_storage_documents, dcs_source_dialect_equivalent,
+    dcs_source_is_current_edt_lf,
 };
 pub use dcs_template::{
     DcsSchemaTemplateDocuments, DcsSchemaTemplateError, DcsSchemaTemplateOwnedDocuments,

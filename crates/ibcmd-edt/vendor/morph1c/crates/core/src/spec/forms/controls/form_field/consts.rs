@@ -506,6 +506,22 @@ pub const F_EXT_CALENDAR_SELECTION_MODE: FieldId = FieldId(234);
 /// опускают дефолт false). EDT — после `border`.
 pub const F_EXT_SHOW_MONTHS_PANEL: FieldId = FieldId(235);
 
+// ============ extInfo: PlannerField (form:PlannerFieldExtInfo) ============
+// Геометрия РЕИСПОЛЬЗУЕТ id 101-107 (width/autoMaxWidth/maxWidth/height/autoMaxHeight/
+// maxHeight/horizontalStretch/verticalStretch); `enableStartDrag` РЕИСПОЛЬЗУЕТ 222. Собственные
+// тип-специфичные поля — гиперссылки элементов шкалы времени/измерения (метамодель
+// `PlannerFieldExtInfo`, блок 251+). EDT-порядок сверен по ZUP-витнессам:
+// Календарь (…verticalStretch→enableStartDrag) и ДиаграммаОтпусков
+// (…verticalStretch→timeScaleItemHyperlink→dimensionItemHyperlink).
+
+/// extInfo (PlannerField): `timeScaleItemHyperlink` — гиперссылка элемента шкалы времени
+/// (Bool, симметрично: EDT `true` ⟺ Designer `TimeScaleItemHyperlink=true`; witness
+/// ДиаграммаОтпусков ×1).
+pub const F_EXT_TIME_SCALE_ITEM_HYPERLINK: FieldId = FieldId(251);
+/// extInfo (PlannerField): `dimensionItemHyperlink` — гиперссылка элемента измерения (Bool,
+/// симметрично; witness ДиаграммаОтпусков ×1).
+pub const F_EXT_DIMENSION_ITEM_HYPERLINK: FieldId = FieldId(252);
+
 /// extInfo (PDFDocumentField): `scale` — масштаб просмотра (Int; EDT эмитит ВСЕГДА `100` /
 /// Designer опускает дефолт `100`). Witness — DataProcessor.СервисДоставки.ПросмотрPDF.
 pub const F_EXT_SCALE: FieldId = FieldId(249);

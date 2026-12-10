@@ -47,7 +47,11 @@ pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml"
 
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {
-    /// Explicit supported EDT project model version; no latest-version fallback.
+    /// Explicit admitted EDT project model series or exact build within a
+    /// witnessed series, rendered from `EdtToolVersion`. The admitted series
+    /// list is `ibcmd_format_schema::edt::EdtToolVersion::WITNESSED`
+    /// (`2025.1`, `2025.2`, `2026.1`, `2026.2`): no range, wildcard, or
+    /// `latest` fallback.
     pub edt_version: String,
     /// Designer XML dialect, currently 2.20 or 2.21.
     pub xml_dialect: String,

@@ -101,12 +101,44 @@ pub const BUNDLED_PROFILES: &[BundledProfile<'static>] = &[
         json: include_str!("../../../profiles/xml/2.21.json"),
     },
     BundledProfile {
+        name: "profiles/edt/2025.1-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2025.1-xml-2.20.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2025.2-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2025.2-xml-2.20.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2025.2-xml-2.21.json",
+        json: include_str!("../../../profiles/edt/2025.2-xml-2.21.json"),
+    },
+    BundledProfile {
         name: "profiles/edt/2025.2.3-xml-2.20.json",
         json: include_str!("../../../profiles/edt/2025.2.3-xml-2.20.json"),
     },
     BundledProfile {
         name: "profiles/edt/2025.2.3-xml-2.21.json",
         json: include_str!("../../../profiles/edt/2025.2.3-xml-2.21.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2026.1-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2026.1-xml-2.20.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2026.1-xml-2.21.json",
+        json: include_str!("../../../profiles/edt/2026.1-xml-2.21.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2026.2-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2026.2-xml-2.20.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2026.2-xml-2.21.json",
+        json: include_str!("../../../profiles/edt/2026.2-xml-2.21.json"),
+    },
+    BundledProfile {
+        name: "profiles/edt/2026.2.2-xml-2.20.json",
+        json: include_str!("../../../profiles/edt/2026.2.2-xml-2.20.json"),
     },
 ];
 
@@ -282,7 +314,7 @@ mod tests {
     #[test]
     fn bundled_seed_profiles_keep_version_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
-        assert_eq!(BUNDLED_PROFILES.len(), 15);
+        assert_eq!(BUNDLED_PROFILES.len(), 23);
         assert_eq!(registry.profiles().len(), BUNDLED_PROFILES.len());
 
         for version in ["2.17", "2.20", "2.21"] {
@@ -398,6 +430,38 @@ mod tests {
                     _ => unreachable!(),
                 }
             );
+        }
+
+        // EDT project-model profiles keep the tool and runtime axes independent
+        // from the XML dialect; both series profiles (2025.1..2026.2) and
+        // legacy patch-pinned aliases remain available.
+        for (id, dialect, tool, runtime) in [
+            ("edt-2025.1-xml-2.20", "2.20", "2025.1", "8.3.27"),
+            ("edt-2025.2-xml-2.20", "2.20", "2025.2", "8.3.27"),
+            ("edt-2025.2-xml-2.21", "2.21", "2025.2", "8.5.1"),
+            ("edt-2025.2.3-xml-2.20", "2.20", "2025.2.3", "8.3.27"),
+            ("edt-2025.2.3-xml-2.21", "2.21", "2025.2.3", "8.5.1"),
+            ("edt-2026.1-xml-2.20", "2.20", "2026.1", "8.3.27"),
+            ("edt-2026.1-xml-2.21", "2.21", "2026.1", "8.5.1"),
+            ("edt-2026.2-xml-2.20", "2.20", "2026.2", "8.3.27"),
+            ("edt-2026.2-xml-2.21", "2.21", "2026.2", "8.5.1"),
+            ("edt-2026.2.2-xml-2.20", "2.20", "2026.2.2", "8.3.27"),
+        ] {
+            let id = ProfileId::parse(id).unwrap();
+            let profile = registry.get(&id).unwrap();
+            assert_eq!(profile.status.value, ProfileStatus::Experimental);
+            assert_eq!(
+                profile.xml_dialect.as_ref().unwrap().value.to_string(),
+                dialect
+            );
+            assert_eq!(profile.constants["edt.project-format"].value, "mdo");
+            assert_eq!(profile.constants["edt.tool-version"].value, tool);
+            assert_eq!(profile.constants["edt.runtime-version"].value, runtime);
+            assert!(profile.platform_build.is_none());
+            assert!(profile.storage_profile.is_none());
+            assert!(profile.container_revision.is_none());
+            assert!(profile.compatibility_mode.is_none());
+            assert!(!profile.evidence.is_empty());
         }
 
         for version in ["8.3.24.1819", "8.3.27.1989", "8.3.27.2214", "8.5.1.1150"] {
@@ -651,6 +715,44 @@ mod tests {
                 .iter()
                 .any(|value| value.value.ends_with("baseline-20260830.md"))
         );
+    }
+
+    #[test]
+    fn bundled_edt_profiles_parse_into_typed_axes_with_witnessed_tool_versions() {
+        let registry = load_bundled_profile_registry().unwrap();
+        let mut edt_profiles = registry
+            .profiles()
+            .values()
+            .filter(|profile| profile.constants.contains_key("edt.project-format"))
+            .collect::<Vec<_>>();
+        edt_profiles.sort_by(|left, right| left.id.cmp(&right.id));
+        assert_eq!(
+            edt_profiles.len(),
+            10,
+            "a new EDT profile needs its own evidence and an `EdtModelGeneration` entry"
+        );
+        for profile in edt_profiles {
+            let axes = ibcmd_format_schema::edt::EdtProfileAxes::from_constants(
+                profile
+                    .constants
+                    .iter()
+                    .map(|(key, entry)| (key.as_str(), entry.value.as_str())),
+            )
+            .unwrap_or_else(|error| {
+                panic!("profile `{}` has invalid EDT axes: {error}", profile.id)
+            });
+            assert!(
+                axes.tool_version.is_witnessed(),
+                "profile `{}` declares unwitnessed EDT tool version {}",
+                profile.id,
+                axes.tool_version
+            );
+            assert!(
+                axes.tool_version.model_generation().is_some(),
+                "witnessed EDT tool version {} must map to a model generation",
+                axes.tool_version
+            );
+        }
     }
 
     #[test]

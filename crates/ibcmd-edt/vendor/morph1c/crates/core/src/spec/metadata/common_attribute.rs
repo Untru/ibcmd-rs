@@ -35,7 +35,7 @@
 //!
 //! Лист-вид: подчинённых коллекций нет (`content` — codec-backed `List`-поле, не child).
 
-use crate::ir::value::{PropertyValue, Token, ValueKind};
+use crate::ir::value::{PropertyValue, Token, ValueKind, undefined_value};
 use crate::ir::FieldId;
 use crate::spec::common::{EntitySpec, FieldSpec, Normalize};
 
@@ -148,10 +148,13 @@ fn build_fields() -> Vec<FieldSpec> {
         s(F_MASK, "mask"),
         b(F_MULTI_LINE, "multiLine"),
         b(F_EXTENDED_EDIT, "extendedEdit"),
-        FieldSpec::required(F_MIN_VALUE, "minValue", ValueKind::Value),
-        FieldSpec::required(F_MAX_VALUE, "maxValue", ValueKind::Value),
+        FieldSpec::required(F_MIN_VALUE, "minValue", ValueKind::Value)
+            .tolerating_absent(undefined_value()),
+        FieldSpec::required(F_MAX_VALUE, "maxValue", ValueKind::Value)
+            .tolerating_absent(undefined_value()),
         b(F_FILL_FROM_FILLING_VALUE, "fillFromFillingValue"),
-        FieldSpec::required(F_FILL_VALUE, "fillValue", ValueKind::Value),
+        FieldSpec::required(F_FILL_VALUE, "fillValue", ValueKind::Value)
+            .tolerating_absent(undefined_value()),
         e(F_FILL_CHECKING, "fillChecking", "DontCheck"),
         e(F_CHOICE_FOLDERS_AND_ITEMS, "choiceFoldersAndItems", "Items"),
         list(F_CHOICE_PARAMETER_LINKS, "choiceParameterLinks"),
