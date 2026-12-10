@@ -271,8 +271,11 @@ pub fn scrub_secrets(text: &str) -> String {
             rest = next;
             continue;
         }
-        let lower_prefix = rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("bearer ");
-        if lower_prefix {
+        if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        {
             out.push_str(&rest[..7]);
             let after = &rest[7..];
             let token_len = after
@@ -318,7 +321,12 @@ fn scrub_kv_secret(text: &str) -> Option<(usize, &str)> {
         "pwd=",
     ];
     for key in KEYS {
-        if text.len() > key.len() && text[..key.len()].eq_ignore_ascii_case(key) {
+        if text.len() > key.len()
+            && text
+                .as_bytes()
+                .get(..key.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key.as_bytes()))
+        {
             let after = &text[key.len()..];
             let val_len = after
                 .bytes()
@@ -629,8 +637,47 @@ pub fn compute_fingerprint(command: &str, error_summary: &str) -> String {
     hex
 }
 
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 fn summarize_error(details: &str) -> String {
     let scrubbed = scrub_secrets(details);
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&scrubbed)
+        && let Some(first_err) = json
+            .get("errors")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+    {
+        let code = first_err
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let msg = first_err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let combined = match (code.is_empty(), msg.is_empty()) {
+            (false, false) => format!("{code}: {msg}"),
+            (true, false) => msg.to_owned(),
+            (false, true) => code.to_owned(),
+            (true, true) => String::new(),
+        };
+        if !combined.is_empty() {
+            return if combined.len() > 240 {
+                format!("{}...", truncate_utf8(&combined, 240))
+            } else {
+                combined
+            };
+        }
+    }
     let first = scrubbed
         .lines()
         .map(str::trim)
@@ -644,7 +691,7 @@ fn summarize_error(details: &str) -> String {
         })
         .unwrap_or("command failed");
     if first.len() > 240 {
-        format!("{}...", &first[..240])
+        format!("{}...", truncate_utf8(first, 240))
     } else {
         first.to_owned()
     }
@@ -760,16 +807,16 @@ fn percent_encode(input: &str) -> String {
 /// Builds a pre-filled GitHub Issue URL as an offline-safe fallback.
 pub fn build_prefilled_issue_url(report: &ErrorReport) -> String {
     let title = format!("[auto-report] {}: {}", report.command, report.error_summary);
-    let title = if title.len() > 120 {
-        &title[..120]
+    let title = truncate_utf8(&title, 120);
+    let rendered = render_markdown(report);
+    let body = if rendered.len() > 3500 {
+        format!(
+            "{}\n... (attach the saved local .md report for full details)\n",
+            truncate_utf8(&rendered, 3500)
+        )
     } else {
-        &title
+        rendered
     };
-    let mut body = render_markdown(report);
-    if body.len() > 3500 {
-        body.truncate(3500);
-        body.push_str("\n... (attach the saved local .md report for full details)\n");
-    }
     format!(
         "{GITHUB_NEW_ISSUE_URL}?labels=bug,auto-report&title={}&body={}",
         percent_encode(title),
@@ -1266,5 +1313,36 @@ mod tests {
         assert!(received.contains("\"schema_version\":1"));
         assert!(received.contains("\"tool\":\"ibcmd-rs\""));
         assert!(received.contains("\"target_kind\":\"InformationRegister\""));
+    }
+
+    #[test]
+    fn cyrillic_utf8_errors_and_json_reports_do_not_panic_and_extract_clean_summary() {
+        let json_err = r#"{
+  "schema_version": 1,
+  "command": "export",
+  "ok": false,
+  "errors": [
+    {
+      "code": "open_failed",
+      "message": "failed to read file: Системе не удается найти указанный путь. (os error 3) password=секрет"
+    }
+  ]
+}"#;
+        let report = build_report(
+            &["ibcmd-rs".to_owned(), "cf".to_owned(), "export".to_owned()],
+            None,
+            2,
+            false,
+            json_err,
+        );
+        assert!(
+            report
+                .error_summary
+                .starts_with("open_failed: failed to read file:")
+        );
+        assert!(!report.error_summary.contains("секрет"));
+        assert!(!report.error_details.contains("секрет"));
+        let url = build_prefilled_issue_url(&report);
+        assert!(url.starts_with(GITHUB_NEW_ISSUE_URL));
     }
 }
