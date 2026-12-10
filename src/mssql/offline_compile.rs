@@ -99,7 +99,8 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let mut adopted_child_appends = std::collections::HashMap::new();
+    let mut adopted_child_syncs =
+        std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
         let fresh = fresh.contains(&relative(xml));
@@ -154,19 +155,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
         // A patch of the base row keeps its children (attributes, tabular
         // sections, ...): an object whose children came or went is compiled
         // base-free -- which an adopted object's XML, holding only what the
-        // extension controls, cannot be.
+        // extension controls, cannot be. Instead, compile the XML as a donor
+        // and sync inline child collections into the patched base row while
+        // preserving the owner's and retained children's native adoption data.
         if adopted && properties.kind != "Form" {
-            if let Some(appends) =
-                adopted_child_appends_for(&metadata, &bytes, row, &properties.kind)?
-            {
-                adopted_child_appends.insert(properties.uuid, appends);
-                donor_paths.push(xml.clone());
-                return Ok(true);
-            }
-            bail!(
-                "{}: children added to or removed from an adopted object are not loaded yet",
-                relative(xml)
-            );
+            let expected_ids = metadata_ids(&String::from_utf8_lossy(&bytes), "uuid=\"");
+            adopted_child_syncs.insert(properties.uuid, expected_ids);
+            donor_paths.push(xml.clone());
+            return Ok(true);
         }
         Ok(false)
     };
@@ -262,25 +258,25 @@ pub(crate) fn compile_source_rows_offline_with_base(
             if let Some(donor) = object
                 .rows
                 .iter()
-                .find(|row| adopted_child_appends.contains_key(&row.file_name))
+                .find(|row| adopted_child_syncs.contains_key(&row.file_name))
             {
                 let id = &donor.file_name;
-                let appends = adopted_child_appends
+                let expected_ids = adopted_child_syncs
                     .remove(id)
-                    .context("missing append plan")?;
+                    .context("missing adopted child sync plan")?;
                 let (_, payload) = rows
                     .iter_mut()
                     .find(|(name, _)| name == id)
                     .context("missing staged adopted descriptor")?;
-                *payload = transplant_appended_children(id, payload, &donor.blob, &appends)?;
+                *payload = sync_adopted_children(id, payload, &donor.blob, &expected_ids)?;
             } else {
                 rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
             }
         }
     }
     anyhow::ensure!(
-        adopted_child_appends.is_empty(),
-        "an adopted child append has no compiled donor descriptor"
+        adopted_child_syncs.is_empty(),
+        "an adopted child sync has no compiled donor descriptor"
     );
     let versions = if has_versions {
         // Both patched and base-free rows changed, including subsystem
@@ -312,137 +308,48 @@ fn metadata_ids(text: &str, marker: &str) -> std::collections::BTreeSet<String> 
         .collect()
 }
 
-struct AdoptedCollectionAppend {
-    class: &'static str,
-    added: Vec<String>,
-}
-
-fn adopted_id(child: &crate::metadata_model::xml::Element) -> Option<String> {
-    let uuid = uuid::Uuid::parse_str(child.attr("uuid")?).ok()?;
-    let base = uuid::Uuid::parse_str(
-        child
-            .path(&["Properties", "ExtendedConfigurationObject"])?
-            .text
-            .trim(),
-    )
-    .ok()?;
-    (is_adopted(child) && !uuid.is_nil() && !base.is_nil() && uuid != base)
-        .then(|| uuid.to_string())
-}
-
-fn adopted_child_appends_for(
-    metadata: &crate::metadata_model::xml::MetadataXml,
-    xml: &[u8],
-    row: &str,
-    kind: &str,
-) -> Result<Option<Vec<AdoptedCollectionAppend>>> {
-    use crate::restructure::caches::{facts::tabular_class, members::attribute_class};
-
-    let (Some(attributes), Some(sections)) = (attribute_class(kind), tabular_class(kind)) else {
-        return Ok(None);
+/// Returns `(count_index, first_collection_index)` for a descriptor or nested
+/// container brace node whose trailing elements are `{class_uuid, count, ...}`
+/// child collections.
+fn collections_layout(node: &Brace) -> Option<(usize, usize)> {
+    let items = node.as_list()?;
+    let candidates: &[(usize, usize)] = if items.first().and_then(Brace::as_atom) == Some("1") {
+        &[(2, 3)]
+    } else {
+        &[(1, 2)]
     };
-    let Some(children) = metadata.object()?.child("ChildObjects") else {
-        return Ok(None);
-    };
-    let before = metadata_ids(row, "{1,0,");
-    let after = metadata_ids(&String::from_utf8_lossy(xml), "uuid=\"");
-    if !before.is_subset(&after) {
-        return Ok(None);
-    }
-    let mut changed = std::collections::BTreeSet::new();
-    let mut appends = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for child in &children.children {
-        let Some(id) = child.attr("uuid").map(str::to_ascii_lowercase) else {
-            continue;
-        };
-        if before.contains(&id) {
-            continue;
-        }
-        let class = match child.name.as_str() {
-            "Attribute"
-                if matches!(
-                    child
-                        .path(&["Properties", "ObjectBelonging"])
-                        .map(|p| p.text.trim()),
-                    None | Some("Own")
-                ) =>
-            {
-                attributes
-            }
-            "TabularSection" if adopted_id(child).is_some() => {
-                // Borrowing an existing base table does not create a new
-                // extension-owned table or fields.
-                for field in child
-                    .child("ChildObjects")
-                    .into_iter()
-                    .flat_map(|p| &p.children)
-                {
-                    let Some(field_id) = adopted_id(field).filter(|_| {
-                        field.name == "Attribute" && field.child("ChildObjects").is_none()
-                    }) else {
-                        return Ok(None);
-                    };
-                    if before.contains(&field_id) || !changed.insert(field_id) {
-                        return Ok(None);
-                    }
-                }
-                sections
-            }
-            _ => return Ok(None),
-        };
-        if !changed.insert(id.clone()) {
-            return Ok(None);
-        }
-        appends.entry(class).or_default().push(id);
-    }
-    Ok(
-        (!appends.is_empty() && after.difference(&before).eq(changed.iter())).then(|| {
-            appends
-                .into_iter()
-                .map(|(class, added)| AdoptedCollectionAppend { class, added })
-                .collect()
-        }),
-    )
-}
-
-fn child_collection(row: &Brace, class: &str) -> Result<usize> {
-    let items = row.as_list().context("descriptor row is not a list")?;
-    let count: usize = items
-        .get(2)
-        .and_then(Brace::as_atom)
-        .context("descriptor row has no collection count")?
-        .parse()?;
-    let collections = items
-        .get(3..)
-        .context("descriptor row has no collections")?;
-    let bounded = collections
-        .get(..count)
-        .context("truncated descriptor collections")?;
-    let mut matches = bounded.iter().enumerate().filter(|(_, collection)| {
-        collection
-            .as_list()
-            .and_then(|items| items.first())
+    for &(count_idx, start_idx) in candidates {
+        let Some(count) = items
+            .get(count_idx)
             .and_then(Brace::as_atom)
-            == Some(class)
-    });
-    let (position, found) = matches.next().context("missing adopted child collection")?;
-    anyhow::ensure!(
-        matches.next().is_none(),
-        "duplicate adopted child collection"
-    );
-    let list = found
-        .as_list()
-        .context("adopted child collection is not a list")?;
-    let entries: usize = list
-        .get(1)
-        .and_then(Brace::as_atom)
-        .context("adopted child collection has no count")?
-        .parse()?;
-    anyhow::ensure!(
-        list.len().checked_sub(2) == Some(entries),
-        "adopted child count mismatch"
-    );
-    Ok(position + 3)
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if items.len() != start_idx + count {
+            continue;
+        }
+        let all_valid = items[start_idx..].iter().all(|collection| {
+            let Some(list) = collection.as_list() else {
+                return false;
+            };
+            let Some(class_id) = list.first().and_then(Brace::as_atom) else {
+                return false;
+            };
+            let Some(entries) = list
+                .get(1)
+                .and_then(Brace::as_atom)
+                .and_then(|value| value.parse::<usize>().ok())
+            else {
+                return false;
+            };
+            uuid::Uuid::parse_str(class_id).is_ok() && list.len() == 2 + entries
+        });
+        if all_valid {
+            return Some((count_idx, start_idx));
+        }
+    }
+    None
 }
 
 /// A current metadata header may have an adoption tail of variable length.
@@ -461,21 +368,158 @@ fn metadata_header_id(node: &Brace) -> Option<&str> {
     fields.iter().find_map(metadata_header_id)
 }
 
-fn native_child_ids(rows: &[Brace]) -> Result<Vec<String>> {
-    rows.iter()
-        .map(|item| {
-            metadata_header_id(item)
-                .map(str::to_ascii_lowercase)
-                .context("adopted child record has no metadata identity")
-        })
-        .collect()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionKind {
+    Empty,
+    InlineRecords,
+    BareRefs,
 }
 
-fn transplant_appended_children(
+fn classify_collection_entries(entries: &[Brace]) -> Result<CollectionKind> {
+    if entries.is_empty() {
+        return Ok(CollectionKind::Empty);
+    }
+    if entries
+        .iter()
+        .all(|item| item.as_list().is_some() && metadata_header_id(item).is_some())
+    {
+        return Ok(CollectionKind::InlineRecords);
+    }
+    if entries.iter().all(|item| {
+        item.as_atom()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    }) {
+        return Ok(CollectionKind::BareRefs);
+    }
+    bail!("unclassified child collection entry shape in adopted descriptor")
+}
+
+fn sync_inline_collection_entries(
+    base_collection: &mut Vec<Brace>,
+    donor_entries: &[Brace],
+) -> Result<()> {
+    let mut base_by_id = std::collections::HashMap::<String, Brace>::new();
+    for item in base_collection.drain(2..) {
+        let id = metadata_header_id(&item)
+            .context("adopted base child record has no metadata identity")?
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            base_by_id.insert(id, item).is_none(),
+            "duplicate child metadata identity in adopted base descriptor"
+        );
+    }
+    let mut rebuilt = Vec::with_capacity(donor_entries.len());
+    for donor_item in donor_entries {
+        let id = metadata_header_id(donor_item)
+            .context("adopted donor child record has no metadata identity")?
+            .to_ascii_lowercase();
+        if let Some(mut retained) = base_by_id.remove(&id) {
+            // If a retained composite child (e.g. TabularSection) also gained
+            // or lost nested inline children, sync them recursively while
+            // preserving the retained child's own adoption header.
+            if collections_layout(&retained).is_some() && collections_layout(donor_item).is_some() {
+                sync_node_inline_collections(&mut retained, donor_item)?;
+            }
+            rebuilt.push(retained);
+        } else {
+            rebuilt.push(donor_item.clone());
+        }
+    }
+    base_collection[1] = Brace::atom(rebuilt.len());
+    base_collection.extend(rebuilt);
+    Ok(())
+}
+
+fn sync_node_inline_collections(base_node: &mut Brace, donor_node: &Brace) -> Result<()> {
+    let Some((base_count_idx, base_start)) = collections_layout(base_node) else {
+        bail!("adopted base descriptor has no valid child collection layout");
+    };
+    let Some((_, donor_start)) = collections_layout(donor_node) else {
+        bail!("adopted donor descriptor has no valid child collection layout");
+    };
+    let donor_items = donor_node
+        .as_list()
+        .context("adopted donor node is not a list")?;
+    let mut donor_by_class = std::collections::HashMap::<String, &[Brace]>::new();
+    for collection in &donor_items[donor_start..] {
+        let list = collection
+            .as_list()
+            .context("donor child collection is not a list")?;
+        let class_id = list[0]
+            .as_atom()
+            .context("donor child collection has no class id")?
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            donor_by_class.insert(class_id, list).is_none(),
+            "duplicate donor child collection"
+        );
+    }
+
+    let base_items = base_node
+        .as_list_mut()
+        .context("adopted base node is not a list")?;
+    let mut seen_classes = std::collections::HashSet::<String>::new();
+    for collection in &mut base_items[base_start..] {
+        let list = collection
+            .as_list_mut()
+            .context("base child collection is not a list")?;
+        let class_id = list[0]
+            .as_atom()
+            .context("base child collection has no class id")?
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            seen_classes.insert(class_id.clone()),
+            "duplicate base child collection"
+        );
+        let base_kind = classify_collection_entries(&list[2..])?;
+        let donor_entries = donor_by_class
+            .get(&class_id)
+            .map(|donor_list| &donor_list[2..])
+            .unwrap_or(&[]);
+        let donor_kind = classify_collection_entries(donor_entries)?;
+        match (base_kind, donor_kind) {
+            (CollectionKind::Empty, CollectionKind::Empty)
+            | (CollectionKind::BareRefs, _)
+            | (_, CollectionKind::BareRefs) => {}
+            (CollectionKind::InlineRecords, CollectionKind::InlineRecords)
+            | (CollectionKind::InlineRecords, CollectionKind::Empty)
+            | (CollectionKind::Empty, CollectionKind::InlineRecords) => {
+                sync_inline_collection_entries(list, donor_entries)?;
+            }
+        }
+    }
+
+    // Append any newly populated inline child collection present in donor but
+    // omitted from base (e.g. an adopted object that previously held 0 collections).
+    let mut appended = 0usize;
+    for collection in &donor_items[donor_start..] {
+        let list = collection
+            .as_list()
+            .context("donor child collection is not a list")?;
+        let class_id = list[0]
+            .as_atom()
+            .context("donor child collection has no class id")?
+            .to_ascii_lowercase();
+        if seen_classes.contains(&class_id) {
+            continue;
+        }
+        if classify_collection_entries(&list[2..])? == CollectionKind::InlineRecords {
+            base_items.push(collection.clone());
+            appended += 1;
+        }
+    }
+    if appended > 0 {
+        let new_count = base_items.len() - base_start;
+        base_items[base_count_idx] = Brace::atom(new_count);
+    }
+    Ok(())
+}
+
+fn sync_adopted_children(
     owner_id: &str,
     base: &[u8],
     donor: &[u8],
-    appends: &[AdoptedCollectionAppend],
+    expected_ids: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<u8>> {
     let mut base = brace::parse_row(&crate::module_blob::inflate_raw(base)?)?;
     let donor = brace::parse_row(&crate::module_blob::inflate_raw(donor)?)?;
@@ -490,26 +534,14 @@ fn transplant_appended_children(
             "adopted descriptor belongs to a different owner"
         );
     }
-    for append in appends {
-        let before = child_collection(&base, append.class)?;
-        let after = child_collection(&donor, append.class)?;
-        let entries = &donor.as_list().context("missing donor row")?[after]
-            .as_list()
-            .context("missing donor children")?[2..];
-        let row = base.as_list_mut().context("missing adopted base row")?;
-        let existing = row[before].as_list_mut().context("missing base children")?;
-        let retained_ids = native_child_ids(&existing[2..])?;
-        let donor_ids = native_child_ids(entries)?;
-        anyhow::ensure!(
-            donor_ids
-                .iter()
-                .eq(retained_ids.iter().chain(&append.added)),
-            "adopted child updates may only append records in metadata order"
-        );
-        existing.extend_from_slice(&entries[retained_ids.len()..]);
-        existing[1] = Brace::atom(donor_ids.len());
-    }
-    crate::module_blob::deflate_raw(&brace::serialize_row(&base))
+    sync_node_inline_collections(&mut base, &donor)?;
+    let serialized = brace::serialize_row(&base);
+    let actual_ids = metadata_ids(&String::from_utf8_lossy(&serialized), "{1,0,");
+    anyhow::ensure!(
+        actual_ids == *expected_ids,
+        "synced adopted descriptor child identities do not match source XML"
+    );
+    crate::module_blob::deflate_raw(&serialized)
 }
 
 /// The staging patch preserves child collections, including their headers.
@@ -1266,6 +1298,60 @@ mod adopted_base_free_tests {
             own_names.len(),
             base_names.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_adopted_children_adds_removes_and_recursively_syncs_preserving_retained_payloads()
+    -> Result<()> {
+        const OWNER: &str = "ad6b03e9-9cb4-4494-9294-f7bef7724cb5";
+        const ATTR_CLASS: &str = "cf4abea7-37b2-11d4-940f-008048da11f9";
+        const TS_CLASS: &str = "932159f9-95b2-4e76-a8dd-8849fe5c5ded";
+        const TS_ATTR_CLASS: &str = "888744e1-b616-11d4-9436-004095e12fc7";
+        const FORM_CLASS: &str = "d5b0e5ed-256d-401c-9c36-f630cafd8a62";
+        const FORM_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+        const ATTR_KEEP: &str = "22222222-2222-4222-8222-222222222201";
+        const ATTR_DROP: &str = "22222222-2222-4222-8222-222222222202";
+        const ATTR_ADD: &str = "22222222-2222-4222-8222-222222222203";
+
+        const TS_KEEP: &str = "33333333-3333-4333-8333-333333333301";
+        const TS_A_KEEP: &str = "33333333-3333-4333-8333-333333333302";
+        const TS_A_DROP: &str = "33333333-3333-4333-8333-333333333303";
+        const TS_A_ADD: &str = "33333333-3333-4333-8333-333333333304";
+
+        let base_text = format!(
+            "\u{feff}{{1,{{56,{{0,{{3,{{1,0,{OWNER}}},\"Owner\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},\"OWNER_NATIVE_MARKER\"}},3,{{{ATTR_CLASS},2,{{{{0,{{3,{{1,0,{ATTR_KEEP}}},\"Keep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"KEEP_NATIVE_MARKER\"}}}},{{{{0,{{3,{{1,0,{ATTR_DROP}}},\"Drop\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}}}}}},{{{TS_CLASS},1,{{{{0,{{3,{{1,0,{TS_KEEP}}},\"Lines\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"TS_NATIVE_MARKER\"}},1,{{{TS_ATTR_CLASS},2,{{{{0,{{3,{{1,0,{TS_A_KEEP}}},\"LineKeep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"LINE_KEEP_NATIVE\"}}}},{{{{0,{{3,{{1,0,{TS_A_DROP}}},\"LineDrop\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}}}}}}}}}},{{{FORM_CLASS},1,{FORM_ID}}}}}"
+        );
+        let donor_text = format!(
+            "\u{feff}{{1,{{56,{{0,{{3,{{1,0,{OWNER}}},\"Owner\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},\"DONOR_OWNER_DEFAULT\"}},3,{{{ATTR_CLASS},2,{{{{0,{{3,{{1,0,{ATTR_KEEP}}},\"Keep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_KEEP_DEFAULT\"}}}},{{{{0,{{3,{{1,0,{ATTR_ADD}}},\"Added\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"ADDED_FROM_DONOR\"}}}}}},{{{TS_CLASS},1,{{{{0,{{3,{{1,0,{TS_KEEP}}},\"Lines\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_TS_DEFAULT\"}},1,{{{TS_ATTR_CLASS},2,{{{{0,{{3,{{1,0,{TS_A_KEEP}}},\"LineKeep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_LINE_DEFAULT\"}}}},{{{{0,{{3,{{1,0,{TS_A_ADD}}},\"LineAdd\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"LINE_ADD_FROM_DONOR\"}}}}}}}}}},{{{FORM_CLASS},1,{FORM_ID}}}}}"
+        );
+
+        let base_packed = crate::module_blob::deflate_raw(base_text.as_bytes())?;
+        let donor_packed = crate::module_blob::deflate_raw(donor_text.as_bytes())?;
+        let expected = [OWNER, ATTR_KEEP, ATTR_ADD, TS_KEEP, TS_A_KEEP, TS_A_ADD]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let synced_packed = sync_adopted_children(OWNER, &base_packed, &donor_packed, &expected)?;
+        let synced = String::from_utf8(crate::module_blob::inflate_raw(&synced_packed)?)?;
+
+        assert!(synced.contains("OWNER_NATIVE_MARKER"), "{synced}");
+        assert!(!synced.contains("DONOR_OWNER_DEFAULT"), "{synced}");
+        assert!(synced.contains("KEEP_NATIVE_MARKER"), "{synced}");
+        assert!(!synced.contains("DONOR_KEEP_DEFAULT"), "{synced}");
+        assert!(synced.contains("ADDED_FROM_DONOR"), "{synced}");
+        assert!(!synced.contains(ATTR_DROP), "{synced}");
+        assert!(synced.contains("TS_NATIVE_MARKER"), "{synced}");
+        assert!(synced.contains("LINE_KEEP_NATIVE"), "{synced}");
+        assert!(synced.contains("LINE_ADD_FROM_DONOR"), "{synced}");
+        assert!(!synced.contains(TS_A_DROP), "{synced}");
+        assert!(synced.contains(FORM_ID), "{synced}");
+
+        // Mismatched expected identity set fails closed.
+        let mut bad_expected = expected;
+        bad_expected.insert("99999999-9999-4999-8999-999999999999".into());
+        assert!(sync_adopted_children(OWNER, &base_packed, &donor_packed, &bad_expected).is_err());
         Ok(())
     }
 }
