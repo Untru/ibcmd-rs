@@ -921,6 +921,15 @@ fn read_fields(
             let mut pending = vec![(root, root_scope)];
             while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
+                    // Designer XML extension forms embed the inherited base-form
+                    // snapshot under `<Form><BaseForm ...>`; skip it so its
+                    // frozen members do not collide with the live form's members.
+                    if options.format == TranslationSourceFormat::DesignerXml
+                        && std::ptr::eq(parent, root)
+                        && child.name().local() == "BaseForm"
+                    {
+                        continue;
+                    }
                     let child_scope = scope.with_element(child);
                     if let Some(prefix) = form_member(options.format, parent, child)? {
                         add_fields(

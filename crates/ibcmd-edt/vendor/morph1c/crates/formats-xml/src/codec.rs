@@ -475,14 +475,19 @@ pub(crate) fn decode_with_codec(
         },
         Codec::Value(dialect) => match located {
             // Host уже claimed `locate`'ом; value_codec разбирает xsi-атрибут+скаляр.
-            // Хост присутствует ВСЕГДА (это значение, не Absent); отсутствие host →
-            // Absent (поле опционально, но в Constant required → host есть всегда).
+            // В EDT `<minValue>` / `<maxValue>` / `<fillValue>` могут отсутствовать при Undefined.
             Located::Element(host) => match value_codec::decode(*dialect, host) {
                 Ok(v) => Decoded::Present(v),
                 Err(e) => Decoded::Error(e),
             },
             Located::Attr(_) => Decoded::Error("Value codec on attribute is unsupported".into()),
             Located::PrefixMismatch { local, want, got } => prefix_err(&local, want, &got),
+            Located::Absent if matches!(dialect, value_codec::ValueDialect::Edt) => {
+                Decoded::Present(PropertyValue::Value(morph1c_core::ir::value::ValueSpec {
+                    kind: morph1c_core::ir::value::ValueScalarKind::Undefined,
+                    scalar: None,
+                }))
+            }
             Located::Absent => Decoded::Absent,
         },
         Codec::MetadataColor(dialect) => match located {

@@ -149,11 +149,19 @@ fn base_lookup(field: FieldId) -> Option<FieldProjection> {
             &["ChoiceParameterLinks"],
             Codec::ChoiceParameterLinks(formats_xml::choice_param_links::LinksDialect::Designer),
         ),
-        irc::F_CHOICE_PARAMETERS => fp(&["ChoiceParameters"], Codec::PlainText),
+        irc::F_CHOICE_PARAMETERS => fp(
+            &["ChoiceParameters"],
+            Codec::ChoiceParameters(
+                formats_xml::choice_parameters::ChoiceParametersDialect::Designer,
+            ),
+        ),
         irc::F_QUICK_CHOICE => fp(&["QuickChoice"], Codec::EnumText),
         irc::F_CREATE_ON_INPUT => fp(&["CreateOnInput"], Codec::EnumText),
         irc::F_CHOICE_FORM => fp(&["ChoiceForm"], Codec::PlainText),
-        irc::F_LINK_BY_TYPE => fp(&["LinkByType"], Codec::PlainText),
+        irc::F_LINK_BY_TYPE => fp(
+            &["LinkByType"],
+            Codec::LinkByType(formats_xml::link_by_type::LinkByTypeDialect::Designer),
+        ),
         irc::F_CHOICE_HISTORY_ON_INPUT => fp(&["ChoiceHistoryOnInput"], Codec::EnumText),
         irc::F_INDEXING => fp(&["Indexing"], Codec::EnumText),
         irc::F_FULL_TEXT_SEARCH => fp(&["FullTextSearch"], Codec::EnumText),
