@@ -147,6 +147,10 @@ impl ExtensionRootVersionLayout {
     pub const PAYLOAD_MEMBERS: usize = 2;
     pub const PROPERTIES_TAG: usize = 0;
     pub const HEADER: usize = 1;
+    pub const HEADER_SYNONYM: usize = 3;
+    pub const HEADER_COMMENT: usize = 4;
+    pub const DETAILED_INFORMATION: usize = 4;
+    pub const BRIEF_INFORMATION: usize = 5;
     pub const VERSION: usize = 15;
     pub const DEFAULT_ROLES: usize = 39;
     pub const DEFAULT_ROLES_PROPERTY_GUID: &'static str = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
