@@ -103,6 +103,7 @@ use crate::sql::{
 
 pub mod base_free_cf;
 pub mod cf_load_stage;
+mod common_module_add;
 mod delta_stage;
 mod import_guard;
 pub(crate) use import_guard::PreparedImport;
@@ -4220,6 +4221,20 @@ fn stage_source_objects_patch(
         source_stage_sql(args)?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
+    if !offline
+        && exact_stage_guard.is_none()
+        && let Some(report) = common_module_add::try_stage_new_common_modules(
+            args,
+            selection,
+            &sql,
+            original,
+            snapshot,
+            &metadata_xmls,
+            &common_module_xmls,
+        )?
+    {
+        return Ok(report);
+    }
     // What the target's rows cannot carry is built from the tree: the
     // objects it lacks, the descriptors that differ, the removals
     // (`override_stage`). Only a bulk stage against a database can.

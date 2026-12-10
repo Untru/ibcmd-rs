@@ -984,15 +984,7 @@ impl State {
                 };
                 let matched_files: Vec<String> = all_files
                     .into_iter()
-                    .filter(|path| {
-                        selectors.iter().any(|prefix| {
-                            let clean = prefix.trim_end_matches('/');
-                            path == clean
-                                || path
-                                    .strip_prefix(clean)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    })
+                    .filter(|path| matches_import_selectors(path, &selectors))
                     .collect();
                 if matched_files.is_empty() && !params.changed {
                     return Err(RpcError::invalid_params(
@@ -1180,6 +1172,16 @@ fn hash_source_files(
     Ok(out)
 }
 
+fn matches_import_selectors(path: &str, selectors: &[&str]) -> bool {
+    selectors.iter().any(|prefix| {
+        let clean = prefix.trim_end_matches('/');
+        path == clean
+            || path
+                .strip_prefix(clean)
+                .is_some_and(|rest| rest.starts_with('/') || rest.eq_ignore_ascii_case(".xml"))
+    })
+}
+
 fn verify_source_fingerprints(
     source_dir: &std::path::Path,
     prefixes: &[String],
@@ -1194,15 +1196,7 @@ fn verify_source_fingerprints(
     };
     let current_files: Vec<String> = all_files
         .into_iter()
-        .filter(|path| {
-            selectors.iter().any(|prefix| {
-                let clean = prefix.trim_end_matches('/');
-                path == clean
-                    || path
-                        .strip_prefix(clean)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-        })
+        .filter(|path| matches_import_selectors(path, &selectors))
         .collect();
     let current = hash_source_files(source_dir, &current_files)?;
     anyhow::ensure!(
@@ -1273,5 +1267,22 @@ mod import_error_tests {
         assert_eq!(response.code, codes::IMPORT_PUBLISHED_RECOVERY_REQUIRED);
         assert!(!response.message.contains("sentinel"));
         assert!(response.message.contains("published"));
+    }
+
+    #[test]
+    fn import_selectors_match_object_metadata_xml_and_nested_files() {
+        let selectors = ["CommonModules/NewStub"];
+        assert!(matches_import_selectors(
+            "CommonModules/NewStub.xml",
+            &selectors
+        ));
+        assert!(matches_import_selectors(
+            "CommonModules/NewStub/Ext/Module.bsl",
+            &selectors
+        ));
+        assert!(!matches_import_selectors(
+            "CommonModules/NewStubExtra.xml",
+            &selectors
+        ));
     }
 }

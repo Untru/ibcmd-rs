@@ -25,7 +25,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::metadata_model::brace::{Brace, parse_row};
-use crate::metadata_model::export::names::{owned_groups, remove_owned};
+use crate::metadata_model::export::names::{
+    OwnedGroup, owned_groups, remove_owned, root_class_kinds,
+};
 use crate::sql::{SqlClient, SqlParam, SqlValue};
 
 use super::gate::GateBlocker;
@@ -205,9 +207,131 @@ pub(super) fn describe(
 /// The owner side of new objects: how its staged descriptor differs from the
 /// active one.
 struct OwnerDelta {
-    staged_groups: Vec<crate::metadata_model::export::names::OwnedGroup>,
+    staged_groups: Vec<OwnedGroup>,
     /// `(uuid, class, kind)` of every object the staged descriptor adds.
     added: Vec<(String, String, &'static str)>,
+}
+
+fn common_module_class() -> &'static str {
+    root_class_kinds()
+        .iter()
+        .find_map(|&(class, kind)| (kind == "CommonModule").then_some(class))
+        .expect("CommonModule is a top-level metadata class")
+}
+
+/// The `CommonModule` collection inside a `Configuration` root descriptor
+/// (`{2, {<cfg>}, ..., {section0_class, {1, props, count, ..., {0fe48980-..., N, ...}}}, ...}`).
+fn root_common_module_group(row: &Brace) -> Option<OwnedGroup> {
+    let items = row.as_list()?;
+    if items.first().and_then(Brace::as_atom) != Some("2") {
+        return None;
+    }
+    let body = items.get(3)?.as_list()?.get(1)?.as_list()?;
+    if body.first().and_then(Brace::as_atom) != Some("1") || body.len() <= 3 {
+        return None;
+    }
+    let class = common_module_class();
+    let mut found = None;
+    for slot in &body[3..] {
+        let Some(members) = slot.as_list() else {
+            continue;
+        };
+        if members.first().and_then(Brace::as_atom) != Some(class) {
+            continue;
+        }
+        let count = members
+            .get(1)
+            .and_then(Brace::as_atom)?
+            .parse::<usize>()
+            .ok()?;
+        if members.len() != count + 2 || !members[2..].iter().all(|m| m.as_atom().is_some()) {
+            return None;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(OwnedGroup {
+            class: class.to_owned(),
+            kind: "CommonModule",
+            members: members[2..]
+                .iter()
+                .filter_map(Brace::as_atom)
+                .map(str::to_ascii_lowercase)
+                .collect(),
+        });
+    }
+    found
+}
+
+/// Removes the given `CommonModule` UUIDs (lower-cased) from the `Configuration`
+/// root descriptor's `CommonModule` collection and keeps its count in step.
+fn remove_root_common_modules(row: &mut Brace, remove: &HashSet<String>) -> usize {
+    let Some(items) = row.as_list_mut() else {
+        return 0;
+    };
+    if items.first().and_then(Brace::as_atom) != Some("2") {
+        return 0;
+    }
+    let Some(body) = items
+        .get_mut(3)
+        .and_then(Brace::as_list_mut)
+        .and_then(|section| section.get_mut(1))
+        .and_then(Brace::as_list_mut)
+    else {
+        return 0;
+    };
+    if body.first().and_then(Brace::as_atom) != Some("1") || body.len() <= 3 {
+        return 0;
+    }
+    let class = common_module_class();
+    let mut match_index = None;
+    for (idx, slot) in body[3..].iter().enumerate() {
+        let Some(members) = slot.as_list() else {
+            continue;
+        };
+        if members.first().and_then(Brace::as_atom) != Some(class) {
+            continue;
+        }
+        let Some(count) = members
+            .get(1)
+            .and_then(Brace::as_atom)
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return 0;
+        };
+        if members.len() != count + 2 || !members[2..].iter().all(|m| m.as_atom().is_some()) {
+            return 0;
+        }
+        if match_index.is_some() {
+            return 0;
+        }
+        match_index = Some(3 + idx);
+    }
+    let Some(slot_index) = match_index else {
+        return 0;
+    };
+    let members = body[slot_index].as_list_mut().expect("checked above");
+    let before = members.len() - 2;
+    let mut index = 0usize;
+    members.retain(|member| {
+        let keep = index < 2
+            || member
+                .as_atom()
+                .is_none_or(|uuid| !remove.contains(&uuid.to_ascii_lowercase()));
+        index += 1;
+        keep
+    });
+    let after = members.len() - 2;
+    members[1] = Brace::Atom(after.to_string());
+    before - after
+}
+
+fn owner_groups(row: &Brace) -> Vec<OwnedGroup> {
+    let mut groups = owned_groups(row);
+    if let Some(common_modules) = root_common_module_group(row) {
+        groups.push(common_modules);
+    }
+    groups
 }
 
 fn blocker(blockers: &mut Vec<GateBlocker>, row: &str, reason: impl Into<String>) {
@@ -317,8 +441,8 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
             blocker(&mut blockers, owner, "a descriptor that does not parse");
             continue;
         };
-        let staged_groups = owned_groups(&staged_tree);
-        let active_groups = owned_groups(&active_tree);
+        let staged_groups = owner_groups(&staged_tree);
+        let active_groups = owner_groups(&active_tree);
         let active_members: HashSet<(String, String)> = active_groups
             .iter()
             .flat_map(|group| {
@@ -363,12 +487,12 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
                     ok = false;
                     continue;
                 }
-                if !matches!(group.kind, "Form" | "Template") {
+                if !matches!(group.kind, "Form" | "Template" | "CommonModule") {
                     blocker(
                         &mut blockers,
                         member,
                         format!(
-                            "a new {}: only a new form or template is supported",
+                            "a new {}: only a new form, template or common module is supported",
                             group.kind.to_lowercase()
                         ),
                     );
@@ -384,11 +508,12 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
         let mut stripped = staged_tree.clone();
         let added_set: HashSet<String> = added.iter().map(|(uuid, _, _)| uuid.clone()).collect();
         remove_owned(&mut stripped, &added_set);
+        remove_root_common_modules(&mut stripped, &added_set);
         if stripped != active_tree {
             blocker(
                 &mut blockers,
                 owner,
-                "the descriptor changes more than the list of its forms and templates: a metadata change, possibly structural",
+                "the descriptor changes more than the list of its forms, templates and common modules: a metadata change, possibly structural",
             );
             continue;
         }
@@ -457,17 +582,27 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
             .map(|(row, _, suffix)| (*row, suffix.as_str()))
             .collect();
         bodies.sort_by_key(|(_, suffix)| suffix.to_owned());
-        let allowed: &[&str] = if kind == "Form" { &["0", "1"] } else { &["0"] };
+        let (allowed, require_zero): (&[&str], bool) = match kind {
+            "Form" => (&["0", "1"], true),
+            "CommonModule" => (&["0"], false),
+            _ => (&["0"], true),
+        };
         let suffixes: Vec<&str> = bodies.iter().map(|(_, suffix)| *suffix).collect();
-        if !suffixes.contains(&"0") || suffixes.iter().any(|suffix| !allowed.contains(suffix)) {
+        if (require_zero && !suffixes.contains(&"0"))
+            || suffixes.iter().any(|suffix| !allowed.contains(suffix))
+        {
+            let expected = if require_zero {
+                format!("only {allowed:?} (with .0) are supported")
+            } else {
+                format!("only {allowed:?} (optional) are supported")
+            };
             blocker(
                 &mut blockers,
                 &row.name,
                 format!(
-                    "a new {} with the body rows {:?}: only {:?} (with .0) are supported",
+                    "a new {} with the body rows {:?}: {expected}",
                     kind.to_lowercase(),
                     suffixes,
-                    allowed
                 ),
             );
             continue;
@@ -910,30 +1045,36 @@ fn plan_search_info(
     // order the other owners of the kind list them), then their list order.
     let mut insertions: Vec<Insertion> = Vec::new();
     for (at, mut records) in pending {
-        if let Some(first) = records.first() {
-            let owner_kind = main.records[main
-                .index_of(&first.1.parent)
-                .expect("a new record's owner is in the row")]
-            .kind;
-            let order = main.child_order(owner_kind)?;
-            let mut failure = None;
-            records.sort_by(|(left_position, left), (right_position, right)| {
-                if left.kind == right.kind {
-                    return left_position.cmp(right_position);
+        if records.len() > 1 {
+            let first_kind = records[0].1.kind;
+            let mixed_kinds = records.iter().any(|(_, record)| record.kind != first_kind);
+            if mixed_kinds {
+                let owner_kind = main.records[main
+                    .index_of(&records[0].1.parent)
+                    .expect("a new record's owner is in the row")]
+                .kind;
+                let order = main.child_order(owner_kind)?;
+                let mut failure = None;
+                records.sort_by(|(left_position, left), (right_position, right)| {
+                    if left.kind == right.kind {
+                        return left_position.cmp(right_position);
+                    }
+                    if order.contains(&(left.kind, right.kind)) {
+                        std::cmp::Ordering::Less
+                    } else if order.contains(&(right.kind, left.kind)) {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        failure = Some((left.kind, right.kind));
+                        std::cmp::Ordering::Equal
+                    }
+                });
+                if let Some((left, right)) = failure {
+                    anyhow::bail!(
+                        "the order of new children of kind {left} and {right} of one owner is unknown"
+                    );
                 }
-                if order.contains(&(left.kind, right.kind)) {
-                    std::cmp::Ordering::Less
-                } else if order.contains(&(right.kind, left.kind)) {
-                    std::cmp::Ordering::Greater
-                } else {
-                    failure = Some((left.kind, right.kind));
-                    std::cmp::Ordering::Equal
-                }
-            });
-            if let Some((left, right)) = failure {
-                anyhow::bail!(
-                    "the order of new children of kind {left} and {right} of one owner is unknown"
-                );
+            } else {
+                records.sort_by_key(|(position, _)| *position);
             }
         }
         insertions.push(Insertion {
