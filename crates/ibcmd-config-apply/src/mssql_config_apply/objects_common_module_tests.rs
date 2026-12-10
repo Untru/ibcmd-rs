@@ -310,3 +310,304 @@ fn a_new_common_module_with_unknown_body_or_root_property_edit_is_refused() {
         analysis.blockers
     );
 }
+
+const ROLE_CLASS: &str = "09736b02-9cac-4e3f-b4f7-d3e9576ab948";
+const EVENT_SUB_CLASS: &str = "4e828da6-0f44-4b5b-b1c0-a2b3cfe7bdcc";
+const HTTP_SVC_CLASS: &str = "0fffc09c-8f4c-47cc-b41c-8d5c5a221d79";
+const COMMON_FORM_CLASS: &str = "07ee8426-87f1-11d5-b99c-0050bae0a95d";
+
+const OLD_ROLE: &str = "22222222-2222-4333-8444-555555555551";
+const NEW_ROLE: &str = "22222222-2222-4333-8444-555555555552";
+const OLD_EVENT_SUB: &str = "33333333-2222-4333-8444-555555555551";
+const NEW_EVENT_SUB: &str = "33333333-2222-4333-8444-555555555552";
+const OLD_HTTP_SVC: &str = "44444444-2222-4333-8444-555555555551";
+const NEW_HTTP_SVC: &str = "44444444-2222-4333-8444-555555555552";
+const NESTED_URL_TPL: &str = "44444444-2222-4333-8444-555555555553";
+const OLD_COMMON_FORM: &str = "55555555-2222-4333-8444-555555555551";
+const NEW_COMMON_FORM: &str = "55555555-2222-4333-8444-555555555552";
+
+fn multi_kind_root_descriptor(
+    roles: &[&str],
+    event_subs: &[&str],
+    http_svcs: &[&str],
+    common_forms: &[&str],
+) -> String {
+    let slot = |class: &str, ids: &[&str]| {
+        if ids.is_empty() {
+            format!("{{{class},0}}")
+        } else {
+            format!("{{{class},{},{}}}", ids.len(), ids.join(","))
+        }
+    };
+    let s0 = format!(
+        "{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{75,\"v1\"}},3,{},{},{}}}}}",
+        slot(ROLE_CLASS, roles),
+        slot(EVENT_SUB_CLASS, event_subs),
+        slot(HTTP_SVC_CLASS, http_svcs),
+    );
+    let s1 = format!(
+        "{{07ee8426-87f1-11d5-b99c-0050bae0a95d,{{6,{{1,{{1}},1,{}}}}}}}",
+        slot(COMMON_FORM_CLASS, common_forms),
+    );
+    format!("\u{feff}{{2,{{{CFG_ROOT}}},2,{s0},{s1},0}}")
+}
+
+fn multi_kind_search_information() -> String {
+    let record = |uuid: &str, parent: &str, kind: usize, name: &str| {
+        format!("{uuid},{parent},{kind},\"{name}\",\r\n{{1,1,\r\n{{\"en\",\"{name}\"}}\r\n}},0,0")
+    };
+    let records = [
+        record(CFG_ROOT, NIL, 0, "Configuration"),
+        record(OLD_ROLE, CFG_ROOT, 1, "ExistingRole"),
+        record(OLD_EVENT_SUB, CFG_ROOT, 2, "ExistingEventSub"),
+        record(OLD_HTTP_SVC, CFG_ROOT, 3, "ExistingApi"),
+        record(OLD_COMMON_FORM, CFG_ROOT, 4, "ExistingForm"),
+    ];
+    format!(
+        "\u{feff}{{4,\r\n{{5,cf4abeab-37b2-11d4-940f-008048da11f9,{ROLE_CLASS},{EVENT_SUB_CLASS},{HTTP_SVC_CLASS},{COMMON_FORM_CLASS}}},\r\n{{{},{}}}\r\n}}",
+        records.len(),
+        records.join(",")
+    )
+}
+
+#[test]
+fn multiple_registry_only_kinds_are_accepted_in_one_batch() {
+    let mut client = Canned::default();
+    let db = "[testdb].dbo";
+    let staged_root = multi_kind_root_descriptor(
+        &[OLD_ROLE, NEW_ROLE],
+        &[OLD_EVENT_SUB, NEW_EVENT_SUB],
+        &[OLD_HTTP_SVC, NEW_HTTP_SVC],
+        &[OLD_COMMON_FORM],
+    );
+    let active_root = multi_kind_root_descriptor(
+        &[OLD_ROLE],
+        &[OLD_EVENT_SUB],
+        &[OLD_HTTP_SVC],
+        &[OLD_COMMON_FORM],
+    );
+    client.rule(
+        SCAN,
+        None,
+        vec![
+            vec![text(CFG_ROOT), blob(&staged_root)],
+            vec![
+                text(NEW_ROLE),
+                blob(&common_module_descriptor(NEW_ROLE, "AddedRole")),
+            ],
+            vec![
+                text(NEW_EVENT_SUB),
+                blob(&common_module_descriptor(NEW_EVENT_SUB, "AddedEventSub")),
+            ],
+            vec![
+                text(NEW_HTTP_SVC),
+                blob(&common_module_descriptor(NEW_HTTP_SVC, "AddedApi")),
+            ],
+        ],
+    );
+    client.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&active_root)]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE PartNo = 0 AND FileName LIKE"),
+        None,
+        vec![vec![
+            text("1a621f0f-5568-4183-bd9f-f6ef670e7090.si"),
+            SqlValue::Int(100),
+            text("AA"),
+            blob(&multi_kind_search_information()),
+        ]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = @P1 AND PartNo <> 0"),
+        None,
+        vec![vec![SqlValue::Int(0)]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = N'siVersions'"),
+        None,
+        vec![vec![
+            SqlValue::Int(10),
+            text("BB"),
+            SqlValue::Binary(si_versions().into_bytes()),
+        ]],
+    );
+    let staged = vec![
+        row(CFG_ROOT),
+        row(NEW_ROLE),
+        row(&format!("{NEW_ROLE}.0")),
+        row(NEW_EVENT_SUB),
+        row(NEW_HTTP_SVC),
+        row(&format!("{NEW_HTTP_SVC}.0")),
+    ];
+    let active = HashMap::from([((CFG_ROOT.to_owned(), 0), row(CFG_ROOT))]);
+    let analysis = analyze(&AnalysisInput {
+        client: &client,
+        database: "testdb",
+        staged: &staged,
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(analysis.blockers.is_empty(), "{:?}", analysis.blockers);
+    assert_eq!(analysis.new.objects.len(), 3);
+    assert_eq!(analysis.new.kinds[NEW_ROLE], "Role");
+    assert_eq!(analysis.new.kinds[NEW_EVENT_SUB], "EventSubscription");
+    assert_eq!(analysis.new.kinds[NEW_HTTP_SVC], "HTTPService");
+    assert_eq!(analysis.new.search_info_records, 3);
+}
+
+#[test]
+fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_is_refused() {
+    // 1. HTTPService with an embedded URLTemplate header must be refused fail-closed.
+    let mut client = Canned::default();
+    let db = "[testdb].dbo";
+    let http_with_nested = format!(
+        "\u{feff}{{1,{{12,{{3,{{1,0,{NEW_HTTP_SVC}}},\"NestedApi\",{{1,\"en\",\"NestedApi\"}},\"\",0,0,{NIL},0}},{{3,{{1,0,{NESTED_URL_TPL}}},\"V1\",{{1,\"en\",\"V1\"}},\"\",0,0,{NIL},0}}}},0}}"
+    );
+    client.rule(
+        SCAN,
+        None,
+        vec![
+            vec![
+                text(CFG_ROOT),
+                blob(&multi_kind_root_descriptor(
+                    &[OLD_ROLE],
+                    &[OLD_EVENT_SUB],
+                    &[OLD_HTTP_SVC, NEW_HTTP_SVC],
+                    &[OLD_COMMON_FORM],
+                )),
+            ],
+            vec![text(NEW_HTTP_SVC), blob(&http_with_nested)],
+        ],
+    );
+    client.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&multi_kind_root_descriptor(
+            &[OLD_ROLE],
+            &[OLD_EVENT_SUB],
+            &[OLD_HTTP_SVC],
+            &[OLD_COMMON_FORM],
+        ))]],
+    );
+    let active = HashMap::from([((CFG_ROOT.to_owned(), 0), row(CFG_ROOT))]);
+    let analysis = analyze(&AnalysisInput {
+        client: &client,
+        database: "testdb",
+        staged: &[row(CFG_ROOT), row(NEW_HTTP_SVC)],
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(
+        analysis
+            .blockers
+            .iter()
+            .any(|b| b.row == NEW_HTTP_SVC && b.reason.contains("nested child objects")),
+        "{:?}",
+        analysis.blockers
+    );
+
+    // 2. EventSubscription with an unexpected .0 body row is refused.
+    let mut client2 = Canned::default();
+    client2.rule(
+        SCAN,
+        None,
+        vec![
+            vec![
+                text(CFG_ROOT),
+                blob(&multi_kind_root_descriptor(
+                    &[OLD_ROLE],
+                    &[OLD_EVENT_SUB, NEW_EVENT_SUB],
+                    &[OLD_HTTP_SVC],
+                    &[OLD_COMMON_FORM],
+                )),
+            ],
+            vec![
+                text(NEW_EVENT_SUB),
+                blob(&common_module_descriptor(NEW_EVENT_SUB, "BadEventSub")),
+            ],
+        ],
+    );
+    client2.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&multi_kind_root_descriptor(
+            &[OLD_ROLE],
+            &[OLD_EVENT_SUB],
+            &[OLD_HTTP_SVC],
+            &[OLD_COMMON_FORM],
+        ))]],
+    );
+    let analysis2 = analyze(&AnalysisInput {
+        client: &client2,
+        database: "testdb",
+        staged: &[
+            row(CFG_ROOT),
+            row(NEW_EVENT_SUB),
+            row(&format!("{NEW_EVENT_SUB}.0")),
+        ],
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(
+        analysis2
+            .blockers
+            .iter()
+            .any(|b| b.row == NEW_EVENT_SUB && b.reason.contains("no body rows")),
+        "{:?}",
+        analysis2.blockers
+    );
+
+    // 3. CommonForm (requires HELP_PROPS cache) stays refused in registry-only apply.
+    let mut client3 = Canned::default();
+    client3.rule(
+        SCAN,
+        None,
+        vec![
+            vec![
+                text(CFG_ROOT),
+                blob(&multi_kind_root_descriptor(
+                    &[OLD_ROLE],
+                    &[OLD_EVENT_SUB],
+                    &[OLD_HTTP_SVC],
+                    &[OLD_COMMON_FORM, NEW_COMMON_FORM],
+                )),
+            ],
+            vec![
+                text(NEW_COMMON_FORM),
+                blob(&common_module_descriptor(NEW_COMMON_FORM, "NewCommonForm")),
+            ],
+        ],
+    );
+    client3.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&multi_kind_root_descriptor(
+            &[OLD_ROLE],
+            &[OLD_EVENT_SUB],
+            &[OLD_HTTP_SVC],
+            &[OLD_COMMON_FORM],
+        ))]],
+    );
+    let analysis3 = analyze(&AnalysisInput {
+        client: &client3,
+        database: "testdb",
+        staged: &[row(CFG_ROOT), row(NEW_COMMON_FORM)],
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(
+        analysis3
+            .blockers
+            .iter()
+            .any(|b| b.row == NEW_COMMON_FORM && b.reason.contains("registry-only non-storage")),
+        "{:?}",
+        analysis3.blockers
+    );
+}

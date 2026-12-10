@@ -47,6 +47,60 @@ pub const COMMON_MODULE_KIND: &str = "CommonModule";
 pub const DEFINED_TYPE_KIND: &str = "DefinedType";
 pub const CONSTANT_CLASS: &str = "0195e80c-b157-11d4-9435-004095e12fc7";
 pub const FUNCTIONAL_OPTION_KIND: &str = "FunctionalOption";
+pub const EVENT_SUBSCRIPTION_KIND: &str = "EventSubscription";
+pub const FUNCTIONAL_OPTIONS_PARAMETER_KIND: &str = "FunctionalOptionsParameter";
+pub const SESSION_PARAMETER_KIND: &str = "SessionParameter";
+pub const STYLE_ITEM_KIND: &str = "StyleItem";
+pub const STYLE_KIND: &str = "Style";
+pub const INTERFACE_KIND: &str = crate::interface::InterfaceLayout::KIND;
+pub const XDTO_PACKAGE_KIND: &str = "XDTOPackage";
+pub const DOCUMENT_NUMERATOR_KIND: &str = "DocumentNumerator";
+
+/// Top-level metadata kinds whose creation requires no database tables, no
+/// `DBNames` allocation, and no derived `Params/*.si` caches beyond the main
+/// search-information registry row and `siVersions`.
+pub const REGISTRY_ONLY_ROOT_KINDS: &[&str] = &[
+    COMMON_MODULE_KIND,
+    COMMON_PICTURE_KIND,
+    COMMON_TEMPLATE_KIND,
+    ROLE_KIND,
+    XDTO_PACKAGE_KIND,
+    STYLE_KIND,
+    HTTP_SERVICE_KIND,
+    WEB_SERVICE_KIND,
+    EVENT_SUBSCRIPTION_KIND,
+    FUNCTIONAL_OPTIONS_PARAMETER_KIND,
+    SESSION_PARAMETER_KIND,
+    STYLE_ITEM_KIND,
+    INTERFACE_KIND,
+    DOCUMENT_NUMERATOR_KIND,
+    LANGUAGE_KIND,
+];
+
+/// Whether `kind` is a top-level registry-only metadata kind.
+#[must_use]
+pub fn is_registry_only_root_kind(kind: &str) -> bool {
+    REGISTRY_ONLY_ROOT_KINDS.contains(&kind)
+}
+
+/// Whether own non-restructure apply can add a new object of `kind`
+/// (`Form`, `Template`, or any [`REGISTRY_ONLY_ROOT_KINDS`] member).
+#[must_use]
+pub fn is_admitted_new_object_kind(kind: &str) -> bool {
+    kind == FORM_KIND || kind == TEMPLATE_KIND || is_registry_only_root_kind(kind)
+}
+
+/// `(allowed_body_suffixes, require_zero_suffix)` for a newly added object of `kind`.
+#[must_use]
+pub fn new_object_body_policy(kind: &str) -> (&'static [&'static str], bool) {
+    match kind {
+        FORM_KIND => (&["0", "1"], true),
+        TEMPLATE_KIND => (&["0"], true),
+        COMMON_MODULE_KIND | COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND | ROLE_KIND
+        | XDTO_PACKAGE_KIND | STYLE_KIND | HTTP_SERVICE_KIND | WEB_SERVICE_KIND => (&["0"], false),
+        _ => (&[], false),
+    }
+}
 
 /// Measured descriptor-only static root families. This classification is
 /// not itself initial publication admission: the planner still proves the
