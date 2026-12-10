@@ -227,28 +227,18 @@ fn build_reference_cfe_with_sections(
     fs::create_dir_all(src.join("Catalogs")).unwrap();
     fs::create_dir_all(src.join("Documents")).unwrap();
 
-    // The tabular-section case needs a modern root that can be exported and
-    // loaded again. Keep the older bootstrap cases' reference bytes intact.
-    let (external_data_source, default_run_mode, use_purposes, block_separator) =
-        if section_storage.is_some() {
-            (
-                r#"
+    let external_data_source = r#"
 		<xr:ContainedObject>
 			<xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId>
 			<xr:ObjectId>11111111-1111-4111-8111-111111111118</xr:ObjectId>
-		</xr:ContainedObject>"#,
-                "c6c6cdec-9de1-431f-b17a-e442eebf86c1",
-                "da648ef9-2f12-418f-8e2f-8956bc10a66f",
-                ",\r\n",
-            )
-        } else {
-            (
-                "",
-                "69354557-f02f-4e6f-a847-7d83d2e894c2",
-                "58225777-2816-4f9b-8306-0835128a750a",
-                ",",
-            )
-        };
+		</xr:ContainedObject>"#;
+    let default_run_mode = "c6c6cdec-9de1-431f-b17a-e442eebf86c1";
+    let use_purposes = "da648ef9-2f12-418f-8e2f-8956bc10a66f";
+    let block_separator = if section_storage.is_some() {
+        ",\r\n"
+    } else {
+        ","
+    };
 
     let cfg_xml = format!(
         r#"{HEAD}
@@ -741,8 +731,12 @@ fn native_descriptor(cfe_path: &Path, uuid: &str) -> Vec<u8> {
 
 fn decode_native_object(cfe_path: &Path, kind: &str, uuid: &str) -> (String, Vec<u8>) {
     let plain = native_descriptor(cfe_path, uuid);
+    let normalized = ibcmd_dump::mssql_dump::extension::normalize_adopted_descriptor_text(
+        std::str::from_utf8(&plain).unwrap(),
+    )
+    .unwrap();
     let mut name_index = NameIndex::default();
-    let tree = parse_row(&plain).unwrap();
+    let tree = parse_row(normalized.as_bytes()).unwrap();
     if let Ok(names) = object_names(kind, &tree) {
         name_index.add(&names);
     }
@@ -752,7 +746,7 @@ fn decode_native_object(cfe_path: &Path, kind: &str, uuid: &str) -> (String, Vec
         version: "2.20".to_owned(),
         compat: Compat(8, 3, 27),
     };
-    let xml = export_descriptor(kind, &plain, &export_ctx).unwrap();
+    let xml = export_descriptor(kind, normalized.as_bytes(), &export_ctx).unwrap();
     (xml, plain)
 }
 
@@ -1288,54 +1282,40 @@ fn cf_bootstrap_rejects_source_cfe_from_different_extension_and_warns_for_new_ad
     );
     fs::write(&cfg_path, cfg_xml).unwrap();
     let new_cat_xml = format!(
-        r#"{HEAD}
-	<Catalog uuid="{NEW_ADOPTED_CAT_UUID}">
-		<InternalInfo>
-			{}
-			{}
-			{}
-			{}
-			{}
-		</InternalInfo>
-		<Properties>
-			<ObjectBelonging>Adopted</ObjectBelonging>
-			<Name>NewAdoptedItems</Name>
-			<Comment/>
-			<ExtendedConfigurationObject>{BASE_NEW_ADOPTED_CAT_UUID}</ExtendedConfigurationObject>
-		</Properties>
-		<ChildObjects/>
-	</Catalog>
-</MetaDataObject>"#,
-        generated_type_xml(
-            "CatalogObject.NewAdoptedItems",
-            "Object",
-            "55555555-0001-4555-8555-555555555551",
-            "55555555-0001-4555-8555-555555555552",
-        ),
-        generated_type_xml(
-            "CatalogRef.NewAdoptedItems",
-            "Ref",
-            "55555555-0002-4555-8555-555555555551",
-            "55555555-0002-4555-8555-555555555552",
-        ),
-        generated_type_xml(
-            "CatalogSelection.NewAdoptedItems",
-            "Selection",
-            "55555555-0003-4555-8555-555555555551",
-            "55555555-0003-4555-8555-555555555552",
-        ),
-        generated_type_xml(
-            "CatalogList.NewAdoptedItems",
-            "List",
-            "55555555-0004-4555-8555-555555555551",
-            "55555555-0004-4555-8555-555555555552",
-        ),
-        generated_type_xml(
-            "CatalogManager.NewAdoptedItems",
-            "Manager",
-            "55555555-0005-4555-8555-555555555551",
-            "55555555-0005-4555-8555-555555555552",
-        ),
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xen=\"http://v8.1c.ru/8.3/xcf/enums\" xmlns:xpr=\"http://v8.1c.ru/8.3/xcf/predef\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n\
+\t<Catalog uuid=\"{NEW_ADOPTED_CAT_UUID}\">\r\n\
+\t\t<InternalInfo>\r\n\
+\t\t\t<xr:GeneratedType name=\"CatalogObject.NewAdoptedItems\" category=\"Object\">\r\n\
+\t\t\t\t<xr:TypeId>55555555-0001-4555-8555-555555555551</xr:TypeId>\r\n\
+\t\t\t\t<xr:ValueId>55555555-0001-4555-8555-555555555552</xr:ValueId>\r\n\
+\t\t\t</xr:GeneratedType>\r\n\
+\t\t\t<xr:GeneratedType name=\"CatalogRef.NewAdoptedItems\" category=\"Ref\">\r\n\
+\t\t\t\t<xr:TypeId>55555555-0002-4555-8555-555555555551</xr:TypeId>\r\n\
+\t\t\t\t<xr:ValueId>55555555-0002-4555-8555-555555555552</xr:ValueId>\r\n\
+\t\t\t</xr:GeneratedType>\r\n\
+\t\t\t<xr:GeneratedType name=\"CatalogSelection.NewAdoptedItems\" category=\"Selection\">\r\n\
+\t\t\t\t<xr:TypeId>55555555-0003-4555-8555-555555555551</xr:TypeId>\r\n\
+\t\t\t\t<xr:ValueId>55555555-0003-4555-8555-555555555552</xr:ValueId>\r\n\
+\t\t\t</xr:GeneratedType>\r\n\
+\t\t\t<xr:GeneratedType name=\"CatalogList.NewAdoptedItems\" category=\"List\">\r\n\
+\t\t\t\t<xr:TypeId>55555555-0004-4555-8555-555555555551</xr:TypeId>\r\n\
+\t\t\t\t<xr:ValueId>55555555-0004-4555-8555-555555555552</xr:ValueId>\r\n\
+\t\t\t</xr:GeneratedType>\r\n\
+\t\t\t<xr:GeneratedType name=\"CatalogManager.NewAdoptedItems\" category=\"Manager\">\r\n\
+\t\t\t\t<xr:TypeId>55555555-0005-4555-8555-555555555551</xr:TypeId>\r\n\
+\t\t\t\t<xr:ValueId>55555555-0005-4555-8555-555555555552</xr:ValueId>\r\n\
+\t\t\t</xr:GeneratedType>\r\n\
+\t\t</InternalInfo>\r\n\
+\t\t<Properties>\r\n\
+\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\
+\t\t\t<Name>NewAdoptedItems</Name>\r\n\
+\t\t\t<Comment/>\r\n\
+\t\t\t<ExtendedConfigurationObject>{BASE_NEW_ADOPTED_CAT_UUID}</ExtendedConfigurationObject>\r\n\
+\t\t</Properties>\r\n\
+\t\t<ChildObjects/>\r\n\
+\t</Catalog>\r\n\
+</MetaDataObject>"
     );
     fs::write(
         exported_dir.join("Catalogs/NewAdoptedItems.xml"),

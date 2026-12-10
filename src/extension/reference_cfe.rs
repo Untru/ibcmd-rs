@@ -29,8 +29,11 @@ use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use crate::{
-    legacy_version::InfobaseConfigSourceVersion, module_blob::inflate_raw,
-    mssql_dump::extension::ResolvedIndexes,
+    legacy_version::InfobaseConfigSourceVersion,
+    module_blob::inflate_raw,
+    mssql_dump::extension::{
+        ResolvedIndexes, normalize_adopted_descriptor_text, validate_cfe_root_descriptor,
+    },
     mssql_extension_stage::validate_container_configinfo_manifest,
 };
 
@@ -169,16 +172,16 @@ impl ReferenceCfe {
         let root_packed = entries
             .get(&root_key)
             .with_context(|| format!("--source-cfe is missing root descriptor `{root_key}`"))?;
+        validate_cfe_root_descriptor(root_packed, &root_key)
+            .with_context(|| format!("invalid --source-cfe root descriptor `{root_key}`"))?;
         let root_plain = inflate_raw(root_packed)
             .with_context(|| format!("failed to inflate --source-cfe root `{root_key}`"))?;
-        let root_tree = parse_row(&root_plain)
+        let root_text = std::str::from_utf8(&root_plain)
+            .with_context(|| format!("--source-cfe root `{root_key}` is not UTF-8"))?;
+        let root_normalized = normalize_adopted_descriptor_text(root_text)
+            .with_context(|| format!("failed to normalize --source-cfe root `{root_key}`"))?;
+        let root_tree = parse_row(root_normalized.as_bytes())
             .with_context(|| format!("failed to parse --source-cfe root `{root_key}`"))?;
-        let (root_header_uuid, _) = names::own_header(&root_tree)
-            .context("--source-cfe root descriptor is missing header")?;
-        ensure!(
-            root_header_uuid.eq_ignore_ascii_case(&root_key),
-            "--source-cfe root descriptor header UUID {root_header_uuid} does not match `configinfo` UUID {root_key}"
-        );
 
         let mut owned_objects = BTreeMap::<String, &'static str>::new();
         let mut name_index = NameIndex::default();
@@ -196,7 +199,13 @@ impl ReferenceCfe {
             let Ok(plain) = inflate_raw(packed) else {
                 continue;
             };
-            let Ok(tree) = parse_row(&plain) else {
+            let Ok(text) = std::str::from_utf8(&plain) else {
+                continue;
+            };
+            let Ok(normalized) = normalize_adopted_descriptor_text(text) else {
+                continue;
+            };
+            let Ok(tree) = parse_row(normalized.as_bytes()) else {
                 continue;
             };
             if let Ok(obj_names) = object_names(kind, &tree) {
@@ -225,7 +234,13 @@ impl ReferenceCfe {
                 let Ok(plain) = inflate_raw(packed) else {
                     continue;
                 };
-                let Ok(tree) = parse_row(&plain) else {
+                let Ok(text) = std::str::from_utf8(&plain) else {
+                    continue;
+                };
+                let Ok(normalized) = normalize_adopted_descriptor_text(text) else {
+                    continue;
+                };
+                let Ok(tree) = parse_row(normalized.as_bytes()) else {
                     continue;
                 };
                 if let Some(owner_name) = owner_name.as_deref() {
@@ -262,13 +277,11 @@ impl ReferenceCfe {
         let compat = source_cfg_obj
             .path(&["Properties", "ConfigurationExtensionCompatibilityMode"])
             .and_then(|prop| Compat::parse(prop.text.trim()))
-            .unwrap_or_else(|| {
-                Compat(
-                    storage_format / 10_000,
-                    (storage_format / 100) % 100,
-                    storage_format % 100,
-                )
-            });
+            .unwrap_or(Compat(
+                storage_format / 10_000,
+                (storage_format / 100) % 100,
+                storage_format % 100,
+            ));
         let export_context = ExportContext {
             names: name_index,
             version: version.as_str().to_owned(),
@@ -309,21 +322,10 @@ impl ReferenceCfe {
         let plain = inflate_raw(packed).with_context(|| {
             format!("failed to inflate --source-cfe descriptor {kind} ({uuid_lc})")
         })?;
-        let tree = parse_row(&plain).with_context(|| {
-            format!("failed to parse --source-cfe descriptor {kind} ({uuid_lc})")
-        })?;
-        let (header_uuid, _) = names::own_header(&tree).with_context(|| {
-            format!("--source-cfe descriptor {kind} ({uuid_lc}) is missing header")
-        })?;
-        ensure!(
-            header_uuid.eq_ignore_ascii_case(&uuid_lc),
-            "--source-cfe descriptor {kind} ({uuid_lc}) header UUID mismatch: {header_uuid}"
-        );
+        let plain_text = std::str::from_utf8(&plain)
+            .with_context(|| format!("--source-cfe descriptor {kind} ({uuid_lc}) is not UTF-8"))?;
 
         if xml_adopted {
-            let plain_text = std::str::from_utf8(&plain).with_context(|| {
-                format!("--source-cfe descriptor {kind} ({uuid_lc}) is not UTF-8")
-            })?;
             let header = adoption::header_of(plain_text, &uuid_lc).with_context(|| {
                 format!("--source-cfe descriptor {kind} ({uuid_lc}) has no adoption header")
             })?;
@@ -350,9 +352,24 @@ impl ReferenceCfe {
             }
         }
 
-        let xml = export_descriptor(kind, &plain, &self.export_context).with_context(|| {
-            format!("failed to decode --source-cfe descriptor {kind} ({uuid_lc})")
+        let normalized = normalize_adopted_descriptor_text(plain_text).with_context(|| {
+            format!("failed to normalize --source-cfe descriptor {kind} ({uuid_lc})")
         })?;
+        let tree = parse_row(normalized.as_bytes()).with_context(|| {
+            format!("failed to parse --source-cfe descriptor {kind} ({uuid_lc})")
+        })?;
+        let (header_uuid, _) = names::own_header(&tree).with_context(|| {
+            format!("--source-cfe descriptor {kind} ({uuid_lc}) is missing header")
+        })?;
+        ensure!(
+            header_uuid.eq_ignore_ascii_case(&uuid_lc),
+            "--source-cfe descriptor {kind} ({uuid_lc}) header UUID mismatch: {header_uuid}"
+        );
+
+        let xml = export_descriptor(kind, normalized.as_bytes(), &self.export_context)
+            .with_context(|| {
+                format!("failed to decode --source-cfe descriptor {kind} ({uuid_lc})")
+            })?;
         let document = MetadataXml::parse(xml.as_bytes()).with_context(|| {
             format!("failed to parse decoded --source-cfe descriptor {kind} ({uuid_lc})")
         })?;
