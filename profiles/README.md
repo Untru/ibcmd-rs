@@ -37,6 +37,10 @@ clean-room/PoC evidence listed in the profile, it does not claim full 2026.2.2
 model coverage, and it reuses the pinned 2025.2.3+30 writer rules instead of
 rules re-extracted from 2026.2.2.
 
+A new EDT generation is a new profile with its own evidence, never a relabel of
+an existing one. See [ARCHITECTURE.md](../ARCHITECTURE.md) for the EDT version
+axis and the add-a-version checklist.
+
 Native MSSQL write policy is declared by these profiles, not by code.
 `8.3.27.2214` declares `mssql.main.write` and `mssql.extension.write` as
 supported, because activation, live, worker and load parity were measured on it.

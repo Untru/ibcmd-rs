@@ -7,6 +7,9 @@ workflow, the AI policy and the review process are in `CONTRIBUTING.md`
 (Russian); test
 boundaries in `docs/testing.md`; merge and release gates in
 `docs/release-criteria.md`; parity measurement in `docs/parity-protocol.md`.
+Target architecture and independent version axes, including EDT tool
+generations, are in `ARCHITECTURE.md`; the normative standalone/version/loss
+contract is `docs/architecture/standalone-core.md`.
 
 ## Commands
 
