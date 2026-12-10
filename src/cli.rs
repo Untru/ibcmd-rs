@@ -17,6 +17,15 @@ pub struct Cli {
     /// Print version (`-v` as the platform's ibcmd, `-V` too)
     #[arg(short = 'v', short_alias = 'V', long, action = clap::ArgAction::Version)]
     version: (),
+    /// Opt-in: on failure or panic, save a sanitized diagnostic report and submit it to create/update a GitHub issue.
+    #[arg(long, global = true, hide = false)]
+    pub report_issue: bool,
+    /// Override the diagnostic report intake endpoint URL (use `local` or `off` for local-only Markdown + GitHub URL).
+    #[arg(long, global = true, value_name = "URL")]
+    pub report_endpoint: Option<String>,
+    /// Directory where local `ibcmd-rs-report-*.md` diagnostic files are written when `--report-issue` is enabled.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub report_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }

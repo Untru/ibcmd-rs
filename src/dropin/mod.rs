@@ -571,6 +571,7 @@ impl Operation {
     }
 
     fn record_failure(&self, message: &str, report: Option<&Path>) {
+        crate::error_report::record_error(Some(self.command), message);
         if let Some(path) = report {
             let failure = FailureReport {
                 operation: self.command,
@@ -812,10 +813,12 @@ fn run_export(mut request: ExportRequest) -> i32 {
     operation.start();
     if request.sync {
         if !args.output_dir.is_dir() {
-            eprintln!(
-                "[ERROR] Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
+            let message = format!(
+                "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
                 args.output_dir.display()
             );
+            eprintln!("[ERROR] {message}");
+            crate::error_report::record_error(Some(operation.command), &message);
             return EXIT_FAILED;
         }
         args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
