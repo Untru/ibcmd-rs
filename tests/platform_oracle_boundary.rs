@@ -57,7 +57,7 @@ fn assert_reviewed_windows_observer_source() {
     let reviewed = [
         (
             include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native.rs"),
-            "81661e23ad5dfeee323f2dc9ddcb9874436adeeb3773a9e4dc932415c20ba3a8",
+            "2c736ffe660b188ad01a02ccee6b28f15b47ea170f25f919307ce47c42434f5c",
         ),
         (
             include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/observer.rs"),

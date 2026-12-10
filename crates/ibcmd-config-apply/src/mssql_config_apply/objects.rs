@@ -171,10 +171,10 @@ fn count_headers(node: &Brace) -> usize {
     members.iter().map(count_headers).sum()
 }
 
+type ParsedHeaderFields = (String, String, Vec<(String, String)>);
+
 /// Parses `(uuid, name, synonyms)` from a verified `{3, {1, 0, <uuid>}, "Name", {N, ...}, ...}` header.
-fn parse_header_fields(
-    header: &[Brace],
-) -> std::result::Result<(String, String, Vec<(String, String)>), String> {
+fn parse_header_fields(header: &[Brace]) -> std::result::Result<ParsedHeaderFields, String> {
     let identity = header[1].as_list().expect("a header names its id");
     let header_uuid = identity[2]
         .as_atom()
