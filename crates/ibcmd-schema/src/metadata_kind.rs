@@ -55,6 +55,23 @@ pub const STYLE_KIND: &str = "Style";
 pub const INTERFACE_KIND: &str = crate::interface::InterfaceLayout::KIND;
 pub const XDTO_PACKAGE_KIND: &str = "XDTOPackage";
 pub const DOCUMENT_NUMERATOR_KIND: &str = "DocumentNumerator";
+pub const HTTP_URL_TEMPLATE_CLASS: &str = "ec6896c2-9b28-42d8-9140-48491146b8ea";
+pub const HTTP_METHOD_CLASS: &str = "21c96ea8-c8fc-424a-a0b4-e1ffb2fa1a73";
+pub const WEB_OPERATION_CLASS: &str = "36186084-c23a-43bd-876c-a3a8ba1a9622";
+pub const WEB_PARAMETER_CLASS: &str = "b78a00b2-2260-4ef5-a70c-17889cfee695";
+
+/// `(child_collection_class, grandchild_collection_class)` for registry-only
+/// kinds that embed two levels of child search-information records inside their
+/// own descriptor (`HTTPService` -> `URLTemplate` -> `Method`,
+/// `WebService` -> `Operation` -> `Parameter`).
+#[must_use]
+pub const fn embedded_si_child_classes(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind.as_bytes() {
+        b"HTTPService" => Some((HTTP_URL_TEMPLATE_CLASS, HTTP_METHOD_CLASS)),
+        b"WebService" => Some((WEB_OPERATION_CLASS, WEB_PARAMETER_CLASS)),
+        _ => None,
+    }
+}
 
 /// Top-level metadata kinds whose creation requires no database tables, no
 /// `DBNames` allocation, and no derived `Params/*.si` caches beyond the main

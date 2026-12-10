@@ -461,10 +461,10 @@ fn multiple_registry_only_kinds_are_accepted_in_one_batch() {
 
 #[test]
 fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_is_refused() {
-    // 1. HTTPService with an embedded URLTemplate header must be refused fail-closed.
+    // 1. An unrecognized nested header inside a descriptor is still refused fail-closed.
     let mut client = Canned::default();
     let db = "[testdb].dbo";
-    let http_with_nested = format!(
+    let http_with_stray_nested = format!(
         "\u{feff}{{1,{{12,{{3,{{1,0,{NEW_HTTP_SVC}}},\"NestedApi\",{{1,\"en\",\"NestedApi\"}},\"\",0,0,{NIL},0}},{{3,{{1,0,{NESTED_URL_TPL}}},\"V1\",{{1,\"en\",\"V1\"}},\"\",0,0,{NIL},0}}}},0}}"
     );
     client.rule(
@@ -480,7 +480,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
                     &[OLD_COMMON_FORM],
                 )),
             ],
-            vec![text(NEW_HTTP_SVC), blob(&http_with_nested)],
+            vec![text(NEW_HTTP_SVC), blob(&http_with_stray_nested)],
         ],
     );
     client.rule(
@@ -609,5 +609,126 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
             .any(|b| b.row == NEW_COMMON_FORM && b.reason.contains("registry-only non-storage")),
         "{:?}",
         analysis3.blockers
+    );
+}
+
+#[test]
+fn http_service_and_web_service_emit_embedded_child_search_info_records_in_preorder() {
+    const WEB_SVC_CLASS: &str = "8657032e-7740-4e1d-a3ba-5dd6e8afb78f";
+    const WEB_OP_CLASS: &str = "36186084-c23a-43bd-876c-a3a8ba1a9622";
+    const WEB_PARAM_CLASS: &str = "b78a00b2-2260-4ef5-a70c-17889cfee695";
+    const HTTP_URL_CLASS: &str = "ec6896c2-9b28-42d8-9140-48491146b8ea";
+    const HTTP_METHOD_CLASS: &str = "21c96ea8-c8fc-424a-a0b4-e1ffb2fa1a73";
+
+    const OLD_WEB_SVC: &str = "66666666-2222-4333-8444-555555555551";
+    const NEW_WEB_SVC: &str = "66666666-2222-4333-8444-555555555552";
+    const NEW_WEB_OP: &str = "66666666-2222-4333-8444-555555555553";
+    const NEW_WEB_PARAM: &str = "66666666-2222-4333-8444-555555555554";
+    const NEW_HTTP_METHOD: &str = "44444444-2222-4333-8444-555555555554";
+
+    let root = |http_ids: &[&str], web_ids: &[&str]| {
+        format!(
+            "\u{feff}{{2,{{{CFG_ROOT}}},1,{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{75,\"v1\"}},2,{{{HTTP_SVC_CLASS},{},{}}},{{{WEB_SVC_CLASS},{},{}}}}}}},0}}",
+            http_ids.len(),
+            http_ids.join(","),
+            web_ids.len(),
+            web_ids.join(","),
+        )
+    };
+    let http_desc = format!(
+        "\u{feff}{{1,{{2,\"api\",{{3,{{1,0,{NEW_HTTP_SVC}}},\"EventsApi\",{{1,\"en\",\"Events API\"}},\"\",0,0,{NIL},0}},2,20}},1,{{{HTTP_URL_CLASS},1,{{{{0,\"/v1/events\",{{3,{{1,0,{NESTED_URL_TPL}}},\"Events\",{{1,\"en\",\"Events\"}},\"\",0,0,{NIL},0}}}},1,{{{HTTP_METHOD_CLASS},1,{{{{0,\"HandlePost\",11,{{3,{{1,0,{NEW_HTTP_METHOD}}},\"POST\",{{1,\"en\",\"POST\"}},\"\",0,0,{NIL},0}}}},0}}}}}}}}}}"
+    );
+    let web_desc = format!(
+        "\u{feff}{{1,{{4,\"urn:test\",{{3,{{1,0,{NEW_WEB_SVC}}},\"EchoSoap\",{{1,\"en\",\"Echo SOAP\"}},\"\",0,0,{NIL},0}},{{0,0}},\"echo.1cws\",{{0}},2,20}},1,{{{WEB_OP_CLASS},1,{{{{1,{{3,{{1,0,{NEW_WEB_OP}}},\"Ping\",{{1,\"en\",\"Ping\"}},\"\",0,0,{NIL},0}},{{0}},0,0,\"Ping\",0}},1,{{{WEB_PARAM_CLASS},1,{{{{0,{{3,{{1,0,{NEW_WEB_PARAM}}},\"Token\",{{1,\"en\",\"Token\"}},\"\",0,0,{NIL},0}},{{0}},0,0}},0}}}}}}}}}}"
+    );
+    let si_text = format!(
+        "\u{feff}{{4,\r\n{{7,cf4abeab-37b2-11d4-940f-008048da11f9,{HTTP_SVC_CLASS},{HTTP_URL_CLASS},{HTTP_METHOD_CLASS},{WEB_SVC_CLASS},{WEB_OP_CLASS},{WEB_PARAM_CLASS}}},\r\n{{3,{CFG_ROOT},{NIL},0,\"Configuration\",\r\n{{1,1,\r\n{{\"en\",\"Configuration\"}}\r\n}},0,0,{OLD_HTTP_SVC},{CFG_ROOT},1,\"OldApi\",\r\n{{1,1,\r\n{{\"en\",\"OldApi\"}}\r\n}},0,0,{OLD_WEB_SVC},{CFG_ROOT},4,\"OldSoap\",\r\n{{1,1,\r\n{{\"en\",\"OldSoap\"}}\r\n}},0,0}}\r\n}}"
+    );
+
+    let mut client = Canned::default();
+    let db = "[testdb].dbo";
+    client.rule(
+        SCAN,
+        None,
+        vec![
+            vec![
+                text(CFG_ROOT),
+                blob(&root(
+                    &[OLD_HTTP_SVC, NEW_HTTP_SVC],
+                    &[OLD_WEB_SVC, NEW_WEB_SVC],
+                )),
+            ],
+            vec![text(NEW_HTTP_SVC), blob(&http_desc)],
+            vec![text(NEW_WEB_SVC), blob(&web_desc)],
+        ],
+    );
+    client.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&root(&[OLD_HTTP_SVC], &[OLD_WEB_SVC]))]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE PartNo = 0 AND FileName LIKE"),
+        None,
+        vec![vec![
+            text("1a621f0f-5568-4183-bd9f-f6ef670e7090.si"),
+            SqlValue::Int(100),
+            text("AA"),
+            blob(&si_text),
+        ]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = @P1 AND PartNo <> 0"),
+        None,
+        vec![vec![SqlValue::Int(0)]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = N'siVersions'"),
+        None,
+        vec![vec![
+            SqlValue::Int(10),
+            text("BB"),
+            SqlValue::Binary(si_versions().into_bytes()),
+        ]],
+    );
+
+    let staged = vec![
+        row(CFG_ROOT),
+        row(NEW_HTTP_SVC),
+        row(&format!("{NEW_HTTP_SVC}.0")),
+        row(NEW_WEB_SVC),
+        row(&format!("{NEW_WEB_SVC}.0")),
+    ];
+    let active = HashMap::from([((CFG_ROOT.to_owned(), 0), row(CFG_ROOT))]);
+    let analysis = analyze(&AnalysisInput {
+        client: &client,
+        database: "testdb",
+        staged: &staged,
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(analysis.blockers.is_empty(), "{:?}", analysis.blockers);
+    assert_eq!(analysis.new.objects.len(), 2);
+    assert_eq!(analysis.new.search_info_records, 6);
+    let edited = si::parse(&inflate_row(&analysis.new.search_info[0].new_bytes).unwrap()).unwrap();
+    let pairs: Vec<(&str, &str, usize, &str)> = edited
+        .records
+        .iter()
+        .map(|r| (r.uuid.as_str(), r.parent.as_str(), r.kind, r.name.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (CFG_ROOT, NIL, 0, "Configuration"),
+            (OLD_HTTP_SVC, CFG_ROOT, 1, "OldApi"),
+            (NEW_HTTP_SVC, CFG_ROOT, 1, "EventsApi"),
+            (NESTED_URL_TPL, NEW_HTTP_SVC, 2, "Events"),
+            (NEW_HTTP_METHOD, NESTED_URL_TPL, 3, "POST"),
+            (OLD_WEB_SVC, CFG_ROOT, 4, "OldSoap"),
+            (NEW_WEB_SVC, CFG_ROOT, 4, "EchoSoap"),
+            (NEW_WEB_OP, NEW_WEB_SVC, 5, "Ping"),
+            (NEW_WEB_PARAM, NEW_WEB_OP, 6, "Token"),
+        ]
     );
 }
