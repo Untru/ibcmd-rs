@@ -1169,7 +1169,7 @@ fn plan_search_info(
     let (derived_rewrites, new_versions) = if deltas.is_empty() {
         (Vec::new(), new_versions)
     } else {
-        objects_caches::plan_rewrites(client, db, &verify, &deltas, new_versions)?
+        objects_caches::plan_rewrites(client, db, &verify, owner_deltas, &deltas, new_versions)?
     };
     let mut rewrites = Vec::with_capacity(2 + derived_rewrites.len());
     rewrites.push(ParamsRewrite {
@@ -1192,17 +1192,19 @@ fn plan_search_info(
 
 mod derived_caches {
 
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use anyhow::{Context, Result, anyhow, bail, ensure};
     use uuid::Uuid;
 
     use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize_row};
     use crate::metadata_model::common::crlf_strings;
+    use crate::metadata_model::export::names::owned_groups;
     use crate::restructure::caches::help_props::{Entry as HelpEntry, HelpProps};
     use crate::restructure::caches::order::{bucket_count, uuid_hash};
     use crate::restructure::caches::plan::rows as cache_rows;
     use crate::restructure::caches::synonyms::Synonyms;
+    use crate::restructure::caches::type_index::{Entry as TypeIndexEntry, TypeIndex, TypeSlot};
     use crate::sql::{SqlClient, SqlParam, SqlValue};
     use ibcmd_restructure::service_cache::{
         CACHE_C40AAFD6, CACHE_CF8B5E0F, CACHE_E05C0074, HELP_PAGE_UUID,
@@ -1210,13 +1212,17 @@ mod derived_caches {
         subsystem_service_cache as sub_layout,
     };
     use ibcmd_schema::metadata_kind::{
-        COMMON_FORM_TYPE_PROPERTY_ID, CacheBackedNonStorageKind, HELP_BODY_SUFFIX_FORM,
-        HELP_BODY_SUFFIX_SUBSYSTEM, HELP_LINK_PROPERTY_ID, SYNONYMS_EXPLANATION_SECTION,
+        AUXILIARY_FORM_PROPERTY_ID, COMMON_FORM_TYPE_PROPERTY_ID, CacheBackedNonStorageKind,
+        DATA_PROCESSOR_CLASS, DEFAULT_FORM_PROPERTY_ID, HELP_BODY_SUFFIX_FORM,
+        HELP_BODY_SUFFIX_SUBSYSTEM, HELP_LINK_PROPERTY_ID, INTEGRATION_SERVICE_CLASS,
+        MAIN_DCS_PROPERTY_ID, REPORT_CLASS, SYNONYMS_EXPLANATION_SECTION,
+        SYNONYMS_EXTENDED_PRESENTATION_SECTION, TYPE_REF_CLASS, WS_REFERENCE_CLASS,
     };
 
     use super::super::si::{self, SiMain};
     use super::super::sqlgen::ParamsRewrite;
     use super::super::versions::{deflate_row, inflate_row};
+    use super::OwnerDelta;
 
     /// Derived-cache contributions extracted from one newly added non-storage
     /// object's descriptor and body suffix list.
@@ -1229,8 +1235,30 @@ mod derived_caches {
         pub(super) fo_content: Vec<(String, Vec<String>)>,
         /// `(subsystem_uuid, content_member_uuids, use_one_command)` for `CACHE_C40AAFD6`.
         pub(super) subsystem_content: Vec<(String, Vec<String>, bool)>,
-        /// `(owner_uuid, cache_localized_brace)` for `SYNONYMS` section 7.
-        pub(super) explanations: Vec<(String, Brace)>,
+        /// `(section_index, owner_uuid, cache_localized_brace)` for `SYNONYMS`.
+        pub(super) synonyms: Vec<(usize, String, Brace)>,
+        /// `(section_class_uuid, type_index_entry)` for `TYPE_INDEX` (`2203278d`).
+        pub(super) type_index: Vec<(&'static str, TypeIndexEntry)>,
+    }
+
+    fn type_ref_prop(id: &str, target_uuid: &str) -> (String, Brace) {
+        (
+            id.to_owned(),
+            Brace::List(vec![
+                Brace::str("#"),
+                Brace::atom(TYPE_REF_CLASS),
+                Brace::atom(target_uuid),
+            ]),
+        )
+    }
+
+    fn parse_uuid_atom(node: Option<&Brace>, label: &str) -> std::result::Result<String, String> {
+        let atom = node
+            .and_then(Brace::as_atom)
+            .ok_or_else(|| format!("missing UUID atom for {label}"))?
+            .to_ascii_lowercase();
+        Uuid::parse_str(&atom).map_err(|_| format!("invalid UUID for {label}: {atom}"))?;
+        Ok(atom)
     }
 
     fn typed_prop(property: cmd_layout::TypedProperty, value: Brace) -> (String, Brace) {
@@ -1435,7 +1463,9 @@ mod derived_caches {
                 if let Some(expl_node) = payload.get(3)
                     && let Some(expl) = descriptor_localized_to_synonyms(expl_node)?
                 {
-                    delta.explanations.push((uuid.to_owned(), expl));
+                    delta
+                        .synonyms
+                        .push((SYNONYMS_EXPLANATION_SECTION, uuid.to_owned(), expl));
                 }
             }
             CacheBackedNonStorageKind::FunctionalOption => {
@@ -1625,8 +1655,197 @@ mod derived_caches {
                         .push((uuid.to_owned(), content_refs, use_one_cmd));
                 }
                 if let Some(expl) = descriptor_localized_to_synonyms(explanation)? {
-                    delta.explanations.push((uuid.to_owned(), expl));
+                    delta
+                        .synonyms
+                        .push((SYNONYMS_EXPLANATION_SECTION, uuid.to_owned(), expl));
                 }
+            }
+            CacheBackedNonStorageKind::DataProcessor => {
+                // `{1, {17, obj_type, obj_val, wrapped_hdr, default_form, use_std, include_help, mgr_type, mgr_val, aux_form, ext_pres, explanation}, ...}`
+                if owned_groups(tree)
+                    .iter()
+                    .any(|group| !group.members.is_empty())
+                {
+                    return Err(
+                        "a new data processor with owned forms or templates cannot be added in the same batch; add the data processor first"
+                            .to_owned(),
+                    );
+                }
+                let tag = parse_i64(payload.first(), "DataProcessor tag")?;
+                if tag != 17 {
+                    return Err(format!("unsupported DataProcessor descriptor tag {tag}"));
+                }
+                let obj_type = parse_uuid_atom(payload.get(1), "DataProcessor.Object type_id")?;
+                let obj_val = parse_uuid_atom(payload.get(2), "DataProcessor.Object value_id")?;
+                let default_form = parse_uuid_atom(payload.get(4), "DataProcessor.DefaultForm")?;
+                let use_std = parse_flag_u8(payload.get(5), "DataProcessor.UseStandardCommands")?;
+                let include_help =
+                    parse_flag_u8(payload.get(6), "DataProcessor.IncludeHelpInContents")?;
+                let mgr_type = parse_uuid_atom(payload.get(7), "DataProcessor.Manager type_id")?;
+                let mgr_val = parse_uuid_atom(payload.get(8), "DataProcessor.Manager value_id")?;
+                let aux_form = parse_uuid_atom(payload.get(9), "DataProcessor.AuxiliaryForm")?;
+
+                delta.si_flags = (include_help, use_std);
+                delta.type_index.push((
+                    DATA_PROCESSOR_CLASS,
+                    TypeIndexEntry {
+                        object: uuid.to_owned(),
+                        types: vec![
+                            TypeSlot {
+                                type_id: obj_type,
+                                value_id: obj_val,
+                                index: 0,
+                            },
+                            TypeSlot {
+                                type_id: mgr_type,
+                                value_id: mgr_val,
+                                index: 1,
+                            },
+                        ],
+                    },
+                ));
+                let mut props = vec![
+                    type_ref_prop(DEFAULT_FORM_PROPERTY_ID, &default_form),
+                    type_ref_prop(AUXILIARY_FORM_PROPERTY_ID, &aux_form),
+                ];
+                if body_suffixes.contains(&HELP_BODY_SUFFIX_FORM) {
+                    props.push(help_link_prop(uuid));
+                }
+                delta.help_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props,
+                });
+                if let Some(ext_node) = payload.get(10)
+                    && let Some(ext) = descriptor_localized_to_synonyms(ext_node)?
+                {
+                    delta.synonyms.push((
+                        SYNONYMS_EXTENDED_PRESENTATION_SECTION,
+                        uuid.to_owned(),
+                        ext,
+                    ));
+                }
+                if let Some(expl_node) = payload.get(11)
+                    && let Some(expl) = descriptor_localized_to_synonyms(expl_node)?
+                {
+                    delta
+                        .synonyms
+                        .push((SYNONYMS_EXPLANATION_SECTION, uuid.to_owned(), expl));
+                }
+            }
+            CacheBackedNonStorageKind::Report => {
+                // `{1, {19|20, obj_type, obj_val, wrapped_hdr, default_form, main_dcs, def_settings_form, use_std, var_storage, settings_storage, def_var_form, include_help, mgr_type, mgr_val, aux_form, ext_pres, explanation, ...}, ...}`
+                if owned_groups(tree)
+                    .iter()
+                    .any(|group| !group.members.is_empty())
+                {
+                    return Err(
+                        "a new report with owned forms or templates cannot be added in the same batch; add the report first"
+                            .to_owned(),
+                    );
+                }
+                let tag = parse_i64(payload.first(), "Report tag")?;
+                if tag != 19 && tag != 20 {
+                    return Err(format!("unsupported Report descriptor tag {tag}"));
+                }
+                let obj_type = parse_uuid_atom(payload.get(1), "Report.Object type_id")?;
+                let obj_val = parse_uuid_atom(payload.get(2), "Report.Object value_id")?;
+                let default_form = parse_uuid_atom(payload.get(4), "Report.DefaultForm")?;
+                let main_dcs = parse_uuid_atom(payload.get(5), "Report.MainDataCompositionSchema")?;
+                let use_std = parse_flag_u8(payload.get(7), "Report.UseStandardCommands")?;
+                let include_help = parse_flag_u8(payload.get(11), "Report.IncludeHelpInContents")?;
+                let mgr_type = parse_uuid_atom(payload.get(12), "Report.Manager type_id")?;
+                let mgr_val = parse_uuid_atom(payload.get(13), "Report.Manager value_id")?;
+                let aux_form = parse_uuid_atom(payload.get(14), "Report.AuxiliaryForm")?;
+
+                delta.si_flags = (include_help, use_std);
+                delta.type_index.push((
+                    REPORT_CLASS,
+                    TypeIndexEntry {
+                        object: uuid.to_owned(),
+                        types: vec![
+                            TypeSlot {
+                                type_id: obj_type,
+                                value_id: obj_val,
+                                index: 0,
+                            },
+                            TypeSlot {
+                                type_id: mgr_type,
+                                value_id: mgr_val,
+                                index: 1,
+                            },
+                        ],
+                    },
+                ));
+                let mut props = vec![
+                    type_ref_prop(DEFAULT_FORM_PROPERTY_ID, &default_form),
+                    type_ref_prop(AUXILIARY_FORM_PROPERTY_ID, &aux_form),
+                    type_ref_prop(MAIN_DCS_PROPERTY_ID, &main_dcs),
+                ];
+                if body_suffixes.contains(&HELP_BODY_SUFFIX_FORM) {
+                    props.push(help_link_prop(uuid));
+                }
+                delta.help_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props,
+                });
+                if let Some(ext_node) = payload.get(15)
+                    && let Some(ext) = descriptor_localized_to_synonyms(ext_node)?
+                {
+                    delta.synonyms.push((
+                        SYNONYMS_EXTENDED_PRESENTATION_SECTION,
+                        uuid.to_owned(),
+                        ext,
+                    ));
+                }
+                if let Some(expl_node) = payload.get(16)
+                    && let Some(expl) = descriptor_localized_to_synonyms(expl_node)?
+                {
+                    delta
+                        .synonyms
+                        .push((SYNONYMS_EXPLANATION_SECTION, uuid.to_owned(), expl));
+                }
+            }
+            CacheBackedNonStorageKind::WSReference => {
+                // `{1, {2, {url, 0}, <header>, type_id, value_id}, 0}`
+                let tag = parse_i64(payload.first(), "WSReference tag")?;
+                if tag != 2 {
+                    return Err(format!("unsupported WSReference descriptor tag {tag}"));
+                }
+                let type_id = parse_uuid_atom(payload.get(3), "WSReference type_id")?;
+                let value_id = parse_uuid_atom(payload.get(4), "WSReference value_id")?;
+                delta.type_index.push((
+                    WS_REFERENCE_CLASS,
+                    TypeIndexEntry {
+                        object: uuid.to_owned(),
+                        types: vec![TypeSlot {
+                            type_id,
+                            value_id,
+                            index: 0,
+                        }],
+                    },
+                ));
+            }
+            CacheBackedNonStorageKind::IntegrationService => {
+                // `{1, {0, <header>, type_id, value_id, external_url}, 1, {<channels>, 0}}`
+                let tag = parse_i64(payload.first(), "IntegrationService tag")?;
+                if tag != 0 {
+                    return Err(format!(
+                        "unsupported IntegrationService descriptor tag {tag}"
+                    ));
+                }
+                let type_id = parse_uuid_atom(payload.get(2), "IntegrationService type_id")?;
+                let value_id = parse_uuid_atom(payload.get(3), "IntegrationService value_id")?;
+                delta.type_index.push((
+                    INTEGRATION_SERVICE_CLASS,
+                    TypeIndexEntry {
+                        object: uuid.to_owned(),
+                        types: vec![TypeSlot {
+                            type_id,
+                            value_id,
+                            index: 0,
+                        }],
+                    },
+                ));
             }
         }
         Ok(delta)
@@ -1917,16 +2136,16 @@ mod derived_caches {
         ])))
     }
 
-    fn patch_synonyms_explanations(plain: &[u8], additions: &[(String, Brace)]) -> Result<Vec<u8>> {
+    fn patch_synonyms(plain: &[u8], additions: &[(usize, String, Brace)]) -> Result<Vec<u8>> {
         let mut synonyms = Synonyms::parse(plain)?;
-        let section = synonyms
-            .sections
-            .get_mut(SYNONYMS_EXPLANATION_SECTION)
-            .ok_or_else(|| anyhow!("facbfffe has no Explanation section"))?;
-        for (uuid, localized) in additions {
+        for (section_idx, uuid, localized) in additions {
+            let section = synonyms
+                .sections
+                .get_mut(*section_idx)
+                .ok_or_else(|| anyhow!("facbfffe has no section {section_idx}"))?;
             ensure!(
                 !section.entries.iter().any(|(k, _)| k == uuid),
-                "facbfffe Explanation section already has {uuid}"
+                "facbfffe section {section_idx} already has {uuid}"
             );
             let at = insert_bucket_index(
                 section.entries.len(),
@@ -1942,6 +2161,31 @@ mod derived_caches {
         Ok(rendered)
     }
 
+    fn patch_type_index(
+        plain: &[u8],
+        owner_deltas: &BTreeMap<String, OwnerDelta>,
+        additions: &[(&'static str, TypeIndexEntry)],
+    ) -> Result<Vec<u8>> {
+        let mut by_class: BTreeMap<&'static str, Vec<TypeIndexEntry>> = BTreeMap::new();
+        for (class_id, entry) in additions {
+            by_class.entry(*class_id).or_default().push(entry.clone());
+        }
+        let mut index = TypeIndex::parse(plain)?;
+        for (class_id, entries) in by_class {
+            let group = owner_deltas
+                .values()
+                .flat_map(|delta| delta.staged_groups.iter())
+                .find(|group| group.class == class_id)
+                .ok_or_else(|| {
+                    anyhow!("missing staged root collection for type-index class {class_id}")
+                })?;
+            index.refill_section(class_id, &group.members, entries)?;
+        }
+        let rendered = index.render();
+        let _ = TypeIndex::parse(&rendered)?;
+        Ok(rendered)
+    }
+
     /// Plans guarded `Params/*.si` rewrites for every non-empty derived cache
     /// bucket across all new non-storage objects, bumping each rewritten row's
     /// entry in `si_versions_bytes`.
@@ -1949,6 +2193,7 @@ mod derived_caches {
         client: &dyn SqlClient,
         db: &str,
         edited_main: &SiMain,
+        owner_deltas: &BTreeMap<String, OwnerDelta>,
         deltas: &[&DerivedCacheDelta],
         mut si_versions_bytes: Vec<u8>,
     ) -> Result<(Vec<ParamsRewrite>, Vec<u8>)> {
@@ -1956,13 +2201,15 @@ mod derived_caches {
         let mut command_props = Vec::new();
         let mut fo_content = Vec::new();
         let mut subsystem_content = Vec::new();
-        let mut explanations = Vec::new();
+        let mut synonyms = Vec::new();
+        let mut type_index = Vec::new();
         for delta in deltas {
             help_props.extend(delta.help_props.iter().cloned());
             command_props.extend(delta.command_props.iter().cloned());
             fo_content.extend(delta.fo_content.iter().cloned());
             subsystem_content.extend(delta.subsystem_content.iter().cloned());
-            explanations.extend(delta.explanations.iter().cloned());
+            synonyms.extend(delta.synonyms.iter().cloned());
+            type_index.extend(delta.type_index.iter().cloned());
         }
 
         let mut rewrites = Vec::new();
@@ -2002,9 +2249,14 @@ mod derived_caches {
             let new_plain = patch_subsystem_content_cache(&stored.plain, &subsystem_content)?;
             push_rewrite(stored, new_plain)?;
         }
-        if !explanations.is_empty() {
+        if !synonyms.is_empty() {
             let stored = read_single_param_row(client, db, cache_rows::SYNONYMS)?;
-            let new_plain = patch_synonyms_explanations(&stored.plain, &explanations)?;
+            let new_plain = patch_synonyms(&stored.plain, &synonyms)?;
+            push_rewrite(stored, new_plain)?;
+        }
+        if !type_index.is_empty() {
+            let stored = read_single_param_row(client, db, cache_rows::TYPE_INDEX)?;
+            let new_plain = patch_type_index(&stored.plain, owner_deltas, &type_index)?;
             push_rewrite(stored, new_plain)?;
         }
 
