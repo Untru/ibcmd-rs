@@ -12,7 +12,7 @@
 команд](docs/COMMANDS.md#карта-штатных-возможностей) и [параметры](docs/CLI-PARAMETERS.md).
 Встроенному SQL-клиенту не нужны `sqlcmd` и `bcp`.
 
-> **Внимание.** Проект в стадии активной доработки (первый публичный альфа-выпуск `0.0.1-alpha`).
+> **Внимание.** Проект в стадии активной доработки (публичный альфа-выпуск `0.0.2-alpha`).
 > Рабочим для повседневного использования он станет только к версии `1.0`; до тех пор это
 > инструмент для тестов, пилотов и исследований. Команды, которые пишут в базу, запускайте
 > только на копиях баз. Что сделано и что впереди — в
@@ -34,20 +34,38 @@
 | **XML внешних обработок/отчётов → `.epf` / `.erf`** | `ibcmd-rs cf bootstrap --base-free` / `cf load` | 8.3.27 (XML 2.20) | Автономные обработки без ссылок на объекты конфигурации: 207 из 210 обработок Vanessa Automation собираются и выгружаются обратно файл в файл |
 | **XML Конфигуратора → SQL Server (загрузка и применение)** | `ibcmd-rs infobase config import` + `config apply` | 8.3.27, 8.5.1 | Полная и инкрементальная загрузка (включая расширения и новые объекты без реструктуризации) и собственное применение на БСП и ERP УХ: штатный `config apply` после нашего отвечает «не требуется» |
 | **Перевод интерфейса и модели (EDT / XML → XML / `.cf` / `.cfe`)** | `ibcmd-rs translate --mode interface\|model` | 8.3.27, 8.5.1 | Автономный перевод по внешним словарям без EDT/Java/Language Tool (EN ↔ RU/RO), `--dry-run --json`, сборка `.cf`/`.cfe` и штатная загрузка в 1С в [измеренной области](docs/evidence/translation-acceptance-20261201.md) |
+| **EDT (`2025.1`, `2025.2`, `2026.1`, `2026.2`) ↔ XML Конфигуратора** | `ibcmd-rs convert <edt> <xml> --source-format edt --target-format xml --source-profile edt-2026.2-xml-2.20 --target-profile xml-2.20` | EDT `2025.1`–`2026.2` (XML `2.20` / `2.21`) | На публичном корпусе 8.3.27 (339 файлов) и 8.5.1 (14 файлов) без EDT/Java: выход побайтово идентичен между всеми 4 сериями EDT, 336/339 файлов совпадают с нативным XML 8.3.27.2342, быстрее `1cedtcli` в 15–24× на 8.3.27 и в 107–170× на 8.5.1 ([замеры](openspec/changes/add-edt-2026-2-2-profile/evidence/edt-series-2025-2026-windows-20261210.md)) |
 
 > **Ещё в работе / не обещаем 100%:** произвольные крупные проекты EDT ↔ XML (часть редких свойств метаданных ещё покрывается), все виды реструктуризации БД при `config apply`, собственное применение для PostgreSQL и файловых баз, расширение для VS Code.
 
 ### Автоматический отчёт об ошибках (опционально)
 
-По умолчанию `ibcmd-rs` ничего не отправляет в сеть. Если вы тестируете утилиту и хотите автоматически заводить GitHub Issue при сбоях (с версией платформы, СУБД, `CompatibilityMode`, очищенной от паролей и путей строкой запуска и текстом ошибки), включите режим одним из способов:
+По умолчанию `ibcmd-rs` ничего не отправляет в сеть. Если вы тестируете утилиту и хотите автоматически заводить GitHub Issue при сбоях (с версией платформы, СУБД, `CompatibilityMode`, обезличенной строкой запуска и текстом ошибки — без паролей, токенов и имени пользователя ОС), включите режим одним из трёх способов:
 
-- Флаг: `ibcmd-rs --report-issue <команда ...>`
-- Переменная среды: `IBCMD_RS_REPORT_ISSUE=1`
-- В `ibcmd-rs.toml`: `report-issue = true`
+1. **Флаг в любой позиции командной строки** (работает для всех команд, включая `infobase`, `convert`, `cf`, `translate`):
+   ```powershell
+   ibcmd-rs --report-issue infobase config export --db-path=.\base .\out
+   ibcmd-rs --report-issue convert .\edt-proj .\xml-out --source-format edt --target-format xml --source-profile edt-2026.2-xml-2.20 --target-profile xml-2.20
+   ```
+2. **Переменная окружения** (удобно включить один раз на всю сессию или в CI):
+   ```powershell
+   $env:IBCMD_RS_REPORT_ISSUE = "1"
+   ibcmd-rs convert ...
+   ```
+3. **В файле настроек `ibcmd-rs.toml`**:
+   ```toml
+   report-issue = true
+   ```
 
-При ошибке утилита сохранит локальный обезличенный файл `ibcmd-rs-report-*.md`, отправит отчёт на сервер приёма и выведет ссылку на созданный (или обновлённый при повторе) GitHub Issue. Для полностью офлайн-режима без отправки укажите `--report-endpoint local` — утилита сохранит `.md` и выведет готовую ссылку для ручного создания Issue.
+При любой ошибке или панике утилита сохранит локальный обезличенный файл `ibcmd-rs-report-*.md`, отправит отчёт на сервер приёма и выведет в консоль прямую ссылку на созданный (или обновлённый при повторе) GitHub Issue. Все пришедшие репорты видны по метке [`auto-report`](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report). Для полностью офлайн-режима без отправки укажите `--report-endpoint local` — утилита сохранит `.md` и напечатает готовую ссылку для ручного создания Issue.
 
-**Доступность `cf bootstrap --base-free`.** Этот режим входит в выпуск `0.0.1-alpha`
+**Как быстро проверить, что репорты приходят:** выполните безопасную команду с несуществующим профилем EDT (она ничего не пишет на диск и гарантированно завершается с ошибкой):
+```powershell
+ibcmd-rs --report-issue convert ./in ./out --source-format edt --target-format xml --source-profile edt-2027.1-xml-2.20 --target-profile xml-2.20
+```
+В выводе появятся строки `[REPORT] Saved diagnostic report: ...` и `[REPORT] Submitted GitHub issue: https://github.com/Untru/ibcmd-rs/issues/...` — перейдите по ссылке или откройте [список `auto-report` Issues](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report).
+
+**Доступность `cf bootstrap --base-free`.** Этот режим входит в выпуск `0.0.2-alpha`
 (добавлен в [PR #422](https://github.com/Untru/ibcmd-rs/pull/422)).
 Для обычной конфигурации `.cf` команда без этого ключа использует прежний
 компилятор с ограниченным набором деревьев XML; см.
@@ -103,13 +121,15 @@
 | Собрать новый `.cf`/`.cfe`/`.epf`/`.erf` из отредактированного XML | `ibcmd-rs cf load` | ERP УХ: правки модуля, описаний объектов и формы; штатная платформа загружает файл |
 | Сравнить два дерева XML | `ibcmd-rs source-diff` | — |
 | Перевести интерфейс или модель конфигурации/расширения по словарям | `ibcmd-rs translate` (`--dry-run`, `--output`, `--build`) | Парные EDT/XML, EN→RU/RO и RU→EN, повторная выгрузка CF/CFE и проверки штатной платформой 8.5.1.1529 в [измеренной области](docs/evidence/translation-acceptance-20261201.md) |
+| Конвертировать проект EDT ↔ XML без EDT и Java | `ibcmd-rs convert <вход> <выход> --source-format edt\|xml --target-format xml\|edt --source-profile <профиль> --target-profile <профиль>` | Серии EDT `2025.1`, `2025.2`, `2026.1`, `2026.2` (XML `2.20` и `2.21`): 339/339 файлов на 8.3.27 и 14/14 на 8.5.1, ускорение в 15–170× против `1cedtcli` ([отчёт](openspec/changes/add-edt-2026-2-2-profile/evidence/edt-series-2025-2026-windows-20261210.md)) |
+| Автоматически отправить отчёт об ошибке в GitHub Issues | `ibcmd-rs --report-issue <команда ...>` (или `IBCMD_RS_REPORT_ISSUE=1`) | Работает со всеми командами, маскирует пароли/токены/пути, дедуплицирует повторные ошибки по fingerprint ([список репортов](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report)) |
 
 [Справочник команд](docs/COMMANDS.md) описывает запуск, настройки и переменные
 окружения. В [таблицах параметров](docs/CLI-PARAMETERS.md) по каждой команде
 отмечены штатный синтаксис 1С и дополнения ibcmd-rs.
 Если README открыт из распакованного релиза, полная справка доступна на GitHub:
-[команды](https://github.com/Untru/ibcmd-rs/blob/v0.0.1-alpha/docs/COMMANDS.md) ·
-[параметры](https://github.com/Untru/ibcmd-rs/blob/v0.0.1-alpha/docs/CLI-PARAMETERS.md).
+[команды](https://github.com/Untru/ibcmd-rs/blob/v0.0.2-alpha/docs/COMMANDS.md) ·
+[параметры](https://github.com/Untru/ibcmd-rs/blob/v0.0.2-alpha/docs/CLI-PARAMETERS.md).
 
 Скорость на одной машине, ERP УХ (около 140 тысяч файлов):
 
