@@ -103,9 +103,9 @@ use crate::sql::{
 
 pub mod base_free_cf;
 pub mod cf_load_stage;
-mod common_module_add;
 mod delta_stage;
 mod import_guard;
+mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
 pub(crate) mod empty_stage;
 pub mod files_stage;
@@ -4223,7 +4223,7 @@ fn stage_source_objects_patch(
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
     if !offline
         && exact_stage_guard.is_none()
-        && let Some(report) = common_module_add::try_stage_new_common_modules(
+        && let Some(report) = incremental_object_add::try_stage_new_objects(
             args,
             selection,
             &sql,
