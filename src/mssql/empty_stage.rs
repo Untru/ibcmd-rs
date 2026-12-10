@@ -147,6 +147,58 @@ impl EmptyStageContext {
         Ok(context)
     }
 
+    /// Context for incremental single-object compilation where `Configuration.xml`
+    /// may be absent (sparse directory). Falls back to `fallback_facts` derived
+    /// from the active database's `Configuration` root descriptor when
+    /// `Configuration.xml` is not on disk.
+    pub(super) fn for_incremental(
+        root: &Path,
+        version: Option<&str>,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        fallback_facts: crate::metadata_model::root::ConfigurationFacts,
+        fallback_module_group: Option<String>,
+        listing: Option<std::sync::Arc<SourceListing>>,
+    ) -> Result<Self> {
+        let configuration_path = root.join("Configuration.xml");
+        if configuration_path.is_file() {
+            return Self::for_patch(root, version, files, listing);
+        }
+        let declared_version = files
+            .iter()
+            .find_map(|(_, bytes)| source_xml_version_from_bytes(bytes).ok().flatten());
+        let version = version
+            .map(str::to_owned)
+            .or(declared_version)
+            .unwrap_or_else(|| "2.20".to_owned());
+        let platform = crate::platform::of_xml_dialect(&version);
+        let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
+        let layout_8_5_1 =
+            fallback_facts.shape == crate::metadata_model::root::ConfigurationShape::V76;
+        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
+            .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
+        let facts = fallback_facts;
+        let mut descriptors = DescriptorContext::with_files(root, &version, files)?;
+        if descriptors.index.configuration_uuid.is_none() {
+            descriptors.index.configuration_uuid = Some(facts.uuid.clone());
+        }
+        if descriptors.index.compatibility_mode.is_none() {
+            descriptors.index.compatibility_mode = Some(
+                crate::metadata_model::root::export::version_text(facts.compatibility),
+            );
+        }
+        Ok(Self {
+            extension: false,
+            patch: true,
+            root: root.to_path_buf(),
+            version,
+            facts,
+            descriptors,
+            module_group: fallback_module_group,
+            listing,
+            reference_cfe: None,
+        })
+    }
+
     fn for_objects(
         root: &Path,
         version: Option<&str>,

@@ -664,19 +664,18 @@ fn select_with(
     loaded.sort();
     loaded.dedup();
     if saw_configuration_xml {
-        // Configuration.xml is admitted in file-scoped import only alongside
-        // CommonModules/<Name>.* (incremental new CommonModule addition);
-        // standalone or mixed with other object kinds stays refused.
-        let has_common_module = owners.iter().any(|owner| is_root_common_module_xml(owner));
-        let only_root_and_common_modules = owners
+        // Configuration.xml is admitted in file-scoped import alongside one or
+        // more metadata object files (incremental object addition); standalone
+        // Configuration.xml or root Ext/* files stay refused.
+        let has_metadata_object = owners
             .iter()
-            .all(|owner| is_configuration_metadata_xml(owner) || is_root_common_module_xml(owner));
+            .any(|owner| !is_configuration_metadata_xml(owner) && is_owner_xml(owner));
         let has_root_ext = selected.iter().any(|file| {
             file.split('/')
                 .next()
                 .is_some_and(|first| first.eq_ignore_ascii_case("Ext"))
         });
-        if !has_common_module || !only_root_and_common_modules || has_root_ext {
+        if !has_metadata_object || has_root_ext {
             return Err(FilesRefused::configuration_xml_unsupported());
         }
     }
@@ -884,16 +883,20 @@ mod tests {
         assert!(root.unsupported);
         assert!(root.message.contains("Configuration.xml"), "{root}");
 
-        // Configuration.xml mixed with non-CommonModule files stays refused
-        let root_with_catalog = refused(&["Configuration.xml", "Catalogs/X.xml"]);
-        assert!(root_with_catalog.unsupported);
-        assert!(
-            root_with_catalog.message.contains("Configuration.xml"),
-            "{root_with_catalog}"
+        // Configuration.xml alongside any metadata object XML is admitted for
+        // incremental object addition without expanding Configuration.xml into
+        // the whole tree.
+        let cat_with_root =
+            select(&tree.0, &list(&["Configuration.xml", "Catalogs/X.xml"])).unwrap();
+        assert_eq!(
+            cat_with_root.owners(),
+            ["Catalogs/X.xml", "Configuration.xml"]
+        );
+        assert_eq!(
+            cat_with_root.files(),
+            ["Configuration.xml", "Catalogs/X.xml"]
         );
 
-        // Configuration.xml alongside CommonModules/<Name>.xml is admitted for incremental
-        // CommonModule addition without expanding Configuration.xml into the whole tree.
         let cm_tree = Scratch::new(
             "cfg-with-common-module",
             &[
@@ -901,6 +904,8 @@ mod tests {
                 "Catalogs/X.xml",
                 "CommonModules/NewMod.xml",
                 "CommonModules/NewMod/Ext/Module.bsl",
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
             ],
         );
         let sel = select(
@@ -909,36 +914,34 @@ mod tests {
                 "Configuration.xml",
                 "CommonModules/NewMod.xml",
                 "CommonModules/NewMod/Ext/Module.bsl",
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
             ]),
         )
         .unwrap();
         assert_eq!(
             sel.owners(),
-            ["CommonModules/NewMod.xml", "Configuration.xml"]
-        );
-        assert_eq!(
-            sel.files(),
             [
-                "Configuration.xml",
                 "CommonModules/NewMod.xml",
-                "CommonModules/NewMod/Ext/Module.bsl",
+                "Configuration.xml",
+                "Roles/NewRole.xml",
             ]
         );
         let native_sel = select_native(
             &cm_tree.0,
-            &list(&["CommonModules/NewMod.xml", "Configuration.xml"]),
+            &list(&["Roles/NewRole.xml", "Configuration.xml"]),
             true,
         )
         .unwrap();
         assert_eq!(
             native_sel.owners(),
-            ["CommonModules/NewMod.xml", "Configuration.xml"]
+            ["Configuration.xml", "Roles/NewRole.xml"]
         );
         assert_eq!(
             native_sel.files(),
             [
-                "CommonModules/NewMod.xml",
-                "CommonModules/NewMod/Ext/Module.bsl",
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
                 "Configuration.xml",
             ]
         );

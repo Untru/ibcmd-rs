@@ -331,6 +331,278 @@ pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
     Ok(serialize_row(&row))
 }
 
+/// Replaces only the named top-level child collections in a stored `Configuration`
+/// descriptor, keeping all other collections, properties, contained identities,
+/// and CF footer untouched.
+pub fn patch_root_collections(
+    stored: &[u8],
+    updates: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<u8>> {
+    let mut row = parse_row(stored)?;
+    let _ = read_row(&row)?;
+    let mut remaining = updates.clone();
+    let [_, _, _, sections @ .., _] = row.as_list_mut().unwrap().as_mut_slice() else {
+        unreachable!("read_row validated the Configuration row");
+    };
+    for (node, section) in sections.iter_mut().zip(SECTIONS) {
+        let [_, body, ..] = node.as_list_mut().unwrap().as_mut_slice() else {
+            unreachable!("read_row validated the section");
+        };
+        let body = if matches!(section.wrapper, Wrapper::Directory) {
+            let [_, inner, ..] = body.as_list_mut().unwrap().as_mut_slice() else {
+                unreachable!("read_row validated the directory section");
+            };
+            inner
+        } else {
+            body
+        };
+        let [_, _, _, slots @ ..] = body.as_list_mut().unwrap().as_mut_slice() else {
+            unreachable!("read_row validated the section slots");
+        };
+        let mut seen = BTreeSet::new();
+        for slot in slots {
+            let [class, ..] = slot.as_list().unwrap() else {
+                unreachable!("read_row validated the collection");
+            };
+            let class_id = class.as_atom().unwrap();
+            if !seen.insert(class_id.to_string()) {
+                bail!("duplicate Configuration collection {class_id}");
+            }
+            let Some(kind) = section
+                .slots
+                .iter()
+                .find(|spec| spec.class_id == class_id)
+                .and_then(|spec| spec.kind)
+            else {
+                continue;
+            };
+            let Some(ids) = remaining.remove(kind) else {
+                continue;
+            };
+            let mut members = vec![class.clone(), Brace::num(ids.len() as i64)];
+            members.extend(ids.iter().map(|id| Brace::uuid(id)));
+            *slot = Brace::List(members);
+        }
+    }
+    if !remaining.is_empty() {
+        let missing: Vec<&str> = remaining.keys().map(String::as_str).collect();
+        bail!(
+            "the stored Configuration has no slot for child collection(s): {}",
+            missing.join(", ")
+        );
+    }
+    Ok(serialize_row(&row))
+}
+
+/// Top-level `{<class_id>, <count>, <uuid>...}` child collections inside a
+/// `Configuration` root descriptor across all sections, mapped via
+/// `root_class_kinds()`. Returns an empty list for non-Configuration rows.
+pub fn root_collection_groups(
+    row: &Brace,
+) -> Vec<crate::metadata_model::export::names::OwnedGroup> {
+    let Some(items) = row.as_list() else {
+        return Vec::new();
+    };
+    if items
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|v| v.parse::<u8>().ok())
+        != Some(2)
+        || items.len() < 5
+    {
+        return Vec::new();
+    }
+    let Some(section_count) = items
+        .get(2)
+        .and_then(Brace::as_atom)
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return Vec::new();
+    };
+    if section_count != items.len() - 4 {
+        return Vec::new();
+    }
+    let class_map: std::collections::HashMap<&str, &'static str> =
+        crate::metadata_model::export::names::root_class_kinds()
+            .iter()
+            .copied()
+            .collect();
+    let mut seen_classes = BTreeSet::new();
+    let mut out = Vec::new();
+    for section in &items[3..3 + section_count] {
+        let Some(body) = section
+            .as_list()
+            .and_then(|node| node.get(1))
+            .and_then(Brace::as_list)
+        else {
+            continue;
+        };
+        let slots_container = match body
+            .first()
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<u8>().ok())
+        {
+            Some(6) => body.get(1).and_then(Brace::as_list),
+            Some(1) => Some(body),
+            _ => None,
+        };
+        let Some(slots_container) = slots_container else {
+            continue;
+        };
+        if slots_container.len() <= 3 {
+            continue;
+        }
+        for slot in &slots_container[3..] {
+            let Some(members) = slot.as_list() else {
+                continue;
+            };
+            let Some(class_id) = members.first().and_then(Brace::as_atom) else {
+                continue;
+            };
+            let Some(&kind) = class_map.get(class_id) else {
+                continue;
+            };
+            let Some(count) = members
+                .get(1)
+                .and_then(Brace::as_atom)
+                .and_then(|v| v.parse::<usize>().ok())
+            else {
+                return Vec::new();
+            };
+            if members.len() < 2
+                || count != members.len() - 2
+                || !members[2..].iter().all(|m| m.as_atom().is_some())
+            {
+                return Vec::new();
+            }
+            if !seen_classes.insert(class_id) {
+                return Vec::new();
+            }
+            out.push(crate::metadata_model::export::names::OwnedGroup {
+                class: class_id.to_owned(),
+                kind,
+                members: members[2..]
+                    .iter()
+                    .filter_map(Brace::as_atom)
+                    .map(str::to_ascii_lowercase)
+                    .collect(),
+            });
+        }
+    }
+    out
+}
+
+/// Removes the given UUIDs (lower-cased) from any `Configuration` root
+/// collection whose metadata kind is in `allowed_kinds`, keeping each slot's
+/// count in step.
+pub fn remove_root_collection_members(
+    row: &mut Brace,
+    remove: &std::collections::HashSet<String>,
+    allowed_kinds: &[&str],
+) -> usize {
+    let Some(items) = row.as_list_mut() else {
+        return 0;
+    };
+    if items
+        .first()
+        .and_then(Brace::as_atom)
+        .and_then(|v| v.parse::<u8>().ok())
+        != Some(2)
+        || items.len() < 5
+    {
+        return 0;
+    }
+    let Some(section_count) = items
+        .get(2)
+        .and_then(Brace::as_atom)
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return 0;
+    };
+    if section_count != items.len() - 4 {
+        return 0;
+    }
+    let class_map: std::collections::HashMap<&str, &'static str> =
+        crate::metadata_model::export::names::root_class_kinds()
+            .iter()
+            .copied()
+            .collect();
+    let mut removed_total = 0usize;
+    for section in &mut items[3..3 + section_count] {
+        let Some(body) = section
+            .as_list_mut()
+            .and_then(|node| node.get_mut(1))
+            .and_then(Brace::as_list_mut)
+        else {
+            continue;
+        };
+        let is_dir = body
+            .first()
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<u8>().ok())
+            == Some(6);
+        let is_body = body
+            .first()
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<u8>().ok())
+            == Some(1);
+        let slots_container = if is_dir {
+            body.get_mut(1).and_then(Brace::as_list_mut)
+        } else if is_body {
+            Some(body)
+        } else {
+            None
+        };
+        let Some(slots_container) = slots_container else {
+            continue;
+        };
+        if slots_container.len() <= 3 {
+            continue;
+        }
+        for slot in &mut slots_container[3..] {
+            let Some(members) = slot.as_list_mut() else {
+                continue;
+            };
+            let Some(class_id) = members.first().and_then(Brace::as_atom) else {
+                continue;
+            };
+            let Some(&kind) = class_map.get(class_id) else {
+                continue;
+            };
+            if !allowed_kinds.contains(&kind) {
+                continue;
+            }
+            let Some(count) = members
+                .get(1)
+                .and_then(Brace::as_atom)
+                .and_then(|v| v.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            if members.len() < 2
+                || count != members.len() - 2
+                || !members[2..].iter().all(|m| m.as_atom().is_some())
+            {
+                continue;
+            }
+            let before = members.len() - 2;
+            let mut index = 0usize;
+            members.retain(|member| {
+                let keep = index < 2
+                    || member
+                        .as_atom()
+                        .is_none_or(|uuid| !remove.contains(&uuid.to_ascii_lowercase()));
+                index += 1;
+                keep
+            });
+            let after = members.len() - 2;
+            members[1] = Brace::Atom(after.to_string());
+            removed_total += before - after;
+        }
+    }
+    removed_total
+}
+
 /// Configuration facts used by service-information writers. The root UUID
 /// identifies the configuration; its properties header identifies the
 /// contained module group and must not replace that UUID.
@@ -385,6 +657,13 @@ pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFa
             .map(|(_, kind, objects)| (kind, objects))
             .collect(),
     })
+}
+
+/// Stored `Version` and `Comment` strings of a `Configuration` root descriptor.
+pub fn configuration_version_and_comment(row: &Brace) -> Result<(String, String)> {
+    let root = read_row(row)?;
+    let version = string(item(root.tuple, 15)?)?.to_owned();
+    Ok((version, root.properties_header.comment))
 }
 
 /// What the Configuration row contributes to a name index: itself (under
