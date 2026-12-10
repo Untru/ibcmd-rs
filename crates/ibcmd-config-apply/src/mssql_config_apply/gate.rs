@@ -361,7 +361,7 @@ impl StructuralGate for ConservativeGate {
                     }
                     None => verdict.block(
                         &row.name,
-                        "a new object the own apply cannot create (only a new form, template or common module)",
+                        "a new object the own apply cannot create (only a new form, template or registry-only non-storage object)",
                     ),
                 },
                 RowName::Body { owner, suffix } => {
