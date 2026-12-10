@@ -330,6 +330,8 @@ pub struct SettingsFile {
     db_server: Option<Located<String>>,
     db_user: Option<Located<String>>,
     trust_server_certificate: Option<Located<bool>>,
+    report_issue: Option<Located<bool>>,
+    report_endpoint: Option<Located<String>>,
     restructure_limit_rows: Option<Located<u64>>,
     restructure_limit_bytes: Option<Located<u64>>,
     databases: Vec<DatabaseBinding>,
@@ -632,6 +634,36 @@ impl Settings {
             return sourced;
         }
         Sourced::new(false, SettingSource::Default)
+    }
+
+    /// Optional opt-in error reporting (`report-issue = true`) from `ibcmd-rs.toml`.
+    pub fn report_issue(&self) -> Option<Sourced<bool>> {
+        self.files.iter().rev().find_map(|file| {
+            file.report_issue.as_ref().map(|located| {
+                Sourced::new(
+                    located.value,
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        })
+    }
+
+    /// Optional custom error reporting endpoint (`report-endpoint = "..."`) from `ibcmd-rs.toml`.
+    pub fn report_endpoint(&self) -> Option<Sourced<String>> {
+        self.files.iter().rev().find_map(|file| {
+            file.report_endpoint.as_ref().map(|located| {
+                Sourced::new(
+                    located.value.clone(),
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        })
     }
 
     /// The `[[database]]` entry that names the target: the first match in

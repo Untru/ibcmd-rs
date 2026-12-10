@@ -25,6 +25,8 @@ struct FileDocument {
     db_user: Option<Spanned<String>>,
     #[serde(default, alias = "trust-cert")]
     trust_server_certificate: Option<Spanned<bool>>,
+    report_issue: Option<Spanned<bool>>,
+    report_endpoint: Option<Spanned<String>>,
     /// A whole number of rows, or a string of digits (S1-J).
     restructure_limit_rows: Option<Spanned<toml::Value>>,
     /// A number of bytes, or a string with a unit (`"4GB"`).
@@ -102,6 +104,11 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         value: *value.get_ref(),
         line: line_of(&text, value.span()),
     });
+    let report_issue = document.report_issue.map(|value| Located {
+        value: *value.get_ref(),
+        line: line_of(&text, value.span()),
+    });
+    let report_endpoint = text_value(document.report_endpoint, "report-endpoint")?;
     let limit = |value: Option<Spanned<toml::Value>>,
                  key: &str,
                  bytes: bool|
@@ -217,6 +224,8 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         db_server,
         db_user,
         trust_server_certificate,
+        report_issue,
+        report_endpoint,
         restructure_limit_rows,
         restructure_limit_bytes,
         databases,

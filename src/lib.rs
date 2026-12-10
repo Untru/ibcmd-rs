@@ -14,6 +14,7 @@ pub mod dcs_template_audit;
 pub mod dropin;
 #[cfg(feature = "platform-oracle")]
 pub mod dump_sources;
+pub mod error_report;
 pub mod extension;
 pub mod external;
 mod file_extension_export;
