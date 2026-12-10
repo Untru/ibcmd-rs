@@ -218,8 +218,14 @@ fn default_roles(p: &XmlElement) -> Result<Option<Vec<String>>, Vec<String>> {
     }
     Ok(Some(roles))
 }
+fn has_ordinary_attributes(element: &XmlElement) -> bool {
+    element
+        .attributes()
+        .iter()
+        .any(|attr| matches!(attr.kind(), AttributeKind::Ordinary(_)))
+}
 fn text_only(element: &XmlElement, prop: &str) -> Result<String, Vec<String>> {
-    if !element.attributes().is_empty()
+    if has_ordinary_attributes(element)
         || element
             .children()
             .iter()
@@ -255,7 +261,7 @@ fn localized_property(p: &XmlElement, prop: &str) -> Result<Vec<LocalizedItem>, 
         [e] => e,
         _ => return Err(vec![format!("Properties/{prop}")]),
     };
-    if !e.attributes().is_empty() {
+    if has_ordinary_attributes(e) {
         return Err(vec![format!("Properties/{prop}")]);
     }
     let mut items = Vec::new();
@@ -264,7 +270,7 @@ fn localized_property(p: &XmlElement, prop: &str) -> Result<Vec<LocalizedItem>, 
         match node {
             XmlNode::Text(text) if text.value().trim().is_empty() => continue,
             XmlNode::Element(item) if item.name().local() == "item" => {
-                if !item.attributes().is_empty() {
+                if has_ordinary_attributes(item) {
                     return Err(vec![format!("Properties/{prop}")]);
                 }
                 let mut lang = None;
@@ -719,6 +725,22 @@ mod tests {
         );
         assert_eq!(
             extension_root_edit(base.as_bytes(), bad_synonym.as_bytes(), |_| false).unwrap_err(),
+            vec!["Properties/Synonym"]
+        );
+
+        // Unused namespace declarations on property/item/text elements do not reject edits,
+        // while ordinary attributes on those elements still do.
+        let with_unused_ns = base
+            .replace("<Version>1.0.0.1</Version>", "<Version>1.0.0.2</Version>")
+            .replace("<Synonym>", "<Synonym xmlns:unused=\"urn:unused\">");
+        let ns_edit =
+            extension_root_edit(base.as_bytes(), with_unused_ns.as_bytes(), |_| false).unwrap();
+        assert_eq!(ns_edit.version, Some(("1.0.0.1".into(), "1.0.0.2".into())));
+
+        let with_ordinary_attr = base.replace("<Synonym>", "<Synonym extra=\"1\">");
+        assert_eq!(
+            extension_root_edit(base.as_bytes(), with_ordinary_attr.as_bytes(), |_| false)
+                .unwrap_err(),
             vec!["Properties/Synonym"]
         );
     }
