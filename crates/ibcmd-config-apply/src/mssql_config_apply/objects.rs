@@ -29,10 +29,11 @@ use crate::metadata_model::export::names::{OwnedGroup, owned_groups, remove_owne
 use crate::metadata_model::root::export::{remove_root_collection_members, root_collection_groups};
 use crate::sql::{SqlClient, SqlParam, SqlValue};
 use ibcmd_schema::metadata_kind::{
-    FORM_KIND, REGISTRY_ONLY_ROOT_KINDS, TEMPLATE_BODY_SUFFIX, embedded_si_child_classes,
-    is_admitted_new_object_kind, new_object_body_policy,
+    ADMITTED_ROOT_KINDS, CacheBackedNonStorageKind, FORM_KIND, TEMPLATE_BODY_SUFFIX,
+    embedded_si_child_classes, is_admitted_new_object_kind, new_object_body_policy,
 };
 
+use self::derived_caches::{self as objects_caches, DerivedCacheDelta};
 use super::gate::GateBlocker;
 use super::model::{RowMeta, RowName, classify_name, quote_ident};
 use super::si::{self, Insertion, NewRecord};
@@ -131,6 +132,8 @@ pub(super) struct Described {
     form_flag: Option<u8>,
     /// Embedded child records in pre-order (`URLTemplate` -> `Method`, `Operation` -> `Parameter`).
     children: Vec<DescribedChild>,
+    /// Derived `Params/*.si` cache updates for cache-backed non-storage kinds.
+    derived: Option<DerivedCacheDelta>,
 }
 
 fn is_header(node: &Brace) -> bool {
@@ -268,10 +271,20 @@ fn extract_embedded_children(
     Ok(out)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn describe(
     kind: &str,
     uuid: &str,
     plain: &[u8],
+) -> std::result::Result<Described, String> {
+    describe_with_bodies(kind, uuid, plain, &[])
+}
+
+pub(super) fn describe_with_bodies(
+    kind: &str,
+    uuid: &str,
+    plain: &[u8],
+    body_suffixes: &[&str],
 ) -> std::result::Result<Described, String> {
     let tree =
         parse_row(plain).map_err(|error| format!("the descriptor does not parse: {error}"))?;
@@ -307,11 +320,21 @@ pub(super) fn describe(
     } else {
         None
     };
+    let derived = match CacheBackedNonStorageKind::from_kind(kind) {
+        Some(cache_kind) => Some(objects_caches::extract(
+            cache_kind,
+            uuid,
+            &tree,
+            body_suffixes,
+        )?),
+        None => None,
+    };
     Ok(Described {
         name,
         synonyms,
         form_flag,
         children,
+        derived,
     })
 }
 
@@ -324,9 +347,11 @@ struct OwnerDelta {
 }
 
 fn owner_groups(row: &Brace) -> Vec<OwnedGroup> {
-    let mut groups = owned_groups(row);
-    groups.extend(root_collection_groups(row));
-    groups
+    let root_groups = root_collection_groups(row);
+    if !root_groups.is_empty() {
+        return root_groups;
+    }
+    owned_groups(row)
 }
 
 fn blocker(blockers: &mut Vec<GateBlocker>, row: &str, reason: impl Into<String>) {
@@ -487,7 +512,7 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
                         &mut blockers,
                         member,
                         format!(
-                            "a new {}: only a new form, template or registry-only non-storage object is supported",
+                            "a new {}: only a new form, template or supported non-storage object is supported",
                             group.kind.to_lowercase()
                         ),
                     );
@@ -502,8 +527,11 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
         }
         let mut stripped = staged_tree.clone();
         let added_set: HashSet<String> = added.iter().map(|(uuid, _, _)| uuid.clone()).collect();
-        remove_owned(&mut stripped, &added_set);
-        remove_root_collection_members(&mut stripped, &added_set, REGISTRY_ONLY_ROOT_KINDS);
+        if !root_collection_groups(&staged_tree).is_empty() {
+            remove_root_collection_members(&mut stripped, &added_set, ADMITTED_ROOT_KINDS);
+        } else {
+            remove_owned(&mut stripped, &added_set);
+        }
         if stripped != active_tree {
             blocker(
                 &mut blockers,
@@ -564,13 +592,6 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
             );
             continue;
         };
-        let info = match describe(kind, &uuid, plain) {
-            Ok(info) => info,
-            Err(reason) => {
-                blocker(&mut blockers, &row.name, reason);
-                continue;
-            }
-        };
         let mut bodies: Vec<(&RowMeta, &str)> = new_bodies
             .iter()
             .filter(|(_, body_owner, _)| *body_owner == uuid)
@@ -600,6 +621,13 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Result<Analysis> {
             );
             continue;
         }
+        let info = match describe_with_bodies(kind, &uuid, plain, &suffixes) {
+            Ok(info) => info,
+            Err(reason) => {
+                blocker(&mut blockers, &row.name, reason);
+                continue;
+            }
+        };
         group_of.insert(uuid.clone(), (owner.clone(), class));
         objects.push(NewObject {
             uuid: uuid.clone(),
@@ -1013,7 +1041,9 @@ fn plan_search_info(
                     .iter()
                     .find(|object| object.uuid == *member)
                     .expect("a new member is an object");
-                let flags = if object.kind == FORM_KIND {
+                let flags = if let Some(derived) = &info.derived {
+                    derived.si_flags
+                } else if object.kind == FORM_KIND {
                     (info.form_flag.unwrap_or(0), 0)
                 } else {
                     (0, 0)
@@ -1132,25 +1162,854 @@ fn plan_search_info(
     };
     let versions_bytes = versions.binary(2)?.to_vec();
     let new_versions = si::set_si_version(&versions_bytes, &row.name, Uuid::new_v4())?;
-    Ok((
-        vec![
-            ParamsRewrite {
-                file_name: row.name.clone(),
-                old_data_size: row.data_size,
-                old_sha256_hex: row.sha256.clone(),
+    let deltas: Vec<&DerivedCacheDelta> = objects
+        .iter()
+        .filter_map(|object| described[&object.uuid].derived.as_ref())
+        .collect();
+    let (derived_rewrites, new_versions) = if deltas.is_empty() {
+        (Vec::new(), new_versions)
+    } else {
+        objects_caches::plan_rewrites(client, db, &verify, &deltas, new_versions)?
+    };
+    let mut rewrites = Vec::with_capacity(2 + derived_rewrites.len());
+    rewrites.push(ParamsRewrite {
+        file_name: row.name.clone(),
+        old_data_size: row.data_size,
+        old_sha256_hex: row.sha256.clone(),
+        new_bytes: deflate_row(&new_plain)?,
+        set_creation: true,
+    });
+    rewrites.extend(derived_rewrites);
+    rewrites.push(ParamsRewrite {
+        file_name: "siVersions".to_owned(),
+        old_data_size: versions.i64(0)?,
+        old_sha256_hex: versions.text(1)?.to_ascii_uppercase(),
+        new_bytes: new_versions,
+        set_creation: false,
+    });
+    Ok((rewrites, total))
+}
+
+mod derived_caches {
+
+    use std::collections::BTreeSet;
+
+    use anyhow::{Context, Result, anyhow, bail, ensure};
+    use uuid::Uuid;
+
+    use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize_row};
+    use crate::metadata_model::common::crlf_strings;
+    use crate::restructure::caches::help_props::{Entry as HelpEntry, HelpProps};
+    use crate::restructure::caches::order::{bucket_count, uuid_hash};
+    use crate::restructure::caches::plan::rows as cache_rows;
+    use crate::restructure::caches::synonyms::Synonyms;
+    use crate::sql::{SqlClient, SqlParam, SqlValue};
+    use ibcmd_restructure::service_cache::{
+        CACHE_C40AAFD6, CACHE_CF8B5E0F, CACHE_E05C0074, HELP_PAGE_UUID,
+        command_service_cache as cmd_layout, functional_option_cache,
+        subsystem_service_cache as sub_layout,
+    };
+    use ibcmd_schema::metadata_kind::{
+        COMMON_FORM_TYPE_PROPERTY_ID, CacheBackedNonStorageKind, HELP_BODY_SUFFIX_FORM,
+        HELP_BODY_SUFFIX_SUBSYSTEM, HELP_LINK_PROPERTY_ID, SYNONYMS_EXPLANATION_SECTION,
+    };
+
+    use super::super::si::{self, SiMain};
+    use super::super::sqlgen::ParamsRewrite;
+    use super::super::versions::{deflate_row, inflate_row};
+
+    /// Derived-cache contributions extracted from one newly added non-storage
+    /// object's descriptor and body suffix list.
+    #[derive(Debug, Default)]
+    pub(super) struct DerivedCacheDelta {
+        pub(super) si_flags: (u8, u8),
+        pub(super) help_props: Vec<HelpEntry>,
+        pub(super) command_props: Vec<HelpEntry>,
+        /// `(fo_uuid, content_target_uuids)` for `CACHE_CF8B5E0F`.
+        pub(super) fo_content: Vec<(String, Vec<String>)>,
+        /// `(subsystem_uuid, content_member_uuids, use_one_command)` for `CACHE_C40AAFD6`.
+        pub(super) subsystem_content: Vec<(String, Vec<String>, bool)>,
+        /// `(owner_uuid, cache_localized_brace)` for `SYNONYMS` section 7.
+        pub(super) explanations: Vec<(String, Brace)>,
+    }
+
+    fn typed_prop(property: cmd_layout::TypedProperty, value: Brace) -> (String, Brace) {
+        (
+            property.id.to_owned(),
+            Brace::List(vec![Brace::str("#"), Brace::atom(property.class), value]),
+        )
+    }
+
+    fn numeric_prop(id: &str, value: i64) -> (String, Brace) {
+        (
+            id.to_owned(),
+            Brace::List(vec![Brace::str("N"), Brace::num(value)]),
+        )
+    }
+
+    fn help_link_prop(uuid: &str) -> (String, Brace) {
+        (
+            HELP_LINK_PROPERTY_ID.to_owned(),
+            Brace::List(vec![
+                Brace::str("S"),
+                Brace::str(format!(
+                    "v8config://v8cfgHelp/mdobject/id{uuid}/{HELP_PAGE_UUID}"
+                )),
+            ]),
+        )
+    }
+
+    fn parse_flag_u8(node: Option<&Brace>, label: &str) -> std::result::Result<u8, String> {
+        match node
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<u8>().ok())
+        {
+            Some(v @ (0 | 1)) => Ok(v),
+            _ => Err(format!("invalid 0/1 flag for {label}")),
+        }
+    }
+
+    fn parse_i64(node: Option<&Brace>, label: &str) -> std::result::Result<i64, String> {
+        node.and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(|| format!("invalid integer for {label}"))
+    }
+
+    /// Converts a descriptor localized block (`{N, "lang", "text", ...}`) into the
+    /// `SYNONYMS` cache format (`{1, N, {"lang", "text"}, ...}`), returning `None`
+    /// when the block is empty (`{0}`).
+    fn descriptor_localized_to_synonyms(
+        node: &Brace,
+    ) -> std::result::Result<Option<Brace>, String> {
+        let items = node
+            .as_list()
+            .ok_or_else(|| "localized block is not a list".to_owned())?;
+        let count = items
+            .first()
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| "localized block has no count".to_owned())?;
+        if count == 0 && items.len() == 1 {
+            return Ok(None);
+        }
+        if items.len() != 1 + 2 * count {
+            return Err("localized block is not (language, text) pairs".to_owned());
+        }
+        let mut out = vec![Brace::num(1), Brace::num(count as i64)];
+        for pair in items[1..].chunks(2) {
+            match (pair[0].as_str(), pair[1].as_str()) {
+                (Some(lang), Some(text)) => {
+                    out.push(Brace::List(vec![
+                        Brace::str(lang.to_owned()),
+                        Brace::str(text.to_owned()),
+                    ]));
+                }
+                _ => return Err("localized block has non-string entry".to_owned()),
+            }
+        }
+        let mut result = Brace::List(out);
+        crlf_strings(&mut result);
+        Ok(Some(result))
+    }
+
+    fn localized_has_entries(node: &Brace) -> std::result::Result<bool, String> {
+        let items = node
+            .as_list()
+            .ok_or_else(|| "localized block is not a list".to_owned())?;
+        let count = items
+            .first()
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| "localized block has no count".to_owned())?;
+        Ok(count > 0)
+    }
+
+    fn picture_is_non_empty(picture: &Brace) -> bool {
+        picture
+            .as_list()
+            .and_then(|items| items.get(1))
+            .and_then(Brace::as_atom)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|kind| kind != 0)
+    }
+
+    fn shortcut_is_non_empty(shortcut: &Brace) -> bool {
+        let Some(items) = shortcut.as_list() else {
+            return true;
+        };
+        !(items.len() == 3
+            && items
+                .iter()
+                .all(|v| v.as_atom().and_then(|a| a.parse::<i64>().ok()) == Some(0)))
+    }
+
+    fn extract_uuid_from_design_time_ref(
+        node: &Brace,
+    ) -> std::result::Result<Option<String>, String> {
+        // Design-time reference: `{"#", <class>, {0, <uuid>}}` or `{0, <uuid>}` or `{1, <uuid>}` or bare `<uuid>`.
+        if let Some(atom) = node.as_atom() {
+            let lower = atom.to_ascii_lowercase();
+            if Uuid::parse_str(&lower).is_ok() {
+                return Ok((lower != NIL_UUID).then_some(lower));
+            }
+            return Err(format!("expected UUID in reference, got {atom}"));
+        }
+        let items = node
+            .as_list()
+            .ok_or_else(|| "reference node is not a list".to_owned())?;
+        if items.len() == 3 && items[0].as_str().is_some_and(|s| s.as_bytes() == [b'#']) {
+            return extract_uuid_from_design_time_ref(&items[2]);
+        }
+        if items.len() == 2
+            && let Some(atom) = items[1].as_atom()
+        {
+            let lower = atom.to_ascii_lowercase();
+            if Uuid::parse_str(&lower).is_ok() {
+                return Ok((lower != NIL_UUID).then_some(lower));
+            }
+        }
+        Err("unrecognized metadata reference shape".to_owned())
+    }
+
+    fn extract_content_refs(list_node: &Brace) -> std::result::Result<Vec<String>, String> {
+        // `{0, N, <ref_0>, ..., <ref_{N-1}>}`
+        let items = list_node
+            .as_list()
+            .ok_or_else(|| "content list is not a list".to_owned())?;
+        if items.len() < 2 {
+            return Err("content list is too short".to_owned());
+        }
+        let count = items[1]
+            .as_atom()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| "content list has no count".to_owned())?;
+        if count != items.len() - 2 {
+            return Err("content list count does not match members".to_owned());
+        }
+        let mut out = Vec::with_capacity(count);
+        for item in &items[2..] {
+            if let Some(uuid) = extract_uuid_from_design_time_ref(item)? {
+                out.push(uuid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Extracts derived-cache entries and search-info flags from a verified
+    /// descriptor tree of a [`CacheBackedNonStorageKind`].
+    pub(super) fn extract(
+        kind: CacheBackedNonStorageKind,
+        uuid: &str,
+        tree: &Brace,
+        body_suffixes: &[&str],
+    ) -> std::result::Result<DerivedCacheDelta, String> {
+        let outer = tree
+            .as_list()
+            .ok_or_else(|| "descriptor root is not a list".to_owned())?;
+        let payload = outer
+            .get(1)
+            .and_then(Brace::as_list)
+            .ok_or_else(|| "descriptor payload is not a list".to_owned())?;
+        let mut delta = DerivedCacheDelta::default();
+        match kind {
+            CacheBackedNonStorageKind::CommonForm => {
+                // `{1, {4, {13|14, <header>, include_help, form_type, ...}, <ext_pres>, <explanation>, use_std_cmds}, 0}`
+                let record = payload
+                    .get(1)
+                    .and_then(Brace::as_list)
+                    .ok_or_else(|| "CommonForm descriptor has no form record".to_owned())?;
+                let include_help =
+                    parse_flag_u8(record.get(2), "CommonForm.IncludeHelpInContents")?;
+                let form_type = parse_i64(record.get(3), "CommonForm.FormType")?;
+                let use_std = parse_flag_u8(payload.get(4), "CommonForm.UseStandardCommands")?;
+                delta.si_flags = (include_help, use_std);
+
+                let mut props = vec![numeric_prop(COMMON_FORM_TYPE_PROPERTY_ID, form_type)];
+                if body_suffixes.contains(&HELP_BODY_SUFFIX_FORM) {
+                    props.push(help_link_prop(uuid));
+                }
+                delta.help_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props,
+                });
+                if let Some(expl_node) = payload.get(3)
+                    && let Some(expl) = descriptor_localized_to_synonyms(expl_node)?
+                {
+                    delta.explanations.push((uuid.to_owned(), expl));
+                }
+            }
+            CacheBackedNonStorageKind::FunctionalOption => {
+                // `{1, {2, <header>, <location>, {0, N, <items>...}, <priv>}, 0}`
+                let content_node = payload
+                    .get(3)
+                    .ok_or_else(|| "FunctionalOption descriptor has no Content list".to_owned())?;
+                let refs = extract_content_refs(content_node)?;
+                if !refs.is_empty() {
+                    delta.fo_content.push((uuid.to_owned(), refs));
+                }
+            }
+            CacheBackedNonStorageKind::CommandGroup => {
+                // `{1, {3, <picture>, category, representation, <tooltip>, {0}, <header>}, 0}`
+                let mut picture = payload
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "CommandGroup descriptor has no Picture".to_owned())?;
+                crlf_strings(&mut picture);
+                let category = parse_i64(payload.get(2), "CommandGroup.Category")?;
+                let representation = parse_i64(payload.get(3), "CommandGroup.Representation")?;
+                let mut tooltip = payload
+                    .get(4)
+                    .cloned()
+                    .ok_or_else(|| "CommandGroup descriptor has no ToolTip".to_owned())?;
+                crlf_strings(&mut tooltip);
+                delta.help_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props: vec![
+                        typed_prop(cmd_layout::CATEGORY, Brace::num(category)),
+                        typed_prop(cmd_layout::PICTURE, picture),
+                        typed_prop(cmd_layout::REPRESENTATION, Brace::num(representation)),
+                    ],
+                });
+                delta.command_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props: vec![typed_prop(cmd_layout::TOOLTIP, tooltip)],
+                });
+            }
+            CacheBackedNonStorageKind::CommonCommand => {
+                // `{1, {2, {1, {2, <uuid>, <class>}, {9, <picture>, repr, <tooltip>, 1, <shortcut>, help, {1, <group>}, <param_type>, <header>, modifies, use_mode, ...}}}, 0}`
+                let wrapper = payload
+                    .get(1)
+                    .and_then(Brace::as_list)
+                    .ok_or_else(|| "CommonCommand descriptor has no command wrapper".to_owned())?;
+                let details = wrapper
+                    .get(2)
+                    .and_then(Brace::as_list)
+                    .ok_or_else(|| "CommonCommand descriptor has no details list".to_owned())?;
+                let picture = details
+                    .get(1)
+                    .ok_or_else(|| "CommonCommand has no Picture".to_owned())?;
+                let representation = parse_i64(details.get(2), "CommonCommand.Representation")?;
+                let tooltip = details
+                    .get(3)
+                    .ok_or_else(|| "CommonCommand has no ToolTip".to_owned())?;
+                let shortcut = details
+                    .get(5)
+                    .ok_or_else(|| "CommonCommand has no Shortcut".to_owned())?;
+                let group_node = details
+                    .get(7)
+                    .and_then(Brace::as_list)
+                    .and_then(|list| list.get(1))
+                    .and_then(Brace::as_atom)
+                    .ok_or_else(|| "CommonCommand has no Group UUID".to_owned())?
+                    .to_ascii_lowercase();
+                let parameter_type = details
+                    .get(8)
+                    .ok_or_else(|| "CommonCommand has no CommandParameterType".to_owned())?;
+                let modifies_data = parse_flag_u8(details.get(10), "CommonCommand.ModifiesData")?;
+                let parameter_use_mode =
+                    parse_i64(details.get(11), "CommonCommand.ParameterUseMode")?;
+
+                let mut props = vec![typed_prop(
+                    cmd_layout::COMMAND_IDENTITY,
+                    Brace::List(vec![
+                        Brace::num(2),
+                        Brace::atom(uuid),
+                        Brace::atom(cmd_layout::COMMON_COMMAND_CLASS),
+                    ]),
+                )];
+                if localized_has_entries(tooltip)? {
+                    props.push(typed_prop(cmd_layout::TOOLTIP, tooltip.clone()));
+                }
+                if shortcut_is_non_empty(shortcut) {
+                    props.push((
+                        cmd_layout::COMMAND_SHORTCUT.id.to_owned(),
+                        Brace::List(vec![
+                            Brace::str("#"),
+                            Brace::atom(cmd_layout::COMMAND_SHORTCUT.class),
+                            Brace::num(1),
+                            shortcut.clone(),
+                        ]),
+                    ));
+                }
+                if picture_is_non_empty(picture) {
+                    props.push(typed_prop(cmd_layout::COMMAND_PICTURE, picture.clone()));
+                }
+                if representation != cmd_layout::DEFAULT_REPRESENTATION {
+                    props.push(numeric_prop(
+                        cmd_layout::COMMAND_REPRESENTATION_ID,
+                        representation,
+                    ));
+                }
+                let Some(pattern_items) = parameter_type.as_list() else {
+                    return Err("CommonCommand parameter type is not a list".to_owned());
+                };
+                if pattern_items.len() > 1 {
+                    props.push(typed_prop(
+                        cmd_layout::COMMAND_PARAMETER_TYPE,
+                        parameter_type.clone(),
+                    ));
+                }
+                if parameter_use_mode != cmd_layout::DEFAULT_PARAMETER_USE_MODE {
+                    props.push(numeric_prop(
+                        cmd_layout::COMMAND_PARAMETER_USE_ID,
+                        parameter_use_mode,
+                    ));
+                }
+                if modifies_data != 0 {
+                    props.push((
+                        cmd_layout::COMMAND_MODIFIES_DATA_ID.to_owned(),
+                        Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+                    ));
+                }
+                props.push(typed_prop(
+                    cmd_layout::COMMAND_GROUP,
+                    Brace::List(vec![Brace::num(1), Brace::atom(group_node)]),
+                ));
+                for (_, value) in &mut props {
+                    crlf_strings(value);
+                }
+                delta.command_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props,
+                });
+                if body_suffixes.contains(&HELP_BODY_SUFFIX_FORM) {
+                    delta.help_props.push(HelpEntry {
+                        key: uuid.to_owned(),
+                        props: vec![help_link_prop(uuid)],
+                    });
+                }
+            }
+            CacheBackedNonStorageKind::Subsystem => {
+                // `{1, {22, <header>, include_help, {0,0}, in_interface, <picture>, <explanation>, {0, N, <content>}, use_one_cmd}, 1, {<children>, K, ...}}`
+                let include_help =
+                    parse_flag_u8(payload.get(2), "Subsystem.IncludeHelpInContents")?;
+                let in_interface =
+                    parse_flag_u8(payload.get(4), "Subsystem.IncludeInCommandInterface")?;
+                let mut picture = payload
+                    .get(5)
+                    .cloned()
+                    .ok_or_else(|| "Subsystem descriptor has no Picture".to_owned())?;
+                crlf_strings(&mut picture);
+                let explanation = payload
+                    .get(6)
+                    .ok_or_else(|| "Subsystem descriptor has no Explanation".to_owned())?;
+                let content_node = payload
+                    .get(7)
+                    .ok_or_else(|| "Subsystem descriptor has no Content".to_owned())?;
+                let use_one_cmd = parse_flag_u8(payload.get(8), "Subsystem.UseOneCommand")? != 0;
+
+                // Refuse a brand-new subsystem that already embeds child subsystem references.
+                if let Some(children_slot) = outer.get(3).and_then(Brace::as_list) {
+                    let child_count = parse_i64(children_slot.get(1), "Subsystem.Children count")?;
+                    if child_count > 0 {
+                        return Err(
+                        "a new subsystem with nested child subsystems cannot be added in the same batch; add the parent first"
+                            .to_owned(),
+                    );
+                    }
+                }
+
+                delta.si_flags = (include_help, in_interface);
+                let mut props = vec![typed_prop(sub_layout::SUBSYSTEM_PICTURE, picture)];
+                if body_suffixes.contains(&HELP_BODY_SUFFIX_SUBSYSTEM) {
+                    props.push(help_link_prop(uuid));
+                }
+                delta.help_props.push(HelpEntry {
+                    key: uuid.to_owned(),
+                    props,
+                });
+                let content_refs = extract_content_refs(content_node)?;
+                if !content_refs.is_empty() || use_one_cmd {
+                    delta
+                        .subsystem_content
+                        .push((uuid.to_owned(), content_refs, use_one_cmd));
+                }
+                if let Some(expl) = descriptor_localized_to_synonyms(explanation)? {
+                    delta.explanations.push((uuid.to_owned(), expl));
+                }
+            }
+        }
+        Ok(delta)
+    }
+
+    struct StoredParamRow {
+        file_name: String,
+        data_size: i64,
+        sha256: String,
+        plain: Vec<u8>,
+    }
+
+    fn read_single_param_row(
+        client: &dyn SqlClient,
+        db: &str,
+        file_name: &str,
+    ) -> Result<StoredParamRow> {
+        let rows = client.query_rows(
+        &format!(
+            "SELECT CONVERT(bigint, DataSize), CONVERT(varchar(64), HASHBYTES('SHA2_256', BinaryData), 2), BinaryData FROM {db}.dbo.Params WHERE FileName = @P1 AND PartNo = 0"
+        ),
+        &[SqlParam::Text(file_name)],
+    )?;
+        let [row] = rows.as_slice() else {
+            bail!("Params holds no single row {file_name}");
+        };
+        let extra = client.query_scalar(
+            &format!(
+                "SELECT COUNT_BIG(*) FROM {db}.dbo.Params WHERE FileName = @P1 AND PartNo != 0"
+            ),
+            &[SqlParam::Text(file_name)],
+        )?;
+        ensure!(
+            extra == Some(SqlValue::Int(0)),
+            "Params row {file_name} has several parts"
+        );
+        let data_size = row.i64(0)?;
+        let sha256 = row.text(1)?.to_ascii_uppercase();
+        let bytes = row.binary(2)?;
+        let plain =
+            inflate_row(bytes).with_context(|| format!("failed to inflate Params.{file_name}"))?;
+        Ok(StoredParamRow {
+            file_name: file_name.to_owned(),
+            data_size,
+            sha256,
+            plain,
+        })
+    }
+
+    fn insert_bucket_index<F>(len: usize, key_at: F, new_key: &str) -> Result<usize>
+    where
+        F: Fn(usize) -> String,
+    {
+        let mask = (bucket_count(len + 1) - 1) as u32;
+        let bucket = uuid_hash(new_key)? & mask;
+        for index in 0..len {
+            if uuid_hash(&key_at(index))? & mask == bucket {
+                return Ok(index);
+            }
+        }
+        Ok(len)
+    }
+
+    fn patch_help_props_cache(plain: &[u8], entries: Vec<HelpEntry>) -> Result<Vec<u8>> {
+        let mut cache = HelpProps::parse(plain)?;
+        for entry in entries {
+            cache.add_entry_approximately(entry)?;
+        }
+        let rendered = cache.render();
+        let _ = HelpProps::parse(&rendered)?;
+        Ok(rendered)
+    }
+
+    fn patch_fo_content_cache(
+        plain: &[u8],
+        edited_main: &SiMain,
+        additions: &[(String, Vec<String>)],
+    ) -> Result<Option<Vec<u8>>> {
+        // Filter to targets whose class in the edited search-info registry is visible.
+        let mut visible_pairs: Vec<(String, String)> = Vec::new();
+        for (fo_uuid, targets) in additions {
+            for target in targets {
+                let record_idx = edited_main.index_of(target).ok_or_else(|| {
+                    anyhow!("FunctionalOption content target {target} is not in search information")
+                })?;
+                let class = edited_main
+                    .classes
+                    .get(edited_main.records[record_idx].kind)
+                    .ok_or_else(|| {
+                        anyhow!("invalid search-information class index for {target}")
+                    })?;
+                let visible = functional_option_cache::visibility(class).ok_or_else(|| {
+                    anyhow!("FunctionalOption content target {target} has unmeasured class {class}")
+                })?;
+                if visible {
+                    visible_pairs.push((target.clone(), fo_uuid.clone()));
+                }
+            }
+        }
+        if visible_pairs.is_empty() {
+            return Ok(None);
+        }
+
+        // Format: `{0, {N, target_0, K_0, fo_0..fo_{K_0-1}, ...}}`
+        let tree = parse_row(plain).context("cf8b5e0f is not brace text")?;
+        let outer = tree.as_list().context("cf8b5e0f is not a list")?;
+        let [version, body] = outer else {
+            bail!("cf8b5e0f has {} elements, expected 2", outer.len());
+        };
+        ensure!(
+            version.as_atom().and_then(|v| v.parse::<u8>().ok()) == Some(0),
+            "cf8b5e0f version is not 0"
+        );
+        let body_items = body.as_list().context("cf8b5e0f body is not a list")?;
+        let (count_node, mut rest) = body_items.split_first().context("cf8b5e0f body is empty")?;
+        let count: usize = count_node
+            .as_atom()
+            .and_then(|v| v.parse().ok())
+            .context("cf8b5e0f has no entry count")?;
+        let mut entries: Vec<(String, Vec<String>)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let [target, fo_count_node, tail @ ..] = rest else {
+                bail!("cf8b5e0f ends inside an entry");
+            };
+            let target_uuid = target
+                .as_atom()
+                .context("cf8b5e0f target is not an atom")?
+                .to_ascii_lowercase();
+            let fo_count: usize = fo_count_node
+                .as_atom()
+                .and_then(|v| v.parse().ok())
+                .context("cf8b5e0f entry has bad count")?;
+            ensure!(tail.len() >= fo_count, "cf8b5e0f entry is truncated");
+            let mut fos = Vec::with_capacity(fo_count);
+            for item in &tail[..fo_count] {
+                fos.push(
+                    item.as_atom()
+                        .context("cf8b5e0f member is not an atom")?
+                        .to_ascii_lowercase(),
+                );
+            }
+            entries.push((target_uuid, fos));
+            rest = &tail[fo_count..];
+        }
+        ensure!(rest.is_empty(), "cf8b5e0f has trailing tokens");
+
+        for (target, fo_uuid) in visible_pairs {
+            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == target) {
+                if !existing.contains(&fo_uuid) {
+                    existing.push(fo_uuid);
+                }
+            } else {
+                let at = insert_bucket_index(entries.len(), |i| entries[i].0.clone(), &target)?;
+                entries.insert(at, (target, vec![fo_uuid]));
+            }
+        }
+
+        let mut out_body = vec![Brace::num(entries.len() as i64)];
+        for (target, fos) in &entries {
+            out_body.push(Brace::atom(target));
+            out_body.push(Brace::num(fos.len() as i64));
+            for fo in fos {
+                out_body.push(Brace::atom(fo));
+            }
+        }
+        Ok(Some(serialize_row(&Brace::List(vec![
+            Brace::num(0),
+            Brace::List(out_body),
+        ]))))
+    }
+
+    fn patch_subsystem_content_cache(
+        plain: &[u8],
+        additions: &[(String, Vec<String>, bool)],
+    ) -> Result<Vec<u8>> {
+        // Format: `{1, {N, sub_uuid, K, member_rev_0..}, {M, one_cmd_uuid_0..}}`
+        let tree = parse_row(plain).context("c40aafd6 is not brace text")?;
+        let outer = tree.as_list().context("c40aafd6 is not a list")?;
+        let [version, content_node, one_cmd_node] = outer else {
+            bail!("c40aafd6 has {} elements, expected 3", outer.len());
+        };
+        ensure!(
+            version.as_atom().and_then(|v| v.parse::<i64>().ok())
+                == Some(sub_layout::SUBSYSTEM_CONTENT_CACHE_VERSION),
+            "c40aafd6 has unexpected version"
+        );
+        let content_items = content_node
+            .as_list()
+            .context("c40aafd6 content section is not a list")?;
+        let (count_node, mut rest) = content_items
+            .split_first()
+            .context("c40aafd6 content section is empty")?;
+        let count: usize = count_node
+            .as_atom()
+            .and_then(|v| v.parse().ok())
+            .context("c40aafd6 content section has no count")?;
+        let mut content_entries: Vec<(String, Vec<String>)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let [sub, member_count_node, tail @ ..] = rest else {
+                bail!("c40aafd6 ends inside a subsystem entry");
+            };
+            let sub_uuid = sub
+                .as_atom()
+                .context("c40aafd6 subsystem uuid is not an atom")?
+                .to_ascii_lowercase();
+            let member_count: usize = member_count_node
+                .as_atom()
+                .and_then(|v| v.parse().ok())
+                .context("c40aafd6 subsystem member count is bad")?;
+            ensure!(
+                tail.len() >= member_count,
+                "c40aafd6 subsystem entry is truncated"
+            );
+            let mut members = Vec::with_capacity(member_count);
+            for item in &tail[..member_count] {
+                members.push(
+                    item.as_atom()
+                        .context("c40aafd6 member is not an atom")?
+                        .to_ascii_lowercase(),
+                );
+            }
+            content_entries.push((sub_uuid, members));
+            rest = &tail[member_count..];
+        }
+        ensure!(
+            rest.is_empty(),
+            "c40aafd6 content section has trailing tokens"
+        );
+
+        let one_cmd_items = one_cmd_node
+            .as_list()
+            .context("c40aafd6 one-command section is not a list")?;
+        let (one_count_node, one_tail) = one_cmd_items
+            .split_first()
+            .context("c40aafd6 one-command section is empty")?;
+        let one_count: usize = one_count_node
+            .as_atom()
+            .and_then(|v| v.parse().ok())
+            .context("c40aafd6 one-command section has no count")?;
+        ensure!(
+            one_count == one_tail.len(),
+            "c40aafd6 one-command count mismatch"
+        );
+        let mut one_cmd_set: BTreeSet<String> = one_tail
+            .iter()
+            .map(|item| {
+                item.as_atom()
+                    .map(str::to_ascii_lowercase)
+                    .context("c40aafd6 one-command entry is not an atom")
+            })
+            .collect::<Result<_>>()?;
+
+        for (sub_uuid, members, use_one_cmd) in additions {
+            if !members.is_empty() {
+                ensure!(
+                    !content_entries.iter().any(|(k, _)| k == sub_uuid),
+                    "c40aafd6 already contains subsystem {sub_uuid}"
+                );
+                let reversed: Vec<String> = members.iter().rev().cloned().collect();
+                let at = insert_bucket_index(
+                    content_entries.len(),
+                    |i| content_entries[i].0.clone(),
+                    sub_uuid,
+                )?;
+                content_entries.insert(at, (sub_uuid.clone(), reversed));
+            }
+            if *use_one_cmd {
+                one_cmd_set.insert(sub_uuid.clone());
+            }
+        }
+
+        let mut out_content = vec![Brace::num(content_entries.len() as i64)];
+        for (sub_uuid, members) in &content_entries {
+            out_content.push(Brace::atom(sub_uuid));
+            out_content.push(Brace::num(members.len() as i64));
+            for member in members {
+                out_content.push(Brace::atom(member));
+            }
+        }
+        let mut out_one = vec![Brace::num(one_cmd_set.len() as i64)];
+        for sub_uuid in one_cmd_set {
+            out_one.push(Brace::atom(sub_uuid));
+        }
+        Ok(serialize_row(&Brace::List(vec![
+            Brace::num(sub_layout::SUBSYSTEM_CONTENT_CACHE_VERSION),
+            Brace::List(out_content),
+            Brace::List(out_one),
+        ])))
+    }
+
+    fn patch_synonyms_explanations(plain: &[u8], additions: &[(String, Brace)]) -> Result<Vec<u8>> {
+        let mut synonyms = Synonyms::parse(plain)?;
+        let section = synonyms
+            .sections
+            .get_mut(SYNONYMS_EXPLANATION_SECTION)
+            .ok_or_else(|| anyhow!("facbfffe has no Explanation section"))?;
+        for (uuid, localized) in additions {
+            ensure!(
+                !section.entries.iter().any(|(k, _)| k == uuid),
+                "facbfffe Explanation section already has {uuid}"
+            );
+            let at = insert_bucket_index(
+                section.entries.len(),
+                |i| section.entries[i].0.clone(),
+                uuid,
+            )?;
+            section
+                .entries
+                .insert(at, (uuid.clone(), localized.clone()));
+        }
+        let rendered = synonyms.render();
+        let _ = Synonyms::parse(&rendered)?;
+        Ok(rendered)
+    }
+
+    /// Plans guarded `Params/*.si` rewrites for every non-empty derived cache
+    /// bucket across all new non-storage objects, bumping each rewritten row's
+    /// entry in `si_versions_bytes`.
+    pub(super) fn plan_rewrites(
+        client: &dyn SqlClient,
+        db: &str,
+        edited_main: &SiMain,
+        deltas: &[&DerivedCacheDelta],
+        mut si_versions_bytes: Vec<u8>,
+    ) -> Result<(Vec<ParamsRewrite>, Vec<u8>)> {
+        let mut help_props = Vec::new();
+        let mut command_props = Vec::new();
+        let mut fo_content = Vec::new();
+        let mut subsystem_content = Vec::new();
+        let mut explanations = Vec::new();
+        for delta in deltas {
+            help_props.extend(delta.help_props.iter().cloned());
+            command_props.extend(delta.command_props.iter().cloned());
+            fo_content.extend(delta.fo_content.iter().cloned());
+            subsystem_content.extend(delta.subsystem_content.iter().cloned());
+            explanations.extend(delta.explanations.iter().cloned());
+        }
+
+        let mut rewrites = Vec::new();
+        let mut push_rewrite = |stored: StoredParamRow, new_plain: Vec<u8>| -> Result<()> {
+            si_versions_bytes =
+                si::set_si_version(&si_versions_bytes, &stored.file_name, Uuid::new_v4())?;
+            rewrites.push(ParamsRewrite {
+                file_name: stored.file_name,
+                old_data_size: stored.data_size,
+                old_sha256_hex: stored.sha256,
                 new_bytes: deflate_row(&new_plain)?,
                 set_creation: true,
-            },
-            ParamsRewrite {
-                file_name: "siVersions".to_owned(),
-                old_data_size: versions.i64(0)?,
-                old_sha256_hex: versions.text(1)?.to_ascii_uppercase(),
-                new_bytes: new_versions,
-                set_creation: false,
-            },
-        ],
-        total,
-    ))
+            });
+            Ok(())
+        };
+
+        if !help_props.is_empty() {
+            let stored = read_single_param_row(client, db, cache_rows::HELP_PROPS)?;
+            let new_plain = patch_help_props_cache(&stored.plain, help_props)?;
+            push_rewrite(stored, new_plain)?;
+        }
+        if !command_props.is_empty() {
+            let stored = read_single_param_row(client, db, CACHE_E05C0074)?;
+            let new_plain = patch_help_props_cache(&stored.plain, command_props)?;
+            push_rewrite(stored, new_plain)?;
+        }
+        if !fo_content.is_empty() {
+            let stored = read_single_param_row(client, db, CACHE_CF8B5E0F)?;
+            if let Some(new_plain) =
+                patch_fo_content_cache(&stored.plain, edited_main, &fo_content)?
+            {
+                push_rewrite(stored, new_plain)?;
+            }
+        }
+        if !subsystem_content.is_empty() {
+            let stored = read_single_param_row(client, db, CACHE_C40AAFD6)?;
+            let new_plain = patch_subsystem_content_cache(&stored.plain, &subsystem_content)?;
+            push_rewrite(stored, new_plain)?;
+        }
+        if !explanations.is_empty() {
+            let stored = read_single_param_row(client, db, cache_rows::SYNONYMS)?;
+            let new_plain = patch_synonyms_explanations(&stored.plain, &explanations)?;
+            push_rewrite(stored, new_plain)?;
+        }
+
+        Ok((rewrites, si_versions_bytes))
+    }
 }
 
 #[cfg(test)]

@@ -314,7 +314,7 @@ fn a_new_common_module_with_unknown_body_or_root_property_edit_is_refused() {
 const ROLE_CLASS: &str = "09736b02-9cac-4e3f-b4f7-d3e9576ab948";
 const EVENT_SUB_CLASS: &str = "4e828da6-0f44-4b5b-b1c0-a2b3cfe7bdcc";
 const HTTP_SVC_CLASS: &str = "0fffc09c-8f4c-47cc-b41c-8d5c5a221d79";
-const COMMON_FORM_CLASS: &str = "07ee8426-87f1-11d5-b99c-0050bae0a95d";
+const CATALOG_CLASS: &str = "cf4abea6-37b2-11d4-940f-008048da11f9";
 
 const OLD_ROLE: &str = "22222222-2222-4333-8444-555555555551";
 const NEW_ROLE: &str = "22222222-2222-4333-8444-555555555552";
@@ -323,14 +323,14 @@ const NEW_EVENT_SUB: &str = "33333333-2222-4333-8444-555555555552";
 const OLD_HTTP_SVC: &str = "44444444-2222-4333-8444-555555555551";
 const NEW_HTTP_SVC: &str = "44444444-2222-4333-8444-555555555552";
 const NESTED_URL_TPL: &str = "44444444-2222-4333-8444-555555555553";
-const OLD_COMMON_FORM: &str = "55555555-2222-4333-8444-555555555551";
-const NEW_COMMON_FORM: &str = "55555555-2222-4333-8444-555555555552";
+const OLD_CATALOG: &str = "55555555-2222-4333-8444-555555555551";
+const NEW_CATALOG: &str = "55555555-2222-4333-8444-555555555552";
 
 fn multi_kind_root_descriptor(
     roles: &[&str],
     event_subs: &[&str],
     http_svcs: &[&str],
-    common_forms: &[&str],
+    catalogs: &[&str],
 ) -> String {
     let slot = |class: &str, ids: &[&str]| {
         if ids.is_empty() {
@@ -346,8 +346,8 @@ fn multi_kind_root_descriptor(
         slot(HTTP_SVC_CLASS, http_svcs),
     );
     let s1 = format!(
-        "{{07ee8426-87f1-11d5-b99c-0050bae0a95d,{{6,{{1,{{1}},1,{}}}}}}}",
-        slot(COMMON_FORM_CLASS, common_forms),
+        "{{cf4abea6-37b2-11d4-940f-008048da11f9,{{6,{{1,{{1}},1,{}}}}}}}",
+        slot(CATALOG_CLASS, catalogs),
     );
     format!("\u{feff}{{2,{{{CFG_ROOT}}},2,{s0},{s1},0}}")
 }
@@ -361,10 +361,10 @@ fn multi_kind_search_information() -> String {
         record(OLD_ROLE, CFG_ROOT, 1, "ExistingRole"),
         record(OLD_EVENT_SUB, CFG_ROOT, 2, "ExistingEventSub"),
         record(OLD_HTTP_SVC, CFG_ROOT, 3, "ExistingApi"),
-        record(OLD_COMMON_FORM, CFG_ROOT, 4, "ExistingForm"),
+        record(OLD_CATALOG, CFG_ROOT, 4, "ExistingCatalog"),
     ];
     format!(
-        "\u{feff}{{4,\r\n{{5,cf4abeab-37b2-11d4-940f-008048da11f9,{ROLE_CLASS},{EVENT_SUB_CLASS},{HTTP_SVC_CLASS},{COMMON_FORM_CLASS}}},\r\n{{{},{}}}\r\n}}",
+        "\u{feff}{{4,\r\n{{5,cf4abeab-37b2-11d4-940f-008048da11f9,{ROLE_CLASS},{EVENT_SUB_CLASS},{HTTP_SVC_CLASS},{CATALOG_CLASS}}},\r\n{{{},{}}}\r\n}}",
         records.len(),
         records.join(",")
     )
@@ -378,13 +378,13 @@ fn multiple_registry_only_kinds_are_accepted_in_one_batch() {
         &[OLD_ROLE, NEW_ROLE],
         &[OLD_EVENT_SUB, NEW_EVENT_SUB],
         &[OLD_HTTP_SVC, NEW_HTTP_SVC],
-        &[OLD_COMMON_FORM],
+        &[OLD_CATALOG],
     );
     let active_root = multi_kind_root_descriptor(
         &[OLD_ROLE],
         &[OLD_EVENT_SUB],
         &[OLD_HTTP_SVC],
-        &[OLD_COMMON_FORM],
+        &[OLD_CATALOG],
     );
     client.rule(
         SCAN,
@@ -477,7 +477,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
                     &[OLD_ROLE],
                     &[OLD_EVENT_SUB],
                     &[OLD_HTTP_SVC, NEW_HTTP_SVC],
-                    &[OLD_COMMON_FORM],
+                    &[OLD_CATALOG],
                 )),
             ],
             vec![text(NEW_HTTP_SVC), blob(&http_with_stray_nested)],
@@ -490,7 +490,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
             &[OLD_ROLE],
             &[OLD_EVENT_SUB],
             &[OLD_HTTP_SVC],
-            &[OLD_COMMON_FORM],
+            &[OLD_CATALOG],
         ))]],
     );
     let active = HashMap::from([((CFG_ROOT.to_owned(), 0), row(CFG_ROOT))]);
@@ -523,7 +523,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
                     &[OLD_ROLE],
                     &[OLD_EVENT_SUB, NEW_EVENT_SUB],
                     &[OLD_HTTP_SVC],
-                    &[OLD_COMMON_FORM],
+                    &[OLD_CATALOG],
                 )),
             ],
             vec![
@@ -539,7 +539,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
             &[OLD_ROLE],
             &[OLD_EVENT_SUB],
             &[OLD_HTTP_SVC],
-            &[OLD_COMMON_FORM],
+            &[OLD_CATALOG],
         ))]],
     );
     let analysis2 = analyze(&AnalysisInput {
@@ -563,7 +563,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
         analysis2.blockers
     );
 
-    // 3. CommonForm (requires HELP_PROPS cache) stays refused in registry-only apply.
+    // 3. Catalog (requires DDL tables) stays refused in non-restructure apply.
     let mut client3 = Canned::default();
     client3.rule(
         SCAN,
@@ -575,12 +575,12 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
                     &[OLD_ROLE],
                     &[OLD_EVENT_SUB],
                     &[OLD_HTTP_SVC],
-                    &[OLD_COMMON_FORM, NEW_COMMON_FORM],
+                    &[OLD_CATALOG, NEW_CATALOG],
                 )),
             ],
             vec![
-                text(NEW_COMMON_FORM),
-                blob(&common_module_descriptor(NEW_COMMON_FORM, "NewCommonForm")),
+                text(NEW_CATALOG),
+                blob(&common_module_descriptor(NEW_CATALOG, "NewCatalog")),
             ],
         ],
     );
@@ -591,13 +591,13 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
             &[OLD_ROLE],
             &[OLD_EVENT_SUB],
             &[OLD_HTTP_SVC],
-            &[OLD_COMMON_FORM],
+            &[OLD_CATALOG],
         ))]],
     );
     let analysis3 = analyze(&AnalysisInput {
         client: &client3,
         database: "testdb",
-        staged: &[row(CFG_ROOT), row(NEW_COMMON_FORM)],
+        staged: &[row(CFG_ROOT), row(NEW_CATALOG)],
         active: &active,
         has_change_registrations: false,
     })
@@ -606,7 +606,7 @@ fn descriptor_with_nested_child_headers_or_non_registry_kind_or_unexpected_body_
         analysis3
             .blockers
             .iter()
-            .any(|b| b.row == NEW_COMMON_FORM && b.reason.contains("registry-only non-storage")),
+            .any(|b| b.row == NEW_CATALOG && b.reason.contains("supported non-storage")),
         "{:?}",
         analysis3.blockers
     );
@@ -731,4 +731,252 @@ fn http_service_and_web_service_emit_embedded_child_search_info_records_in_preor
             (NEW_WEB_PARAM, NEW_WEB_OP, 6, "Token"),
         ]
     );
+}
+
+#[test]
+fn cache_backed_nonstorage_kinds_update_all_derived_params_caches_and_siversions() {
+    use crate::restructure::caches::help_props::HelpProps;
+    use crate::restructure::caches::plan::rows as cache_rows;
+    use crate::restructure::caches::synonyms::Synonyms;
+    use ibcmd_restructure::service_cache::{CACHE_C40AAFD6, CACHE_CF8B5E0F, CACHE_E05C0074};
+
+    const COMMON_FORM_CLASS: &str = "07ee8426-87f1-11d5-b99c-0050bae0a95d";
+    const FO_CLASS: &str = "af547940-3268-434f-a3e7-e47d6d2638c3";
+    const CMD_GROUP_CLASS: &str = "1c57eabe-7349-44b3-b1de-ebfeab67b47d";
+    const COMMON_CMD_CLASS: &str = "2f1a5187-fb0e-4b05-9489-dc5dd6412348";
+    const SUBSYSTEM_CLASS: &str = "37f2fa9a-b276-11d4-9435-004095e12fc7";
+
+    const OLD_CF: &str = "71111111-2222-4333-8444-555555555551";
+    const NEW_CF: &str = "71111111-2222-4333-8444-555555555552";
+    const OLD_FO: &str = "72222222-2222-4333-8444-555555555551";
+    const NEW_FO: &str = "72222222-2222-4333-8444-555555555552";
+    const OLD_CG: &str = "73333333-2222-4333-8444-555555555551";
+    const NEW_CG: &str = "73333333-2222-4333-8444-555555555552";
+    const OLD_CC: &str = "74444444-2222-4333-8444-555555555551";
+    const NEW_CC: &str = "74444444-2222-4333-8444-555555555552";
+    const OLD_SUB: &str = "75555555-2222-4333-8444-555555555551";
+    const NEW_SUB: &str = "75555555-2222-4333-8444-555555555552";
+
+    let root = |cf: &[&str], fo: &[&str], cg: &[&str], cc: &[&str], sub: &[&str]| {
+        format!(
+            "\u{feff}{{2,{{{CFG_ROOT}}},1,{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{75,\"v1\"}},5,{{{COMMON_FORM_CLASS},{},{}}},{{{FO_CLASS},{},{}}},{{{CMD_GROUP_CLASS},{},{}}},{{{COMMON_CMD_CLASS},{},{}}},{{{SUBSYSTEM_CLASS},{},{}}}}}}},0}}",
+            cf.len(),
+            cf.join(","),
+            fo.len(),
+            fo.join(","),
+            cg.len(),
+            cg.join(","),
+            cc.len(),
+            cc.join(","),
+            sub.len(),
+            sub.join(","),
+        )
+    };
+
+    let cf_desc = format!(
+        "\u{feff}{{1,{{4,{{13,{{3,{{1,0,{NEW_CF}}},\"AddedForm\",{{1,\"en\",\"Added form\"}},\"\",0,0,{NIL},0}},1,1,{{0}}}},{{0}},{{1,\"en\",\"Form explanation\"}},1}},0}}"
+    );
+    let fo_desc = format!(
+        "\u{feff}{{1,{{2,{{3,{{1,0,{NEW_FO}}},\"AddedFO\",{{1,\"en\",\"Added FO\"}},\"\",0,0,{NIL},0}},{NIL},{{0,1,{{\"#\",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{{0,{OLD_SUB}}}}}}},0}},0}}"
+    );
+    let cg_desc = format!(
+        "\u{feff}{{1,{{3,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},2,3,{{1,\"en\",\"Group tip\"}},{{0}},{{3,{{1,0,{NEW_CG}}},\"AddedGroup\",{{1,\"en\",\"Added group\"}},\"\",0,0,{NIL},0}}}},0}}"
+    );
+    let cc_desc = format!(
+        "\u{feff}{{1,{{2,{{1,{{2,{NEW_CC},078a6af8-d22c-4248-9c33-7e90075a3d2c}},{{9,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},3,{{1,\"en\",\"Cmd tip\"}},1,{{0,0,0}},0,{{1,{OLD_CG}}},{{\"Pattern\"}},{{3,{{1,0,{NEW_CC}}},\"AddedCmd\",{{1,\"en\",\"Added cmd\"}},\"\",0,0,{NIL},0}},1,0,0}}}}}},0}}"
+    );
+    let sub_desc = format!(
+        "\u{feff}{{1,{{22,{{3,{{1,0,{NEW_SUB}}},\"AddedSub\",{{1,\"en\",\"Added sub\"}},\"\",0,0,{NIL},0}},0,{{0,0}},1,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{{1,\"en\",\"Sub explanation\"}},{{0,2,{{\"#\",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{{0,{OLD_CF}}}}},{{\"#\",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{{0,{OLD_CC}}}}}}},1}},1,{{{SUBSYSTEM_CLASS},0}}}}"
+    );
+
+    let si_text = format!(
+        "\u{feff}{{4,\r\n{{6,cf4abeab-37b2-11d4-940f-008048da11f9,{COMMON_FORM_CLASS},{FO_CLASS},{CMD_GROUP_CLASS},{COMMON_CMD_CLASS},{SUBSYSTEM_CLASS}}},\r\n{{6,{CFG_ROOT},{NIL},0,\"Configuration\",\r\n{{1,1,\r\n{{\"en\",\"Configuration\"}}\r\n}},0,0,{OLD_CF},{CFG_ROOT},1,\"OldForm\",\r\n{{1,1,\r\n{{\"en\",\"OldForm\"}}\r\n}},0,1,{OLD_FO},{CFG_ROOT},2,\"OldFO\",\r\n{{1,1,\r\n{{\"en\",\"OldFO\"}}\r\n}},0,0,{OLD_CG},{CFG_ROOT},3,\"OldGroup\",\r\n{{1,1,\r\n{{\"en\",\"OldGroup\"}}\r\n}},0,0,{OLD_CC},{CFG_ROOT},4,\"OldCmd\",\r\n{{1,1,\r\n{{\"en\",\"OldCmd\"}}\r\n}},0,0,{OLD_SUB},{CFG_ROOT},5,\"OldSub\",\r\n{{1,1,\r\n{{\"en\",\"OldSub\"}}\r\n}},0,1}}\r\n}}"
+    );
+    let empty_help_props = "\u{feff}{0,{0}}";
+    let empty_fo_cache = "\u{feff}{0,{0}}";
+    let empty_sub_cache = "\u{feff}{1,{0},{0}}";
+    let empty_synonyms = "\u{feff}{0,{0},{0},{0},{0},{0},{0},{0},{0}}";
+    let all_si_versions = format!(
+        "\u{feff}{{0,6,\"1a621f0f-5568-4183-bd9f-f6ef670e7090.si\",11111111-1111-1111-1111-111111111111,\"{}\",11111111-1111-1111-1111-111111111112,\"{}\",11111111-1111-1111-1111-111111111113,\"{}\",11111111-1111-1111-1111-111111111114,\"{}\",11111111-1111-1111-1111-111111111115,\"{}\",11111111-1111-1111-1111-111111111116}}",
+        cache_rows::HELP_PROPS,
+        CACHE_E05C0074,
+        CACHE_CF8B5E0F,
+        CACHE_C40AAFD6,
+        cache_rows::SYNONYMS,
+    );
+
+    let mut client = Canned::default();
+    let db = "[testdb].dbo";
+    client.rule(
+        SCAN,
+        None,
+        vec![
+            vec![
+                text(CFG_ROOT),
+                blob(&root(
+                    &[OLD_CF, NEW_CF],
+                    &[OLD_FO, NEW_FO],
+                    &[OLD_CG, NEW_CG],
+                    &[OLD_CC, NEW_CC],
+                    &[OLD_SUB, NEW_SUB],
+                )),
+            ],
+            vec![text(NEW_CF), blob(&cf_desc)],
+            vec![text(NEW_FO), blob(&fo_desc)],
+            vec![text(NEW_CG), blob(&cg_desc)],
+            vec![text(NEW_CC), blob(&cc_desc)],
+            vec![text(NEW_SUB), blob(&sub_desc)],
+        ],
+    );
+    client.rule(
+        &format!("FROM {db}.Config WHERE FileName = @P1"),
+        Some(CFG_ROOT),
+        vec![vec![blob(&root(
+            &[OLD_CF],
+            &[OLD_FO],
+            &[OLD_CG],
+            &[OLD_CC],
+            &[OLD_SUB],
+        ))]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE PartNo = 0 AND FileName LIKE"),
+        None,
+        vec![vec![
+            text("1a621f0f-5568-4183-bd9f-f6ef670e7090.si"),
+            SqlValue::Int(100),
+            text("AA"),
+            blob(&si_text),
+        ]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = @P1 AND PartNo <> 0"),
+        None,
+        vec![vec![SqlValue::Int(0)]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = @P1 AND PartNo != 0"),
+        None,
+        vec![vec![SqlValue::Int(0)]],
+    );
+    client.rule(
+        &format!("FROM {db}.Params WHERE FileName = N'siVersions'"),
+        None,
+        vec![vec![
+            SqlValue::Int(100),
+            text("VV"),
+            SqlValue::Binary(all_si_versions.into_bytes()),
+        ]],
+    );
+    for (file_name, body) in [
+        (cache_rows::HELP_PROPS, empty_help_props),
+        (CACHE_E05C0074, empty_help_props),
+        (CACHE_CF8B5E0F, empty_fo_cache),
+        (CACHE_C40AAFD6, empty_sub_cache),
+        (cache_rows::SYNONYMS, empty_synonyms),
+    ] {
+        client.rule(
+            &format!("FROM {db}.Params WHERE FileName = @P1 AND PartNo = 0"),
+            Some(file_name),
+            vec![vec![SqlValue::Int(20), text("CC"), blob(body)]],
+        );
+    }
+
+    let staged = vec![
+        row(CFG_ROOT),
+        row(NEW_CF),
+        row(&format!("{NEW_CF}.0")),
+        row(&format!("{NEW_CF}.1")),
+        row(NEW_FO),
+        row(NEW_CG),
+        row(NEW_CC),
+        row(&format!("{NEW_CC}.2")),
+        row(NEW_SUB),
+        row(&format!("{NEW_SUB}.0")),
+    ];
+    let active = HashMap::from([((CFG_ROOT.to_owned(), 0), row(CFG_ROOT))]);
+    let analysis = analyze(&AnalysisInput {
+        client: &client,
+        database: "testdb",
+        staged: &staged,
+        active: &active,
+        has_change_registrations: false,
+    })
+    .unwrap();
+    assert!(analysis.blockers.is_empty(), "{:?}", analysis.blockers);
+    assert_eq!(analysis.new.objects.len(), 5);
+    assert_eq!(analysis.new.search_info_records, 5);
+    // main.si + 5 derived caches + siVersions = 7 ParamsRewrites
+    assert_eq!(analysis.new.search_info.len(), 7);
+
+    let by_name: HashMap<&str, &Vec<u8>> = analysis
+        .new
+        .search_info
+        .iter()
+        .map(|rw| (rw.file_name.as_str(), &rw.new_bytes))
+        .collect();
+
+    // 1. main.si flags
+    let main_plain = inflate_row(by_name["1a621f0f-5568-4183-bd9f-f6ef670e7090.si"]).unwrap();
+    let main_edited = si::parse(&main_plain).unwrap();
+    let cf_rec = &main_edited.records[main_edited.index_of(NEW_CF).unwrap()];
+    assert!(
+        std::str::from_utf8(&main_plain[cf_rec.start..cf_rec.end])
+            .unwrap()
+            .ends_with(",1,1"),
+        "{}",
+        std::str::from_utf8(&main_plain[cf_rec.start..cf_rec.end]).unwrap()
+    );
+    let sub_rec = &main_edited.records[main_edited.index_of(NEW_SUB).unwrap()];
+    assert!(
+        std::str::from_utf8(&main_plain[sub_rec.start..sub_rec.end])
+            .unwrap()
+            .ends_with(",0,1"),
+        "{}",
+        std::str::from_utf8(&main_plain[sub_rec.start..sub_rec.end]).unwrap()
+    );
+
+    // 2. HELP_PROPS has CommonForm (15 + 0), CommandGroup (13, 14, 17), Subsystem (12 + 0)
+    let help = HelpProps::parse(&inflate_row(by_name[cache_rows::HELP_PROPS]).unwrap()).unwrap();
+    assert_eq!(help.entries.len(), 3);
+    assert!(
+        help.entries
+            .iter()
+            .any(|e| e.key == NEW_CF && e.props.len() == 2)
+    );
+    assert!(
+        help.entries
+            .iter()
+            .any(|e| e.key == NEW_CG && e.props.len() == 3)
+    );
+    assert!(
+        help.entries
+            .iter()
+            .any(|e| e.key == NEW_SUB && e.props.len() == 2)
+    );
+
+    // 3. CACHE_E05C0074 has CommandGroup + CommonCommand
+    let cmd_props = HelpProps::parse(&inflate_row(by_name[CACHE_E05C0074]).unwrap()).unwrap();
+    assert_eq!(cmd_props.entries.len(), 2);
+    assert!(cmd_props.entries.iter().any(|e| e.key == NEW_CG));
+    assert!(cmd_props.entries.iter().any(|e| e.key == NEW_CC));
+
+    // 4. CACHE_CF8B5E0F maps OLD_SUB -> NEW_FO
+    let fo_text = String::from_utf8(inflate_row(by_name[CACHE_CF8B5E0F]).unwrap()).unwrap();
+    assert!(
+        fo_text.contains(OLD_SUB) && fo_text.contains(NEW_FO),
+        "{fo_text}"
+    );
+
+    // 5. CACHE_C40AAFD6 lists NEW_SUB with reversed content (OLD_CC before OLD_CF) and UseOneCommand
+    let sub_text = String::from_utf8(inflate_row(by_name[CACHE_C40AAFD6]).unwrap()).unwrap();
+    assert!(sub_text.contains(NEW_SUB), "{sub_text}");
+    assert!(
+        sub_text.find(OLD_CC).unwrap() < sub_text.find(OLD_CF).unwrap(),
+        "content must be reversed: {sub_text}"
+    );
+
+    // 6. SYNONYMS section 7 holds both CommonForm and Subsystem explanations
+    let syns = Synonyms::parse(&inflate_row(by_name[cache_rows::SYNONYMS]).unwrap()).unwrap();
+    assert_eq!(syns.sections[7].entries.len(), 2);
 }
