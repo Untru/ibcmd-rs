@@ -259,7 +259,7 @@ fn overlay(
                     change.added_children.is_empty() && change.removed_children.is_empty(),
                     "extension root membership change is not admitted"
                 );
-                if change.version.is_some() || change.default_roles.is_some() {
+                if change.has_property_edits() {
                     let key = active.manifest.identity().configuration_id.to_string();
                     ensure!(
                         keys.get(&path) == Some(&key) && touched.insert(key.clone()),
@@ -281,6 +281,11 @@ fn overlay(
                             &packed,
                             &key,
                             uuids.as_deref(),
+                        )?;
+                    }
+                    if change.has_text_property_edits() {
+                        packed = crate::mssql_extension_tree_load::patch_root_text_properties(
+                            &packed, &key, &change,
                         )?;
                     }
                     rows.insert(key, packed);
