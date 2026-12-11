@@ -556,6 +556,8 @@ fn collect_headers(
             for prop in &p.children {
                 if matches!(prop.name.as_str(), "ObjectBelonging" | "Name" | "Comment")
                     || (e.name == "Document" && prop.name == "RegisterRecords")
+                    || (matches!(e.name.as_str(), "Template" | "CommonTemplate")
+                        && prop.name == "TemplateType")
                     || (e.name == "Catalog" && prop.name == "FoldersOnTop")
                     || (e.name == "CommonModule" && prop.name == "Privileged")
                     || (e.name == "Configuration" && fixed_root.contains(&prop.name.as_str()))

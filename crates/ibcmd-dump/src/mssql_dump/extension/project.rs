@@ -540,20 +540,14 @@ impl Projector<'_> {
 /// Properties the platform prints for every adopted object of a kind, beside
 /// the ones its header lists.
 fn always_printed(element: &str) -> &'static [&'static str] {
-    match element {
-        "Document" => &["RegisterRecords"],
-        // The objects of the extension in the subsystem: `<Content/>` when none
-        // (fixtures `external/adopted/props_b*`).
-        "Subsystem" => &["Content"],
-        _ => &[],
-    }
+    ibcmd_format_schema::extension_properties::always_printed_properties(element)
 }
 
 /// The order the platform writes the states of an adopted object's modules
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 18] = [
+const BLOCK_STATE_ORDER: [&str; 21] = [
     "Synonym",
     "Predefined",
     "Module",
@@ -567,6 +561,9 @@ const BLOCK_STATE_ORDER: [&str; 18] = [
     "DefaultListForm",
     "DefaultChoiceForm",
     "Form",
+    "Template",
+    "Picture",
+    "Package",
     "CommandInterface",
     "CommandModule",
     "Content",
