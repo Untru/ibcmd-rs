@@ -111,7 +111,23 @@ held_file_read!(FileDb);
 held_file_read!(WriteSession);
 
 pub(in crate::dropin) fn require_settled(db: &mut impl HeldFileRead) -> Result<()> {
+    require_settled_with_stage(db, false)
+}
+
+pub(in crate::dropin) fn require_settled_for_extension_delete(
+    db: &mut impl HeldFileRead,
+) -> Result<()> {
+    require_settled_with_stage(db, true)
+}
+
+fn require_settled_with_stage(
+    db: &mut impl HeldFileRead,
+    allow_extension_stage: bool,
+) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
+        if allow_extension_stage && table == "CONFIGCASSAVE" {
+            continue;
+        }
         ensure!(
             db.config_headers(table)?.is_empty(),
             "prepared configuration or extension stage must be resolved first"

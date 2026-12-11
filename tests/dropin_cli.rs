@@ -1680,7 +1680,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
+            NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate | NodeKind::ExtensionDelete => {
                 assert_malformed(&args, "Не указано значение параметра: name");
             }
             NodeKind::ExportInfo
@@ -2959,4 +2959,123 @@ fn standalone_pid_apply_matches_native_on_a_private_server() {
     assert_eq!(actual.status, expected.status);
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
+}
+
+#[test]
+fn actual_file_extension_delete_removes_selected_registry_and_stage_without_touching_peers() {
+    let scratch = TempDir::new("existing-extension-delete-cli");
+    let load_fixture = |name: &str, dest: &Path| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/file-infobase/extensions-8327")
+            .join(name);
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::create_dir_all(dest).unwrap();
+        fs::write(dest.join("1Cv8.1CD"), &bytes).unwrap();
+        bytes
+    };
+
+    // Case 1: delete first active extension, keep second byte-identical, then delete second.
+    let applied_dir = scratch.path().join("applied");
+    let original_applied = load_fixture("applied.1CD.gz", &applied_dir);
+    let db_arg = format!("--db-path={}", applied_dir.display());
+    let mut before_db = ibcmd_filedb::FileDb::open(&applied_dir).unwrap();
+    let before_rows = before_db.rows("_EXTENSIONSINFO").unwrap();
+    let before_cas = before_db.config_rows("CONFIGCAS").unwrap();
+    let peer_row = before_rows[1].clone();
+    drop(before_db);
+
+    // Missing extension refuses cleanly with native message and exit 1, leaving DB untouched.
+    let missing = run(&[
+        "infobase",
+        "config",
+        "extension",
+        "delete",
+        &db_arg,
+        "--name=NoSuchExtension",
+    ]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        text(&missing.stderr).contains("расширение конфигурации 'NoSuchExtension' не найдено."),
+        "{}",
+        text(&missing.stderr)
+    );
+    assert_eq!(
+        fs::read(applied_dir.join("1Cv8.1CD")).unwrap(),
+        original_applied
+    );
+
+    // Delete first extension `ТестРасширение`.
+    let del_first = run(&[
+        "infobase",
+        "config",
+        "extension",
+        "delete",
+        &db_arg,
+        "--name=ТестРасширение",
+    ]);
+    assert!(del_first.status.success(), "{}", text(&del_first.stderr));
+    assert!(
+        text(&del_first.stdout).contains("Удаление расширения: 'ТестРасширение' успешно завершено")
+    );
+
+    let mut after_first = ibcmd_filedb::FileDb::open(&applied_dir).unwrap();
+    let after_rows = after_first.rows("_EXTENSIONSINFO").unwrap();
+    assert_eq!(after_rows.len(), 1);
+    assert_eq!(
+        after_rows[0], peer_row,
+        "remaining peer row must stay byte-identical"
+    );
+    assert_eq!(after_first.config_rows("CONFIGCAS").unwrap(), before_cas);
+    drop(after_first);
+
+    // Repeat delete returns exit 1 (missing).
+    let repeat = run(&[
+        "infobase",
+        "config",
+        "extension",
+        "delete",
+        &db_arg,
+        "--name=ТестРасширение",
+    ]);
+    assert_eq!(repeat.status.code(), Some(1));
+
+    // Delete the remaining extension -> empty registry, `extension list` succeeds with empty output.
+    let del_second = run(&[
+        "infobase",
+        "config",
+        "extension",
+        "delete",
+        &db_arg,
+        "--name=ДругоеРасширение",
+    ]);
+    assert!(del_second.status.success(), "{}", text(&del_second.stderr));
+    let listed = run(&["infobase", "config", "extension", "list", &db_arg]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).trim().is_empty());
+
+    // Case 2: delete extension with prepared stage in `mixed.1CD.gz` removes its 6 CONFIGCASSAVE rows.
+    let mixed_dir = scratch.path().join("mixed");
+    load_fixture("mixed.1CD.gz", &mixed_dir);
+    let mixed_arg = format!("--db-path={}", mixed_dir.display());
+    let mut mixed_before = ibcmd_filedb::FileDb::open(&mixed_dir).unwrap();
+    assert_eq!(mixed_before.config_rows("CONFIGCASSAVE").unwrap().len(), 6);
+    let mixed_cas = mixed_before.config_rows("CONFIGCAS").unwrap();
+    drop(mixed_before);
+
+    let del_mixed = run(&[
+        "infobase",
+        "config",
+        "extension",
+        "delete",
+        &mixed_arg,
+        "--name=ТестРасширение",
+    ]);
+    assert!(del_mixed.status.success(), "{}", text(&del_mixed.stderr));
+    let mut mixed_after = ibcmd_filedb::FileDb::open(&mixed_dir).unwrap();
+    assert!(mixed_after.config_rows("CONFIGCASSAVE").unwrap().is_empty());
+    assert_eq!(mixed_after.config_rows("CONFIGCAS").unwrap(), mixed_cas);
+    assert_eq!(mixed_after.rows("_EXTENSIONSINFO").unwrap().len(), 1);
 }

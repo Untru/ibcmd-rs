@@ -366,6 +366,7 @@ pub enum NodeKind {
     ExtensionList,
     ExtensionInfo,
     ExtensionUpdate,
+    ExtensionDelete,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -563,7 +564,13 @@ pub static INFOBASE: Node = Node {
                             options: EXTENSION_UPDATE_OPTIONS,
                             children: &[],
                         },
-                        unsupported("delete", "Удаление расширения"),
+                        Node {
+                            name: "delete",
+                            summary: "Удаление расширения",
+                            kind: NodeKind::ExtensionDelete,
+                            options: EXTENSION_INFO_OPTIONS,
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -921,6 +928,7 @@ pub enum Invocation {
     Check(Common),
     ExtensionQuery(Common, Option<String>),
     ExtensionUpdate(ExtensionUpdateRequest),
+    ExtensionDelete(Common, String),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1362,7 +1370,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Check
         | NodeKind::ExtensionList
         | NodeKind::ExtensionInfo
-        | NodeKind::ExtensionUpdate => {}
+        | NodeKind::ExtensionUpdate
+        | NodeKind::ExtensionDelete => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1431,6 +1440,15 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::ExtensionUpdate {
         return parse_extension_update(&scan);
+    }
+    if node.kind == NodeKind::ExtensionDelete {
+        let common = local_main_read(&scan)?;
+        let name = scan
+            .value(Opt::ExtensionName)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| Refusal::MissingValue("name".into()))?
+            .to_owned();
+        return Ok(Invocation::ExtensionDelete(common, name));
     }
     if node.kind == NodeKind::Export && scan.has(Opt::File) {
         return parse_file_export(&scan);
@@ -3120,7 +3138,7 @@ mod tests {
                 NodeKind::ExtensionList => {
                     assert!(matches!(result, Ok(Invocation::ExtensionQuery(_, None))))
                 }
-                NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
+                NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate | NodeKind::ExtensionDelete => {
                     assert_eq!(result, Err(Refusal::MissingValue("name".into())))
                 }
                 NodeKind::Export

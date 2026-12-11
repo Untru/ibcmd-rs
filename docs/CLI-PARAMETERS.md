@@ -37,7 +37,7 @@
 | `infobase config load` | `<файл.cf\|.cfe>` | `--extension`, `-e` | — |
 | `infobase config check` / `reset` / `repair` / `generation-id` | — | `--commit`, `--rollback`, `--fix-metadata` (для `repair`) | — |
 | `infobase config data-separation list` | — | — | — |
-| `infobase config extension list` / `info` / `update` | — | `--name`, `--active`, `--safe-mode`, `--unsafe-action-protection`, `--security-profile-name`, `--used-in-distributed-infobase`, `--scope` | — |
+| `infobase config extension list` / `info` / `update` / `delete` | — | `--name`, `--active`, `--safe-mode`, `--unsafe-action-protection`, `--security-profile-name`, `--used-in-distributed-infobase`, `--scope` | — |
 
 | Команда | Штатные варианты, которые обычная сборка ibcmd-rs отклоняет |
 |---|---|
