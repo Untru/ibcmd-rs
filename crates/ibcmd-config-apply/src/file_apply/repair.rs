@@ -1,6 +1,6 @@
 //! Measured first-generation rollback and continuation on a locked File
 //! descriptor. Only empty pending relations or exact generated ordinary
-//! Enumeration records are admitted.
+//! Enumeration and predefined ScheduledJob records are admitted.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -459,10 +459,17 @@ fn validate_pending(
                         "pending File relation {name} contains unrepresented initial/application rows"
                     )
                 };
-                let expected_enum = enum_main_entry(view.number()?)?;
+                let is_enum = enum_main_entry(view.number()?)
+                    .ok()
+                    .and_then(|expected| {
+                        Some(view.same_definition_except_number(&TableView::new(&expected).ok()?))
+                    })
+                    .unwrap_or(false);
+                let is_scheduled_job = view.same_definition_except_number(&TableView::new(
+                    &ibcmd_restructure::scheduled_jobs::table_entry(view.number()?),
+                )?);
                 ensure!(
-                    complete_indexes
-                        && view.same_definition_except_number(&TableView::new(&expected_enum)?),
+                    complete_indexes && (is_enum || is_scheduled_job),
                     "{}",
                     unrepresented()
                 );
@@ -471,21 +478,28 @@ fn validate_pending(
                     .with_context(unrepresented)?;
                 group.validate(&table)?;
                 let expected = super::tables::initial_records(&definition, Some(group))?;
-                ensure!(
-                    rows.len() == expected.len()
-                        && enum_seed_keys(&rows)? == enum_seed_keys(&expected)?,
-                    "pending File Enumeration generated records differ: {name}"
-                );
+                if is_enum {
+                    ensure!(
+                        rows.len() == expected.len()
+                            && enum_seed_keys(&rows)? == enum_seed_keys(&expected)?,
+                        "pending File Enumeration generated records differ: {name}"
+                    );
+                } else {
+                    ensure!(
+                        rows.len() == 1 && rows == expected,
+                        "pending File ScheduledJob generated records differ: {name}"
+                    );
+                }
                 // A complete index definition does not prove that each
                 // live B-tree contains the keys of the held records. The
                 // verifier returns the total key count across all indexes.
                 let expected_keys = rows
                     .len()
                     .checked_mul(definition.indexes.len())
-                    .context("pending File Enumeration index key count overflow")?;
+                    .context("pending File seed index key count overflow")?;
                 ensure!(
                     session.verify_table_indexes(&name)? == expected_keys,
-                    "pending File Enumeration index key census differs: {name}"
+                    "pending File seed index key census differs: {name}"
                 );
             }
         }

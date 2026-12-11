@@ -636,3 +636,233 @@ fn first_file_empty_eds_repair_keeps_prospective_registry_then_resumes() {
         assert_eq!(fs::read(&file).unwrap(), settled);
     }
 }
+
+#[test]
+fn populated_predefined_scheduled_job_repair_preserves_stage_and_refuses_text_or_binary_drift() {
+    use crate::mssql_config_apply::first_route_tests::scheduled_job_stage_profile;
+
+    let root = TestScratch::adopt(
+        std::env::temp_dir().join(format!("ibcmd-file-job-repair-{}", Uuid::new_v4())),
+    );
+    fs::create_dir(root.as_ref()).unwrap();
+    for (profile, modern) in [
+        (BootstrapProfile::Platform83, false),
+        (BootstrapProfile::Platform85, true),
+    ] {
+        let dir = root.join(if modern { "85" } else { "27" });
+        fs::create_dir(&dir).unwrap();
+        let base = dir.join("base.1CD");
+        let donor = dir.join("donor.1CD");
+        let mut seed = flate2::read::GzDecoder::new(
+            &include_bytes!("../../../../../tests/fixtures/file-infobase/ru-empty.1CD.gz")[..],
+        );
+        std::io::copy(&mut seed, &mut fs::File::create(&base).unwrap()).unwrap();
+        let clock = Timestamp::new(2026, 12, 11, 10, 0, 0).unwrap();
+        let stage = scheduled_job_stage_profile(modern, true)
+            .staged
+            .into_iter()
+            .map(|r| ConfigRow {
+                file_name: r.name,
+                part_no: r.part,
+                creation: clock,
+                modified: clock,
+                attributes: r.attributes,
+                data_size: r.data_size,
+                binary: r.bytes,
+            })
+            .collect::<Vec<_>>();
+        open_for_write(&base)
+            .unwrap()
+            .mutate(&[Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &stage,
+            }])
+            .unwrap();
+        let mut session = open_for_write(&base).unwrap();
+        let preimage = file::read_physical(&mut session).unwrap().configuration;
+        let old_schema = DbSchema::parse_strict(&preimage.published_schema).unwrap();
+        let old_schema_rows = session.rows("DBSCHEMA").unwrap();
+        let mut files = session.config_rows("FILES").unwrap();
+        let params = session.config_rows("PARAMS").unwrap();
+        let stage = session.config_rows("CONFIGSAVE").unwrap();
+        drop(session);
+
+        fs::copy(&base, &donor).unwrap();
+        super::super::apply(&donor, Some(profile)).unwrap();
+        let mut donor_session = open_for_write(&donor).unwrap();
+        let donor_snapshot = file::read_physical(&mut donor_session)
+            .unwrap()
+            .configuration;
+        let final_schema = DbSchema::parse_strict(&donor_snapshot.published_schema).unwrap();
+        let pending = DbSchema::from_tables(
+            (0..final_schema.len())
+                .filter(|&i| {
+                    old_schema
+                        .position(final_schema.view(i).unwrap().name())
+                        .is_none()
+                })
+                .map(|i| final_schema.tables()[i].clone())
+                .collect(),
+        );
+        assert_eq!(pending.len(), 1);
+        let physical = physical_tables(&pending.view(0).unwrap()).unwrap();
+        let [physical] = physical.as_slice() else {
+            panic!("expected single scheduled-job physical table");
+        };
+        let actual = donor_session
+            .tables()
+            .find(|table| table.name.eq_ignore_ascii_case(&physical.name))
+            .unwrap();
+        let live_table_name = actual.name.clone();
+        let definition = TableDefinition {
+            name: format!(
+                "{}{}",
+                live_table_name.to_uppercase(),
+                storage::NEW_GENERATION_SUFFIX
+            ),
+            fields: actual.fields.clone(),
+            indexes: actual.indexes.clone(),
+        };
+        let seed_rows = donor_session.rows(&live_table_name).unwrap();
+        assert_eq!(seed_rows.len(), 1);
+        assert_eq!(seed_rows[0].len(), 16);
+        let mut mobile = donor_session
+            .config_rows("FILES")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.file_name == MOBILE_VERSIONS)
+            .unwrap();
+        mobile.file_name.push_str(PROSPECTIVE_SERVICE_SUFFIX);
+        files.push(mobile);
+        drop(donor_session);
+
+        let clones = stage
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                row.file_name.push_str(".new");
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut session = open_for_write(&base).unwrap();
+        let table = session.table("SCHEMASTORAGE").unwrap();
+        let status = table
+            .fields
+            .iter()
+            .position(|f| f.name == "STATUS")
+            .unwrap();
+        let created = table
+            .fields
+            .iter()
+            .position(|f| f.name == "NEWGENCREATED")
+            .unwrap();
+        let mut schema_rows = session.rows("SCHEMASTORAGE").unwrap();
+        schema_rows[0][status] = Cell::Number(storage::STATUS_CREATED.to_string());
+        schema_rows[0][created] = Cell::Binary(pending.to_text());
+        session
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: &clones,
+                },
+                Mutation::Config {
+                    table: "FILES",
+                    rows: &files,
+                },
+                Mutation::Define {
+                    definition: &definition,
+                    rows: &seed_rows,
+                },
+                Mutation::Rows {
+                    table: "SCHEMASTORAGE",
+                    rows: &schema_rows,
+                },
+            ])
+            .unwrap();
+
+        // Negative controls: text drift, binary drift, flag drift, extra row must all refuse.
+        let mut text_drift = seed_rows.clone();
+        text_drift[0][1] = Cell::String("Drifted description".into());
+        let mut key_drift = seed_rows.clone();
+        key_drift[0][2] = Cell::String("DriftedKey".into());
+        let mut id_drift = seed_rows.clone();
+        if let Cell::Binary(bytes) = &mut id_drift[0][0] {
+            bytes[0] ^= 0xff;
+        }
+        let mut activation_drift = seed_rows.clone();
+        if let Cell::Binary(bytes) = &mut activation_drift[0][7] {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+        }
+        let mut extra_row = seed_rows.clone();
+        let mut second = seed_rows[0].clone();
+        if let Cell::Binary(bytes) = &mut second[0] {
+            bytes[15] ^= 0x01;
+        }
+        extra_row.push(second);
+
+        for (label, mutated) in [
+            ("text-description", text_drift),
+            ("text-key", key_drift),
+            ("binary-id", id_drift),
+            ("binary-activation", activation_drift),
+            ("extra-row", extra_row),
+        ] {
+            let drifted = dir.join(format!("drifted-{label}.1CD"));
+            fs::copy(&base, &drifted).unwrap();
+            mutate_rows(&drifted, &definition.name, &mutated);
+            let before = fs::read(&drifted).unwrap();
+            let prior_backup = fs::read(backup_file(&drifted)).unwrap();
+            let err = repair(&drifted, Some(profile)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("ScheduledJob generated records differ"),
+                "{label}: {err:#}"
+            );
+            assert_eq!(fs::read(&drifted).unwrap(), before, "{label} mutated image");
+            assert_eq!(
+                fs::read(backup_file(&drifted)).unwrap(),
+                prior_backup,
+                "{label} modified backup"
+            );
+        }
+
+        // Positive control: repair drops the pending table, preserves stage, and resumes cleanly.
+        let report = repair(&base, Some(profile)).unwrap();
+        assert!(!report.nothing_to_repair);
+        assert_eq!(report.rolled_back_tables, 1);
+        assert!(report.backup.as_deref().is_some_and(Path::exists));
+        let mut session = open_for_write(&base).unwrap();
+        assert!(session.table(&definition.name).is_none());
+        assert_eq!(session.rows("DBSCHEMA").unwrap(), old_schema_rows);
+        assert_eq!(session.config_rows("CONFIG").unwrap(), clones);
+        assert_eq!(session.config_rows("CONFIGSAVE").unwrap(), stage);
+        assert_eq!(session.config_rows("FILES").unwrap(), files);
+        assert_eq!(session.config_rows("PARAMS").unwrap(), params);
+        drop(session);
+
+        let after_repair = fs::read(&base).unwrap();
+        assert!(repair(&base, Some(profile)).unwrap().nothing_to_repair);
+        assert_eq!(fs::read(&base).unwrap(), after_repair);
+
+        super::super::apply(&base, Some(profile)).unwrap();
+        let mut resumed = open_for_write(&base).unwrap();
+        let resumed_snapshot = file::read_physical(&mut resumed).unwrap().configuration;
+        assert!(resumed_snapshot.staged.is_empty());
+        assert_eq!(
+            resumed_snapshot.published_schema,
+            donor_snapshot.published_schema
+        );
+        assert_eq!(resumed.rows(&live_table_name).unwrap(), seed_rows);
+        assert_eq!(resumed.verify_table_indexes(&live_table_name).unwrap(), 1);
+        drop(resumed);
+
+        let settled = fs::read(&base).unwrap();
+        assert!(
+            super::super::apply(&base, Some(profile))
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert!(repair(&base, Some(profile)).unwrap().nothing_to_repair);
+        assert_eq!(fs::read(&base).unwrap(), settled);
+    }
+}

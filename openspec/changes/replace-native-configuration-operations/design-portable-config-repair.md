@@ -128,6 +128,20 @@ ordinary Enum model, profile and column identity; preserve every other
 catalog property and compare the entire typed record multiset before dropping
 anything. The same projected and raw preimages continue into own apply.
 
+## Predefined ScheduledJob recovery (7az.1)
+
+First publication of base `ScheduledJob` tables derives the predefined instance
+row deterministically from the staged generation UUID and the job metadata UUID
+(including exact text fields, flags, counters, `EMPTY_PARAMETERS` and the
+canonical V8 activation stream). On File, status-200 repair verifies the exact
+`ScheduledJob` table definition, full index census and exact 16-cell equality
+against the planner's `InitialTableRows` (refusing any text, binary, scalar or
+row-count drift, and refusing any row in a non-predefined job). On PostgreSQL,
+`require_enumeration_seed_cohort` admits `ScheduledJob` alongside `Enumeration`
+and excludes `ScheduledJob` from the 8.5.1 populated Enum reference-storage
+normalization while reusing `verify_pending_seed` for exact column-by-column
+verification.
+
 ## Historical prerequisites for the broader scope
 
 The base `e205825527fbbe22e74d1a92a1b53fe5d7938e05` deliberately lacks
