@@ -82,6 +82,144 @@ pub(crate) fn constant_stage_profile(is85: bool) -> ConfigurationSnapshot {
     stage_profile_with_cohort(is85, false, true, None)
 }
 
+pub(crate) fn scheduled_job_stage_profile(is85: bool, predefined: bool) -> ConfigurationSnapshot {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let source = fixtures.join(if is85 {
+        "tiny-source"
+    } else {
+        "empty-xml-8.3.27"
+    });
+    let xml_version = if is85 { "2.21" } else { "2.20" };
+    let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    let mut files = vec![(source.join("Configuration.xml"), Arc::new(config.clone()))];
+    for family in ["Languages", "CommonModules"] {
+        let directory = source.join(family);
+        if !directory.exists() {
+            continue;
+        }
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "xml") {
+                let bytes = std::fs::read(&path).unwrap();
+                files.push((path, Arc::new(bytes)));
+            }
+        }
+    }
+    let has_common_module = files
+        .iter()
+        .any(|(path, _)| path.ends_with("ФайловаяБазаПроверка.xml"));
+    let module_name = "ФайловаяБазаПроверка";
+    let mut extra_children = String::new();
+    if !has_common_module {
+        extra_children.push_str(&format!("<CommonModule>{module_name}</CommonModule>"));
+        let module_xml = std::fs::read_to_string(
+            fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка.xml"),
+        )
+        .unwrap()
+        .replace("version=\"2.21\"", &format!("version=\"{xml_version}\""));
+        files.push((
+            source.join(format!("CommonModules/{module_name}.xml")),
+            Arc::new(module_xml.into_bytes()),
+        ));
+    }
+    let job_name = if predefined {
+        "PredefinedRepairJob"
+    } else {
+        "OrdinaryRepairJob"
+    };
+    extra_children.push_str(&format!("<ScheduledJob>{job_name}</ScheduledJob>"));
+    config = String::from_utf8(config)
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!("{extra_children}</ChildObjects>"),
+        )
+        .into_bytes();
+    files[0].1 = Arc::new(config.clone());
+    let job_uuid = if predefined {
+        "5db4798b-c975-5597-a3fa-f8fd307ac44a"
+    } else {
+        "5db4798b-c975-5597-a3fa-f8fd307ac44b"
+    };
+    let job_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" version=\"{xml_version}\">\n\
+\t<ScheduledJob uuid=\"{job_uuid}\">\n\
+\t\t<Properties>\n\
+\t\t\t<Name>{job_name}</Name>\n\
+\t\t\t<Synonym/>\n\
+\t\t\t<Comment/>\n\
+\t\t\t<MethodName>CommonModule.{module_name}.Run</MethodName>\n\
+\t\t\t<Description>Repair control job</Description>\n\
+\t\t\t<Key>RepairControlKey</Key>\n\
+\t\t\t<Use>true</Use>\n\
+\t\t\t<Predefined>{predefined}</Predefined>\n\
+\t\t\t<RestartCountOnFailure>3</RestartCountOnFailure>\n\
+\t\t\t<RestartIntervalOnFailure>10</RestartIntervalOnFailure>\n\
+\t\t</Properties>\n\
+\t</ScheduledJob>\n\
+</MetaDataObject>"
+    );
+    files.push((
+        source.join(format!("ScheduledJobs/{job_name}.xml")),
+        Arc::new(job_xml.into_bytes()),
+    ));
+    let context = DescriptorContext::with_files(&source, xml_version, &files).unwrap();
+    let facts = root::configuration_facts(&config).unwrap();
+    let mut staged = vec![
+        stored("root", deflate(&root::root_row(&facts)).unwrap()),
+        stored(
+            "version",
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+        ),
+    ];
+    let module_bsl = std::fs::read(
+        fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
+    )
+    .unwrap();
+    for entry in context.index.objects.values() {
+        let xml = &files
+            .iter()
+            .find(|(path, _)| path == &entry.path)
+            .unwrap()
+            .1;
+        let bytes = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        staged.push(stored(&entry.uuid, deflate(&bytes).unwrap()));
+        if entry.kind == "CommonModule" {
+            let packed =
+                ibcmd_module_blob::pack_module_blob_bytes_base_free(&module_bsl, None).unwrap();
+            staged.push(stored(&format!("{}.0", entry.uuid), packed.blob));
+        }
+    }
+    let names = staged
+        .iter()
+        .map(|row| row.name.clone())
+        .collect::<Vec<_>>();
+    staged.push(stored(
+        "versions",
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    ));
+    let schema = storage::EMPTY_GENERATION.to_vec();
+    ConfigurationSnapshot {
+        active: vec![],
+        staged,
+        params: vec![
+            stored("DBNames", deflate(b"{52,{0}}").unwrap()),
+            stored("unrelated-param", b"synthetic".to_vec()),
+        ],
+        files: vec![stored("unrelated-file", b"synthetic".to_vec())],
+        published_schema: schema.clone(),
+        schema_storage: vec![SchemaState {
+            id: 0,
+            status: storage::STATUS_IDLE,
+            current_schema: schema.clone(),
+            new_generation_created: schema.clone(),
+            new_generation_dropped: schema,
+        }],
+    }
+}
+
 fn stage_profile_with_cohort(
     is85: bool,
     enums: bool,

@@ -50,6 +50,14 @@ refuse before any write.
 - **AND** status-100 repair SHALL leave the entire preimage unchanged, and own first apply SHALL prove the same inventory before publishing the planned final registry and fresh mobile generation
 - **AND** missing or extra owner records, alternate clocks, aliases, different bytes, nonempty parameter rows, an unmeasured metadata cohort or an incomplete relation inventory SHALL refuse before a persistent write.
 
+#### Scenario: Interrupted first publication with predefined ScheduledJob records
+
+- **GIVEN** the same exact first-generation proof on either supported profile and a planned ordinary ScheduledJob table with its exact descriptor- and stage-derived predefined instance record
+- **WHEN** status-200 recovery encounters the pending ScheduledJob relation (empty early phase or populated with its exact predefined seed row and verified index census)
+- **THEN** repair SHALL verify exact physical table definition, full index census, and exact cell-by-cell ownership of the generated predefined row (including generated ID, metadata ID, text fields, flags, counters, empty parameters, and canonical V8 activation stream)
+- **AND** it SHALL remove only the proved pending generation and preserve the complete stage for resumption
+- **AND** any text drift (`Description`, `JobKey`, `UserName`), binary drift (`ID`, `MetadataID`, `Parameters`, `ActivationCondition`), scalar/count drift, extra row, or unexpected row in a non-predefined ScheduledJob relation SHALL refuse before modifying the preimage or backup.
+
 #### Scenario: Recovery cannot be proved
 
 - **GIVEN** inconsistent copies, unknown or unrepresented populated pending relations, unclassified recovery or dynamic markers, or an interrupted SQL generation outside the proved executor scope

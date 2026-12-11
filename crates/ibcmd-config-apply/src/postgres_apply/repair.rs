@@ -1,6 +1,6 @@
 //! The bounded first-generation recovery owns fully classified empty pending
-//! relations and exact generated Enumeration records. The projected stage is
-//! never the physical preimage.
+//! relations and exact generated Enumeration and predefined ScheduledJob
+//! records. The projected stage is never the physical preimage.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -493,12 +493,14 @@ struct Prepared {
     idle: ConfigurationSnapshot,
     models: BTreeMap<String, PhysicalTable>,
     seeds: BTreeMap<String, InitialTableRows>,
+    enum_tables: BTreeSet<String>,
     late: bool,
 }
 
-/// Only the real native Enumeration schema can authorize dropping generated
-/// records. An initial record group from another family is still outside
-/// measured recovery, even when its pending physical relation is empty.
+/// Only the measured native Enumeration and predefined ScheduledJob schemas can
+/// authorize dropping generated records. An initial record group from another
+/// family is still outside measured recovery, even when its pending physical
+/// relation is empty.
 fn require_enumeration_seed_cohort(plan: &PublicationPlan) -> Result<()> {
     if plan.initial_rows().is_empty() {
         return Ok(());
@@ -507,9 +509,17 @@ fn require_enumeration_seed_cohort(plan: &PublicationPlan) -> Result<()> {
     let mut admitted = BTreeSet::new();
     for position in 0..schema.len() {
         let declaration = schema.view(position)?;
-        if let Ok(enumeration) = enum_main_entry(declaration.number()?)
-            && declaration.same_definition_except_number(&TableView::new(&enumeration)?)
-        {
+        let number = declaration.number()?;
+        let is_enum = enum_main_entry(number)
+            .ok()
+            .and_then(|enumeration| {
+                Some(declaration.same_definition_except_number(&TableView::new(&enumeration).ok()?))
+            })
+            .unwrap_or(false);
+        let is_scheduled_job = declaration.same_definition_except_number(&TableView::new(
+            &ibcmd_restructure::scheduled_jobs::table_entry(number),
+        )?);
+        if is_enum || is_scheduled_job {
             for table in physical_tables(&declaration)? {
                 admitted.insert(table.name);
             }
@@ -539,6 +549,7 @@ fn prepare(
     let intended = DbSchema::parse_strict(&plan.output().published_schema)?;
     let mut models = BTreeMap::new();
     let mut seeds = BTreeMap::new();
+    let mut enum_tables = BTreeSet::new();
     for (position, declaration) in pending.tables().iter().enumerate() {
         let view = pending.view(position)?;
         let index = intended
@@ -548,6 +559,12 @@ fn prepare(
             declaration == &intended.tables()[index],
             "pending PostgreSQL logical table differs from staged allocation"
         );
+        let is_enum = enum_main_entry(view.number()?)
+            .ok()
+            .and_then(|enumeration| {
+                Some(view.same_definition_except_number(&TableView::new(&enumeration).ok()?))
+            })
+            .unwrap_or(false);
         for expected in physical_tables(&view)? {
             let model = plan
                 .created_tables()
@@ -555,6 +572,9 @@ fn prepare(
                 .find(|model| model.name == expected.name)
                 .context("pending PostgreSQL relation is not a newly planned table")?;
             let name = format!("{}ng", model.name.to_ascii_lowercase());
+            if is_enum {
+                enum_tables.insert(name.clone());
+            }
             if let Some(group) = plan.initial_rows_for(&model.name) {
                 group.validate(model)?;
                 ensure!(
@@ -588,7 +608,7 @@ fn prepare(
     }
     if late {
         // The exact prospective book/SI marks the measured completed
-        // creation phase. Every planned Enum group must still be declared,
+        // creation phase. Every planned seed group must still be declared,
         // including an intentionally empty Enum; an absent model cannot
         // stand in for its required records.
         for group in plan.initial_rows() {
@@ -603,6 +623,7 @@ fn prepare(
         idle,
         models,
         seeds,
+        enum_tables,
         late,
     })
 }
@@ -912,7 +933,10 @@ fn verify_pending(
         .with_context(|| {
             format!("unclassified independently rendered PostgreSQL definition: {name}")
         })?;
-        if populated && profile == BootstrapProfile::Platform85 {
+        if populated
+            && profile == BootstrapProfile::Platform85
+            && prepared.enum_tables.contains(name)
+        {
             normalize_populated_enum_storage(&mut observed, &expected, model)?;
         }
         ensure!(
@@ -1441,6 +1465,60 @@ mod tests {
             );
             let error = prepare(&raw, &options, &clock).err().unwrap();
             assert!(format!("{error:#}").contains("unrepresented PostgreSQL recovery seed cohort"));
+        }
+    }
+
+    #[test]
+    fn scheduled_job_interrupted_stage_binds_predefined_seed_without_enum_normalization() {
+        use crate::mssql_config_apply::first_route_tests::scheduled_job_stage_profile;
+
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let modern = profile == BootstrapProfile::Platform85;
+            let (raw, options, clock) =
+                interrupted_from(scheduled_job_stage_profile(modern, true), profile, true);
+            let prepared = prepare(&raw, &options, &clock).unwrap();
+            assert!(!prepared.late);
+            assert_eq!(prepared.models.len(), 1);
+            assert_eq!(prepared.seeds.len(), 1);
+            assert!(prepared.enum_tables.is_empty());
+            let (pending_name, group) = prepared.seeds.iter().next().unwrap();
+            assert!(pending_name.starts_with("_scheduledjobs"));
+            assert_eq!(group.rows().len(), 1);
+
+            let mut idle = raw.clone();
+            idle.schema_storage[0].status = storage::STATUS_IDLE;
+            idle.schema_storage[0].new_generation_created = storage::EMPTY_GENERATION.to_vec();
+            let (_, plan) = project_plan(&idle, &options, &clock).unwrap();
+            let mut late = raw.clone();
+            for record in &plan.output().params {
+                let name = if record.name == DB_NAMES {
+                    PENDING_NAMES.to_owned()
+                } else if record.name.ends_with(SI_SUFFIX) {
+                    format!(
+                        "{}{PENDING_SI}",
+                        &record.name[..record.name.len() - SI_SUFFIX.len()]
+                    )
+                } else {
+                    continue;
+                };
+                let mut record = record.clone();
+                record.name = name;
+                record.attributes = 0;
+                late.params.push(record);
+            }
+            let late_prepared = prepare(&late, &options, &clock).unwrap();
+            assert!(late_prepared.late);
+            assert_eq!(late_prepared.seeds, prepared.seeds);
+            assert!(late_prepared.enum_tables.is_empty());
+
+            // Ordinary (non-predefined) job has no seed rows and is admitted empty.
+            let (ordinary_raw, ordinary_options, ordinary_clock) =
+                interrupted_from(scheduled_job_stage_profile(modern, false), profile, false);
+            let ordinary_prepared =
+                prepare(&ordinary_raw, &ordinary_options, &ordinary_clock).unwrap();
+            assert_eq!(ordinary_prepared.models.len(), 1);
+            assert!(ordinary_prepared.seeds.is_empty());
+            assert!(ordinary_prepared.enum_tables.is_empty());
         }
     }
 
