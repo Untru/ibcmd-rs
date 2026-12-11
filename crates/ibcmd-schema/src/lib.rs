@@ -5930,8 +5930,20 @@ pub fn legacy_standard_attribute_property_default(
             "Catalog",
             Some(
                 "PredefinedDataName" | "Predefined" | "Ref" | "DeletionMark" | "IsFolder"
-                | "Parent" | "Description" | "Code",
+                | "Parent" | "Description" | "Code" | "LineNumber",
             ),
+        ) => Some(0),
+        (
+            "Document"
+            | "DataProcessor"
+            | "Report"
+            | "ExchangePlan"
+            | "ChartOfCharacteristicTypes"
+            | "ChartOfAccounts"
+            | "ChartOfCalculationTypes"
+            | "BusinessProcess"
+            | "Task",
+            Some("LineNumber"),
         ) => Some(0),
         _ => None,
     }

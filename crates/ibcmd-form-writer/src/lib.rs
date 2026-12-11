@@ -2881,6 +2881,10 @@ fn format_native_table_record(
     };
     let extended_tooltip = own_tooltip
         .or_else(|| implicit_services.as_ref().map(|(tip, _)| tip.clone()))
+        .or_else(|| {
+            (!nested_in_gantt_chart && item.id.parse::<u64>().is_ok_and(|id| id > 0))
+                .then(|| native::format_implicit_extended_tooltip(&item.name))
+        })
         .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
     let table_rows_picture = native_extra_picture(item, "RowsPicture", source, items_root)?;
     let table_appearance = [
@@ -3771,6 +3775,8 @@ fn native_table_addition(
         }
         text
     };
+    let (implicit_menu, implicit_tooltip) =
+        native::format_implicit_label_column_services(&item.name);
     let context_menu = match context_menu {
         Some(menu) => native_context_menu(
             menu,
@@ -3781,7 +3787,7 @@ fn native_table_addition(
             source,
             items_root,
         )?,
-        None => return Err(anyhow!("an addition with no context menu is not measured")),
+        None => implicit_menu,
     };
     let extended_tooltip = native_item_extended_tooltip(
         item,
@@ -3790,7 +3796,7 @@ fn native_table_addition(
         items_root,
         data_paths.anonymous_skeleton_services,
     )?
-    .ok_or_else(|| anyhow!("an addition with no extended tooltip is not measured"))?;
+    .unwrap_or(implicit_tooltip);
     // Member 19 names the item the addition serves, which is not always the
     // table it sits in: 392 of the corpus's additions live elsewhere.
     //
@@ -27791,6 +27797,42 @@ mod tests {
         assert!(
             body.contains(r#",12,{"B",1},"#),
             "expected AllowRootChoice=true (key 12 = true) in {body}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesizes_implicit_extended_tooltip_for_tables_without_one() -> anyhow::Result<()> {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="Items" id="1">
+			<ContextMenu name="ItemsCM" id="2"/>
+			<AutoCommandBar name="ItemsCB" id="3"/>
+			<SearchStringAddition name="ItemsSS" id="4">
+				<AdditionSource><Item>Items</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+				<ContextMenu name="ItemsSSCM" id="5"/>
+				<ExtendedTooltip name="ItemsSSET" id="6"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="ItemsVS" id="7">
+				<AdditionSource><Item>Items</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+				<ContextMenu name="ItemsVSCM" id="8"/>
+				<ExtendedTooltip name="ItemsVSET" id="9"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="ItemsSC" id="10">
+				<AdditionSource><Item>Items</Item><Type>SearchControl</Type></AdditionSource>
+				<ContextMenu name="ItemsSCCM" id="11"/>
+				<ExtendedTooltip name="ItemsSCET" id="12"/>
+			</SearchControlAddition>
+		</Table>
+	</ChildItems>
+	<Attributes/>
+</Form>"#;
+        let body = super::compile_native_form_body_through(xml, None, None, None)?;
+        assert!(
+            body.contains(r#""ItemsExtendedTooltip""#),
+            "expected synthesized ItemsExtendedTooltip in {body}"
         );
         Ok(())
     }
