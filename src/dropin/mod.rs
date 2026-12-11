@@ -840,6 +840,13 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<crate::file_extension_export::MissingExtension>()
+                    .is_some() =>
+            {
+                return report.refuse(operation, &format!("{error:#}"));
+            }
             Err(error) => return report.fail(operation, &format!("{error:#}")),
         }
     }

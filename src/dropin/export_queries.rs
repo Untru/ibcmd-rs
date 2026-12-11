@@ -111,7 +111,11 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             0
         }
         Err(error) => {
-            let exit_code = if error.downcast_ref::<UnsupportedExportQuery>().is_some() {
+            let exit_code = if error.downcast_ref::<UnsupportedExportQuery>().is_some()
+                || error
+                    .downcast_ref::<crate::file_extension_export::MissingExtension>()
+                    .is_some()
+            {
                 EXIT_UNSUPPORTED
             } else {
                 EXIT_FAILED

@@ -1817,25 +1817,22 @@ fn unsupported_options_and_malformed_lines_are_refused() {
             needle,
         );
     }
-    // `--base` and `--sync` update the export of the configuration; an
-    // extension is exported in full only
-    for option in ["--base=i.xml", "--sync"] {
-        let name = option.split('=').next().unwrap();
-        assert_refused(
-            &[
-                "infobase",
-                "config",
-                "export",
-                "--dbms=MSSQLServer",
-                "--db-name=b",
-                "-e",
-                "E",
-                option,
-                out.arg(),
-            ],
-            &format!("Параметр `{name}` команды `infobase config export --extension`"),
-        );
-    }
+    // `--base` and `--sync` cannot be combined even with `--extension`
+    assert_malformed(
+        &[
+            "infobase",
+            "config",
+            "export",
+            "--dbms=MSSQLServer",
+            "--db-name=b",
+            "-e",
+            "E",
+            "--base=i.xml",
+            "--sync",
+            out.arg(),
+        ],
+        "Опции base и sync не могут быть использованы одновременно.",
+    );
     // PostgreSQL is exported (#369); the other servers are refused
     for dbms in ["IBMDB2", "OracleDatabase"] {
         assert_refused(

@@ -180,27 +180,31 @@ pub fn infobase_help(program: &str) -> String {
                     Файл ConfigDumpInfo.xml предыдущей выгрузки. Выгружаются
                     только объекты, версия (configVersion) которых отличается
                     от указанной в файле, и ConfigDumpInfo.xml всей
-                    конфигурации; файлы остальных объектов не записываются.
-                    При удалении или переименовании требуется полная выгрузка
-                    (код -1). Без изменений ничего не записывается.
+                    конфигурации (или выбранного --extension); файлы остальных
+                    объектов не записываются. При удалении или переименовании
+                    требуется полная выгрузка (код -1). Без изменений ничего
+                    не записывается.
 
                 --sync
-                    Обновить существующий каталог по его ConfigDumpInfo.xml.
+                    Обновить существующий каталог по его ConfigDumpInfo.xml
+                    (для основной конфигурации или выбранного --extension).
                     При удалении/переименовании требуется полная выгрузка
                     (код -1); при отсутствии изменений файлы не записываются.
                     Нельзя указывать вместе с --base (код 2).
 
-                info [--out=<directory>]
-                    ConfigDumpInfo без конвертации тел объектов. Без --out:
+                info [--extension=<name>] [--out=<directory>]
+                    ConfigDumpInfo конфигурации или расширения. Без --out:
                     XML в stdout без BOM; --out: существующий каталог.
 
-                status --base=<ConfigDumpInfo.xml> [--out=<file>] [--short]
-                    Изменения версий: added/modified; при удалении или
-                    переименовании modified: all. Без изменений stdout пуст.
+                status [--extension=<name>] --base=<ConfigDumpInfo.xml> [--out=<file>] [--short]
+                    Изменения версий конфигурации или расширения: added/modified;
+                    при удалении или переименовании modified: all. Без изменений
+                    stdout пуст.
 
-                objects --out=<directory> [--recursive] <objects...>
-                    Выбранные объекты по полному имени. Дочерние объекты
-                    включаются только с --recursive. Без ConfigDumpInfo.xml.
+                objects [--extension=<name>] --out=<directory> [--recursive] <objects...>
+                    Выбранные объекты конфигурации или расширения по полному
+                    имени. Дочерние объекты включаются только с --recursive.
+                    Без ConfigDumpInfo.xml.
 
                 all-extensions [--report=<file>] <directory>
                     Полный набор активных локальных расширений: File,
@@ -596,9 +600,9 @@ mod tests {
         ] {
             assert!(help.contains(word), "{word}");
         }
-        assert!(help.contains("info [--out=<directory>]"));
-        assert!(help.contains("status --base=<ConfigDumpInfo.xml>"));
-        assert!(help.contains("objects --out=<directory>"));
+        assert!(help.contains("info [--extension=<name>] [--out=<directory>]"));
+        assert!(help.contains("status [--extension=<name>] --base=<ConfigDumpInfo.xml>"));
+        assert!(help.contains("objects [--extension=<name>] --out=<directory>"));
         // import files is served (#363): described, not listed as refused
         assert!(!help.contains("ibcmd infobase config import files"));
         for word in ["--base-dir=<path>", "--partial", "--no-check", "<file> ..."] {

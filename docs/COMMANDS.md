@@ -58,7 +58,7 @@
 |---|---|---|---|---|
 | `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--apply` для собственного первого применения File, MSSQLServer и PostgreSQL в допущенной области; `--restore` не поддержан |
 | `infobase config export` | Да | Да | Да | Основная конфигурация; именованное расширение File 8.3.27/8.5.1, MSSQL и активного локального PostgreSQL; `all-extensions` — полный активный локальный набор (#898, SQL синтетически); `--file`, `--archive` отклоняются |
-| `infobase config export info/status/objects` | Да | Да | Да* | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL: синтетическая проверка, реальная приёмка открыта (#874) |
+| `infobase config export info/status/objects` | Да | Да | Да* | Основная конфигурация и именованные расширения (`--extension`/`-e`), [штатные запросы](#native-export-queries-362); PostgreSQL: синтетическая проверка, реальная приёмка открыта (#874) |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
 | `infobase config import all-extensions` | Да, допущенные правки | Да* | Да* | Атомарная подготовка полного набора существующих локальных расширений (#903): обычные BSL-модули, скалярная версия, пустая подготовка. SQL — синтетический протокол, реальная приёмка остаётся открытой |
 | `infobase config import files` | Существующие модули | Да, допущенные файлы | Существующие модули* | Собственная выборочная подготовка основной конфигурации; File/PG: обычные существующие тела модулей и описания CommonModule, живая PG-приёмка #881 |
@@ -1883,7 +1883,10 @@ only selected descriptors and their own bodies. Owned forms/templates and the
 Configuration's top-level children are included with `--recursive`.
 ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
-Extensions and archives remain explicitly unsupported on these new commands.
+`--extension=<name>` (`-e`) is supported across `export info`, `export status`,
+`export objects`, and incremental `export --base` / `--sync` on File, MSSQL, and
+PostgreSQL through the same verified extension export pipeline. Archives (`-A`)
+remain explicitly unsupported on these commands.
 PostgreSQL uses the same main-configuration query code and a single held
 read-only snapshot; explicit and implicit profile replay against clean-room
 fixtures is verified. Live PostgreSQL acceptance on both target platform
