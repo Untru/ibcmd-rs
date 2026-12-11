@@ -1,5 +1,5 @@
 //! Existing local extension staging, never registration or activation.
-pub(super) mod activation;
+pub(crate) mod activation;
 mod file;
 mod mssql;
 mod physical_census;
@@ -259,18 +259,35 @@ fn overlay(
                     change.added_children.is_empty() && change.removed_children.is_empty(),
                     "extension root membership change is not admitted"
                 );
-                if let Some((old, new)) = change.version {
+                if change.has_property_edits() {
                     let key = active.manifest.identity().configuration_id.to_string();
                     ensure!(
                         keys.get(&path) == Some(&key) && touched.insert(key.clone()),
                         "ambiguous extension root storage identity"
                     );
-                    let packed = crate::mssql_extension_tree_load::patch_verified_root_scalar(
-                        &rows[&key],
-                        &key,
-                        &old,
-                        &new,
-                    )?;
+                    let mut packed = rows[&key].clone();
+                    if let Some((old, new)) = &change.version {
+                        packed = crate::mssql_extension_tree_load::patch_verified_root_scalar(
+                            &packed, &key, old, new,
+                        )?;
+                    }
+                    if let Some(roles_edit) = &change.default_roles {
+                        let uuids = crate::mssql_extension_tree_load::resolve_default_role_uuids(
+                            edited,
+                            &change,
+                            roles_edit.new.as_deref(),
+                        )?;
+                        packed = crate::mssql_extension_tree_load::patch_root_default_roles(
+                            &packed,
+                            &key,
+                            uuids.as_deref(),
+                        )?;
+                    }
+                    if change.has_text_property_edits() {
+                        packed = crate::mssql_extension_tree_load::patch_root_text_properties(
+                            &packed, &key, &change,
+                        )?;
+                    }
                     rows.insert(key, packed);
                 }
             }
@@ -492,7 +509,7 @@ fn resolve(common: &Common) -> Result<ConnectionConfig> {
 }
 
 #[derive(Serialize)]
-pub(super) struct Report {
+pub(crate) struct Report {
     source_version: String,
     changed: Vec<String>,
     unchanged: Vec<String>,
@@ -568,7 +585,7 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
     })
 }
 
-pub(super) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
+pub(crate) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let input = Input::Bundle(SourceBundle::open(&request.path)?);
     run(&request.common, input)
@@ -590,7 +607,7 @@ pub(super) fn run_all(mut request: ImportAllExtensionsRequest) -> i32 {
     }
 }
 
-pub(super) fn load(request: &LoadRequest) -> Result<Report> {
+pub(crate) fn load(request: &LoadRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let name = request
         .common

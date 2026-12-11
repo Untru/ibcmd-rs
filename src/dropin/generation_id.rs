@@ -183,6 +183,20 @@ pub(super) fn mssql_extension_stage_admission() -> String {
     MetadataPair::ExtensionStage.admission()
 }
 
+fn scope_reader_sql(common: &Common, config: &ConnectionConfig) -> Result<SqlExec> {
+    let server = sql_server_name(&config.db_server);
+    SqlExec::from_options(SqlOptions {
+        sqlcmd: None,
+        bcp: None,
+        server: &server,
+        user: config.db_user.as_deref(),
+        password: config.db_pwd.as_deref(),
+        password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
+        trust_server_certificate: common.trust_server_certificate
+            || config.trust_server_certificate,
+    })
+}
+
 fn with_mssql_scope_reader<T>(
     common: &Common,
     config: &ConnectionConfig,
@@ -193,16 +207,7 @@ fn with_mssql_scope_reader<T>(
         config.dbms.eq_ignore_ascii_case("MSSQLServer"),
         "unsupported local main metadata backend"
     );
-    let server = sql_server_name(&config.db_server);
-    let sql = SqlExec::from_options(SqlOptions {
-        sqlcmd: None,
-        bcp: None,
-        server: &server,
-        user: config.db_user.as_deref(),
-        password: config.db_pwd.as_deref(),
-        password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
-        trust_server_certificate: common.trust_server_certificate,
-    })?;
+    let sql = scope_reader_sql(common, config)?;
     let mut target = sql.target().clone();
     // Bind the dedicated session's catalog to the selected database.
     target.database = Some(config.db_name.clone());
@@ -1144,6 +1149,40 @@ mod tests {
                 .any(|statement| statement.contains("TABLOCK,HOLDLOCK")
                     && statement.contains("OPTION (EXPAND VIEWS)")),
             "base table lock can be replaced by a view"
+        );
+    }
+
+    #[test]
+    fn scope_reader_sql_enables_trust_from_resolved_settings_when_flag_is_absent() {
+        let common = Common::default();
+        assert!(!common.trust_server_certificate);
+        let mut config = ConnectionConfig {
+            dbms: "MSSQLServer".into(),
+            db_server: "localhost".into(),
+            db_name: "demo".into(),
+            db_user: None,
+            db_pwd: None,
+            password_source: None,
+            native_config: None,
+            format: crate::cli::InfobaseConfigFormat::Xml,
+            legacy_adapter: crate::adapters::mssql_legacy::MssqlLegacyAdapter::from_legacy_selector(
+                crate::cli::InfobaseConfigSourceVersion::V2_20,
+            ),
+            xml_version_given: true,
+            file_infobase: None,
+            postgres_snapshot: None,
+            trust_server_certificate: false,
+        };
+        assert!(
+            !scope_reader_sql(&common, &config)
+                .unwrap()
+                .trust_server_certificate()
+        );
+        config.trust_server_certificate = true;
+        assert!(
+            scope_reader_sql(&common, &config)
+                .unwrap()
+                .trust_server_certificate()
         );
     }
 }

@@ -889,3 +889,165 @@ fn an_adopted_subsystem_retains_its_stored_control_state() {
         common::assert_tree_eq(&tree, &back);
     }
 }
+
+fn export_with_platform(input: &Path, output_dir: &Path, platform: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "export", "--platform", platform, "--fail-on-opaque"])
+        .arg(input)
+        .arg(output_dir)
+        .output()
+        .expect("run ibcmd-rs cf export")
+}
+
+fn load_with_platform(tree: &Path, output: &Path, base: &Path, platform: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "load", "--platform", platform, "--base"])
+        .arg(base)
+        .arg(tree)
+        .arg(output)
+        .output()
+        .expect("run ibcmd-rs cf load")
+}
+
+#[test]
+fn cfe_common_form_uuid_replacement_round_trips_and_drops_old_entries() {
+    let base = common::fixture("v85_form").join("input.cfe");
+    let tree = common::temp_dir("load-uuid-replace-src");
+    let exp = export_with_platform(&base, &tree, "8.5.1.1529");
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let form_xml = tree.join("CommonForms/ТестРасширение_Форма85.xml");
+    let old_uuid = "6c1f0b2e-3a4d-4e5f-8a9b-0c1d2e3f4a5b";
+    let new_uuid = "89a3bfd1-c04a-4caa-92ec-98fe253fe121";
+    let original = fs::read_to_string(&form_xml).unwrap();
+    assert!(original.contains(old_uuid));
+    fs::write(&form_xml, original.replace(old_uuid, new_uuid)).unwrap();
+
+    let out = fresh_output("load-uuid-replace-out", "cfe");
+    let run = load_with_platform(&tree, &out, &base, "8.5.1.1529");
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let entries = packed_entries(&out);
+    assert!(
+        !entries.contains_key(old_uuid),
+        "old descriptor uuid must be dropped"
+    );
+    assert!(
+        !entries.contains_key(&format!("{old_uuid}.0")),
+        "old form body must be dropped"
+    );
+    assert!(
+        entries.contains_key(new_uuid),
+        "new descriptor uuid must be present"
+    );
+    assert!(
+        entries.contains_key(&format!("{new_uuid}.0")),
+        "new form body must be present"
+    );
+    let configinfo = plain_row(&entries["configinfo"]);
+    assert!(
+        !configinfo.contains(old_uuid),
+        "configinfo must drop old uuid"
+    );
+    assert!(
+        configinfo.contains(new_uuid),
+        "configinfo must record new uuid"
+    );
+    assert!(
+        configinfo.contains(&format!("{new_uuid}.0")),
+        "configinfo must record new form body"
+    );
+
+    let back = common::temp_dir("load-uuid-replace-back");
+    let back_run = export_with_platform(&out, &back, "8.5.1.1529");
+    assert!(
+        back_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&back_run.stderr)
+    );
+    common::assert_tree_eq(&tree, &back);
+}
+
+#[test]
+fn cfe_common_form_uuid_replacement_with_module_edit_round_trips() {
+    let base = common::fixture("v85_form").join("input.cfe");
+    let tree = common::temp_dir("load-uuid-replace-mod-src");
+    let exp = export_with_platform(&base, &tree, "8.5.1.1529");
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let form_xml = tree.join("CommonForms/ТестРасширение_Форма85.xml");
+    let old_uuid = "6c1f0b2e-3a4d-4e5f-8a9b-0c1d2e3f4a5b";
+    let new_uuid = "89a3bfd1-c04a-4caa-92ec-98fe253fe121";
+    let original = fs::read_to_string(&form_xml).unwrap();
+    fs::write(&form_xml, original.replace(old_uuid, new_uuid)).unwrap();
+
+    let module = tree.join("CommonForms/ТестРасширение_Форма85/Ext/Form/Module.bsl");
+    let mut text = fs::read_to_string(&module).unwrap();
+    text.push_str("\r\n// uuid-replace-edit\r\n");
+    fs::write(&module, &text).unwrap();
+
+    let out = fresh_output("load-uuid-replace-mod-out", "cfe");
+    let run = load_with_platform(&tree, &out, &base, "8.5.1.1529");
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let entries = packed_entries(&out);
+    assert!(!entries.contains_key(old_uuid));
+    assert!(!entries.contains_key(&format!("{old_uuid}.0")));
+    assert!(entries.contains_key(new_uuid));
+    assert!(entries.contains_key(&format!("{new_uuid}.0")));
+
+    let back = common::temp_dir("load-uuid-replace-mod-back");
+    let back_run = export_with_platform(&out, &back, "8.5.1.1529");
+    assert!(
+        back_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&back_run.stderr)
+    );
+    common::assert_tree_eq(&tree, &back);
+}
+
+#[test]
+fn cfe_common_form_uuid_replacement_refuses_collision_with_existing_object() {
+    let base = common::fixture("v85_form").join("input.cfe");
+    let tree = common::temp_dir("load-uuid-collision-src");
+    let exp = export_with_platform(&base, &tree, "8.5.1.1529");
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let form_xml = tree.join("CommonForms/ТестРасширение_Форма85.xml");
+    let old_uuid = "6c1f0b2e-3a4d-4e5f-8a9b-0c1d2e3f4a5b";
+    let existing_module_uuid = "554f39c6-e029-4ee0-8535-8c15291a6a3f";
+    let original = fs::read_to_string(&form_xml).unwrap();
+    fs::write(&form_xml, original.replace(old_uuid, existing_module_uuid)).unwrap();
+
+    let out = fresh_output("load-uuid-collision-out", "cfe");
+    let run = load_with_platform(&tree, &out, &base, "8.5.1.1529");
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("already exists in the base container"),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!out.exists());
+}

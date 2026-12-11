@@ -198,6 +198,47 @@ impl SqlExtensionStorageLayout {
         ("_Version", "timestamp", 8, 0, 0),
     ];
 
+    /// Whether a trailing column past [`Self::MSSQL_REGISTRY_COLUMNS`] in
+    /// `_ExtensionsInfo` / `_ExtensionsInfoNGS` is a native 1C data-separation
+    /// column (`_DataSeparationUse<digits>` binary(1) or `_Fld<digits>`).
+    pub fn is_mssql_separator_column(
+        name: &str,
+        sql_type: &str,
+        max_length: i64,
+        precision: i64,
+        scale: i64,
+    ) -> bool {
+        if let Some(digits) = name.strip_prefix("_DataSeparationUse") {
+            return !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && sql_type == "binary"
+                && max_length == 1
+                && precision == 0
+                && scale == 0;
+        }
+        if let Some(digits) = name.strip_prefix("_Fld") {
+            return !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && matches!(
+                    sql_type,
+                    "numeric"
+                        | "binary"
+                        | "varbinary"
+                        | "nvarchar"
+                        | "nchar"
+                        | "varchar"
+                        | "char"
+                        | "datetime2"
+                        | "int"
+                        | "bigint"
+                        | "smallint"
+                        | "tinyint"
+                        | "bit"
+                );
+        }
+        false
+    }
+
     /// Native PostgreSQL 18.1-2.1C catalogs: name, type namespace, name
     /// and modifier. The 1C `mvarchar` extension defines its own modifier.
     pub const POSTGRES_REGISTRY_COLUMNS: &'static [(
@@ -238,5 +279,33 @@ mod tests {
         assert!(!ExtensionRegistryLayout::accepts_sql_header(&[
             0xa2, 0x9a, 9
         ]));
+    }
+
+    #[test]
+    fn mssql_separator_columns_match_native_shapes_and_reject_unknowns() {
+        assert!(SqlExtensionStorageLayout::is_mssql_separator_column(
+            "_DataSeparationUse18450",
+            "binary",
+            1,
+            0,
+            0
+        ));
+        assert!(SqlExtensionStorageLayout::is_mssql_separator_column(
+            "_Fld1092", "numeric", 5, 7, 0
+        ));
+        assert!(!SqlExtensionStorageLayout::is_mssql_separator_column(
+            "_DataSeparationUse18450",
+            "binary",
+            2,
+            0,
+            0
+        ));
+        assert!(!SqlExtensionStorageLayout::is_mssql_separator_column(
+            "_ExtraCol",
+            "numeric",
+            5,
+            7,
+            0
+        ));
     }
 }

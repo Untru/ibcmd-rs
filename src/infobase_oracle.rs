@@ -297,6 +297,12 @@ pub fn roundtrip_config(
         Vec::new()
     };
     let selected_after_apply_file_name_count = selected_after_apply_file_names.len();
+    let target_trust_server_certificate = crate::settings::Settings::load(None)?
+        .trust_server_certificate(crate::settings::DatabaseTarget::new(
+            Some(&config.db_server),
+            &target_db,
+        ))
+        .value;
     let after_apply_export = export_config_report(
         &ConnectionConfig {
             file_infobase: None,
@@ -311,6 +317,7 @@ pub fn roundtrip_config(
             format: config.format,
             legacy_adapter: config.legacy_adapter.clone(),
             xml_version_given: config.xml_version_given,
+            trust_server_certificate: target_trust_server_certificate,
         },
         args.sqlcmd.as_deref(),
         &args.db_pwd_env,

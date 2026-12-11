@@ -189,6 +189,8 @@ pub(crate) struct ConnectionConfig {
     pub file_infobase: Option<PathBuf>,
     /// Retained only for this resolve/export operation; clones share one-use state.
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
+    /// SQL Server TLS certificate trust resolved from settings (`ibcmd-rs.toml` / env).
+    pub trust_server_certificate: bool,
 }
 
 impl ConnectionConfig {
@@ -344,7 +346,8 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
             user: config.db_user.as_deref(),
             password: config.db_pwd.as_deref(),
             password_env: &args.db_pwd_env,
-            trust_server_certificate: args.trust_server_certificate,
+            trust_server_certificate: args.trust_server_certificate
+                || config.trust_server_certificate,
         })?
     };
     let save = save_config_with_policy(
@@ -683,7 +686,7 @@ fn extension_dump_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: db_pwd_env.to_string(),
-        sqlcmd_trust_cert: trust_server_certificate,
+        sqlcmd_trust_cert: trust_server_certificate || config.trust_server_certificate,
         database: config.db_name.clone(),
         extension: Some(extension.to_string()),
         all_extensions: false,
@@ -722,7 +725,7 @@ pub(crate) fn dump_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: db_pwd_env.to_string(),
-        trust_server_certificate,
+        trust_server_certificate: trust_server_certificate || config.trust_server_certificate,
         database: config.db_name.clone(),
         output_dir,
         overwrite: false,
@@ -779,7 +782,7 @@ fn load_sql(
         user: config.db_user.as_deref(),
         password: config.db_pwd.as_deref(),
         password_env: &args.db_pwd_env,
-        trust_server_certificate: args.trust_server_certificate,
+        trust_server_certificate: args.trust_server_certificate || config.trust_server_certificate,
     })
 }
 
@@ -880,7 +883,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         };
     let prepared = crate::mssql::prepare_source_import(
         &stage_args,
-        args.trust_server_certificate,
+        args.trust_server_certificate || config.trust_server_certificate,
         configuration_uuid.as_deref(),
     )?;
     let target = prepared.target();
@@ -979,7 +982,7 @@ fn build_import_stage_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: args.db_pwd_env.clone(),
-        trust_server_certificate: args.trust_server_certificate,
+        trust_server_certificate: args.trust_server_certificate || config.trust_server_certificate,
         database: config.db_name.clone(),
         source_root: absolute_path(&args.source_dir)?,
         sqlcmd: args.sqlcmd.clone(),
@@ -1033,6 +1036,14 @@ impl<'a> Defaults<'a> {
             self.loaded = Some((self.load)(self.native_config)?);
         }
         Ok(self.loaded.as_ref().expect("the settings were read above"))
+    }
+
+    fn trust_server_certificate(&self, target: Option<DatabaseTarget<'_>>) -> Result<bool> {
+        if let Some(loaded) = &self.loaded {
+            return Ok(loaded.trust_server_certificate(target).value);
+        }
+        // Native ibcmd YAML never declares TLS certificate trust; read only ibcmd-rs settings/env.
+        Ok((self.load)(None)?.trust_server_certificate(target).value)
     }
 }
 
@@ -1207,6 +1218,12 @@ fn resolve_connection_with_guard(
         None => (None, None),
     };
 
+    let trust_server_certificate = if ensure_mssql(&dbms).is_ok() {
+        defaults.trust_server_certificate(DatabaseTarget::new(Some(&db_server), &db_name))?
+    } else {
+        false
+    };
+
     let mut config = ConnectionConfig {
         dbms,
         db_server,
@@ -1220,6 +1237,7 @@ fn resolve_connection_with_guard(
         xml_version_given,
         file_infobase: None,
         postgres_snapshot: None,
+        trust_server_certificate,
     };
     backend_guard(&config)?;
     // A malformed PostgreSQL server is refused here, before the platform
@@ -1277,6 +1295,7 @@ fn resolve_file_infobase(
         xml_version_given,
         file_infobase: Some(data_file),
         postgres_snapshot: None,
+        trust_server_certificate: false,
     };
     settle_platform(&mut config, request, defaults)?;
     Ok(config)

@@ -23,6 +23,7 @@ fn config(kind: &str, body: &[u8]) -> morph1c_core::ir::Configuration {
         pages: vec![],
         resources: vec![],
         body: Some(body.to_vec()),
+        source_edt_lf: false,
     });
     cfg.objects.push(object);
     cfg
@@ -302,6 +303,13 @@ fn dcs_projects_resolved_inline_typeset_alias_and_never_query_text() {
     assert_eq!(body(&loaded), original.as_bytes());
     let native = tempfile::tempdir().unwrap();
     write_config(Format::Designer, &loaded, native.path()).unwrap();
+    // Designer/CF spelling: structural line breaks are bare LF; an attribute value's CRLF
+    // is data and stays verbatim.
+    let designer = original
+        .replace("a > b\r\nc", "a > b\u{0}c")
+        .replace("\r\n", "\n")
+        .replace("a > b\u{0}c", "a > b\r\nc");
+    let designer = [b"\xef\xbb\xbf".as_slice(), designer.as_bytes()].concat();
     assert_eq!(
         std::fs::read(
             native
@@ -309,7 +317,7 @@ fn dcs_projects_resolved_inline_typeset_alias_and_never_query_text() {
                 .join("CommonTemplates/Witness/Ext/Template.xml")
         )
         .unwrap(),
-        [b"\xef\xbb\xbf".as_slice(), original.as_bytes()].concat()
+        designer
     );
     for (old, new) in [
         ("enterprise/current-config", "enterprise/other"),

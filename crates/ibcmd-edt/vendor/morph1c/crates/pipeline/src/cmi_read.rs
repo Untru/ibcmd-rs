@@ -167,6 +167,18 @@ pub fn write_command_interface(
 pub(crate) fn serialize_edt(ci: &CommandInterface) -> Vec<u8> {
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n");
+    // ПУСТОЙ command-interface — САМОЗАКРЫТЫЙ корень (current-EDT 2026.2 ZUP: вложенные
+    // подсистемы несут `<cmi:CommandInterface xmlns:cmi="…"/>`; прежние витнессы 245/245
+    // всегда имели регион).
+    if ci.commands.is_empty()
+        && ci.subsystems_visibility.is_empty()
+        && ci.placement.is_empty()
+        && ci.order.is_empty()
+        && ci.subsystems_order.is_empty()
+    {
+        s.push_str("<cmi:CommandInterface xmlns:cmi=\"http://g5.1c.ru/v8/dt/cmi\"/>\r\n");
+        return s.into_bytes();
+    }
     s.push_str("<cmi:CommandInterface xmlns:cmi=\"http://g5.1c.ru/v8/dt/cmi\">\r\n");
     if !ci.commands.is_empty() {
         s.push_str("  <commandsVisibility>\r\n");

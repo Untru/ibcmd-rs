@@ -1499,3 +1499,378 @@ fn model_preview_and_apply_reject_transitive_changes_outside_scope() {
     assert!(!output.exists());
     assert_eq!(fs::read(input.join(caller)).unwrap(), before);
 }
+
+#[test]
+fn edt_inline_base_form_captions_translate_without_prelocalized_base() {
+    let scratch = crate::common::temp_dir("translation-cli-inline-base-captions");
+    let base = scratch.join("base");
+    let extension = scratch.join("extension");
+    let ext_dict = scratch.join("ext-dict");
+    let base_dict = scratch.join("base-dict");
+    let output = scratch.join("translated");
+
+    let base_form_uuid = "20000000-0000-4000-8000-000000000010";
+    let ext_form_uuid = "30000000-0000-4000-8000-000000000010";
+
+    write(
+        &base,
+        "DT-INF/PROJECT.PMF",
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+    );
+    write(
+        &base,
+        ".project",
+        "<projectDescription><name>MainBase</name></projectDescription>",
+    );
+    write(
+        &base,
+        ".settings/com.e1c.langtool.v8.dt.prefs",
+        "eclipse.preferences.version=1\ntranslationProperties/fillEmptyInterfaceTranslationFromSource=true\n",
+    );
+    write(
+        &base,
+        "src/Configuration/Configuration.mdo",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="20000000-0000-4000-8000-000000000001">
+  <name>MainBase</name>
+  <languages uuid="20000000-0000-4000-8000-000000000002">
+    <name>English</name>
+    <synonym><key>en</key><value>English</value></synonym>
+    <languageCode>en</languageCode>
+  </languages>
+  <commonForms>CommonForm.ProbeForm</commonForms>
+</mdclass:Configuration>
+"#,
+    );
+    write(
+        &base,
+        "src/CommonForms/ProbeForm/ProbeForm.mdo",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:CommonForm xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{base_form_uuid}">
+  <name>ProbeForm</name>
+  <usePurposes>PersonalComputer</usePurposes>
+</mdclass:CommonForm>
+"#
+        ),
+    );
+    let base_form_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <title>
+    <key>en</key>
+    <value>Base Form Title</value>
+  </title>
+  <items xsi:type="form:Decoration">
+    <name>FallbackNote</name>
+    <id>1</id>
+    <title>
+      <key>en</key>
+      <value>Untranslated Note</value>
+    </title>
+    <type>Label</type>
+  </items>
+</form:Form>
+"#;
+    write(&base, "src/CommonForms/ProbeForm/Form.form", base_form_xml);
+
+    write(
+        &extension,
+        "DT-INF/PROJECT.PMF",
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: MainBase\n",
+    );
+    write(
+        &extension,
+        "src/Configuration/Configuration.mdo",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="30000000-0000-4000-8000-000000000001">
+  <name>ExtProj</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <configurationExtensionPurpose>Customization</configurationExtensionPurpose>
+  <languages uuid="30000000-0000-4000-8000-000000000002">
+    <name>English</name>
+    <synonym><key>en</key><value>English</value></synonym>
+    <languageCode>en</languageCode>
+  </languages>
+  <commonForms>CommonForm.ProbeForm</commonForms>
+</mdclass:Configuration>
+"#,
+    );
+    write(
+        &extension,
+        "src/CommonForms/ProbeForm/ProbeForm.mdo",
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:CommonForm xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="{ext_form_uuid}" extendedConfigurationObject="{base_form_uuid}">
+  <name>ProbeForm</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:BasicFormExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <form>Extended</form>
+  </extension>
+  <usePurposes>PersonalComputer</usePurposes>
+</mdclass:CommonForm>
+"#
+        ),
+    );
+    write(
+        &extension,
+        "src/CommonForms/ProbeForm/Form.form",
+        base_form_xml,
+    );
+    write(
+        &extension,
+        "src/CommonForms/ProbeForm/BaseForm/Form.form",
+        base_form_xml,
+    );
+
+    write(
+        &ext_dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: ExtProj\n",
+    );
+    write(
+        &ext_dict,
+        "src/Languages/Romanian/Romanian.tlx",
+        include_str!("fixtures/translation-tlx/Romanian.tlx"),
+    );
+
+    write(
+        &base_dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: MainBase\n",
+    );
+    write(
+        &base_dict,
+        "src/Languages/Romanian/Romanian.tlx",
+        include_str!("fixtures/translation-tlx/Romanian.tlx"),
+    );
+    write(
+        &base_dict,
+        "src/CommonForms/ProbeForm/Form_ro.lstr",
+        "Title=Titlu din baza\n",
+    );
+
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "translate",
+            extension.to_str().unwrap(),
+            "--source-format",
+            "edt",
+            "--source-profile",
+            "edt-2025.2.3-xml-2.20",
+            "--mode",
+            "interface",
+            "--source-language",
+            "en",
+            "--target-language",
+            "ro",
+            "--dictionary-project",
+            ext_dict.to_str().unwrap(),
+            "--dictionary-project",
+            base_dict.to_str().unwrap(),
+            "--base",
+            base.to_str().unwrap(),
+            "--base-owner",
+            "MainBase",
+            "--output",
+            output.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let _ = report(run, true);
+
+    let translated_form =
+        fs::read_to_string(output.join("src/CommonForms/ProbeForm/Form.form")).unwrap();
+    assert!(
+        translated_form.contains("<key>ro</key>")
+            && translated_form.contains("<value>Titlu din baza</value>"),
+        "expected adopted form title inherited from inline-localized base:\n{translated_form}"
+    );
+    assert!(
+        translated_form.contains("<value>Untranslated Note</value>"),
+        "expected base .settings fillEmptyInterfaceTranslationFromSource fallback:\n{translated_form}"
+    );
+    // Raw base on disk must remain untouched.
+    assert_eq!(
+        fs::read_to_string(base.join("src/CommonForms/ProbeForm/Form.form")).unwrap(),
+        base_form_xml
+    );
+}
+
+#[test]
+fn fill_empty_from_source_populates_missing_captions_and_nstr_in_both_formats() {
+    let scratch = crate::common::temp_dir("translation-cli-fill-empty-from-source");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, "Irrelevant=Value\n");
+
+    for format in ["xml", "edt"] {
+        let input = scratch.join(format!("src-{format}"));
+        let module = source(&input, format);
+        let config_path = if format == "xml" {
+            write(
+                &input,
+                "Configuration.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>PortableConfig</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Portable Orders</v8:content></v8:item></Synonym></Properties><ChildObjects><Language>English</Language><Language>Romanian</Language></ChildObjects></Configuration></MetaDataObject>"#,
+            );
+            "Configuration.xml"
+        } else {
+            write(
+                &input,
+                "src/Configuration/Configuration.mdo",
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableConfig</name><synonym><key>en</key><value>Portable Orders</value></synonym><languages><name>English</name><languageCode>en</languageCode></languages><languages><name>Romanian</name><languageCode>ro</languageCode></languages></mdclass:Configuration>"#,
+            );
+            "src/Configuration/Configuration.mdo"
+        };
+        let output = scratch.join(format!("out-{format}"));
+
+        let blocked = report(
+            interface_command(&input, &dict, format)
+                .args(["--strict", "--output"])
+                .arg(&output)
+                .output()
+                .unwrap(),
+            false,
+        );
+        assert!(
+            blocked["inventory"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["status"] == "missing"),
+            "{format}: {blocked}"
+        );
+        assert!(!output.exists());
+
+        let applied = report(
+            interface_command(&input, &dict, format)
+                .args(["--strict", "--fill-empty-from-source", "--output"])
+                .arg(&output)
+                .output()
+                .unwrap(),
+            true,
+        );
+        let entries = applied["inventory"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{format}: {applied}");
+        assert!(
+            entries.iter().all(|entry| entry["status"] == "translated"),
+            "{format}: {applied}"
+        );
+        let translated_module = fs::read_to_string(output.join(&module)).unwrap();
+        assert!(
+            translated_module.contains("ro = 'Order %1'"),
+            "{format} expected source fallback in NStr:\n{translated_module}"
+        );
+        let translated_config = fs::read_to_string(output.join(config_path)).unwrap();
+        assert!(
+            translated_config.contains("Portable Orders")
+                && (translated_config.contains("<key>ro</key>")
+                    || translated_config.contains("<v8:lang>ro</v8:lang>")),
+            "{format} expected caption fallback:\n{translated_config}"
+        );
+    }
+
+    let model_cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "translate",
+            scratch.join("src-xml").to_str().unwrap(),
+            "--source-format",
+            "xml",
+            "--source-profile",
+            "xml-2.20",
+            "--mode",
+            "model",
+            "--source-language",
+            "ru",
+            "--target-language",
+            "en",
+            "--dictionary-project",
+            dict.to_str().unwrap(),
+            "--fill-empty-from-source",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let model_report = report(model_cmd, false);
+    assert!(
+        model_report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("--fill-empty-from-source requires interface translation"),
+        "{model_report}"
+    );
+}
+
+#[test]
+fn allow_unmapped_resources_unblocks_strict_output_without_masking_missing_entries() {
+    let scratch = crate::common::temp_dir("translation-cli-allow-unmapped");
+    let input = scratch.join("edt");
+    let _module = source(&input, "edt");
+    write(
+        &input,
+        "src/Catalogs/Orders/Help/en.html",
+        "<html>Help</html>",
+    );
+    write(
+        &input,
+        "src/CommonTemplates/Schema/Template.dcss",
+        "<DataCompositionSchema/>",
+    );
+    write(
+        &input,
+        "src/CommonTemplates/PlainText/Template.txt",
+        "Plain text template",
+    );
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, DICTIONARY);
+
+    let blocked_output = scratch.join("blocked");
+    let blocked = report(
+        interface_command(&input, &dict, "edt")
+            .args(["--strict", "--output"])
+            .arg(&blocked_output)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(
+        blocked["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("translation blocked by 3 report entries"),
+        "{blocked}"
+    );
+    assert!(!blocked_output.exists());
+
+    let allowed_output = scratch.join("allowed");
+    let allowed = report(
+        interface_command(&input, &dict, "edt")
+            .args(["--strict", "--allow-unmapped-resources", "--output"])
+            .arg(&allowed_output)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert!(allowed["ok"].as_bool().unwrap());
+    assert_eq!(
+        fs::read_to_string(allowed_output.join("src/CommonTemplates/Schema/Template.dcss"))
+            .unwrap(),
+        "<DataCompositionSchema/>"
+    );
+
+    // Alias --allow-unsupported works identically, and missing entries still block --strict.
+    let still_blocked = scratch.join("still-blocked");
+    let missing_dict = scratch.join("empty-dictionary");
+    dictionary(&missing_dict, "Irrelevant=Value\n");
+    let refused = report(
+        interface_command(&input, &missing_dict, "edt")
+            .args(["--strict", "--allow-unsupported", "--output"])
+            .arg(&still_blocked)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(!refused["ok"].as_bool().unwrap());
+    assert!(!still_blocked.exists());
+}

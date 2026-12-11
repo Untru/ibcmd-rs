@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "edt-2025.2-xml-2.20",
+  "status": "experimental",
+  "xml_dialect": "2.20",
+  "constants": {
+    "edt.project-format": "mdo",
+    "edt.tool-version": "2025.2",
+    "edt.runtime-version": "8.3.27"
+  },
+  "evidence": [
+    "openspec/changes/add-edt-2026-2-2-profile/evidence/edt-series-2025-2026-windows-20261210.md",
+    "docs/edt/oracle.md",
+    "docs/edt/morph1c-adoption.md"
+  ]
+}

@@ -33,6 +33,7 @@ fn interface_options(format: TranslationSourceFormat) -> PreviewOptions<'static>
         key_case: KeyCase::Exact,
         placeholder_policy: Default::default(),
         scopes: &[],
+        fill_empty_from_source: false,
     }
 }
 

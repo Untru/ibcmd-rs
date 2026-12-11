@@ -117,8 +117,8 @@ pub mod root {
     pub mod export {
         pub use ibcmd_metadata_model::metadata_model::root::export::*;
 
-        // Read only by the exporter, which names the crate; it still hides the item from the glob.
-        #[expect(
+        // Hides the widened items from the public glob of this module.
+        #[allow(
             unused_imports,
             reason = "the re-export hides a widened item from the public glob"
         )]

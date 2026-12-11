@@ -1,7 +1,8 @@
 //! Chooses translations of adopted EDT form properties before dictionary edits.
 
 use crate::inventory::{
-    EdtFormProperty, NamespaceScope, children, edt_form_nested_properties, leaf_text,
+    EdtFormProperty, NamespaceScope, SourceFallbacks, children, edt_form_nested_properties,
+    leaf_text,
 };
 use crate::{Inventory, PreviewEntry, PreviewOptions, PreviewStatus};
 use ibcmd_core::identity::ObjectUuid;
@@ -16,8 +17,84 @@ const METADATA_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
 const CORE_NS: &str = "http://g5.1c.ru/v8/dt/mcore";
 const ROOT_TITLE: &str = "Title";
 
-type Localized = BTreeMap<String, String>;
+#[derive(Clone, Default)]
+struct Localized {
+    values: BTreeMap<String, String>,
+    order: Vec<String>,
+}
+
+impl PartialEq for Localized {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl Eq for Localized {}
+
+impl std::ops::Index<&str> for Localized {
+    type Output = String;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        &self.values[key]
+    }
+}
+
+impl Localized {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn get(&self, key: &str) -> Option<&String> {
+        self.values.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, value: String) -> Option<String> {
+        let previous = self.values.insert(key.clone(), value);
+        if previous.is_none() {
+            self.order.push(key);
+        }
+        previous
+    }
+
+    fn remove(&mut self, key: &str) -> Option<String> {
+        let removed = self.values.remove(key);
+        if removed.is_some() {
+            self.order.retain(|item| item != key);
+        }
+        removed
+    }
+
+    fn keys(&self) -> std::collections::btree_map::Keys<'_, String, String> {
+        self.values.keys()
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, String, String> {
+        self.values.values()
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, String, String> {
+        self.values.iter()
+    }
+
+    fn order(&self) -> &[String] {
+        &self.order
+    }
+}
+
 type Authority = BTreeMap<String, InheritedProperty>;
+pub(super) type InheritedOrders = BTreeMap<(String, String), Vec<String>>;
 type CaptionEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, Option<&'a str>)>>;
 type PlannedCaptions<'a> = BTreeMap<&'a str, CaptionEdits<'a>>;
 
@@ -31,9 +108,10 @@ pub(super) fn apply(
     main: &SourceTree,
     options: &PreviewOptions<'_>,
     inventory: &mut Inventory,
-) {
+    source_fallbacks: &mut SourceFallbacks,
+) -> InheritedOrders {
     if options.format != TranslationSourceFormat::Edt {
-        return;
+        return InheritedOrders::new();
     }
     let source_language = options.source_language.to_ascii_lowercase();
     let mut plans = BTreeMap::<String, Option<Authority>>::new();
@@ -52,6 +130,7 @@ pub(super) fn apply(
             });
         }
     }
+    let mut inherited_orders = InheritedOrders::new();
     for entry in inventory.entries.iter_mut().filter(|entry| eligible(entry)) {
         let (Some(key), Some(language)) = (&entry.location.key, &entry.target_language) else {
             continue;
@@ -59,12 +138,17 @@ pub(super) fn apply(
         let Some((directory, saved)) = form_location(&entry.location.source_path) else {
             continue;
         };
-        let Some(value) = plans
+        let Some(property) = plans
             .get(directory)
             .and_then(Option::as_ref)
             .and_then(|plan| plan.get(key))
             .filter(|property| !saved || property.update_saved)
-            .and_then(|property| property.values.get(language))
+        else {
+            continue;
+        };
+        let Some(value) = property
+            .values
+            .get(language)
             .filter(|value| !value.trim().is_empty())
         else {
             continue;
@@ -77,7 +161,23 @@ pub(super) fn apply(
         entry.value = Some(value.clone());
         entry.dictionary.clear();
         entry.detail = Some("translation inherited from the owning EDT form".into());
+        source_fallbacks.remove(&(
+            entry.location.source_path.clone(),
+            key.clone(),
+            language.clone(),
+        ));
+        inherited_orders
+            .entry((entry.location.source_path.clone(), key.clone()))
+            .or_insert_with(|| {
+                property
+                    .values
+                    .order()
+                    .iter()
+                    .map(|code| code.to_ascii_lowercase())
+                    .collect()
+            });
     }
+    inherited_orders
 }
 
 fn form_location(source: &str) -> Option<(&str, bool)> {
@@ -1082,6 +1182,7 @@ mod tests {
             key_case: KeyCase::Exact,
             placeholder_policy: Default::default(),
             scopes: &[],
+            fill_empty_from_source: false,
         };
         apply_xml_translations(
             &tree(ACTIVE, active, Some(saved)),

@@ -48,6 +48,7 @@ use std::collections::BTreeMap;
 
 use crate::dcs_schema::{TypeRunMember, evidenced_type_run_permutation};
 use crate::dcs_template::{DcsSchemaTemplateError, DcsSchemaTemplateOwnedDocuments};
+use crate::{Attribute, AttributeKind, XmlElement, XmlNode, XmlReader};
 
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const COMMON: &str = "http://v8.1c.ru/8.1/data-composition-system/common";
@@ -65,7 +66,10 @@ const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const DOCUMENT_HEAD: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
+/// The XML declaration a source `Template.xml` opens with, after its BOM.
+const SOURCE_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const SCHEMA_FILE_OPEN: &str = "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">";
 const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 1_000_000;
@@ -162,6 +166,215 @@ pub enum DcsStorageTypeSpelling {
     Kept,
 }
 
+/// Whether a source `Template.xml` is framed by the current EDT writer: a
+/// BOM, the XML declaration, a bare `\n`, and no `\r` byte anywhere in the
+/// document.
+///
+/// The installed EDT 2026.2.2 writes its Designer-layout XML with LF line
+/// breaks where the CF storage and the legacy Designer dump use CRLF. That
+/// framing is a property of the source only: storage documents below are
+/// always the canonical CRLF run the platform keeps, so the compile's
+/// round-trip check has to re-frame the export to the source's own line
+/// breaks instead of normalising the source. A source with any `\r` byte is
+/// not this dialect (an in-text CRLF would not survive the re-framing), so it
+/// keeps the strict CRLF comparison.
+pub fn dcs_source_is_current_edt_lf(source: &[u8]) -> bool {
+    let body = source.strip_prefix(UTF8_BOM).unwrap_or(source);
+    body.starts_with(SOURCE_DECLARATION.as_bytes()) && !body.contains(&b'\r')
+}
+
+/// Whether two schema documents differ only in the current-EDT source
+/// dialect's spelling of values the platform writer normalizes:
+///
+/// * an absent `SettingsParameterValue` value: the installed-EDT export omits
+///   the `dcscor:value` child, while the platform's writer publishes it as
+///   `<dcscor:value xsi:nil="true"/>` (the storage's empty-value spelling);
+/// * an empty localized item: the installed-EDT export carries
+///   `<v8:item><v8:lang>…</v8:lang><v8:content/></v8:item>`, which the
+///   platform's writer drops;
+/// * empty-element spelling, attribute order and element-only indentation,
+///   none of which carries XML data.
+///
+/// Names, attribute values and scalar text have to match exactly, in order.
+pub fn dcs_source_dialect_equivalent(source: &[u8], exported: &[u8]) -> bool {
+    let (Ok(source), Ok(exported)) = (
+        XmlReader::from_slice(source),
+        XmlReader::from_slice(exported),
+    ) else {
+        return false;
+    };
+    equivalent_elements(source.root(), exported.root(), false)
+}
+
+fn formatting_only(element: &XmlElement) -> bool {
+    element.children().iter().all(|node| match node {
+        XmlNode::Element(_) | XmlNode::Comment(_) | XmlNode::ProcessingInstruction(_) => true,
+        XmlNode::Text(text) => text.value().bytes().all(is_xml_whitespace),
+        _ => false,
+    })
+}
+
+fn is_xml_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_absent_settings_parameter_value(element: &XmlElement) -> bool {
+    element.name().local() == "value"
+        && element.children().is_empty()
+        && element.attributes().len() == 1
+        && matches!(element.attributes()[0].kind(), AttributeKind::Ordinary(name) if name.local() == "nil")
+        && element.attributes()[0].value() == "true"
+}
+
+fn is_empty_localized_item(element: &XmlElement) -> bool {
+    if element.name().prefix() != Some("v8") || element.name().local() != "item" {
+        return false;
+    }
+    let mut has_lang = false;
+    let mut has_empty_content = false;
+    for child in element.children() {
+        match child {
+            XmlNode::Element(child) if child.name().prefix() == Some("v8") => {
+                match child.name().local() {
+                    "lang" => has_lang = true,
+                    "content" if child.children().is_empty() => has_empty_content = true,
+                    _ => return false,
+                }
+            }
+            XmlNode::Text(text) if text.value().bytes().all(is_xml_whitespace) => {}
+            _ => return false,
+        }
+    }
+    has_lang && has_empty_content
+}
+
+fn projected_nodes(
+    element: &XmlElement,
+    structural: bool,
+    project_empty_items: bool,
+    project_absent_values: bool,
+) -> Vec<&XmlNode> {
+    element
+        .children()
+        .iter()
+        .filter(|node| {
+            if structural
+                && let XmlNode::Text(text) = node
+                && text.value().bytes().all(is_xml_whitespace)
+            {
+                return false;
+            }
+            match node {
+                XmlNode::Element(child) => {
+                    !(project_empty_items && is_empty_localized_item(child)
+                        || project_absent_values && is_absent_settings_parameter_value(child))
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+fn preserves_space(element: &XmlElement) -> bool {
+    element
+        .attributes()
+        .iter()
+        .find_map(|attribute| match attribute.kind() {
+            AttributeKind::Ordinary(name) if name.raw() == "xml:space" => {
+                Some(attribute.value() != "default")
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+fn equivalent_attributes(left: &XmlElement, right: &XmlElement) -> bool {
+    fn key(attribute: &Attribute) -> (String, String) {
+        let kind = match attribute.kind() {
+            AttributeKind::Ordinary(name) => format!("a:{}", name.raw()),
+            AttributeKind::Namespace(prefix) => format!("n:{}", prefix.as_deref().unwrap_or("")),
+        };
+        (kind, attribute.value().to_owned())
+    }
+    let mut left = left.attributes().iter().map(key).collect::<Vec<_>>();
+    let mut right = right.attributes().iter().map(key).collect::<Vec<_>>();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
+fn equivalent_elements(left: &XmlElement, right: &XmlElement, inherited_space: bool) -> bool {
+    if left.name() != right.name() || !equivalent_attributes(left, right) {
+        return false;
+    }
+    let preserve = inherited_space || preserves_space(left) || preserves_space(right);
+    let structural = !preserve
+        && formatting_only(left)
+        && formatting_only(right)
+        && (left
+            .children()
+            .iter()
+            .any(|node| matches!(node, XmlNode::Element(_)))
+            || right
+                .children()
+                .iter()
+                .any(|node| matches!(node, XmlNode::Element(_))));
+    let source_empty_items = left
+        .children()
+        .iter()
+        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
+        .count();
+    let export_empty_items = right
+        .children()
+        .iter()
+        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
+        .count();
+    let source_absent_values = left
+        .children()
+        .iter()
+        .filter(|node| {
+            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
+        })
+        .count();
+    let export_absent_values = right
+        .children()
+        .iter()
+        .filter(|node| {
+            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
+        })
+        .count();
+    let left_nodes = projected_nodes(
+        left,
+        structural,
+        source_empty_items > export_empty_items,
+        source_absent_values > export_absent_values,
+    );
+    let right_nodes = projected_nodes(
+        right,
+        structural,
+        export_empty_items > source_empty_items,
+        export_absent_values > source_absent_values,
+    );
+    if left_nodes.len() != right_nodes.len() {
+        return false;
+    }
+    left_nodes
+        .into_iter()
+        .zip(right_nodes)
+        .all(|(left, right)| match (left, right) {
+            (XmlNode::Element(left), XmlNode::Element(right)) => {
+                equivalent_elements(left, right, preserve)
+            }
+            (XmlNode::Text(left), XmlNode::Text(right)) => left.value() == right.value(),
+            (XmlNode::CData(left), XmlNode::CData(right)) => left.value() == right.value(),
+            (XmlNode::Comment(left), XmlNode::Comment(right)) => left.value() == right.value(),
+            (XmlNode::ProcessingInstruction(left), XmlNode::ProcessingInstruction(right)) => {
+                left.value() == right.value()
+            }
+            _ => false,
+        })
+}
+
 /// The storage documents of one schema template, plus every reference the
 /// writer resolved while writing them.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +382,7 @@ pub struct DcsStorageDocuments {
     documents: DcsSchemaTemplateOwnedDocuments,
     type_ids: BTreeMap<String, DcsStorageTypeSpelling>,
     style_items: BTreeMap<String, String>,
+    source_edt_lf: bool,
 }
 
 impl DcsStorageDocuments {
@@ -178,6 +392,14 @@ impl DcsStorageDocuments {
 
     pub fn into_documents(self) -> DcsSchemaTemplateOwnedDocuments {
         self.documents
+    }
+
+    /// The source-only framing facet (see [`dcs_source_is_current_edt_lf`]):
+    /// `true` when the source `Template.xml` uses the current EDT LF framing,
+    /// which the compile's round-trip check compares against instead of the
+    /// exporter's canonical CRLF.
+    pub const fn source_edt_lf(&self) -> bool {
+        self.source_edt_lf
     }
 
     /// Lowercase `TypeId` -> the spelling the source gives it.
@@ -206,6 +428,7 @@ pub fn compile_dcs_schema_storage_documents(
 ) -> Result<DcsStorageDocuments, DcsSchemaTemplateError> {
     let text = std::str::from_utf8(source)
         .map_err(|_| DcsSchemaTemplateError::Malformed("DCS source is not UTF-8".to_string()))?;
+    let source_edt_lf = dcs_source_is_current_edt_lf(source);
     let body = strip_shell(text)?;
     let root = parse_document(body)?;
     if root.name != "DataCompositionSchema" {
@@ -338,6 +561,7 @@ pub fn compile_dcs_schema_storage_documents(
         ),
         type_ids: writer.type_ids,
         style_items: writer.used_style_items,
+        source_edt_lf,
     })
 }
 

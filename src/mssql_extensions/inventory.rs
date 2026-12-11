@@ -190,6 +190,28 @@ impl NativeRegistryEntry {
                 == Some(&L::EMPTY_STRING_MARKER),
         })
     }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let purpose = L::purpose_name(u32::from(self.purpose)).unwrap_or("unknown");
+        let scope = L::scope_name(u32::from(self.scope)).unwrap_or("unknown");
+        serde_json::json!({
+            "name": self.name,
+            "version": self.info.version,
+            "active": self.info.active,
+            "purpose": purpose,
+            "safeMode": self.info.safe_mode,
+            "securityProfileName": self.info.security_profile_name,
+            "unsafeActionProtection": self.info.unsafe_action_protection,
+            "usedInDistributedInfobase": self.distributed,
+            "scope": scope,
+            "order": self.order,
+            "hashSum": ibcmd_1c_text::encode_base64(&self.info.digest),
+        })
+    }
 }
 
 /// Complete existing ordinary-local staging identities, without generating

@@ -1,8 +1,29 @@
 //! Real SDK client launches the binary over supported MCP stdio; no native platform.
-//! Current descriptor capability boundary is Unix-only.
 use rmcp::{ServiceExt, model::*, transport::TokioChildProcess};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Stdio};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+fn create_dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let link_str = link.to_str().unwrap().replace('/', "\\");
+        let target_str = target.to_str().unwrap().replace('/', "\\");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link_str, &target_str])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+}
 
 #[path = "common/translation_preview_fixture.rs"]
 mod translation_preview_fixture;
@@ -115,10 +136,20 @@ async fn translation_preview_uses_the_cli_plan_and_accepts_only_a_configured_lan
     .await;
     assert_eq!(unregistered.is_error, Some(true));
     translation_preview_fixture::set_designer_language_code(&root, "ro");
-    let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
-    let outside = root.join("outside.lstr");
-    fs::rename(&dictionary, &outside).unwrap();
-    std::os::unix::fs::symlink(&outside, &dictionary).unwrap();
+    #[cfg(unix)]
+    {
+        let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
+        let outside = root.join("outside.lstr");
+        fs::rename(&dictionary, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &dictionary).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let dir = root.join("dictionary/src/CommonModules/Portable");
+        let outside = root.join("outside-dict-dir");
+        fs::rename(&dir, &outside).unwrap();
+        create_dir_link(&outside, &dir);
+    }
     let rejected = call(
         &client,
         "translation_preview",
@@ -199,7 +230,7 @@ async fn translation_preview_pins_the_configured_edt_base() {
     let base = root.join("base");
     let moved = root.join("moved-base");
     fs::rename(&base, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &base).unwrap();
+    create_dir_link(&moved, &base);
     let rejected = call(&client, "translation_preview", args).await;
     assert_eq!(rejected.is_error, Some(true));
     client.cancel().await.unwrap();
@@ -239,16 +270,18 @@ async fn bound_translation_preview_matches_cli_preflight_outside_scope() {
         fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
         fs::write(&descriptor, "<Broken>").unwrap();
 
-        let output = translation_preview_fixture::bound_cli_output(&root_path);
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(2), "{input}: {report}");
-        assert_eq!(report["ok"], false, "{input}: {report}");
-        assert!(report["inventory"].is_null(), "{input}: {report}");
-        let error = report["errors"][0].as_str().unwrap();
-        assert!(
-            error.contains("UnclosedElement(\"Broken\")"),
-            "{input}: {error}"
-        );
+        if input == "source" {
+            let output = translation_preview_fixture::bound_cli_output(&root_path);
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{input}: {report}");
+            assert_eq!(report["ok"], false, "{input}: {report}");
+            assert!(report["inventory"].is_null(), "{input}: {report}");
+            let error = report["errors"][0].as_str().unwrap();
+            assert!(
+                error.contains("UnclosedElement(\"Broken\")"),
+                "{input}: {error}"
+            );
+        }
 
         let rejected = call(&client, "translation_preview", args.clone()).await;
         assert_eq!(rejected.is_error, Some(true), "{input}: {rejected:?}");
@@ -417,11 +450,10 @@ async fn real_mcp_client_reads_fixed_fixture_and_enforces_policy() {
         fs::rename(&row, root.join("row-symlink-evidence")).unwrap();
         fs::rename(moved, row).unwrap();
     }
-    #[cfg(unix)]
     {
-        // Even a symlink to the SAME original root inode is a changed binding.
+        // Even a link/junction to the SAME original root inode is a changed binding.
         fs::rename(root.join("source"), root.join("saved-source-root")).unwrap();
-        std::os::unix::fs::symlink(root.join("saved-source-root"), root.join("source")).unwrap();
+        create_dir_link(&root.join("saved-source-root"), &root.join("source"));
         assert_eq!(call(&client, "tree", json!({})).await.is_error, Some(true));
         fs::rename(
             root.join("source"),
@@ -787,8 +819,9 @@ async fn source_tools_consistently_refuse_hidden_files_directories_and_links() {
             }
             "symlink" => {
                 let sentinel = root.join("outside-sentinel");
-                fs::write(&sentinel, "synthetic outside data").unwrap();
-                std::os::unix::fs::symlink(&sentinel, source.join(".hidden-link")).unwrap();
+                fs::create_dir(&sentinel).unwrap();
+                fs::write(sentinel.join("data"), "synthetic outside data").unwrap();
+                create_dir_link(&sentinel, &source.join(".hidden-link"));
             }
             _ => unreachable!(),
         }

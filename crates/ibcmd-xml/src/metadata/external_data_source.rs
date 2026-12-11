@@ -1,4 +1,4 @@
-//! Closed source admission for the currently implemented empty EDS layout.
+//! Closed source admission for EDS roots and inline functions.
 //! Namespace/identity/generated types are read by the existing canonical
 //! envelope decoder. Unknown fields are refused, never lost by the CF encoder.
 
@@ -7,11 +7,14 @@ use std::collections::BTreeSet;
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::source_policy::SourceOperationPolicy;
-use ibcmd_schema::external_data_source as schema;
+use ibcmd_schema::{
+    external_data_source as schema, metadata_storage_facts::canonical_type_qname_prefix,
+};
 
 use super::common::{
     MD_NAMESPACE, MetadataDecodeError, MetadataEnvelope, ResolvedNamespaces, V8_NAMESPACE,
-    XR_NAMESPACE, decode_source_metadata_envelope_with_policy, resolve_namespaces, typed,
+    XR_NAMESPACE, decode_source_metadata_envelope_with_policy, namespace_uri_for_prefix,
+    resolve_namespaces, typed,
 };
 use crate::{AttributeKind, XmlDocument, XmlElement, XmlNode};
 
@@ -74,12 +77,142 @@ fn one<'a>(
     Ok(value)
 }
 
-/// Validates the complete native source shape and returns the established
-/// canonical model. Source policy has no new file/count/aggregate byte ceiling.
+fn synonym(element: &XmlElement, uris: &ResolvedNamespaces) -> Result<(), MetadataDecodeError> {
+    attributes(element, &[])?;
+    let mut languages = BTreeSet::new();
+    for item in elements(element)? {
+        if !typed(item, "item", Some(V8_NAMESPACE), uris) {
+            return Err(invalid("invalid ExternalDataSource synonym namespace"));
+        }
+        attributes(item, &[])?;
+        let fields = elements(item)?;
+        if fields.len() != 2 {
+            return Err(invalid("invalid ExternalDataSource synonym fields"));
+        }
+        let language = scalar(one(&fields, "lang", V8_NAMESPACE, uris)?)?;
+        scalar(one(&fields, "content", V8_NAMESPACE, uris)?)?;
+        if language.is_empty() || !languages.insert(language) {
+            return Err(invalid("invalid ExternalDataSource synonym language"));
+        }
+    }
+    Ok(())
+}
+
+fn function_type(
+    element: &XmlElement,
+    uris: &ResolvedNamespaces,
+) -> Result<(), MetadataDecodeError> {
+    attributes(element, &[])?;
+    let fields = elements(element)?;
+    let type_element = one(&fields, "Type", V8_NAMESPACE, uris)?;
+    let kind = scalar(type_element)?;
+    let (prefix, name) = kind
+        .trim()
+        .split_once(':')
+        .ok_or(invalid("invalid ExternalDataSource Function type QName"))?;
+    let canonical = namespace_uri_for_prefix(type_element, prefix, uris)
+        .and_then(|namespace| canonical_type_qname_prefix(namespace, name));
+    if canonical != Some("xs") {
+        return Err(invalid(
+            "invalid ExternalDataSource Function type namespace",
+        ));
+    }
+    match (name, fields.len()) {
+        ("boolean", 1) => Ok(()),
+        ("string", 2) => {
+            let qualifiers = one(&fields, "StringQualifiers", V8_NAMESPACE, uris)?;
+            attributes(qualifiers, &[])?;
+            let fields = elements(qualifiers)?;
+            if fields.len() != 2 {
+                return Err(invalid(
+                    "invalid ExternalDataSource Function string qualifiers",
+                ));
+            }
+            let length = scalar(one(&fields, "Length", V8_NAMESPACE, uris)?)?
+                .parse::<i64>()
+                .map_err(|_| invalid("invalid ExternalDataSource Function string length"))?;
+            let allowed = scalar(one(&fields, "AllowedLength", V8_NAMESPACE, uris)?)?;
+            if !matches!(allowed.as_str(), "Fixed" | "Variable")
+                || length < 0
+                || (length == 0 && allowed == "Fixed")
+            {
+                return Err(invalid(
+                    "invalid ExternalDataSource Function string qualifiers",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(invalid(
+            "unsupported ExternalDataSource Function type shape",
+        )),
+    }
+}
+
+fn functions(
+    children: &[&XmlElement],
+    uris: &ResolvedNamespaces,
+) -> Result<(), MetadataDecodeError> {
+    let mut names = BTreeSet::new();
+    for child in children {
+        if !typed(child, schema::function::KIND, Some(MD_NAMESPACE), uris) {
+            return Err(invalid(
+                "unsupported ExternalDataSource child kind or namespace",
+            ));
+        }
+        attributes(child, &["uuid"])?;
+        let values = elements(child)?;
+        if values.len() != 1 {
+            return Err(invalid("unsupported ExternalDataSource Function children"));
+        }
+        let properties = one(&values, "Properties", MD_NAMESPACE, uris)?;
+        attributes(properties, &[])?;
+        let fields = elements(properties)?;
+        if fields.len() != 6 {
+            return Err(invalid(
+                "unsupported ExternalDataSource Function properties",
+            ));
+        }
+        let field = |name| one(&fields, name, MD_NAMESPACE, uris);
+        let name = scalar(field("Name")?)?;
+        if name.is_empty() || !names.insert(name.to_lowercase()) {
+            return Err(invalid(
+                "empty or duplicate ExternalDataSource Function name",
+            ));
+        }
+        synonym(field("Synonym")?, uris)?;
+        scalar(field("Comment")?)?;
+        if !matches!(scalar(field("ReturnValue")?)?.as_str(), "true" | "false") {
+            return Err(invalid("invalid ExternalDataSource Function ReturnValue"));
+        }
+        function_type(field("Type")?, uris)?;
+        scalar(field("ExpressionInDataSource")?)?;
+    }
+    Ok(())
+}
+
+/// Requires an empty owner. Existing callers retain this stricter admission.
 pub fn decode_empty_external_data_source(
     document: &XmlDocument,
     profile: ProfileId,
     path: ObjectPath,
+) -> Result<MetadataEnvelope, MetadataDecodeError> {
+    decode_external_data_source(document, profile, path, false)
+}
+
+/// Admit an ordinary EDS owner with the measured inline Function records.
+pub fn decode_external_data_source_with_functions(
+    document: &XmlDocument,
+    profile: ProfileId,
+    path: ObjectPath,
+) -> Result<MetadataEnvelope, MetadataDecodeError> {
+    decode_external_data_source(document, profile, path, true)
+}
+
+fn decode_external_data_source(
+    document: &XmlDocument,
+    profile: ProfileId,
+    path: ObjectPath,
+    admit_functions: bool,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
     let uris = resolve_namespaces(document.root())?;
     let root = document.root();
@@ -117,11 +250,13 @@ pub fn decode_empty_external_data_source(
     attributes(info, &[])?;
     attributes(props, &[])?;
     attributes(child_objects, &[])?;
-    if !elements(child_objects)?.is_empty() {
+    let children = elements(child_objects)?;
+    if !admit_functions && !children.is_empty() {
         return Err(invalid(
             "nonempty ExternalDataSource requires a child codec",
         ));
     }
+    functions(&children, &uris)?;
     let values = elements(props)?;
     if values.len() != 4 {
         return Err(invalid("unsupported ExternalDataSource properties"));
@@ -135,24 +270,7 @@ pub fn decode_empty_external_data_source(
     if schema::data_lock_code(&mode).is_none() {
         return Err(invalid("unknown ExternalDataSource DataLockControlMode"));
     }
-    let synonym = one(&values, "Synonym", MD_NAMESPACE, &uris)?;
-    attributes(synonym, &[])?;
-    let mut languages = BTreeSet::new();
-    for item in elements(synonym)? {
-        if !typed(item, "item", Some(V8_NAMESPACE), &uris) {
-            return Err(invalid("invalid ExternalDataSource synonym namespace"));
-        }
-        attributes(item, &[])?;
-        let fields = elements(item)?;
-        if fields.len() != 2 {
-            return Err(invalid("invalid ExternalDataSource synonym fields"));
-        }
-        let language = scalar(one(&fields, "lang", V8_NAMESPACE, &uris)?)?;
-        scalar(one(&fields, "content", V8_NAMESPACE, &uris)?)?;
-        if language.is_empty() || !languages.insert(language) {
-            return Err(invalid("invalid ExternalDataSource synonym language"));
-        }
-    }
+    synonym(one(&values, "Synonym", MD_NAMESPACE, &uris)?, &uris)?;
     let generated = elements(info)?;
     if generated.len() != schema::GENERATED_CATEGORIES.len() {
         return Err(invalid("ExternalDataSource needs three generated types"));
@@ -227,6 +345,20 @@ pub fn decode_empty_external_data_source(
         }
         if !identities.insert(generated.uuid()) || !identities.insert(value_id) {
             return Err(invalid("duplicate ExternalDataSource generated identity"));
+        }
+    }
+    if envelope.descendants().len() != children.len() {
+        return Err(invalid("ExternalDataSource Function inventory differs"));
+    }
+    for function in envelope.descendants() {
+        let id = function.identity().uuid();
+        if function.kind().as_str() != schema::function::KIND
+            || id.as_bytes().iter().all(|byte| *byte == 0)
+            || !identities.insert(id)
+        {
+            return Err(invalid(
+                "invalid or duplicate ExternalDataSource Function identity",
+            ));
         }
     }
     Ok(envelope)

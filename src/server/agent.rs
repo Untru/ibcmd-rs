@@ -30,6 +30,12 @@ const METHODS: &[&str] = &[
     "config/pending",
     "config/apply/prepare",
     "config/apply",
+    "extensions/list",
+    "extensions/export",
+    "extensions/import/prepare",
+    "extensions/import",
+    "extensions/apply/prepare",
+    "extensions/apply",
 ];
 
 #[derive(Debug, clap::Args)]
@@ -330,7 +336,11 @@ impl Bound {
     /// trusted values expected by the existing editor handlers.
     pub(super) fn map(&self, method: &str, params: Value) -> Result<Mapped, RpcError> {
         let allowed: &[&str] = match method {
-            "shutdown" | "infobases/list" | "infobases/connect" | "config/apply/prepare" => &[],
+            "shutdown"
+            | "infobases/list"
+            | "infobases/connect"
+            | "config/apply/prepare"
+            | "extensions/list" => &[],
             "tree/children" => &["node", "mainConfiguration"],
             "objects/status" => &["objects"],
             "objects/export" => &["objects"],
@@ -339,7 +349,18 @@ impl Bound {
             "objects/import" => &["objects", "plan", "confirm"],
             "source/read" => &["path", "objectId"],
             "config/pending" => &["presenceOnly"],
-            "config/apply" => &["mode", "confirm"],
+            "config/apply" => &[
+                "mode",
+                "confirm",
+                "allowRestructure",
+                "iHaveABackup",
+                "exclusivity",
+            ],
+            "extensions/export" => &["extension", "overwrite"],
+            "extensions/import/prepare" => &["extension", "path"],
+            "extensions/import" => &["plan", "confirm"],
+            "extensions/apply/prepare" => &["extension"],
+            "extensions/apply" => &["extension", "confirm"],
             _ => {
                 return Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -356,8 +377,16 @@ impl Bound {
                 stage: None,
             });
         }
-        let publication = matches!(method, "objects/import" | "config/apply");
-        if publication || method == "objects/import/prepare" {
+        let publication = matches!(
+            method,
+            "objects/import" | "config/apply" | "extensions/import" | "extensions/apply"
+        );
+        if publication
+            || matches!(
+                method,
+                "objects/import/prepare" | "extensions/import/prepare"
+            )
+        {
             if !self.agent_write {
                 return Err(RpcError::new(
                     codes::CONFIRMATION_REQUIRED,
@@ -399,6 +428,38 @@ impl Bound {
         }
         if matches!(method, "objects/import" | "objects/import/prepare") {
             fields.insert("verify".into(), json!(true));
+        }
+        if method == "extensions/export" {
+            let extension = fields
+                .get("extension")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("extension is required"))?;
+            crate::dropin::extension_bundle::validate_name(extension)
+                .map_err(|error| RpcError::invalid_params(format!("{error:#}")))?;
+            tree(&self.export).map_err(failure)?;
+            let target = self.export.join("extensions").join(extension);
+            fields.insert("targetDir".into(), json!(target));
+        }
+        if method == "extensions/import/prepare" {
+            tree(&self.source).map_err(failure)?;
+            if let Some(relative) = fields.remove("path") {
+                let relative = relative
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("path must be a relative string"))?;
+                if !crate::stored_objects::safe_relative_export_path(relative) {
+                    return Err(RpcError::invalid_params("invalid relative extension path"));
+                }
+                let resolved = self.source.join(relative);
+                let meta = reject_link(&resolved).map_err(failure)?;
+                if relative.to_ascii_lowercase().ends_with(".cfe") || meta.is_file() {
+                    regular_without_alias(&resolved, &meta).map_err(failure)?;
+                    fields.insert("cfePath".into(), json!(resolved));
+                } else {
+                    fields.insert("sourceDir".into(), json!(resolved));
+                }
+            } else {
+                fields.insert("sourceDir".into(), json!(self.source));
+            }
         }
         if method == "config/apply" {
             let recovery = self.recovery.as_ref().ok_or_else(|| {

@@ -33,7 +33,7 @@ pub(crate) struct ExtensionBundleEntry {
 
 /// A portable directory name is safe on both Windows and Unix (including
 /// Win32 device aliases). Do not rename registered extensions to make them fit.
-pub(super) fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     let stem = name
         .split('.')
         .next()

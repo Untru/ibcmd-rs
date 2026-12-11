@@ -198,6 +198,22 @@ pub(crate) fn normalize_newlines(body: &[u8], to_crlf: bool) -> Vec<u8> {
     out
 }
 
+/// Canonical body + source framing facet of a VERBATIM sidecar.
+///
+/// `TextDocument` (`Template.txt`): the platform Designer dump and the CF body spell every
+/// line break as CRLF (1cedtcli 2026.2.2 witness; the reference tree has no LF byte), so the
+/// canonical body is CRLF-framed. An EDT source may instead carry the current bare-LF framing;
+/// that source-only facet is recorded so a same-dialect write can reproduce it byte-for-byte.
+/// `DataCompositionAppearanceTemplate` bodies are platform-generated XML identical across
+/// dialects modulo BOM: keep them verbatim (mixed EOL is data).
+fn canonical_verbatim_body(format: Format, ttype: &str, stripped: &[u8]) -> (Vec<u8>, bool) {
+    if ttype != TEMPLATE_TYPE_TEXT_DOCUMENT {
+        return (stripped.to_vec(), false);
+    }
+    let source_edt_lf = format == Format::Edt && !stripped.contains(&b'\r');
+    (normalize_newlines(stripped, true), source_edt_lf)
+}
+
 /// Load the CommonTemplate body (from its sidecar) into `obj.templates`, AND each TextDocument
 /// object-subordinate template child's body into `child.templates` (see module docs).
 ///
@@ -248,7 +264,9 @@ pub fn attach_template_body(
         reason: e.to_string(),
     })?;
     // Canonical body = BOM-stripped bytes (EDT has none, Designer has one → equal after strip).
-    let body = bytes.strip_prefix(BOM).unwrap_or(&bytes).to_vec();
+    let ttype = template_type_of(obj);
+    let (body, source_edt_lf) =
+        canonical_verbatim_body(format, ttype, bytes.strip_prefix(BOM).unwrap_or(&bytes));
     // §1.0: never silently overwrite an already-attached body (the descriptor read must not
     // populate `templates` — only this pass does).
     if !obj.templates.is_empty() {
@@ -266,6 +284,7 @@ pub fn attach_template_body(
         name: obj.name.clone(),
         properties: Vec::new(),
         body: Some(body),
+        source_edt_lf,
     });
     Ok(())
 }
@@ -315,7 +334,7 @@ fn attach_child_text_bodies(
         // EXACTLY (module docs — DumpConfigToFiles oracle 17/17 LF, corpus 885/885 pairs
         // byte-identical), and a DCAT body is platform-generated XML identical across dialects
         // modulo BOM (ERP object-level witness 5/5). Same rule as the object level.
-        let body = stripped.to_vec();
+        let (body, source_edt_lf) = canonical_verbatim_body(format, ttype, stripped);
         // §1.0: only this pass populates a TextDocument child's templates.
         if !child.templates.is_empty() {
             return Err(ConvertError::Read {
@@ -332,6 +351,7 @@ fn attach_child_text_bodies(
             name: child.name.clone(),
             properties: Vec::new(),
             body: Some(body),
+            source_edt_lf,
         });
     }
     Ok(())
@@ -356,11 +376,12 @@ pub fn write_template_bodies(
     if TEMPLATE_SIDECAR_KINDS.contains(&kind) {
         let ttype = template_type_of(obj);
         if let Some((edt_file, designer_file)) = verbatim_sidecar_files(ttype) {
-            if let Some(body) = obj.templates.iter().find_map(|t| t.body.as_ref()) {
+            if let Some(template) = obj.templates.iter().find(|t| t.body.is_some()) {
+                let body = template.body.as_deref().expect("filtered to a body");
                 if let Some(path) =
                     verbatim_template_sidecar(format, descriptor_out, edt_file, designer_file)
                 {
-                    write_text_body(format, &path, body, ttype)?;
+                    write_text_body(format, &path, body, ttype, template.source_edt_lf)?;
                 }
             }
         }
@@ -375,14 +396,14 @@ pub fn write_template_bodies(
             Some(files) => files,
             None => continue,
         };
-        let body = match child.templates.first().and_then(|t| t.body.as_ref()) {
-            Some(b) => b,
-            None => continue, // bodyless stub — mirrors the read's optional attach.
+        let Some(template) = child.templates.first().filter(|t| t.body.is_some()) else {
+            continue; // bodyless stub — mirrors the read's optional attach.
         };
+        let body = template.body.as_deref().expect("filtered to a body");
         if let Some(path) =
             child_sidecar_path(format, descriptor_out, &child.name, edt_file, designer_file)
         {
-            write_text_body(format, &path, body, ttype)?;
+            write_text_body(format, &path, body, ttype, template.source_edt_lf)?;
         }
     }
     Ok(())
@@ -402,6 +423,7 @@ fn write_text_body(
     path: &Path,
     body: &[u8],
     ttype: &str,
+    source_edt_lf: bool,
 ) -> Result<(), ConvertError> {
     let bytes = match format {
         Format::Designer => {
@@ -410,7 +432,11 @@ fn write_text_body(
             b.extend_from_slice(body);
             b
         }
-        Format::Edt if ttype == TEMPLATE_TYPE_TEXT_DOCUMENT => normalize_newlines(body, true),
+        // The source-only LF facet reproduces a current-EDT bare-LF source exactly;
+        // every other write keeps the dialect's CRLF export convention.
+        Format::Edt if ttype == TEMPLATE_TYPE_TEXT_DOCUMENT => {
+            normalize_newlines(body, !source_edt_lf)
+        }
         Format::Edt => body.to_vec(),
         Format::Cf => return Ok(()),
     };
@@ -824,6 +850,7 @@ mod tests {
             name: child.name.clone(),
             properties: Vec::new(),
             body: Some(b"first\nsecond\n".to_vec()),
+            source_edt_lf: false,
         });
         let mut obj = MetadataObject::new(ObjectKind::new("DataProcessor"), "Обр", Uuid([1; 16]));
         obj.children.push(child);
@@ -871,6 +898,7 @@ mod tests {
             name: obj.name.clone(),
             properties: Vec::new(),
             body: Some(b"1;Row\r\n2;Row\r\n".to_vec()),
+            source_edt_lf: false,
         });
 
         std::fs::create_dir_all(base.join("edt").join("CommonTemplates").join("Макет")).unwrap();

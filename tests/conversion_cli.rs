@@ -237,6 +237,64 @@ fn xml_cf_xml_roundtrip_is_offline_and_atomic() {
     );
 }
 
+/// The XML-to-CF adapter honours an explicit physical revision and falls back
+/// to the documented Format16 default only when the flag is absent.
+#[test]
+fn xml_to_cf_target_revision_is_explicit_or_format16() {
+    let temp = TempDirectory::new("xml-cf-revision");
+    let input = bootstrap_fixture();
+
+    let format15 = temp.path().join("format15.cf");
+    let to_format15 = convert(&[
+        input.to_str().unwrap(),
+        format15.to_str().unwrap(),
+        "--source-format",
+        "xml",
+        "--target-format",
+        "cf",
+        "--source-profile",
+        "xml-2.20",
+        "--target-profile",
+        "platform-8.3.27.1989",
+        "--target-revision",
+        "format15",
+    ]);
+    assert!(
+        to_format15.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&to_format15.stdout),
+        String::from_utf8_lossy(&to_format15.stderr)
+    );
+    let report: Value = serde_json::from_slice(&to_format15.stdout).unwrap();
+    assert_eq!(report["output_published"], true);
+    assert_eq!(report["publication"]["cf_revision"], "format15");
+    assert!(format15.is_file());
+
+    let default = temp.path().join("default.cf");
+    let to_default = convert(&[
+        input.to_str().unwrap(),
+        default.to_str().unwrap(),
+        "--source-format",
+        "xml",
+        "--target-format",
+        "cf",
+        "--source-profile",
+        "xml-2.20",
+        "--target-profile",
+        "platform-8.3.27.1989",
+    ]);
+    assert!(
+        to_default.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&to_default.stdout),
+        String::from_utf8_lossy(&to_default.stderr)
+    );
+    let report: Value = serde_json::from_slice(&to_default.stdout).unwrap();
+    assert_eq!(report["output_published"], true);
+    assert_eq!(report["publication"]["cf_revision"], "format16");
+    assert!(default.is_file());
+}
+
 /// Platform 8.5 (Untru/ibcmd-rs#354): the configuration 8.5.1.1529 saved
 /// (`external/home_page/one_column_v85/input.cf`, compatibility 8.3.27) read
 /// as XML 2.21, with a common module of the platform's own 2.21 spelling
@@ -446,4 +504,254 @@ fn cross_profile_unknown_assets_and_nested_outputs_fail_closed() {
         report["errors"][0]["code"],
         "conversion.artifact-path-conflict"
     );
+}
+
+fn copy_directory(source: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_directory(&path, &destination);
+        } else {
+            fs::copy(&path, &destination).unwrap();
+        }
+    }
+}
+
+fn convert_with_env(arguments: &[String], environment: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command.arg("convert").args(arguments).env("PATH", "");
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn convert_arguments(source: &Path, output: &Path, extra: &[&str]) -> Vec<String> {
+    let mut arguments = vec![
+        source.to_str().unwrap().to_owned(),
+        output.to_str().unwrap().to_owned(),
+        "--source-format".to_owned(),
+        "xml".to_owned(),
+        "--target-format".to_owned(),
+        "cf".to_owned(),
+        "--source-profile".to_owned(),
+        "xml-2.20".to_owned(),
+        "--target-profile".to_owned(),
+        "platform-8.3.27.1989".to_owned(),
+    ];
+    arguments.extend(extra.iter().map(|argument| (*argument).to_owned()));
+    arguments
+}
+
+/// The portable XML source reader refuses a binary template above 32 MiB and
+/// the tree above 1 GiB. Both bounds are raised only by an explicit invocation
+/// (flag or environment), and the absolute inventory ceilings still apply.
+#[test]
+fn xml_source_limits_need_an_explicit_override_and_keep_the_absolute_ceiling() {
+    let temp = TempDirectory::new("source-limits");
+    let source = temp.path().join("source");
+    copy_directory(&bootstrap_fixture(), &source);
+    let configuration = fs::read_to_string(source.join("Configuration.xml")).unwrap();
+    let marker = "<CommonModule>Portable</CommonModule>";
+    assert!(configuration.contains(marker));
+    fs::write(
+        source.join("Configuration.xml"),
+        configuration.replace(
+            marker,
+            "<CommonModule>Portable</CommonModule>\n      <CommonTemplate>BigBinary</CommonTemplate>",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(source.join("CommonTemplates/BigBinary/Ext")).unwrap();
+    fs::write(
+        source.join("CommonTemplates/BigBinary.xml"),
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" version=\"2.20\">\n\
+  <CommonTemplate uuid=\"20000000-0000-4000-8000-000000000002\">\n\
+    <Properties>\n\
+      <Name>BigBinary</Name>\n\
+      <TemplateType>BinaryData</TemplateType>\n\
+    </Properties>\n\
+  </CommonTemplate>\n\
+</MetaDataObject>",
+    )
+    .unwrap();
+    let oversized = 32 * 1024 * 1024 + 1;
+    // The payload must not compress past the native 200:1 deflate-ratio
+    // guard, so the fixture is pseudo-random rather than a repeated byte.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let payload = (0..oversized)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect::<Vec<u8>>();
+    fs::write(
+        source.join("CommonTemplates/BigBinary/Ext/Template.bin"),
+        payload,
+    )
+    .unwrap();
+
+    let default_output = temp.path().join("default.cf");
+    let refused = convert_with_env(&convert_arguments(&source, &default_output, &[]), &[]);
+    assert!(!refused.status.success());
+    assert!(!default_output.exists());
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("too large"),
+        "the portable default must keep the refusal, got: {message}"
+    );
+
+    let flag_output = temp.path().join("flag.cf");
+    let oversized_text = oversized.to_string();
+    let accepted = convert_with_env(
+        &convert_arguments(
+            &source,
+            &flag_output,
+            &["--max-asset-bytes", oversized_text.as_str()],
+        ),
+        &[],
+    );
+    assert!(
+        accepted.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&accepted.stdout),
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(flag_output.is_file());
+
+    // The absolute source-file ceiling is not the override's to widen.
+    let too_wide = temp.path().join("too-wide.cf");
+    let refused = convert_with_env(
+        &convert_arguments(&source, &too_wide, &["--max-asset-bytes", "268435457"]),
+        &[],
+    );
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid source limits")
+    );
+
+    // A tree larger than a lowered retained-byte bound is refused, through the
+    // flag and through the environment variable, while the portable default
+    // accepts the same tree.
+    let small_source = temp.path().join("small-source");
+    copy_directory(&bootstrap_fixture(), &small_source);
+    let lowered_output = temp.path().join("lowered.cf");
+    let refused = convert_with_env(
+        &convert_arguments(
+            &small_source,
+            &lowered_output,
+            &["--max-source-bytes", "1024"],
+        ),
+        &[],
+    );
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("retained-byte limit")
+    );
+    let env_lowered_output = temp.path().join("env-lowered.cf");
+    let refused = convert_with_env(
+        &convert_arguments(&small_source, &env_lowered_output, &[]),
+        &[("IBCMD_MAX_SOURCE_BYTES", "1024")],
+    );
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("retained-byte limit")
+    );
+    let default_output = temp.path().join("default-small.cf");
+    assert!(
+        convert_with_env(&convert_arguments(&small_source, &default_output, &[]), &[])
+            .status
+            .success()
+    );
+}
+
+/// The CF assembly's aggregate payload budget is a portable 512 MiB default; a
+/// real configuration needs more, so it is raised only by an explicit
+/// invocation (flag or environment), with a documented upper bound.
+#[test]
+fn xml_to_cf_payload_budget_needs_an_explicit_override() {
+    let temp = TempDirectory::new("cf-payload-budget");
+    let source = bootstrap_fixture();
+    let limited_output = temp.path().join("limited.cf");
+    let limited = convert_with_env(
+        &convert_arguments(
+            &source,
+            &limited_output,
+            &["--max-cf-payload-bytes", "1024"],
+        ),
+        &[],
+    );
+    assert!(!limited.status.success());
+    assert!(!limited_output.exists());
+    let report: Value = serde_json::from_slice(&limited.stderr).unwrap();
+    assert_eq!(
+        report["errors"][0]["code"],
+        "conversion.cf-preflight-failed"
+    );
+
+    let env_limited_output = temp.path().join("env-limited.cf");
+    let limited = convert_with_env(
+        &convert_arguments(&source, &env_limited_output, &[]),
+        &[("IBCMD_MAX_CF_PAYLOAD_BYTES", "1024")],
+    );
+    assert!(!limited.status.success());
+    let report: Value = serde_json::from_slice(&limited.stderr).unwrap();
+    assert_eq!(
+        report["errors"][0]["code"],
+        "conversion.cf-preflight-failed"
+    );
+
+    let invalid_output = temp.path().join("invalid.cf");
+    let invalid = convert_with_env(
+        &convert_arguments(
+            &source,
+            &invalid_output,
+            &["--max-cf-payload-bytes", "34359738369"],
+        ),
+        &[],
+    );
+    assert!(!invalid.status.success());
+    let report: Value = serde_json::from_slice(&invalid.stderr).unwrap();
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid CF payload budget")
+    );
+
+    let raised_output = temp.path().join("raised.cf");
+    let raised = convert_with_env(
+        &convert_arguments(
+            &source,
+            &raised_output,
+            &["--max-cf-payload-bytes", "1073741824"],
+        ),
+        &[],
+    );
+    assert!(
+        raised.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&raised.stdout),
+        String::from_utf8_lossy(&raised.stderr)
+    );
+    assert!(raised_output.is_file());
 }

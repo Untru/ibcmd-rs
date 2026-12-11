@@ -101,6 +101,20 @@ impl fmt::Display for FilesRefused {
 impl std::error::Error for FilesRefused {}
 
 impl FilesRefused {
+    /// `Configuration.xml` partial load is refused unless it accompanies a new
+    /// `CommonModule` addition.
+    pub(super) fn configuration_xml_unsupported() -> Self {
+        unsupported(format!(
+            "Загрузка невозможна: частичная загрузка Configuration.xml {PLANNED} (платформа в этом \
+             случае загружает конфигурацию целиком); загрузите каталог целиком командой \
+             infobase config import"
+        ))
+    }
+
+    pub(super) fn unsupported_message(message: String) -> Self {
+        unsupported(message)
+    }
+
     /// `ConfigSave` already holds a stage, which the platform's `import
     /// files` would add to.
     pub(crate) fn existing_stage(rows: i64) -> Self {
@@ -559,6 +573,7 @@ fn select_with(
     let mut owners = Vec::<String>::new();
     let mut loaded = Vec::<String>::new();
     let mut skipped = Vec::<String>::new();
+    let mut saw_configuration_xml = false;
     for given in files {
         let Some(relative) = relative_inside(root, &canonical_root, given) else {
             return Err(failed(format!(
@@ -598,14 +613,15 @@ fn select_with(
             )));
         }
         if is_configuration_metadata_xml(&relative) {
-            // The platform re-imports the whole tree for it (case 2c of
-            // docs/apply/native-apply-trace.md); the whole import is
-            // `infobase config import`.
-            return Err(unsupported(format!(
-                "Загрузка невозможна: частичная загрузка Configuration.xml {PLANNED} (платформа в этом \
-                 случае загружает конфигурацию целиком); загрузите каталог целиком командой \
-                 infobase config import"
-            )));
+            saw_configuration_xml = true;
+            if !selected
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&relative))
+            {
+                owners.push("Configuration.xml".to_string());
+                selected.push(relative);
+            }
+            continue;
         }
         if selected
             .iter()
@@ -647,6 +663,22 @@ fn select_with(
     owners.dedup();
     loaded.sort();
     loaded.dedup();
+    if saw_configuration_xml {
+        // Configuration.xml is admitted in file-scoped import alongside one or
+        // more metadata object files (incremental object addition); standalone
+        // Configuration.xml or root Ext/* files stay refused.
+        let has_metadata_object = owners
+            .iter()
+            .any(|owner| !is_configuration_metadata_xml(owner) && is_owner_xml(owner));
+        let has_root_ext = selected.iter().any(|file| {
+            file.split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case("Ext"))
+        });
+        if !has_metadata_object || has_root_ext {
+            return Err(FilesRefused::configuration_xml_unsupported());
+        }
+    }
     Ok(FilesSelection {
         files: selected,
         owners,
@@ -850,6 +882,69 @@ mod tests {
         let root = refused(&["Configuration.xml"]);
         assert!(root.unsupported);
         assert!(root.message.contains("Configuration.xml"), "{root}");
+
+        // Configuration.xml alongside any metadata object XML is admitted for
+        // incremental object addition without expanding Configuration.xml into
+        // the whole tree.
+        let cat_with_root =
+            select(&tree.0, &list(&["Configuration.xml", "Catalogs/X.xml"])).unwrap();
+        assert_eq!(
+            cat_with_root.owners(),
+            ["Catalogs/X.xml", "Configuration.xml"]
+        );
+        assert_eq!(
+            cat_with_root.files(),
+            ["Configuration.xml", "Catalogs/X.xml"]
+        );
+
+        let cm_tree = Scratch::new(
+            "cfg-with-common-module",
+            &[
+                "Configuration.xml",
+                "Catalogs/X.xml",
+                "CommonModules/NewMod.xml",
+                "CommonModules/NewMod/Ext/Module.bsl",
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
+            ],
+        );
+        let sel = select(
+            &cm_tree.0,
+            &list(&[
+                "Configuration.xml",
+                "CommonModules/NewMod.xml",
+                "CommonModules/NewMod/Ext/Module.bsl",
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            sel.owners(),
+            [
+                "CommonModules/NewMod.xml",
+                "Configuration.xml",
+                "Roles/NewRole.xml",
+            ]
+        );
+        let native_sel = select_native(
+            &cm_tree.0,
+            &list(&["Roles/NewRole.xml", "Configuration.xml"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            native_sel.owners(),
+            ["Configuration.xml", "Roles/NewRole.xml"]
+        );
+        assert_eq!(
+            native_sel.files(),
+            [
+                "Roles/NewRole.xml",
+                "Roles/NewRole/Ext/Rights.xml",
+                "Configuration.xml",
+            ]
+        );
 
         // the object's own file is not in the directory
         let no_owner = refused(&["Catalogs/Y/Ext/ObjectModule.bsl"]);

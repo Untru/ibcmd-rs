@@ -146,7 +146,15 @@ impl ExtensionRootVersionLayout {
     pub const PAYLOAD_PROPERTIES: usize = 1;
     pub const PAYLOAD_MEMBERS: usize = 2;
     pub const PROPERTIES_TAG: usize = 0;
+    pub const HEADER: usize = 1;
+    pub const HEADER_SYNONYM: usize = 3;
+    pub const HEADER_COMMENT: usize = 4;
+    pub const DETAILED_INFORMATION: usize = 4;
+    pub const BRIEF_INFORMATION: usize = 5;
     pub const VERSION: usize = 15;
+    pub const DEFAULT_ROLES: usize = 39;
+    pub const DEFAULT_ROLES_PROPERTY_GUID: &'static str = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
+    pub const ROLE_CLASS_GUID: &'static str = "157fa490-4ce9-11d4-9415-008048da11f9";
 
     /// The complete V68 legacy tuple and the native V76 8.5 tuple are
     /// independently witnessed. The discriminator is not a member count.

@@ -1,4 +1,4 @@
-//! First File publication of a single empty ordinary exchange plan.
+//! First publication of a single empty ordinary exchange plan.
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
@@ -27,6 +27,12 @@ use crate::restructure::caches::{
 pub(super) use crate::restructure::caches::root::EXCHANGE_PLAN_KIND as KIND;
 pub(super) const TABLE_KIND: &str = "Node";
 pub(super) const CONTENT_SUFFIX: &str = "1";
+
+#[derive(Clone, Copy)]
+pub(super) enum Seed {
+    File(InitialDateTime),
+    SqlServer(InitialDateTime),
+}
 
 pub(super) struct ExchangePlan {
     pub facts: ObjectFacts,
@@ -76,7 +82,7 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<ExchangePla
         facts.number("CodeLength")? == 9
             && facts.number("DescriptionLength")? == 25
             && facts.number("CodeAllowedLength")? == 1,
-        "unmeasured empty File ExchangePlan field shape"
+        "unmeasured empty ExchangePlan field shape"
     );
     let slots = reference_type_slots(&facts)?;
     let names = object_names(KIND, &tree)?;
@@ -111,7 +117,7 @@ pub(super) fn validate_content(blob: &[u8]) -> Result<()> {
     let atoms = fields.iter().map(Brace::as_atom);
     ensure!(
         atoms.clone().eq([Some("1"), Some("0")]) || atoms.eq([Some("2"), Some("0"), Some("0")]),
-        "initial empty File ExchangePlan cannot have registered objects or extension content"
+        "initial empty ExchangePlan cannot have registered objects or extension content"
     );
     Ok(())
 }
@@ -121,8 +127,12 @@ impl ExchangePlan {
         &self,
         number: u64,
         publication: Uuid,
-        clock: InitialDateTime,
+        seed: Seed,
     ) -> Result<InitialRelation> {
+        let (clock, rowversion) = match seed {
+            Seed::File(clock) => (clock, InitialValue::FileRowVersion),
+            Seed::SqlServer(clock) => (clock, InitialValue::SqlServerRowVersion),
+        };
         ensure!(
             !publication.is_nil(),
             "ExchangePlan needs a fresh publication identity"
@@ -146,7 +156,7 @@ impl ExchangePlan {
             table,
             vec![vec![
                 InitialValue::reference(generated.as_bytes()),
-                InitialValue::FileRowVersion,
+                rowversion,
                 InitialValue::Boolean(false),
                 InitialValue::EmptyString,
                 InitialValue::EmptyString,

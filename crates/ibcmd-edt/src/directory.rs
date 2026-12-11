@@ -11,7 +11,12 @@ use crate::{
 use ibcmd_core::{identity::ObjectUuid, model::CanonicalConfiguration};
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
-use std::{collections::BTreeMap, fs, path::Path};
+use rayon::prelude::*;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug)]
 pub struct DirectoryFileAccounting {
@@ -31,6 +36,50 @@ pub struct DirectoryConversion {
     pub accounting: Vec<DirectoryFileAccounting>,
     pub extensions: Vec<crate::SourceExtensionUse>,
     empty_subsystem_command_interfaces: BTreeMap<String, ObjectUuid>,
+}
+#[derive(Debug)]
+pub struct BaseReferenceXml {
+    _owner: tempfile::TempDir,
+    root: PathBuf,
+}
+impl BaseReferenceXml {
+    /// Private owned stage root holding the converted base XML descriptors and
+    /// adopted form layouts until dropped.
+    pub fn stage_root(&self) -> &Path {
+        &self.root
+    }
+}
+/// Convert a pruned read-only EDT main configuration staging directory directly
+/// to Designer XML for extension compilation lookup without full-project disk
+/// round-trip accounting.
+pub fn convert_base_reference_edt_to_xml(
+    pruned_project_dir: &Path,
+    options: &ConversionOptions,
+) -> Result<BaseReferenceXml, EdtError> {
+    let version = codec::options(options)?;
+    let manifest_path = pruned_project_dir.join("DT-INF/PROJECT.PMF");
+    disk::ordinary(&manifest_path, false)?;
+    let manifest_bytes = fs::read(&manifest_path).map_err(EdtError::source)?;
+    let base = codec::project_version_bytes(&manifest_bytes, options, version)?;
+    if base.is_some() {
+        return Err(EdtError::new(
+            "base reference must be a main EDT configuration, not an extension",
+        ));
+    }
+    let src_dir = pruned_project_dir.join("src");
+    disk::ordinary(&src_dir.join("Configuration/Configuration.mdo"), false)?;
+    let mut config = codec::read_codec(Format::Edt, &src_dir, version)?;
+    codec::project_designer_script_default(&mut config);
+    let owner = stage()?;
+    let rendered = owner.path().join("rendered");
+    morph1c_core::version::with_roundtrip_target(version, || {
+        morph1c_pipeline::write_config(Format::Designer, &config, &rendered)
+    })
+    .map_err(EdtError::source)?;
+    Ok(BaseReferenceXml {
+        _owner: owner,
+        root: rendered,
+    })
 }
 /// Copies a complete input to a private owned snapshot; no payload-size/file-count validity ceiling.
 pub fn read_directory_source(path: impl AsRef<Path>) -> Result<DirectorySource, EdtError> {
@@ -164,13 +213,13 @@ fn stage() -> Result<tempfile::TempDir, EdtError> {
         .tempdir()
         .map_err(EdtError::source)
 }
-fn render_with_interfaces(
+fn write_with_interfaces(
     format: Format,
     config: &Configuration,
     dest: &Path,
     version: FormatVersion,
     iface_files: &BTreeMap<String, Vec<u8>>,
-) -> Result<Inventory, EdtError> {
+) -> Result<(), EdtError> {
     morph1c_core::version::with_roundtrip_target(version, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
@@ -178,6 +227,16 @@ fn render_with_interfaces(
     if format == Format::Designer {
         interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
     }
+    Ok(())
+}
+fn render_with_interfaces(
+    format: Format,
+    config: &Configuration,
+    dest: &Path,
+    version: FormatVersion,
+    iface_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<Inventory, EdtError> {
+    write_with_interfaces(format, config, dest, version, iface_files)?;
     Inventory::scan(dest)
 }
 fn read_config(
@@ -185,7 +244,6 @@ fn read_config(
     inventory: &Inventory,
     version: FormatVersion,
 ) -> Result<Configuration, EdtError> {
-    inventory.verify()?;
     let config = codec::read_codec(format, &inventory.root, version)?;
     inventory.verify()?;
     Ok(config)
@@ -217,87 +275,169 @@ fn accounting(
     profile: FormatVersion,
     restored_forms: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<DirectoryFileAccounting>, EdtError> {
-    source.verify()?;
-    rebuilt.verify()?;
-    let mut accounting = Vec::new();
+    enum EntryOutcome {
+        Accounted(DirectoryFileAccounting),
+        Fatal(EdtError),
+        Failed(Option<(String, String)>),
+    }
+    const ACCOUNTING_CHUNK_SIZE: usize = 256;
+    // A regenerated tree carries the writer's composed (NFC) name spelling, while the
+    // source tree may carry the decomposed (NFD) spelling the filesystem stored. Match
+    // the two as the same file; the emitted accounting path stays the source spelling.
+    let rebuilt_index = normalized_body_index(rebuilt)?;
+    let restored_normalized = restored_forms
+        .iter()
+        .map(|path| disk::normalized_path(path).into_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut accounting = Vec::with_capacity(source.entries.len());
     let mut failures = Vec::new();
     let mut count = 0usize;
-    for (index, entry) in source.entries.iter().enumerate() {
-        if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
-            let original = source.read_entry(index)?;
-            let generated = rebuilt
-                .entry(&entry.path)
-                .map(|i| rebuilt.read_entry(i))
-                .transpose()?;
-            let typed = formats_xml::form::compare_native_data_path_annotations(
-                &original,
-                generated.as_deref(),
-                profile,
-            )
-            .map_err(EdtError::source)?;
-            match typed {
-                Some(true) => accounting.push(DirectoryFileAccounting {
-                    path: entry.path.clone(),
-                    disposition: Disposition::Converted,
-                }),
-                Some(false) => {
-                    return Err(EdtError::new(
-                        "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
-                    ));
+    for (chunk_idx, chunk) in source.entries.chunks(ACCOUNTING_CHUNK_SIZE).enumerate() {
+        let base_index = chunk_idx * ACCOUNTING_CHUNK_SIZE;
+        let capture_details = failures.len() < 128;
+        let outcomes: Vec<EntryOutcome> = chunk
+            .par_iter()
+            .enumerate()
+            .map(|(offset, entry)| {
+                let index = base_index + offset;
+                if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" {
+                    let original = match source.read_entry(index) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let generated = match rebuilt_index
+                        .get(disk::normalized_path(&entry.path).as_ref())
+                        .map(|other| rebuilt.read_entry(*other))
+                        .transpose()
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    let typed = match formats_xml::form::compare_native_data_path_annotations(
+                        &original,
+                        generated.as_deref(),
+                        profile,
+                    )
+                    .map_err(EdtError::source)
+                    {
+                        Ok(value) => value,
+                        Err(error) => return EntryOutcome::Fatal(error),
+                    };
+                    return match typed {
+                        Some(true) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Converted,
+                        }),
+                        Some(false) => EntryOutcome::Fatal(EdtError::new(
+                            "CURRENT annotated ConfigDumpInfo did not regenerate its typed control",
+                        )),
+                        None => EntryOutcome::Accounted(DirectoryFileAccounting {
+                            path: entry.path.clone(),
+                            disposition: Disposition::Retained,
+                        }),
+                    };
                 }
-                None => accounting.push(DirectoryFileAccounting {
-                    path: entry.path.clone(),
-                    disposition: Disposition::Retained,
-                }),
-            }
-            continue;
-        }
-        let result = match rebuilt.entry(&entry.path) {
-            Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
-                Ok(Some(Disposition::Converted))
-            }
-            Some(other) => disk::compare_bodies(source, rebuilt, index, other).map(|same| {
-                (same || restored_forms.contains(&entry.path)).then_some(Disposition::Converted)
-            }),
-            None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
-                Ok(Some(Disposition::Retained))
-            }
-            None => Ok(None),
-        };
-        match result {
-            Ok(Some(disposition)) => accounting.push(DirectoryFileAccounting {
-                path: entry.path.clone(),
-                disposition,
-            }),
-            outcome => {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| EdtError::new("file failure count overflow"))?;
-                if failures.len() < 128 {
-                    let reason =
-                        outcome
-                            .err()
-                            .map(|error| error.to_string())
-                            .unwrap_or_else(|| {
-                                "source file has no complete regenerated body/descriptor".to_owned()
-                            });
-                    failures.push(format!(
-                        "{}: {}",
-                        entry.path,
-                        reason.chars().take(1024).collect::<String>()
-                    ));
+                let rebuilt_entry = rebuilt_index
+                    .get(disk::normalized_path(&entry.path).as_ref())
+                    .copied();
+                let result = match rebuilt_entry {
+                    Some(_) if entry.path.ends_with(".mdo") || entry.metadata => {
+                        Ok(Some(Disposition::Converted))
+                    }
+                    Some(other) => {
+                        disk::compare_bodies(source, rebuilt, index, other).map(|same| {
+                            (same
+                                || restored_normalized
+                                    .contains(disk::normalized_path(&entry.path).as_ref()))
+                            .then_some(Disposition::Converted)
+                        })
+                    }
+                    None if format == Format::Designer && entry.path == "ConfigDumpInfo.xml" => {
+                        Ok(Some(Disposition::Retained))
+                    }
+                    None if format == Format::Edt
+                        && orphan_common_module_source(source, &entry.path) =>
+                    {
+                        Ok(Some(Disposition::Retained))
+                    }
+                    None => Ok(None),
+                };
+                match result {
+                    Ok(Some(disposition)) => EntryOutcome::Accounted(DirectoryFileAccounting {
+                        path: entry.path.clone(),
+                        disposition,
+                    }),
+                    outcome if capture_details => {
+                        let reason = match outcome {
+                            Err(error) => error.to_string(),
+                            _ if rebuilt_entry.is_none() => {
+                                "source file has no regenerated body/descriptor entry".to_owned()
+                            }
+                            _ => "body codec did not regenerate all source bytes/semantics"
+                                .to_owned(),
+                        };
+                        EntryOutcome::Failed(Some((
+                            entry.path.clone(),
+                            reason.chars().take(1024).collect::<String>(),
+                        )))
+                    }
+                    _ => EntryOutcome::Failed(None),
+                }
+            })
+            .collect();
+        for outcome in outcomes {
+            match outcome {
+                EntryOutcome::Accounted(item) => accounting.push(item),
+                EntryOutcome::Fatal(error) => return Err(error),
+                EntryOutcome::Failed(detail) => {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EdtError::new("file failure count overflow"))?;
+                    if failures.len() < 4096
+                        && let Some((path, reason)) = detail
+                    {
+                        failures.push(format!("{path}: {reason}"));
+                    }
                 }
             }
         }
     }
     if count != 0 {
         return Err(EdtError::new(format!(
-            "{count} source files failed complete body accounting (showing first {}):\n{}",
+            "{count} source files failed complete body accounting (showing {}):\n{}",
             failures.len(),
             failures.join("\n")
         )));
     }
     Ok(accounting)
+}
+/// Index a regenerated tree by the NFC form of its paths (see [`disk::normalized_path`]).
+/// Two entries folding to the same file is an ambiguity, not a match: fail closed.
+fn normalized_body_index(rebuilt: &Inventory) -> Result<BTreeMap<String, usize>, EdtError> {
+    let mut index = BTreeMap::new();
+    for (position, entry) in rebuilt.entries.iter().enumerate() {
+        let key = disk::normalized_path(&entry.path).into_owned();
+        if index.insert(key, position).is_some() {
+            return Err(EdtError::new(format!(
+                "{}: regenerated tree has two paths that normalize to the same file",
+                entry.path
+            )));
+        }
+    }
+    Ok(index)
+}
+/// A `CommonModules/<name>/Module.bsl` whose directory carries no `<name>.mdo`: the EDT
+/// project holds it as a stray workspace artifact that the roster-driven metadata reader
+/// cannot see (it is absent from `Configuration.mdo`). Both dialects ignore it, so the
+/// conversion accounts it as source-only instead of failing the whole project. A module
+/// belonging to a declared object is still a hard failure when its body cannot regenerate.
+fn orphan_common_module_source(source: &Inventory, path: &str) -> bool {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.len() != 3 || parts[0] != "CommonModules" || parts[2] != "Module.bsl" {
+        return false;
+    }
+    let descriptor = format!("CommonModules/{}/{}.mdo", parts[1], parts[1]);
+    source.entry(&descriptor).is_none()
 }
 fn xml_to_edt(
     source: &DirectorySource,
@@ -345,7 +485,7 @@ fn xml_to_edt(
     cleanup_stage(&rebuilt.root)?;
     let project = owner.path().join("project");
     fs::create_dir(&project).map_err(EdtError::source)?;
-    render_with_interfaces(
+    write_with_interfaces(
         Format::Edt,
         &config,
         &project.join("src"),
@@ -357,8 +497,8 @@ fn xml_to_edt(
     codec::write_project_controls(&config, &project, runtime)?;
     let generated = Inventory::scan(&project)?;
     retain(&source.inventory, &generated, options, &config)?;
-    let output = Inventory::scan(&project)?;
-    let returned_source = Inventory::scan(&project.join("src"))?;
+    let output = Inventory::scan_with_hint(&project, &generated)?;
+    let returned_source = output.sub_inventory("src/")?;
     let returned = read_config(Format::Edt, &returned_source, version)?;
     if provenance::semantic_digest(&returned)? != provenance::semantic_digest(&config)? {
         return Err(EdtError::new(
@@ -427,7 +567,7 @@ fn edt_to_xml(
         }
     }
     let owner = stage()?;
-    let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
+    let typed_source = source.inventory.sub_inventory("src/")?;
     let borrowed = if base.is_some() {
         BorrowedLanguages::read(&source.inventory.read_entry(descriptor)?)?
     } else {
@@ -466,7 +606,7 @@ fn edt_to_xml(
         }
         common_modules.write_codec_input(&destination)?;
         descriptors.write_codec_input(&destination)?;
-        Inventory::scan(&destination)?
+        Inventory::scan_with_hint(&destination, &typed_source)?
     } else {
         typed_source
     };
@@ -551,14 +691,14 @@ fn edt_to_xml(
             codec::project_designer_script_default(&mut config);
             codec::project_designer_root_event_order(&mut config);
             let destination = owner.path().join("rendered");
-            let rendered = render_with_interfaces(
-                Format::Designer,
-                &config,
-                &destination,
-                version,
-                &iface_files,
-            )?;
             if base.is_some() {
+                write_with_interfaces(
+                    Format::Designer,
+                    &config,
+                    &destination,
+                    version,
+                    &iface_files,
+                )?;
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
                 descriptors.write_designer(
@@ -568,14 +708,17 @@ fn edt_to_xml(
                     translation_proof,
                 )?;
                 if version == FormatVersion::new(2, 20) {
-                    crate::dcs_defaults::write(
-                        &destination,
-                        rendered.entries.iter().map(|entry| entry.path.as_str()),
-                    )?;
+                    crate::dcs_defaults::write_in_dir(&destination)?;
                 }
                 Inventory::scan(&destination)?
             } else {
-                rendered
+                render_with_interfaces(
+                    Format::Designer,
+                    &config,
+                    &destination,
+                    version,
+                    &iface_files,
+                )?
             }
         }
     };

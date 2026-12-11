@@ -859,6 +859,9 @@ pub(super) fn insert_initial_records(
                 InitialValue::LogicalDateTime(value) => Some(value.sql_text()),
                 InitialValue::Text(value) => Some(value.clone()),
                 InitialValue::FileRowVersion => anyhow::bail!("File rowversion in PostgreSQL seed"),
+                InitialValue::SqlServerRowVersion => {
+                    anyhow::bail!("SQL Server rowversion in PostgreSQL seed")
+                }
                 InitialValue::Reference(_)
                 | InitialValue::Binary16(_)
                 | InitialValue::GeneratedBinary16(_)
@@ -988,6 +991,9 @@ fn verify_initial_records_at(
                     row.take_text(index)? == value.postgres_text()
                 }
                 InitialValue::FileRowVersion => anyhow::bail!("File rowversion in PostgreSQL seed"),
+                InitialValue::SqlServerRowVersion => {
+                    anyhow::bail!("SQL Server rowversion in PostgreSQL seed")
+                }
                 InitialValue::ZeroReferenceType => row.take_binary(index)?.as_slice() == [0; 4],
                 InitialValue::UndefinedType => row.take_binary(index)?.as_slice() == [1],
                 InitialValue::ConstantRecordKey => {

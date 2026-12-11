@@ -1,6 +1,6 @@
 [package]
 name = "ibcmd-rs"
-version = "0.9.0"
+version = "0.0.2-alpha"
 edition = "2024"
 license = "MIT"
 # tests/integration.rs builds the integration suites as one binary; the
@@ -73,6 +73,7 @@ tiberius = { version = "0.13", default-features = false, features = ["tds73", "r
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "rt-multi-thread"] }
 ibcmd-sql = { path = "crates/ibcmd-sql" }
 ibcmd-core = { path = "crates/ibcmd-core" }
+ibcmd-format-schema = { path = "crates/ibcmd-format-schema" }
 ibcmd-cf = { path = "crates/ibcmd-cf" }
 ibcmd-schema = { path = "crates/ibcmd-schema" }
 ibcmd-v8 = { path = "crates/ibcmd-v8" }
@@ -116,6 +117,9 @@ serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
 rayon = "1.10"
+# System TLS roots + TLS 1.2/1.3 for opt-in diagnostic report submission (already in lockfile via ibcmd-postgres).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 # ibcmd-rs.toml, the settings files (src/settings.rs): reading only.
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 uuid = { version = "1.19", features = ["v4"] }
