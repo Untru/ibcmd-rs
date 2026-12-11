@@ -214,6 +214,7 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
         storage_format: 80501,
         configuration_id: manifest.identity().configuration_id,
         descriptor: manifest.identity().descriptor.clone(),
+        features: manifest.identity().features.clone(),
     };
     let stage = logical
         .iter()
@@ -423,6 +424,7 @@ fn property_fixture(platform: &str, format: u32) -> Scratch {
             storage_format: format,
             configuration_id: owner,
             descriptor: vec![],
+            features: Vec::new(),
         };
         let manifest = ibcmd_module_blob::deflate_raw(
             &generate_container_configinfo_manifest(

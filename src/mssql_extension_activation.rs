@@ -744,6 +744,7 @@ mod tests {
                 storage_format: 80321,
                 configuration_id: root,
                 descriptor: vec![1, 2, 3],
+                features: Vec::new(),
             },
             vec![
                 ExtensionStageRow::new(root.to_string(), vec![1, 2, 3]),

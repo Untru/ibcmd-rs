@@ -27,6 +27,7 @@ fn fixture(profile: u32, epoch: Epoch) -> (RegistryRows, BTreeMap<String, Vec<u8
             storage_format: profile,
             configuration_id: configuration,
             descriptor: b"opaque fixture descriptor".to_vec(),
+            features: Vec::new(),
         },
         &[ExtensionStageRow::new(
             configuration.to_string(),

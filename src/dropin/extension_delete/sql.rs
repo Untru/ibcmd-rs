@@ -326,6 +326,7 @@ mod tests {
                 storage_format: profile,
                 configuration_id: configuration,
                 descriptor: b"opaque fixture descriptor".to_vec(),
+                features: Vec::new(),
             },
             &[ExtensionStageRow::new(
                 configuration.to_string(),
