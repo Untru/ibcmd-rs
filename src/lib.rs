@@ -82,6 +82,7 @@ pub mod probe;
 #[cfg(feature = "platform-oracle")]
 pub mod profile;
 pub mod profile_registry;
+pub mod repro_upload;
 pub mod restructure;
 // The journal schema of the database calls, moved to `ibcmd-sql`; callers
 // keep `crate::runtime_evidence_schema::…`.

@@ -20,6 +20,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// thread with room for the deepest of them instead.
 fn main() -> Result<()> {
     const STACK_BYTES: usize = 256 * 1024 * 1024;
+    let started_at = std::time::Instant::now();
     let raw_os_args: Vec<OsString> = std::env::args_os().collect();
     let (cli_args, cli_report_flags) = error_report::strip_global_report_args(raw_os_args);
     let report_config = error_report::resolve_config(&cli_report_flags);
@@ -29,7 +30,7 @@ fn main() -> Result<()> {
         .collect();
 
     let captured_panic: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    if report_config.enabled {
+    if report_config.enabled || report_config.telemetry_enabled {
         let slot = Arc::clone(&captured_panic);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -46,12 +47,22 @@ fn main() -> Result<()> {
     let joined = std::thread::Builder::new()
         .name("ibcmd-rs".to_string())
         .stack_size(STACK_BYTES)
-        .spawn(move || run(cli_args, &thread_raw_args, &thread_report_config))
+        .spawn(move || {
+            run(
+                cli_args,
+                &thread_raw_args,
+                &thread_report_config,
+                started_at,
+            )
+        })
         .map_err(|error| anyhow::anyhow!("failed to start the command thread: {error}"))?
         .join();
 
     match joined {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {
+            error_report::handle_success(&report_config, &raw_args, None, started_at.elapsed());
+            Ok(())
+        }
         Ok(Err(error)) => {
             error_report::handle_failure(
                 &report_config,
@@ -60,11 +71,12 @@ fn main() -> Result<()> {
                 1,
                 false,
                 &format!("{error:#}"),
+                started_at.elapsed(),
             );
             Err(error)
         }
         Err(panic) => {
-            if report_config.enabled {
+            if report_config.enabled || report_config.telemetry_enabled {
                 let details = captured_panic
                     .lock()
                     .ok()
@@ -78,14 +90,27 @@ fn main() -> Result<()> {
                             "command thread panicked".to_owned()
                         }
                     });
-                error_report::handle_failure(&report_config, &raw_args, None, 101, true, &details);
+                error_report::handle_failure(
+                    &report_config,
+                    &raw_args,
+                    None,
+                    101,
+                    true,
+                    &details,
+                    started_at.elapsed(),
+                );
             }
             std::panic::resume_unwind(panic)
         }
     }
 }
 
-fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfig) -> Result<()> {
+fn run(
+    cli_args: Vec<OsString>,
+    raw_args: &[String],
+    report_config: &ReportConfig,
+    started_at: std::time::Instant,
+) -> Result<()> {
     // Parsed through the matches, which the settings of the database commands
     // read to tell a given flag from its default.
     let matches = Cli::command().get_matches_from(cli_args);
@@ -124,6 +149,7 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
                         2,
                         false,
                         &rendered,
+                        started_at.elapsed(),
                     );
                     std::process::exit(2);
                 }
@@ -135,7 +161,15 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
                 let rendered = serde_json::to_string_pretty(error.report())
                     .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
                 eprintln!("{rendered}");
-                error_report::handle_failure(report_config, raw_args, None, 2, false, &rendered);
+                error_report::handle_failure(
+                    report_config,
+                    raw_args,
+                    None,
+                    2,
+                    false,
+                    &rendered,
+                    started_at.elapsed(),
+                );
                 std::process::exit(2);
             }
         },
@@ -157,6 +191,7 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
                     2,
                     false,
                     &details,
+                    started_at.elapsed(),
                 );
                 std::process::exit(2);
             }
@@ -164,7 +199,9 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
         // The platform ibcmd's modes: its syntax, its messages, its exit codes.
         Commands::Infobase(args) => {
             let code = ibcmd_rs::dropin::run_infobase(&args.args);
-            if code != 0 {
+            if code == 0 {
+                error_report::handle_success(report_config, raw_args, None, started_at.elapsed());
+            } else {
                 let (recorded_cmd, recorded_msg) = error_report::take_recorded_error()
                     .unwrap_or_else(|| (None, format!("infobase command exited with code {code}")));
                 error_report::handle_failure(
@@ -174,6 +211,7 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
                     code,
                     false,
                     &recorded_msg,
+                    started_at.elapsed(),
                 );
             }
             std::process::exit(code);
@@ -185,6 +223,7 @@ fn run(cli_args: Vec<OsString>, raw_args: &[String], report_config: &ReportConfi
         Commands::Serve(_) => std::process::exit(ibcmd_rs::server::run_stdio()),
         Commands::Agent(args) => std::process::exit(ibcmd_rs::server::run_agent(args)?),
         Commands::Objects(args) => ibcmd_rs::commands::objects::run(args)?,
+        Commands::ReportUpload(args) => ibcmd_rs::repro_upload::run_cli_upload(&args)?,
         Commands::Eventlog(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("eventlog")),
         Commands::Config(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("config")),
         Commands::Extension(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("extension")),

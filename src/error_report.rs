@@ -27,11 +27,14 @@ pub const DEFAULT_REPORT_ENDPOINT: &str = "https://ibcmd-report.187-127-253-142.
 pub const GITHUB_NEW_ISSUE_URL: &str = "https://github.com/Untru/ibcmd-rs/issues/new";
 
 pub const ENV_REPORT_ISSUE: &str = "IBCMD_RS_REPORT_ISSUE";
+pub const ENV_TELEMETRY: &str = "IBCMD_RS_TELEMETRY";
+pub const ENV_NO_PROMPT: &str = "IBCMD_RS_NO_PROMPT";
 pub const ENV_REPORT_ENDPOINT: &str = "IBCMD_RS_REPORT_ENDPOINT";
 pub const ENV_REPORT_DIR: &str = "IBCMD_RS_REPORT_DIR";
 
 const MAX_CONFIG_PROBE_BYTES: usize = 256 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const RUN_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// CLI flags stripped from global argv so they work with every subcommand,
@@ -39,14 +42,18 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliReportFlags {
     pub enabled: bool,
+    pub telemetry: bool,
+    pub no_prompt: bool,
     pub endpoint: Option<String>,
     pub report_dir: Option<PathBuf>,
 }
 
-/// Resolved runtime configuration for opt-in error reporting.
+/// Resolved runtime configuration for opt-in error reporting and run telemetry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportConfig {
     pub enabled: bool,
+    pub telemetry_enabled: bool,
+    pub no_prompt: bool,
     pub endpoint: String,
     pub report_dir: PathBuf,
 }
@@ -55,13 +62,35 @@ impl Default for ReportConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            telemetry_enabled: false,
+            no_prompt: false,
             endpoint: DEFAULT_REPORT_ENDPOINT.to_owned(),
             report_dir: std::env::temp_dir(),
         }
     }
 }
 
-/// Sanitized 1C-specific technical context attached to an error report.
+impl ReportConfig {
+    /// Returns the base intake URL (e.g. `https://host`) when network reporting is active.
+    pub fn base_endpoint_url(&self) -> Option<String> {
+        let ep = self.endpoint.trim();
+        if ep.is_empty()
+            || ep.eq_ignore_ascii_case("off")
+            || ep.eq_ignore_ascii_case("local")
+            || ep.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        let trimmed = ep.trim_end_matches('/');
+        let base = trimmed
+            .strip_suffix("/v1/report")
+            .or_else(|| trimmed.strip_suffix("/v1/run"))
+            .unwrap_or(trimmed);
+        (!base.is_empty()).then(|| base.to_owned())
+    }
+}
+
+/// Sanitized 1C-specific technical context attached to an error report (public-safe).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReportContext {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,7 +109,30 @@ pub struct ReportContext {
     pub target_kind: Option<String>,
 }
 
-/// JSON payload sent to the intake endpoint (schema v1).
+/// Private configuration metadata sent only to the maintainer's private telemetry
+/// backend and NEVER included in public GitHub Issues or local Markdown reports.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivateConfigContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_extension: Option<bool>,
+}
+
+impl PrivateConfigContext {
+    pub fn is_empty(&self) -> bool {
+        self.config_name.is_none()
+            && self.config_version.is_none()
+            && self.config_vendor.is_none()
+            && self.is_extension.is_none()
+    }
+}
+
+/// JSON payload sent to the intake endpoint (`/v1/report`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorReport {
     pub schema_version: u32,
@@ -88,17 +140,45 @@ pub struct ErrorReport {
     pub version: String,
     pub os: String,
     pub arch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
     pub command: String,
     pub argv: Vec<String>,
     pub exit_code: i32,
     pub panic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub error_summary: String,
     pub error_details: String,
     pub context: ReportContext,
+    #[serde(default, skip_serializing_if = "PrivateConfigContext::is_empty")]
+    pub private_context: PrivateConfigContext,
     pub fingerprint: String,
 }
 
-/// Response returned by the intake endpoint on HTTP 200/201.
+/// JSON payload sent to `/v1/run` for every invocation when opt-in telemetry is active.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunTelemetry {
+    pub schema_version: u32,
+    pub tool: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
+    pub command: String,
+    pub argv: Vec<String>,
+    pub status: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub context: ReportContext,
+    #[serde(default, skip_serializing_if = "PrivateConfigContext::is_empty")]
+    pub private_context: PrivateConfigContext,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+}
+
+/// Response returned by `/v1/report` on HTTP 200/201.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SubmitResponse {
     pub ok: bool,
@@ -106,6 +186,26 @@ pub struct SubmitResponse {
     pub issue_url: String,
     #[serde(default)]
     pub deduplicated: bool,
+    #[serde(default)]
+    pub report_id: Option<String>,
+    #[serde(default)]
+    pub upload_token: Option<String>,
+    #[serde(default)]
+    pub upload_url: Option<String>,
+}
+
+/// Response returned by `/v1/run` on HTTP 200/201.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RunResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub report_id: Option<String>,
+    #[serde(default)]
+    pub upload_token: Option<String>,
+    #[serde(default)]
+    pub upload_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -177,6 +277,14 @@ pub fn strip_global_report_args(raw_args: Vec<OsString>) -> (Vec<OsString>, CliR
             flags.enabled = true;
             continue;
         }
+        if text == "--telemetry" {
+            flags.telemetry = true;
+            continue;
+        }
+        if text == "--no-prompt" {
+            flags.no_prompt = true;
+            continue;
+        }
         if text == "--report-endpoint" {
             if let Some(value) = iter.next() {
                 flags.endpoint = Some(value.to_string_lossy().into_owned());
@@ -223,6 +331,20 @@ pub fn resolve_config(cli: &CliReportFlags) -> ReportConfig {
 
     let enabled = cli.enabled || env_enabled.or(file_enabled).unwrap_or(false);
 
+    let env_telemetry = std::env::var(ENV_TELEMETRY)
+        .ok()
+        .and_then(|v| parse_env_bool(&v));
+    let file_telemetry = settings
+        .as_ref()
+        .and_then(|s| s.telemetry().map(|sourced| sourced.value));
+    let telemetry_enabled =
+        enabled || cli.telemetry || env_telemetry.or(file_telemetry).unwrap_or(false);
+
+    let env_no_prompt = std::env::var(ENV_NO_PROMPT)
+        .ok()
+        .and_then(|v| parse_env_bool(&v));
+    let no_prompt = cli.no_prompt || env_no_prompt.unwrap_or(false);
+
     let endpoint = cli
         .endpoint
         .clone()
@@ -251,9 +373,37 @@ pub fn resolve_config(cli: &CliReportFlags) -> ReportConfig {
 
     ReportConfig {
         enabled,
+        telemetry_enabled,
+        no_prompt,
         endpoint,
         report_dir,
     }
+}
+
+/// Loads or generates a persistent random anonymous installation ID when opt-in
+/// telemetry is active. Returns `None` if the config directory is unavailable.
+fn load_or_create_install_id() -> Option<String> {
+    let base_dir = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    let dir = base_dir.join("ibcmd-rs");
+    let path = dir.join("install-id");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 64 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(&path, &id);
+    Some(id)
 }
 
 /// Scrubs credentials, bearer tokens, and GitHub tokens from arbitrary text.
@@ -522,16 +672,52 @@ fn find_flag_value(raw_args: &[String], names: &[&str]) -> Option<String> {
     None
 }
 
-fn extract_xml_tag_value(text: &str, tag: &str) -> Option<String> {
+fn extract_xml_tag_value_limit(text: &str, tag: &str, max_len: usize) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
     let end = text[start..].find(&close)? + start;
     let value = text[start..end].trim();
-    (!value.is_empty() && value.len() <= 64).then(|| value.to_owned())
+    (!value.is_empty() && value.len() <= max_len).then(|| value.to_owned())
 }
 
-fn probe_source_tree_metadata(raw_args: &[String]) -> (Option<String>, Option<String>) {
+fn extract_xml_tag_value(text: &str, tag: &str) -> Option<String> {
+    extract_xml_tag_value_limit(text, tag, 64)
+}
+
+fn slice_header_properties(text: &str, is_edt: bool) -> &str {
+    if is_edt {
+        let end = [
+            "<containedObjects",
+            "<languages",
+            "<subsystems",
+            "<commonModules",
+            "<catalogs",
+            "<documents",
+        ]
+        .iter()
+        .filter_map(|marker| text.find(marker))
+        .min()
+        .unwrap_or(text.len());
+        &text[..end]
+    } else if let Some(start) = text.find("<Properties>")
+        && let Some(rel_end) = text[start..].find("</Properties>")
+    {
+        &text[start..start + rel_end + "</Properties>".len()]
+    } else if let Some(end) = text.find("<ChildObjects") {
+        &text[..end]
+    } else {
+        text
+    }
+}
+
+fn probe_source_tree_metadata(
+    raw_args: &[String],
+) -> (Option<String>, Option<String>, PrivateConfigContext) {
+    let mut compat: Option<String> = None;
+    let mut purpose: Option<String> = None;
+    let mut priv_ctx = PrivateConfigContext::default();
+
     for arg in raw_args.iter().skip(1) {
         let candidate = arg
             .split_once('=')
@@ -545,24 +731,28 @@ fn probe_source_tree_metadata(raw_args: &[String]) -> (Option<String>, Option<St
         let cfg_xml = if path.is_dir() {
             let designer = path.join("Configuration.xml");
             if designer.is_file() {
-                Some(designer)
+                Some((designer, false))
             } else {
                 let edt = path
                     .join("src")
                     .join("Configuration")
                     .join("Configuration.mdo");
-                edt.is_file().then_some(edt)
+                edt.is_file().then_some((edt, true))
             }
         } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             n.eq_ignore_ascii_case("Configuration.xml")
                 || n.eq_ignore_ascii_case("Configuration.mdo")
         }) && path.is_file()
         {
-            Some(path.to_path_buf())
+            let is_edt = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mdo"));
+            Some((path.to_path_buf(), is_edt))
         } else {
             None
         };
-        let Some(cfg_path) = cfg_xml else {
+        let Some((cfg_path, is_edt)) = cfg_xml else {
             continue;
         };
         let Ok(mut file) = fs::File::open(&cfg_path) else {
@@ -573,17 +763,57 @@ fn probe_source_tree_metadata(raw_args: &[String]) -> (Option<String>, Option<St
             continue;
         };
         let text = String::from_utf8_lossy(&buf[..read]);
-        let compat = extract_xml_tag_value(&text, "CompatibilityMode")
-            .or_else(|| extract_xml_tag_value(&text, "ConfigurationExtensionCompatibilityMode"))
-            .or_else(|| extract_xml_tag_value(&text, "compatibilityMode"))
-            .or_else(|| extract_xml_tag_value(&text, "configurationExtensionCompatibilityMode"));
-        let purpose = extract_xml_tag_value(&text, "ConfigurationExtensionPurpose")
-            .or_else(|| extract_xml_tag_value(&text, "configurationExtensionPurpose"));
-        if compat.is_some() || purpose.is_some() {
-            return (compat, purpose);
+        let header = slice_header_properties(&text, is_edt);
+
+        compat = extract_xml_tag_value(header, "CompatibilityMode")
+            .or_else(|| extract_xml_tag_value(header, "ConfigurationExtensionCompatibilityMode"))
+            .or_else(|| extract_xml_tag_value(header, "compatibilityMode"))
+            .or_else(|| extract_xml_tag_value(header, "configurationExtensionCompatibilityMode"));
+        purpose = extract_xml_tag_value(header, "ConfigurationExtensionPurpose")
+            .or_else(|| extract_xml_tag_value(header, "configurationExtensionPurpose"));
+
+        priv_ctx.config_name = extract_xml_tag_value_limit(header, "Name", 160)
+            .or_else(|| extract_xml_tag_value_limit(header, "name", 160));
+        priv_ctx.config_version = extract_xml_tag_value(header, "Version")
+            .or_else(|| extract_xml_tag_value(header, "version"));
+        priv_ctx.config_vendor = extract_xml_tag_value_limit(header, "Vendor", 160)
+            .or_else(|| extract_xml_tag_value_limit(header, "vendor", 160));
+        priv_ctx.is_extension = Some(
+            purpose.is_some()
+                || header.contains("<ObjectBelonging>")
+                || header.contains("<objectBelonging>")
+                || header.contains("<ConfigurationExtensionCompatibilityMode>")
+                || header.contains("<configurationExtensionCompatibilityMode>"),
+        );
+
+        if compat.is_some() || purpose.is_some() || priv_ctx.config_name.is_some() {
+            break;
         }
     }
-    (None, None)
+
+    if let Some(ext_name) = find_flag_value(raw_args, &["--extension"])
+        && !ext_name.trim().is_empty()
+    {
+        priv_ctx.is_extension = Some(true);
+        if priv_ctx.config_name.is_none() {
+            priv_ctx.config_name = Some(ext_name.trim().to_owned());
+        }
+    }
+    if priv_ctx.is_extension.is_none() {
+        for arg in raw_args.iter().skip(1) {
+            let lower = arg.to_ascii_lowercase();
+            if lower.ends_with(".cfe") {
+                priv_ctx.is_extension = Some(true);
+                break;
+            }
+            if lower.ends_with(".cf") {
+                priv_ctx.is_extension = Some(false);
+                break;
+            }
+        }
+    }
+
+    (compat, purpose, priv_ctx)
 }
 
 fn infer_target_kind(error_text: &str) -> Option<String> {
@@ -640,6 +870,14 @@ fn infer_target_kind(error_text: &str) -> Option<String> {
 
 /// Extracts non-sensitive 1C technical context from raw argv, env, and source tree.
 pub fn extract_context(raw_args: &[String], error_text: &str) -> ReportContext {
+    extract_contexts(raw_args, error_text).0
+}
+
+/// Extracts both public technical context and private configuration metadata.
+pub fn extract_contexts(
+    raw_args: &[String],
+    error_text: &str,
+) -> (ReportContext, PrivateConfigContext) {
     let dbms = find_flag_value(raw_args, &["--dbms"])
         .or_else(|| find_flag_value(raw_args, &["--db-path"]).map(|_| "File".to_owned()));
     let platform = find_flag_value(raw_args, &["--platform"]).or_else(|| {
@@ -649,18 +887,22 @@ pub fn extract_context(raw_args: &[String], error_text: &str) -> ReportContext {
     });
     let source_format = find_flag_value(raw_args, &["--source-format"]);
     let source_profile = find_flag_value(raw_args, &["--source-profile", "--source-version"]);
-    let (compatibility_mode, extension_purpose) = probe_source_tree_metadata(raw_args);
+    let (compatibility_mode, extension_purpose, private_context) =
+        probe_source_tree_metadata(raw_args);
     let target_kind = infer_target_kind(error_text);
 
-    ReportContext {
-        dbms,
-        platform,
-        source_format,
-        source_profile,
-        compatibility_mode,
-        extension_purpose,
-        target_kind,
-    }
+    (
+        ReportContext {
+            dbms,
+            platform,
+            source_format,
+            source_profile,
+            compatibility_mode,
+            extension_purpose,
+            target_kind,
+        },
+        private_context,
+    )
 }
 
 /// Computes a stable 16-hex fingerprint for client/server deduplication.
@@ -746,12 +988,32 @@ pub fn build_report(
     panic: bool,
     error_details: &str,
 ) -> ErrorReport {
+    build_report_with_meta(
+        raw_args,
+        command_override,
+        exit_code,
+        panic,
+        error_details,
+        None,
+        None,
+    )
+}
+
+fn build_report_with_meta(
+    raw_args: &[String],
+    command_override: Option<&str>,
+    exit_code: i32,
+    panic: bool,
+    error_details: &str,
+    install_id: Option<String>,
+    duration_ms: Option<u64>,
+) -> ErrorReport {
     let command = command_override
         .map(str::to_owned)
         .unwrap_or_else(|| infer_command_label(raw_args));
     let sanitized_details = scrub_secrets(error_details);
     let error_summary = summarize_error(&sanitized_details);
-    let context = extract_context(raw_args, &sanitized_details);
+    let (context, private_context) = extract_contexts(raw_args, &sanitized_details);
     let argv = sanitize_argv(raw_args);
     let fingerprint = compute_fingerprint(&command, &error_summary);
 
@@ -761,14 +1023,54 @@ pub fn build_report(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
+        install_id,
         command,
         argv,
         exit_code,
         panic,
+        duration_ms,
         error_summary,
         error_details: sanitized_details,
         context,
+        private_context,
         fingerprint,
+    }
+}
+
+/// Builds a [`RunTelemetry`] record for any completed invocation.
+pub fn build_run_telemetry(
+    raw_args: &[String],
+    command_override: Option<&str>,
+    status: &str,
+    exit_code: i32,
+    duration_ms: u64,
+    error_details: Option<&str>,
+    install_id: Option<String>,
+) -> RunTelemetry {
+    let command = command_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| infer_command_label(raw_args));
+    let sanitized_err = error_details.map(scrub_secrets);
+    let error_summary = sanitized_err.as_deref().map(summarize_error);
+    let (context, private_context) =
+        extract_contexts(raw_args, sanitized_err.as_deref().unwrap_or(""));
+    let argv = sanitize_argv(raw_args);
+
+    RunTelemetry {
+        schema_version: 1,
+        tool: "ibcmd-rs".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        install_id,
+        command,
+        argv,
+        status: status.to_owned(),
+        exit_code,
+        duration_ms,
+        context,
+        private_context,
+        error_summary,
     }
 }
 
@@ -832,7 +1134,7 @@ pub fn render_markdown(report: &ErrorReport) -> String {
     out
 }
 
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1036,8 +1338,11 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Submits a sanitized [`ErrorReport`] via HTTP/HTTPS POST to `endpoint`.
-pub fn post_report(endpoint: &str, report: &ErrorReport) -> Result<SubmitResponse> {
+fn post_json<T: Serialize, R: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    body: &T,
+    timeout: Duration,
+) -> Result<R> {
     let parsed = parse_http_url(endpoint)?;
     let addr = (parsed.host, parsed.port)
         .to_socket_addrs()
@@ -1045,12 +1350,12 @@ pub fn post_report(endpoint: &str, report: &ErrorReport) -> Result<SubmitRespons
         .next()
         .ok_or_else(|| anyhow!("no addresses resolved for `{}`", parsed.host))?;
 
-    let tcp = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
+    let tcp = TcpStream::connect_timeout(&addr, timeout)
         .with_context(|| format!("connect to report endpoint `{endpoint}`"))?;
-    tcp.set_read_timeout(Some(HTTP_TIMEOUT))?;
-    tcp.set_write_timeout(Some(HTTP_TIMEOUT))?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
 
-    let payload = serde_json::to_vec(report)?;
+    let payload = serde_json::to_vec(body)?;
     let host_header =
         if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
             parsed.host.to_owned()
@@ -1084,16 +1389,70 @@ pub fn post_report(endpoint: &str, report: &ErrorReport) -> Result<SubmitRespons
         let snippet = String::from_utf8_lossy(&resp_body);
         bail!("report endpoint returned HTTP {status}: {snippet}");
     }
-    let response: SubmitResponse =
-        serde_json::from_slice(&resp_body).context("decode report endpoint JSON response")?;
+    serde_json::from_slice(&resp_body).context("decode report endpoint JSON response")
+}
+
+/// Submits a sanitized [`ErrorReport`] via HTTP/HTTPS POST to `endpoint`.
+pub fn post_report(endpoint: &str, report: &ErrorReport) -> Result<SubmitResponse> {
+    let response: SubmitResponse = post_json(endpoint, report, HTTP_TIMEOUT)?;
     if !response.ok {
         bail!("report endpoint rejected submission");
     }
     Ok(response)
 }
 
-/// Handles a command failure when opt-in reporting is enabled: writes the local
-/// Markdown report and submits it to the intake endpoint (or prints a fallback URL).
+/// Submits a [`RunTelemetry`] record via HTTP/HTTPS POST to `/v1/run`.
+pub fn post_run(endpoint: &str, run: &RunTelemetry) -> Result<RunResponse> {
+    let response: RunResponse = post_json(endpoint, run, RUN_HTTP_TIMEOUT)?;
+    if !response.ok {
+        bail!("telemetry endpoint rejected run record");
+    }
+    Ok(response)
+}
+
+fn should_skip_run_telemetry(command: &str) -> bool {
+    matches!(
+        command,
+        "help" | "report-upload" | "editor-sql-stage-worker"
+    )
+}
+
+/// Records a successful command run when opt-in telemetry (`--report-issue` or `--telemetry`) is enabled.
+/// Silently ignores any network error so successful commands never fail or stall.
+pub fn handle_success(
+    config: &ReportConfig,
+    raw_args: &[String],
+    command_override: Option<&str>,
+    duration: Duration,
+) {
+    if !config.telemetry_enabled {
+        return;
+    }
+    let Some(base_url) = config.base_endpoint_url() else {
+        return;
+    };
+    let command = command_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| infer_command_label(raw_args));
+    if should_skip_run_telemetry(&command) {
+        return;
+    }
+    let install_id = load_or_create_install_id();
+    let payload = build_run_telemetry(
+        raw_args,
+        Some(&command),
+        "ok",
+        0,
+        duration.as_millis() as u64,
+        None,
+        install_id,
+    );
+    let _ = post_run(&format!("{base_url}/v1/run"), &payload);
+}
+
+/// Handles a command failure when opt-in reporting or telemetry is enabled:
+/// writes the local Markdown report, submits to `/v1/report` (or `/v1/run` if
+/// telemetry-only), and offers private repro-bundle upload.
 pub fn handle_failure(
     config: &ReportConfig,
     raw_args: &[String],
@@ -1101,23 +1460,61 @@ pub fn handle_failure(
     exit_code: i32,
     panic: bool,
     error_details: &str,
+    duration: Duration,
 ) {
-    if !config.enabled {
+    if !config.enabled && !config.telemetry_enabled {
         return;
     }
 
-    let report = build_report(raw_args, command_override, exit_code, panic, error_details);
+    let install_id = load_or_create_install_id();
+    let duration_ms = duration.as_millis() as u64;
+
+    if !config.enabled {
+        // Telemetry-only mode (`--telemetry` / `telemetry = true` without `--report-issue`):
+        // record failure privately in admin dashboard and offer private repro upload.
+        let Some(base_url) = config.base_endpoint_url() else {
+            return;
+        };
+        let status = if panic { "panic" } else { "error" };
+        let payload = build_run_telemetry(
+            raw_args,
+            command_override,
+            status,
+            exit_code,
+            duration_ms,
+            Some(error_details),
+            install_id,
+        );
+        if let Ok(resp) = post_run(&format!("{base_url}/v1/run"), &payload)
+            && let Some(token) = resp.upload_token.as_deref()
+        {
+            crate::repro_upload::offer_repro_upload(
+                config,
+                raw_args,
+                error_details,
+                token,
+                resp.upload_url.as_deref(),
+            );
+        }
+        return;
+    }
+
+    let report = build_report_with_meta(
+        raw_args,
+        command_override,
+        exit_code,
+        panic,
+        error_details,
+        install_id,
+        Some(duration_ms),
+    );
     match write_local_report(&report, &config.report_dir) {
         Ok(path) => eprintln!("[REPORT] Saved diagnostic report: {}", path.display()),
         Err(err) => eprintln!("[REPORT] Could not write local report: {err:#}"),
     }
 
     let endpoint = config.endpoint.trim();
-    if endpoint.is_empty()
-        || endpoint.eq_ignore_ascii_case("off")
-        || endpoint.eq_ignore_ascii_case("local")
-        || endpoint.eq_ignore_ascii_case("none")
-    {
+    if config.base_endpoint_url().is_none() {
         eprintln!(
             "[REPORT] Open pre-filled GitHub issue: {}",
             build_prefilled_issue_url(&report)
@@ -1136,6 +1533,15 @@ pub fn handle_failure(
                 eprintln!(
                     "[REPORT] Created GitHub issue #{}: {}",
                     resp.issue_number, resp.issue_url
+                );
+            }
+            if let Some(token) = resp.upload_token.as_deref() {
+                crate::repro_upload::offer_repro_upload(
+                    config,
+                    raw_args,
+                    error_details,
+                    token,
+                    resp.upload_url.as_deref(),
                 );
             }
         }
@@ -1399,5 +1805,146 @@ mod tests {
         assert!(scrubbed.contains(r#"<USER_HOME>\proj"#), "{scrubbed}");
         assert!(scrubbed.contains("<USER_HOME>/repo"), "{scrubbed}");
         assert!(scrubbed.contains("<USER_HOME>/src"), "{scrubbed}");
+    }
+
+    #[test]
+    fn private_context_captures_name_version_vendor_without_leaking_to_public_markdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "ibcmd-report-priv-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Configuration.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject version="2.20">
+  <Configuration uuid="11111111-1111-4111-8111-111111111111">
+    <Properties>
+      <Name>MyPrivateConfig</Name>
+      <Version>2.5.17.80</Version>
+      <Vendor>AcmeCorp</Vendor>
+      <CompatibilityMode>Version8_3_27</CompatibilityMode>
+    </Properties>
+    <ChildObjects>
+      <Catalog>ShouldNotOverrideName</Catalog>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+        )
+        .unwrap();
+
+        let args = vec![
+            "ibcmd-rs".to_owned(),
+            "convert".to_owned(),
+            dir.display().to_string(),
+        ];
+        let (ctx, priv_ctx) = extract_contexts(&args, "");
+        assert_eq!(ctx.compatibility_mode.as_deref(), Some("Version8_3_27"));
+        assert_eq!(priv_ctx.config_name.as_deref(), Some("MyPrivateConfig"));
+        assert_eq!(priv_ctx.config_version.as_deref(), Some("2.5.17.80"));
+        assert_eq!(priv_ctx.config_vendor.as_deref(), Some("AcmeCorp"));
+        assert_eq!(priv_ctx.is_extension, Some(false));
+
+        let report = build_report(&args, Some("convert"), 2, false, "simulated error");
+        let md = render_markdown(&report);
+        assert!(!md.contains("MyPrivateConfig"));
+        assert!(!md.contains("AcmeCorp"));
+        assert_eq!(
+            report.private_context.config_name.as_deref(),
+            Some("MyPrivateConfig")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_global_report_args_handles_telemetry_and_no_prompt_and_posts_run() {
+        let raw = vec![
+            OsString::from("ibcmd-rs"),
+            OsString::from("--telemetry"),
+            OsString::from("--no-prompt"),
+            OsString::from("cf"),
+            OsString::from("export"),
+        ];
+        let (remaining, flags) = strip_global_report_args(raw);
+        assert!(!flags.enabled);
+        assert!(flags.telemetry);
+        assert!(flags.no_prompt);
+        assert_eq!(
+            remaining,
+            vec![
+                OsString::from("ibcmd-rs"),
+                OsString::from("cf"),
+                OsString::from("export"),
+            ]
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&buf[..n]);
+                if let Some(split) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&req_bytes[..split]).unwrap();
+                    let cl: usize = hdr
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if req_bytes.len() >= split + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let body_json = r#"{"ok":true,"run_id":7,"upload_token":"0123456789abcdef0123456789abcdef","upload_url":"https://example.invalid/upload/0123456789abcdef0123456789abcdef"}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_json.len(),
+                body_json
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = stream.flush();
+            String::from_utf8_lossy(&req_bytes).into_owned()
+        });
+
+        let run = build_run_telemetry(
+            &[
+                "ibcmd-rs".to_owned(),
+                "cf".to_owned(),
+                "export".to_owned(),
+                "--extension=MyExt".to_owned(),
+            ],
+            None,
+            "ok",
+            0,
+            125,
+            None,
+            Some("test-install-id".to_owned()),
+        );
+        let resp = post_run(&format!("http://{addr}/v1/run"), &run).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.run_id, Some(7));
+        assert_eq!(
+            resp.upload_token.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let received = server.join().unwrap();
+        assert!(received.starts_with("POST /v1/run HTTP/1.1\r\n"));
+        assert!(received.contains("\"config_name\":\"MyExt\""));
+        assert!(received.contains("\"duration_ms\":125"));
     }
 }

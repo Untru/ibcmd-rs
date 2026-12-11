@@ -331,6 +331,7 @@ pub struct SettingsFile {
     db_user: Option<Located<String>>,
     trust_server_certificate: Option<Located<bool>>,
     report_issue: Option<Located<bool>>,
+    telemetry: Option<Located<bool>>,
     report_endpoint: Option<Located<String>>,
     restructure_limit_rows: Option<Located<u64>>,
     restructure_limit_bytes: Option<Located<u64>>,
@@ -640,6 +641,21 @@ impl Settings {
     pub fn report_issue(&self) -> Option<Sourced<bool>> {
         self.files.iter().rev().find_map(|file| {
             file.report_issue.as_ref().map(|located| {
+                Sourced::new(
+                    located.value,
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        })
+    }
+
+    /// Optional opt-in run telemetry (`telemetry = true`) from `ibcmd-rs.toml`.
+    pub fn telemetry(&self) -> Option<Sourced<bool>> {
+        self.files.iter().rev().find_map(|file| {
+            file.telemetry.as_ref().map(|located| {
                 Sourced::new(
                     located.value,
                     SettingSource::File {

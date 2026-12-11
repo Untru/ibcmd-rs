@@ -26,6 +26,7 @@ struct FileDocument {
     #[serde(default, alias = "trust-cert")]
     trust_server_certificate: Option<Spanned<bool>>,
     report_issue: Option<Spanned<bool>>,
+    telemetry: Option<Spanned<bool>>,
     report_endpoint: Option<Spanned<String>>,
     /// A whole number of rows, or a string of digits (S1-J).
     restructure_limit_rows: Option<Spanned<toml::Value>>,
@@ -105,6 +106,10 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         line: line_of(&text, value.span()),
     });
     let report_issue = document.report_issue.map(|value| Located {
+        value: *value.get_ref(),
+        line: line_of(&text, value.span()),
+    });
+    let telemetry = document.telemetry.map(|value| Located {
         value: *value.get_ref(),
         line: line_of(&text, value.span()),
     });
@@ -225,6 +230,7 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         db_user,
         trust_server_certificate,
         report_issue,
+        telemetry,
         report_endpoint,
         restructure_limit_rows,
         restructure_limit_bytes,
