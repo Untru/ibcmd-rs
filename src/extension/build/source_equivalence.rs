@@ -226,7 +226,7 @@ impl<'a> Document<'a> {
                 return false;
             };
             self.parent(properties).is_some_and(|p| {
-                p.parent == Some(0)
+                (p.parent == Some(0)
                     && ((p.is(MD, b"Enum")
                         && matches!(node.attrs[0].1.as_slice(), b"Ref" | b"Order"))
                         || (p.is(MD, b"Catalog")
@@ -241,7 +241,8 @@ impl<'a> Document<'a> {
                                     | b"Parent"
                                     | b"Description"
                                     | b"Code"
-                            )))
+                            ))))
+                    || (p.is(MD, b"TabularSection") && node.attrs[0].1.as_slice() == b"LineNumber")
             })
         })
     }
@@ -578,6 +579,99 @@ fn compare(
             }
         }
     }
+    // Native 1C omits uncontrolled `Catalog.FoldersOnTop` and
+    // `CommonModule.Privileged` on adopted-object re-export even when source
+    // XML declared them.
+    for node in &input.nodes {
+        let Some(properties) = input.parent(node).filter(|p| p.is(MD, b"Properties")) else {
+            continue;
+        };
+        let Some(owner) = input.parent(properties).filter(|p| p.parent == Some(0)) else {
+            continue;
+        };
+        let is_uncontrolled_adopted_prop = (owner.is(MD, b"Catalog")
+            && node.is(MD, b"FoldersOnTop"))
+            || (owner.is(MD, b"CommonModule") && node.is(MD, b"Privileged"));
+        if !is_uncontrolled_adopted_prop || !node.children.is_empty() {
+            continue;
+        }
+        let is_adopted = properties.children.iter().any(|id| {
+            let child = &input.nodes[*id];
+            child.is(MD, b"ObjectBelonging")
+                && &source[child.open_end..child.close_start] == b"Adopted"
+        });
+        let value = &source[node.open_end..node.close_start];
+        if !is_adopted || !matches!(value, b"true" | b"false") {
+            continue;
+        }
+        let output_has_prop = output.nodes.iter().any(|out_node| {
+            out_node.name == node.name
+                && out_node.namespace == node.namespace
+                && output.parent(out_node).is_some_and(|p| {
+                    p.is(MD, b"Properties") && output.parent(p).is_some_and(|o| o.parent == Some(0))
+                })
+        });
+        if output_has_prop {
+            continue;
+        }
+        let mut start = node.start;
+        while start > 0 && source[start - 1] == b'\t' {
+            start -= 1;
+        }
+        if start > 0 && source[start - 1] == b'\n' {
+            start -= 1;
+            if start > 0 && source[start - 1] == b'\r' {
+                start -= 1;
+            }
+        } else {
+            continue;
+        }
+        source_edits.push((start..node.end, &b""[..]));
+    }
+    // Native 8.3.27/8.5.1 materializes `<LineNumberLength>9</LineNumberLength>`
+    // when an older tabular-section source omits `<LineNumberLength>`.
+    fn ts_props<'d>(doc: &'d Document<'_>) -> Vec<&'d Node> {
+        doc.nodes
+            .iter()
+            .filter(|n| {
+                n.is(MD, b"Properties")
+                    && doc.parent(n).is_some_and(|p| p.is(MD, b"TabularSection"))
+            })
+            .collect()
+    }
+    let source_ts_props = ts_props(&input);
+    let output_ts_props = ts_props(&output);
+    if source_ts_props.len() == output_ts_props.len() {
+        for (left, right) in source_ts_props.into_iter().zip(output_ts_props) {
+            let has_len = |doc: &Document<'_>, props: &Node| {
+                props
+                    .children
+                    .iter()
+                    .find(|id| doc.nodes[**id].is(MD, b"LineNumberLength"))
+                    .copied()
+            };
+            if has_len(&input, left).is_some() {
+                continue;
+            }
+            let Some(added_id) = has_len(&output, right) else {
+                continue;
+            };
+            let added = &output.nodes[added_id];
+            if &exported[added.span()] == b"<LineNumberLength>9</LineNumberLength>" {
+                let mut start = added.start;
+                while start > 0 && exported[start - 1] == b'\t' {
+                    start -= 1;
+                }
+                if start > 0 && exported[start - 1] == b'\n' {
+                    start -= 1;
+                    if start > 0 && exported[start - 1] == b'\r' {
+                        start -= 1;
+                    }
+                    output_edits.push((start..added.end, &b""[..]));
+                }
+            }
+        }
+    }
     if source_edits.is_empty() && output_edits.is_empty() {
         return Some(false);
     }
@@ -854,5 +948,76 @@ mod tests {
                 "{build}: no reference context"
             );
         }
+    }
+
+    #[test]
+    fn accepts_omitted_tabular_section_line_number_reduction_mode_and_uncontrolled_adopted_flags() {
+        let source_ts = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" version=\"2.21\">\r\n",
+            "\t<Catalog uuid=\"11111111-1111-4111-8111-111111111111\">\r\n",
+            "\t\t<Properties><Name>Probe</Name></Properties>\r\n",
+            "\t\t<ChildObjects>\r\n",
+            "\t\t\t<TabularSection uuid=\"22222222-2222-4222-8222-222222222222\">\r\n",
+            "\t\t\t\t<Properties>\r\n",
+            "\t\t\t\t\t<Name>Rows</Name>\r\n",
+            "\t\t\t\t\t<StandardAttributes>\r\n",
+            "\t\t\t\t\t\t<xr:StandardAttribute name=\"LineNumber\">\r\n",
+            "\t\t\t\t\t\t\t<xr:LinkByType/>\r\n",
+            "\t\t\t\t\t\t</xr:StandardAttribute>\r\n",
+            "\t\t\t\t\t</StandardAttributes>\r\n",
+            "\t\t\t\t</Properties>\r\n",
+            "\t\t\t</TabularSection>\r\n",
+            "\t\t</ChildObjects>\r\n",
+            "\t</Catalog>\r\n",
+            "</MetaDataObject>",
+        );
+        let exported_ts = source_ts.replace(
+            "\t\t\t\t\t\t\t<xr:LinkByType/>\r\n",
+            "\t\t\t\t\t\t\t<xr:LinkByType/>\r\n\t\t\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>\r\n",
+        );
+        assert!(native_normalization(
+            source_ts.as_bytes(),
+            exported_ts.as_bytes(),
+            None
+        ));
+
+        let source_cat = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.21\">\r\n",
+            "\t<Catalog uuid=\"11111111-1111-4111-8111-111111111111\">\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n",
+            "\t\t\t<Name>Probe</Name>\r\n",
+            "\t\t\t<FoldersOnTop>false</FoldersOnTop>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t</Catalog>\r\n",
+            "</MetaDataObject>",
+        );
+        let exported_cat = source_cat.replace("\t\t\t<FoldersOnTop>false</FoldersOnTop>\r\n", "");
+        assert!(native_normalization(
+            source_cat.as_bytes(),
+            exported_cat.as_bytes(),
+            None
+        ));
+
+        let source_mod = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.21\">\r\n",
+            "\t<CommonModule uuid=\"11111111-1111-4111-8111-111111111111\">\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n",
+            "\t\t\t<Name>Probe</Name>\r\n",
+            "\t\t\t<Privileged>true</Privileged>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t</CommonModule>\r\n",
+            "</MetaDataObject>",
+        );
+        let exported_mod = source_mod.replace("\t\t\t<Privileged>true</Privileged>\r\n", "");
+        assert!(native_normalization(
+            source_mod.as_bytes(),
+            exported_mod.as_bytes(),
+            None
+        ));
     }
 }

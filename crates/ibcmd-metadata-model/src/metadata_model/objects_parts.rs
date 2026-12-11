@@ -969,16 +969,11 @@ fn number_of(properties: &Element, name: &str) -> Result<Brace> {
 }
 
 fn tabular_section_line_number_length(properties: &Element) -> Result<Brace> {
-    if crate::metadata_model::absent_on_adopted(properties, "LineNumberLength") {
-        // The native CFE still has a precision slot for an unchecked property.
-        // Adopted Catalog, Document and ExchangePlan sections store 9 there.
-        // The adoption header determines whether the property is published.
+    let Some(text) = properties.child_text("LineNumberLength").map(str::trim) else {
+        // Native 8.3.27/8.5.1 stores 9 when `<LineNumberLength>` is omitted on
+        // either an adopted or an own tabular section (measured on native 8.5.1.1529).
         return Ok(num(9));
-    }
-    let text = properties
-        .child_text("LineNumberLength")
-        .context("Tabular section line number length is missing")?
-        .trim();
+    };
     let digits = text
         .parse()
         .with_context(|| format!("Line number length {text:?} must be an integer"))?;
@@ -1422,6 +1417,7 @@ mod tests {
                 (adopted, "", 9),
                 (adopted, "<LineNumberLength>5</LineNumberLength>", 5),
                 (adopted, "<LineNumberLength>9</LineNumberLength>", 9),
+                ("<Use>ForItem</Use>", "", 9),
                 (
                     "<Use>ForItem</Use>",
                     "<LineNumberLength>7</LineNumberLength>",
@@ -1437,7 +1433,18 @@ mod tests {
                     "{kind}: {controls}{precision}"
                 );
             }
-            assert!(compile(kind, wrapper, fixture(kind, "<Use>ForItem</Use>", "")).is_err());
+            assert!(
+                compile(
+                    kind,
+                    wrapper,
+                    fixture(
+                        kind,
+                        "<Use>ForItem</Use>",
+                        "<LineNumberLength>0</LineNumberLength>"
+                    )
+                )
+                .is_err()
+            );
             assert!(
                 compile(
                     kind,

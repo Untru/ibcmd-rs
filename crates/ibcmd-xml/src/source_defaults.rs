@@ -316,15 +316,9 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     ) -> Option<Vec<XmlNode>> {
         use ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS;
         if node.name().raw() != "Table"
-            || !scalar(node, "DataPath").is_some_and(|path| dynamic_lists.contains(path))
             || !elements(node).any(|child| child.name().raw() == "ContextMenu")
             || !elements(node).any(|child| child.name().raw() == "AutoCommandBar")
-            || elements(node).any(|child| {
-                child.name().raw() == "ExtendedTooltip"
-                    || IMPLICIT_TABLE_ADDITIONS
-                        .iter()
-                        .any(|(tag, _, _)| child.name().raw() == *tag)
-            })
+            || elements(node).any(|child| child.name().raw() == "ExtendedTooltip")
         {
             return Some(Vec::new());
         }
@@ -338,35 +332,44 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
             next_id,
             Vec::new(),
         )?];
-        for (tag, suffix, source_type) in IMPLICIT_TABLE_ADDITIONS {
-            let name = format!("{table}{suffix}");
-            *next_id = next_id.checked_add(1)?;
-            let addition_id = *next_id;
-            let source = plain_element(
-                "AdditionSource",
-                vec![
-                    plain_element("Item", vec![XmlNode::text(table)])?,
-                    plain_element("Type", vec![XmlNode::text(source_type)])?,
-                ],
-            )?;
-            let menu = service(
-                "ContextMenu",
-                &format!("{name}ContextMenu"),
-                next_id,
-                Vec::new(),
-            )?;
-            let tip = service(
-                "ExtendedTooltip",
-                &format!("{name}ExtendedTooltip"),
-                next_id,
-                Vec::new(),
-            )?;
-            services.push(identified_service(
-                tag,
-                &name,
-                addition_id,
-                vec![source, menu, tip],
-            )?);
+        let wants_additions = scalar(node, "DataPath")
+            .is_some_and(|path| dynamic_lists.contains(path))
+            && !elements(node).any(|child| {
+                IMPLICIT_TABLE_ADDITIONS
+                    .iter()
+                    .any(|(tag, _, _)| child.name().raw() == *tag)
+            });
+        if wants_additions {
+            for (tag, suffix, source_type) in IMPLICIT_TABLE_ADDITIONS {
+                let name = format!("{table}{suffix}");
+                *next_id = next_id.checked_add(1)?;
+                let addition_id = *next_id;
+                let source = plain_element(
+                    "AdditionSource",
+                    vec![
+                        plain_element("Item", vec![XmlNode::text(table)])?,
+                        plain_element("Type", vec![XmlNode::text(source_type)])?,
+                    ],
+                )?;
+                let menu = service(
+                    "ContextMenu",
+                    &format!("{name}ContextMenu"),
+                    next_id,
+                    Vec::new(),
+                )?;
+                let tip = service(
+                    "ExtendedTooltip",
+                    &format!("{name}ExtendedTooltip"),
+                    next_id,
+                    Vec::new(),
+                )?;
+                services.push(identified_service(
+                    tag,
+                    &name,
+                    addition_id,
+                    vec![source, menu, tip],
+                )?);
+            }
         }
         Some(services)
     }
@@ -374,6 +377,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     fn complete_services(
         node: &XmlElement,
         parent: &str,
+        parent_name: Option<&str>,
         grandparent: &str,
         dynamic_lists: &std::collections::BTreeSet<&str>,
         next_id: &mut u64,
@@ -387,21 +391,83 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         // Table services are numbered before its own column services, even
         // though the table's packed column slots precede some service slots.
         let table_services = implicit_table_services(node, dynamic_lists, next_id)?;
+        let own_name = attr(node, "name");
         let mut children = node
             .children()
             .iter()
             .map(|child| {
                 if let XmlNode::Element(element) = child {
-                    complete_services(element, node.name().raw(), parent, dynamic_lists, next_id)
-                        .map(XmlNode::Element)
+                    complete_services(
+                        element,
+                        node.name().raw(),
+                        own_name,
+                        parent,
+                        dynamic_lists,
+                        next_id,
+                    )
+                    .map(XmlNode::Element)
                 } else {
                     Some(child.clone())
                 }
             })
             .collect::<Option<Vec<_>>>()?;
-        let service_position = children.iter().position(|child| {
-            matches!(child, XmlNode::Element(element) if element.name().raw() == "ChildItems")
-        }).unwrap_or(children.len());
+        if parent == "Table"
+            && let Some((_, _, source_type)) =
+                ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS
+                    .iter()
+                    .find(|(tag, _, _)| *tag == node.name().raw())
+        {
+            let name = attr(node, "name").filter(|name| !name.is_empty())?;
+            attr(node, "id")?;
+            if !elements(node).any(|child| child.name().raw() == "AdditionSource")
+                && let Some(table) = parent_name.filter(|table| !table.is_empty())
+            {
+                let source = plain_element(
+                    "AdditionSource",
+                    vec![
+                        plain_element("Item", vec![XmlNode::text(table)])?,
+                        plain_element("Type", vec![XmlNode::text(*source_type)])?,
+                    ],
+                )?;
+                let pos = children
+                    .iter()
+                    .position(|child| {
+                        matches!(
+                            child,
+                            XmlNode::Element(element)
+                                if matches!(element.name().raw(), "ContextMenu" | "ExtendedTooltip")
+                        )
+                    })
+                    .unwrap_or(children.len());
+                children.insert(pos, source);
+            }
+            for kind in ["ContextMenu", "ExtendedTooltip"] {
+                if !elements(node).any(|child| child.name().raw() == kind) {
+                    children.push(service(
+                        kind,
+                        &format!("{name}{kind}"),
+                        next_id,
+                        Vec::new(),
+                    )?);
+                }
+            }
+        }
+        let service_position = children
+            .iter()
+            .position(|child| {
+                matches!(
+                    child,
+                    XmlNode::Element(element)
+                        if matches!(
+                            element.name().raw(),
+                            "SearchStringAddition"
+                                | "ViewStatusAddition"
+                                | "SearchControlAddition"
+                                | "ChildItems"
+                        )
+                )
+            })
+            .unwrap_or(children.len());
         children.splice(service_position..service_position, table_services);
         if parent == "ChildItems"
             && ibcmd_schema::form_source_defaults::is_implicit_label_column(
@@ -429,7 +495,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     let root = expected.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
-        || attr(root, "version") != Some("2.20")
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
     {
         return None;
     }
@@ -447,7 +513,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         .filter_map(|attribute| attr(attribute, "name"))
         .collect();
     let mut next_id = initial_id;
-    let completed = complete_services(root, "", "", &dynamic_lists, &mut next_id)?;
+    let completed = complete_services(root, "", None, "", &dynamic_lists, &mut next_id)?;
     if next_id == initial_id {
         return None;
     }
@@ -849,6 +915,40 @@ mod tests {
         assert!(!metadata_source_input_equal(
             source.as_bytes(),
             rendered.replace(">Any<", ">Other<").as_bytes()
+        ));
+    }
+
+    #[test]
+    fn table_omitted_extended_tooltip_matches_synthesized_service_in_v2_21() {
+        let source = concat!(
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.21'>",
+            "<ChildItems><Table name='Items' id='1'>",
+            "<ContextMenu name='ItemsCM' id='2'/>",
+            "<AutoCommandBar name='ItemsCB' id='3'/>",
+            "<SearchStringAddition name='ItemsSS' id='4'/>",
+            "<ChildItems/>",
+            "</Table></ChildItems><Attributes/></Form>"
+        );
+        let rendered = source.replace(
+            "<SearchStringAddition name='ItemsSS' id='4'/>",
+            concat!(
+                "<ExtendedTooltip name='ItemsExtendedTooltip' id='5'/>",
+                "<SearchStringAddition name='ItemsSS' id='4'>",
+                "<AdditionSource><Item>Items</Item><Type>SearchStringRepresentation</Type></AdditionSource>",
+                "<ContextMenu name='ItemsSSContextMenu' id='6'/>",
+                "<ExtendedTooltip name='ItemsSSExtendedTooltip' id='7'/>",
+                "</SearchStringAddition>",
+            ),
+        );
+        assert!(implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            rendered.as_bytes()
+        ));
+        assert!(!implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            rendered
+                .replace("ItemsExtendedTooltip", "OtherTooltip")
+                .as_bytes()
         ));
     }
 }
