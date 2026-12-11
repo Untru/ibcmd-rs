@@ -6,8 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::roles::{RowName, parse_row_name};
 use ibcmd_metadata_model::metadata_model::{
     external_data_source_children::{
-        RetainedTableFieldChange, is_retained_table_descriptor, retained_table_field_change,
-        root_children,
+        is_retained_table_descriptor, retained_table_field_change, root_children,
     },
     root::export::configuration_service_facts,
 };
@@ -64,7 +63,7 @@ impl EdsPublication {
         Self::plan_field(source, profile, build, false)
     }
 
-    pub(crate) fn plan_postgres_append(
+    pub(crate) fn plan_postgres(
         source: &ConfigurationSnapshot,
         profile: BootstrapProfile,
         build: Option<ExistingStructuralBuild>,
@@ -76,7 +75,7 @@ impl EdsPublication {
         source: &ConfigurationSnapshot,
         profile: BootstrapProfile,
         build: Option<ExistingStructuralBuild>,
-        postgres_append: bool,
+        postgres: bool,
     ) -> Result<Option<Self>> {
         let active = Rows::new(&source.active)?;
         let staged = Rows::new(&source.staged)?;
@@ -84,7 +83,7 @@ impl EdsPublication {
             .names()
             .filter(|name| {
                 !is_service(name)
-                    && (!postgres_append
+                    && (!postgres
                         || name.as_str() != service::DELETED && !active.same_bytes(&staged, name))
             })
             .collect::<Vec<_>>();
@@ -108,18 +107,16 @@ impl EdsPublication {
         if old_plain == new_plain {
             return Ok(None);
         }
-        if postgres_append {
-            let change =
-                retained_table_field_change(&old_tree, &parse_row_strict(&new_plain)?, table)?;
-            let appended = matches!(change, Some(RetainedTableFieldChange::Append(_)));
+        if postgres {
             ensure!(
-                appended,
-                "PostgreSQL EDS publication requires one appended Field"
+                retained_table_field_change(&old_tree, &parse_row_strict(&new_plain)?, table)?
+                    .is_some(),
+                "PostgreSQL EDS publication requires one measured retained Field change"
             );
             if let Some(marker) = staged.plain(service::DELETED)? {
                 ensure!(
                     parse_deleted_plain(&marker)?.is_empty(),
-                    "PostgreSQL EDS Field append has a nonempty deletion marker"
+                    "PostgreSQL EDS Field change has a nonempty deletion marker"
                 );
             }
             for name in staged.names().filter(|name| {
@@ -129,7 +126,7 @@ impl EdsPublication {
             }) {
                 ensure!(
                     active.same_row_parts(&staged, name),
-                    "PostgreSQL EDS Field append changes unrelated row {name}"
+                    "PostgreSQL EDS Field change alters unrelated row {name}"
                 );
             }
         }
@@ -180,7 +177,7 @@ impl EdsPublication {
         ensure!(
             active.same_attributes(&staged, table)
                 && [service::ROOT, service::VERSION].iter().all(|name| {
-                    if postgres_append {
+                    if postgres {
                         active.same_row_parts(&staged, name)
                     } else {
                         active.same_bytes(&staged, name) && active.same_attributes(&staged, name)
@@ -191,7 +188,7 @@ impl EdsPublication {
         );
         let prior = active.versions()?;
         let next = staged.versions()?;
-        if postgres_append {
+        if postgres {
             inventory(&active, None, &prior, Some(profile))?;
             inventory(&active, Some(&staged), &next, Some(profile))?;
         }
@@ -217,7 +214,7 @@ impl EdsPublication {
             .filter(|name| *name == table.as_str() || is_service(name))
             .collect::<BTreeSet<_>>();
         ensure!(
-            (if postgres_append {
+            (if postgres {
                 changed.is_subset(&expected)
             } else {
                 changed == expected
