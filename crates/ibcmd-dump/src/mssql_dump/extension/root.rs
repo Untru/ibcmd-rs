@@ -323,13 +323,14 @@ pub(crate) fn extension_root_xml(
 
 /// The order the platform writes the states of the root's blocks in, whatever
 /// the order of the header list (fixtures `external/extension_roots/modules`).
-const ROOT_STATE_ORDER: [&str; 6] = [
+const ROOT_STATE_ORDER: [&str; 7] = [
     "ManagedApplicationModule",
     "SessionModule",
     "ExternalConnectionModule",
     "OrdinaryApplicationModule",
     "CommandInterface",
     "MainSectionCommandInterface",
+    "ClientApplicationInterface",
 ];
 
 fn sort_root_states(states: &mut [(&'static str, &'static str)]) {
@@ -416,6 +417,7 @@ mod tests {
     #[test]
     fn the_states_of_the_root_blocks_come_out_in_the_platforms_order() {
         let mut states = vec![
+            ("ClientApplicationInterface", "Extended"),
             ("CommandInterface", "Extended"),
             ("ExternalConnectionModule", "Extended"),
             ("MainSectionCommandInterface", "Extended"),
@@ -433,6 +435,7 @@ mod tests {
                 "OrdinaryApplicationModule",
                 "CommandInterface",
                 "MainSectionCommandInterface",
+                "ClientApplicationInterface",
             ]
         );
     }

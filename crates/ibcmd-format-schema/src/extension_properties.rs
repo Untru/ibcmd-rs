@@ -89,7 +89,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("DescriptionLength"),
         ),
         rule(
-            &["Catalog"],
+            &["Catalog", "ExchangePlan"],
             "bf9cc511-eb2a-48b6-a666-7afb78b83f36",
             Property("CodeAllowedLength"),
         ),
@@ -150,6 +150,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
                 "InformationRegister",
                 "AccumulationRegister",
                 "ExchangePlan",
+                "ChartOfCharacteristicTypes",
             ],
             "d1b64a2c-8078-4982-8190-8f81aefda192",
             Block("ManagerModule"),
@@ -165,7 +166,13 @@ const ELEMENT_RULES: &[PropertyRule] = {
             PropertyWithState("DefaultObjectForm"),
         ),
         rule(
-            &["Catalog", "Document", "InformationRegister", "ExchangePlan"],
+            &[
+                "Catalog",
+                "Document",
+                "InformationRegister",
+                "AccumulationRegister",
+                "ExchangePlan",
+            ],
             INFORMATION_REGISTER_DEFAULT_LIST_FORM_PROPERTY,
             PropertyWithState("DefaultListForm"),
         ),
@@ -265,9 +272,69 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Property("ExtendedPresentation"),
         ),
         rule(
-            &["CommonForm"],
+            &["CommonForm", "Catalog"],
             "719346a1-02d5-4311-a141-4d22470a7ac3",
             Property("Explanation"),
+        ),
+        rule(
+            &["Catalog"],
+            "d79e10d1-ebb6-46c3-a053-55c3b7248b7e",
+            Property("ObjectPresentation"),
+        ),
+        rule(
+            &["Catalog"],
+            "b894dce6-9f10-45d6-958f-45993525a044",
+            Property("ListPresentation"),
+        ),
+        rule(
+            &["Attribute"],
+            "580c29e2-8af4-4258-882a-7cf8073e61c8",
+            Property("Format"),
+        ),
+        rule(
+            &["Attribute"],
+            "88149a78-9448-4767-867b-0e650d165d2e",
+            Property("EditFormat"),
+        ),
+        rule(
+            &["Attribute"],
+            "4690ff70-e3fa-4914-9127-6a9acc5fc949",
+            Property("ToolTip"),
+        ),
+        rule(
+            &["Attribute"],
+            "6c4f7074-e7d4-48eb-b31b-132873666262",
+            Property("ChoiceForm"),
+        ),
+        rule(
+            &["Command", "CommonCommand", "CommandGroup"],
+            "58e51e5d-aee0-41ea-89c0-b0962a74d237",
+            Property("Picture"),
+        ),
+        rule(
+            &["CommonPicture"],
+            "02f3f4dd-36ab-4fd0-a714-1f48d478e678",
+            Block("Picture"),
+        ),
+        rule(
+            &["Template", "CommonTemplate"],
+            "8eb4fad1-1fa6-403e-970f-2c12dbb43e23",
+            Block("Template"),
+        ),
+        rule(
+            &["XDTOPackage"],
+            "c8a6c337-57d5-479f-84c5-76c73e6761ee",
+            Property("Namespace"),
+        ),
+        rule(
+            &["XDTOPackage"],
+            "2153da00-9515-40fd-b57e-39adf28c839f",
+            Block("Package"),
+        ),
+        rule(
+            &["Report"],
+            "43678597-7217-4072-81e0-568f44ff6f3d",
+            Property("MainDataCompositionSchema"),
         ),
         rule(
             &["CommonModule"],
@@ -348,6 +415,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
             &["Configuration"],
             "9dfcabbf-6a7a-48aa-8721-df5e78b367c6",
             Block("MainSectionCommandInterface"),
+        ),
+        rule(
+            &["Configuration"],
+            "e90d4b34-b805-46bb-8468-3e247df53c38",
+            Block("ClientApplicationInterface"),
         ),
         rule(
             &["Configuration"],
@@ -451,6 +523,18 @@ pub fn tabular_section_inherits_line_number_length<'a>(
         .all(|guid| Some(guid) != length && meaning(element, guid).is_some())
 }
 
+/// Properties the platform prints for every adopted object of a kind beside
+/// the ones listed in its adoption header (without adding a property GUID to
+/// the header).
+pub fn always_printed_properties(element: &str) -> &'static [&'static str] {
+    match element {
+        "Document" => &["RegisterRecords"],
+        "Subsystem" => &["Content"],
+        "Template" | "CommonTemplate" => &["TemplateType"],
+        _ => &[],
+    }
+}
+
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     if name == "ExtendedConfigurationObject" {
@@ -521,5 +605,12 @@ mod tests {
             guid_for("Catalog", "ExtendedConfigurationObject"),
             Some(EXTENDED_OBJECT_PROPERTY)
         );
+        assert_eq!(always_printed_properties("Template"), &["TemplateType"]);
+        assert_eq!(
+            always_printed_properties("CommonTemplate"),
+            &["TemplateType"]
+        );
+        assert_eq!(always_printed_properties("Document"), &["RegisterRecords"]);
+        assert_eq!(always_printed_properties("Subsystem"), &["Content"]);
     }
 }
