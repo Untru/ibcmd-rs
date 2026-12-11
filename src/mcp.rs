@@ -69,13 +69,137 @@ pub struct McpArgs {
 struct Policy {
     database: String,
     source_root: PathBuf,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     translation_profile: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     mcp: Policy,
+}
+
+struct PinnedDir {
+    #[cfg(unix)]
+    handle: fs::File,
+    #[cfg(windows)]
+    path: PathBuf,
+    #[cfg(windows)]
+    id: (u32, u64),
+    #[cfg(not(any(unix, windows)))]
+    _handle: fs::File,
+}
+
+impl PinnedDir {
+    fn open(path: &Path) -> Result<Self> {
+        let canonical = fs::canonicalize(path)?;
+        let handle = open_dir_nofollow(&canonical)?;
+        #[cfg(unix)]
+        {
+            Ok(Self { handle })
+        }
+        #[cfg(windows)]
+        {
+            let id = win_file_id(&handle)?;
+            Ok(Self {
+                path: canonical,
+                id,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self { _handle: handle })
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn stamp(&self) -> Result<FileStamp> {
+        #[cfg(unix)]
+        {
+            FileStamp::of_file(&self.handle)
+        }
+        #[cfg(windows)]
+        {
+            let handle = open_dir_nofollow(&self.path)?;
+            ensure!(
+                win_file_id(&handle)? == self.id,
+                "pinned directory identity changed; restart required"
+            );
+            FileStamp::of_file(&handle)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_path(&self, path: &Path) -> Result<()> {
+        ensure!(
+            fs::canonicalize(path)? == path,
+            "directory pathname alias changed"
+        );
+        let live = open_dir_nofollow(path)?;
+        #[cfg(unix)]
+        ensure!(
+            same_file_identity(&self.handle, &live)?,
+            "pinned directory identity changed; restart required"
+        );
+        #[cfg(windows)]
+        ensure!(
+            win_file_id(&live)? == self.id,
+            "pinned directory identity changed; restart required"
+        );
+        Ok(())
+    }
+}
+
+struct PinnedFile {
+    #[cfg(unix)]
+    handle: fs::File,
+    #[cfg(windows)]
+    id: (u32, u64),
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(not(any(unix, windows)))]
+    _handle: fs::File,
+}
+
+impl PinnedFile {
+    fn open(path: &Path) -> Result<Self> {
+        let handle = open_regular(path)?;
+        #[cfg(unix)]
+        {
+            Ok(Self { handle })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let id = win_file_id(&handle)?;
+            let meta = handle.metadata()?;
+            Ok(Self {
+                id,
+                creation_time: meta.creation_time(),
+                last_write_time: meta.last_write_time(),
+                file_size: meta.file_size(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self { _handle: handle })
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn matches_handle(&self, live: &fs::File) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            same_file_identity(&self.handle, live)
+        }
+        #[cfg(windows)]
+        {
+            Ok(win_file_id(live)? == self.id)
+        }
+    }
 }
 
 struct Bound {
@@ -85,60 +209,59 @@ struct Bound {
     settings_bytes: Vec<u8>,
     policy_path: PathBuf,
     policy_bytes: Vec<u8>,
-    rows_handle: Option<fs::File>,
-    file_handle: Option<fs::File>,
+    rows_handle: Option<PinnedDir>,
+    file_handle: Option<PinnedFile>,
     file_path: Option<PathBuf>,
     entry: Entry,
     root: PathBuf,
-    root_handle: fs::File,
-    #[cfg(unix)]
+    root_handle: PinnedDir,
+    #[cfg(any(unix, windows))]
     translation: Option<BoundTranslation>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct BoundTranslation {
     profile: crate::translation_preview::Profile,
     base: Option<PinnedTranslationInput>,
     dictionaries: Vec<PinnedTranslationInput>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PinnedTranslationInput {
     path: PathBuf,
-    handle: fs::File,
+    handle: PinnedDir,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct TranslationSnapshot<'a> {
     input: &'a PinnedTranslationInput,
     stamp: FileStamp,
     snapshot: SourceSnapshot,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl PinnedTranslationInput {
     fn open(path: &Path) -> Result<Self> {
-        use rustix::fs::{Mode, OFlags, open};
         let path = fs::canonicalize(path)?;
-        let handle = fs::File::from(open(
-            &path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let handle = PinnedDir::open(&path)?;
         Ok(Self { path, handle })
     }
 
     fn check_identity(&self, stamp: &FileStamp) -> Result<()> {
         ensure!(
-            fs::canonicalize(&self.path)? == self.path
-                && FileStamp::of(&fs::symlink_metadata(&self.path)?) == *stamp,
+            fs::canonicalize(&self.path)? == self.path,
+            "MCP translation input changed, restart or retry"
+        );
+        let live = open_dir_nofollow(&self.path)?;
+        ensure!(
+            FileStamp::of_file(&live)? == *stamp,
             "MCP translation input changed, restart or retry"
         );
         Ok(())
     }
 
     fn capture(&self, scope: SnapshotScope) -> Result<TranslationSnapshot<'_>> {
-        let stamp = FileStamp::of(&self.handle.metadata()?);
+        let stamp = self.handle.stamp()?;
         self.check_identity(&stamp)?;
         Ok(TranslationSnapshot {
             input: self,
@@ -148,7 +271,7 @@ impl PinnedTranslationInput {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl TranslationSnapshot<'_> {
     fn validate(&self) -> Result<()> {
         self.snapshot.validate(&self.input.handle)?;
@@ -156,7 +279,7 @@ impl TranslationSnapshot<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl BoundTranslation {
     fn open(id: &str, raw: &str, settings_path: &Path, source_root: &Path) -> Result<Self> {
         let mut profiles = crate::translation_preview::profiles(raw, settings_path)?;
@@ -184,7 +307,7 @@ impl BoundTranslation {
         })
     }
 
-    fn preview(&self, source: &fs::File, language: &str) -> Result<Value> {
+    fn preview(&self, source: &PinnedDir, language: &str) -> Result<Value> {
         use ibcmd_translation::{DictionaryProject, StoragePreferences};
 
         self.profile.target(language)?;
@@ -341,8 +464,8 @@ impl Bound {
         };
         let root = fs::canonicalize(requested).context("MCP source root unavailable")?;
         ensure!(root.is_dir(), "MCP source root must be a directory");
-        let root_handle = fs::File::open(&root)?;
-        #[cfg(unix)]
+        let root_handle = PinnedDir::open(&root)?;
+        #[cfg(any(unix, windows))]
         let translation = document
             .mcp
             .translation_profile
@@ -356,13 +479,13 @@ impl Bound {
                 )
             })
             .transpose()?;
-        let rows_handle = entry.rows_dir.as_ref().map(fs::File::open).transpose()?;
+        let rows_handle = entry.rows_dir.as_deref().map(PinnedDir::open).transpose()?;
         let file_path = entry
             .db_path
             .as_ref()
             .map(|path| fs::canonicalize(ibcmd_filedb::data_file(path)))
             .transpose()?;
-        let file_handle = file_path.as_deref().map(open_regular).transpose()?;
+        let file_handle = file_path.as_deref().map(PinnedFile::open).transpose()?;
         let agent_write = original.get("agent-write").and_then(toml::Value::as_bool) == Some(true);
         Ok(Self {
             agent_write,
@@ -377,7 +500,7 @@ impl Bound {
             entry,
             root,
             root_handle,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             translation,
         })
     }
@@ -396,41 +519,26 @@ impl Bound {
             "MCP policy changed; restart required"
         );
         // Pin root identity for this process. A rename/replacement requires a new session.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::fs::MetadataExt;
             if let (Some(handle), Some(path)) = (&self.rows_handle, &self.entry.rows_dir) {
-                let pinned = handle.metadata()?;
-                let current = fs::symlink_metadata(path)?;
-                ensure!(
-                    current.is_dir()
-                        && (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()),
-                    "MCP target identity changed; restart required"
-                );
+                handle.verify_path(path)?;
             }
             if let (Some(handle), Some(path)) = (&self.file_handle, &self.file_path) {
-                let pinned = handle.metadata()?;
-                let current = fs::symlink_metadata(path)?;
                 ensure!(
                     fs::canonicalize(path)? == *path,
                     "file database pathname alias changed"
                 );
+                #[cfg(unix)]
+                let live = open_regular(path)?;
+                #[cfg(windows)]
+                let live = open_metadata_nofollow(path)?;
                 ensure!(
-                    current.is_file()
-                        && (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()),
+                    handle.matches_handle(&live)?,
                     "MCP file database identity changed; restart required"
                 );
             }
-            let pinned = self.root_handle.metadata()?;
-            let current = fs::symlink_metadata(&self.root)?;
-            ensure!(
-                fs::canonicalize(&self.root)? == self.root,
-                "source root pathname alias changed"
-            );
-            ensure!(
-                current.is_dir() && (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()),
-                "MCP source root changed; restart required"
-            );
+            self.root_handle.verify_path(&self.root)?;
         }
         ensure!(!self.entry.mask, "fixed database required");
         Ok(())
@@ -517,18 +625,18 @@ impl Bound {
     }
 
     fn translation_enabled(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.translation.is_some()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
     }
 
     fn translation_preview(&self, language: &str) -> Result<Value> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let translation = self
                 .translation
@@ -542,10 +650,10 @@ impl Bound {
             );
             Ok(result)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = language;
-            bail!("secure source snapshots require Unix")
+            bail!("secure source snapshots require Unix or Windows")
         }
     }
 
@@ -555,22 +663,35 @@ impl Bound {
             self.agent_write,
             "write_denied: explicit fixed database agent-write required"
         );
-        let pinned = self
+        let pinned_file = self
             .file_handle
             .as_ref()
-            .context("write_denied: file database required")?
-            .metadata()?;
+            .context("write_denied: file database required")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let pinned = pinned_file.handle.metadata()?;
             ensure!(
                 consumed.is_file()
                     && (consumed.dev(), consumed.ino()) == (pinned.dev(), pinned.ino()),
                 "consumed write target identity mismatch"
             );
         }
-        #[cfg(not(unix))]
-        bail!("secure file writes require Unix");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                consumed.is_file()
+                    && consumed.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && consumed.creation_time() == pinned_file.creation_time
+                    && consumed.last_write_time() == pinned_file.last_write_time
+                    && consumed.file_size() == pinned_file.file_size,
+                "consumed write target identity mismatch"
+            );
+        }
+        #[cfg(not(any(unix, windows)))]
+        bail!("secure file writes require Unix or Windows");
         ensure!(consumed.len() <= 128 * 1024 * 1024, "file input limit");
         crate::cancel::check()?;
         Ok(())
@@ -658,19 +779,20 @@ impl Bound {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn snapshot_file_db(&self) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
-        use std::os::unix::fs::MetadataExt;
         let path = self.file_path.as_ref().context("file target required")?;
+        #[cfg(unix)]
         let file = open_regular(path)?;
+        #[cfg(windows)]
+        let file = open_regular_read_locked(path)?;
         let current = file.metadata()?;
-        let pinned = self
+        let pinned_file = self
             .file_handle
             .as_ref()
-            .context("file identity required")?
-            .metadata()?;
+            .context("file identity required")?;
         ensure!(
-            (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
+            pinned_file.matches_handle(&file)?,
             "file target identity mismatch"
         );
         ensure!(current.len() <= 128 * 1024 * 1024, "file input limit");
@@ -678,10 +800,25 @@ impl Bound {
             crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
         })
         .map_err(|_| anyhow::anyhow!("file database unavailable"))?;
-        ensure!(
-            (db.metadata().dev(), db.metadata().ino()) == (pinned.dev(), pinned.ino()),
-            "consumed target identity mismatch"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let pinned = pinned_file.handle.metadata()?;
+            ensure!(
+                (db.metadata().dev(), db.metadata().ino()) == (pinned.dev(), pinned.ino()),
+                "consumed target identity mismatch"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                db.metadata().creation_time() == pinned_file.creation_time
+                    && db.metadata().last_write_time() == pinned_file.last_write_time
+                    && db.metadata().file_size() == pinned_file.file_size,
+                "consumed target identity mismatch"
+            );
+        }
         crate::cancel::check()?;
         let rows = crate::mssql_dump::file_db_rows_from_reader(&mut db)?;
         ensure!(
@@ -695,12 +832,12 @@ impl Bound {
         crate::cancel::check()?;
         Ok(rows)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn snapshot_file_db(&self) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
-        bail!("secure file snapshots require Unix")
+        bail!("secure file snapshots require Unix or Windows")
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn snapshot_rows(&self) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
         let handle = self.rows_handle.as_ref().context("offline rows required")?;
         let root = self
@@ -754,9 +891,9 @@ impl Bound {
             })
             .collect()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn snapshot_rows(&self) -> Result<BTreeMap<String, Arc<Vec<u8>>>> {
-        bail!("secure snapshot reads currently require Unix")
+        bail!("secure snapshot reads currently require Unix or Windows")
     }
 
     fn rows_fingerprint(&self) -> Result<Option<Vec<u8>>> {
@@ -791,17 +928,30 @@ impl Bound {
                 use std::os::unix::fs::MetadataExt;
                 digest.update(metadata.ino().to_le_bytes());
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                ensure!(
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "rows must contain ordinary files only"
+                );
+                let opened = open_regular(&entry.path())?;
+                let (vol, idx) = win_file_id(&opened)?;
+                digest.update(vol.to_le_bytes());
+                digest.update(idx.to_le_bytes());
+            }
         }
         Ok(Some(digest.finalize().to_vec()))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn snapshot_source(&self) -> Result<SourceSnapshot> {
         SourceSnapshot::capture(&self.root_handle)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn snapshot_source(&self) -> Result<SourceSnapshot> {
-        bail!("secure source snapshots require Unix")
+        bail!("secure source snapshots require Unix or Windows")
     }
 }
 
@@ -812,15 +962,15 @@ struct PreparedImport {
 
 struct SourceSnapshot {
     files: BTreeMap<String, Vec<u8>>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     stamps: BTreeMap<String, SourceWitness>,
     /// The entry names of every directory: a file added or renamed within one
     /// tick of the file system's coarse timestamp clock leaves the
     /// directory's stamp unchanged.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     listings: BTreeMap<String, Vec<String>>,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(PartialEq, Eq)]
 struct FileStamp {
     dev: u64,
@@ -830,7 +980,7 @@ struct FileStamp {
     changed: (i64, i64),
     directory: bool,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SourceWitness {
     stamp: FileStamp,
     // Prepared imports release snapshot payloads before the final census.
@@ -839,6 +989,9 @@ struct SourceWitness {
 }
 #[cfg(unix)]
 impl FileStamp {
+    fn of_file(file: &fs::File) -> Result<Self> {
+        Ok(Self::of(&file.metadata()?))
+    }
     fn of(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -851,7 +1004,36 @@ impl FileStamp {
         }
     }
 }
-#[cfg(unix)]
+#[cfg(windows)]
+impl FileStamp {
+    fn of_file(file: &fs::File) -> Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let info = win_file_info(file)?;
+        ensure!(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "reparse point is not allowed"
+        );
+        let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok(Self {
+            dev: u64::from(info.dwVolumeSerialNumber),
+            ino,
+            len,
+            modified: (
+                i64::from(info.ftLastWriteTime.dwHighDateTime),
+                i64::from(info.ftLastWriteTime.dwLowDateTime),
+            ),
+            changed: (
+                i64::from(info.ftCreationTime.dwHighDateTime),
+                i64::from(info.ftCreationTime.dwLowDateTime),
+            ),
+            directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        })
+    }
+}
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy)]
 enum SnapshotScope {
     Designer,
@@ -859,7 +1041,7 @@ enum SnapshotScope {
     Dictionary,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SnapshotScope {
     fn includes(self, prefix: &str, path: &str, name: &str) -> Result<bool> {
         match self {
@@ -886,7 +1068,7 @@ impl SnapshotScope {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SourceSnapshot {
     fn take_tree(&mut self) -> Result<ibcmd_xml::source_tree::SourceTree> {
         use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
@@ -901,10 +1083,10 @@ impl SourceSnapshot {
         Ok(tree)
     }
 
-    fn capture(root: &fs::File) -> Result<Self> {
+    fn capture(root: &PinnedDir) -> Result<Self> {
         Self::capture_scoped(root, SnapshotScope::Designer)
     }
-    fn capture_scoped(root: &fs::File, scope: SnapshotScope) -> Result<Self> {
+    fn capture_scoped(root: &PinnedDir, scope: SnapshotScope) -> Result<Self> {
         let mut snapshot = Self {
             files: BTreeMap::new(),
             stamps: BTreeMap::new(),
@@ -914,22 +1096,30 @@ impl SourceSnapshot {
         snapshot.validate(root)?;
         Ok(snapshot)
     }
-    fn validate(&self, root: &fs::File) -> Result<()> {
+    fn validate(&self, root: &PinnedDir) -> Result<()> {
         for (path, witness) in &self.stamps {
             crate::cancel::check()?;
             let stamp = &witness.stamp;
             let file = if path.is_empty() {
-                root.try_clone()?
+                #[cfg(unix)]
+                {
+                    root.handle.try_clone()?
+                }
+                #[cfg(windows)]
+                {
+                    root.verify_path(&root.path)?;
+                    open_dir_nofollow(&root.path)?
+                }
             } else {
                 open_confined(root, path)?.context("source entry disappeared")?
             };
             ensure!(
-                FileStamp::of(&file.metadata()?) == *stamp,
+                FileStamp::of_file(&file)? == *stamp,
                 "source census changed; retry required"
             );
             if let Some(names) = self.listings.get(path) {
                 ensure!(
-                    directory_names(&file)? == *names,
+                    directory_names(root, path, &file)? == *names,
                     "source census changed; retry required"
                 );
             }
@@ -949,14 +1139,14 @@ impl SourceSnapshot {
         Ok(())
     }
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl SourceSnapshot {
-    fn validate(&self, _: &fs::File) -> Result<()> {
-        bail!("secure source snapshots require Unix")
+    fn validate(&self, _: &PinnedDir) -> Result<()> {
+        bail!("secure source snapshots require Unix or Windows")
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_content_digest(bytes: &[u8]) -> Result<sha2::digest::Output<Sha256>> {
     let mut digest = Sha256::new();
     for chunk in bytes.chunks(64 * 1024) {
@@ -968,6 +1158,27 @@ fn source_content_digest(bytes: &[u8]) -> Result<sha2::digest::Output<Sha256>> {
 
 #[cfg(unix)]
 fn walk_source(
+    directory: &PinnedDir,
+    prefix: &str,
+    depth: usize,
+    snapshot: &mut SourceSnapshot,
+    entries: &mut usize,
+    used: &mut usize,
+    scope: SnapshotScope,
+) -> Result<()> {
+    walk_source_fd(
+        &directory.handle,
+        prefix,
+        depth,
+        snapshot,
+        entries,
+        used,
+        scope,
+    )
+}
+
+#[cfg(unix)]
+fn walk_source_fd(
     directory: &fs::File,
     prefix: &str,
     depth: usize,
@@ -978,7 +1189,7 @@ fn walk_source(
 ) -> Result<()> {
     use rustix::fs::{Dir, Mode, OFlags, openat};
     ensure!(depth <= 64, "source directory depth limit");
-    let before = FileStamp::of(&directory.metadata()?);
+    let before = FileStamp::of_file(directory)?;
     // Compare all names for race detection, including entries outside the read scope.
     let mut names = Vec::new();
     for entry in Dir::read_from(directory)? {
@@ -1011,7 +1222,7 @@ fn walk_source(
         let file = fs::File::from(fd);
         let metadata = file.metadata()?;
         if metadata.is_dir() {
-            walk_source(&file, &path, depth + 1, snapshot, entries, used, scope)?;
+            walk_source_fd(&file, &path, depth + 1, snapshot, entries, used, scope)?;
         } else {
             ensure!(
                 metadata.is_file(),
@@ -1035,7 +1246,97 @@ fn walk_source(
         }
     }
     ensure!(
-        FileStamp::of(&directory.metadata()?) == before,
+        FileStamp::of_file(directory)? == before,
+        "source directory changed during enumeration"
+    );
+    snapshot.stamps.insert(
+        prefix.to_string(),
+        SourceWitness {
+            stamp: before,
+            content_digest: None,
+        },
+    );
+    names.sort();
+    snapshot.listings.insert(prefix.to_string(), names);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn walk_source(
+    root: &PinnedDir,
+    prefix: &str,
+    depth: usize,
+    snapshot: &mut SourceSnapshot,
+    entries: &mut usize,
+    used: &mut usize,
+    scope: SnapshotScope,
+) -> Result<()> {
+    ensure!(depth <= 64, "source directory depth limit");
+    let dir_path = if prefix.is_empty() {
+        root.path.clone()
+    } else {
+        root.path.join(prefix)
+    };
+    let dir_handle = if prefix.is_empty() {
+        root.verify_path(&root.path)?;
+        open_dir_nofollow(&root.path)?
+    } else {
+        open_dir_nofollow(&dir_path)?
+    };
+    let before = FileStamp::of_file(&dir_handle)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir_path)? {
+        crate::cancel::check()?;
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 source entry name"))?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.clone());
+        *entries += 1;
+        ensure!(*entries <= 100_000, "source entry count limit");
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if !scope.includes(prefix, &path, &name)? {
+            continue;
+        }
+        validate_relative(&path)?;
+        let child_path = dir_path.join(&name);
+        let file = open_entry_nofollow(&child_path)?;
+        let stamp = FileStamp::of_file(&file)?;
+        if stamp.directory {
+            walk_source(root, &path, depth + 1, snapshot, entries, used, scope)?;
+        } else {
+            ensure!(
+                file.metadata()?.is_file(),
+                "source must contain ordinary files/directories only"
+            );
+            let remaining = (128usize * 1024 * 1024)
+                .checked_sub(*used)
+                .context("source input limit")?;
+            let bytes = read_bounded_data(&file, remaining)?;
+            *used = used
+                .checked_add(bytes.len())
+                .context("source input limit")?;
+            snapshot.stamps.insert(
+                path.clone(),
+                SourceWitness {
+                    stamp,
+                    content_digest: Some(source_content_digest(&bytes)?),
+                },
+            );
+            snapshot.files.insert(path, bytes);
+        }
+    }
+    let after_handle = open_dir_nofollow(&dir_path)?;
+    ensure!(
+        FileStamp::of_file(&after_handle)? == before,
         "source directory changed during enumeration"
     );
     snapshot.stamps.insert(
@@ -1053,7 +1354,7 @@ fn walk_source(
 /// The sorted entry names of `directory`, without `.` and `..`, as
 /// `walk_source` lists them.
 #[cfg(unix)]
-fn directory_names(directory: &fs::File) -> Result<Vec<String>> {
+fn directory_names(_root: &PinnedDir, _rel: &str, directory: &fs::File) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(directory)? {
         crate::cancel::check()?;
@@ -1067,12 +1368,47 @@ fn directory_names(directory: &fs::File) -> Result<Vec<String>> {
     Ok(names)
 }
 
+#[cfg(windows)]
+fn directory_names(root: &PinnedDir, rel: &str, directory: &fs::File) -> Result<Vec<String>> {
+    let dir_path = if rel.is_empty() {
+        root.path.clone()
+    } else {
+        root.path.join(rel)
+    };
+    let live_before = open_dir_nofollow(&dir_path)?;
+    ensure!(
+        same_file_identity(directory, &live_before)?,
+        "source directory identity changed during listing"
+    );
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir_path)? {
+        crate::cancel::check()?;
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 directory entry name"))?;
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+    }
+    let live_after = open_dir_nofollow(&dir_path)?;
+    ensure!(
+        same_file_identity(directory, &live_after)?,
+        "source directory identity changed during listing"
+    );
+    names.sort();
+    Ok(names)
+}
+
 fn read_bounded_data(mut file: &fs::File, limit: usize) -> Result<Vec<u8>> {
     let before = file.metadata()?;
     ensure!(
         before.is_file() && before.len() <= limit as u64,
         "input limit or special file"
     );
+    #[cfg(any(unix, windows))]
+    let stamp_before = FileStamp::of_file(file)?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -1084,32 +1420,34 @@ fn read_bounded_data(mut file: &fs::File, limit: usize) -> Result<Vec<u8>> {
         ensure!(count <= limit.saturating_sub(bytes.len()), "input limit");
         bytes.extend_from_slice(&buffer[..count]);
     }
-    let after = file.metadata()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ensure!(
-        FileStamp::of(&before) == FileStamp::of(&after),
+        FileStamp::of_file(file)? == stamp_before,
         "source changed while reading"
     );
-    #[cfg(not(unix))]
-    ensure!(
-        before.len() == after.len() && before.modified()? == after.modified()?,
-        "source changed while reading"
-    );
+    #[cfg(not(any(unix, windows)))]
+    {
+        let after = file.metadata()?;
+        ensure!(
+            before.len() == after.len() && before.modified()? == after.modified()?,
+            "source changed while reading"
+        );
+    }
     Ok(bytes)
 }
 
-#[cfg(unix)]
-fn read_confined(root: &fs::File, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+#[cfg(any(unix, windows))]
+fn read_confined(root: &PinnedDir, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     Ok(open_confined(root, path)?
         .map(|file| read_bounded_data(&file, limit))
         .transpose()?)
 }
 
 #[cfg(unix)]
-fn open_confined(root: &fs::File, path: &str) -> Result<Option<fs::File>> {
+fn open_confined(root: &PinnedDir, path: &str) -> Result<Option<fs::File>> {
     use rustix::fs::{Mode, OFlags, openat};
     validate_relative(path)?;
-    let mut directory = root.try_clone()?;
+    let mut directory = root.handle.try_clone()?;
     let components = Path::new(path).components().collect::<Vec<_>>();
     for (index, component) in components.iter().enumerate() {
         crate::cancel::check()?;
@@ -1130,6 +1468,48 @@ fn open_confined(root: &fs::File, path: &str) -> Result<Option<fs::File>> {
         directory = fs::File::from(fd);
     }
     Ok(Some(directory))
+}
+
+#[cfg(windows)]
+fn open_confined(root: &PinnedDir, path: &str) -> Result<Option<fs::File>> {
+    validate_relative(path)?;
+    root.verify_path(&root.path)?;
+    let components = Path::new(path).components().collect::<Vec<_>>();
+    let mut current = root.path.clone();
+    let mut last = None;
+    for (index, component) in components.iter().enumerate() {
+        crate::cancel::check()?;
+        current.push(component.as_os_str());
+        let is_final = index + 1 == components.len();
+        let opened = if is_final {
+            match open_entry_nofollow(&current) {
+                Ok(file) => file,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            match open_dir_nofollow(&current) {
+                Ok(dir) => dir,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        last = Some(opened);
+    }
+    root.verify_path(&root.path)?;
+    Ok(last)
 }
 
 fn validate_relative(path: &str) -> Result<()> {
@@ -1355,6 +1735,136 @@ fn file_read_limits() -> ibcmd_filedb::ReadLimits {
     }
 }
 
+#[cfg(windows)]
+fn win_file_info(
+    file: &fs::File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: file owns a live OS handle and info points to valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: GetFileInformationByHandle initialized info on non-zero return.
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(windows)]
+fn win_file_id(file: &fs::File) -> Result<(u32, u64)> {
+    let info = win_file_info(file)?;
+    let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, idx))
+}
+
+#[cfg(any(unix, windows))]
+fn same_file_identity(left: &fs::File, right: &fs::File) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = left.metadata()?;
+        let b = right.metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(win_file_id(left)? == win_file_id(right)?)
+    }
+}
+
+#[cfg(windows)]
+fn open_regular_read_locked(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win_file_info(&file)?;
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            && file.metadata()?.is_file(),
+        "input must be an ordinary file"
+    );
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_metadata_nofollow(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win_file_info(&file)?;
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
+        "input must be an ordinary file"
+    );
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_entry_nofollow(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win_file_info(&file)?;
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "reparse point is not allowed"
+    );
+    Ok(file)
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        fs::File::from(fd)
+    };
+    #[cfg(windows)]
+    let file = {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        let file = open_entry_nofollow(path)?;
+        ensure!(
+            win_file_info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            "input must be a directory"
+        );
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = fs::File::open(path)?;
+    Ok(file)
+}
+
 fn open_regular(path: &Path) -> Result<fs::File> {
     #[cfg(unix)]
     let file = {
@@ -1368,7 +1878,27 @@ fn open_regular(path: &Path) -> Result<fs::File> {
         )?;
         fs::File::from(fd)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = win_file_info(&file)?;
+        ensure!(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
+            "input must be an ordinary file"
+        );
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
     let file = fs::File::open(path)?;
     ensure!(file.metadata()?.is_file(), "input must be an ordinary file");
     Ok(file)
@@ -1395,8 +1925,8 @@ pub fn run(args: McpArgs) -> Result<()> {
             "MCP refuses research environment overrides"
         );
     }
-    #[cfg(not(unix))]
-    bail!("secure MCP input snapshots currently require Unix");
+    #[cfg(not(any(unix, windows)))]
+    bail!("secure MCP input snapshots currently require Unix or Windows");
     let adapter = Adapter(
         Arc::new(
             Bound::open(
@@ -1425,10 +1955,33 @@ pub fn run(args: McpArgs) -> Result<()> {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 use crate::test_scratch::TestScratch;
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
+fn create_dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
 mod source_snapshot_tests {
     use super::*;
     fn scratch_root() -> TestScratch {
@@ -1453,7 +2006,7 @@ mod source_snapshot_tests {
         let root = scratch_root();
         fs::create_dir(root.join("Ext")).unwrap();
         fs::write(root.join("Ext/Existing.bsl"), "same").unwrap();
-        let handle = fs::File::open(&root).unwrap();
+        let handle = PinnedDir::open(&root).unwrap();
         let snapshot = SourceSnapshot::capture(&handle).unwrap();
         fs::write(root.join("Ext/New.bsl"), "new local-only module").unwrap();
         assert!(snapshot.validate(&handle).is_err());
@@ -1468,11 +2021,11 @@ mod source_snapshot_tests {
         let root = scratch_root();
         fs::create_dir(root.join("Ext")).unwrap();
         fs::write(root.join("Ext/Existing.bsl"), "same").unwrap();
-        let handle = fs::File::open(&root).unwrap();
+        let handle = PinnedDir::open(&root).unwrap();
         let mut snapshot = SourceSnapshot::capture(&handle).unwrap();
         fs::write(root.join("Ext/New.bsl"), "new local-only module").unwrap();
         for (path, directory) in [("", root.to_path_buf()), ("Ext", root.join("Ext"))] {
-            let stamp = FileStamp::of(&fs::metadata(directory).unwrap());
+            let stamp = PinnedDir::open(&directory).unwrap().stamp().unwrap();
             snapshot.stamps.get_mut(path).unwrap().stamp = stamp;
         }
         assert!(snapshot.validate(&handle).is_err());
@@ -1482,12 +2035,12 @@ mod source_snapshot_tests {
     fn same_stamp_rewrite(
         release_payloads: bool,
         final_bytes: &[u8],
-    ) -> (TestScratch, fs::File, SourceSnapshot) {
+    ) -> (TestScratch, PinnedDir, SourceSnapshot) {
         let root = scratch_root();
         fs::create_dir(root.join("Ext")).unwrap();
         let path = root.join("Ext/Existing.bsl");
         fs::write(&path, b"AAAA").unwrap();
-        let handle = fs::File::open(&root).unwrap();
+        let handle = PinnedDir::open(&root).unwrap();
         let mut snapshot = SourceSnapshot::capture(&handle).unwrap();
         assert_eq!(snapshot.files["Ext/Existing.bsl"], b"AAAA");
         if release_payloads {
@@ -1502,7 +2055,19 @@ mod source_snapshot_tests {
         // Model aliased coarse-clock metadata without timing assumptions or
         // attempting to restore ctime. Keep the original content expectation.
         for (relative, witness) in &mut snapshot.stamps {
-            witness.stamp = FileStamp::of(&fs::metadata(root.join(relative)).unwrap());
+            let file = if relative.is_empty() {
+                #[cfg(unix)]
+                {
+                    handle.handle.try_clone().unwrap()
+                }
+                #[cfg(windows)]
+                {
+                    open_dir_nofollow(&handle.path).unwrap()
+                }
+            } else {
+                open_confined(&handle, relative).unwrap().unwrap()
+            };
+            witness.stamp = FileStamp::of_file(&file).unwrap();
         }
         (root, handle, snapshot)
     }
@@ -1532,12 +2097,12 @@ mod source_snapshot_tests {
         let root = scratch_root();
         let outside = scratch_root();
         fs::write(outside.join("secret"), "outside sentinel").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("Linked")).unwrap();
-        assert!(SourceSnapshot::capture(&fs::File::open(&root).unwrap()).is_err());
+        create_dir_link(&outside, &root.join("Linked"));
+        assert!(SourceSnapshot::capture(&PinnedDir::open(&root).unwrap()).is_err());
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod import_boundary_tests {
     use super::*;
     fn setup() -> (TestScratch, PathBuf, Bound) {
@@ -1588,14 +2153,28 @@ mod import_boundary_tests {
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(|| {
-                for change in [
-                    "policy",
-                    "target",
-                    "source",
-                    "root-alias",
-                    "hidden-directory",
-                    "nested-hidden-directory",
-                ] {
+                let cases: &[&str] = if cfg!(windows) {
+                    // On Windows, HeldSourceRoot pins the prepared source directory
+                    // against renames at the OS level; root-alias is tested separately
+                    // in root_alias_invalidates_bound_session.
+                    &[
+                        "policy",
+                        "target",
+                        "source",
+                        "hidden-directory",
+                        "nested-hidden-directory",
+                    ]
+                } else {
+                    &[
+                        "policy",
+                        "target",
+                        "source",
+                        "root-alias",
+                        "hidden-directory",
+                        "nested-hidden-directory",
+                    ]
+                };
+                for &change in cases {
                     let (root, db, bound) = setup();
                     let target = db.join("1Cv8.1CD");
                     let before = fs::read(&target).unwrap();
@@ -1635,8 +2214,7 @@ mod import_boundary_tests {
                         }
                         "root-alias" => {
                             fs::rename(&bound.root, root.join("renamed-source")).unwrap();
-                            std::os::unix::fs::symlink(root.join("renamed-source"), &bound.root)
-                                .unwrap();
+                            create_dir_link(&root.join("renamed-source"), &bound.root);
                         }
                         _ => unreachable!(),
                     }
@@ -1666,6 +2244,13 @@ mod import_boundary_tests {
         assert_eq!(value["stagePublished"], true);
         assert_eq!(value["restartRequired"], true);
         assert_eq!(value["applied"], false);
+    }
+    #[test]
+    fn root_alias_invalidates_bound_session() {
+        let (root, _db, bound) = setup();
+        fs::rename(&bound.root, root.join("renamed-source")).unwrap();
+        create_dir_link(&root.join("renamed-source"), &bound.root);
+        assert!(bound.authorize().is_err());
     }
     #[test]
     fn same_bytes_on_different_consumed_descriptor_do_not_authorize_write() {

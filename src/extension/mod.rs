@@ -19,6 +19,7 @@ pub(crate) mod adopted_type_witness;
 pub(crate) mod base_context;
 pub(crate) mod build;
 pub(crate) mod inherited_form_body;
+pub(crate) mod reference_cfe;
 
 use std::path::Path;
 

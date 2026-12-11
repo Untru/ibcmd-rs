@@ -67,24 +67,82 @@ const XSI_NIL: &str = "xsi:nil";
 const EDT_SYSTEM_ENUM: &str = "core:SysEnumValue";
 const DES_COMPARISON_ENUM: &str = "dcsset:DataCompositionComparisonType";
 
-fn comparison_member(value: &str) -> Result<&str, String> {
-    let Some(member) = value.strip_prefix("DataCompositionComparisonType.") else {
-        return Err("System enum requires DataCompositionComparisonType".into());
-    };
-    if ![
-        "Equal",
-        "NotEqual",
-        "InList",
-        "NotInList",
-        "InHierarchy",
-        "InListByHierarchy",
-    ]
-    .contains(&member)
-    {
-        return Err("Unwitnessed DataCompositionComparisonType member".into());
-    }
-    Ok(member)
+/// Семейство системных enum-значений (`core:SysEnumValue`). Канон — `<Family>.<Member>`;
+/// EDT кодирует ПОЛНОЕ имя в `<value>`, Designer — `<value xsi:type="<xsi>">Member</value>`.
+/// Домен членов — витнессированный (fail-closed на невитнессированный член).
+struct SystemEnumFamily {
+    /// Канон-токен семейства (= EDT-префикс `<Family>.`).
+    family: &'static str,
+    /// Designer xsi:type (ns-префикс + локальное имя семейства).
+    designer_xsi: &'static str,
+    /// Витнессированный домен литералов.
+    members: &'static [&'static str],
 }
+
+/// Известные семейства системных enum-значений.
+const SYSTEM_ENUM_FAMILIES: &[SystemEnumFamily] = &[
+    // DataCompositionComparisonType — метамодель DCS-сравнений (6 членов, SSL/корпус).
+    SystemEnumFamily {
+        family: "DataCompositionComparisonType",
+        designer_xsi: DES_COMPARISON_ENUM,
+        members: &[
+            "Equal",
+            "NotEqual",
+            "InList",
+            "NotInList",
+            "InHierarchy",
+            "InListByHierarchy",
+        ],
+    },
+    // ComparisonType (платформенное «Сравнение») — ZUP-witness: choiceList поля
+    // `ВидСравнения` (РассылкиУведомлений.ФормаНастройкиОтбора) несёт 4 литерала;
+    // Designer — `<Value xsi:type="ent:ComparisonType">Equal</Value>`.
+    SystemEnumFamily {
+        family: "ComparisonType",
+        designer_xsi: "ent:ComparisonType",
+        members: &["Equal", "NotEqual", "InList", "NotInList"],
+    },
+];
+
+fn system_enum_family(family: &str) -> Option<&'static SystemEnumFamily> {
+    SYSTEM_ENUM_FAMILIES
+        .iter()
+        .find(|f| f.family == family)
+}
+
+fn system_enum_family_by_xsi(xsi: &str) -> Option<&'static SystemEnumFamily> {
+    SYSTEM_ENUM_FAMILIES
+        .iter()
+        .find(|f| f.designer_xsi == xsi)
+}
+
+/// §1.0-валидация канона `<Family>.<Member>`: незнакомое семейство/член — отказ (не угадываем).
+fn validate_system_enum(value: &str) -> Result<(), String> {
+    let (family, member) = value
+        .split_once('.')
+        .ok_or_else(|| "System enum requires <Family>.<Member>".to_string())?;
+    let f = system_enum_family(family)
+        .ok_or_else(|| format!("unwitnessed System enum family {family:?} (§1.0)"))?;
+    if !f.members.contains(&member) {
+        return Err(format!(
+            "unwitnessed {} member {member:?} (§1.0)",
+            f.family
+        ));
+    }
+    Ok(())
+}
+
+/// §1.0-валидация члена семейства на Designer-стороне (текст элемента).
+fn validate_system_enum_member(f: &SystemEnumFamily, member: &str) -> Result<(), String> {
+    if f.members.contains(&member) {
+        return Ok(());
+    }
+    Err(format!(
+        "unwitnessed {} member {member:?} (§1.0)",
+        f.family
+    ))
+}
+
 
 const EDT_UNDEFINED: &str = "core:UndefinedValue";
 const EDT_STRING: &str = "core:StringValue";

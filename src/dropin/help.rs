@@ -115,8 +115,9 @@ pub fn infobase_help(program: &str) -> String {
             Формат каталога для --import (по умолчанию xml)
 
         --source-profile=<profile>
-            Профиль проекта EDT (edt-2025.2.3-xml-2.20 или edt-2025.2.3-xml-2.21)
-            при --source-format=edt
+            Профиль проекта EDT (edt-2025.1-xml-2.20, edt-2025.2-xml-2.20/2.21,
+            edt-2026.1-xml-2.20/2.21, edt-2026.2-xml-2.20/2.21; прежние
+            edt-2025.2.3-* и edt-2026.2.2-* сохранены) при --source-format=edt
 
         --load=<file>
             После создания загрузить конфигурацию из файла .cf в ConfigSave
@@ -230,8 +231,10 @@ pub fn infobase_help(program: &str) -> String {
                     Формат исходного дерева: xml (по умолчанию) или edt
 
                 --source-profile=<profile>
-                    Явный профиль проекта EDT (edt-2025.2.3-xml-2.20 или
-                    edt-2025.2.3-xml-2.21); обязателен при --source-format=edt
+                    Явный профиль проекта EDT (edt-2025.1-xml-2.20,
+                    edt-2025.2-xml-2.20/2.21, edt-2026.1-xml-2.20/2.21,
+                    edt-2026.2-xml-2.20/2.21; прежние edt-2025.2.3-* и
+                    edt-2026.2.2-* сохранены); обязателен при --source-format=edt
 
                 --extension=<name> | -e <name>
                     Загрузить XML установленного активного SQL-расширения

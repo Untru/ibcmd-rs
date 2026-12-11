@@ -188,7 +188,11 @@ pub const MODE_OPTIONS: &[OptSpec] = &[
     valued(Opt::Sqlcmd, &["sqlcmd"], None),
     flag(
         Opt::TrustServerCertificate,
-        &["trust-server-certificate"],
+        &[
+            "trust-server-certificate",
+            "sqlcmd-trust-cert",
+            "trust-cert",
+        ],
         None,
     ),
     valued(Opt::Settings, &["settings"], None),
@@ -3985,6 +3989,64 @@ mod tests {
             ]),
             Err(Refusal::Parse("trust-server-certificate".to_string()))
         );
+        for flag in [
+            "--trust-server-certificate",
+            "--sqlcmd-trust-cert",
+            "--trust-cert",
+        ] {
+            match parse(&[
+                "config",
+                "generation-id",
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=demo",
+                flag,
+            ]) {
+                Ok(Invocation::GenerationId(common)) => assert!(common.trust_server_certificate),
+                other => panic!("{flag}: {other:?}"),
+            }
+            match parse(&[
+                "config",
+                "extension",
+                "list",
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=demo",
+                flag,
+            ]) {
+                Ok(Invocation::ExtensionQuery(common, None)) => {
+                    assert!(common.trust_server_certificate);
+                }
+                other => panic!("{flag}: {other:?}"),
+            }
+            match parse(&[
+                "config",
+                "extension",
+                "update",
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=demo",
+                "--name=ExtA",
+                "--active=yes",
+                flag,
+            ]) {
+                Ok(Invocation::ExtensionUpdate(req)) => {
+                    assert!(req.common.trust_server_certificate);
+                }
+                other => panic!("{flag}: {other:?}"),
+            }
+            match parse(&[
+                "config",
+                "apply",
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=demo",
+                flag,
+            ]) {
+                Ok(Invocation::Apply(req)) => assert!(req.common.trust_server_certificate),
+                other => panic!("{flag}: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct NameIndex {
     /// rather than failing when a referenced base object is absent from the
     /// extension.
     raw_unresolved_refs: bool,
+    /// Sections whose original adopted header leaves line-number precision inherited.
+    inherited_tabular_line_lengths: HashSet<String>,
     /// Extended configuration design-time reference owners (`type_id` or
     /// `object_uuid` -> `Catalog.X`, `Enum.Y`, etc.) used by `xr:DesignTimeRef`
     /// without altering `<v8:TypeId>` spelling in `<Type>` descriptions.
@@ -168,6 +170,7 @@ impl NameIndex {
                 .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
                 .collect(),
             raw_unresolved_refs: false,
+            inherited_tabular_line_lengths: HashSet::new(),
             base_design_time_owners: HashMap::new(),
             base_enum_types: HashMap::new(),
             base_enum_values: HashMap::new(),
@@ -184,6 +187,19 @@ impl NameIndex {
 
     pub(crate) fn raw_unresolved_refs(&self) -> bool {
         self.raw_unresolved_refs
+    }
+
+    #[doc(hidden)]
+    pub fn insert_inherited_tabular_line_length(&mut self, uuid: &str) {
+        self.inherited_tabular_line_lengths
+            .insert(uuid.to_ascii_lowercase());
+    }
+
+    pub(crate) fn inherits_tabular_line_length(&self, uuid: &str) -> bool {
+        !self.inherited_tabular_line_lengths.is_empty()
+            && self
+                .inherited_tabular_line_lengths
+                .contains(&uuid.to_ascii_lowercase())
     }
 
     /// Registers an extended-configuration design-time reference owner

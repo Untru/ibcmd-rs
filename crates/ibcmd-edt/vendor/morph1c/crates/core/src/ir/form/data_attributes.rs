@@ -150,6 +150,11 @@ pub struct FormDataAttribute {
     /// Настройки диаграммы Chart/GanttChart-реквизита, если несёт (см. [`ChartSettings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart_settings: Option<ChartSettings>,
+    /// Настройки планировщика (`planner`-реквизит): EDT-сайдкар
+    /// `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs` ⟺ Designer-инлайн
+    /// `<Settings xsi:type="pl:Planner">` (см. [`PlannerSettings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_settings: Option<PlannerSettings>,
     /// ТЕЛО табличного документа реквизита — ФОРМАТ-НЕЙТРАЛЬНЫЙ под-IR двух сериализаций
     /// (содержимое сверено 1:1, 11/11 пар корпуса SSL+coverage): Designer — ИНЛАЙН
     /// `<Settings xmlns:mxl=… xsi:type="mxl:SpreadsheetDocument">` в `Ext/Form.xml` (читает/пишет

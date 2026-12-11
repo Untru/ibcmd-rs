@@ -8,7 +8,7 @@
 //! edt+designer). Resource == Attribute по набору; Dimension = базовый + 4 поля
 //! (master/mainFilter/denyIncompleteValues/typeReductionMode), заводимые его спеком.
 
-use crate::ir::value::{PropertyValue, Token, ValueKind};
+use crate::ir::value::{PropertyValue, Token, ValueKind, undefined_value};
 use crate::ir::FieldId;
 use crate::spec::common::{FieldSpec, Normalize};
 
@@ -126,7 +126,9 @@ fn s_empty(id: FieldId, name: &'static str) -> FieldSpec {
 /// minValue/maxValue/fillValue — required Value (всегда present). minValue/maxValue —
 /// всегда Undefined; fillValue варьируется.
 fn val_required(id: FieldId, name: &'static str) -> FieldSpec {
-    FieldSpec::required(id, name, ValueKind::Value)
+    // Sparse current-EDT writers omit the default Undefined value; older writers emit
+    // it explicitly. Tolerate the omission on read without changing the write shape.
+    FieldSpec::required(id, name, ValueKind::Value).tolerating_absent(undefined_value())
 }
 
 /// Базовый набор полей (Resource/Attribute), в каноническом DENSE-порядке Designer.

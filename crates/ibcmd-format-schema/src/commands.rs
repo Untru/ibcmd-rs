@@ -22,6 +22,13 @@ pub fn command_interface_standard_command(kind: &str) -> Option<&'static str> {
 }
 
 /// Standard command name for a `(kind, code)` pair in a stored command interface.
+///
+/// A chart of calculation types is not hierarchical (its metadata carries no
+/// `Hierarchical` property, unlike `ChartOfCharacteristicTypes`), so its
+/// standard commands are the flat `OpenList`/`Create` pair the catalogs and
+/// documents carry: `Create` is ordinal 1. The ЗУП 3.1 subsystem command
+/// interfaces name `ChartOfCalculationTypes.<chart>.StandardCommand.Create`
+/// beside `OpenList`.
 pub fn command_interface_standard_command_for_code(kind: &str, code: &str) -> Option<&'static str> {
     match (code, kind) {
         ("0" | "100", "Constant") => Some("Open"),
@@ -32,6 +39,7 @@ pub fn command_interface_standard_command_for_code(kind: &str, code: &str) -> Op
             "BusinessProcess"
             | "Catalog"
             | "ChartOfAccounts"
+            | "ChartOfCalculationTypes"
             | "Document"
             | "ExchangePlan"
             | "InformationRegister",
@@ -90,5 +98,32 @@ mod tests {
         }
         assert_eq!(http_service_method_from_code("999"), None);
         assert_eq!(canonical_http_service_method_name("BOGUS"), None);
+    }
+
+    #[test]
+    fn non_hierarchical_chart_standard_commands_are_open_list_and_create() {
+        assert_eq!(
+            command_interface_standard_command("ChartOfCalculationTypes"),
+            Some("OpenList")
+        );
+        for code in ["0", "100"] {
+            assert_eq!(
+                command_interface_standard_command_for_code("ChartOfCalculationTypes", code),
+                Some("OpenList")
+            );
+        }
+        assert_eq!(
+            command_interface_standard_command_for_code("ChartOfCalculationTypes", "1"),
+            Some("Create")
+        );
+        // Nothing else is a measured ChartOfCalculationTypes command.
+        assert_eq!(
+            command_interface_standard_command_for_code("ChartOfCalculationTypes", "2"),
+            None
+        );
+        assert_eq!(
+            command_interface_standard_command_for_code("ChartOfCalculationTypes", "3"),
+            None
+        );
     }
 }

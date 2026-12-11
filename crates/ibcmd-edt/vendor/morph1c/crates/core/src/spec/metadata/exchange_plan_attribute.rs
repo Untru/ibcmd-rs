@@ -6,8 +6,8 @@
 //! БЕЗ `use`). Сверено 1/1: `<FillFromFillingValue>`/`<FillValue>` присутствуют у обоих,
 //! `<Use>` НЕТ. `choiceParameters`/`linkByType`/`choiceForm` — Designer-only пустые.
 
+use crate::spec::catalog_child::nonhier_attribute_fields;
 use crate::spec::common::EntitySpec;
-use crate::spec::ir_child::base_child_fields;
 
 /// `&'static EntitySpec` вида `ExchangePlan.Attribute` (кэш на процесс).
 pub fn exchange_plan_attribute() -> &'static EntitySpec {
@@ -15,7 +15,7 @@ pub fn exchange_plan_attribute() -> &'static EntitySpec {
     static SPEC: OnceLock<EntitySpec> = OnceLock::new();
     SPEC.get_or_init(|| EntitySpec {
         entity: "ExchangePlan.Attribute",
-        fields: Box::leak(base_child_fields().into_boxed_slice()),
+        fields: Box::leak(nonhier_attribute_fields().into_boxed_slice()),
         children: &[],
     })
 }

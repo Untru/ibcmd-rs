@@ -18,14 +18,36 @@ struct Request {
     platform: String,
     source_root: PathBuf,
     prefixes: Vec<String>,
+    #[serde(default)]
+    files: Vec<String>,
     verify: bool,
     confirm: bool,
+    #[serde(default)]
+    trust_server_certificate: bool,
 }
 
 pub(super) fn stage(
     session: &Session,
     params: ImportParams,
     prefixes: Vec<String>,
+) -> Result<Value> {
+    stage_prepared(
+        session,
+        params.source_dir,
+        prefixes,
+        Vec::new(),
+        params.verify.unwrap_or(true),
+        params.confirm,
+    )
+}
+
+pub(super) fn stage_prepared(
+    session: &Session,
+    source_root: PathBuf,
+    prefixes: Vec<String>,
+    files: Vec<String>,
+    verify: bool,
+    confirm: bool,
 ) -> Result<Value> {
     let request = Request {
         server: session.server.clone(),
@@ -37,10 +59,12 @@ pub(super) fn stage(
             .as_ref()
             .map(|secret| secret.expose().to_owned()),
         platform: session.entry.platform.clone(),
-        source_root: params.source_dir,
+        source_root,
         prefixes,
-        verify: params.verify.unwrap_or(true),
-        confirm: params.confirm,
+        files,
+        verify,
+        confirm,
+        trust_server_certificate: session.entry.trust_server_certificate,
     };
     let bytes = serde_json::to_vec(&request)?;
     crate::cancel::check()?;
@@ -114,7 +138,7 @@ pub fn run_worker() -> Result<()> {
 
 fn compile(request: Request) -> Result<crate::mssql::StageSourceObjectsReport> {
     ensure!(
-        request.confirm && !request.prefixes.is_empty(),
+        request.confirm && (!request.prefixes.is_empty() || !request.files.is_empty()),
         "selected object import requires confirmation"
     );
     let platform = crate::platform::parse_flag(&request.platform).map_err(anyhow::Error::msg)?;
@@ -122,11 +146,12 @@ fn compile(request: Request) -> Result<crate::mssql::StageSourceObjectsReport> {
         &request.server,
         request.user.as_deref(),
         request.password.as_deref(),
+        request.trust_server_certificate,
     )?;
     crate::settings::commands::check_tree(platform, &request.source_root, &request.database)?;
     let args = crate::cli::MssqlStageSourceObjectsArgs {
         server: request.server,
-        trust_server_certificate: true,
+        trust_server_certificate: request.trust_server_certificate,
         database: request.database,
         sql_user: None,
         sql_pwd: None,
@@ -139,7 +164,7 @@ fn compile(request: Request) -> Result<crate::mssql::StageSourceObjectsReport> {
         platform: Some(platform),
         source_version: Some(platform.xml_version()),
         path_prefix: request.prefixes,
-        files: Vec::new(),
+        files: request.files,
         native_files: None,
         script_output: Some(
             std::env::temp_dir()

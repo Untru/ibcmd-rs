@@ -444,6 +444,7 @@ fn run(
         xml_version_given: true,
         file_infobase: None,
         postgres_snapshot: None,
+        trust_server_certificate: false,
     };
     let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/file-infobase/tiny.cf");

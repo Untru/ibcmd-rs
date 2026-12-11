@@ -27,7 +27,7 @@ use crate::descriptor::Element;
 use crate::emit::OutElement;
 use crate::value_codec::{self, ValueDialect};
 use morph1c_core::engine::Decoded;
-use morph1c_core::ir::value::PropertyValue;
+use morph1c_core::ir::value::{PropertyValue, ValueScalarKind, ValueSpec};
 
 /// Диалект.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,14 +129,22 @@ fn decode_edt_one(el: &Element) -> Result<Vec<PropertyValue>, String> {
     let mut rec = Vec::with_capacity(N_FIELDS);
     let mut pos = 0usize;
     for i in 0..N_FIELDS {
-        let optional = i == 0 || i == 6;
         match el.children.get(pos) {
             Some(child) if child.local == EDT_TAGS[i] && child.prefix.is_empty() => {
                 rec.push(decode_field_edt(child, i)?);
                 pos += 1;
             }
-            _ if optional => {
+            _ if i == 0 || i == 6 => {
                 rec.push(PropertyValue::Str(String::new()));
+            }
+            _ if matches!(i, 2 | 4 | 5 | 10 | 11) => {
+                rec.push(PropertyValue::Str("-1".to_owned()));
+            }
+            _ if i == 3 => {
+                rec.push(PropertyValue::Value(ValueSpec {
+                    kind: ValueScalarKind::Undefined,
+                    scalar: None,
+                }));
             }
             Some(child) => {
                 return Err(format!(

@@ -69,18 +69,35 @@ impl TsWrapper {
     }
 
     pub fn line_number_length(self, fields: &[Brace]) -> Result<LineNumberLength> {
+        LineNumberLength::new(self.stored_line_number_digits(fields)?)
+    }
+
+    /// An adopted section can leave the modern precision slot at zero when
+    /// it inherits the property. In this case XML has no value to print.
+    pub fn export_line_number_length(
+        self,
+        fields: &[Brace],
+        inherits_length: bool,
+    ) -> Result<Option<LineNumberLength>> {
+        let digits = self.stored_line_number_digits(fields)?;
+        if inherits_length && digits == 0 {
+            return Ok(None);
+        }
+        LineNumberLength::new(digits).map(Some)
+    }
+
+    fn stored_line_number_digits(self, fields: &[Brace]) -> Result<u64> {
         ensure!(self.matches(fields), "unknown tabular section envelope");
         let slot = match self {
-            Self::Bare(_) | Self::Use(_) => return Ok(LineNumberLength::LEGACY),
+            Self::Bare(_) | Self::Use(_) => return Ok(LineNumberLength::LEGACY.digits().into()),
             Self::Length(_) => Self::FIRST_PROPERTY_SLOT,
             Self::UseAndLength(_) => Self::SECOND_PROPERTY_SLOT,
         };
-        let digits = fields
+        fields
             .get(slot)
             .and_then(Brace::as_atom)
             .and_then(|value| value.parse::<u64>().ok())
-            .context("tabular section has no numeric line-number length")?;
-        LineNumberLength::new(digits)
+            .context("tabular section has no numeric line-number length")
     }
 }
 

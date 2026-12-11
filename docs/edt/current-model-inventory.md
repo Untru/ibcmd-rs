@@ -1,7 +1,9 @@
 # Current EDT reader evidence
 
 Issue #355 now targets current EDT validation while retaining the explicit
-2025.2.3 profiles and their existing schema evidence. A tested executable build
+2025.2.3 profiles and their existing schema evidence. EDT generations are an
+independent version axis (see `ARCHITECTURE.md` §3); this document owns the
+current-EDT evidence rules, not the profile registry. A tested executable build
 and a codec model profile are separate coordinates. Neither running the legacy
 writer in a newer executable nor matching class names proves current schema
 support. Do not relabel the legacy profiles.

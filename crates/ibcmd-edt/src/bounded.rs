@@ -1,9 +1,11 @@
 use crate::EdtError;
 use ibcmd_xml::source_tree::{ReaderLimits, SourceEntry, SourcePath, SourceTree};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
+use rayon::prelude::*;
 use std::fs;
-use std::io::{BufRead, Read, Seek};
-use std::path::Path;
+use std::io::{BufRead, Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_XML_DEPTH: usize = 128;
 const MAX_XML_ATTRIBUTES: usize = 256;
@@ -11,13 +13,14 @@ const MAX_XML_ATTRIBUTES: usize = 256;
 /// Run before either XML parser builds a recursive tree. All source-derived names
 /// that borrowed codecs can use as filenames must be portable components.
 pub(crate) fn validate_xml(path: &str, bytes: &[u8]) -> Result<(), EdtError> {
-    validate_xml_reader(path, std::io::Cursor::new(bytes))
+    validate_xml_slice_with_policy(path, bytes, PreflightPolicy::Legacy).map(|_| ())
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PreflightPolicy {
     Legacy,
     DiskSource,
 }
+#[cfg(test)]
 pub(crate) fn validate_xml_reader<R: BufRead + Seek>(path: &str, input: R) -> Result<(), EdtError> {
     validate_xml_with_policy(path, input, PreflightPolicy::Legacy).map(|_| ())
 }
@@ -27,6 +30,22 @@ pub(crate) fn validate_xml_source_reader<R: BufRead + Seek>(
     input: R,
 ) -> Result<ibcmd_xml::QName, EdtError> {
     validate_xml_with_policy(path, input, PreflightPolicy::DiskSource)
+}
+/// Return the root only after the complete in-memory source-role scan succeeds.
+pub(crate) fn validate_xml_source_slice(
+    path: &str,
+    bytes: &[u8],
+) -> Result<ibcmd_xml::QName, EdtError> {
+    validate_xml_slice_with_policy(path, bytes, PreflightPolicy::DiskSource)
+}
+fn validate_xml_slice_with_policy(
+    path: &str,
+    bytes: &[u8],
+    policy: PreflightPolicy,
+) -> Result<ibcmd_xml::QName, EdtError> {
+    let root = ibcmd_xml::XmlReader::inspect_slice(bytes).map_err(EdtError::source)?;
+    validate_xml_events(path, Cursor::new(bytes), policy)?;
+    Ok(root)
 }
 fn validate_xml_with_policy<R: BufRead + Seek>(
     path: &str,
@@ -38,6 +57,14 @@ fn validate_xml_with_policy<R: BufRead + Seek>(
     input
         .seek(std::io::SeekFrom::Start(origin))
         .map_err(EdtError::source)?;
+    validate_xml_events(path, input, policy)?;
+    Ok(root)
+}
+fn validate_xml_events<R: BufRead>(
+    path: &str,
+    input: R,
+    policy: PreflightPolicy,
+) -> Result<(), EdtError> {
     let mut reader = NsReader::from_reader(input);
     let mut buffer = Vec::new();
     reader.config_mut().check_end_names = true;
@@ -80,7 +107,8 @@ fn validate_xml_with_policy<R: BufRead + Seek>(
         }
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local_name = e.local_name();
+                let local = std::str::from_utf8(local_name.as_ref()).map_err(EdtError::source)?;
                 if names.is_empty() && depth == 0 {
                     let name = e.name();
                     let raw = std::str::from_utf8(name.as_ref()).map_err(EdtError::source)?;
@@ -241,21 +269,16 @@ fn validate_xml_with_policy<R: BufRead + Seek>(
                     if policy == PreflightPolicy::Legacy && !streamed_mxl && depth > MAX_XML_DEPTH {
                         return Err(EdtError::new(format!("{path}: XML depth budget exceeded")));
                     }
-                    names.push(local);
+                    names.push(local.to_owned());
                     native_form_namespaces.push(native_form_namespace);
                 }
             }
             Event::Text(e) => {
-                let value = e.decode().map_err(EdtError::source)?;
-                let value = quick_xml::escape::unescape(&value).map_err(EdtError::source)?;
                 let leaf = names.last().map(String::as_str);
-                if let Some((_, name, _)) = graph_item.as_mut()
+                let is_graph_name = graph_item.is_some()
                     && names.len() == 5
                     && names[3] == "Properties"
-                    && leaf == Some("Name")
-                {
-                    name.push_str(&value);
-                }
+                    && leaf == Some("Name");
                 let derived_name = (metadata_names || form_body)
                     && matches!(leaf, Some("Name" | "name"))
                     || metadata_names
@@ -267,34 +290,35 @@ fn validate_xml_with_policy<R: BufRead + Seek>(
                                 .is_some_and(|parent| parent == "ChildObjects"))
                     || help_pages && leaf == Some("Page")
                     || picture_files && leaf == Some("Abs");
-                if !streamed_mxl && derived_name {
-                    let check = if form_body
-                        && matches!(names.last().map(String::as_str), Some("Name" | "name"))
-                    {
-                        logical_form_name(value.trim())
-                    } else {
-                        component(value.trim())
-                    };
-                    check.map_err(|e| {
-                        EdtError::new(format!("{path}: unsafe metadata filename: {e}"))
-                    })?;
-                }
-                if !streamed_mxl
-                    && metadata_names
-                    && matches!(
-                        names.last().map(String::as_str),
-                        Some("parentSubsystem" | "ParentSubsystem")
-                    )
-                {
-                    // Qualified subsystem identities are dotted; no filesystem escape.
-                    if value.contains('/')
-                        || value.contains('\\')
-                        || value.contains(':')
-                        || value.contains("..")
-                    {
-                        return Err(EdtError::new(format!(
-                            "{path}: unsafe subsystem parent reference"
-                        )));
+                let is_parent_subsystem =
+                    metadata_names && matches!(leaf, Some("parentSubsystem" | "ParentSubsystem"));
+                if is_graph_name || (!streamed_mxl && (derived_name || is_parent_subsystem)) {
+                    let value = e.decode().map_err(EdtError::source)?;
+                    let value = quick_xml::escape::unescape(&value).map_err(EdtError::source)?;
+                    if is_graph_name && let Some((_, name, _)) = graph_item.as_mut() {
+                        name.push_str(&value);
+                    }
+                    if !streamed_mxl && derived_name {
+                        let check = if form_body && matches!(leaf, Some("Name" | "name")) {
+                            logical_form_name(value.trim())
+                        } else {
+                            component(value.trim())
+                        };
+                        check.map_err(|e| {
+                            EdtError::new(format!("{path}: unsafe metadata filename: {e}"))
+                        })?;
+                    }
+                    if !streamed_mxl && is_parent_subsystem {
+                        // Qualified subsystem identities are dotted; no filesystem escape.
+                        if value.contains('/')
+                            || value.contains('\\')
+                            || value.contains(':')
+                            || value.contains("..")
+                        {
+                            return Err(EdtError::new(format!(
+                                "{path}: unsafe subsystem parent reference"
+                            )));
+                        }
                     }
                 }
             }
@@ -333,7 +357,7 @@ fn validate_xml_with_policy<R: BufRead + Seek>(
         }
         buffer.clear();
     }
-    Ok(root)
+    Ok(())
 }
 
 pub(crate) fn component(value: &str) -> Result<(), EdtError> {
@@ -418,6 +442,7 @@ pub(crate) fn declared_xml(path: &str) -> bool {
                 | "dcssca"
                 | "chart"
                 | "mxlx"
+                | "pnrs"
                 | "dcsat"
                 | "schedule"
                 | "wsdl"
@@ -427,10 +452,18 @@ pub(crate) fn declared_xml(path: &str) -> bool {
 }
 
 pub(crate) fn validate_tree(tree: &SourceTree) -> Result<(), EdtError> {
-    for e in tree.entries() {
-        if declared_xml(e.path().as_str()) {
-            validate_xml(e.path().as_str(), e.bytes())?;
-        }
+    let results: Vec<Result<(), EdtError>> = tree
+        .entries()
+        .par_iter()
+        .map(|e| {
+            if declared_xml(e.path().as_str()) {
+                validate_xml(e.path().as_str(), e.bytes())?;
+            }
+            Ok(())
+        })
+        .collect();
+    for result in results {
+        result?;
     }
     Ok(())
 }
@@ -450,11 +483,64 @@ pub(crate) fn read_tree(root: &Path, limits: ReaderLimits) -> Result<SourceTree,
         bytes: 0,
     };
     visit(root, root, 0, &mut state)?;
-    SourceTree::new(state.files).map_err(EdtError::source)
+    let total_limit = state.limits.total_bytes;
+    let claimed_bytes = AtomicUsize::new(0);
+    let entries: Vec<Result<SourceEntry, EdtError>> = state
+        .files
+        .into_par_iter()
+        .map(|task| {
+            let mut data = Vec::with_capacity(task.expected_len.min(task.cap));
+            fs::File::open(&task.path)
+                .map_err(EdtError::source)?
+                .take(task.cap as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(EdtError::source)?;
+            if data.len() > task.cap {
+                return Err(EdtError::new(format!(
+                    "{}: project byte budget exceeded",
+                    task.name
+                )));
+            }
+            let mut current = claimed_bytes.load(Ordering::Relaxed);
+            loop {
+                let Some(next) = current
+                    .checked_add(data.len())
+                    .filter(|&next| next <= total_limit)
+                else {
+                    return Err(EdtError::new(format!(
+                        "{}: project byte budget exceeded",
+                        task.name
+                    )));
+                };
+                match claimed_bytes.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
+            if declared_xml(&task.name) {
+                validate_xml(&task.name, &data)?;
+            }
+            SourceEntry::from_bytes(SourcePath::new(task.name).map_err(EdtError::source)?, data)
+                .map_err(EdtError::source)
+        })
+        .collect();
+    let files = entries.into_iter().collect::<Result<Vec<_>, _>>()?;
+    SourceTree::new(files).map_err(EdtError::source)
+}
+struct PendingFile {
+    name: String,
+    path: PathBuf,
+    expected_len: usize,
+    cap: usize,
 }
 struct State {
     limits: ReaderLimits,
-    files: Vec<SourceEntry>,
+    files: Vec<PendingFile>,
     dirs: usize,
     bytes: usize,
 }
@@ -522,25 +608,14 @@ fn visit(root: &Path, dir: &Path, depth: usize, s: &mut State) -> Result<(), Edt
                     "{name}: project byte budget exceeded"
                 )));
             }
-            let mut data = Vec::new();
-            fs::File::open(path)
-                .map_err(EdtError::source)?
-                .take(cap as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(EdtError::source)?;
-            if data.len() > cap {
-                return Err(EdtError::new(format!(
-                    "{name}: project byte budget exceeded"
-                )));
-            }
-            s.bytes += data.len();
-            if declared_xml(&name) {
-                validate_xml(&name, &data)?;
-            }
-            s.files.push(
-                SourceEntry::from_bytes(SourcePath::new(name).map_err(EdtError::source)?, data)
-                    .map_err(EdtError::source)?,
-            );
+            let expected_len = metadata.len() as usize;
+            s.bytes += expected_len;
+            s.files.push(PendingFile {
+                name,
+                path,
+                expected_len,
+                cap,
+            });
         }
     }
     Ok(())

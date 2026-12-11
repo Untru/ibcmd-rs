@@ -87,6 +87,7 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         key_case: KeyCase::Exact,
         placeholder_policy: Default::default(),
         scopes: &[],
+        fill_empty_from_source: false,
     }
 }
 
@@ -1307,4 +1308,77 @@ fn requires_registration_and_blocks_conflicts_before_returning_any_edits() {
         let conflicting = apply_xml_translations(&base, None, &conflicts, &options(format));
         assert!(conflicting.err().unwrap().contains("Conflict"));
     }
+}
+
+#[test]
+fn designer_extension_form_ignores_embedded_base_form_snapshot_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let dict_file = temp.path().join("src/CommonForms/Details/Form_ro.lstr");
+    fs::create_dir_all(dict_file.parent().unwrap()).unwrap();
+    fs::write(dict_file, "Item.List.Title=Lista tradusa\n").unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+
+    let form_with_base = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+	<ChildItems>
+		<Table name="List" id="1">
+			<Title>
+				<v8:item>
+					<v8:lang>en</v8:lang>
+					<v8:content>List</v8:content>
+				</v8:item>
+			</Title>
+		</Table>
+	</ChildItems>
+	<BaseForm version="2.20">
+		<ChildItems>
+			<Table name="List" id="1">
+				<Title>
+					<v8:item>
+						<v8:lang>en</v8:lang>
+						<v8:content>Base snapshot list</v8:content>
+					</v8:item>
+				</Title>
+			</Table>
+		</ChildItems>
+	</BaseForm>
+</Form>
+"#;
+    let form_path = "CommonForms/Details/Ext/Form.xml";
+    let tree = SourceTree::new(
+        source(DesignerXml, true)
+            .entries()
+            .iter()
+            .map(|file| {
+                if file.path().as_str() == form_path {
+                    entry(form_path, form_with_base)
+                } else {
+                    file.clone()
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let report = preview(&tree, &dictionaries, &options(DesignerXml)).unwrap();
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|item| item.status != PreviewStatus::ReadError),
+        "{:?}",
+        report.entries
+    );
+    let applied =
+        apply_xml_translations(&tree, None, &dictionaries, &options(DesignerXml)).unwrap();
+    let translated_form = applied
+        .tree
+        .entries()
+        .iter()
+        .find(|file| file.path().as_str() == form_path)
+        .unwrap();
+    let text = std::str::from_utf8(translated_form.bytes()).unwrap();
+    let (live, base) = text.split_once("<BaseForm").unwrap();
+    assert!(live.contains("Lista tradusa"), "{live}");
+    assert!(base.contains("Base snapshot list"), "{base}");
+    assert!(!base.contains("Lista tradusa"), "{base}");
 }

@@ -32,6 +32,7 @@ fn configuration(body: Vec<u8>) -> morph1c_core::ir::Configuration {
         body: Some(body),
         pages: vec![("ru".into(), b"page".to_vec())],
         resources: vec![("asset".into(), b"bytes".to_vec())],
+        source_edt_lf: false,
     });
     cfg.objects.push(owner);
     cfg
@@ -163,11 +164,11 @@ fn explicit_noop_view_keeps_every_wire_field_and_wrong_type_body_exact() {
             right: vec![],
         });
         obj.client_application_interface = Some(ClientApplicationInterface {
-            top: Some(CaiRegion::Group(CaiGroup {
+            top: vec![CaiRegion::Group(CaiGroup {
                 id: "group".into(),
                 panels: vec![],
-            })),
-            left: None,
+            })],
+            left: vec![],
             ..ClientApplicationInterface::default()
         });
         obj.schedule = Some(Schedule::platform_default());

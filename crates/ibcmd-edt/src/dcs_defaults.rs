@@ -1,6 +1,10 @@
 //! Native default values omitted by the EDT 2025.2.3 DCS template writer.
 use ibcmd_xml::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader, XmlText};
-use std::{fs, path::Path};
+use rayon::prelude::*;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     EdtError,
@@ -14,12 +18,48 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
 
 pub(crate) fn write<'a>(root: &Path, files: impl Iterator<Item = &'a str>) -> Result<(), EdtError> {
-    for path in files.filter(|path| path.ends_with("/Ext/Template.xml")) {
-        let path = root.join(path);
-        let original = fs::read(&path).map_err(EdtError::source)?;
-        if let Some(bytes) = project(&original)? {
-            fs::write(path, bytes).map_err(EdtError::source)?;
+    let paths: Vec<PathBuf> = files
+        .filter(|path| path.ends_with("/Ext/Template.xml"))
+        .map(|path| root.join(path))
+        .collect();
+    write_paths(paths)
+}
+
+pub(crate) fn write_in_dir(root: &Path) -> Result<(), EdtError> {
+    let mut paths = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(EdtError::source)? {
+            let entry = entry.map_err(EdtError::source)?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(EdtError::source)?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file()
+                && entry.file_name() == "Template.xml"
+                && dir.file_name().is_some_and(|name| name == "Ext")
+            {
+                paths.push(path);
+            }
         }
+    }
+    paths.sort();
+    write_paths(paths)
+}
+
+fn write_paths(paths: Vec<PathBuf>) -> Result<(), EdtError> {
+    let results: Vec<Result<(), EdtError>> = paths
+        .into_par_iter()
+        .map(|path| {
+            let original = fs::read(&path).map_err(EdtError::source)?;
+            if let Some(bytes) = project(&original)? {
+                fs::write(path, bytes).map_err(EdtError::source)?;
+            }
+            Ok(())
+        })
+        .collect();
+    for result in results {
+        result?;
     }
     Ok(())
 }

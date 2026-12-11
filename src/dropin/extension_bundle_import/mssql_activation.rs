@@ -524,7 +524,8 @@ pub(in crate::dropin::extension_bundle_import) fn apply_existing(
         user: config.db_user.as_deref(),
         password: config.db_pwd.as_deref(),
         password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
-        trust_server_certificate: common.trust_server_certificate,
+        trust_server_certificate: common.trust_server_certificate
+            || config.trust_server_certificate,
     })?;
     let client = sql
         .client()

@@ -14,6 +14,7 @@ ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
 ibcmd-cf = { path = "../ibcmd-cf" }
 ibcmd-core = { path = "../ibcmd-core" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 ibcmd-schema = { path = "../ibcmd-schema" }
 ibcmd-xml = { path = "../ibcmd-xml" }

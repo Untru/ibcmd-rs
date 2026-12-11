@@ -124,6 +124,7 @@ fn an_entry_without_a_server_matches_every_server() {
         rows_dir: None,
         db_path: None,
         agent_write: false,
+        trust_server_certificate: None,
     };
     let any = binding(None);
     assert!(any.matches(target(Some("sql01"), "bsp_1").unwrap()));
@@ -681,4 +682,77 @@ platform = "8.5.1.1150"
     let report =
         show::settings_report(&settings, Some("8.5.1"), Some("sql02"), Some("bsp_85")).unwrap();
     assert_eq!(report.platform.version.display(), "8.5.1");
+}
+
+#[test]
+fn trust_server_certificate_resolves_database_env_and_top_level_aliases() {
+    let scratch = Scratch::new("trust-cert");
+    scratch.write(
+        "cwd/ibcmd-rs.toml",
+        r#"platform = "8.3.27.2214"
+trust-cert = true
+
+[[database]]
+server = "localhost"
+name = "strict_db"
+platform = "8.3.27.2214"
+trust-server-certificate = false
+
+[[database]]
+server = "localhost"
+name = "trusted_db"
+platform = "8.3.27.2214"
+trust-cert = true
+"#,
+    );
+    let layers = Layers::new(&scratch);
+    let settings = layers.load().unwrap();
+
+    let strict =
+        settings.trust_server_certificate(DatabaseTarget::new(Some("localhost"), "strict_db"));
+    assert!(!strict.value);
+    assert!(matches!(strict.source, SettingSource::Database { .. }));
+
+    let trusted =
+        settings.trust_server_certificate(DatabaseTarget::new(Some("localhost"), "trusted_db"));
+    assert!(trusted.value);
+    assert!(matches!(trusted.source, SettingSource::Database { .. }));
+
+    let fallback = settings.trust_server_certificate(DatabaseTarget::new(Some("other"), "demo"));
+    assert!(fallback.value);
+    assert!(matches!(fallback.source, SettingSource::File { .. }));
+
+    let mut env_layers = Layers::new(&scratch);
+    env_layers.env.insert(ENV_DB_TRUST_CERT, "false".into());
+    let env_settings = env_layers.load().unwrap();
+    assert!(
+        !env_settings
+            .trust_server_certificate(DatabaseTarget::new(Some("other"), "demo"))
+            .value
+    );
+    assert!(
+        env_settings
+            .trust_server_certificate(DatabaseTarget::new(Some("localhost"), "trusted_db"))
+            .value
+    );
+
+    scratch.write(
+        "bad/ibcmd-rs.toml",
+        r#"[[database]]
+name = "local_file"
+platform = "8.3.27.2214"
+db-path = "ib"
+trust-cert = true
+"#,
+    );
+    let mut bad_layers = Layers::new(&scratch);
+    bad_layers.env.insert(
+        ENV_CONFIG,
+        scratch
+            .path()
+            .join("bad/ibcmd-rs.toml")
+            .display()
+            .to_string(),
+    );
+    assert!(bad_layers.load().is_err());
 }

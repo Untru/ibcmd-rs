@@ -148,9 +148,39 @@ pub(crate) fn decode_edt(entry: &FieldProj, el: &Element) -> Result<PropertyValu
         }
         Codec::DataPath => super::super::data_path::read_edt(el, tag),
         Codec::MdObjectRef => {
-            claim_xsi(el, tag, "core:ReferenceValue")?;
-            let v = require_single_leaf(el, tag, "value")?;
-            Ok(PropertyValue::Ref(v))
+            // Командный параметр кнопки — ДВА витнессированных вида: ссылка на объект
+            // (`core:ReferenceValue` + `<value>Document.X</value>`) и ОписаниеТипов
+            // (`core:TypeDescriptionValue` + `<value><types>…</types></value>`; current-EDT
+            // ZUP-witness DocumentJournal.ПланПоказателейЭффективности.ФормаСписка —
+            // стандартная команда `CreateByParameter`). Canon: Ref | Type.
+            let xt = el
+                .attr("xsi:type")
+                .ok_or_else(|| FormError::Frame(format!("<{tag}>: missing xsi:type")))?;
+            match xt.value.as_str() {
+                "core:ReferenceValue" => {
+                    xt.claimed.set(true);
+                    let v = require_single_leaf(el, tag, "value")?;
+                    Ok(PropertyValue::Ref(v))
+                }
+                "core:TypeDescriptionValue" => {
+                    xt.claimed.set(true);
+                    el.claim();
+                    let v = el
+                        .child("value")
+                        .filter(|c| c.prefix.is_empty())
+                        .ok_or_else(|| {
+                            FormError::Frame(format!("<{tag}>: missing <value> (§1.0)"))
+                        })?;
+                    let ts = super::super::read::decode_type_host(v, crate::TypeDialect::Edt)?;
+                    super::super::read::expect_only_children(el, &["value"])?;
+                    Ok(PropertyValue::Type(ts.unwrap_or(morph1c_core::ir::value::TypeSpec {
+                        parts: Vec::new(),
+                    })))
+                }
+                other => Err(FormError::Frame(format!(
+                    "<{tag}> xsi:type={other:?}, want core:ReferenceValue|core:TypeDescriptionValue (§1.0)"
+                ))),
+            }
         }
         Codec::CommonBool => decode_edt_common_bool(el, tag),
         Codec::UndefinedValue => {

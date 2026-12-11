@@ -1094,24 +1094,164 @@ fn refresh_configinfo(
     publish(&archive, &patch, &mut codec, output, limits)
 }
 
-/// `text` (configinfo) with the digest after each `"<entry>",` replaced;
-/// an entry it does not list exactly once is refused.
-fn with_configinfo_digests(text: &str, digests: &BTreeMap<String, String>) -> Result<String> {
-    let mut text = text.to_owned();
+/// `text` (configinfo) with the digest after each `"<entry>"` mapping pair
+/// replaced, accepting valid whitespace before or after the comma and
+/// preserving all unchanged formatting; an entry not listed exactly once is
+/// refused.
+pub(crate) fn with_configinfo_digests(
+    text: &str,
+    digests: &BTreeMap<String, String>,
+) -> Result<String> {
+    let mut spans = BTreeMap::<String, Vec<(usize, usize)>>::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut top_record = 0usize;
+    let mut in_string = false;
+    let mut record3_start = None;
+    let mut record3_end = None;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if in_string {
+            if b == b'"' {
+                if bytes.get(pos + 1) == Some(&b'"') {
+                    pos += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            pos += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    top_record += 1;
+                    if top_record == 3 {
+                        record3_start = Some(pos + 1);
+                    }
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    anyhow::bail!("configinfo holds an unbalanced list");
+                }
+                depth -= 1;
+                if depth == 0 && top_record == 3 {
+                    record3_end = Some(pos);
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+
+    let (start, end) = record3_start
+        .zip(record3_end)
+        .context("configinfo does not contain an entry list record")?;
+    // Split fields inside the third record: `{count, "name1", digest1, ...}`.
+    let mut fields: Vec<(usize, usize)> = Vec::new();
+    let mut field_start = start;
+    let mut i = start;
+    let mut sub_depth = 0usize;
+    let mut sub_string = false;
+    while i < end {
+        let b = bytes[i];
+        if sub_string {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                sub_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => sub_string = true,
+            b'{' => sub_depth += 1,
+            b'}' => sub_depth = sub_depth.saturating_sub(1),
+            b',' if sub_depth == 0 => {
+                fields.push((field_start, i));
+                field_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    fields.push((field_start, end));
+
+    if fields.is_empty() || (fields.len() - 1) % 2 != 0 {
+        anyhow::bail!("configinfo entry list has malformed key/digest pairs");
+    }
+    for pair in fields[1..].chunks_exact(2) {
+        let (name_s, name_e) = pair[0];
+        let name_field = text[name_s..name_e].trim();
+        let Some(unquoted) = name_field
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        else {
+            continue;
+        };
+        let key = unquoted.replace("\"\"", "\"");
+        if !digests.contains_key(&key) {
+            continue;
+        }
+        let (val_s, val_e) = pair[1];
+        let val_slice = &text[val_s..val_e];
+        let leading_ws = val_slice.len() - val_slice.trim_start().len();
+        let trimmed = val_slice[leading_ws..].trim_end();
+        let token_start = val_s + leading_ws;
+        let token_end = token_start + trimmed.len();
+        spans.entry(key).or_default().push((token_start, token_end));
+    }
+
+    let mut replacements: Vec<(usize, usize, &str)> = Vec::with_capacity(digests.len());
     for (entry, digest) in digests {
-        let marker = format!("\"{entry}\",");
-        if text.matches(&marker).count() != 1 {
+        let Some(found) = spans.get(entry) else {
+            anyhow::bail!("configinfo does not list `{entry}` exactly once");
+        };
+        if found.len() != 1 {
             anyhow::bail!("configinfo does not list `{entry}` exactly once");
         }
-        let start = text.find(&marker).expect("counted above") + marker.len();
-        let token = &text[start..];
-        let skip = token.len() - token.trim_start().len();
-        let len = token[skip..]
-            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
-            .context("configinfo digest is not terminated")?;
-        text.replace_range(start + skip..start + skip + len, digest);
+        let (s, e) = found[0];
+        replacements.push((s, e, digest.as_str()));
     }
-    Ok(text)
+    // Apply from right to left so earlier byte offsets stay valid.
+    replacements.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut updated = text.to_owned();
+    for (s, e, digest) in replacements {
+        updated.replace_range(s..e, digest);
+    }
+    Ok(updated)
+}
+
+/// Refreshes the base64 SHA-1 digests of `changed_entries` in a CFE `configinfo`
+/// entry, validating the resulting manifest and re-encoding it with the same
+/// compression as `base`.
+pub(crate) fn update_configinfo_entry(
+    base: &StorageEntry,
+    changed_entries: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    use sha1::{Digest, Sha1};
+
+    let text = std::str::from_utf8(base.unpacked_payload()).context("configinfo is not UTF-8")?;
+    let mut digests = BTreeMap::new();
+    for (key, packed) in changed_entries {
+        digests.insert(key.clone(), encode_base64(&Sha1::digest(packed)));
+    }
+    let updated = with_configinfo_digests(text, &digests)?;
+    crate::mssql_extension_stage::validate_container_configinfo_manifest(updated.as_bytes())
+        .context("updated configinfo manifest is invalid")?;
+    match base.compression().as_str() {
+        "stored" => Ok(updated.into_bytes()),
+        "raw-deflate" => crate::module_blob::deflate_raw(updated.as_bytes()),
+        other => anyhow::bail!("unsupported configinfo compression `{other}`"),
+    }
 }
 
 /// Output path → storage key, from an export report.

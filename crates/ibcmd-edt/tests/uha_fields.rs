@@ -113,11 +113,16 @@ fn witnessed_uha_ext_fields_survive_both_typed_codecs() {
             for bad in [
                 text.replace("core:BorderRef", "core:UnknownBorder"),
                 text.replace("Style.ControlBorder", "Palette.ControlBorder"),
-                text.replace("xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\"", ""),
                 text.replace("http://www.w3.org/2001/XMLSchema-instance", "urn:wrong:xsi"),
             ] {
                 assert!(read_form(dialect, bad.as_bytes()).is_err());
             }
+            // Current-EDT 2026.2 writer omits `xmlns:core` in forms where the
+            // core prefix appears only on a command picture (ZUP witness
+            // ВК_РегистрацияСтороннихЛиц.ФормаДокумента); the well-known mcore
+            // prefix is accepted unbound, while unknown literals still fail above.
+            let unbound_core = text.replace("xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\"", "");
+            assert!(read_form(dialect, unbound_core.as_bytes()).is_ok());
         }
     }
 }

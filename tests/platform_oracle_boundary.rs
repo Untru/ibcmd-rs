@@ -25,6 +25,7 @@ const EDT_SOURCE_IDS: &[&[u8]] = &[
     b"org.eclipse.xtext.ui.shared.xtextBuilder",
     b"org.eclipse.xtext.ui.shared.xtextNature",
     b".settings/org.eclipse.core.resources.prefs",
+    b".settings/org.eclipse.core.runtime.prefs",
 ];
 
 fn exclude_declarative_edt_ids(bytes: &mut [u8]) {
@@ -57,7 +58,7 @@ fn assert_reviewed_windows_observer_source() {
     let reviewed = [
         (
             include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native.rs"),
-            "81661e23ad5dfeee323f2dc9ddcb9874436adeeb3773a9e4dc932415c20ba3a8",
+            "7fb629959463773c044610d6e9bb1c47b1c0e31839d307aec0e7bf625d970262",
         ),
         (
             include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/observer.rs"),

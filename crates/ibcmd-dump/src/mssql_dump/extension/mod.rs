@@ -573,6 +573,19 @@ impl ExtensionContext {
         self.adopted.get(&uuid.to_ascii_lowercase())
     }
 
+    /// The ordinary descriptor decoder sees normalized headers. Carry the
+    /// adoption state separately so that only inherited precision accepts zero.
+    pub(super) fn inherited_tabular_line_lengths(&self) -> impl Iterator<Item = &str> {
+        use ibcmd_format_schema::extension_properties::tabular_section_inherits_line_number_length;
+
+        self.adopted.values().filter_map(|header| {
+            let inherits_length = tabular_section_inherits_line_number_length(
+                header.properties.iter().map(|(guid, _)| guid.as_str()),
+            );
+            inherits_length.then_some(header.uuid.as_str())
+        })
+    }
+
     pub(crate) fn inherit_catalog_fields(
         &self,
         declarations: &mut ibcmd_form_body::MetadataFieldDeclarationIndex,
@@ -1768,6 +1781,15 @@ struct NormalizedRow {
     is_root: bool,
     /// The outer Configuration UUID rather than its inner module-group UUID.
     root_identity: Option<String>,
+}
+
+/// Rewrites every adopted metadata header in an inflated descriptor text to its
+/// ordinary 9-field tail so standard metadata decoders can read full native
+/// properties from a reference `.cfe` container.
+#[doc(hidden)]
+pub fn normalize_adopted_descriptor_text(text: &str) -> Result<String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Ok(normalize_descriptor(body)?.text)
 }
 
 /// Check the standalone CFE configuration root before using its manifest.

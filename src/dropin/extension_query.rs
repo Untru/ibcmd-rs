@@ -12,7 +12,10 @@ use anyhow::{Context, Result, bail, ensure};
 use ibcmd_schema::extension_registry::{
     ExtensionRegistryLayout as L, SqlExtensionStorageLayout as S,
 };
-use std::{collections::BTreeSet, io::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 pub(super) fn run(mut common: Common, name: Option<String>) -> i32 {
     if let Err(error) = read_requested_password(&mut common) {
@@ -50,7 +53,7 @@ pub(super) fn run(mut common: Common, name: Option<String>) -> i32 {
     }
 }
 
-fn read(common: &Common) -> Result<Vec<NativeRegistryEntry>> {
+pub(crate) fn read(common: &Common) -> Result<Vec<NativeRegistryEntry>> {
     let _engine = ibcmd_cancel::engine();
     let config = postgres_apply::resolve(common)?;
     if let Some(path) = &config.file_infobase {
@@ -122,7 +125,7 @@ pub(super) fn mssql_inventory(
         .client()
         .context("extension inventory requires a held own MSSQL reader")?;
     let mut session = ClientReadSession(client);
-    mssql_layout(&mut session)?;
+    mssql_read_layout(&mut session)?;
     let census = session.query_rows("SELECT COUNT_BIG(*), COALESCE(MAX(DATALENGTH(_ExtName)),0), COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0), COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo OPTION (EXPAND VIEWS)", &[])?;
     let [census] = census.as_slice() else {
         bail!("invalid extension registry census");
@@ -171,19 +174,52 @@ impl SqlSession for ClientReadSession<'_> {
 }
 
 pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    session.read_rows("SELECT OBJECT_NAME(c.object_id),CONVERT(bigint,c.column_id),c.name,t.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CONVERT(bigint,CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND t.is_user_defined=0 THEN 1 ELSE 0 END) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id WHERE c.object_id IN (OBJECT_ID(N'dbo._ExtensionsInfo',N'U'),OBJECT_ID(N'dbo._ExtensionsInfoNGS',N'U'))", &[], &mut |row| {
+    mssql_layout_checked(session, false)
+}
+
+/// Read-only layout check for `_ExtensionsInfo` / `_ExtensionsInfoNGS`:
+/// requires the 10 fixed native columns identically on both tables and permits
+/// matching trailing 1C data-separation columns (`_DataSeparationUse*`, `_Fld*`).
+pub(super) fn mssql_read_layout(session: &mut dyn SqlSession) -> Result<()> {
+    mssql_layout_checked(session, true)
+}
+
+fn mssql_layout_checked(session: &mut dyn SqlSession, allow_separators: bool) -> Result<()> {
+    let mut seen_core = BTreeSet::new();
+    let mut extras_active: BTreeMap<usize, (String, String, i64, i64, i64, i64)> = BTreeMap::new();
+    let mut extras_next: BTreeMap<usize, (String, String, i64, i64, i64, i64)> = BTreeMap::new();
+    session.read_rows("SELECT OBJECT_NAME(c.object_id),CONVERT(bigint,c.column_id),c.name,t.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CONVERT(bigint,CASE WHEN c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND t.is_user_defined=0 THEN CASE WHEN c.is_nullable=0 THEN 1 ELSE 2 END ELSE 0 END) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id WHERE c.object_id IN (OBJECT_ID(N'dbo._ExtensionsInfo',N'U'),OBJECT_ID(N'dbo._ExtensionsInfoNGS',N'U'))", &[], &mut |row| {
         ensure!(row.values.len()==8, "invalid extension registry catalog result");
         let table = row.text(0)?;
         let ordinal = usize::try_from(row.i64(1)?)?;
-        let expected = ordinal.checked_sub(1).and_then(|ordinal| S::MSSQL_REGISTRY_COLUMNS.get(ordinal));
-        ensure!(matches!(table,"_ExtensionsInfo"|"_ExtensionsInfoNGS") && seen.insert((table.to_owned(),ordinal)), "unclassified extension registry catalog");
-        ensure!(expected==Some(&(row.text(2)?,row.text(3)?,row.i64(4)?,row.i64(5)?,row.i64(6)?)) && row.i64(7)?==1, "unclassified SQL Server extension registry column {table}/{ordinal}");
+        let col_name = row.text(2)?;
+        let sql_type = row.text(3)?;
+        let max_len = row.i64(4)?;
+        let precision = row.i64(5)?;
+        let scale = row.i64(6)?;
+        let flags = row.i64(7)?;
+        ensure!(matches!(table, "_ExtensionsInfo" | "_ExtensionsInfoNGS"), "unclassified extension registry catalog");
+        if let Some(expected) = ordinal.checked_sub(1).and_then(|idx| S::MSSQL_REGISTRY_COLUMNS.get(idx)) {
+            ensure!(seen_core.insert((table.to_owned(), ordinal)), "unclassified extension registry catalog");
+            ensure!(expected == &(col_name, sql_type, max_len, precision, scale) && flags == 1, "unclassified SQL Server extension registry column {table}/{ordinal}");
+        } else if allow_separators
+            && (flags == 1 || (flags == 2 && col_name.starts_with("_Fld")))
+            && S::is_mssql_separator_column(col_name, sql_type, max_len, precision, scale)
+        {
+            let target = if table == "_ExtensionsInfo" { &mut extras_active } else { &mut extras_next };
+            ensure!(target.insert(ordinal, (col_name.to_owned(), sql_type.to_owned(), max_len, precision, scale, flags)).is_none(), "unclassified extension registry catalog");
+        } else {
+            bail!("unclassified SQL Server extension registry column {table}/{ordinal}");
+        }
         Ok(())
     })?;
     ensure!(
-        seen.len() == 2 * S::MSSQL_REGISTRY_COLUMNS.len(),
+        seen_core.len() == 2 * S::MSSQL_REGISTRY_COLUMNS.len(),
         "incomplete extension registry catalog"
+    );
+    ensure!(
+        extras_active == extras_next,
+        "mismatched SQL Server extension registry separator columns"
     );
     Ok(())
 }
@@ -659,5 +695,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mssql_read_layout_admits_matching_separator_columns_and_rejects_mismatch() {
+        struct SepSession {
+            extras_active: Vec<(&'static str, &'static str, i64, i64, i64, i64)>,
+            extras_next: Vec<(&'static str, &'static str, i64, i64, i64, i64)>,
+        }
+        impl SqlSession for SepSession {
+            fn read_rows(
+                &mut self,
+                _: &str,
+                _: &[SqlParam<'_>],
+                each: &mut dyn FnMut(SqlRow) -> Result<()>,
+            ) -> Result<()> {
+                let mut emit = |table: &str,
+                                ordinal: usize,
+                                name: &str,
+                                kind: &str,
+                                width: i64,
+                                prec: i64,
+                                scale: i64,
+                                flags: i64| {
+                    each(SqlRow {
+                        result_set: 0,
+                        values: vec![
+                            SqlValue::Text(table.into()),
+                            SqlValue::Int(ordinal as i64),
+                            SqlValue::Text(name.into()),
+                            SqlValue::Text(kind.into()),
+                            SqlValue::Int(width),
+                            SqlValue::Int(prec),
+                            SqlValue::Int(scale),
+                            SqlValue::Int(flags),
+                        ],
+                    })
+                };
+                for (table, extras) in [
+                    ("_ExtensionsInfo", &self.extras_active),
+                    ("_ExtensionsInfoNGS", &self.extras_next),
+                ] {
+                    for (i, (n, k, w, p, s)) in S::MSSQL_REGISTRY_COLUMNS.iter().enumerate() {
+                        emit(table, i + 1, n, k, *w, *p, *s, 1)?;
+                    }
+                    for (i, (n, k, w, p, s, f)) in extras.iter().enumerate() {
+                        emit(
+                            table,
+                            S::MSSQL_REGISTRY_COLUMNS.len() + i + 1,
+                            n,
+                            k,
+                            *w,
+                            *p,
+                            *s,
+                            *f,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let matching = vec![
+            ("_DataSeparationUse18450", "binary", 1, 0, 0, 1),
+            ("_Fld1092", "numeric", 5, 7, 0, 2),
+        ];
+        let mut ok = SepSession {
+            extras_active: matching.clone(),
+            extras_next: matching.clone(),
+        };
+        mssql_read_layout(&mut ok).unwrap();
+        // Write-side strict layout still refuses separator columns.
+        assert!(mssql_layout(&mut ok).is_err());
+
+        let mut mismatch = SepSession {
+            extras_active: matching,
+            extras_next: vec![],
+        };
+        assert!(
+            mssql_read_layout(&mut mismatch)
+                .unwrap_err()
+                .to_string()
+                .contains("mismatched")
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -18,8 +18,8 @@ use ibcmd_translation::{
     KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, NstrPlaceholderPolicy, Outcome,
     PreviewEntry, PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
     apply_edt_languages, apply_xml_translations, fills_empty_nstr_translations,
-    is_edt_language_manifest, preview_interface, resolve, translate_model_trees, translate_nstr,
-    validate_interface_languages,
+    is_edt_language_manifest, preview_interface, registered_languages, resolve,
+    translate_model_trees, translate_nstr, validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -171,9 +171,18 @@ pub struct TranslateArgs {
     /// Read-only Designer XML of this extension for generated register type IDs.
     #[arg(long, requires = "build")]
     pub build_extension_source: Option<PathBuf>,
+    /// Read-only original .cfe archive of this extension to preserve uncontrolled native properties of adopted objects.
+    #[arg(long, alias = "build-reference-cfe", requires = "build")]
+    pub build_source_cfe: Option<PathBuf>,
     /// Treat missing, empty and unsupported entries as blocking.
     #[arg(long)]
     pub strict: bool,
+    /// Allow unmapped non-translatable resources (such as help, templates, and schemas without dictionary addresses) under --strict.
+    #[arg(long, alias = "allow-unsupported")]
+    pub allow_unmapped_resources: bool,
+    /// Fill missing or empty interface translations (captions and BSL NStr) from the source language.
+    #[arg(long)]
+    pub fill_empty_from_source: bool,
     /// Reproduce Language Tool's interface placeholder mismatches and report their provenance.
     #[arg(long, conflicts_with = "strict")]
     pub language_tool_placeholders: bool,
@@ -196,6 +205,7 @@ pub(crate) struct TranslationInput {
     pub(crate) base_owner: Option<String>,
     pub(crate) scopes: Vec<String>,
     pub(crate) folded_keys: bool,
+    pub(crate) fill_empty_from_source: bool,
 }
 
 pub(crate) fn interface_selection(
@@ -268,6 +278,7 @@ impl TranslateArgs {
             base_owner: self.base_owner.clone(),
             scopes: self.scopes.clone(),
             folded_keys: self.folded_keys,
+            fill_empty_from_source: self.fill_empty_from_source,
         })
     }
 }
@@ -339,6 +350,11 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
     let input = args.resolve_input()?;
+    let fill_empty_from_source = args.fill_empty_from_source || input.fill_empty_from_source;
+    ensure!(
+        !fill_empty_from_source || input.mode == TranslationMode::Interface,
+        "--fill-empty-from-source requires interface translation"
+    );
     ensure!(
         !args.language_tool_placeholders || input.mode == TranslationMode::Interface,
         "--language-tool-placeholders requires interface translation"
@@ -378,7 +394,13 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .base
         .as_ref()
         .map(|path| {
-            let tree = read_tree(input.source_format, path)?;
+            let tree = if input.mode == TranslationMode::Interface
+                && input.source_format == SourceFormat::Edt
+            {
+                base_reference::read_edt_base_envelope(path, &tree)?
+            } else {
+                read_tree(input.source_format, path)?
+            };
             profile.validate(input.source_format, &tree)?;
             Ok::<_, anyhow::Error>(tree)
         })
@@ -434,8 +456,9 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         } else {
             NstrPlaceholderPolicy::Validate
         },
+        fill_empty_from_source,
     };
-    let translated = match input.mode {
+    let (translated, localized_base) = match input.mode {
         TranslationMode::Interface => {
             let (source, base) = if input.source_format == SourceFormat::Edt {
                 let source =
@@ -443,9 +466,22 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
                 let base = base
                     .as_ref()
                     .zip(base_owner.as_deref())
-                    .map(|(tree, owner)| apply_edt_languages(tree, &projects, owner))
-                    .transpose()
-                    .map_err(anyhow::Error::msg)?;
+                    .map(|(base_tree, base_owner)| -> Result<Cow<'_, SourceTree>> {
+                        let base_with_languages =
+                            apply_edt_languages(base_tree, &projects, base_owner)
+                                .map_err(anyhow::Error::msg)?;
+                        localize_adopted_base_form_captions(
+                            &tree,
+                            base_with_languages,
+                            input.base.as_deref(),
+                            base_owner,
+                            &projects,
+                            &options,
+                            &input.selection,
+                            input.folded_keys,
+                        )
+                    })
+                    .transpose()?;
                 (source, base)
             } else {
                 (Cow::Borrowed(&tree), base.as_ref().map(Cow::Borrowed))
@@ -458,13 +494,15 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             if args.dry_run {
                 return Ok(None);
             }
-            translate_interface(
+            let translated = translate_interface(
                 &source,
                 base.as_deref(),
                 &projects,
                 &options,
                 &input.selection,
-            )?
+            )?;
+            let localized_base = base.map(Cow::into_owned);
+            (translated, localized_base)
         }
         TranslationMode::Model => {
             let translated = translate_model(
@@ -478,7 +516,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             if args.dry_run {
                 return Ok(None);
             }
-            translated
+            (translated, None)
         }
     };
     let translated = if input.source_format == SourceFormat::Edt {
@@ -529,9 +567,15 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         crate::extension::base_context::require_separate_destination(path, &destination)?;
     }
     let (edt_base, base_error) = match edt_base_path
-        .zip(base.as_ref())
-        .map(|(path, base)| {
-            base_reference::prepare(base, stage.path(), &input.source_profile).with_context(|| {
+        .map(|path| {
+            base_reference::prepare_from_edt_dir(
+                path,
+                &translated,
+                stage.path(),
+                &input.source_profile,
+                localized_base.as_ref(),
+            )
+            .with_context(|| {
                 format!(
                     "prepare compiler context from EDT project {}",
                     path.display()
@@ -579,6 +623,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             source_version: profile.xml,
             base_source: build_base_source,
             extension_source: args.build_extension_source.clone(),
+            source_cfe: args.build_source_cfe.clone(),
             target_profile: String::new(),
             profile_dir: None,
             revision: CfRevision::Format16,
@@ -598,7 +643,11 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             report.errors.push(format!("{error:#}"));
         }
     }
-    build?;
+    if let super::cf::CfCommandReport::Bootstrap(bootstrap) = build? {
+        for warning in bootstrap.warnings {
+            report.warnings.push(warning.message);
+        }
+    }
     Ok(Some(output.clone()))
 }
 
@@ -638,6 +687,9 @@ fn check_inventory(
             if writable_owner.is_some_and(|owner| owner != entry.location.owner) {
                 return false;
             }
+            if args.allow_unmapped_resources && is_unmapped_resource(entry) {
+                return false;
+            }
             args.strict
                 && matches!(
                     entry.status,
@@ -665,6 +717,16 @@ fn check_inventory(
         "translation blocked by {blocked} report entries"
     );
     Ok(())
+}
+
+fn is_unmapped_resource(entry: &PreviewEntry) -> bool {
+    entry.status == PreviewStatus::Unsupported
+        && entry.location.key.is_none()
+        && entry.target_language.is_none()
+        && entry
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with("has no dictionary address"))
 }
 
 fn translate_model(
@@ -904,6 +966,100 @@ fn in_scope(resource: &str, scopes: &[&str]) -> bool {
         })
 }
 
+/// Localizes captions of the owning base configuration's adopted forms in
+/// memory when `--base` and a matching `base_owner` dictionary are supplied.
+///
+/// Only forms paired with a `BaseForm/Form.form` snapshot in the extension are
+/// translated (detached forms stay untouched so authored-layout proof matches
+/// the original base form). This removes the need to pre-translate and rewrite
+/// the entire main EDT configuration to disk before translating an extension.
+#[allow(clippy::too_many_arguments)]
+fn localize_adopted_base_form_captions<'a>(
+    extension: &SourceTree,
+    base: Cow<'a, SourceTree>,
+    base_dir: Option<&Path>,
+    base_owner: &str,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: &InterfaceSelection,
+    folded_keys: bool,
+) -> Result<Cow<'a, SourceTree>> {
+    if !projects.iter().any(|project| project.owner() == base_owner) {
+        return Ok(base);
+    }
+    let captions = selection.targets_for(options.target_languages, InterfacePart::Captions);
+    if captions.is_empty() {
+        return Ok(base);
+    }
+    let base_registered =
+        registered_languages(&base, TranslationSourceFormat::Edt).map_err(anyhow::Error::msg)?;
+    let base_targets: Vec<&str> = captions
+        .into_iter()
+        .filter(|code| base_registered.contains_key(&code.to_ascii_lowercase()))
+        .collect();
+    if base_targets.is_empty() {
+        return Ok(base);
+    }
+    let base_entries: BTreeSet<&str> = base
+        .entries()
+        .iter()
+        .map(|entry| entry.path().as_str())
+        .collect();
+    let mut scope_strings = Vec::new();
+    for entry in extension.entries() {
+        let Some(stem) = entry.path().as_str().strip_suffix("/BaseForm/Form.form") else {
+            continue;
+        };
+        let Some(relative) = stem.strip_prefix("src/") else {
+            continue;
+        };
+        let base_form_path = format!("{stem}/Form.form");
+        if !base_entries.contains(base_form_path.as_str()) {
+            continue;
+        }
+        let scope = format!("{relative}/Form");
+        if in_scope(&scope, options.scopes) {
+            scope_strings.push(scope);
+        }
+    }
+    if scope_strings.is_empty() {
+        return Ok(base);
+    }
+    let base_preferences = base_dir
+        .map(StoragePreferences::read)
+        .transpose()?
+        .flatten();
+    let base_storages = base_preferences.as_ref().map_or_else(
+        || default_storages(Domain::Interface),
+        |value| value.for_domain(Domain::Interface),
+    );
+    let base_owners = [base_owner];
+    let base_scopes: Vec<&str> = scope_strings.iter().map(String::as_str).collect();
+    let base_options = PreviewOptions {
+        format: TranslationSourceFormat::Edt,
+        owners: &base_owners,
+        domain: Domain::Interface,
+        source_language: options.source_language,
+        target_languages: &base_targets,
+        storages: base_storages,
+        key_case: if folded_keys {
+            KeyCase::Folded
+        } else {
+            KeyCase::LanguageToolContext {
+                case_sensitive: base_preferences
+                    .as_ref()
+                    .is_some_and(StoragePreferences::interface_context_case_sensitive),
+            }
+        },
+        scopes: &base_scopes,
+        placeholder_policy: options.placeholder_policy,
+        fill_empty_from_source: options.fill_empty_from_source,
+    };
+    let translated =
+        apply_xml_translations(&base, None, projects, &base_options).map_err(anyhow::Error::msg)?;
+    Ok(Cow::Owned(translated.tree))
+}
+
 fn translate_interface(
     tree: &SourceTree,
     base: Option<&SourceTree>,
@@ -929,8 +1085,9 @@ fn translate_interface(
     if nstr.is_empty() {
         return Ok(tree.into_owned());
     }
-    let fill_from_source = fills_empty_nstr_translations(&tree, options.format, options.storages)
-        .map_err(anyhow::Error::msg)?;
+    let fill_from_source = options.fill_empty_from_source
+        || fills_empty_nstr_translations(&tree, options.format, options.storages)
+            .map_err(anyhow::Error::msg)?;
     let mut entries = Vec::with_capacity(tree.entries().len());
     for entry in tree.entries() {
         if entry.kind() != SourceKind::Module {

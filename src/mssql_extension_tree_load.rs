@@ -183,7 +183,16 @@ fn compile_tree_edit_from_export(
         return Ok(None);
     }
     let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
-    let version_edit = root_edit.version;
+    let default_roles_uuids = match &root_edit.default_roles {
+        Some(roles_edit) => Some(resolve_default_role_uuids(
+            input_dir,
+            &root_edit,
+            roles_edit.new.as_deref(),
+        )?),
+        None => None,
+    };
+    let version_edit = root_edit.version.clone();
+    let root_patched = root_edit.has_property_edits();
 
     let base_rows = active
         .entries()
@@ -195,19 +204,20 @@ fn compile_tree_edit_from_export(
             )
         })
         .collect::<HashMap<_, _>>();
-    // The generic configuration patcher edits its header, not Version. Keep
-    // the root out of that compile and replace only its evidenced scalar.
+    // The generic configuration patcher edits its header, not Version or
+    // adopted DefaultRoles. Keep the root out of that compile and patch only
+    // its evidenced fields.
     let compile_diff = TreeDiff {
         changed: diff
             .changed
             .iter()
-            .filter(|path| version_edit.is_none() || path.as_str() != "Configuration.xml")
+            .filter(|path| !root_patched || path.as_str() != "Configuration.xml")
             .cloned()
             .collect(),
         added: diff.added.clone(),
         removed: diff.removed.clone(),
     };
-    let version_row = if let Some((old, new)) = &version_edit {
+    let root_base = if root_patched {
         let key = keys
             .get("Configuration.xml")
             .context("the active export does not name the root row")?;
@@ -215,9 +225,9 @@ fn compile_tree_edit_from_export(
             .get(key)
             .context("the active image has no root row")?;
         // Keep the base only as a fallback. Added child descriptors cause
-        // compile_edit to rewrite the root's collections; Version must be
-        // applied to that result rather than replacing it with the old root.
-        Some((key.clone(), packed.clone(), old.clone(), new.clone()))
+        // compile_edit to rewrite the root's collections; root property edits
+        // must be applied to that result rather than replacing it with the old root.
+        Some((key.clone(), packed.clone()))
     } else {
         None
     };
@@ -241,9 +251,17 @@ fn compile_tree_edit_from_export(
         }
     })
     .context("failed to compile the changed objects")?;
-    if let Some((key, base, old, new)) = version_row {
-        let current = edit.rows.get(&key).unwrap_or(&base);
-        let packed = patch_root_version(current, &key, &old, &new)?;
+    if let Some((key, base)) = root_base {
+        let mut packed = edit.rows.get(&key).cloned().unwrap_or(base);
+        if let Some((old, new)) = &version_edit {
+            packed = patch_root_version(&packed, &key, old, new)?;
+        }
+        if let Some(new_roles) = &default_roles_uuids {
+            packed = patch_root_default_roles(&packed, &key, new_roles.as_deref())?;
+        }
+        if root_edit.has_text_property_edits() {
+            packed = patch_root_text_properties(&packed, &key, &root_edit)?;
+        }
         edit.rows.insert(key, packed);
         edit.prefixes.insert("Configuration.xml".to_owned());
     }
@@ -966,7 +984,7 @@ fn root_policy(
 }
 #[cfg(test)]
 fn root_children_change(active: &str, tree: &str, all_families: bool) -> bool {
-    root_policy(active, tree, all_families).is_ok_and(|edit| edit.version.is_none())
+    root_policy(active, tree, all_families).is_ok_and(|edit| !edit.has_property_edits())
 }
 #[cfg(test)]
 fn root_version_edit(active: &str, tree: &str) -> Option<(String, String)> {
@@ -1005,7 +1023,10 @@ fn patch_root_version(packed: &[u8], key: &str, old: &str, new: &str) -> Result<
     crate::module_blob::deflate_raw(text.as_bytes())
 }
 
-fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Range<usize>)> {
+fn root_properties_ranges(
+    packed: &[u8],
+    key: &str,
+) -> Result<(String, Vec<std::ops::Range<usize>>)> {
     use crate::module_blob::{inflate_raw, scan_braced_fields};
     let text =
         String::from_utf8(inflate_raw(packed)?).context("the extension root is not UTF-8")?;
@@ -1048,8 +1069,222 @@ fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Ran
     {
         bail!("unsupported extension root properties layout");
     }
+    Ok((text, properties))
+}
+
+fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Range<usize>)> {
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
+    let (text, properties) = root_properties_ranges(packed, key)?;
     let version = properties[L::VERSION].clone();
     Ok((text, version))
+}
+
+pub(crate) fn resolve_default_role_uuids(
+    root: &Path,
+    edit: &ibcmd_xml::extension_root::ExtensionRootEdit,
+    roles: Option<&[String]>,
+) -> Result<Option<Vec<uuid::Uuid>>> {
+    let Some(roles) = roles else {
+        return Ok(None);
+    };
+    let mut uuids = Vec::with_capacity(roles.len());
+    for role in roles {
+        let name = role
+            .strip_prefix("Role.")
+            .with_context(|| format!("DefaultRoles item {role:?} is not a Role reference"))?;
+        let reference = ibcmd_xml::extension_root::RootChildReference {
+            kind: "Role".to_owned(),
+            name: name.to_owned(),
+        };
+        ensure!(
+            edit.retained_children.contains(&reference) || edit.added_children.contains(&reference),
+            "DefaultRoles references Role.{name}, which is not listed in Configuration.xml ChildObjects"
+        );
+        let path = format!("Roles/{name}.xml");
+        uuids.push(descriptor_identity(root, &path, &reference)?);
+    }
+    Ok(Some(uuids))
+}
+
+/// Patch the extension root's adopted `DefaultRoles` control flag (in header
+/// member 1) and role list (member 39) while preserving every other byte of
+/// the native root tuple verbatim.
+pub(crate) fn patch_root_default_roles(
+    packed: &[u8],
+    key: &str,
+    new_roles: Option<&[uuid::Uuid]>,
+) -> Result<Vec<u8>> {
+    use crate::module_blob::scan_braced_fields;
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
+
+    let (mut text, properties) = root_properties_ranges(packed, key)?;
+    let default_roles_range = properties[L::DEFAULT_ROLES].clone();
+    let existing_list = scan_braced_fields(&text, default_roles_range.start)
+        .context("unsupported extension root DefaultRoles tuple")?;
+    ensure!(
+        existing_list.len() >= 2 && text[existing_list[0].clone()].trim() == "0",
+        "unsupported extension root DefaultRoles format"
+    );
+
+    let header_wrapper = scan_braced_fields(&text, properties[L::HEADER].start)
+        .context("unsupported extension root header wrapper")?;
+    ensure!(
+        header_wrapper.len() == 2 && text[header_wrapper[0].clone()].trim() == "0",
+        "unsupported extension root header wrapper layout"
+    );
+    let header = scan_braced_fields(&text, header_wrapper[1].start)
+        .context("unsupported extension root header tuple")?;
+    ensure!(
+        header.len() >= 7 && text[header[5].clone()].trim() == "1",
+        "extension root header is not adopted"
+    );
+    let count: usize = text[header[6].clone()]
+        .trim()
+        .parse()
+        .context("invalid adopted property count in extension root header")?;
+    let pairs_end_index = 7 + count * 2;
+    ensure!(
+        header.len() == pairs_end_index || header.len() == pairs_end_index + 2,
+        "unsupported adopted property list length in extension root header"
+    );
+    let existing_pair = (0..count).find(|&i| {
+        text[header[7 + i * 2].clone()]
+            .trim()
+            .eq_ignore_ascii_case(L::DEFAULT_ROLES_PROPERTY_GUID)
+    });
+
+    // Apply edits from highest byte offset to lowest so earlier ranges stay valid.
+    let encoded_roles = match new_roles {
+        None | Some([]) => "{0,0}".to_owned(),
+        Some(uuids) => {
+            let mut out = format!("{{0,{}", uuids.len());
+            for id in uuids {
+                out.push_str(&format!(",{{\"#\",{},{{1,{id}}}}}", L::ROLE_CLASS_GUID));
+            }
+            out.push('}');
+            out
+        }
+    };
+    text.replace_range(default_roles_range, &encoded_roles);
+
+    match (new_roles.is_some(), existing_pair) {
+        (true, Some(pair_index)) => {
+            let state_range = header[8 + pair_index * 2].clone();
+            if text[state_range.clone()].trim() == "0" {
+                text.replace_range(state_range, "3");
+            }
+        }
+        (true, None) => {
+            let insert_at = header[pairs_end_index - 1].end;
+            text.insert_str(insert_at, &format!(",{},3", L::DEFAULT_ROLES_PROPERTY_GUID));
+            text.replace_range(header[6].clone(), &(count + 1).to_string());
+        }
+        (false, Some(pair_index)) => {
+            let guid_index = 7 + pair_index * 2;
+            let state_index = 8 + pair_index * 2;
+            let remove_start = header[guid_index - 1].end;
+            let remove_end = header[state_index].end;
+            text.replace_range(remove_start..remove_end, "");
+            text.replace_range(header[6].clone(), &(count - 1).to_string());
+        }
+        (false, None) => {}
+    }
+
+    crate::module_blob::deflate_raw(text.as_bytes())
+}
+
+fn format_1c_quoted_string(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push_str("\r\n");
+            }
+            '\n' => normalized.push_str("\r\n"),
+            '"' => normalized.push_str("\"\""),
+            other => normalized.push(other),
+        }
+    }
+    format!("\"{normalized}\"")
+}
+
+fn format_1c_localized_string(items: &[ibcmd_xml::extension_root::LocalizedItem]) -> String {
+    if items.is_empty() {
+        return "{0}".to_owned();
+    }
+    let mut out = format!("{{{}", items.len());
+    for item in items {
+        out.push(',');
+        out.push_str(&format_1c_quoted_string(&item.lang));
+        out.push(',');
+        out.push_str(&format_1c_quoted_string(&item.content));
+    }
+    out.push('}');
+    out
+}
+
+/// Patches fixed string and multilingual root properties (`Synonym`, `Comment`,
+/// `BriefInformation`, `DetailedInformation`) in an extension root descriptor
+/// blob while preserving every other field and header entry byte-for-byte.
+pub(crate) fn patch_root_text_properties(
+    packed: &[u8],
+    key: &str,
+    edit: &ibcmd_xml::extension_root::ExtensionRootEdit,
+) -> Result<Vec<u8>> {
+    use crate::module_blob::scan_braced_fields;
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
+
+    let (mut text, properties) = root_properties_ranges(packed, key)?;
+    let header_wrapper = scan_braced_fields(&text, properties[L::HEADER].start)
+        .context("unsupported extension root header wrapper")?;
+    ensure!(
+        header_wrapper.len() == 2 && text[header_wrapper[0].clone()].trim() == "0",
+        "unsupported extension root header wrapper layout"
+    );
+    let header = scan_braced_fields(&text, header_wrapper[1].start)
+        .context("unsupported extension root header tuple")?;
+    ensure!(
+        header.len() >= 7 && text[header[5].clone()].trim() == "1",
+        "extension root header is not adopted"
+    );
+
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    if let Some(synonym) = &edit.synonym {
+        replacements.push((
+            header[L::HEADER_SYNONYM].clone(),
+            format_1c_localized_string(&synonym.new),
+        ));
+    }
+    if let Some((_, new_comment)) = &edit.comment {
+        replacements.push((
+            header[L::HEADER_COMMENT].clone(),
+            format_1c_quoted_string(new_comment),
+        ));
+    }
+    if let Some(detailed) = &edit.detailed_information {
+        replacements.push((
+            properties[L::DETAILED_INFORMATION].clone(),
+            format_1c_localized_string(&detailed.new),
+        ));
+    }
+    if let Some(brief) = &edit.brief_information {
+        replacements.push((
+            properties[L::BRIEF_INFORMATION].clone(),
+            format_1c_localized_string(&brief.new),
+        ));
+    }
+
+    // Apply from highest byte offset to lowest so earlier ranges stay valid.
+    replacements.sort_by(|left, right| right.0.start.cmp(&left.0.start));
+    for (range, replacement) in replacements {
+        text.replace_range(range, &replacement);
+    }
+
+    crate::module_blob::deflate_raw(text.as_bytes())
 }
 
 /// Complete verified first-stage source patch. The chosen root slot must
@@ -1129,6 +1364,198 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn native_root_default_roles_patch_round_trips_controlled_and_uncontrolled_states() {
+        use crate::module_blob::{deflate_raw, inflate_raw};
+        const BASE: &str =
+            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
+        let key = "771688e2-4830-4129-94b9-8b18fb96ae8f";
+        let packed = deflate_raw(BASE.as_bytes()).unwrap();
+        let role_a = uuid::Uuid::parse_str("3a54bc9a-0ef6-4392-951a-941e9a29f8eb").unwrap();
+        let role_b = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+
+        // 1. Replace existing single role with two roles (already controlled, count stays 6).
+        let two = patch_root_default_roles(&packed, key, Some(&[role_a, role_b])).unwrap();
+        let two_text = String::from_utf8(inflate_raw(&two).unwrap()).unwrap();
+        assert!(two_text.contains(&format!(
+            "{{0,2,{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_a}}}}},{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_b}}}}}}}"
+        )));
+        assert!(two_text.contains("1,6,"));
+        assert!(two_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
+
+        // 2. Clear to controlled empty <DefaultRoles/>.
+        let empty = patch_root_default_roles(&two, key, Some(&[])).unwrap();
+        let empty_text = String::from_utf8(inflate_raw(&empty).unwrap()).unwrap();
+        assert!(empty_text.contains("{0,0}"));
+        assert!(empty_text.contains("1,6,"));
+        assert!(empty_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
+
+        // 3. Remove DefaultRoles control entirely (count decrements 6 -> 5, GUID removed).
+        let uncontrolled = patch_root_default_roles(&empty, key, None).unwrap();
+        let uncontrolled_text = String::from_utf8(inflate_raw(&uncontrolled).unwrap()).unwrap();
+        assert!(uncontrolled_text.contains("1,5,"));
+        assert!(!uncontrolled_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055"));
+
+        // 4. Re-add DefaultRoles control from uncontrolled state (count increments 5 -> 6, GUID added with state 3).
+        let recontrolled = patch_root_default_roles(&uncontrolled, key, Some(&[role_b])).unwrap();
+        let recontrolled_text = String::from_utf8(inflate_raw(&recontrolled).unwrap()).unwrap();
+        assert!(recontrolled_text.contains("1,6,"));
+        assert!(recontrolled_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
+        assert!(recontrolled_text.contains(&format!(
+            "{{0,1,{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_b}}}}}}}"
+        )));
+    }
+
+    #[test]
+    fn native_root_text_properties_patch_round_trips_multilingual_and_comment_fields() {
+        use crate::module_blob::{deflate_raw, inflate_raw};
+        use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
+        use ibcmd_xml::extension_root::{ExtensionRootEdit, LocalizedItem, LocalizedStringEdit};
+
+        const BASE: &str =
+            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
+        let key = "771688e2-4830-4129-94b9-8b18fb96ae8f";
+        let packed = deflate_raw(BASE.as_bytes()).unwrap();
+
+        let edit = ExtensionRootEdit {
+            version: None,
+            default_roles: None,
+            synonym: Some(LocalizedStringEdit {
+                old: vec![LocalizedItem {
+                    lang: "ru".into(),
+                    content: "ServiceDesk".into(),
+                }],
+                new: vec![
+                    LocalizedItem {
+                        lang: "en".into(),
+                        content: "Sample \"Ext\"".into(),
+                    },
+                    LocalizedItem {
+                        lang: "ro".into(),
+                        content: "Extensie exemplu".into(),
+                    },
+                    LocalizedItem {
+                        lang: "ru".into(),
+                        content: "Пример расширения".into(),
+                    },
+                ],
+            }),
+            comment: Some((String::new(), "Line 1\nLine \"2\"".into())),
+            brief_information: Some(LocalizedStringEdit {
+                old: Vec::new(),
+                new: vec![
+                    LocalizedItem {
+                        lang: "en".into(),
+                        content: "Brief EN".into(),
+                    },
+                    LocalizedItem {
+                        lang: "ru".into(),
+                        content: "Кратко RU".into(),
+                    },
+                ],
+            }),
+            detailed_information: Some(LocalizedStringEdit {
+                old: Vec::new(),
+                new: vec![
+                    LocalizedItem {
+                        lang: "en".into(),
+                        content: "Detailed\nEN".into(),
+                    },
+                    LocalizedItem {
+                        lang: "ro".into(),
+                        content: "Detaliat RO".into(),
+                    },
+                ],
+            }),
+            retained_children: Vec::new(),
+            added_children: Vec::new(),
+            removed_children: Vec::new(),
+        };
+
+        let decode_loc = |node: &Brace, _name: &str| {
+            let list = node.as_list().unwrap();
+            let count: usize = list[0].as_atom().unwrap().parse().unwrap();
+            assert_eq!(list.len(), 1 + count * 2);
+            list[1..]
+                .chunks_exact(2)
+                .map(|pair| {
+                    (
+                        pair[0].as_str().unwrap().to_owned(),
+                        pair[1].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let patched = patch_root_text_properties(&packed, key, &edit).unwrap();
+        let plain = inflate_raw(&patched).unwrap();
+        let tree = parse_row(&plain).unwrap();
+        let props = tree.at(&[3, 1, 1]).unwrap();
+        let header = props.at(&[1, 1]).unwrap();
+
+        assert_eq!(
+            header.at(&[4]).and_then(Brace::as_str),
+            Some("Line 1\r\nLine \"2\"")
+        );
+        assert_eq!(
+            decode_loc(header.at(&[3]).unwrap(), "Synonym"),
+            vec![
+                ("en".into(), "Sample \"Ext\"".into()),
+                ("ro".into(), "Extensie exemplu".into()),
+                ("ru".into(), "Пример расширения".into()),
+            ]
+        );
+        assert_eq!(
+            decode_loc(props.at(&[4]).unwrap(), "DetailedInformation"),
+            vec![
+                ("en".into(), "Detailed\r\nEN".into()),
+                ("ro".into(), "Detaliat RO".into()),
+            ]
+        );
+        assert_eq!(
+            decode_loc(props.at(&[5]).unwrap(), "BriefInformation"),
+            vec![
+                ("en".into(), "Brief EN".into()),
+                ("ru".into(), "Кратко RU".into()),
+            ]
+        );
+        // Untouched root fields (Version, DefaultRoles, adopted header) remain intact.
+        assert_eq!(props.at(&[15]).and_then(Brace::as_str), Some("1.7.0.0"));
+        assert_eq!(header.at(&[5]).and_then(Brace::as_atom), Some("1"));
+        assert_eq!(header.at(&[6]).and_then(Brace::as_atom), Some("6"));
+
+        // Clearing back to empty localized strings and empty comment works cleanly.
+        let clear = ExtensionRootEdit {
+            version: None,
+            default_roles: None,
+            synonym: Some(LocalizedStringEdit {
+                old: edit.synonym.unwrap().new,
+                new: Vec::new(),
+            }),
+            comment: Some(("Line 1\nLine \"2\"".into(), String::new())),
+            brief_information: Some(LocalizedStringEdit {
+                old: edit.brief_information.unwrap().new,
+                new: Vec::new(),
+            }),
+            detailed_information: Some(LocalizedStringEdit {
+                old: edit.detailed_information.unwrap().new,
+                new: Vec::new(),
+            }),
+            retained_children: Vec::new(),
+            added_children: Vec::new(),
+            removed_children: Vec::new(),
+        };
+        let cleared = patch_root_text_properties(&patched, key, &clear).unwrap();
+        let cleared_plain = inflate_raw(&cleared).unwrap();
+        let cleared_tree = parse_row(&cleared_plain).unwrap();
+        let cleared_props = cleared_tree.at(&[3, 1, 1]).unwrap();
+        let cleared_header = cleared_props.at(&[1, 1]).unwrap();
+        assert_eq!(cleared_header.at(&[4]).and_then(Brace::as_str), Some(""));
+        assert!(decode_loc(cleared_header.at(&[3]).unwrap(), "Synonym").is_empty());
+        assert!(decode_loc(cleared_props.at(&[4]).unwrap(), "DetailedInformation").is_empty());
+        assert!(decode_loc(cleared_props.at(&[5]).unwrap(), "BriefInformation").is_empty());
     }
 
     fn diff(changed: &[&str], added: &[&str], removed: &[&str]) -> TreeDiff {

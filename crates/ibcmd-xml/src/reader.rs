@@ -74,7 +74,7 @@ impl XmlReader {
     /// retaining a node for every cell of a large XML source asset.
     /// Uses the same lexical and document checks as `from_slice`.
     pub fn inspect_slice(input: &[u8]) -> Result<QName, XmlError> {
-        Ok(Self::parse(input, false)?.root().name().clone())
+        inspection::inspect_slice(input)
     }
 
     /// Inspects a complete UTF-8 source using two streaming passes.
