@@ -2789,3 +2789,92 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
     );
     assert_eq!(fs::read(mixed_db.join("1Cv8.1CD")).unwrap(), mixed_before);
 }
+
+#[test]
+fn archive_export_import_and_dropin_flags_roundtrip_end_to_end() {
+    let (root, db) = lab("archive-roundtrip");
+
+    // 1. Export full main config to directory AND to ZIP archive, verify round-trip.
+    let dir_out = root.join("main-dir");
+    let zip_out = root.join("main.zip");
+    ok(&run(&db, &[], &[dir_out.as_os_str().to_owned()]));
+    ok(&run(&db, &["--archive"], &[zip_out.as_os_str().to_owned()]));
+    assert!(zip_out.is_file());
+
+    // 2. Export selected object to ZIP archive with --ignore-unresolved-refs.
+    let obj_zip = root.join("obj.zip");
+    ok(&run(
+        &db,
+        &["objects", "--archive", "--ignore-unresolved-refs"],
+        &[
+            opt("out", &obj_zip),
+            "CommonModule.ФайловаяБазаПроверка".into(),
+        ],
+    ));
+    assert!(obj_zip.is_file());
+
+    // 3. Import full config from ZIP archive with --threads=2 into a fresh copy of the DB.
+    let db_import = root.join("db-import");
+    fs::create_dir(&db_import).unwrap();
+    fs::copy(db.join("1Cv8.1CD"), db_import.join("1Cv8.1CD")).unwrap();
+    let import_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--platform=8.5.1.1529",
+            "--threads=2",
+        ])
+        .arg(opt("db-path", &db_import))
+        .arg(&zip_out)
+        .output()
+        .unwrap();
+    ok(&import_out);
+    let after_import = root.join("after-import");
+    ok(&run(
+        &db_import,
+        &[],
+        &[after_import.as_os_str().to_owned()],
+    ));
+    assert_eq!(tree(&after_import), tree(&dir_out));
+
+    // 4. Import selected file from ZIP archive via `import files --archive=<zip>`.
+    let db_files = root.join("db-files");
+    fs::create_dir(&db_files).unwrap();
+    fs::copy(db.join("1Cv8.1CD"), db_files.join("1Cv8.1CD")).unwrap();
+    let files_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "files",
+            "--platform=8.5.1.1529",
+            "--threads=2",
+        ])
+        .arg(opt("db-path", &db_files))
+        .arg(opt("archive", &obj_zip))
+        .arg("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl")
+        .output()
+        .unwrap();
+    ok(&files_out);
+
+    // 5. `config save` + `config load --force` round-trip.
+    let saved_cf = root.join("saved.cf");
+    let save_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "save"])
+        .arg(opt("db-path", &db))
+        .arg(&saved_cf)
+        .output()
+        .unwrap();
+    ok(&save_out);
+    let db_load = root.join("db-load");
+    fs::create_dir(&db_load).unwrap();
+    fs::copy(db.join("1Cv8.1CD"), db_load.join("1Cv8.1CD")).unwrap();
+    let load_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "load", "--force"])
+        .arg(opt("db-path", &db_load))
+        .arg(&saved_cf)
+        .output()
+        .unwrap();
+    ok(&load_out);
+}

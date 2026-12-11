@@ -1756,11 +1756,6 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
 fn unsupported_options_and_malformed_lines_are_refused() {
     let out = TempDir::new("options");
     for (option, code, needle) in [
-        (
-            "--archive",
-            UNSUPPORTED,
-            "Параметр `--archive` команды `infobase config export`",
-        ),
         ("--file=a.cf", UNSUPPORTED, "Параметр `--file`"),
         ("--sync=1", MALFORMED, "Ошибка разбора параметра: sync"),
         (
@@ -1891,7 +1886,7 @@ fn unsupported_options_and_malformed_lines_are_refused() {
     );
     let archive = out.path().join("tree.zip");
     fs::write(&archive, b"PK").unwrap();
-    assert_refused(
+    assert_exit(
         &[
             "infobase",
             "config",
@@ -1899,7 +1894,8 @@ fn unsupported_options_and_malformed_lines_are_refused() {
             "--db-name=b",
             archive.to_str().unwrap(),
         ],
-        "Импорт конфигурации из архива",
+        FAILED,
+        "file is not a valid ZIP archive",
     );
 }
 

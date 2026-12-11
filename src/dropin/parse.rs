@@ -250,6 +250,7 @@ const EXPORT_OBJECTS_OPTIONS: &[OptSpec] = &[
 const IMPORT_OPTIONS: &[OptSpec] = &[
     valued(Opt::Out, &["out"], Some('o')),
     valued(Opt::Extension, &["extension"], Some('e')),
+    valued(Opt::Threads, &["threads"], Some('T')),
     valued(Opt::SourceFormat, &["source-format"], None),
     valued(Opt::SourceProfile, &["source-profile"], None),
     flag(Opt::BaseFree, &["base-free"], None),
@@ -257,16 +258,15 @@ const IMPORT_OPTIONS: &[OptSpec] = &[
     flag(Opt::NoVerify, &["no-verify"], None),
 ];
 
-/// `config import files --base-dir=<dir> [--partial] [--no-check] <files>`:
-/// the options the lab's scripts give the platform
-/// (`scripts/apply-trace/lab/validate_sparse_import.ps1`,
-/// `scripts/restructure-lab/import_files.ps1`) and the issue's syntax
-/// (Untru/ibcmd-rs#363). The platform's own help for them is not recorded.
+/// `config import files (--base-dir=<dir> | --archive=<file.zip>) [--partial] [--no-check] <files>`
 const IMPORT_FILES_OPTIONS: &[OptSpec] = &[
     valued(Opt::BaseDir, &["base-dir"], None),
+    valued(Opt::Archive, &["archive"], None),
     flag(Opt::Partial, &["partial"], None),
     flag(Opt::NoCheck, &["no-check"], None),
 ];
+
+const IMPORT_ALL_EXTENSIONS_OPTIONS: &[OptSpec] = &[flag(Opt::NoCheck, &["no-check"], None)];
 
 /// `config save [--db] [--extension=<name>] <path>`: the native options (the
 /// issue's syntax, Untru/ibcmd-rs#352); settled named extensions save as CFE.
@@ -275,9 +275,12 @@ const SAVE_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
 ];
 
-/// `config load`: the main configuration replaced by a `.cf`; an
-/// extension's is refused.
-const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
+/// `config load [--force] [--extension=<name>] <path>`.
+const LOAD_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Force, &["force"], Some('F')),
+];
+const EXTENSION_ONLY_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 const EXTENSION_INFO_OPTIONS: &[OptSpec] = &[valued(Opt::ExtensionName, &["name"], None)];
 const EXTENSION_UPDATE_OPTIONS: &[OptSpec] = &[
     valued(Opt::ExtensionName, &["name"], None),
@@ -448,7 +451,7 @@ pub static INFOBASE: Node = Node {
                     name: "reset",
                     summary: "Возврат к конфигурации базы данных",
                     kind: NodeKind::Reset,
-                    options: LOAD_OPTIONS,
+                    options: EXTENSION_ONLY_OPTIONS,
                     children: &[],
                 },
                 Node {
@@ -511,7 +514,7 @@ pub static INFOBASE: Node = Node {
                             name: "all-extensions",
                             summary: "Импорт всех расширений конфигурации из XML",
                             kind: NodeKind::ImportAllExtensions,
-                            options: &[],
+                            options: IMPORT_ALL_EXTENSIONS_OPTIONS,
                             children: &[],
                         },
                     ],
@@ -577,7 +580,7 @@ pub static INFOBASE: Node = Node {
                     name: "generation-id",
                     summary: "Получить идентификатор поколения конфигурации",
                     kind: NodeKind::GenerationId,
-                    options: LOAD_OPTIONS,
+                    options: EXTENSION_ONLY_OPTIONS,
                     children: &[],
                 },
                 unsupported("sign", "Цифровая подпись конфигурации/расширения"),
@@ -697,7 +700,9 @@ pub struct ExportRequest {
     pub base: Option<PathBuf>,
     /// `--sync`: the directory is brought in line with the configuration.
     pub sync: bool,
-    /// The directory as given.
+    /// `--archive` / `-A`: write a ZIP archive instead of a directory.
+    pub archive: bool,
+    /// The directory or archive file as given.
     pub path: OsString,
 }
 
@@ -757,6 +762,7 @@ pub enum ImportSourceFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportRequest {
     pub common: Common,
+    pub threads: Option<usize>,
     pub base_free: bool,
     /// `--verify`: check the staged state against the tree (the default).
     pub verify: bool,
@@ -766,7 +772,7 @@ pub struct ImportRequest {
     pub source_format: ImportSourceFormat,
     /// `--source-profile`: explicit EDT profile when `--source-format=edt`.
     pub source_profile: Option<String>,
-    /// The directory as given.
+    /// The directory or ZIP archive as given.
     pub path: OsString,
 }
 
@@ -839,13 +845,16 @@ pub struct ApplyRequest {
     pub backup: BackupPolicy,
 }
 
-/// `infobase config import files --base-dir=<dir> [--partial] [--no-check]
+/// `infobase config import files (--base-dir=<dir> | --archive=<file.zip>) [--partial] [--no-check]
 /// <files>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportFilesRequest {
     pub common: Common,
-    /// `--base-dir`: the directory the files are relative to.
+    pub threads: Option<usize>,
+    /// `--base-dir`: the directory the files are relative to (empty when `--archive` is set).
     pub base_dir: PathBuf,
+    /// `--archive`: ZIP archive holding XML files in place of `--base-dir`.
+    pub archive: Option<PathBuf>,
     /// The files as given.
     pub files: Vec<String>,
     /// `--partial`: the directory holds part of the configuration's files.
@@ -1225,26 +1234,30 @@ fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_owned()));
         }
     }
-    for opt in [
-        Opt::File,
-        Opt::Archive,
-        Opt::Sync,
-        Opt::Force,
-        Opt::IgnoreUnresolvedRefs,
-        Opt::ChartSeriesNames,
-    ] {
-        if let Some(spelled) = scan.spelled(opt) {
+    let kind = match scan.node().kind {
+        NodeKind::ExportInfo => ExportQueryKind::Info,
+        NodeKind::ExportStatus => ExportQueryKind::Status,
+        _ => ExportQueryKind::Objects,
+    };
+    let unsupported_query_opts: &[Opt] = match kind {
+        ExportQueryKind::Objects => &[Opt::File, Opt::Sync, Opt::Force, Opt::ChartSeriesNames],
+        _ => &[
+            Opt::File,
+            Opt::Archive,
+            Opt::Sync,
+            Opt::Force,
+            Opt::IgnoreUnresolvedRefs,
+            Opt::ChartSeriesNames,
+        ],
+    };
+    for opt in unsupported_query_opts {
+        if let Some(spelled) = scan.spelled(*opt) {
             return Err(Refusal::UnsupportedOption {
                 option: spelled.into(),
                 command: scan.command(),
             });
         }
     }
-    let kind = match scan.node().kind {
-        NodeKind::ExportInfo => ExportQueryKind::Info,
-        NodeKind::ExportStatus => ExportQueryKind::Status,
-        _ => ExportQueryKind::Objects,
-    };
     let out = match scan.value(Opt::Out) {
         Some("") => return Err(Refusal::MissingValue("out".into())),
         value => value.map(PathBuf::from),
@@ -1303,6 +1316,7 @@ fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
             extension,
             base: scan.value(Opt::Base).map(PathBuf::from),
             sync: false,
+            archive: scan.has(Opt::Archive),
             path: out.clone().unwrap_or_default().into_os_string(),
         },
         kind,
@@ -1497,7 +1511,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         }
     }
     let unsupported_options: &[Opt] = match node.kind {
-        NodeKind::Export => &[Opt::File, Opt::Archive],
+        NodeKind::Export => &[Opt::File],
         _ => &[Opt::Out],
     };
     for opt in unsupported_options {
@@ -1512,6 +1526,12 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         return Err(Refusal::NativeMalformed(
             "Опции base и sync не могут быть использованы одновременно.".into(),
         ));
+    }
+    if node.kind == NodeKind::Export && scan.has(Opt::Archive) && scan.has(Opt::Sync) {
+        return Err(Refusal::Conflict {
+            first: "--archive".to_string(),
+            second: "--sync".to_string(),
+        });
     }
     let chart_series_names = match scan.value(Opt::ChartSeriesNames) {
         None => crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
@@ -1571,6 +1591,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
                 Some(value) => Some(PathBuf::from(value)),
             },
             sync: scan.has(Opt::Sync),
+            archive: scan.has(Opt::Archive),
             threads: match scan.value(Opt::Threads) {
                 None => None,
                 Some(value) => Some(
@@ -1588,17 +1609,33 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
             path,
         }),
         _ => {
-            let as_path = PathBuf::from(&path);
-            if as_path.is_file() {
-                return Err(Refusal::ImportArchive(as_path));
-            }
             if scan.has(Opt::Verify) && scan.has(Opt::NoVerify) {
                 return Err(Refusal::Conflict {
                     first: "--verify".to_string(),
                     second: "--no-verify".to_string(),
                 });
             }
+            let threads = match scan.value(Opt::Threads) {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|threads| *threads > 0)
+                        .ok_or_else(|| Refusal::InvalidValue {
+                            option: "--threads".to_string(),
+                            value: value.to_string(),
+                        })?,
+                ),
+            };
             let (source_format, source_profile) = parse_import_source_format(&scan)?;
+            if source_format == ImportSourceFormat::Edt && Path::new(&path).is_file() {
+                return Err(Refusal::Unsupported(
+                    "Импорт проекта EDT из архива не поддерживается, укажите каталог проекта EDT"
+                        .to_string(),
+                ));
+            }
             if source_format == ImportSourceFormat::Edt && common.extension.is_some() {
                 return Err(Refusal::Unsupported(
                     "Импорт расширения из проекта EDT (--source-format=edt --extension) пока не поддерживается"
@@ -1607,6 +1644,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
             }
             Invocation::Import(ImportRequest {
                 common,
+                threads,
                 base_free: scan.has(Opt::BaseFree),
                 verify: scan.has(Opt::Verify),
                 no_verify: scan.has(Opt::NoVerify),
@@ -1770,15 +1808,43 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
         }
     }
     let common = common(scan)?;
-    let base_dir = match scan.value(Opt::BaseDir) {
-        None => return Err(Refusal::MissingValue("base-dir".to_string())),
-        Some(value) if value.trim().is_empty() => {
+    let threads = match scan.value(Opt::Threads) {
+        None => None,
+        Some(value) => Some(
+            value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|threads| *threads > 0)
+                .ok_or_else(|| Refusal::InvalidValue {
+                    option: "--threads".to_string(),
+                    value: value.to_string(),
+                })?,
+        ),
+    };
+    if scan.has(Opt::BaseDir) && scan.has(Opt::Archive) {
+        return Err(Refusal::Conflict {
+            first: "--base-dir".to_string(),
+            second: "--archive".to_string(),
+        });
+    }
+    let (base_dir, archive) = match (scan.value(Opt::BaseDir), scan.value(Opt::Archive)) {
+        (None, None) => return Err(Refusal::MissingValue("base-dir".to_string())),
+        (Some(value), None) if value.trim().is_empty() => {
             return Err(Refusal::InvalidValue {
                 option: "--base-dir".to_string(),
                 value: value.to_string(),
             });
         }
-        Some(value) => PathBuf::from(value),
+        (Some(value), None) => (PathBuf::from(value), None),
+        (None, Some(value)) if value.trim().is_empty() => {
+            return Err(Refusal::InvalidValue {
+                option: "--archive".to_string(),
+                value: value.to_string(),
+            });
+        }
+        (None, Some(value)) => (PathBuf::new(), Some(PathBuf::from(value))),
+        (Some(_), Some(_)) => unreachable!("checked above"),
     };
     if scan.arguments.is_empty() {
         return Err(Refusal::MissingValue(
@@ -1787,7 +1853,9 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
     }
     Ok(Invocation::ImportFiles(ImportFilesRequest {
         common,
+        threads,
         base_dir,
+        archive,
         files: scan
             .arguments
             .iter()
@@ -2015,7 +2083,9 @@ fn local_extension_stage(scan: &Scan, named: bool) -> Result<Common, Refusal> {
                 | Opt::SourceVersion
                 | Opt::Data
                 | Opt::Temp
-        ) || named && *opt == Opt::Extension;
+        ) || (named && *opt == Opt::Extension)
+            || (scan.node().kind == NodeKind::Load && *opt == Opt::Force)
+            || (scan.node().kind == NodeKind::ImportAllExtensions && *opt == Opt::NoCheck);
         if !allowed || !seen.insert(*opt) {
             return Err(Refusal::UnsupportedOption {
                 option: spelled.to_string(),
@@ -3062,7 +3132,7 @@ mod tests {
 
     #[test]
     fn unsupported_options_of_served_commands_are_named() {
-        for option in ["--file=a.cf", "-f", "--archive", "-A"] {
+        for option in ["--file=a.cf", "-f"] {
             let mut list = vec!["config", "export", "--db-name=b"];
             list.push(option);
             if option == "-f" {
@@ -3080,6 +3150,107 @@ mod tests {
                 other => panic!("{option}: {other:?}"),
             }
         }
+        // `--archive` / `-A` is now supported on export & export objects,
+        // conflicts with `--sync`, and stays refused on `export info`.
+        let archived = export(&["config", "export", "--db-name=b", "--archive", "out.zip"]);
+        assert!(archived.archive);
+        let archived_short = export(&["config", "export", "--db-name=b", "-A", "out.zip"]);
+        assert!(archived_short.archive);
+        assert_eq!(
+            parse(&[
+                "config",
+                "export",
+                "--db-name=b",
+                "--archive",
+                "--sync",
+                "out.zip"
+            ]),
+            Err(Refusal::Conflict {
+                first: "--archive".to_string(),
+                second: "--sync".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse(&["config", "export", "info", "--db-name=b", "--archive"]),
+            Err(Refusal::UnsupportedOption { command, .. }) if command == "infobase config export info"
+        ));
+        let Invocation::ExportQuery(objects_archived) = parse(&[
+            "config",
+            "export",
+            "objects",
+            "--db-name=b",
+            "--archive",
+            "--ignore-unresolved-refs",
+            "--out=objs.zip",
+            "CommonModule.A",
+        ])
+        .unwrap() else {
+            panic!("expected ExportQuery");
+        };
+        assert!(objects_archived.export.archive);
+        let imported = import(&[
+            "config",
+            "import",
+            "--db-name=b",
+            "--threads=4",
+            "archive.zip",
+        ]);
+        assert_eq!(imported.threads, Some(4));
+        let Invocation::ImportFiles(files_archive) = parse(&[
+            "config",
+            "import",
+            "files",
+            "--db-name=b",
+            "--archive=tree.zip",
+            "--threads=2",
+            "CommonModules/A/Ext/Module.bsl",
+        ])
+        .unwrap() else {
+            panic!("expected ImportFiles");
+        };
+        assert_eq!(files_archive.archive, Some(PathBuf::from("tree.zip")));
+        assert_eq!(files_archive.threads, Some(2));
+        assert_eq!(
+            parse(&[
+                "config",
+                "import",
+                "files",
+                "--db-name=b",
+                "--base-dir=tree",
+                "--archive=tree.zip",
+                "CommonModules/A/Ext/Module.bsl",
+            ]),
+            Err(Refusal::Conflict {
+                first: "--base-dir".to_string(),
+                second: "--archive".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse(&["config", "load", "--db-name=b", "--force", "cfg.cf"]),
+            Ok(Invocation::Load(_))
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "load",
+                "--db-path=local",
+                "--extension=E",
+                "-F",
+                "ext.cfe"
+            ]),
+            Ok(Invocation::Load(_))
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "import",
+                "all-extensions",
+                "--db-path=local",
+                "--no-check",
+                "bundle"
+            ]),
+            Ok(Invocation::ImportAllExtensions(_))
+        ));
         for option in ["--out=a.cf"] {
             match parse(&["config", "import", "--db-name=b", option, "tree"]) {
                 Err(Refusal::UnsupportedOption { command, .. }) => {

@@ -57,6 +57,7 @@ mod postgres_extension_export;
 mod protected_report;
 mod repair;
 mod reset;
+pub(crate) mod xml_archive;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -452,6 +453,7 @@ pub fn import_args(request: &ImportRequest) -> InfobaseConfigImportArgs {
 pub fn import_files_args(request: &ImportFilesRequest) -> InfobaseConfigImportArgs {
     let mut args = import_args(&ImportRequest {
         common: request.common.clone(),
+        threads: request.threads,
         base_free: false,
         verify: request.verify,
         no_verify: request.no_check,
@@ -812,6 +814,31 @@ fn run_export(mut request: ExportRequest) -> i32 {
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
     let mut args = export_args(&request);
+    let archive_dest = if request.archive {
+        match xml_archive::validate_archive_destination(Path::new(&request.path)) {
+            Ok(dest) => Some(dest),
+            Err(error) => {
+                operation.start();
+                return report.fail(operation, &format!("{error:#}"));
+            }
+        }
+    } else {
+        None
+    };
+    let archive_staging = if archive_dest.is_some() {
+        match xml_archive::PrivateTempDir::new("export-archive") {
+            Ok(dir) => {
+                args.output_dir = dir.path().to_path_buf();
+                Some(dir)
+            }
+            Err(error) => {
+                operation.start();
+                return report.fail(operation, &format!("{error:#}"));
+            }
+        }
+    } else {
+        None
+    };
     operation.start();
     if request.sync {
         if !args.output_dir.is_dir() {
@@ -853,7 +880,14 @@ fn run_export(mut request: ExportRequest) -> i32 {
         }
     }
     match crate::infobase::export_config_native(&args) {
-        Ok(value) => report.succeed(operation, &value),
+        Ok(value) => {
+            if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
+                && let Err(error) = xml_archive::pack_directory_to_zip(staging.path(), dest)
+            {
+                return report.fail(operation, &format!("{error:#}"));
+            }
+            report.succeed(operation, &value)
+        }
         Err(error)
             if error
                 .downcast_ref::<crate::mssql_dump::incremental::NativeFullExportRequired>()
@@ -906,6 +940,31 @@ fn run_import(mut request: ImportRequest) -> i32 {
         operation.start();
         return operation.fail_with(&message, report.as_deref());
     }
+    if let Some(threads) = request.threads {
+        crate::parallel::request_workers(threads);
+    }
+    crate::mssql_dump::model_export::set_quiet_summaries(
+        std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
+    );
+    let _extracted_archive = if Path::new(&request.path).is_file() {
+        let dir = match xml_archive::PrivateTempDir::new("import-archive") {
+            Ok(dir) => dir,
+            Err(error) => {
+                operation.start();
+                return operation.fail_with(&format!("{error:#}"), report.as_deref());
+            }
+        };
+        if let Err(error) =
+            xml_archive::extract_zip_to_directory(Path::new(&request.path), dir.path())
+        {
+            operation.start();
+            return operation.fail_with(&format!("{error:#}"), report.as_deref());
+        }
+        request.path = dir.path().as_os_str().to_os_string();
+        Some(dir)
+    } else {
+        None
+    };
     if request.common.extension.is_some() {
         return extension::run_import(&request);
     }
@@ -924,7 +983,26 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         IMPORT_FILES.start();
         return IMPORT_FILES.fail_with(&message, report.as_deref());
     }
+    if let Some(threads) = request.threads {
+        crate::parallel::request_workers(threads);
+    }
+    crate::mssql_dump::model_export::set_quiet_summaries(
+        std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
+    );
     IMPORT_FILES.start();
+    let _extracted_archive = if let Some(archive) = request.archive.as_deref() {
+        let dir = match xml_archive::PrivateTempDir::new("import-files-archive") {
+            Ok(dir) => dir,
+            Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+        if let Err(error) = xml_archive::extract_zip_to_directory(archive, dir.path()) {
+            return IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref());
+        }
+        request.base_dir = dir.path().to_path_buf();
+        Some(dir)
+    } else {
+        None
+    };
     let refused = |refused: &FilesRefused| {
         if refused.unsupported {
             IMPORT_FILES.refuse_with(&refused.message, report.as_deref())
@@ -1192,6 +1270,7 @@ mod tests {
             extension: Some("Расширение".to_string()),
             base: Some(PathBuf::from("ConfigDumpInfo.xml")),
             sync: true,
+            archive: false,
             path: OsString::from("out"),
         };
         let args = export_args(&export);
@@ -1212,6 +1291,7 @@ mod tests {
                 data: Some(PathBuf::from(r"F:\run\ibdata")),
                 ..common()
             },
+            threads: None,
             base_free: false,
             verify: false,
             no_verify: false,
