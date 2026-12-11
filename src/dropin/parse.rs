@@ -1223,7 +1223,6 @@ fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
         Opt::Sync,
         Opt::Force,
         Opt::IgnoreUnresolvedRefs,
-        Opt::Extension,
         Opt::ChartSeriesNames,
     ] {
         if let Some(spelled) = scan.spelled(opt) {
@@ -1266,6 +1265,16 @@ fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
             command: scan.command(),
         });
     }
+    let extension = match scan.value(Opt::Extension) {
+        None => None,
+        Some(value) if value.trim().is_empty() => {
+            return Err(Refusal::InvalidValue {
+                option: "--extension".to_string(),
+                value: value.to_string(),
+            });
+        }
+        Some(value) => Some(value.to_owned()),
+    };
     let threads = scan
         .value(Opt::Threads)
         .map(|v| {
@@ -1283,7 +1292,7 @@ fn parse_export_query(scan: &Scan) -> Result<Invocation, Refusal> {
             chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
             common: common(scan)?,
             threads,
-            extension: scan.value(Opt::Extension).map(str::to_owned),
+            extension,
             base: scan.value(Opt::Base).map(PathBuf::from),
             sync: false,
             path: out.clone().unwrap_or_default().into_os_string(),
@@ -1519,18 +1528,6 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         [path] => path.clone(),
         [_, extra, ..] => return Err(Refusal::Parse(extra.to_string_lossy().into_owned())),
     };
-    // `--base` and `--sync` update an export of the configuration; the
-    // export of an extension is written in full only.
-    if scan.has(Opt::Extension) {
-        for opt in [Opt::Base, Opt::Sync] {
-            if let Some(spelled) = scan.spelled(opt) {
-                return Err(Refusal::UnsupportedOption {
-                    option: spelled.to_string(),
-                    command: format!("{} --extension", scan.command()),
-                });
-            }
-        }
-    }
     Ok(match node.kind {
         NodeKind::Export => Invocation::Export(ExportRequest {
             chart_series_names,
@@ -2976,15 +2973,73 @@ mod tests {
             parse(&["config", "export", "--db-name=b", "--sync=1", "out"]),
             Err(Refusal::Parse("sync".to_string()))
         );
-        // an extension is exported in full only
-        for option in ["--base=i.xml", "--sync"] {
-            match parse(&["config", "export", "--db-name=b", "-e", "E", option, "out"]) {
-                Err(Refusal::UnsupportedOption { command, .. }) => {
-                    assert_eq!(command, "infobase config export --extension")
-                }
-                other => panic!("{option}: {other:?}"),
-            }
-        }
+        // `--base` and `--sync` also work with `--extension` (mutually exclusive)
+        let ext_base = export(&[
+            "config",
+            "export",
+            "--db-name=b",
+            "-e",
+            "E",
+            "--base=i.xml",
+            "out",
+        ]);
+        assert_eq!(ext_base.extension.as_deref(), Some("E"));
+        assert_eq!(ext_base.base, Some(PathBuf::from("i.xml")));
+        assert!(!ext_base.sync);
+        let ext_sync = export(&[
+            "config",
+            "export",
+            "--db-name=b",
+            "-e",
+            "E",
+            "--sync",
+            "out",
+        ]);
+        assert_eq!(ext_sync.extension.as_deref(), Some("E"));
+        assert!(ext_sync.sync && ext_sync.base.is_none());
+        // `export info/status/objects` accept `--extension` / `-e`
+        let Invocation::ExportQuery(info_ext) =
+            parse(&["config", "export", "info", "--db-name=b", "-e", "E"]).unwrap()
+        else {
+            panic!("expected ExportQuery");
+        };
+        assert_eq!(info_ext.kind, ExportQueryKind::Info);
+        assert_eq!(info_ext.export.extension.as_deref(), Some("E"));
+        let Invocation::ExportQuery(status_ext) = parse(&[
+            "config",
+            "export",
+            "status",
+            "--db-name=b",
+            "--extension=E",
+            "--base=i.xml",
+        ])
+        .unwrap() else {
+            panic!("expected ExportQuery");
+        };
+        assert_eq!(status_ext.kind, ExportQueryKind::Status);
+        assert_eq!(status_ext.export.extension.as_deref(), Some("E"));
+        let Invocation::ExportQuery(objects_ext) = parse(&[
+            "config",
+            "export",
+            "objects",
+            "--db-name=b",
+            "-e",
+            "E",
+            "--out=out",
+            "CommonModule.M",
+        ])
+        .unwrap() else {
+            panic!("expected ExportQuery");
+        };
+        assert_eq!(objects_ext.kind, ExportQueryKind::Objects);
+        assert_eq!(objects_ext.export.extension.as_deref(), Some("E"));
+        assert_eq!(
+            parse(&["config", "export", "info", "--db-name=b", "--extension="]),
+            Err(Refusal::InvalidValue {
+                option: "--extension".to_string(),
+                value: String::new(),
+            })
+        );
     }
 
     #[test]

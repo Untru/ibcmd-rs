@@ -417,7 +417,7 @@ fn export_config_policy(
     }
     if let Some(extension) = args.extension.as_deref() {
         if args.base.is_some() || args.sync {
-            bail!("--base and --sync export the configuration; an extension is exported in full");
+            return export_commands::export_extension_incremental(&config, args, extension);
         }
         return export_extension_report(
             &config,
@@ -579,6 +579,28 @@ pub(crate) fn export_extension_report(
     extension: &str,
     output_dir_arg: &Path,
 ) -> Result<InfobaseConfigExportReport> {
+    export_extension_with_storage(
+        config,
+        sqlcmd,
+        trust_server_certificate,
+        db_pwd_env,
+        extension,
+        output_dir_arg,
+    )
+    .map(|(report, _)| report)
+}
+
+pub(crate) fn export_extension_with_storage(
+    config: &ConnectionConfig,
+    sqlcmd: Option<&Path>,
+    trust_server_certificate: bool,
+    db_pwd_env: &str,
+    extension: &str,
+    output_dir_arg: &Path,
+) -> Result<(
+    InfobaseConfigExportReport,
+    crate::mssql_dump::StorageImageSourceExportReport,
+)> {
     let mut source_version = config.legacy_source_version()?;
     if config.file_infobase.is_some()
         && fs::symlink_metadata(output_dir_arg)
@@ -644,7 +666,7 @@ pub(crate) fn export_extension_report(
         (entry.export, "mssql-extension-direct")
     };
 
-    Ok(InfobaseConfigExportReport {
+    let report = InfobaseConfigExportReport {
         operation: "infobase config export",
         backend,
         format: format_name(config.format),
@@ -664,7 +686,8 @@ pub(crate) fn export_extension_report(
         source_asset_rows: 0,
         dump_timings: Default::default(),
         incremental: None,
-    })
+    };
+    Ok((report, export))
 }
 
 /// The export of one extension of the connection's database into

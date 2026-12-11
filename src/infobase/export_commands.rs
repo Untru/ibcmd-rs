@@ -12,8 +12,8 @@ use std::{
 
 /// Reads only the inventory, retaining the exact shared writer's bytes.
 pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
-    if args.extension.is_some() {
-        anyhow::bail!("export info/status of extensions is not supported yet");
+    if let Some(extension) = args.extension.as_deref() {
+        return extension_info(args, extension);
     }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
@@ -199,9 +199,6 @@ impl FileSink for ObjectSink {
 }
 
 pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: bool) -> Result<()> {
-    if args.extension.is_some() {
-        anyhow::bail!("export objects of extensions is not supported yet");
-    }
     if names.is_empty() {
         anyhow::bail!("no metadata objects selected");
     }
@@ -217,6 +214,9 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
+    if let Some(extension) = args.extension.as_deref() {
+        return extension_objects(args, extension, &root, names, recursive);
+    }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
         sqlcmd: args.sqlcmd.as_deref(),
@@ -255,6 +255,286 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
     })?;
     report.ensure_selected_complete()?;
     sink.publish()
+}
+
+struct PrivateStagingDir {
+    path: PathBuf,
+}
+
+impl PrivateStagingDir {
+    fn new(prefix: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder.create(&path)?;
+        let path = std::fs::canonicalize(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateStagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn resolve_extension_query_connection(
+    args: &InfobaseConfigExportArgs,
+) -> Result<super::ConnectionConfig> {
+    let mut request = args.connection();
+    request.need = super::PlatformNeed::Export {
+        sqlcmd: args.sqlcmd.as_deref(),
+        trust_server_certificate: args.trust_server_certificate,
+        output_dir: &args.output_dir,
+        overwrite: false,
+        incremental: true,
+        named_extension: true,
+    };
+    let config = super::resolve_connection(request)?;
+    if config.postgres()?.is_none() && config.file_infobase.is_none() {
+        super::ensure_mssql(&config.dbms)?;
+    }
+    Ok(config)
+}
+
+fn extension_info(args: &InfobaseConfigExportArgs, extension: &str) -> Result<Vec<u8>> {
+    let config = resolve_extension_query_connection(args)?;
+    let staging = PrivateStagingDir::new("ibcmd-ext-info")?;
+    let payload = staging.path().join("payload");
+    let _ = super::export_extension_with_storage(
+        &config,
+        args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
+        &args.db_pwd_env,
+        extension,
+        &payload,
+    )?;
+    let path = payload.join(crate::mssql_dump::incremental::CONFIG_DUMP_INFO);
+    std::fs::read(&path).with_context(|| {
+        format!(
+            "extension {extension:?} export did not emit {}",
+            crate::mssql_dump::incremental::CONFIG_DUMP_INFO
+        )
+    })
+}
+
+fn extension_objects(
+    args: &InfobaseConfigExportArgs,
+    extension: &str,
+    root: &Path,
+    names: &[String],
+    recursive: bool,
+) -> Result<()> {
+    use crate::native_export_status::ConfigDumpInfoSnapshot;
+
+    let config = resolve_extension_query_connection(args)?;
+    let staging = PrivateStagingDir::new("ibcmd-ext-objects")?;
+    let payload = staging.path().join("payload");
+    let (_, storage_report) = super::export_extension_with_storage(
+        &config,
+        args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
+        &args.db_pwd_env,
+        extension,
+        &payload,
+    )?;
+    let info_bytes = std::fs::read(payload.join(crate::mssql_dump::incremental::CONFIG_DUMP_INFO))?;
+    let snapshot = ConfigDumpInfoSnapshot::parse(&info_bytes)?;
+    let owners = snapshot.owners();
+
+    let mut normalized_requests = Vec::with_capacity(names.len());
+    for requested in names {
+        let matched = owners
+            .by_id
+            .values()
+            .find(|owner| {
+                owner.object == *requested
+                    || owner.native_object == *requested
+                    || (requested == "Configuration" && owner.object == "Configuration")
+            })
+            .map(|owner| owner.object.clone());
+        let Some(canonical) = matched else {
+            return Err(crate::stored_objects::UnknownObject(requested.clone()).into());
+        };
+        normalized_requests.push(canonical);
+    }
+
+    let mut selected_files = BTreeSet::<String>::new();
+    for entry in &storage_report.storage.entries {
+        let Some(owner) = owners.by_id.get(&entry.logical_name) else {
+            continue;
+        };
+        let include = normalized_requests.iter().any(|selected| {
+            if recursive && selected == "Configuration" {
+                true
+            } else if recursive {
+                owner.object == *selected || owner.object.starts_with(&format!("{selected}."))
+            } else {
+                owner.object == *selected
+            }
+        });
+        if include {
+            for output in &entry.outputs {
+                if output != crate::mssql_dump::incremental::CONFIG_DUMP_INFO {
+                    selected_files.insert(output.clone());
+                }
+            }
+        }
+    }
+
+    let sink = ObjectSink::new(root.to_path_buf())?;
+    for relative in &selected_files {
+        crate::cancel::check()?;
+        let bytes = std::fs::read(payload.join(relative))
+            .with_context(|| format!("missing staged extension output {relative}"))?;
+        sink.accept(&root.join(relative), &bytes)?;
+    }
+    sink.publish()
+}
+
+pub(crate) fn export_extension_incremental(
+    config: &super::ConnectionConfig,
+    args: &InfobaseConfigExportArgs,
+    extension: &str,
+) -> Result<super::InfobaseConfigExportReport> {
+    use crate::mssql_dump::incremental::{
+        CONFIG_DUMP_INFO, IncrementalExportSummary, NativeFullExportRequired,
+    };
+    use crate::native_export_status::ConfigDumpInfoSnapshot;
+
+    let root = if args.output_dir.is_absolute() {
+        args.output_dir.clone()
+    } else {
+        std::env::current_dir()?.join(&args.output_dir)
+    };
+    validate_unlinked_path(&root)?;
+    let base_path = if args.sync {
+        root.join(CONFIG_DUMP_INFO)
+    } else {
+        args.base
+            .clone()
+            .context("incremental extension export requires --base or --sync")?
+    };
+    let base_bytes = std::fs::read(&base_path)
+        .with_context(|| format!("failed to read {}", base_path.display()))?;
+    let base_snapshot = ConfigDumpInfoSnapshot::parse(&base_bytes)?;
+
+    let staging = PrivateStagingDir::new("ibcmd-ext-incremental")?;
+    let payload = staging.path().join("payload");
+    let (mut report, storage_report) = super::export_extension_with_storage(
+        config,
+        args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
+        &args.db_pwd_env,
+        extension,
+        &payload,
+    )?;
+    let current_bytes = std::fs::read(payload.join(CONFIG_DUMP_INFO))?;
+    let current_snapshot = ConfigDumpInfoSnapshot::parse(&current_bytes)?;
+    let status = current_snapshot.compare(&base_snapshot);
+    if status.full_required {
+        return Err(NativeFullExportRequired.into());
+    }
+
+    let changed_ids: BTreeSet<&str> = status
+        .changes
+        .iter()
+        .map(|change| change.id.as_str())
+        .collect();
+    let total_entries = current_snapshot.entries.len();
+    let changed_entries = changed_ids.len();
+    let unchanged_entries = total_entries.saturating_sub(changed_entries);
+
+    if changed_entries == 0 {
+        report.output_dir = root.clone();
+        report.temp_dump_dir = root;
+        report.exported_files = Some(0);
+        report.incremental = Some(IncrementalExportSummary {
+            mode: "incremental".into(),
+            reason: None,
+            base: Some(base_path),
+            sync: args.sync,
+            changed_entries: 0,
+            unchanged_entries,
+            removed_entries: 0,
+            written_files: 0,
+            removed_files: Vec::new(),
+        });
+        return Ok(report);
+    }
+
+    let owners = current_snapshot.owners();
+    let mut selected_files = BTreeSet::<String>::new();
+    let mut matched_ids = BTreeSet::<&str>::new();
+    for entry in &storage_report.storage.entries {
+        if changed_ids.contains(entry.logical_name.as_str()) {
+            matched_ids.insert(entry.logical_name.as_str());
+            for output in &entry.outputs {
+                if output != CONFIG_DUMP_INFO {
+                    selected_files.insert(output.clone());
+                }
+            }
+        }
+    }
+    // If a changed ConfigDumpInfo entry had no direct row-level match in the
+    // storage report, include all files of its owning object so nothing changed
+    // can be omitted.
+    let fallback_objects: BTreeSet<&str> = changed_ids
+        .iter()
+        .filter(|id| !matched_ids.contains(**id))
+        .filter_map(|id| owners.by_id.get(*id).map(|owner| owner.object.as_str()))
+        .collect();
+    if !fallback_objects.is_empty() {
+        for entry in &storage_report.storage.entries {
+            if let Some(owner) = owners.by_id.get(&entry.logical_name)
+                && fallback_objects.contains(owner.object.as_str())
+            {
+                for output in &entry.outputs {
+                    if output != CONFIG_DUMP_INFO {
+                        selected_files.insert(output.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    std::fs::create_dir_all(&root)?;
+    let sink = ObjectSink::new(root.clone())?;
+    for relative in &selected_files {
+        crate::cancel::check()?;
+        let bytes = std::fs::read(payload.join(relative))
+            .with_context(|| format!("missing staged extension output {relative}"))?;
+        sink.accept(&root.join(relative), &bytes)?;
+    }
+    sink.accept(&root.join(CONFIG_DUMP_INFO), &current_bytes)?;
+    sink.publish()?;
+
+    let written_files = selected_files.len() + 1;
+    report.output_dir = root.clone();
+    report.temp_dump_dir = root;
+    report.exported_files = Some(written_files);
+    report.incremental = Some(IncrementalExportSummary {
+        mode: "incremental".into(),
+        reason: None,
+        base: Some(base_path),
+        sync: args.sync,
+        changed_entries,
+        unchanged_entries,
+        removed_entries: 0,
+        written_files,
+        removed_files: Vec::new(),
+    });
+    Ok(report)
 }
 
 #[cfg(test)]

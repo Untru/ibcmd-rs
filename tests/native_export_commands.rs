@@ -2559,3 +2559,233 @@ fn selected_common_command_rev8_exports_through_model() {
         "{exported}"
     );
 }
+
+#[test]
+fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes() {
+    use sha2::{Digest, Sha256};
+
+    let sha256 = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let hashes: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture().join("extensions-8327/native-hashes.json")).unwrap(),
+    )
+    .unwrap();
+    let root = crate::common::Scratch::adopt(std::env::temp_dir().join(format!(
+        "native-ext-export-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )));
+    let applied_db = root.join("applied");
+    let mixed_db = root.join("mixed");
+    for (dir, gz) in [
+        (&applied_db, "extensions-8327/applied.1CD.gz"),
+        (&mixed_db, "extensions-8327/mixed.1CD.gz"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture().join(gz)).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(dir.join("1Cv8.1CD"), bytes).unwrap();
+    }
+    let applied_before = fs::read(applied_db.join("1Cv8.1CD")).unwrap();
+    let mixed_before = fs::read(mixed_db.join("1Cv8.1CD")).unwrap();
+
+    let run_ext = |db: &Path, words: &[&str], options: &[OsString]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
+        }
+        command
+            .env("PATH", "")
+            .args(["infobase", "config", "export"])
+            .args(words)
+            .arg(opt("db-path", db))
+            .arg("--platform=8.3.27.2214")
+            .args(options)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `export info --extension` (stdout and --out) matches native ConfigDumpInfo.xml hash.
+    let ext = "ТестРасширение";
+    let applied_expected = &hashes["cases"]["applied"][ext];
+    let mixed_expected = &hashes["cases"]["mixed"][ext];
+
+    let info_dir = root.join("info-applied");
+    fs::create_dir(&info_dir).unwrap();
+    let info_out = run_ext(
+        &applied_db,
+        &["info", "--extension", ext],
+        &[opt("out", &info_dir)],
+    );
+    ok(&info_out);
+    let applied_info_path = info_dir.join("ConfigDumpInfo.xml");
+    let applied_info_bytes = fs::read(&applied_info_path).unwrap();
+    assert_eq!(
+        sha256(&applied_info_bytes),
+        applied_expected["ConfigDumpInfo.xml"].as_str().unwrap()
+    );
+    let info_stdout = run_ext(&applied_db, &["info", "-e", ext], &[]);
+    ok(&info_stdout);
+    assert_eq!(
+        info_stdout.stdout,
+        redirected_inventory(&applied_info_bytes).as_bytes()
+    );
+
+    // 2. `export status --extension`: unchanged on applied, detects modified module on mixed.
+    let status_same = run_ext(
+        &applied_db,
+        &["status", "--extension", ext],
+        &[opt("base", &applied_info_path)],
+    );
+    ok(&status_same);
+    assert!(status_same.stdout.is_empty());
+
+    let status_changed = run_ext(
+        &mixed_db,
+        &["status", "--extension", ext],
+        &[opt("base", &applied_info_path)],
+    );
+    ok(&status_changed);
+    let status_text = String::from_utf8(status_changed.stdout).unwrap();
+    assert!(
+        status_text.contains("modified: CommonModule.ТестРасширение_Модуль.Module"),
+        "unexpected status output: {status_text:?}"
+    );
+
+    let status_short = run_ext(
+        &mixed_db,
+        &["status", "-e", ext, "--short"],
+        &[opt("base", &applied_info_path)],
+    );
+    ok(&status_short);
+    assert!(
+        String::from_utf8(status_short.stdout)
+            .unwrap()
+            .contains("M: CommonModule.ТестРасширение_Модуль.Module")
+    );
+
+    // 3. `export objects --extension`: exports only requested object without ConfigDumpInfo.xml.
+    let obj_dir = root.join("objects-ext");
+    let obj_out = run_ext(
+        &applied_db,
+        &["objects", "--extension", ext],
+        &[
+            opt("out", &obj_dir),
+            "CommonModule.ТестРасширение_Модуль".into(),
+        ],
+    );
+    ok(&obj_out);
+    let obj_tree = tree(&obj_dir);
+    assert!(!obj_tree.contains_key("ConfigDumpInfo.xml"));
+    assert_eq!(
+        obj_tree.len(),
+        2,
+        "expected descriptor + module: {obj_tree:?}"
+    );
+    assert_eq!(
+        sha256(&obj_tree["CommonModules/ТестРасширение_Модуль.xml"]),
+        applied_expected["CommonModules/ТестРасширение_Модуль.xml"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        sha256(&obj_tree["CommonModules/ТестРасширение_Модуль/Ext/Module.bsl"]),
+        applied_expected["CommonModules/ТестРасширение_Модуль/Ext/Module.bsl"]
+            .as_str()
+            .unwrap()
+    );
+
+    // Unknown object fails with exact native diagnostic.
+    let bad_obj = run_ext(
+        &applied_db,
+        &["objects", "--extension", ext],
+        &[
+            opt("out", &root.join("bad-obj")),
+            "CommonModule.NoSuchObject".into(),
+        ],
+    );
+    assert_eq!(bad_obj.status.code(), Some(FAILED));
+    assert!(
+        String::from_utf8_lossy(&bad_obj.stderr)
+            .contains("Объект метаданных CommonModule.NoSuchObject не существует в конфигурации.")
+    );
+
+    // 4. `export --extension --base`: writes only the changed module file + ConfigDumpInfo.xml.
+    let base_out = root.join("incremental-base");
+    let inc_out = run_ext(
+        &mixed_db,
+        &["--extension", ext],
+        &[
+            opt("base", &applied_info_path),
+            base_out.as_os_str().to_owned(),
+        ],
+    );
+    ok(&inc_out);
+    let inc_tree = tree(&base_out);
+    assert_eq!(
+        inc_tree.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "CommonModules/ТестРасширение_Модуль/Ext/Module.bsl".to_owned(),
+            "ConfigDumpInfo.xml".to_owned(),
+        ]
+    );
+    assert_eq!(
+        sha256(&inc_tree["CommonModules/ТестРасширение_Модуль/Ext/Module.bsl"]),
+        mixed_expected["CommonModules/ТестРасширение_Модуль/Ext/Module.bsl"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        sha256(&inc_tree["ConfigDumpInfo.xml"]),
+        mixed_expected["ConfigDumpInfo.xml"].as_str().unwrap()
+    );
+
+    // 5. `export --extension --sync`: no-op when unchanged, updates only changed files + preserves sidecar.
+    let sync_dir = root.join("sync-ext");
+    ok(&run_ext(
+        &applied_db,
+        &["--extension", ext],
+        &[sync_dir.as_os_str().to_owned()],
+    ));
+    let sidecar = sync_dir.join("README.md");
+    fs::write(&sidecar, b"keep-me").unwrap();
+    let sync_noop = run_ext(
+        &applied_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    );
+    ok(&sync_noop);
+    let sync_update = run_ext(
+        &mixed_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    );
+    ok(&sync_update);
+    assert_eq!(fs::read(&sidecar).unwrap(), b"keep-me");
+    let synced = tree(&sync_dir);
+    for (rel, expected_hash) in mixed_expected.as_object().unwrap() {
+        assert_eq!(
+            sha256(&synced[rel]),
+            expected_hash.as_str().unwrap(),
+            "mismatch after --sync on {rel}"
+        );
+    }
+
+    // 6. Missing extension refuses cleanly with exit code 1.
+    let missing = run_ext(
+        &applied_db,
+        &["info", "--extension", "NoSuchExtension"],
+        &[],
+    );
+    assert_eq!(missing.status.code(), Some(1));
+
+    // Read-only guarantee: neither database file changed.
+    assert_eq!(
+        fs::read(applied_db.join("1Cv8.1CD")).unwrap(),
+        applied_before
+    );
+    assert_eq!(fs::read(mixed_db.join("1Cv8.1CD")).unwrap(), mixed_before);
+}
