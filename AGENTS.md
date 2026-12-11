@@ -8,6 +8,12 @@ workflow, the AI policy and the review process are in `CONTRIBUTING.md`
 boundaries in `docs/testing.md`; merge and release gates in
 `docs/release-criteria.md`; parity measurement in `docs/parity-protocol.md`.
 
+## Supported Version Floor (Hard Policy)
+
+- **1C:Enterprise platform**: **`>= 8.3.27`** (Designer XML **`>= 2.20`**: `8.3.27` / `2.20`, `8.5.1` / `2.21`, future `8.5.4` / `2.22`, …). Do **not** add support, workarounds, decoders, or new tasks for platforms below `8.3.27` (`8.1`, `8.2`, `8.3.0`–`8.3.26`, legacy 5-section roots, older tuple layouts, `Interface.bin`, XML `< 2.20`).
+- **1C:EDT**: **`>= 2025.1`** (`2025.1`, `2025.2`, `2026.1`, `2026.2`, …). Do **not** add profiles or compatibility shims for EDT releases older than `2025.1` (e.g. `2024.x` or earlier).
+- Anything below these floors stays fail-closed.
+
 ## Commands
 
 ```text
