@@ -17,9 +17,15 @@ pub struct Cli {
     /// Print version (`-v` as the platform's ibcmd, `-V` too)
     #[arg(short = 'v', short_alias = 'V', long, action = clap::ArgAction::Version)]
     version: (),
-    /// Opt-in: on failure or panic, save a sanitized diagnostic report and submit it to create/update a GitHub issue.
+    /// Opt-in: record run statistics and, on failure or panic, save a sanitized diagnostic report and submit it to create/update a GitHub issue.
     #[arg(long, global = true, hide = false)]
     pub report_issue: bool,
+    /// Opt-in: record anonymized run statistics (commands, configurations, duration, success/error) without creating public GitHub issues.
+    #[arg(long, global = true, hide = false)]
+    pub telemetry: bool,
+    /// Skip interactive prompts after a failed command (auto-skipped in non-interactive/CI/agent runs).
+    #[arg(long, global = true, hide = false)]
+    pub no_prompt: bool,
     /// Override the diagnostic report intake endpoint URL (use `local` or `off` for local-only Markdown + GitHub URL).
     #[arg(long, global = true, value_name = "URL")]
     pub report_endpoint: Option<String>,
@@ -62,6 +68,8 @@ pub enum Commands {
     /// the command line: its tree, the comparison with a source folder, one
     /// file as the export writes it, the export of selected objects.
     Objects(crate::commands::objects::ObjectsArgs),
+    /// Privately upload failing files, an extension, or a configuration archive for a reported error.
+    ReportUpload(ReportUploadArgs),
     #[command(hide = true, disable_help_flag = true)]
     Eventlog(NativeModeArgs),
     #[command(hide = true, disable_help_flag = true)]
@@ -1779,6 +1787,25 @@ pub struct ServeArgs {
     /// network, no port).
     #[arg(long, required = true)]
     pub stdio: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportUploadArgs {
+    /// Upload token printed after an error report (`ibcmd-rs --report-issue` / `--telemetry`).
+    #[arg(long, value_name = "TOKEN")]
+    pub token: String,
+    /// Scope tag describing what is being attached (`error-files`, `full-project`, or `custom`).
+    #[arg(long, default_value = "custom", value_name = "SCOPE")]
+    pub scope: String,
+    /// Optional private note for the maintainer.
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+    /// Override the intake base/report URL.
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+    /// One or more files or directories to package (if needed) and upload privately (up to 500 MiB).
+    #[arg(required = true, value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
