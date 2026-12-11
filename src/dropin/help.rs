@@ -174,7 +174,12 @@ pub fn infobase_help(program: &str) -> String {
                     выгрузки без --base, --sync и --extension.
 
                 --ignore-unresolved-refs
-                    Принимается для совместимости
+                    Принимается для совместимости (также в export objects)
+
+                --archive | -A
+                    Выгрузить XML-дерево в ZIP-архив (основная конфигурация,
+                    --extension или export objects --out=<file.zip>). Нельзя
+                    сочетать с --sync
 
                 --base=<path> | -b <path>
                     Файл ConfigDumpInfo.xml предыдущей выгрузки. Выгружаются
@@ -201,10 +206,10 @@ pub fn infobase_help(program: &str) -> String {
                     при удалении или переименовании modified: all. Без изменений
                     stdout пуст.
 
-                objects [--extension=<name>] --out=<directory> [--recursive] <objects...>
+                objects [--extension=<name>] [--archive] [--ignore-unresolved-refs] --out=<directory|file.zip> [--recursive] <objects...>
                     Выбранные объекты конфигурации или расширения по полному
-                    имени. Дочерние объекты включаются только с --recursive.
-                    Без ConfigDumpInfo.xml.
+                    имени (в каталог или с --archive в ZIP-архив). Дочерние
+                    объекты включаются только с --recursive. Без ConfigDumpInfo.xml.
 
                 all-extensions [--report=<file>] <directory>
                     Полный набор активных локальных расширений: File,
@@ -246,11 +251,14 @@ pub fn infobase_help(program: &str) -> String {
                     проверяется обратной выгрузкой; реструктуризация не
                     выполняется. Нужна привязка RAS, указанная ниже
 
+                --threads=<n> | -T <n>
+                    Количество потоков при компиляции и проверке импорта
+
                 <path>
-                    путь к каталогу с файлами конфигурации
+                    путь к каталогу или ZIP-архиву с файлами конфигурации
 
                 Дополнительные команды:
-                    all-extensions <directory>
+                    all-extensions [--no-check] <directory>
                         Подготовить все уже зарегистрированные локальные
                         расширения File, PostgreSQL или SQL Server одним
                         атомарным изменением ConfigCASSave.
@@ -276,6 +284,10 @@ pub fn infobase_help(program: &str) -> String {
                         --base-dir=<path>
                             Каталог, относительно которого указаны файлы.
                             Файл вне его не загружается
+
+                        --archive=<file.zip>
+                            ZIP-архив с XML-файлами вместо --base-dir
+                            (взаимоисключающе с --base-dir)
 
                         --partial
                             Разрешить частичный набор файлов объектов: файл
@@ -386,6 +398,9 @@ pub fn infobase_help(program: &str) -> String {
                 со списком строк базы, которых в файле нет; применяет загрузку
                 config apply (для первого применения PostgreSQL — ibcmd-rs).
                 Файловая база (--db-path), PostgreSQL и SQL Server
+
+                --force | -F
+                    Принимается для совместимости
 
                 --extension=<name>
                     Подготовить совместимый полный CFE существующего
@@ -515,8 +530,7 @@ pub fn infobase_help(program: &str) -> String {
 
 {unsupported}
         параметры export --file для CFE вне допущенной локальной области,
-        EPF/ERF и несовместимых режимов,
-        --archive; --base и --sync с --extension
+        EPF/ERF и несовместимых режимов;
         import --out для CFE, требующих контекста основной конфигурации,
         и несовместимых режимов;
         --extension у import files
@@ -610,10 +624,16 @@ mod tests {
         }
         assert!(help.contains("info [--extension=<name>] [--out=<directory>]"));
         assert!(help.contains("status [--extension=<name>] --base=<ConfigDumpInfo.xml>"));
-        assert!(help.contains("objects [--extension=<name>] --out=<directory>"));
+        assert!(help.contains("objects [--extension=<name>] [--archive] [--ignore-unresolved-refs] --out=<directory|file.zip>"));
         // import files is served (#363): described, not listed as refused
         assert!(!help.contains("ibcmd infobase config import files"));
-        for word in ["--base-dir=<path>", "--partial", "--no-check", "<file> ..."] {
+        for word in [
+            "--base-dir=<path>",
+            "--archive=<file.zip>",
+            "--partial",
+            "--no-check",
+            "<file> ...",
+        ] {
             assert!(help.contains(word), "{word}");
         }
         // children of a refused command are covered by it

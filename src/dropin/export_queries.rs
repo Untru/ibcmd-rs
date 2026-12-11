@@ -37,8 +37,18 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             crate::parallel::request_workers(threads);
         }
         crate::mssql_dump::model_export::set_quiet_summaries(true);
-        let args = export_args(&request.export);
+        let mut args = export_args(&request.export);
         if kind == ExportQueryKind::Objects {
+            if request.export.archive {
+                let dest = super::xml_archive::validate_archive_destination(
+                    request.out.as_deref().expect("parser requires --out"),
+                )?;
+                let staging = super::xml_archive::PrivateTempDir::new("export-objects-archive")?;
+                args.output_dir = staging.path().to_path_buf();
+                export_commands::objects(&args, &request.objects, request.recursive)?;
+                super::xml_archive::pack_directory_to_zip(staging.path(), &dest)?;
+                return Ok(());
+            }
             return export_commands::objects(&args, &request.objects, request.recursive);
         }
         let current = export_commands::info(&args)?;

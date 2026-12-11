@@ -24,17 +24,17 @@
 | `infobase` · версия формата и RAS | — | — | `--platform`, `--source-version` · `--rac`, `--ras-endpoint`, `--cluster-id`, `--infobase-id` для операций с расширениями |
 | `infobase create` | — | `--locale`, `-l` · `--date-offset` · `--create-database` · `--load` · `--import` · `--apply` · `--force`, `-F` | `--source-format`, `--source-profile` для `--import` · `--verify`, `--no-verify` |
 | `infobase config` · авторизация 1С | — | `--user`, `-u` · `--password`, `-P` | — |
-| `infobase config export` | `<каталог>` | `--file`, `-f` (обычный CF, допущенный локальный CFE) · `--extension`, `-e` · `--threads`, `-T` · `--force` · `--ignore-unresolved-refs` · `--base`, `-b` · `--sync` | `--chart-series-names` |
+| `infobase config export` | `<каталог\|архив.zip>` | `--file`, `-f` (обычный CF, допущенный локальный CFE) · `--extension`, `-e` · `--archive`, `-A` · `--threads`, `-T` · `--force` · `--ignore-unresolved-refs` · `--base`, `-b` · `--sync` | `--chart-series-names` |
 | `infobase config export info` | — | `--extension`, `-e` · `--out`, `-o` | — |
 | `infobase config export status` | — | `--extension`, `-e` · `--base`, `-b` · `--out`, `-o` · `--short`, `-s` | — |
-| `infobase config export objects` | `<объекты...>` | `--extension`, `-e` · `--out`, `-o` · `--recursive`, `-r` · `--threads`, `-T` | — |
+| `infobase config export objects` | `<объекты...>` | `--extension`, `-e` · `--archive`, `-A` · `--ignore-unresolved-refs` · `--out`, `-o` · `--recursive`, `-r` · `--threads`, `-T` | — |
 | `infobase config export all-extensions` | `<каталог>` | `--threads`, `-T` | — |
-| `infobase config import` | `<каталог>` / `<корневой.xml>` | `--extension`, `-e` · `--out`, `-o` (обычный CF, самостоятельный CFE/EPF/ERF из XML) | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
-| `infobase config import files` | `<файлы...>` | `--base-dir`, `--partial`, `--no-check` | `--verify`, `--no-verify` |
-| `infobase config import all-extensions` | `<каталог>` | — | — |
+| `infobase config import` | `<каталог\|архив.zip>` / `<корневой.xml>` | `--extension`, `-e` · `--threads`, `-T` · `--out`, `-o` (обычный CF, самостоятельный CFE/EPF/ERF из XML) | `--source-format`, `--source-profile`, `--base-free`, `--verify`, `--no-verify` |
+| `infobase config import files` | `<файлы...>` | `--base-dir` · `--archive` · `--partial` · `--no-check` · `--threads`, `-T` | `--verify`, `--no-verify` |
+| `infobase config import all-extensions` | `<каталог>` | `--no-check` | — |
 | `infobase config apply` | — | `--extension`, `-e` · `--force`, `-F` · `--dynamic` · `--session-terminate`, `--session-terminate-message` | `--exclusivity`, `--recovery-backup`, `--i-have-a-backup` |
 | `infobase config save` | `<файл.cf\|.cfe>` | `--db` · `--extension`, `-e` | — |
-| `infobase config load` | `<файл.cf\|.cfe>` | `--extension`, `-e` | — |
+| `infobase config load` | `<файл.cf\|.cfe>` | `--extension`, `-e` · `--force`, `-F` | — |
 | `infobase config check` / `reset` / `repair` / `generation-id` | — | `--commit`, `--rollback`, `--fix-metadata` (для `repair`) | — |
 | `infobase config data-separation list` | — | — | — |
 | `infobase config extension list` / `info` / `update` / `delete` | — | `--name`, `--active`, `--safe-mode`, `--unsafe-action-protection`, `--security-profile-name`, `--used-in-distributed-infobase`, `--scope` | — |
@@ -43,16 +43,13 @@
 |---|---|
 | `infobase` | `--pid`, `-p` · `--remote`, `-r` |
 | `infobase create` | `--restore` |
-| `infobase config export` | `--file`, `-f` для CFE вне допущенной локальной области, EPF/ERF и сочетаний с SQL/поименованным расширением · `--archive`, `-A` · `--base` и `--sync` одновременно |
-| `infobase config export info`, `status`, `objects` | `--archive`, `-A` и `--ignore-unresolved-refs` для `objects` |
-| `infobase config import` | `--out`, `-o` для CFE с необходимым контекстом основной конфигурации, SQL-контекста, поименованного расширения и EDT · `--threads`, `-T` |
-| `infobase config import files` | `--extension`, `-e` · `--archive` |
-| `infobase config load` | `--force`, `-F` |
+| `infobase config export` | `--file`, `-f` для CFE вне допущенной локальной области, EPF/ERF и сочетаний с SQL/поименованным расширением · `--base` и `--sync` одновременно · `--archive` и `--sync` одновременно |
+| `infobase config export info`, `status` | `--archive`, `-A` |
+| `infobase config import` | `--out`, `-o` для CFE с необходимым контекстом основной конфигурации, SQL-контекста, поименованного расширения и EDT |
+| `infobase config import files` | `--extension`, `-e` · `--base-dir` и `--archive` одновременно |
 
 [Ограничения совместимых маршрутов](COMMANDS.md#что-пока-не-поддерживается)
 
-`--threads`/`-T` у `config import` распознаются парсером и отклоняются;
-в справке штатных проверенных сборок они отсутствуют именно у этой команды.
 `--source-profile` требуется для EDT и неприменим к XML/`import files`;
 прямой EDT-импорт расширения не поддержан. `--sqlcmd` запрещён у прямого
 основного XML-импорта SQL Server 2019+ и собственного применения основной конфигурации;
