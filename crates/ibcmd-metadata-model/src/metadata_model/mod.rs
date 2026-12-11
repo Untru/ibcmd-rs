@@ -717,7 +717,7 @@ fn compile_descriptor_with_layout(
         ibcmd_xml::metadata::validate_older_configuration_v85_defaults(document, &context.version)?;
     }
     let tree = if let Some(canonical) = external_data_source.as_ref() {
-        external_data_source::compile_admitted(&object, canonical)?
+        external_data_source::compile_admitted(&object, canonical, context)?
     } else if writer_layout {
         objects::compile_in_writer_layout(&object, context)?
     } else {
