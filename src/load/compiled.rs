@@ -284,20 +284,21 @@ pub(crate) fn compile_edit_with_base_references(
     let base_root = root_key
         .as_ref()
         .and_then(|key| base_rows.get(key).cloned());
+    let fresh = changed_parents
+        .into_iter()
+        .filter(|parent| parent != "Configuration.xml")
+        .collect::<Vec<_>>();
     let compiled = if prefixes.is_empty() {
         crate::mssql::CompiledContainerRows::default()
     } else {
         let prefixes = prefixes.iter().cloned().collect::<Vec<_>>();
-        let fresh = changed_parents
-            .into_iter()
-            .filter(|parent| parent != "Configuration.xml")
-            .collect::<Vec<_>>();
         crate::mssql::offline_compile::compile_source_rows_offline_with_base(
             edited, base_rows, &prefixes, &fresh, base,
         )
         .context("failed to compile the edited objects")?
     };
-    // Only the entries of the files the tree changed or added are taken, and
+    // Only the entries of the files the tree changed or added are taken,
+    // parents whose child membership or child UUIDs changed (`fresh`), and
     // new entries: an object's other bodies stay the base's byte for byte (a
     // recompile may lose what the compiler cannot read, as a type it does
     // not know).
@@ -305,6 +306,7 @@ pub(crate) fn compile_edit_with_base_references(
         .changed
         .iter()
         .chain(&diff.added)
+        .chain(&fresh)
         .filter_map(|path| {
             keys.get(path)
                 .map(|key| (remap_replaced_key(key, &old_to_new), path.clone()))
