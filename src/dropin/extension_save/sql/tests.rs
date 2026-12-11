@@ -1320,6 +1320,7 @@ fn named_export_fixture_with(
         storage_format: format,
         configuration_id: manifest.identity().configuration_id,
         descriptor: manifest.identity().descriptor.clone(),
+        features: manifest.identity().features.clone(),
     };
     modify(&identity.configuration_id.to_string(), &mut logical);
     let rows = logical

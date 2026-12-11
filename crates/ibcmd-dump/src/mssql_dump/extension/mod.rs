@@ -2315,6 +2315,7 @@ mod tests {
             storage_format: 80_324,
             configuration_id: uuid::Uuid::parse_str(ROOT).unwrap(),
             descriptor: Vec::new(),
+            features: Vec::new(),
         };
         let stage = rows
             .iter()

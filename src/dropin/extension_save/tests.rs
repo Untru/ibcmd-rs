@@ -39,6 +39,7 @@ pub(super) fn graph(
         storage_format: format,
         configuration_id: owner,
         descriptor: vec![],
+        features: Vec::new(),
     };
     let rows = [owner, peer].map(|id| ExtensionStageRow::new(id.to_string(), packed.clone()));
     let manifest = crate::module_blob::deflate_raw(

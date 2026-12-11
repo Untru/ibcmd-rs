@@ -85,6 +85,11 @@ pub struct ConfigInfoIdentity {
     pub configuration_id: Uuid,
     /// Decoded bytes of the opaque third field in the `{2,...}` record.
     pub descriptor: Vec<u8>,
+    /// Platform feature identifiers of the header's storage-format record.
+    /// Empty: the measured `{216,0,{<format>,0}}` header. Non-empty: the
+    /// measured `{217,0,{<format>,<n>,{<uuid>}...}}` header (a CFE saved by
+    /// a platform with feature flags on). Retained verbatim, never invented.
+    pub features: Vec<Uuid>,
 }
 
 /// One logical-name-to-packed-SHA-1 entry in `configinfo`.
@@ -357,10 +362,31 @@ fn write_manifest(
     text.try_reserve_exact(capacity)
         .map_err(|error| ExtensionStageError::Io(format!("cannot allocate manifest: {error}")))?;
     text.push('\u{feff}');
+    if identity.features.is_empty() {
+        write!(
+            text,
+            "{{0,\r\n{{216,0,\r\n{{{},0}}\r\n}}\r\n}},",
+            identity.storage_format
+        )
+    } else {
+        write!(
+            text,
+            "{{0,\r\n{{217,0,\r\n{{{},{}",
+            identity.storage_format,
+            identity.features.len()
+        )
+        .and_then(|()| {
+            identity
+                .features
+                .iter()
+                .try_for_each(|feature| write!(text, ",\r\n{{{}}}", feature.hyphenated()))
+        })
+        .and_then(|()| write!(text, "\r\n}}\r\n}}\r\n}},"))
+    }
+    .expect("writing to String cannot fail");
     write!(
         text,
-        "{{0,\r\n{{216,0,\r\n{{{},0}}\r\n}}\r\n}},\r\n{{2,{},{}}},\r\n{{{}",
-        identity.storage_format,
+        "\r\n{{2,{},{}}},\r\n{{{}",
         identity.configuration_id.hyphenated(),
         encode_base64(&identity.descriptor),
         entries.len()
@@ -470,16 +496,56 @@ fn validate_manifest_with_format_gate(
         ));
     }
     let header_body = split_braced_fields(header[1], check)?;
-    if header_body.len() != 3 || header_body[0].trim() != "216" || header_body[1].trim() != "0" {
+    let header_version = header_body
+        .first()
+        .and_then(|code| code.trim().parse::<u32>().ok());
+    let header_flags = header_body
+        .get(1)
+        .and_then(|flag| flag.trim().parse::<u32>().ok());
+    if header_body.len() != 3
+        || !matches!(header_version, Some(216 | 217))
+        || header_flags != Some(0)
+    {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "unsupported configinfo header".to_owned(),
         ));
     }
     let format = split_braced_fields(header_body[2], check)?;
-    if format.len() != 2 || format[1].trim() != "0" {
+    let feature_count = format
+        .get(1)
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo("invalid storage-format record".to_owned())
+        })?;
+    if format.len() != feature_count + 2 {
         return Err(ExtensionStageError::InvalidConfigInfo(
-            "invalid storage-format record".to_owned(),
+            "storage-format feature count differs from its payload".to_owned(),
         ));
+    }
+    let mut features = Vec::with_capacity(feature_count);
+    for raw in &format[2..] {
+        let inner = split_braced_fields(raw, check)?;
+        let feature = match inner.as_slice() {
+            [id] => Uuid::parse_str(id.trim()).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo("invalid storage-format feature".to_owned())
+        })?;
+        if features.contains(&feature) {
+            return Err(ExtensionStageError::InvalidConfigInfo(
+                "duplicate storage-format feature".to_owned(),
+            ));
+        }
+        features.push(feature);
+    }
+    // Only the two measured pairings: 216 without features, 217 with them.
+    if (header_version == Some(217)) == features.is_empty() {
+        return Err(ExtensionStageError::InvalidConfigInfo(format!(
+            "unmeasured configinfo header {:?} with {} features",
+            header_version,
+            features.len()
+        )));
     }
     let storage_format = format[0].trim().parse::<u32>().map_err(|_| {
         ExtensionStageError::InvalidConfigInfo("storage format is not an integer".to_owned())
@@ -583,6 +649,7 @@ fn validate_manifest_with_format_gate(
             storage_format,
             configuration_id,
             descriptor,
+            features,
         },
         entries,
     })
@@ -1404,6 +1471,7 @@ mod tests {
             storage_format: 80_321,
             configuration_id: Uuid::parse_str("6a5f6dac-3040-4142-b853-482f745e1e4b").unwrap(),
             descriptor: b"opaque-native-config-descriptor".to_vec(),
+            features: Vec::new(),
         }
     }
 
@@ -1442,6 +1510,57 @@ mod tests {
         );
         let expected_digest: [u8; 20] = Sha1::digest([1]).into();
         assert_eq!(parsed.entries[0].packed_sha1, expected_digest);
+    }
+
+    #[test]
+    fn feature_header_217_is_read_and_written_back_byte_identically() {
+        // The shape of a CFE saved by a platform with feature flags on:
+        // `{217,0,{<format>,<n>,{<uuid>}...}}`, measured in an 8.3.21 CFE.
+        let mut identity = identity();
+        identity.descriptor = Vec::new();
+        identity.features = vec![
+            Uuid::parse_str("544c1f2f-77ae-4cc4-ab6b-ce73c2b11176").unwrap(),
+            Uuid::parse_str("937c832f-b15e-43d6-b348-dfff2f1e8e60").unwrap(),
+        ];
+        let plain = generate_configinfo_manifest(&identity, &content_rows()).unwrap();
+        let header = "\u{feff}{0,\r\n{217,0,\r\n{80321,2,\r\n{544c1f2f-77ae-4cc4-ab6b-ce73c2b11176},\r\n{937c832f-b15e-43d6-b348-dfff2f1e8e60}\r\n}\r\n}\r\n},\r\n{2,6a5f6dac-3040-4142-b853-482f745e1e4b,},\r\n{2,";
+        assert!(
+            std::str::from_utf8(&plain).unwrap().starts_with(header),
+            "{}",
+            String::from_utf8_lossy(&plain)
+        );
+        let parsed = validate_configinfo_manifest(&plain).unwrap();
+        assert_eq!(parsed.identity, identity);
+        assert_eq!(
+            generate_configinfo_manifest(&parsed.identity, &content_rows()).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn unmeasured_header_feature_pairings_are_refused() {
+        let plain =
+            String::from_utf8(generate_configinfo_manifest(&identity(), &content_rows()).unwrap())
+                .unwrap();
+        for (from, to) in [
+            ("{216,0,\r\n{80321,0}", "{217,0,\r\n{80321,0}"),
+            (
+                "{216,0,\r\n{80321,0}",
+                "{216,0,\r\n{80321,1,{544c1f2f-77ae-4cc4-ab6b-ce73c2b11176}}",
+            ),
+            (
+                "{216,0,\r\n{80321,0}",
+                "{217,0,\r\n{80321,2,{544c1f2f-77ae-4cc4-ab6b-ce73c2b11176}}",
+            ),
+            ("{216,0,\r\n{80321,0}", "{218,0,\r\n{80321,0}"),
+        ] {
+            let mutated = plain.replacen(from, to, 1);
+            assert_ne!(mutated, plain);
+            assert!(
+                validate_configinfo_manifest(mutated.as_bytes()).is_err(),
+                "{to}"
+            );
+        }
     }
 
     #[test]

@@ -213,6 +213,7 @@ fn patch_with_source_origin(
         // Native XML import creates an unsigned descriptor, not an opaque
         // identity borrowed from another extension container.
         descriptor: Vec::new(),
+        features: Vec::new(),
     };
     let rows = entries
         .iter()

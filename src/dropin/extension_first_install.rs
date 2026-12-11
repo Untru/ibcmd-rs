@@ -1124,6 +1124,7 @@ mod tests {
                 storage_format: 80_327,
                 configuration_id: incorrect.parse().unwrap(),
                 descriptor: Vec::new(),
+                features: Vec::new(),
             },
             &rows,
             ibcmd_schema::extension_registry::SqlExtensionStorageLayout::source_content_name,

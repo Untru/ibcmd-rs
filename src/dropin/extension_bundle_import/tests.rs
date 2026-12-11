@@ -21,6 +21,7 @@ pub(super) fn synthetic_plan(version: Version) -> StagePlan {
             },
             configuration_id: uuid::Uuid::from_u128(n),
             descriptor: vec![0x12],
+            features: Vec::new(),
         };
         let rows = [
             ExtensionStageRow::new(
