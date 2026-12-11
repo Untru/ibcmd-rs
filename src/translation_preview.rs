@@ -19,7 +19,7 @@ use crate::commands::translate::{
     interface_selection, is_extension_source, owner_name, plan_model, read_tree, validate_edt_base,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const STORAGE_SETTINGS: &str = ".settings/translation_storages.yml";
 
 #[derive(Clone, Deserialize)]
@@ -39,6 +39,8 @@ pub(crate) struct Profile {
     base_owner: Option<String>,
     #[serde(default)]
     folded_keys: bool,
+    #[serde(default)]
+    fill_empty_from_source: bool,
     #[serde(default)]
     scopes: Vec<String>,
     #[serde(default = "interface_mode")]
@@ -167,6 +169,7 @@ impl Profile {
             base_owner: self.base_owner,
             scopes: self.scopes,
             folded_keys: self.folded_keys,
+            fill_empty_from_source: self.fill_empty_from_source,
         })
     }
 
@@ -253,6 +256,7 @@ impl Profile {
                 KeyCase::Exact
             },
             scopes: &scopes,
+            fill_empty_from_source: self.fill_empty_from_source,
         };
         match self.mode {
             TranslationMode::Interface => {

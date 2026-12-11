@@ -211,11 +211,99 @@ pub(crate) fn read_designer_dcs_field(f: &Element) -> Result<DcsField, FormError
         available_values.push(read_designer_dcs_available_value(av)?);
     }
     let order_expressions = f.children.iter().filter(|c| c.local == "orderExpression" && c.prefix == "dcssch").map(read_designer_dcs_order_expression).collect::<Result<Vec<_>, _>>()?;
+    // inputParameters — параметры выбора поля (ПОВТОРЯЕМЫЙ; ZUP-witness DocumentJournal
+    // НесчастныеСлучаи/СпецоценкаУсловийТруда). Designer: `<dcssch:inputParameters><dcscor:item>
+    // <dcscor:parameter>Имя` + `<dcscor:value xsi:type="dcscor:ChoiceParameters"><dcscor:item>
+    // <dcscor:choiceParameter>…<dcscor:value xsi:type="xs:boolean">true`.
+    let mut input_parameters = Vec::new();
+    for ip in f
+        .children
+        .iter()
+        .filter(|c| c.local == "inputParameters" && c.prefix == "dcssch")
+    {
+        ip.claim();
+        for item in ip
+            .children
+            .iter()
+            .filter(|c| c.local == "item" && c.prefix == "dcscor")
+        {
+            item.claim();
+            let parameter_el = item
+                .child("parameter")
+                .filter(|c| c.prefix == "dcscor")
+                .ok_or_else(|| {
+                    FormError::Frame("<dcssch:inputParameters>: no <dcscor:parameter> (§1.0)".into())
+                })?;
+            parameter_el.claim_with_text();
+            expect_no_children(parameter_el)?;
+            let values_el = item
+                .child("value")
+                .filter(|c| c.prefix == "dcscor")
+                .ok_or_else(|| {
+                    FormError::Frame(
+                        "<dcssch:inputParameters><dcscor:item>: no <dcscor:value> (§1.0)".into(),
+                    )
+                })?;
+            values_el.claim();
+            let vxt = values_el.attr("xsi:type").ok_or_else(|| {
+                FormError::Frame("<dcssch:inputParameters> value: no xsi:type (§1.0)".into())
+            })?;
+            if vxt.value != "dcscor:ChoiceParameters" {
+                return Err(FormError::Frame(format!(
+                    "<dcssch:inputParameters> value xsi:type={:?}: unmodeled (§1.0)",
+                    vxt.value
+                )));
+            }
+            vxt.claimed.set(true);
+            let mut choice_parameters = Vec::new();
+            for ch in values_el
+                .children
+                .iter()
+                .filter(|c| c.local == "item" && c.prefix == "dcscor")
+            {
+                ch.claim();
+                let name_el = ch
+                    .child("choiceParameter")
+                    .filter(|c| c.prefix == "dcscor")
+                    .ok_or_else(|| {
+                        FormError::Frame(
+                            "<dcscor:ChoiceParameters><dcscor:item>: no <dcscor:choiceParameter> (§1.0)"
+                                .into(),
+                        )
+                    })?;
+                name_el.claim_with_text();
+                expect_no_children(name_el)?;
+                let value_el = ch
+                    .child("value")
+                    .filter(|c| c.prefix == "dcscor")
+                    .ok_or_else(|| {
+                        FormError::Frame(
+                            "<dcscor:ChoiceParameters><dcscor:item>: no <dcscor:value> (§1.0)"
+                                .into(),
+                        )
+                    })?;
+                let value = read_designer_dcs_param_value(value_el)?;
+                expect_only_dcscor_children(ch, &["choiceParameter", "value"])?;
+                choice_parameters.push(DcsChoiceParameter {
+                    name: name_el.text.clone(),
+                    value,
+                });
+            }
+            expect_only_dcscor_children(values_el, &["item"])?;
+            expect_only_dcscor_children(item, &["parameter", "value"])?;
+            input_parameters.push(DcsInputParameter {
+                parameter: parameter_el.text.clone(),
+                choice_parameters,
+            });
+        }
+        expect_only_dcssch_children(ip, &["item"])?;
+    }
     expect_only_dcssch_children(
         f,
         &[
             "dataPath",
             "field",
+            "inputParameters",
             "presentationExpression",
             "title",
             "orderExpression",
@@ -231,6 +319,7 @@ pub(crate) fn read_designer_dcs_field(f: &Element) -> Result<DcsField, FormError
         nested,
         data_path,
         field,
+        input_parameters,
         presentation_expression,
         title,
         value_type,
@@ -456,6 +545,19 @@ pub(crate) fn read_designer_dcssch_title(t: &Element) -> Result<PropertyValue, F
 pub(crate) fn expect_only_dcssch_children(el: &Element, allowed: &[&str]) -> Result<(), FormError> {
     for c in &el.children {
         if !(c.prefix == "dcssch" && allowed.contains(&c.local.as_str())) {
+            return Err(FormError::Frame(format!(
+                "<{}>: unexpected child <{}:{}> (§1.0)",
+                el.local, c.prefix, c.local
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `dcscor:`-вариант [`expect_only_dcssch_children`] (вложенные ChoiceParameters-узлы).
+pub(crate) fn expect_only_dcscor_children(el: &Element, allowed: &[&str]) -> Result<(), FormError> {
+    for c in &el.children {
+        if !(c.prefix == "dcscor" && allowed.contains(&c.local.as_str())) {
             return Err(FormError::Frame(format!(
                 "<{}>: unexpected child <{}:{}> (§1.0)",
                 el.local, c.prefix, c.local

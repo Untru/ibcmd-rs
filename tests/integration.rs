@@ -44,6 +44,7 @@ mod cf_roundtrip;
 mod cf_standard_attribute_presence;
 mod cf_update;
 mod cf_websocket_client;
+mod cfe_adopted_properties_bootstrap;
 mod cfe_source_roundtrip;
 mod choice_list_dates;
 mod closed_modules;
@@ -78,8 +79,8 @@ mod home_page_work_area;
 mod import_files;
 mod interface_metadata;
 mod legacy_compat81_parity;
-// Its descriptor capability boundary is Unix-only.
-#[cfg(unix)]
+// Its descriptor capability boundary supports Unix and Windows.
+#[cfg(any(unix, windows))]
 mod mcp_adapter;
 mod migration_2_20_to_2_21;
 mod migration_2_21_to_2_20;

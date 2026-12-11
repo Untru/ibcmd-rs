@@ -42,6 +42,9 @@ pub struct PreviewOptions<'a> {
     pub placeholder_policy: NstrPlaceholderPolicy,
     /// Logical resource or nested-object prefixes. An empty slice inventories the entire tree.
     pub scopes: &'a [&'a str],
+    /// Fill missing or empty interface translations from the source language even when
+    /// project preferences do not enable `fillEmptyInterfaceTranslationFromSource`.
+    pub fill_empty_from_source: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -184,6 +187,8 @@ pub fn preview_interface(
     preview_selected(tree, projects, options, Some(selection), |_| true)
 }
 
+pub(crate) type SourceFallbacks = BTreeSet<(String, String, String)>;
+
 pub(crate) fn preview_selected(
     tree: &SourceTree,
     projects: &[DictionaryProject],
@@ -191,6 +196,17 @@ pub(crate) fn preview_selected(
     selection: Option<&InterfaceSelection>,
     include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
+    preview_selected_with_fallbacks(tree, projects, options, selection, include)
+        .map(|(inventory, _)| inventory)
+}
+
+pub(crate) fn preview_selected_with_fallbacks(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: Option<&InterfaceSelection>,
+    include: impl Fn(TranslationResourceKind) -> bool,
+) -> Result<(Inventory, SourceFallbacks), String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
     let source_language = options.source_language.to_ascii_lowercase();
     if !crate::language_code(&source_language) || options.target_languages.is_empty() {
@@ -219,9 +235,10 @@ pub(crate) fn preview_selected(
     let caption_targets = selected_targets(InterfacePart::Captions);
     let nstr_targets = selected_targets(InterfacePart::Nstr);
     let fill_from_source = options.domain == Domain::Interface
-        && options.format == TranslationSourceFormat::Edt
         && !caption_targets.is_empty()
-        && crate::settings::fills_empty_interface_translations(tree)?;
+        && (options.fill_empty_from_source
+            || (options.format == TranslationSourceFormat::Edt
+                && crate::settings::fills_empty_interface_translations(tree)?));
     let english_formats = options.domain == Domain::Interface
         && options.format == TranslationSourceFormat::Edt
         && !caption_targets.is_empty()
@@ -232,7 +249,8 @@ pub(crate) fn preview_selected(
     };
     let fill_nstr_from_source = options.domain == Domain::Interface
         && !nstr_targets.is_empty()
-        && crate::fills_empty_nstr_translations(tree, options.format, options.storages)?;
+        && (options.fill_empty_from_source
+            || crate::fills_empty_nstr_translations(tree, options.format, options.storages)?);
     let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
         if file.kind() == SourceKind::Module {
             !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
@@ -251,6 +269,7 @@ pub(crate) fn preview_selected(
         .map(|(resource, path)| (path, resource))
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
+    let mut source_fallbacks = SourceFallbacks::new();
     for file in selected_files {
         if options.format == TranslationSourceFormat::Edt
             && file.path().as_str().starts_with(".ibcmd-provenance/")
@@ -338,7 +357,9 @@ pub(crate) fn preview_selected(
                     && file.path().as_str().ends_with(".mxlx");
                 let fill_from_context =
                     fill_from_source && options.storages.contains(&Storage::Context);
-                let rebuild_localized = fill_from_context && (caption || spreadsheet);
+                let rebuild_localized = options.format == TranslationSourceFormat::Edt
+                    && fill_from_context
+                    && (caption || spreadsheet);
                 for command in unsupported_commands {
                     for &target in &caption_targets {
                         let mut diagnostic = file_diagnostic(
@@ -430,6 +451,11 @@ pub(crate) fn preview_selected(
                                         {
                                             PreviewStatus::Unchanged
                                         } else {
+                                            source_fallbacks.insert((
+                                                file.path().as_str().to_owned(),
+                                                key.clone(),
+                                                target.to_owned(),
+                                            ));
                                             PreviewStatus::Translated
                                         };
                                     }
@@ -482,10 +508,13 @@ pub(crate) fn preview_selected(
                 b.location.line,
             ))
     });
-    Ok(Inventory {
-        entries,
-        interface_parts: selection.map(|selection| selection.describe(&targets)),
-    })
+    Ok((
+        Inventory {
+            entries,
+            interface_parts: selection.map(|selection| selection.describe(&targets)),
+        },
+        source_fallbacks,
+    ))
 }
 
 fn preview_module(
@@ -892,6 +921,15 @@ fn read_fields(
             let mut pending = vec![(root, root_scope)];
             while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
+                    // Designer XML extension forms embed the inherited base-form
+                    // snapshot under `<Form><BaseForm ...>`; skip it so its
+                    // frozen members do not collide with the live form's members.
+                    if options.format == TranslationSourceFormat::DesignerXml
+                        && std::ptr::eq(parent, root)
+                        && child.name().local() == "BaseForm"
+                    {
+                        continue;
+                    }
                     let child_scope = scope.with_element(child);
                     if let Some(prefix) = form_member(options.format, parent, child)? {
                         add_fields(

@@ -338,6 +338,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   cohort on 8.3.27.2214 and 8.5.1.1529. Verify schema, caches, exact
   source export, settled repeat and unchanged state after refusal.
   [Evidence](evidence/postgres-first-compact-eds-cf.md).
+- [ ] 7-eds-function-xml-cf (#817, #435). Compile an ordinary source tree with
+  inline ExternalDataSource functions to a standalone CF on 8.3.27.2214
+  and 8.5.1.1529. Verify the exact owner row, whole source export and
+  refusal of unclaimed fields before publication.
+  [Design](design-first-eds-function-xml-cf.md).
 - [ ] 7bi (#817). Publish the first isolated empty ExchangePlan on SQL Server
   8.3.27.2214 and 8.5.1.1529. Verify the full Node schema, exact
   server-assigned rowversion, cache postimages, repeat and refusal.

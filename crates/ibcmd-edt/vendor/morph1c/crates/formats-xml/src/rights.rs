@@ -405,7 +405,15 @@ pub fn read(bytes: &[u8], fmt: SidecarFormat) -> Result<RightsTable, RightsError
     if fmt.has_bom() && bom {
         c.expect(BOM, "BOM")?;
     } else if !fmt.has_bom() && bom {
-        return err("EDT rights sidecar must not carry a BOM");
+        // current-EDT 2026.2 writer emitted a UTF-8 BOM on TWO ZUP EDT rights sidecars
+        // (`Roles/ВК_…РегистрацииСтороннихЛиц/Rights.rights`) — a source encoding marker,
+        // not semantics (witnessed sidecars are otherwise BOM-less, 107/107). Tolerate it
+        // for the EDT sidecar only; Designer rights keep the strict rejection.
+        if matches!(fmt, SidecarFormat::EdtRights) {
+            c.expect(BOM, "BOM")?;
+        } else {
+            return err("rights sidecar must not carry a BOM");
+        }
     }
     c.expect(XML_DECL, "XML declaration")?;
     match fmt {

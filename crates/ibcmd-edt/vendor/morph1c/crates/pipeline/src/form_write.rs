@@ -353,15 +353,27 @@ fn write_form_bodies_current(
             if let Some(form_dir) = body_path.parent() {
                 write_edt_spreadsheet_sidecars(form_dir, kind, &obj.name, &form.name, &form.body)?;
                 write_edt_chart_sidecars(form_dir, body)?;
+                write_edt_planner_sidecars(form_dir, body)?;
                 write_edt_list_settings_sidecars(form_dir, &form.body)?;
-                if !form.body.conditional_appearance.is_empty() {
-                    write_file(
-                        &crate::form_read::conditional_appearance_sidecar_path(form_dir),
-                        &formats_xml::form::write_conditional_appearance_dcssca_with_framing(
+                write_edt_graphical_scheme_sidecars(form_dir, &form.body)?;
+                if form.body.source_conditional_appearance_present
+                    || !form.body.conditional_appearance.is_empty()
+                {
+                    let bytes = if form.body.conditional_appearance.is_empty() {
+                        formats_xml::form::write_empty_conditional_appearance_dcssca_with_framing(
+                            form.body.ca_envelope_without_lf_pal,
+                            form.body.source_dcssca_lf,
+                        )
+                    } else {
+                        formats_xml::form::write_conditional_appearance_dcssca_with_framing(
                             &form.body.conditional_appearance,
                             form.body.ca_envelope_without_lf_pal,
                             form.body.source_dcssca_lf,
-                        ),
+                        )
+                    };
+                    write_file(
+                        &crate::form_read::conditional_appearance_sidecar_path(form_dir),
+                        &bytes,
                     )?;
                 }
             }
@@ -455,6 +467,53 @@ fn write_edt_chart_sidecars(form_dir: &Path, body: &FormBody) -> Result<(), Conv
                 })?;
             write_file(&path, &bytes)?;
         }
+    }
+    Ok(())
+}
+
+/// Emit the EDT `PlannerSettings.pnrs` sidecar for every TOP-LEVEL planner attribute of `body`
+/// carrying `planner_settings` (mirror of the read-side attach; layout
+/// `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs`).
+fn write_edt_planner_sidecars(form_dir: &Path, body: &FormBody) -> Result<(), ConvertError> {
+    // Nested COLUMNS never carry a registered sidecar layout (0 in corpus): a planner
+    // settings model on a column has no EDT representation — hard error, never a silent drop.
+    fn ensure_no_nested_planner(attr: &FormDataAttribute) -> Result<(), String> {
+        let nested = attr.columns.iter().chain(
+            attr.additional_columns
+                .iter()
+                .flat_map(|ac| ac.columns.iter()),
+        );
+        for col in nested {
+            if col.planner_settings.is_some() {
+                return Err(format!(
+                    "nested column {:?} of attribute {:?} carries planner settings — no EDT \
+                     sidecar layout is registered for columns (silent drop forbidden, §1.0)",
+                    col.name, attr.name
+                ));
+            }
+            ensure_no_nested_planner(col)?;
+        }
+        Ok(())
+    }
+    for attr in &body.data_attributes {
+        if let Err(reason) = ensure_no_nested_planner(attr) {
+            return Err(ConvertError::Write {
+                kind: "Form".to_string(),
+                object: attr.name.clone(),
+                reason,
+            });
+        }
+        let Some(planner) = &attr.planner_settings else {
+            continue;
+        };
+        let path = crate::form_read::planner_sidecar_path(form_dir, &attr.name);
+        let bytes =
+            formats_xml::form::write_planner_sidecar(planner).map_err(|e| ConvertError::Read {
+                kind: "Form".to_string(),
+                object: attr.name.clone(),
+                reason: format!("planner sidecar write: {e}"),
+            })?;
+        write_file(&path, &bytes)?;
     }
     Ok(())
 }
@@ -896,4 +955,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ConvertError::Write { .. }), "got {err:?}");
     }
+}
+
+/// Emit every attached EDT `Attributes/<attr>/ExtInfo/GraphicalScheme.scheme` body verbatim
+/// beside the form body (mirror of `form_read::attach_edt_graphical_scheme_sidecars`). The
+/// typed form codec keeps these bodies verbatim, so a same-dialect write reproduces them.
+fn write_edt_graphical_scheme_sidecars(form_dir: &Path, body: &FormBody) -> Result<(), ConvertError> {
+    for (attr_name, bytes) in &body.source_graphical_schemes {
+        let path = crate::form_read::graphical_scheme_sidecar_path(form_dir, attr_name);
+        write_file(&path, bytes)?;
+    }
+    Ok(())
 }

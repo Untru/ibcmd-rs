@@ -66,18 +66,65 @@ fn parent_descriptor(path: &str) -> String {
     format!("{}.xml", segments[..segments.len() - 2].join("/"))
 }
 
-/// The parents (still in the tree) of the descriptors the tree added or
-/// removed: their child lists changed, which a patch of the base row keeps.
-fn parents_of_added_or_removed(diff: &TreeDiff, edited: &Path) -> Vec<String> {
+/// The parents (still in the tree) of the descriptors the tree added,
+/// removed, or replaced with a new UUID: their child lists changed, which a
+/// patch of the base row keeps.
+fn parents_of_changed_membership(
+    diff: &TreeDiff,
+    replaced: &BTreeMap<String, (String, String)>,
+    edited: &Path,
+) -> Vec<String> {
     diff.added
         .iter()
         .chain(&diff.removed)
+        .chain(replaced.keys())
         .filter(|path| is_descriptor_xml(path))
         .map(|path| parent_descriptor(path))
         .filter(|parent| edited.join(parent).is_file())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Changed descriptor XML files whose UUID differs from the base entry at the
+/// same path (`path -> (old_uuid, new_uuid)`).
+fn replaced_descriptors(
+    diff: &TreeDiff,
+    edited: &Path,
+    keys: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, (String, String)>> {
+    let mut replaced = BTreeMap::new();
+    for path in &diff.changed {
+        if !is_descriptor_xml(path) {
+            continue;
+        }
+        let Some(old_uuid) = keys.get(path) else {
+            continue;
+        };
+        let bytes = fs::read(edited.join(path))
+            .with_context(|| format!("failed to read descriptor `{path}`"))?;
+        let new_uuid = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?
+            .uuid
+            .to_ascii_lowercase();
+        if !new_uuid.eq_ignore_ascii_case(old_uuid) {
+            replaced.insert(path.clone(), (old_uuid.clone(), new_uuid));
+        }
+    }
+    Ok(replaced)
+}
+
+/// Maps a base storage key (`<uuid>` or `<uuid>.<suffix>`) through replaced
+/// descriptor UUIDs so edited-key verification checks the new identity.
+fn remap_replaced_key(key: &str, old_to_new: &BTreeMap<String, String>) -> String {
+    if let Some(new_id) = old_to_new.get(key) {
+        return new_id.clone();
+    }
+    if let Some((owner, suffix)) = key.split_once('.')
+        && let Some(new_owner) = old_to_new.get(owner)
+    {
+        return format!("{new_owner}.{suffix}");
+    }
+    key.to_owned()
 }
 
 /// The objects the tree lost whole: their metadata file is gone.
@@ -191,7 +238,14 @@ pub(crate) fn compile_edit_with_base_references(
         .filter(|prefix| !removed.contains(prefix))
         .collect::<BTreeSet<_>>();
 
-    // Every entry of a removed object goes: its metadata row and its bodies.
+    let replaced = replaced_descriptors(diff, edited, keys)?;
+    let old_to_new = replaced
+        .values()
+        .map(|(old_uuid, new_uuid)| (old_uuid.clone(), new_uuid.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let base_keys = base_rows.keys().cloned().collect::<BTreeSet<_>>();
+    // Every entry of a removed object or replaced-UUID descriptor goes: its
+    // metadata row and its bodies (`<old_uuid>.<n>`).
     let mut dropped = BTreeSet::new();
     for object in &removed {
         let Some(uuid) = keys.get(&format!("{object}.xml")) else {
@@ -211,8 +265,19 @@ pub(crate) fn compile_edit_with_base_references(
             }
         }
     }
-    let base_keys = base_rows.keys().cloned().collect::<BTreeSet<_>>();
-    let root_children_changed = parents_of_added_or_removed(diff, edited)
+    for old_uuid in old_to_new.keys() {
+        dropped.insert(old_uuid.clone());
+    }
+    for (path, (_, new_uuid)) in &replaced {
+        if base_keys.contains(new_uuid) && !dropped.contains(new_uuid) {
+            return Err(anyhow::anyhow!(
+                "`{path}` changed UUID to `{new_uuid}`, which already exists in the base container"
+            )
+            .into());
+        }
+    }
+    let changed_parents = parents_of_changed_membership(diff, &replaced, edited);
+    let root_children_changed = changed_parents
         .iter()
         .any(|parent| parent == "Configuration.xml");
     let root_key = keys.get("Configuration.xml").cloned();
@@ -223,7 +288,7 @@ pub(crate) fn compile_edit_with_base_references(
         crate::mssql::CompiledContainerRows::default()
     } else {
         let prefixes = prefixes.iter().cloned().collect::<Vec<_>>();
-        let fresh = parents_of_added_or_removed(diff, edited)
+        let fresh = changed_parents
             .into_iter()
             .filter(|parent| parent != "Configuration.xml")
             .collect::<Vec<_>>();
@@ -240,18 +305,46 @@ pub(crate) fn compile_edit_with_base_references(
         .changed
         .iter()
         .chain(&diff.added)
-        .filter_map(|path| keys.get(path).map(|key| (key.clone(), path.clone())))
+        .filter_map(|path| {
+            keys.get(path)
+                .map(|key| (remap_replaced_key(key, &old_to_new), path.clone()))
+        })
         .collect::<BTreeMap<_, _>>();
     let mut rows = compiled
         .rows
         .into_iter()
-        .filter(|(key, _)| edited_keys.contains_key(key) || !base_keys.contains(key))
+        .filter(|(key, _)| {
+            !is_dropped(&dropped, key)
+                && (edited_keys.contains_key(key) || !base_keys.contains(key))
+        })
         .collect::<BTreeMap<_, _>>();
-    let lost = edited_keys
+    let mut lost = edited_keys
         .iter()
         .filter(|(key, _)| !rows.contains_key(*key))
         .map(|(_, path)| path.clone())
         .collect::<Vec<_>>();
+    // When a descriptor changes UUID, every owned body `<old_uuid>.<suffix>`
+    // in the base must have its compiled counterpart `<new_uuid>.<suffix>`
+    // (unless that body file was explicitly removed from the tree).
+    for (path, (old_uuid, new_uuid)) in &replaced {
+        let old_prefix = format!("{old_uuid}.");
+        for base_key in &base_keys {
+            let Some(suffix) = base_key.strip_prefix(&old_prefix) else {
+                continue;
+            };
+            let body_removed = diff
+                .removed
+                .iter()
+                .any(|removed_path| keys.get(removed_path).is_some_and(|k| k == base_key));
+            if body_removed {
+                continue;
+            }
+            let expected_new_body = format!("{new_uuid}.{suffix}");
+            if !rows.contains_key(&expected_new_body) {
+                lost.push(format!("{path} (body {expected_new_body})"));
+            }
+        }
+    }
     if !lost.is_empty() {
         let skipped = crate::mssql::skipped_bodies();
         return Err(anyhow::anyhow!(
@@ -290,11 +383,14 @@ pub(crate) fn compile_edit_with_base_references(
         let patched = with_tree_families(&plain, &tree_root_children(edited)?)?;
         rows.insert(key, crate::module_blob::deflate_raw(patched.as_bytes())?);
     }
-    // The module edits, unless their entry was compiled (a form whose
-    // Form.xml changed too compiles with its module).
+    // The module edits, unless their entry was compiled or dropped with a
+    // replaced UUID (a form whose Form.xml or UUID changed compiles with its
+    // module).
     for edit in &modules {
         match edit {
-            super::Edit::Module { key, text_path } if !rows.contains_key(key) => {
+            super::Edit::Module { key, text_path }
+                if !rows.contains_key(key) && !is_dropped(&dropped, key) =>
+            {
                 let text = super::module_text(edited, text_path)
                     .map_err(|error| anyhow::anyhow!(error))?;
                 let packed = match module_bases.get(key) {
@@ -305,7 +401,9 @@ pub(crate) fn compile_edit_with_base_references(
                 };
                 rows.insert(key.clone(), packed);
             }
-            super::Edit::FormBody { key, module } if !rows.contains_key(key) => {
+            super::Edit::FormBody { key, module }
+                if !rows.contains_key(key) && !is_dropped(&dropped, key) =>
+            {
                 let text =
                     super::module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
                 let base = module_bases

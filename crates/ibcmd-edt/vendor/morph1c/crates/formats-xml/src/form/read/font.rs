@@ -128,17 +128,17 @@ pub(crate) fn read_designer_font(el: &Element) -> Result<FontRef, FormError> {
     // база + переопределения, SPARSE как ref). Absolute и AutoFont оба без @ref ⇒ kind различает.
     // Сверяем с выводимым, храним лишь `auto`-бит.
     let kind = attr_value(el, "kind")?;
-    let is_auto = kind == "AutoFont";
-    let want_kind = match (&font_ref, is_auto) {
-        (Some(r), false) => font_kind_for(r)?,
-        (None, true) => "AutoFont",
-        (None, false) => "Absolute",
-        (Some(_), true) => {
-            return Err(FormError::Frame(format!(
-                "Font kind=\"AutoFont\" carries @ref {font_ref:?} (unmodeled — §1.0)"
-            )))
-        }
+    let want_kind = match &font_ref {
+        // Ссылка решает kind. Сентинел `ref="0"` — наследуемый «автошрифт» платформы
+        // (`kind="AutoFont"`, witness ВедомостьНалВыплатуЗарплатыВБанк/НачислениеПоДоговорам:
+        // Designer `<Font ref="0" kind="AutoFont"/>` ⟺ EDT `<font xsi:type="core:FontRef">
+        // <font>0</font></font>`).
+        Some(r) => font_kind_for(r)?,
+        None if kind == "AutoFont" => "AutoFont",
+        None => "Absolute",
     };
+    // `auto`-бит — ТОЛЬКО у AutoFont БЕЗ @ref (ref="0" — FontRef-форма, не core:AutoFont).
+    let is_auto = font_ref.is_none() && kind == "AutoFont";
     if kind != want_kind {
         return Err(FormError::Frame(format!(
             "Font kind={kind:?} for ref {font_ref:?}, derived {want_kind:?} (§1.0)"
@@ -182,6 +182,10 @@ pub(crate) fn read_designer_font(el: &Element) -> Result<FontRef, FormError> {
 
 /// Канон-ссылка шрифта (EDT-форма) ← Designer (`style:X`→`Style.X`, `sys:X`→`System.X`).
 pub(crate) fn designer_font_ref_to_canon(text: &str) -> Result<String, FormError> {
+    // Сентинел `ref="0"` — наследуемый автошрифт (kind="AutoFont"); канон = "0".
+    if text == "0" {
+        return Ok("0".to_string());
+    }
     if let Some(rest) = text.strip_prefix("style:") {
         Ok(format!("Style.{rest}"))
     } else if let Some(rest) = text.strip_prefix("sys:") {
@@ -196,6 +200,9 @@ pub(crate) fn designer_font_ref_to_canon(text: &str) -> Result<String, FormError
 /// Выводимый `kind` Designer-шрифта по префиксу канон-ссылки (`Style.`→`StyleItem`,
 /// `System.`→`WindowsFont`).
 pub(crate) fn font_kind_for(canon_ref: &str) -> Result<&'static str, FormError> {
+    if canon_ref == "0" {
+        return Ok("AutoFont");
+    }
     if canon_ref.starts_with("Style.") {
         Ok("StyleItem")
     } else if canon_ref.starts_with("System.") {

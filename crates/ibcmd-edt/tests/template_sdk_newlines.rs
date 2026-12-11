@@ -99,6 +99,7 @@ fn object(name: &str, kind: &str, bytes: Vec<u8>) -> MetadataObject {
         pages: vec![],
         resources: vec![],
         body: Some(bytes),
+        source_edt_lf: false,
     });
     obj
 }

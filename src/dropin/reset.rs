@@ -60,7 +60,8 @@ fn execute(common: &Common) -> Result<usize> {
         user: config.db_user.as_deref(),
         password: config.db_pwd.as_deref(),
         password_env,
-        trust_server_certificate: common.trust_server_certificate,
+        trust_server_certificate: common.trust_server_certificate
+            || config.trust_server_certificate,
     })?;
     config_reset::mssql(
         sql.client()

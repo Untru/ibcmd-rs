@@ -6,7 +6,8 @@
 
 mod edt;
 pub(crate) use edt::{
-    PreparedEdtImport, prepare_edt_import_stage_with_base, prepare_edt_main_import_stage,
+    PreparedBaseReferenceImport, PreparedEdtImport, prepare_edt_base_reference_stage,
+    prepare_edt_import_stage_with_base, prepare_edt_main_import_stage,
 };
 
 use std::{
@@ -49,7 +50,10 @@ use ibcmd_xml::{
     DialectDetection, DialectRegistry, MetadataEnvelope, MetadataRegistry, XmlDocument, XmlNode,
     XmlReader, bundled_metadata_registry,
     metadata::decode_configuration_envelope,
-    source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree, publish_new, read_source_tree},
+    source_tree::{
+        ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, SourceTreeReader,
+        publish_new, read_source_tree,
+    },
 };
 use serde::Serialize;
 
@@ -409,17 +413,10 @@ fn require_profile_coordinate(
             profile.xml_dialect.is_some()
                 && profile.platform_build.is_none()
                 && profile.storage_profile.is_none()
-                && profile
-                    .constants
-                    .get("edt.project-format")
-                    .is_some_and(|entry| entry.value == "mdo")
-                && profile.constants.contains_key("edt.tool-version")
         }
     };
-    if valid {
-        Ok(())
-    } else {
-        Err(failure(
+    if !valid {
+        return Err(failure(
             report,
             PHASE_DECODE,
             "conversion.profile-format-mismatch",
@@ -429,8 +426,31 @@ fn require_profile_coordinate(
                 format.as_str()
             ),
             None,
-        ))
+        ));
     }
+    if format == ConversionFormat::Edt {
+        // Covers external `--profile-dir` profiles too: an evidence-free or
+        // badly declared EDT axis must be refused before any input is read.
+        edt::require_edt_profile_evidence(profile).map_err(|error| {
+            failure(
+                report,
+                PHASE_DECODE,
+                "conversion.edt-profile-evidence-missing",
+                error.to_string(),
+                None,
+            )
+        })?;
+        edt::require_edt_profile_axes(profile).map_err(|diagnostic| {
+            failure(
+                report,
+                PHASE_DECODE,
+                format!("conversion.{}", diagnostic.code),
+                diagnostic.message,
+                None,
+            )
+        })?;
+    }
+    Ok(())
 }
 
 enum DecodedXmlEntry {
@@ -558,6 +578,85 @@ fn validate_decoded_xml(
     Ok(())
 }
 
+/// The XML source tree's reader limits: the portable defaults unless the
+/// `convert` invocation raises the retained-byte or per-asset bound through its
+/// explicit flag or environment variable. Both spellings are validated against
+/// the absolute inventory ceilings, so a raised bound can never widen the
+/// reader past what the tree format itself admits.
+fn source_reader_limits(args: &ConvertArgs) -> std::result::Result<ReaderLimits, String> {
+    fn env_bytes(name: &str) -> std::result::Result<Option<usize>, String> {
+        match std::env::var(name) {
+            Ok(value) => value
+                .trim()
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| format!("{name} is not a byte count: `{value}`")),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(format!("{name} is unreadable: {error}")),
+        }
+    }
+    let max_source = match args.max_source_bytes {
+        Some(bytes) => Some(bytes),
+        None => env_bytes("IBCMD_MAX_SOURCE_BYTES")?,
+    };
+    let max_asset = match args.max_asset_bytes {
+        Some(bytes) => Some(bytes),
+        None => env_bytes("IBCMD_MAX_ASSET_BYTES")?,
+    };
+    let mut limits = ReaderLimits::default();
+    if let Some(bytes) = max_source {
+        limits.total_bytes = bytes;
+    }
+    if let Some(bytes) = max_asset {
+        limits.asset_bytes = bytes;
+    }
+    limits
+        .validate()
+        .map_err(|error| format!("invalid source limits: {error}"))?;
+    Ok(limits)
+}
+
+/// The aggregate budgets the CF assembly and its own validation run under.
+/// The portable defaults (512 MiB) refuse a real configuration whose unpacked
+/// bodies exceed them, so an explicit `--max-cf-payload-bytes` (or
+/// `IBCMD_MAX_CF_PAYLOAD_BYTES`) raises the three aggregate byte budgets. The
+/// shape defences -- depth, entry count, per-payload compression ratio -- keep
+/// their fixed defaults, and the bound is capped: this budget is resident
+/// memory, not a format fact.
+fn cf_resource_limits(args: &ConvertArgs) -> std::result::Result<ResourceLimits, String> {
+    const MAX_CF_PAYLOAD_BYTES: u64 = 32 * 1_073_741_824;
+    let requested = match args.max_cf_payload_bytes {
+        Some(bytes) => Some(bytes),
+        None => match std::env::var("IBCMD_MAX_CF_PAYLOAD_BYTES") {
+            Ok(value) => Some(value.trim().parse::<u64>().map_err(|_| {
+                format!("IBCMD_MAX_CF_PAYLOAD_BYTES is not a byte count: `{value}`")
+            })?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => {
+                return Err(format!("IBCMD_MAX_CF_PAYLOAD_BYTES is unreadable: {error}"));
+            }
+        },
+    };
+    let Some(bytes) = requested else {
+        return Ok(ResourceLimits::default());
+    };
+    if bytes == 0 || bytes > MAX_CF_PAYLOAD_BYTES {
+        return Err(format!(
+            "invalid CF payload budget {bytes}: expected a nonzero byte count up to {MAX_CF_PAYLOAD_BYTES}"
+        ));
+    }
+    let retained = bytes.saturating_mul(2);
+    ResourceLimits::new(
+        ResourceLimits::default().max_depth(),
+        ResourceLimits::default().max_entries(),
+        bytes,
+        bytes,
+        ResourceLimits::default().max_compression_ratio(),
+    )
+    .and_then(|limits| limits.with_max_retained_bytes(retained))
+    .map_err(|error| format!("invalid CF payload budget: {error}"))
+}
+
 fn convert_xml_to_xml(
     args: &ConvertArgs,
     profiles: &ProfileRegistry,
@@ -565,15 +664,26 @@ fn convert_xml_to_xml(
     target_profile: &EffectiveProfile,
     mut report: ConversionReport,
 ) -> std::result::Result<ConversionReport, ConversionError> {
-    let tree = read_source_tree(&args.input).map_err(|error| {
+    let limits = source_reader_limits(args).map_err(|message| {
         failure(
             &mut report,
             PHASE_DECODE,
             "conversion.xml-decode-failed",
-            format!("failed to read XML source tree: {error}"),
+            message,
             Some(display_path(&args.input)),
         )
     })?;
+    let tree = SourceTreeReader::new(limits)
+        .and_then(|reader| reader.read(&args.input))
+        .map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_DECODE,
+                "conversion.xml-decode-failed",
+                format!("failed to read XML source tree: {error}"),
+                Some(display_path(&args.input)),
+            )
+        })?;
     let dialects = DialectRegistry::from_profiles(profiles).map_err(|error| {
         failure(
             &mut report,
@@ -817,15 +927,26 @@ fn convert_xml_to_cf(
     target_profile: &EffectiveProfile,
     mut report: ConversionReport,
 ) -> std::result::Result<ConversionReport, ConversionError> {
-    let tree = read_source_tree(&args.input).map_err(|error| {
+    let limits = source_reader_limits(args).map_err(|message| {
         failure(
             &mut report,
             PHASE_DECODE,
             "conversion.xml-decode-failed",
-            error.to_string(),
+            message,
             Some(display_path(&args.input)),
         )
     })?;
+    let tree = SourceTreeReader::new(limits)
+        .and_then(|reader| reader.read(&args.input))
+        .map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_DECODE,
+                "conversion.xml-decode-failed",
+                error.to_string(),
+                Some(display_path(&args.input)),
+            )
+        })?;
     report.mark(PHASE_DECODE, ConversionPhaseStatus::Completed);
     report.mark(PHASE_VALIDATE, ConversionPhaseStatus::Completed);
     report.plan = Some(direct_plan(
@@ -880,9 +1001,17 @@ fn convert_xml_to_cf(
     if let Some(page_size) = args.target_page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let artifact =
-        assemble_bootstrap_artifact(patch.clone(), cf_profile.clone(), ResourceLimits::default())
-            .map_err(|error| {
+    let cf_limits = cf_resource_limits(args).map_err(|message| {
+        failure(
+            &mut report,
+            PHASE_PREFLIGHT,
+            "conversion.cf-preflight-failed",
+            message,
+            None,
+        )
+    })?;
+    let artifact = assemble_bootstrap_artifact(patch.clone(), cf_profile.clone(), cf_limits)
+        .map_err(|error| {
             failure(
                 &mut report,
                 PHASE_PREFLIGHT,
@@ -901,17 +1030,16 @@ fn convert_xml_to_cf(
             None,
         )
     })?;
-    let validation =
-        validate_bootstrap_artifact(Cursor::new(&bytes), &artifact, ResourceLimits::default())
-            .map_err(|error| {
-                failure(
-                    &mut report,
-                    PHASE_PREFLIGHT,
-                    "conversion.cf-preflight-validation-failed",
-                    error.to_string(),
-                    None,
-                )
-            })?;
+    let validation = validate_bootstrap_artifact(Cursor::new(&bytes), &artifact, cf_limits)
+        .map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_PREFLIGHT,
+                "conversion.cf-preflight-validation-failed",
+                error.to_string(),
+                None,
+            )
+        })?;
     if write.entries_written != validation.entries_validated {
         return Err(failure(
             &mut report,
@@ -942,17 +1070,16 @@ fn convert_xml_to_cf(
     if args.dry_run {
         report.mark(PHASE_ENCODE, ConversionPhaseStatus::SkippedDryRun);
     } else {
-        let publication =
-            publish_bootstrap_patch_new(patch, cf_profile, &args.output, ResourceLimits::default())
-                .map_err(|error| {
-                    failure(
-                        &mut report,
-                        PHASE_ENCODE,
-                        "conversion.cf-publication-failed",
-                        error.to_string(),
-                        Some(display_path(&args.output)),
-                    )
-                })?;
+        let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, cf_limits)
+            .map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_ENCODE,
+                "conversion.cf-publication-failed",
+                error.to_string(),
+                Some(display_path(&args.output)),
+            )
+        })?;
         report.publication = Some(ConversionPublicationReport {
             artifact: "cf",
             entries: publication.validation.entries_validated,

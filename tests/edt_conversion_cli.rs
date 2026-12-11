@@ -342,3 +342,287 @@ fn edt_xml_profile_checks_descriptors_and_accepts_unversioned_interface_bodies()
     assert!(!output.exists());
     assert_eq!(fs::read_to_string(body).unwrap(), interface);
 }
+
+fn xml_220_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty-xml-8.3.27")
+}
+
+/// The exact 2026.2.2 project profile is the only way to reach the EDT tool
+/// model: the XML 2.20 tree goes to EDT and back without a single changed
+/// configuration byte, and every report names the independent axes.
+#[test]
+fn edt_2026_2_2_profile_round_trip_restores_xml_220_unchanged() {
+    let temp = Temp::new("edt-2026-2-2");
+    let source = xml_220_fixture();
+    let project = temp.0.join("project");
+    let to_edt = success(run_profiles(
+        &source,
+        &project,
+        "xml",
+        "edt",
+        ("xml-2.20", "edt-2026.2.2-xml-2.20"),
+        &[],
+    ));
+    assert_eq!(to_edt["output_published"], true);
+    assert_eq!(to_edt["publication"]["artifact"], "edt");
+    assert_eq!(to_edt["edt"]["edt_version"], "2026.2.2");
+    assert_eq!(to_edt["edt"]["xml_dialect"], "2.20");
+    assert_eq!(to_edt["edt"]["runtime_version"], "8.3.27");
+    read_project(&project, ReaderLimits::default()).unwrap();
+
+    let returned = temp.0.join("returned");
+    let to_xml = success(run_profiles(
+        &project,
+        &returned,
+        "edt",
+        "xml",
+        ("edt-2026.2.2-xml-2.20", "xml-2.20"),
+        &[],
+    ));
+    assert_eq!(to_xml["output_published"], true);
+    assert_eq!(to_xml["publication"]["artifact"], "xml");
+    assert_eq!(to_xml["edt"]["edt_version"], "2026.2.2");
+    assert_eq!(to_xml["edt"]["xml_dialect"], "2.20");
+    assert_eq!(to_xml["edt"]["runtime_version"], "8.3.27");
+    assert!(returned.join("ConfigDumpInfo.xml").is_file());
+    assert_eq!(
+        read_xml_source(&source, ReaderLimits::default()).unwrap(),
+        read_xml_source(&returned, ReaderLimits::default()).unwrap()
+    );
+}
+
+/// An unknown EDT profile fails closed, and the registry-derived hint the
+/// direct EDT import resolver renders names the current profile. The import
+/// input does not exist, which proves the refusal precedes reading it.
+#[test]
+fn edt_unknown_profile_fails_closed_and_lists_registry_profiles() {
+    let temp = Temp::new("unknown-profile");
+    let output = temp.0.join("project");
+    let rejected = run_profiles(
+        &xml_220_fixture(),
+        &output,
+        "xml",
+        "edt",
+        ("xml-2.20", "edt-2026.3.0-xml-2.20"),
+        &[],
+    );
+    assert!(!rejected.status.success());
+    let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(report["errors"][0]["code"], "conversion.profile-not-found");
+    assert_eq!(report["output_published"], false);
+    assert!(!output.exists());
+
+    let imports = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "import"])
+        .arg(temp.0.join("absent-edt-project"))
+        .args([
+            "--source-format=edt",
+            "--source-profile=edt-2026.3.0-xml-2.20",
+        ])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!imports.status.success());
+    let diagnostic = String::from_utf8_lossy(&imports.stderr);
+    assert!(
+        diagnostic.contains("edt-2025.1-xml-2.20"),
+        "registry listing is missing 2025.1 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2025.2-xml-2.20"),
+        "registry listing is missing 2025.2 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2026.1-xml-2.20"),
+        "registry listing is missing 2026.1 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2026.2-xml-2.20"),
+        "registry listing is missing 2026.2 series profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2025.2.3-xml-2.20"),
+        "registry listing is missing legacy profile: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("edt-2026.2.2-xml-2.20"),
+        "registry listing is missing legacy 2026.2.2 profile: {diagnostic}"
+    );
+}
+
+/// Exact admission has no version-range, prefix or `latest` fallback on either
+/// profile endpoint.
+#[test]
+fn edt_version_ranges_and_latest_are_not_resolved() {
+    let temp = Temp::new("version-fallbacks");
+    let source = xml_220_fixture();
+    for (index, profile) in ["latest", "edt-2026.2.x-xml-2.20", "edt-2024.2-xml-2.20"]
+        .iter()
+        .enumerate()
+    {
+        let output = temp.0.join(format!("output-{index}"));
+        let rejected = run_profiles(&source, &output, "xml", "edt", ("xml-2.20", profile), &[]);
+        assert!(
+            !rejected.status.success(),
+            "target profile {profile} was resolved"
+        );
+        let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(report["errors"][0]["code"], "conversion.profile-not-found");
+        assert!(!output.exists());
+    }
+    let output = temp.0.join("output-source");
+    let rejected = run_profiles(
+        &temp.0.join("absent-edt-project"),
+        &output,
+        "edt",
+        "xml",
+        ("latest", "xml-2.20"),
+        &[],
+    );
+    assert!(
+        !rejected.status.success(),
+        "source profile latest was resolved"
+    );
+    let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(report["errors"][0]["code"], "conversion.profile-not-found");
+    assert!(!output.exists());
+}
+
+/// An external `--profile-dir` profile is subject to the same evidence gate as
+/// the bundled ones, before any output is published.
+#[test]
+fn edt_external_evidence_free_profile_is_refused_before_publication() {
+    let temp = Temp::new("evidence-free");
+    let profiles = temp.0.join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    fs::write(
+        profiles.join("edt-2026.2.2-xml-2.20-x.json"),
+        r#"{"schema_version":1,"id":"edt-2026.2.2-xml-2.20-x","status":"experimental","xml_dialect":"2.20","constants":{"edt.project-format":"mdo","edt.tool-version":"2026.2.2","edt.runtime-version":"8.3.27"},"evidence":[]}"#,
+    )
+    .unwrap();
+    let output = temp.0.join("project");
+    let rejected = run_profiles(
+        &xml_220_fixture(),
+        &output,
+        "xml",
+        "edt",
+        ("xml-2.20", "edt-2026.2.2-xml-2.20-x"),
+        &["--profile-dir", profiles.to_str().unwrap()],
+    );
+    assert!(!rejected.status.success());
+    let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(
+        report["errors"][0]["code"],
+        "conversion.edt-profile-evidence-missing"
+    );
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("edt-profile-evidence-missing")
+    );
+    assert_eq!(report["output_published"], false);
+    assert!(!output.exists());
+}
+
+/// An external `--profile-dir` profile is validated through the typed EDT axes:
+/// a malformed, missing or unwitnessed axis is refused before any input is read.
+#[test]
+fn edt_external_bad_edt_axis_is_refused_before_input() {
+    let temp = Temp::new("bad-axis");
+    for (index, (id, constants, expected_code)) in [
+        (
+            "edt-2026.9.1-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.9.1","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-tool-version-not-witnessed",
+        ),
+        (
+            "edt-latest-tool-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"latest","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-tool-version-invalid",
+        ),
+        (
+            "edt-bad-project-format-xml-2.20-x",
+            r#"{"edt.project-format":"xml","edt.tool-version":"2026.2.2","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-project-format-unsupported",
+        ),
+        (
+            "edt-missing-project-format-xml-2.20-x",
+            r#"{"edt.tool-version":"2026.2.2","edt.runtime-version":"8.3.27"}"#,
+            "conversion.edt-profile-project-format-missing",
+        ),
+        (
+            "edt-bad-runtime-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.2.2","edt.runtime-version":"8.3"}"#,
+            "conversion.edt-profile-runtime-version-invalid",
+        ),
+        (
+            "edt-missing-runtime-xml-2.20-x",
+            r#"{"edt.project-format":"mdo","edt.tool-version":"2026.2.2"}"#,
+            "conversion.edt-profile-runtime-version-missing",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let profiles = temp.0.join(format!("profiles-{index}"));
+        fs::create_dir(&profiles).unwrap();
+        fs::write(
+            profiles.join(format!("{id}.json")),
+            format!(
+                r#"{{"schema_version":1,"id":"{id}","status":"experimental","xml_dialect":"2.20","constants":{constants},"evidence":["docs/edt/current-model-inventory.md"]}}"#
+            ),
+        )
+        .unwrap();
+        let output = temp.0.join(format!("project-{index}"));
+        let rejected = run_profiles(
+            &temp.0.join("absent-edt-project"),
+            &output,
+            "edt",
+            "xml",
+            (id, "xml-2.20"),
+            &["--profile-dir", profiles.to_str().unwrap()],
+        );
+        assert!(
+            !rejected.status.success(),
+            "external profile `{id}` was accepted"
+        );
+        let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(report["errors"][0]["code"], expected_code, "profile `{id}`");
+        assert_eq!(report["output_published"], false);
+        assert!(!output.exists());
+    }
+}
+
+/// EDT to CF has no verified direct adapter; the refusal names only the
+/// supported XML route and publishes nothing.
+#[test]
+fn edt_to_cf_direct_route_is_unsupported() {
+    let temp = Temp::new("edt-cf-route");
+    for (from, to, profiles) in [
+        (
+            "edt",
+            "cf",
+            ("edt-2026.2.2-xml-2.20", "platform-8.3.27.1989"),
+        ),
+        (
+            "cf",
+            "edt",
+            ("platform-8.3.27.1989", "edt-2026.2.2-xml-2.20"),
+        ),
+    ] {
+        let output = temp.0.join(format!("{from}-{to}"));
+        let rejected = run_profiles(
+            &temp.0.join("absent-input"),
+            &output,
+            from,
+            to,
+            profiles,
+            &[],
+        );
+        assert!(!rejected.status.success());
+        let report: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(report["errors"][0]["code"], "conversion.route-unsupported");
+        assert!(!output.exists());
+    }
+}

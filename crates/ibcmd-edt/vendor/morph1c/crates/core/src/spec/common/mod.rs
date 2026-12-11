@@ -96,6 +96,12 @@ pub struct FieldSpec {
     /// знаю» (§1.0), а не повод что-то подставить: движок чтения на таком поле поднимает
     /// [`crate::engine::EngineError::MissingRequired`], а ридеры форм его не материализуют.
     pub default: Option<PropertyValue>,
+    /// Значение, которым ЧТЕНИЕ закрывает отсутствие поля, не объявляя его умолчанием
+    /// записи. Нужно для источников, чей писатель ОПУСКАЕТ default-значение: старые
+    /// проекты пишут поле явно, поэтому `default` (который ещё и омитит запись) изменил
+    /// бы их выход; `read_default` действует только на отсутствующее поле и оставляет
+    /// writer-поведение байт-идентичным. `None` = отсутствие остаётся ошибкой.
+    pub read_default: Option<PropertyValue>,
     /// Внутри-видовая канонизация значения, применяемая движком на READ ДО
     /// дефолт-сравнения (§1.6). Делает X-равенство СТРУКТУРНЫМ. Для большинства
     /// полей — [`Normalize::Identity`].
@@ -128,10 +134,20 @@ impl FieldSpec {
             name,
             value_kind,
             default: None,
+            read_default: None,
             normalize: Normalize::Identity,
             since: since_for_field_name(name),
             x_ignore: false,
         }
+    }
+
+    /// Закрывать ОТСУТСТВИЕ поля этим значением на чтении, не объявляя его
+    /// умолчанием записи (см. [`FieldSpec::read_default`]). Нужно для писателей,
+    /// которые опускают default-значение, когда старые писатели эмитили его явно:
+    /// запись остаётся байт-идентичной старой, чтение разрежает источник.
+    pub fn tolerating_absent(mut self, value: PropertyValue) -> Self {
+        self.read_default = Some(value);
+        self
     }
 
     /// Поле с дефолтом (опускается при записи, восстанавливается при чтении).
@@ -147,6 +163,7 @@ impl FieldSpec {
             name,
             value_kind,
             default: Some(default),
+            read_default: None,
             normalize: Normalize::Identity,
             since: since_for_field_name(name),
             x_ignore: false,

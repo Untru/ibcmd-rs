@@ -198,12 +198,34 @@ pub(crate) fn decode_designer(entry: &FieldProj, el: &Element) -> Result<Propert
             super::super::data_path::read_native(&el.text)
         }
         Codec::MdObjectRef => {
-            claim_xsi(el, tag, "xr:MDObjectRef")?;
-            el.claim_with_text();
-            if !el.children.is_empty() {
-                return Err(FormError::Frame(format!("<{tag}>: must be a text leaf")));
+            // Командный параметр кнопки: ссылка (`xr:MDObjectRef`, текст) ЛИБО ОписаниеТипов
+            // (`v8:TypeDescription` + `<v8:Type>`-дети; ⟷ EDT `core:TypeDescriptionValue`).
+            let xt = el
+                .attr("xsi:type")
+                .ok_or_else(|| FormError::Frame(format!("<{tag}>: missing xsi:type")))?;
+            match xt.value.as_str() {
+                "xr:MDObjectRef" => {
+                    xt.claimed.set(true);
+                    el.claim_with_text();
+                    if !el.children.is_empty() {
+                        return Err(FormError::Frame(format!("<{tag}>: must be a text leaf")));
+                    }
+                    Ok(PropertyValue::Ref(el.text.clone()))
+                }
+                "v8:TypeDescription" => {
+                    xt.claimed.set(true);
+                    let ts = super::super::read::decode_type_host(
+                        el,
+                        crate::TypeDialect::Designer,
+                    )?;
+                    Ok(PropertyValue::Type(ts.unwrap_or(morph1c_core::ir::value::TypeSpec {
+                        parts: Vec::new(),
+                    })))
+                }
+                other => Err(FormError::Frame(format!(
+                    "<{tag}> xsi:type={other:?}, want xr:MDObjectRef|v8:TypeDescription (§1.0)"
+                ))),
             }
-            Ok(PropertyValue::Ref(el.text.clone()))
         }
         Codec::CommonBool => {
             // Безролевой: `<Tag><xr:Common>false</xr:Common></Tag>` (только не-дефолт `false` —

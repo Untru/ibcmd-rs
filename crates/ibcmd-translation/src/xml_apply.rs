@@ -1,7 +1,7 @@
 use crate::inventory::{
     DESIGNER_DATA_CORE, NamespaceScope, canonical_field, child, children,
     edt_form_nested_properties, edt_metadata_field, edt_metadata_members, field_key, form_member,
-    leaf_text, metadata_properties, preview_selected, xml_template_fields,
+    leaf_text, metadata_properties, preview_selected_with_fallbacks, xml_template_fields,
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
@@ -32,13 +32,22 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let mut inventory = preview_selected(tree, projects, options, None, |kind| {
-        kind != TranslationResourceKind::Module
-    })?;
+    let (mut inventory, mut source_fallbacks) =
+        preview_selected_with_fallbacks(tree, projects, options, None, |kind| {
+            kind != TranslationResourceKind::Module
+        })?;
     let languages = interface_languages(tree, base, options)?;
-    if let Some(base) = base {
-        crate::form_translation_authority::apply(tree, base, options, &mut inventory);
-    }
+    let inherited_orders = if let Some(base) = base {
+        crate::form_translation_authority::apply(
+            tree,
+            base,
+            options,
+            &mut inventory,
+            &mut source_fallbacks,
+        )
+    } else {
+        BTreeMap::new()
+    };
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
@@ -73,6 +82,41 @@ pub fn apply_xml_translations(
                 ));
             }
             _ => (),
+        }
+    }
+
+    if options.format == TranslationSourceFormat::Edt {
+        // Language Tool applies dictionary translations first (sorted by
+        // language name) and fills missing languages from the inline source in
+        // a second pass. Inherited base-form properties keep the exact language
+        // order from the owning base form.
+        let language_name = |code: &str| {
+            languages
+                .get(code)
+                .map_or("", |language| language.name.as_str())
+        };
+        for (&source_path, fields) in &mut plans {
+            for (&key, edits) in fields.iter_mut() {
+                let inherited = inherited_orders.get(&(source_path.to_owned(), key.to_owned()));
+                edits.sort_by(|(left, _), (right, _)| {
+                    let order_key = |lang: &str| {
+                        let inherited_rank = inherited
+                            .and_then(|order| order.iter().position(|item| item == lang))
+                            .unwrap_or(usize::MAX);
+                        let fallback = usize::from(source_fallbacks.contains(&(
+                            source_path.to_owned(),
+                            key.to_owned(),
+                            lang.to_owned(),
+                        )));
+                        (inherited_rank, fallback)
+                    };
+                    order_key(left).cmp(&order_key(right)).then_with(|| {
+                        language_name(left)
+                            .encode_utf16()
+                            .cmp(language_name(right).encode_utf16())
+                    })
+                });
+            }
         }
     }
 
@@ -133,7 +177,7 @@ fn interface_languages(
     Ok(languages)
 }
 
-pub(crate) fn registered_languages(
+pub fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -270,56 +314,67 @@ fn apply_file(
                 .push(property);
         }
     }
-    let translated = rewrite(root, |node, parent, output| {
-        if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
-            for property in properties {
-                if let Some(edits) = fields.remove(property.key.as_str()) {
-                    update_pairs(
-                        output,
-                        |element| {
-                            element.name().local() == property.tag
-                                && property.scope.matches(element, None)
-                        },
-                        ("key", "value"),
-                        options.source_language,
-                        &edits,
-                    )?;
+    let skip_base_form =
+        properties.is_none() && options.format == TranslationSourceFormat::DesignerXml;
+    let translated = rewrite_with_skip(
+        root,
+        |node, parent| {
+            skip_base_form
+                && parent.is_some_and(|p| std::ptr::eq(p, root))
+                && node.name().local() == "BaseForm"
+        },
+        |node, parent, output| {
+            if let Some(properties) = nested.get(&std::ptr::from_ref(node)) {
+                for property in properties {
+                    if let Some(edits) = fields.remove(property.key.as_str()) {
+                        update_pairs(
+                            output,
+                            |element| {
+                                element.name().local() == property.tag
+                                    && property.scope.matches(element, None)
+                            },
+                            ("key", "value"),
+                            options.source_language,
+                            &edits,
+                        )?;
+                    }
                 }
             }
-        }
-        let (prefix, scope) = if let Some(properties) = properties {
-            if std::ptr::eq(node, properties) {
-                (resource.key_prefix.clone(), metadata_scope.as_ref())
-            } else if let Some(member) = metadata_members.get(&std::ptr::from_ref(node)) {
-                (Some(member.prefix.clone()), Some(&member.scope))
+            let (prefix, scope) = if let Some(properties) = properties {
+                if std::ptr::eq(node, properties) {
+                    (resource.key_prefix.clone(), metadata_scope.as_ref())
+                } else if let Some(member) = metadata_members.get(&std::ptr::from_ref(node)) {
+                    (Some(member.prefix.clone()), Some(&member.scope))
+                } else {
+                    return Ok(());
+                }
+            } else if let Some(parent) = parent {
+                let Some(prefix) = form_member(options.format, parent, node)? else {
+                    return Ok(());
+                };
+                (Some(prefix), None)
             } else {
-                return Ok(());
+                (None, None)
+            };
+            let field_name = |field: &XmlElement| match scope {
+                Some(scope) => edt_metadata_field(field, scope),
+                None => canonical_field(field.name().local()),
+            };
+            for field in children(node).filter_map(field_name) {
+                let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str())
+                else {
+                    continue;
+                };
+                update_field(
+                    output,
+                    |element| field_name(element) == Some(field),
+                    options,
+                    &edits,
+                )?;
             }
-        } else if let Some(parent) = parent {
-            let Some(prefix) = form_member(options.format, parent, node)? else {
-                return Ok(());
-            };
-            (Some(prefix), None)
-        } else {
-            (None, None)
-        };
-        let field_name = |field: &XmlElement| match scope {
-            Some(scope) => edt_metadata_field(field, scope),
-            None => canonical_field(field.name().local()),
-        };
-        for field in children(node).filter_map(field_name) {
-            let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str()) else {
-                continue;
-            };
-            update_field(
-                output,
-                |element| field_name(element) == Some(field),
-                options,
-                &edits,
-            )?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     write_file(file, &document, translated, &fields)
 }
 
@@ -495,6 +550,14 @@ fn edt_language_bucket(code: &str, count: usize) -> usize {
 
 pub(crate) fn rewrite(
     root: &XmlElement,
+    transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
+) -> Result<XmlElement, String> {
+    rewrite_with_skip(root, |_, _| false, transform)
+}
+
+fn rewrite_with_skip(
+    root: &XmlElement,
+    skip: impl Fn(&XmlElement, Option<&XmlElement>) -> bool,
     mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
 ) -> Result<XmlElement, String> {
     struct Frame<'a> {
@@ -513,8 +576,20 @@ pub(crate) fn rewrite(
     }
     let mut stack = vec![Frame::new(root)];
     loop {
-        match stack.last_mut().expect("root frame").remaining.next() {
-            Some(XmlNode::Element(child)) => stack.push(Frame::new(child)),
+        let next = stack.last_mut().expect("root frame").remaining.next();
+        match next {
+            Some(XmlNode::Element(child)) => {
+                let parent_el = stack.last().expect("parent frame").element;
+                if skip(child, Some(parent_el)) {
+                    stack
+                        .last_mut()
+                        .expect("parent frame")
+                        .output
+                        .push(XmlNode::Element(child.clone()));
+                } else {
+                    stack.push(Frame::new(child));
+                }
+            }
             Some(node) => stack
                 .last_mut()
                 .expect("parent frame")

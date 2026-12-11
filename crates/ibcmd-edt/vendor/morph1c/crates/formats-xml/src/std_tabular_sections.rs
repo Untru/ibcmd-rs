@@ -178,14 +178,46 @@ fn decode_edt(decl: &StdTsDecl, root: &Element) -> Result<PropertyValue, String>
             decl.sections.len()
         ));
     }
-    let mut records = Vec::with_capacity(blocks.len());
-    for (block, section) in blocks.iter().zip(decl.sections) {
+    // The 2026.2 writer emits the fixed section set in a different physical order
+    // (witnessed ZUP `Начисления`: BaseCalculationTypes, Leading…, Displacing…), so
+    // match blocks to the declared sections by their required `<name>` leaf instead
+    // of by position. The declared set and its write order stay canonical.
+    let mut remaining: Vec<&Element> = blocks.clone();
+    let mut records = Vec::with_capacity(decl.sections.len());
+    for section in decl.sections {
+        let position = remaining
+            .iter()
+            .position(|block| edt_block_name(block) == Some(section.name))
+            .ok_or_else(|| {
+                format!(
+                    "{} standardTabularSections: missing canonical section {:?} (fixed                      platform set — §1.0)",
+                    decl.label, section.name
+                )
+            })?;
+        let block = remaining.remove(position);
         records.push(decode_edt_ts(decl, block, section)?);
         block.claim();
+    }
+    if let Some(extra) = remaining.first() {
+        return Err(format!(
+            "{} standardTabularSections: unexpected extra section {:?} (fixed platform set              — §1.0)",
+            decl.label,
+            edt_block_name(extra).unwrap_or("<unnamed>")
+        ));
     }
     Ok(PropertyValue::List(
         records.into_iter().map(PropertyValue::List).collect(),
     ))
+}
+
+/// Required `<name>` leaf of an EDT standard-tabular-section block, if it is the
+/// first child and carries plain text.
+fn edt_block_name(block: &Element) -> Option<&str> {
+    block
+        .children
+        .first()
+        .filter(|c| c.local == "name" && c.prefix.is_empty() && c.attrs.is_empty())
+        .map(|c| c.text.as_str())
 }
 
 fn decode_edt_ts(

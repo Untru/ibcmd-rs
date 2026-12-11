@@ -502,7 +502,7 @@ fn create_mssql_infobase(
         user: config.db_user.as_deref(),
         password: config.db_pwd.as_deref(),
         password_env: &args.db_pwd_env,
-        trust_server_certificate: args.trust_server_certificate,
+        trust_server_certificate: args.trust_server_certificate || config.trust_server_certificate,
     })?;
     let base_target = sql.target().clone();
     let quoted_db = quote_mssql_ident(&config.db_name)?;

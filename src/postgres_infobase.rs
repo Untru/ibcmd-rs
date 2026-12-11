@@ -538,6 +538,7 @@ mod xml_copy_tests {
             xml_version_given: true,
             file_infobase: None,
             postgres_snapshot: None,
+            trust_server_certificate: false,
         };
         let result = run(&config);
         let queries = worker.join().unwrap();

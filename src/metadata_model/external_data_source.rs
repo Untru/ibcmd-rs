@@ -269,6 +269,107 @@ mod tests {
         );
     }
 
+    const STRING_FUNCTION_ID: &str = "43500000-0000-4000-8000-00000000000b";
+    const BOOLEAN_FUNCTION_ID: &str = "43500000-0000-4000-8000-00000000000c";
+
+    fn source_with_functions(version: &str) -> String {
+        let functions = format!(
+            r#"<ChildObjects>
+                <Function uuid="{STRING_FUNCTION_ID}">
+                    <Properties>
+                        <Name>StringFunction</Name><Synonym/><Comment>Measured shape</Comment>
+                        <ReturnValue>true</ReturnValue>
+                        <Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength></v8:StringQualifiers></Type>
+                        <ExpressionInDataSource>'A &amp; B'</ExpressionInDataSource>
+                    </Properties>
+                </Function>
+                <Function uuid="{BOOLEAN_FUNCTION_ID}">
+                    <Properties>
+                        <Name>BooleanFunction</Name><Synonym/><Comment/>
+                        <ReturnValue>false</ReturnValue>
+                        <Type><v8:Type>xs:boolean</v8:Type></Type>
+                        <ExpressionInDataSource/>
+                    </Properties>
+                </Function>
+            </ChildObjects>"#
+        );
+        fixture::external_data_source(version, "Managed", [0, 1, 2])
+            .replace(
+                "<MetaDataObject ",
+                r#"<MetaDataObject xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
+            )
+            .replace("<ChildObjects/>", &functions)
+    }
+
+    #[test]
+    fn generated_functions_round_trip_in_order_on_both_dialects() -> Result<()> {
+        use super::super::export::write_document;
+
+        for version in ["2.20", "2.21"] {
+            let source = source_with_functions(version);
+            let row = compile(&source, version)?;
+            let alternate_prefix = source
+                .replace("xmlns:xs=", "xmlns:scalar=")
+                .replace(">xs:", ">scalar:");
+            assert_eq!(compile(&alternate_prefix, version)?, row);
+            assert_eq!(
+                names(&row)?.children,
+                [
+                    (
+                        "ExternalDataSource.Source435.Function.StringFunction".to_owned(),
+                        STRING_FUNCTION_ID.to_owned()
+                    ),
+                    (
+                        "ExternalDataSource.Source435.Function.BooleanFunction".to_owned(),
+                        BOOLEAN_FUNCTION_ID.to_owned()
+                    )
+                ]
+            );
+
+            let render = decode(&row, &NameIndex::default())?;
+            let objects = render.child("ChildObjects").unwrap();
+            let [string, boolean] = objects.children.as_slice() else {
+                panic!("expected two inline functions");
+            };
+            let string = string.child("Properties").unwrap();
+            let boolean = boolean.child("Properties").unwrap();
+            assert_eq!(string.child_text("ReturnValue"), Some("true"));
+            assert_eq!(boolean.child_text("ReturnValue"), Some("false"));
+            assert_eq!(string.child_text("ExpressionInDataSource"), Some("'A & B'"));
+            assert_eq!(boolean.child_text("ExpressionInDataSource"), Some(""));
+            let string_type = string.child("Type").unwrap();
+            assert_eq!(string_type.child_text("Type"), Some("xs:string"));
+            let qualifiers = string_type.child("StringQualifiers").unwrap();
+            assert_eq!(qualifiers.child_text("Length"), Some("10"));
+            assert_eq!(qualifiers.child_text("AllowedLength"), Some("Fixed"));
+            assert_eq!(
+                boolean.child("Type").unwrap().child_text("Type"),
+                Some("xs:boolean")
+            );
+            assert_eq!(compile(&write_document(&render, version), version)?, row);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn function_source_refuses_ambiguous_bindings_and_unsupported_children() {
+        let source = source_with_functions("2.20");
+        let variants = [
+            source.replacen("<v8:Type>", r#"<v8:Type xmlns:xs="urn:foreign">"#, 1),
+            source.replace(BOOLEAN_FUNCTION_ID, STRING_FUNCTION_ID),
+            source.replace(BOOLEAN_FUNCTION_ID, fixture::OBJECT_UUID),
+            source.replace(BOOLEAN_FUNCTION_ID, fixture::PAIRS[0].1),
+            source.replace("BooleanFunction", "stringfunction"),
+            source.replace("xs:boolean", "xs:decimal"),
+            source.replace("<ReturnValue>false</ReturnValue>", "<Unknown/>"),
+            source.replace("</ChildObjects>", "<Table>Other</Table></ChildObjects>"),
+            source.replace("</ChildObjects>", "<Cube>Other</Cube></ChildObjects>"),
+        ];
+        for (ordinal, xml) in variants.iter().enumerate() {
+            assert!(compile(xml, "2.20").is_err(), "negative case {ordinal}");
+        }
+    }
+
     #[test]
     fn malformed_native_layout_never_promotes_or_exports_a_header_projection() {
         let valid = compile(

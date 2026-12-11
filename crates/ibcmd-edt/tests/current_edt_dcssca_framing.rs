@@ -2,6 +2,7 @@
 use formats_xml::form::{
     read_conditional_appearance_dcssca, read_conditional_appearance_dcssca_with_framing,
     write_conditional_appearance_dcssca, write_conditional_appearance_dcssca_with_framing,
+    write_empty_conditional_appearance_dcssca_with_framing,
 };
 use morph1c_core::ir::{DcsCorValue, DcsItem, DcsSettingsParameterValue};
 
@@ -96,7 +97,7 @@ fn framing_api_still_rejects_bom_unknown_cells_and_half_namespace_flavors() {
 }
 
 #[test]
-fn pipeline_carries_sidecar_framing_independently_and_empty_items_emit_no_sidecar() {
+fn pipeline_carries_sidecar_framing_independently_and_empty_carrier_presence_is_kept() {
     use morph1c_core::ir::{
         FormBody, MetadataObject, NamedFormBody, ObjectKind, PropertyValue, Token, Uuid,
     };
@@ -169,14 +170,29 @@ fn pipeline_carries_sidecar_framing_independently_and_empty_items_emit_no_sideca
             std::fs::read(next.parent().unwrap().join("ConditionalAppearance.dcssca")).unwrap(),
             raw
         );
+        // A PRESENT carrier whose items were cleared keeps its presence: the platform dump
+        // keeps an empty <ConditionalAppearance> block for it, so the empty sidecar stays.
         returned.form_bodies[0].body.conditional_appearance.clear();
         let empty = root.join("empty/Case/Case.mdo");
         with_roundtrip_target(version, || {
             write_form_bodies(Format::Edt, &empty, &returned)
         })
         .unwrap();
+        assert_eq!(
+            std::fs::read(empty.parent().unwrap().join("ConditionalAppearance.dcssca")).unwrap(),
+            write_empty_conditional_appearance_dcssca_with_framing(false, true)
+        );
+        // A body that never carried the sidecar still emits no file.
+        returned.form_bodies[0]
+            .body
+            .source_conditional_appearance_present = false;
+        let absent = root.join("absent/Case/Case.mdo");
+        with_roundtrip_target(version, || {
+            write_form_bodies(Format::Edt, &absent, &returned)
+        })
+        .unwrap();
         assert!(
-            !empty
+            !absent
                 .parent()
                 .unwrap()
                 .join("ConditionalAppearance.dcssca")

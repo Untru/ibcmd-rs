@@ -34,6 +34,8 @@ pub(crate) mod first_route_tests;
 pub mod gate;
 pub mod model;
 pub mod objects;
+#[cfg(test)]
+mod objects_common_module_tests;
 mod params_marker;
 pub mod recovery;
 pub mod registrations;

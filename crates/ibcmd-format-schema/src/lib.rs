@@ -21,6 +21,7 @@ pub mod commands;
 pub mod common_module;
 pub mod configuration;
 pub mod configuration_root;
+pub mod edt;
 pub mod extension_properties;
 pub mod form;
 pub mod form_commands;

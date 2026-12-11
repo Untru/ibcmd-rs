@@ -86,6 +86,8 @@ pub const ENV_PLATFORM: &str = "IBCMD_RS_PLATFORM";
 pub const ENV_DB_SERVER: &str = "IBCMD_RS_DB_SERVER";
 /// The SQL Server login when no flag names one.
 pub const ENV_DB_USER: &str = "IBCMD_RS_DB_USER";
+/// Whether to trust the SQL Server TLS certificate without CA validation (`true`/`false`/`1`/`0`).
+pub const ENV_DB_TRUST_CERT: &str = "IBCMD_RS_DB_TRUST_CERT";
 /// The SQL Server password (the variable the commands already read).
 pub const ENV_DB_PASSWORD: &str = "IBCMD_DB_PSW";
 /// The one settings file to read instead of the layers.
@@ -277,6 +279,8 @@ pub struct DatabaseBinding {
     pub db_path: Option<PathBuf>,
     /// Explicit agent write opt-in; false unless set on a fixed database.
     pub agent_write: bool,
+    /// Optional per-database SQL Server TLS certificate trust (`trust-server-certificate` / `trust-cert`).
+    pub trust_server_certificate: Option<bool>,
 }
 
 impl DatabaseBinding {
@@ -325,6 +329,9 @@ pub struct SettingsFile {
     platform: Option<Located<PlatformSpec>>,
     db_server: Option<Located<String>>,
     db_user: Option<Located<String>>,
+    trust_server_certificate: Option<Located<bool>>,
+    report_issue: Option<Located<bool>>,
+    report_endpoint: Option<Located<String>>,
     restructure_limit_rows: Option<Located<u64>>,
     restructure_limit_bytes: Option<Located<u64>>,
     databases: Vec<DatabaseBinding>,
@@ -372,6 +379,7 @@ pub struct Settings {
     /// The variables above that are set to a non-empty value.
     env: BTreeMap<&'static str, String>,
     env_platform: Option<PlatformSpec>,
+    env_trust_server_certificate: Option<bool>,
     native: Option<NativeConfig>,
     executable: Option<PathBuf>,
 }
@@ -396,6 +404,7 @@ impl Settings {
             ENV_PLATFORM,
             ENV_DB_SERVER,
             ENV_DB_USER,
+            ENV_DB_TRUST_CERT,
             ENV_DB_PASSWORD,
             ENV_CONFIG,
             ENV_RESTRUCTURE_LIMIT_ROWS,
@@ -411,6 +420,10 @@ impl Settings {
                 crate::platform::parse(value)
                     .with_context(|| format!("{ENV_PLATFORM}=`{}`", value.trim()))
             })
+            .transpose()?;
+        let env_trust_server_certificate = env
+            .get(ENV_DB_TRUST_CERT)
+            .map(|value| parse_bool_env(ENV_DB_TRUST_CERT, value))
             .transpose()?;
 
         let mut files = Vec::new();
@@ -473,6 +486,7 @@ impl Settings {
             absent,
             env,
             env_platform,
+            env_trust_server_certificate,
             native,
             executable: sources.executable.clone(),
         })
@@ -570,6 +584,86 @@ impl Settings {
     /// The DBMS: `database.dbms` of native `--config`.
     pub fn dbms(&self) -> Option<Sourced<String>> {
         self.native_value("dbms", |native| native.dbms.as_ref())
+    }
+
+    /// Whether SQL Server TLS certificate validation is bypassed:
+    /// matching `[[database]]` entry (`trust-server-certificate` / `trust-cert`),
+    /// `IBCMD_RS_DB_TRUST_CERT`, top-level settings key, else `false`.
+    pub fn trust_server_certificate(&self, target: Option<DatabaseTarget<'_>>) -> Sourced<bool> {
+        if let Some(target) = target
+            && let Some(sourced) = self.files.iter().rev().find_map(|file| {
+                file.databases
+                    .iter()
+                    .find(|binding| binding.matches(target))
+                    .and_then(|binding| {
+                        binding.trust_server_certificate.map(|value| {
+                            Sourced::new(
+                                value,
+                                SettingSource::Database {
+                                    path: file.path.clone(),
+                                    line: binding.line,
+                                    server: binding.server.clone(),
+                                    name: binding.name.clone(),
+                                },
+                            )
+                        })
+                    })
+            })
+        {
+            return sourced;
+        }
+        if let Some(value) = self.env_trust_server_certificate {
+            return Sourced::new(
+                value,
+                SettingSource::Environment {
+                    variable: ENV_DB_TRUST_CERT.to_string(),
+                },
+            );
+        }
+        if let Some(sourced) = self.files.iter().rev().find_map(|file| {
+            file.trust_server_certificate.as_ref().map(|located| {
+                Sourced::new(
+                    located.value,
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        }) {
+            return sourced;
+        }
+        Sourced::new(false, SettingSource::Default)
+    }
+
+    /// Optional opt-in error reporting (`report-issue = true`) from `ibcmd-rs.toml`.
+    pub fn report_issue(&self) -> Option<Sourced<bool>> {
+        self.files.iter().rev().find_map(|file| {
+            file.report_issue.as_ref().map(|located| {
+                Sourced::new(
+                    located.value,
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        })
+    }
+
+    /// Optional custom error reporting endpoint (`report-endpoint = "..."`) from `ibcmd-rs.toml`.
+    pub fn report_endpoint(&self) -> Option<Sourced<String>> {
+        self.files.iter().rev().find_map(|file| {
+            file.report_endpoint.as_ref().map(|located| {
+                Sourced::new(
+                    located.value.clone(),
+                    SettingSource::File {
+                        path: file.path.clone(),
+                        line: located.line,
+                    },
+                )
+            })
+        })
     }
 
     /// The `[[database]]` entry that names the target: the first match in
@@ -767,6 +861,14 @@ fn warn_default_platform(platform: PlatformSpec, target: Option<DatabaseTarget<'
         "warning: no platform is configured{database}; assuming {platform} (XML {}). Name it with --platform, a [[database]] entry or `platform` in {SETTINGS_FILE_NAME}, or {ENV_PLATFORM}.",
         platform.xml_version().as_str()
     );
+}
+
+fn parse_bool_env(variable: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        other => bail!("{variable}=`{other}`: expected true/false or 1/0"),
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,15 @@ pub struct Cli {
     /// Print version (`-v` as the platform's ibcmd, `-V` too)
     #[arg(short = 'v', short_alias = 'V', long, action = clap::ArgAction::Version)]
     version: (),
+    /// Opt-in: on failure or panic, save a sanitized diagnostic report and submit it to create/update a GitHub issue.
+    #[arg(long, global = true, hide = false)]
+    pub report_issue: bool,
+    /// Override the diagnostic report intake endpoint URL (use `local` or `off` for local-only Markdown + GitHub URL).
+    #[arg(long, global = true, value_name = "URL")]
+    pub report_endpoint: Option<String>,
+    /// Directory where local `ibcmd-rs-report-*.md` diagnostic files are written when `--report-issue` is enabled.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub report_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -430,6 +439,21 @@ pub struct ConvertArgs {
     /// Native reserved header word for a newly bootstrapped target CF.
     #[arg(long, default_value_t = 0)]
     pub target_reserved: u32,
+    /// Raise the XML source tree's retained-byte limit above the portable
+    /// 1 GiB default (env `IBCMD_MAX_SOURCE_BYTES`). The absolute inventory
+    /// ceiling still applies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_source_bytes: Option<usize>,
+    /// Raise the largest accepted XML source asset above the portable 32 MiB
+    /// default (env `IBCMD_MAX_ASSET_BYTES`). The absolute file ceiling still
+    /// applies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_asset_bytes: Option<usize>,
+    /// Raise the CF assembly's aggregate decoded-payload budget above the
+    /// portable 512 MiB default (env `IBCMD_MAX_CF_PAYLOAD_BYTES`). A real
+    /// configuration stores more than half a gigabyte of unpacked bodies.
+    #[arg(long, value_name = "BYTES")]
+    pub max_cf_payload_bytes: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -685,6 +709,11 @@ pub struct CfBootstrapArgs {
     /// type UUIDs omitted by EDT; no reference objects or properties are copied.
     #[arg(long, value_name = "DIR")]
     pub extension_source: Option<PathBuf>,
+    /// Read-only original .cfe archive of the same extension. Preserves
+    /// uncontrolled native properties of adopted objects omitted from 1C XML
+    /// while keeping explicit XML overrides and child-object changes.
+    #[arg(long, alias = "reference-cfe", value_name = "FILE")]
+    pub source_cfe: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.

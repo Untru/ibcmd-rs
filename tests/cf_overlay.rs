@@ -509,3 +509,247 @@ fn unsupported_preflight_never_creates_destination() {
             .ends_with(".tmp")
     }));
 }
+
+fn sha1_base64(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digest = Sha1::digest(bytes);
+    let mut out = String::with_capacity(28);
+    for chunk in digest.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base_cfe_archive() -> Vec<u8> {
+    const EXT_ROOT_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    let root_packed = deflate(b"{1,0}");
+    let untouched_packed = deflate(b"opaque extension entry");
+    let module_packed = deflate(b"old extension module");
+    let asset_packed = deflate(b"old extension asset");
+    let configinfo = format!(
+        "\u{feff}{{0,{{216,0,{{80327,0}}}}}},{{2,{EXT_ROOT_UUID},}},{{4,\"{EXT_ROOT_UUID}\",{},\"{MODULE_KEY}\",{},\"{ASSET_KEY}\",{},\"untouched.0\",{}}}",
+        sha1_base64(&root_packed),
+        sha1_base64(&module_packed),
+        sha1_base64(&asset_packed),
+        sha1_base64(&untouched_packed),
+    );
+    write_format15_to_vec(&Format15Document::new(
+        5,
+        vec![
+            Format15Element::named(EXT_ROOT_UUID, Some(root_packed)),
+            Format15Element::named("untouched.0", Some(untouched_packed)),
+            Format15Element::named(MODULE_KEY, Some(module_packed)),
+            Format15Element::named(ASSET_KEY, Some(asset_packed)),
+            Format15Element::named("configinfo", Some(deflate(configinfo.as_bytes()))),
+        ],
+    ))
+    .unwrap()
+}
+
+#[test]
+fn cli_overlays_cfe_without_versions_and_refreshes_configinfo_sha1() {
+    const EXT_ROOT_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    let temp = TempDirectory::new();
+    let base_path = temp.path().join("base.cfe");
+    let output_path = temp.path().join("overlay.cfe");
+    let module_path = temp.path().join("Module.bsl");
+    let asset_path = temp.path().join("asset.bin");
+    fs::write(&base_path, base_cfe_archive()).unwrap();
+    fs::write(&module_path, b"Procedure Patched()\nEndProcedure").unwrap();
+    fs::write(&asset_path, b"updated extension asset").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay"])
+        .arg(&base_path)
+        .arg(&output_path)
+        .arg("--module")
+        .arg(format!("{MODULE_KEY}={}", module_path.display()))
+        .arg("--raw-asset")
+        .arg(format!("{ASSET_KEY}={}", asset_path.display()))
+        .args(["--source-version", "2.20"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["command"], "overlay");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["overlay"]["base_entries"], 5);
+    assert_eq!(report["overlay"]["output_entries"], 5);
+    assert_eq!(report["overlay"]["requested_entries"], 2);
+    assert_eq!(report["overlay"]["preserved_entries"], 2);
+    assert_eq!(report["overlay"]["versions_updated"], false);
+    assert_eq!(report["overlay"]["configinfo_updated"], true);
+
+    let base = decode(
+        &fs::read(&base_path).unwrap(),
+        "offline CF CLI overlay base",
+    );
+    let overlaid_bytes = fs::read(&output_path).unwrap();
+    let overlaid = decode(&overlaid_bytes, "offline CF CLI overlay base");
+
+    assert_eq!(
+        report["overlay"]["output_image_sha256"],
+        overlaid.image().sha256().to_string()
+    );
+    assert_eq!(
+        report["publication"]["bytes_written"],
+        overlaid_bytes.len() as u64
+    );
+    assert_eq!(report["publication"]["entries_written"], 5);
+    assert_eq!(report["publication"]["entries_validated"], 5);
+
+    // Entry order and untouched entries are preserved byte-for-byte.
+    assert_eq!(
+        base.image()
+            .entries()
+            .iter()
+            .map(|entry| entry.logical_key().as_str())
+            .collect::<Vec<_>>(),
+        overlaid
+            .image()
+            .entries()
+            .iter()
+            .map(|entry| entry.logical_key().as_str())
+            .collect::<Vec<_>>()
+    );
+    for untouched in [EXT_ROOT_UUID, "untouched.0"] {
+        assert_eq!(
+            base.entry(untouched).unwrap().packed_payload(),
+            overlaid.entry(untouched).unwrap().packed_payload(),
+            "untouched entry `{untouched}` must remain byte-identical"
+        );
+    }
+
+    // Replaced payloads landed cleanly.
+    assert_eq!(
+        unpack_module_blob_text(overlaid.entry(MODULE_KEY).unwrap().packed_payload()).unwrap(),
+        b"Procedure Patched()\nEndProcedure"
+    );
+    assert_eq!(
+        overlaid.entry(ASSET_KEY).unwrap().unpacked_payload(),
+        b"updated extension asset"
+    );
+
+    // configinfo carries updated SHA-1 digests for replaced entries and retains
+    // original digests for untouched entries.
+    let configinfo_text = String::from_utf8(
+        overlaid
+            .entry("configinfo")
+            .unwrap()
+            .unpacked_payload()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        configinfo_text.contains(&format!(
+            "\"{MODULE_KEY}\",{}",
+            sha1_base64(overlaid.entry(MODULE_KEY).unwrap().packed_payload())
+        )),
+        "configinfo missing updated module SHA-1: {configinfo_text}"
+    );
+    assert!(
+        configinfo_text.contains(&format!(
+            "\"{ASSET_KEY}\",{}",
+            sha1_base64(overlaid.entry(ASSET_KEY).unwrap().packed_payload())
+        )),
+        "configinfo missing updated asset SHA-1: {configinfo_text}"
+    );
+    for untouched in [EXT_ROOT_UUID, "untouched.0"] {
+        assert!(
+            configinfo_text.contains(&format!(
+                "\"{untouched}\",{}",
+                sha1_base64(overlaid.entry(untouched).unwrap().packed_payload())
+            )),
+            "configinfo changed untouched entry `{untouched}` SHA-1: {configinfo_text}"
+        );
+    }
+
+    // Report changes match exact before/after packed SHA-256 hashes of the final file.
+    let changes = report["overlay"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    for (key, expected_source) in [
+        (MODULE_KEY, "compiled"),
+        (ASSET_KEY, "compiled"),
+        ("configinfo", "configinfo"),
+    ] {
+        let change = changes
+            .iter()
+            .find(|item| item["logical_key"] == key)
+            .unwrap_or_else(|| panic!("missing change report for `{key}`"));
+        assert_eq!(change["source"], expected_source);
+        assert_eq!(
+            change["before_sha256"],
+            sha256_hex(base.entry(key).unwrap().packed_payload())
+        );
+        assert_eq!(
+            change["after_sha256"],
+            sha256_hex(overlaid.entry(key).unwrap().packed_payload())
+        );
+    }
+}
+
+#[test]
+fn cli_overlay_still_rejects_ordinary_cf_without_versions_or_configinfo() {
+    let temp = TempDirectory::new();
+    let base_path = temp.path().join("broken.cf");
+    let output_path = temp.path().join("overlay.cf");
+    let module_path = temp.path().join("Module.bsl");
+    let broken_cf = write_format15_to_vec(&Format15Document::new(
+        7,
+        vec![Format15Element::named(
+            MODULE_KEY,
+            Some(deflate(b"old module")),
+        )],
+    ))
+    .unwrap();
+    fs::write(&base_path, broken_cf).unwrap();
+    fs::write(&module_path, b"Procedure Offline()\nEndProcedure").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay"])
+        .arg(&base_path)
+        .arg(&output_path)
+        .arg("--module")
+        .arg(format!("{MODULE_KEY}={}", module_path.display()))
+        .args(["--source-version", "2.20"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["code"] == "overlay_versions_missing"),
+        "expected overlay_versions_missing, got: {report}"
+    );
+    assert!(!output_path.exists());
+}

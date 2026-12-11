@@ -754,6 +754,7 @@ fn source_fallback_preview_uses_edt_preferences_without_a_module_dictionary() {
         key_case: KeyCase::Exact,
         scopes: &[],
         placeholder_policy: NstrPlaceholderPolicy::Validate,
+        fill_empty_from_source: false,
     };
     let report = preview_interface(&active, &[], &preview_options, &selected).unwrap();
     assert_eq!(report.entries.len(), 1);
