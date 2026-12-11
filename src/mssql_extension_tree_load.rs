@@ -165,16 +165,8 @@ fn compile_tree_edit_from_export(
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
-    let mut diff = diff_trees_normalized(base_export, input_dir)?;
-    let prefixes = prefixes
-        .iter()
-        .map(|prefix| prefix.trim_matches('/').replace('\\', "/"))
-        .collect::<Vec<_>>();
-    if !prefixes.is_empty() {
-        for list in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
-            list.retain(|path| under_prefixes(path, &prefixes));
-        }
-    }
+    let full_diff = diff_trees_normalized(base_export, input_dir)?;
+    let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
     add_side_file_keys(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
@@ -752,6 +744,88 @@ impl Expected<'_> {
             self.active_export
         }
     }
+}
+
+fn nested_parent_descriptor(path: &str) -> Option<String> {
+    if !path.ends_with(".xml")
+        || path.starts_with("Ext/")
+        || path.contains("/Ext/")
+        || path == CONFIG_DUMP_INFO
+        || path == "Configuration.xml"
+    {
+        return None;
+    }
+    let segments = path.split('/').collect::<Vec<_>>();
+    if segments.len() <= 2 {
+        return None;
+    }
+    Some(format!("{}.xml", segments[..segments.len() - 2].join("/")))
+}
+
+/// Filters `full_diff` to `prefixes`, automatically widening to include the
+/// exact parent descriptor XML file whenever a nested descriptor (such as an
+/// owned form or template) is added or removed under a narrower prefix.
+/// Otherwise the parent's child-UUID list would remain stale and the child
+/// would re-export as an unowned `CommonForms/...` entry.
+fn select_diff_for_prefixes(
+    full_diff: TreeDiff,
+    prefixes: &[String],
+    input_dir: &Path,
+) -> (TreeDiff, Vec<String>) {
+    let mut normalized = prefixes
+        .iter()
+        .map(|prefix| prefix.trim_matches('/').replace('\\', "/"))
+        .collect::<Vec<_>>();
+    if normalized.is_empty() {
+        return (full_diff, normalized);
+    }
+    let mut selected = TreeDiff {
+        changed: full_diff
+            .changed
+            .iter()
+            .filter(|path| under_prefixes(path, &normalized))
+            .cloned()
+            .collect(),
+        added: full_diff
+            .added
+            .iter()
+            .filter(|path| under_prefixes(path, &normalized))
+            .cloned()
+            .collect(),
+        removed: full_diff
+            .removed
+            .iter()
+            .filter(|path| under_prefixes(path, &normalized))
+            .cloned()
+            .collect(),
+    };
+    let mut needed_owners = BTreeSet::new();
+    for path in selected.added.iter().chain(&selected.removed) {
+        let mut cursor = path.as_str();
+        while let Some(parent) = nested_parent_descriptor(cursor) {
+            let inserted = !under_prefixes(&parent, &normalized)
+                && input_dir.join(&parent).is_file()
+                && needed_owners.insert(parent.clone());
+            if !inserted {
+                break;
+            }
+            cursor = needed_owners.get(&parent).expect("just inserted").as_str();
+        }
+    }
+    if !needed_owners.is_empty() {
+        normalized.extend(needed_owners.iter().cloned());
+        for path in &full_diff.changed {
+            if needed_owners.contains(path) && !selected.changed.contains(path) {
+                selected.changed.push(path.clone());
+            }
+        }
+        for path in &full_diff.added {
+            if needed_owners.contains(path) && !selected.added.contains(path) {
+                selected.added.push(path.clone());
+            }
+        }
+    }
+    (selected, normalized)
 }
 
 /// `path` is one of the `prefixes`, or a file under it (`Catalogs/К` takes
@@ -2293,5 +2367,41 @@ mod tests {
             files.retain(|p| under_prefixes(p, &prefixes));
         }
         compilation_root_edit(&old.0, &next.0, &diff, &prefixes).unwrap();
+    }
+
+    #[test]
+    fn narrow_form_prefix_pulls_in_owner_descriptor_without_sibling_forms() {
+        let root = Scratch::new("nested-form-prefix");
+        let owner_path = "InformationRegisters/SampleReg.xml";
+        std::fs::create_dir_all(
+            root.0
+                .join("InformationRegisters/SampleReg/Forms/RecordForm"),
+        )
+        .unwrap();
+        std::fs::write(root.0.join(owner_path), "<MetaDataObject/>").unwrap();
+        let full = TreeDiff {
+            changed: vec![
+                owner_path.to_owned(),
+                "InformationRegisters/SampleReg/Forms/OtherForm/Ext/Form.xml".to_owned(),
+            ],
+            added: vec![
+                "InformationRegisters/SampleReg/Forms/RecordForm.xml".to_owned(),
+                "InformationRegisters/SampleReg/Forms/RecordForm/Ext/Form.xml".to_owned(),
+                "InformationRegisters/SampleReg/Forms/RecordForm/Ext/Form/Module.bsl".to_owned(),
+            ],
+            removed: Vec::new(),
+        };
+        let (selected, effective_prefixes) = select_diff_for_prefixes(
+            full,
+            &["InformationRegisters/SampleReg/Forms/RecordForm".to_owned()],
+            &root.0,
+        );
+        assert_eq!(selected.changed, vec![owner_path.to_owned()]);
+        assert_eq!(selected.added.len(), 3);
+        assert!(under_prefixes(owner_path, &effective_prefixes));
+        assert!(!under_prefixes(
+            "InformationRegisters/SampleReg/Forms/OtherForm/Ext/Form.xml",
+            &effective_prefixes
+        ));
     }
 }

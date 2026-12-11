@@ -827,3 +827,173 @@ fn closed_module_replacement_is_fresh_on_both_load_routes() {
         );
     }
 }
+
+#[test]
+fn replacing_owned_form_uuid_updates_unchanged_parent_descriptor() {
+    let source = common::temp_dir("owned-form-uuid-src");
+    fs::create_dir_all(source.join("InformationRegisters/Prb_Reg/Forms/RecordForm/Ext/Form"))
+        .unwrap();
+    fs::write(
+        source.join("Configuration.xml"),
+        concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xen=\"http://v8.1c.ru/8.3/xcf/enums\" xmlns:xpr=\"http://v8.1c.ru/8.3/xcf/predef\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
+            "\t<Configuration uuid=\"71000000-0000-4000-8000-000000000001\">\r\n",
+            "\t\t<InternalInfo>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>9cd510cd-abfc-11d4-9434-004095e12fc7</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000002</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>9fcd25a0-4822-11d4-9414-008048da11f9</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000003</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>e3687481-0a87-462c-a166-9f34594f9bba</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000004</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>9de14907-ec23-4a07-96f0-85521cb6b53b</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000005</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>51f2d5d8-ea4d-4064-8892-82951750031e</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000006</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000007</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t\t<xr:ContainedObject>\r\n\t\t\t\t<xr:ClassId>fb282519-d103-4dd3-bc12-cb271d631dfc</xr:ClassId>\r\n\t\t\t\t<xr:ObjectId>71000000-0000-4000-8000-000000000008</xr:ObjectId>\r\n\t\t\t</xr:ContainedObject>\r\n",
+            "\t\t</InternalInfo>\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n",
+            "\t\t\t<Name>PrbExt</Name>\r\n",
+            "\t\t\t<Synonym/>\r\n",
+            "\t\t\t<Comment/>\r\n",
+            "\t\t\t<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>\r\n",
+            "\t\t\t<KeepMappingToExtendedConfigurationObjectsByIDs>true</KeepMappingToExtendedConfigurationObjectsByIDs>\r\n",
+            "\t\t\t<NamePrefix>Prb_</NamePrefix>\r\n",
+            "\t\t\t<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>\r\n",
+            "\t\t\t<ScriptVariant>Russian</ScriptVariant>\r\n",
+            "\t\t\t<Vendor/>\r\n",
+            "\t\t\t<Version/>\r\n",
+            "\t\t\t<BriefInformation/>\r\n",
+            "\t\t\t<DetailedInformation/>\r\n",
+            "\t\t\t<Copyright/>\r\n",
+            "\t\t\t<VendorInformationAddress/>\r\n",
+            "\t\t\t<ConfigurationInformationAddress/>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t\t<ChildObjects>\r\n",
+            "\t\t\t<InformationRegister>Prb_Reg</InformationRegister>\r\n",
+            "\t\t</ChildObjects>\r\n",
+            "\t</Configuration>\r\n",
+            "</MetaDataObject>",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        source.join("InformationRegisters/Prb_Reg.xml"),
+        concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xen=\"http://v8.1c.ru/8.3/xcf/enums\" xmlns:xpr=\"http://v8.1c.ru/8.3/xcf/predef\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
+            "\t<InformationRegister uuid=\"71000000-0000-4000-8000-000000000010\">\r\n",
+            "\t\t<InternalInfo>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterRecord.Prb_Reg\" category=\"Record\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-000000000011</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-000000000012</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterManager.Prb_Reg\" category=\"Manager\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-000000000013</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-000000000014</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterSelection.Prb_Reg\" category=\"Selection\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-000000000015</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-000000000016</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterList.Prb_Reg\" category=\"List\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-000000000017</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-000000000018</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterRecordSet.Prb_Reg\" category=\"RecordSet\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-000000000019</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-00000000001a</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterRecordKey.Prb_Reg\" category=\"RecordKey\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-00000000001b</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-00000000001c</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t\t<xr:GeneratedType name=\"InformationRegisterRecordManager.Prb_Reg\" category=\"RecordManager\">\r\n\t\t\t\t<xr:TypeId>71000000-0000-4000-8000-00000000001d</xr:TypeId>\r\n\t\t\t\t<xr:ValueId>71000000-0000-4000-8000-00000000001e</xr:ValueId>\r\n\t\t\t</xr:GeneratedType>\r\n",
+            "\t\t</InternalInfo>\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<Name>Prb_Reg</Name>\r\n",
+            "\t\t\t<Synonym/>\r\n",
+            "\t\t\t<Comment/>\r\n",
+            "\t\t\t<UseStandardCommands>true</UseStandardCommands>\r\n",
+            "\t\t\t<EditType>InDialog</EditType>\r\n",
+            "\t\t\t<DefaultRecordForm/>\r\n",
+            "\t\t\t<DefaultListForm/>\r\n",
+            "\t\t\t<AuxiliaryRecordForm/>\r\n",
+            "\t\t\t<AuxiliaryListForm/>\r\n",
+            "\t\t\t<InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity>\r\n",
+            "\t\t\t<WriteMode>Independent</WriteMode>\r\n",
+            "\t\t\t<MainFilterOnPeriod>false</MainFilterOnPeriod>\r\n",
+            "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>\r\n",
+            "\t\t\t<DataLockControlMode>Managed</DataLockControlMode>\r\n",
+            "\t\t\t<FullTextSearch>DontUse</FullTextSearch>\r\n",
+            "\t\t\t<EnableTotalsSliceFirst>false</EnableTotalsSliceFirst>\r\n",
+            "\t\t\t<EnableTotalsSliceLast>false</EnableTotalsSliceLast>\r\n",
+            "\t\t\t<RecordPresentation/>\r\n",
+            "\t\t\t<ExtendedRecordPresentation/>\r\n",
+            "\t\t\t<ListPresentation/>\r\n",
+            "\t\t\t<ExtendedListPresentation/>\r\n",
+            "\t\t\t<Explanation/>\r\n",
+            "\t\t\t<DataHistory>DontUse</DataHistory>\r\n",
+            "\t\t\t<UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite>\r\n",
+            "\t\t\t<ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t\t<ChildObjects>\r\n",
+            "\t\t\t<Form>RecordForm</Form>\r\n",
+            "\t\t</ChildObjects>\r\n",
+            "\t</InformationRegister>\r\n",
+            "</MetaDataObject>",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        source.join("InformationRegisters/Prb_Reg/Forms/RecordForm.xml"),
+        concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xen=\"http://v8.1c.ru/8.3/xcf/enums\" xmlns:xpr=\"http://v8.1c.ru/8.3/xcf/predef\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
+            "\t<Form uuid=\"71000000-0000-4000-8000-000000000020\">\r\n",
+            "\t\t<Properties>\r\n",
+            "\t\t\t<Name>RecordForm</Name>\r\n",
+            "\t\t\t<Synonym/>\r\n",
+            "\t\t\t<Comment/>\r\n",
+            "\t\t\t<FormType>Managed</FormType>\r\n",
+            "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>\r\n",
+            "\t\t\t<UsePurposes>\r\n",
+            "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value>\r\n",
+            "\t\t\t</UsePurposes>\r\n",
+            "\t\t</Properties>\r\n",
+            "\t</Form>\r\n",
+            "</MetaDataObject>",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        source.join("InformationRegisters/Prb_Reg/Forms/RecordForm/Ext/Form.xml"),
+        concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:dcssch=\"http://v8.1c.ru/8.1/data-composition-system/schema\" xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
+            "\t<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/>\r\n",
+            "\t<Attributes/>\r\n",
+            "</Form>",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        source.join("InformationRegisters/Prb_Reg/Forms/RecordForm/Ext/Form/Module.bsl"),
+        "\u{feff}// initial\r\n",
+    )
+    .unwrap();
+
+    let base = fresh_output("owned-form-uuid-base", "cfe");
+    let boot = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "bootstrap"])
+        .arg(&source)
+        .arg(&base)
+        .args(["--platform", "8.3.27.2214"])
+        .output()
+        .expect("bootstrap base cfe");
+    assert!(
+        boot.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&boot.stderr)
+    );
+
+    let edited = common::temp_dir("owned-form-uuid-edited");
+    let exp = common::export(&base, &edited);
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    // Replace only the owned form's UUID; the parent InformationRegister XML
+    // stays byte-for-byte identical because `<Form>RecordForm</Form>` names it.
+    edit(
+        &edited.join("InformationRegisters/Prb_Reg/Forms/RecordForm.xml"),
+        "71000000-0000-4000-8000-000000000020",
+        "71000000-0000-4000-8000-000000000099",
+    );
+    let (_, _, loaded) = load_back(&edited, &base, "owned-form-uuid", "cfe", true);
+    let entries = packed_entries(&loaded);
+    assert!(entries.contains_key("71000000-0000-4000-8000-000000000099"));
+    assert!(entries.contains_key("71000000-0000-4000-8000-000000000099.0"));
+    assert!(!entries.contains_key("71000000-0000-4000-8000-000000000020"));
+}
