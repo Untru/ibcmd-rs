@@ -147,6 +147,17 @@ pub(crate) fn plan_first_file(
     })
 }
 
+pub(crate) fn plan_first_mssql_exchange(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+    clock: ibcmd_restructure::initial::InitialDateTime,
+) -> Result<PublicationPlan> {
+    plan_first_with(source, options, now, |input, options| {
+        bootstrap::plan_mssql_exchange(input, options, clock)
+    })
+}
+
 pub(crate) fn plan_first_postgres_recovery(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,

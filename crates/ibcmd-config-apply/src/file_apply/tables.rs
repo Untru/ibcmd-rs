@@ -95,6 +95,9 @@ pub(super) fn initial_records(
                 InitialValue::FileRowVersion => {
                     Cell::RowVersion(ibcmd_filedb::regenerated_row_version(0)?)
                 }
+                InitialValue::SqlServerRowVersion => {
+                    anyhow::bail!("SQL Server rowversion in File seed")
+                }
                 InitialValue::EmptyString | InitialValue::EmptyFixedString => {
                     Cell::String(String::new())
                 }
