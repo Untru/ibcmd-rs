@@ -38,6 +38,7 @@ mod export_queries;
 mod extension;
 pub(crate) mod extension_bundle;
 pub(crate) mod extension_bundle_import;
+mod extension_delete;
 pub mod extension_first_install;
 pub(crate) mod extension_output;
 pub(crate) mod extension_query;
@@ -150,6 +151,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
         Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
+        Ok(Invocation::ExtensionDelete(common, name)) => extension_delete::run(common, name),
         Ok(Invocation::Import(request)) => run_import(request),
         Ok(Invocation::ImportOut(request))
             if external_package::is_external_output(&request.output) =>

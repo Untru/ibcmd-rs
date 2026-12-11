@@ -67,6 +67,79 @@ impl PostgresExtensionPropertyWriter<'_> {
             &mut |_| bail!("unexpected PostgreSQL extension update row"),
         )
     }
+
+    /// Delete one binary identity/version-bound registry row and any verified
+    /// staged rows owned by its canonical namespace prefix.
+    pub fn delete_selected(
+        &mut self,
+        id: [u8; 16],
+        previous: i32,
+        staged_prefix: &str,
+        expected_staged_rows: usize,
+    ) -> Result<()> {
+        self.require_marker()?;
+        ensure!(
+            !self.updated && id != [0; 16] && previous > 0,
+            "invalid or repeated extension registry mutation"
+        );
+        let parsed = uuid::Uuid::parse_str(staged_prefix)
+            .context("invalid PostgreSQL extension namespace prefix")?;
+        ensure!(
+            !parsed.is_nil() && parsed.hyphenated().to_string() == staged_prefix,
+            "unclassified PostgreSQL extension namespace prefix"
+        );
+        let hex = id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.updated = true;
+        if expected_staged_rows > 0 {
+            let mut clean = None;
+            held_query(
+                self.connection,
+                HeldCommand::Select,
+                "SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='public.configcassave'::regclass AND tgenabled<>'D') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class='public.configcassave'::regclass)",
+                &mut |row| {
+                    ensure!(
+                        clean.is_none() && row.len() == 1,
+                        "invalid PostgreSQL stage delete admission"
+                    );
+                    clean = Some(row[0].as_deref() == Some(b"t"));
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                clean == Some(true),
+                "unclassified PostgreSQL stage trigger or rule"
+            );
+            let statement = format!(
+                "DELETE FROM ONLY public.configcassave WHERE filename LIKE '{staged_prefix}__%'"
+            );
+            let tags = self.connection.query_with_tags(&statement, &mut |_| {
+                bail!("unexpected PostgreSQL extension stage delete row")
+            })?;
+            ensure!(
+                tags == [format!("DELETE {expected_staged_rows}")]
+                    && self.connection.transaction_status()
+                        == Some(TransactionStatus::InTransaction)
+                    && self.connection.transaction_marker() == Some(self.marker),
+                "PostgreSQL extension stage delete count differed from verified preimage"
+            );
+        }
+        let statement = format!(
+            "DELETE FROM ONLY public._extensionsinfo WHERE _idrref=decode('{hex}','hex') AND _version={previous}"
+        );
+        let tags = self.connection.query_with_tags(&statement, &mut |_| {
+            bail!("unexpected PostgreSQL extension delete row")
+        })?;
+        ensure!(
+            tags == ["DELETE 1"]
+                && self.connection.transaction_status() == Some(TransactionStatus::InTransaction)
+                && self.connection.transaction_marker() == Some(self.marker),
+            "PostgreSQL extension delete did not affect exactly one row"
+        );
+        Ok(())
+    }
 }
 
 /// Exact ordinary active-extension relation admission, with mutually

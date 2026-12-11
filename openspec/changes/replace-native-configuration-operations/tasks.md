@@ -352,6 +352,12 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
   restored Registry, XDTO, EDB and owner vector, retained relation identity,
   unchanged refusals and settled repeat.
   [Design](design-postgres-retained-eds-field-inverse.md).
+- [x] 7bk (#914). Delete an existing ordinary local extension with no own
+  physical tables via `infobase config extension delete --name=<name>` on File,
+  PostgreSQL, and SQL Server without invoking native tools. Verify exact
+  `_ExtensionsInfo` and `<prefix>__*` `ConfigCASSave` removal, unchanged
+  `ConfigCAS` and peer rows, missing-extension refusal, and owned-storage
+  refusal. [Design](design-existing-extension-delete.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

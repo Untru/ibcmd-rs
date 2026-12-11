@@ -126,6 +126,29 @@ impl ExtensionRegistryWriteSnapshot {
         }
         Ok(self.rows)
     }
+
+    /// Remove exactly the selected physical identity while preserving every
+    /// other registry row byte-for-byte (including `_EXTORDER` and `_VERSION`).
+    pub fn remove_selected(self, selected_id: [u8; 16]) -> Result<Vec<Row>> {
+        let mut removed = 0usize;
+        let mut retained = Vec::with_capacity(self.rows.len().saturating_sub(1));
+        for row in self.rows {
+            let Some(Cell::Binary(id)) = row.first() else {
+                return Err(corrupt("extension registry typed row shape changed"));
+            };
+            if id.as_slice() == selected_id {
+                removed += 1;
+            } else {
+                retained.push(row);
+            }
+        }
+        if removed != 1 {
+            return Err(Error::Refused(
+                "ambiguous or missing selected extension registry identity".into(),
+            ));
+        }
+        Ok(retained)
+    }
 }
 
 pub(crate) fn read_write_snapshot(
@@ -167,13 +190,12 @@ pub(crate) fn read_write_snapshot(
     let object = Object::open(pager, table.records_page)?;
     let record_counter = object.change_counter();
     let rows = general::read(pager, table)?;
+    let min_len = (rows.len() + 1)
+        .checked_mul(table.record_size())
+        .ok_or_else(|| corrupt("extension registry length overflow"))? as u64;
     if rows.len() != entries.len()
-        || (!rows.is_empty()
-            && object.len
-                != (rows.len() + 1)
-                    .checked_mul(table.record_size())
-                    .ok_or_else(|| corrupt("extension registry length overflow"))?
-                    as u64)
+        || !object.len.is_multiple_of(table.record_size() as u64)
+        || (!rows.is_empty() && object.len < min_len)
     {
         return Err(Error::Refused(
             "unclassified registry physical row inventory".into(),

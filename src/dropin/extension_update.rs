@@ -134,7 +134,7 @@ fn select(entries: &[NativeRegistryEntry], name: &str) -> Result<CasHash> {
 /// All selected packed parts have already passed complete census, hash and
 /// manifest validation. Check full raw-DEFLATE framing of each reachable
 /// body too, without materializing its uncompressed content.
-fn verify_archive(archive: &ActiveArchive) -> Result<()> {
+pub(in crate::dropin) fn verify_archive(archive: &ActiveArchive) -> Result<()> {
     use flate2::{Decompress, FlushDecompress, Status};
     for bytes in archive.rows.values() {
         let mut decoder = Decompress::new(false);

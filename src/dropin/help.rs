@@ -443,6 +443,13 @@ pub fn infobase_help(program: &str) -> String {
                 текущую область; смена области не поддержана. Не меняет CAS или
                 схему, отклоняет неподтверждённую или подготовленную стадию.
 
+            extension delete --name=<name>
+                Удалить существующее обычное локальное расширение по точному имени
+                в File, PostgreSQL или MSSQLServer без собственных таблиц БД.
+                Удаляет только запись реестра и подготовленную стадию этого
+                расширения, сохраняя остальные расширения, основную конфигурацию
+                и активный CAS.
+
 Параметры ibcmd-rs (у ibcmd их нет):
 
     --report=<file>
@@ -579,7 +586,6 @@ mod tests {
             "ibcmd infobase dump",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
-            "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
         }
@@ -590,7 +596,9 @@ mod tests {
         assert!(!help.contains("ibcmd infobase config import all-extensions"));
         assert!(!help.contains("ibcmd infobase config extension info"));
         assert!(!help.contains("ibcmd infobase config extension update"));
+        assert!(!help.contains("ibcmd infobase config extension delete"));
         assert!(help.contains("extension update --name=<name>"));
+        assert!(help.contains("extension delete --name=<name>"));
         for word in [
             "--locale=<name>",
             "--date-offset=<years>",
