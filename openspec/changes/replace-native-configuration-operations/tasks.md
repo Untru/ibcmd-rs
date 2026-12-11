@@ -209,9 +209,11 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [ ] 7ag (#911). Replace configuration support removal with an independently
   measured isolated support-only lifecycle, without guessing opaque vendor
   records. Historical mixed measurements are not acceptance.
-- [ ] 7ah (#914). Replace existing extension deletion with complete selected
+- [x] 7ah (#914). Replace existing extension deletion with complete selected
   registry/CAS ownership, shared-digest, peer/application and repeat/rollback
   proof; do not infer deletion or garbage collection from unrelated snapshots.
+  [Design](design-existing-extension-delete.md),
+  [evidence](evidence/existing-extension-delete-914.md).
 - [x] 7ai (#831). Serve the standalone ordinary CF `config export --file`
   route through the existing verified ordinary source writer and atomic
   directory custody. CFE/EPF/ERF and other CLI route combinations remain

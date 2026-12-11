@@ -296,6 +296,12 @@ pub(super) fn mssql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::{SqlRow, SqlValue};
+    use ibcmd_mssql_extensions::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    };
+    use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
+    use std::collections::BTreeMap;
 
     fn row(id: u8, name: &str, order: i64) -> RegistryRow {
         RegistryRow {
@@ -310,6 +316,308 @@ mod tests {
             update_time: "2026-12-11 00:00:00".to_owned(),
             epoch: Epoch::Pg(2),
         }
+    }
+
+    fn ms_fixture(profile: u32) -> (RegistryRows, BTreeMap<String, Vec<u8>>) {
+        let configuration = uuid::Uuid::from_u128(914);
+        let content = crate::module_blob::deflate_raw(b"synthetic shared payload").unwrap();
+        let manifest = generate_container_configinfo_manifest(
+            &ConfigInfoIdentity {
+                storage_format: profile,
+                configuration_id: configuration,
+                descriptor: b"opaque fixture descriptor".to_vec(),
+            },
+            &[ExtensionStageRow::new(
+                configuration.to_string(),
+                content.clone(),
+            )],
+        )
+        .unwrap();
+        let packed = crate::module_blob::deflate_raw(&manifest).unwrap();
+        let root = CasHash::for_packed_bytes(&packed);
+        let cas = [packed, content]
+            .into_iter()
+            .map(|bytes| (CasHash::for_packed_bytes(&bytes).to_hex(), bytes))
+            .collect();
+        let mut blob = L::MAGIC.to_vec();
+        blob.extend(root.as_bytes());
+        blob.extend(L::UNSAFE_ENABLED_HEADER);
+        blob.extend(1u64.to_be_bytes());
+        blob.extend([
+            L::BOOL_TRUE,
+            L::EMPTY_STRING_MARKER,
+            L::UTF8_MARKER,
+            1,
+            b'x',
+            L::EMPTY_STRING_MARKER,
+            L::BOOL_TRUE,
+            L::BOOL_TRUE,
+            0x20,
+        ]);
+        let rows = [([1u8; 16], "ExtAlpha", 1), ([2u8; 16], "ExtBeta", 2)]
+            .into_iter()
+            .map(|(id, name, order)| {
+                (
+                    id,
+                    RegistryRow {
+                        id,
+                        name: name.into(),
+                        order,
+                        purpose: 0,
+                        scope: 1,
+                        distributed: false,
+                        blob: blob.clone(),
+                        master: L::EMPTY_FILE_MASTER_NODE.into(),
+                        update_time: "2026-12-11T00:00:00".into(),
+                        epoch: Epoch::Ms(2u64.to_be_bytes()),
+                    },
+                )
+            })
+            .collect();
+        (rows, cas)
+    }
+
+    struct MockMsDelete {
+        rows: RegistryRows,
+        cas: BTreeMap<String, Vec<u8>>,
+        cas_save: Vec<String>,
+        params: Vec<String>,
+    }
+
+    impl SqlSession for MockMsDelete {
+        fn read_rows(
+            &mut self,
+            q: &str,
+            params: &[SqlParam<'_>],
+            each: &mut dyn FnMut(SqlRow) -> Result<()>,
+        ) -> Result<()> {
+            use SqlValue::{Binary as B, Int as I, Text as T};
+            let sr = |values: Vec<SqlValue>| SqlRow {
+                result_set: 0,
+                values,
+            };
+            if q.starts_with("DECLARE @ibcmd_trancount") {
+                each(sr(vec![I(1), I(1)]))?;
+            } else if q.starts_with("SELECT CONVERT(bigint,CASE WHEN DB_ID()") {
+                let mut row = vec![I(1), I(1)];
+                for i in 0..S::MSSQL_PROPERTY_UPDATE_RELATIONS.len() {
+                    row.push(I((i + 1) as i64));
+                }
+                row.extend([I(0), I(0)]);
+                each(sr(row))?;
+            } else if q.contains(" WITH (TABLOCK") {
+                let table = S::MSSQL_PROPERTY_UPDATE_RELATIONS
+                    .iter()
+                    .find(|name| q.contains(&format!(".dbo.[{name}]")))
+                    .unwrap();
+                let count = match *table {
+                    "_ExtensionsInfo" => self.rows.len() as i64,
+                    "ConfigCAS" => self.cas.len() as i64,
+                    "ConfigCASSave" => self.cas_save.len() as i64,
+                    "Params" => self.params.len() as i64,
+                    "DBSchema" | "SchemaStorage" | "_YearOffset" => 1,
+                    _ => 0,
+                };
+                each(sr(vec![I(count)]))?;
+            } else if q.starts_with("SELECT COUNT_BIG(*) FROM sys.triggers")
+                || q.starts_with("SELECT COUNT_BIG(*) FROM sys.foreign_keys")
+                || q.starts_with("SELECT COUNT_BIG(*) FROM sys.sql_expression_dependencies")
+            {
+                each(sr(vec![I(0)]))?;
+            } else if q.starts_with("SELECT OBJECT_NAME(c.object_id)") {
+                let (tables, cols): (&[&str], &[(&str, &str, i64, i64, i64)]) =
+                    if q.contains("dbo.ConfigCAS") {
+                        (
+                            &[
+                                "Config",
+                                "ConfigSave",
+                                "ConfigCAS",
+                                "ConfigCASSave",
+                                "Params",
+                            ],
+                            S::MSSQL_STORAGE_COLUMNS,
+                        )
+                    } else {
+                        (
+                            &["_ExtensionsInfo", "_ExtensionsInfoNGS"],
+                            S::MSSQL_REGISTRY_COLUMNS,
+                        )
+                    };
+                for table in tables {
+                    for (i, (name, kind, width, precision, scale)) in cols.iter().enumerate() {
+                        each(sr(vec![
+                            T((*table).into()),
+                            I((i + 1) as i64),
+                            T((*name).into()),
+                            T((*kind).into()),
+                            I(*width),
+                            I(*precision),
+                            I(*scale),
+                            I(1),
+                        ]))?;
+                    }
+                }
+            } else if q.starts_with("SELECT CONVERT(nvarchar(max),FileName) FROM dbo.Config ") {
+                // empty ordinary main config inventory
+            } else if q.starts_with("SELECT CONVERT(nvarchar(max),FileName) FROM dbo.Params ") {
+                for name in &self.params {
+                    each(sr(vec![T(name.clone())]))?;
+                }
+            } else if q
+                .starts_with("SELECT FileName, CONVERT(bigint, PartNo), BinaryData FROM dbo.Params")
+            {
+                for name in &self.params {
+                    each(sr(vec![T(name.clone()), I(0), B(Vec::new())]))?;
+                }
+            } else if q.starts_with("SELECT CONVERT(bigint,SchemaID)") {
+                let empty = crate::restructure::storage::EMPTY_GENERATION;
+                each(sr(vec![
+                    I(0),
+                    I(crate::restructure::storage::STATUS_IDLE),
+                    B(empty.to_vec()),
+                    B(empty.to_vec()),
+                    B(empty.to_vec()),
+                ]))?;
+            } else if q.starts_with("SELECT CONVERT(varbinary(max),SerializedData)") {
+                each(sr(vec![B(
+                    crate::restructure::storage::EMPTY_GENERATION.to_vec()
+                )]))?;
+            } else if q.starts_with("SELECT CONVERT(bigint,Offset)") {
+                each(sr(vec![I(2000)]))?;
+            } else if q.starts_with("SELECT COUNT_BIG(*),COALESCE(MAX(DATALENGTH(_ExtName))") {
+                each(sr(vec![I(self.rows.len() as i64), I(40), I(200), I(68)]))?;
+            } else if q.starts_with("SELECT CONVERT(varbinary(max),_IDRRef)") {
+                for row in self.rows.values() {
+                    let Epoch::Ms(epoch) = row.epoch else {
+                        unreachable!()
+                    };
+                    each(sr(vec![
+                        B(row.id.to_vec()),
+                        T(row.name.clone()),
+                        I(row.order),
+                        I(row.purpose),
+                        I(row.scope),
+                        B(vec![u8::from(row.distributed)]),
+                        B(row.blob.clone()),
+                        T(row.master.clone()),
+                        T(row.update_time.clone()),
+                        B(epoch.to_vec()),
+                    ]))?;
+                }
+            } else if q.starts_with("SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WHERE LOWER(FileName)")
+            {
+                let [SqlParam::Text(hex)] = params else {
+                    unreachable!()
+                };
+                each(sr(vec![I(i64::from(self.cas.contains_key(*hex)))]))?;
+            } else if q.starts_with("SELECT CONVERT(nvarchar(max),FileName),CONVERT(bigint,PartNo)")
+            {
+                let [SqlParam::Text(hex)] = params else {
+                    unreachable!()
+                };
+                if let Some(bytes) = self.cas.get(*hex) {
+                    let len = bytes.len() as i64;
+                    each(sr(vec![
+                        T((*hex).to_owned()),
+                        I(0),
+                        I(len),
+                        I(0),
+                        I(len),
+                        B(bytes.clone()),
+                    ]))?;
+                }
+            } else if q
+                .starts_with("SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WHERE FileName LIKE @P1")
+            {
+                let [SqlParam::Text(pattern)] = params else {
+                    unreachable!()
+                };
+                let prefix = pattern.trim_end_matches('%');
+                let count = self
+                    .cas_save
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .count() as i64;
+                each(sr(vec![I(count)]))?;
+            } else if q.starts_with("DELETE FROM dbo.ConfigCASSave WHERE FileName LIKE @P1") {
+                let [SqlParam::Text(pattern)] = params else {
+                    unreachable!()
+                };
+                let prefix = pattern.trim_end_matches('%');
+                let before = self.cas_save.len();
+                self.cas_save.retain(|name| !name.starts_with(prefix));
+                each(sr(vec![I((before - self.cas_save.len()) as i64)]))?;
+            } else if q
+                .starts_with("DELETE FROM dbo._ExtensionsInfo WHERE _IDRRef=@P1 AND _Version=@P2")
+            {
+                let [SqlParam::Binary(id), SqlParam::Binary(ver)] = params else {
+                    unreachable!()
+                };
+                let key: [u8; 16] = (*id).try_into().unwrap();
+                let removed = match self.rows.get(&key) {
+                    Some(row) if matches!(row.epoch, Epoch::Ms(e) if e.as_slice() == *ver) => {
+                        self.rows.remove(&key);
+                        1
+                    }
+                    _ => 0,
+                };
+                each(sr(vec![I(removed)]))?;
+            } else {
+                bail!("unexpected synthetic MSSQL delete query: {q}");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mssql_delete_removes_selected_row_and_stage_preserving_peer_and_shared_cas() {
+        for (profile, version) in [(80_327, Version::V2_20), (80_501, Version::V2_21)] {
+            let (rows, cas) = ms_fixture(profile);
+            let alpha_prefix = extension_namespace_prefix([1u8; 16]);
+            let beta_prefix = extension_namespace_prefix([2u8; 16]);
+            let mut session = MockMsDelete {
+                rows: rows.clone(),
+                cas: cas.clone(),
+                cas_save: vec![
+                    format!("{alpha_prefix}__root"),
+                    format!("{alpha_prefix}__configinfo"),
+                    format!("{beta_prefix}__root"),
+                ],
+                params: vec!["DBNames".into()],
+            };
+            ms_delete(&mut session, "ib", "ExtAlpha", Some(version)).unwrap();
+            assert_eq!(session.rows.len(), 1);
+            assert_eq!(session.rows.get(&[2u8; 16]), rows.get(&[2u8; 16]));
+            assert_eq!(session.cas, cas, "shared ConfigCAS rows must stay intact");
+            assert_eq!(
+                session.cas_save,
+                vec![format!("{beta_prefix}__root")],
+                "peer stage rows must stay intact"
+            );
+            // Repeat delete refuses with MissingExtensionDelete.
+            let repeat = ms_delete(&mut session, "ib", "ExtAlpha", Some(version)).unwrap_err();
+            assert!(
+                repeat
+                    .downcast_ref::<super::super::MissingExtensionDelete>()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn mssql_delete_refuses_owned_dbnames_without_mutating_state() {
+        let (rows, cas) = ms_fixture(80_501);
+        let alpha_prefix = extension_namespace_prefix([1u8; 16]);
+        let mut session = MockMsDelete {
+            rows: rows.clone(),
+            cas: cas.clone(),
+            cas_save: vec![format!("{alpha_prefix}__root")],
+            params: vec!["DBNames".into(), format!("DBNames-Ext-{alpha_prefix}")],
+        };
+        let err = ms_delete(&mut session, "ib", "ExtAlpha", Some(Version::V2_21)).unwrap_err();
+        assert!(format!("{err:#}").contains("собственным пространством таблиц"));
+        assert_eq!(session.rows, rows);
+        assert_eq!(session.cas_save.len(), 1);
     }
 
     #[test]
