@@ -15,7 +15,7 @@ import tempfile
 
 from edt_matrix import ROOT, BUILDS, REGISTRY, model, check_domains
 from model_trials import read_tree
-from trial_catalog import (cases, mutations, eligible, asset_controls, resource_controls,
+from trial_catalog import (GROUPS, cases, mutations, eligible, asset_controls, resource_controls,
                            prerequisite, trial_trees)
 
 
@@ -174,7 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", nargs="+")
     parser.add_argument("--fields", nargs="+")
     parser.add_argument("--controls-only", action="store_true")
-    parser.add_argument("--group", choices=["regular", "typed", "forms", "assets", "probes", "resources"], default="regular")
+    parser.add_argument("--group", choices=GROUPS, default="regular")
     parser.add_argument("--pairs", action="store_true")
     parser.add_argument("--strict", action="store_true", help="fail on refusals, differences or missing selected pairs")
     args = parser.parse_args()
