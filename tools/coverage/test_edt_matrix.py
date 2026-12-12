@@ -1,6 +1,8 @@
+import io
 import unittest
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
+from check_extension_transitions import schema
 
 
 class Inventory(unittest.TestCase):
@@ -36,3 +38,21 @@ class Inventory(unittest.TestCase):
         self.assertTrue(regressions(baseline, newer))
         newer["model"] = "b"
         self.assertTrue(regressions(baseline, newer)[0].startswith("model"))
+
+    def test_qualifier(self):
+        prop = dict(record="property", format="2.20", key="Register.StringQualifiers.length",
+                    owner="Register", element="StringQualifiers", designer="Length")
+        index, _ = model([prop], "8.3.27.2214", "2.20")
+        xml = f'<MetaDataObject xmlns="{MD}" version="2.20" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Register><Properties><Type><v8:StringQualifiers><v8:Length>30</v8:Length></v8:StringQualifiers></Type></Properties></Register></MetaDataObject>'
+        self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {prop["key"]})
+        self.assertFalse(observe(ET.fromstring(xml.replace("data/core", "wrong")), index, "2.20"))
+
+    def test_schema_type_binding(self):
+        xml = b'''<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <v8:Type xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Cov_Own</v8:Type>
+          <label xsi:type="xs:string">Default</label></root>'''
+        original = schema(io.BytesIO(xml))
+        self.assertNotEqual(original, schema(io.BytesIO(xml.replace(b'XMLSchema"', b'Wrong"'))))
+        changed = xml.replace(b'xmlns:xs=', b'xmlns:text=').replace(b'xs:string', b'text:string')
+        self.assertEqual(original, schema(io.BytesIO(changed)))

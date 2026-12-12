@@ -1559,6 +1559,9 @@ pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
 }
 
 #[cfg(test)]
+mod versioned;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

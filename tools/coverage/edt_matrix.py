@@ -12,6 +12,7 @@ SNAPSHOT = Path(__file__).with_name("edt-observations.json")
 BUILDS = {"8.3.27.2214": "2.20", "8.5.1.1150": "2.21"}
 MD = "http://v8.1c.ru/8.3/MDClasses"
 FORM = "http://v8.1c.ru/8.3/xcf/logform"
+CORE = "{http://v8.1c.ru/8.1/data/core}"
 
 
 def version(value):
@@ -54,16 +55,24 @@ def observe(root, index, edition):
     else:
         return seen
     for node in root.iter():
-        if not node.tag.startswith(prefix):
+        if node.tag.startswith(CORE):
+            element = node.tag[len(CORE):]
+            children, child_prefix = node, CORE
+        elif node.tag.startswith(prefix):
+            element = node.tag[len(prefix):]
+            if element == "Type":
+                children, child_prefix = node, CORE
+            else:
+                children = node if owner == "Form" else node.find(prefix + "Properties")
+                child_prefix = prefix
+        else:
             continue
-        element = node.tag[len(prefix):]
-        children = node if owner == "Form" else node.find(prefix + "Properties")
         if children is None:
             continue
         for child in children:
-            if not child.tag.startswith(prefix):
+            if not child.tag.startswith(child_prefix):
                 continue
-            match = index.get((owner, element, child.tag[len(prefix):]))
+            match = index.get((owner, element, child.tag[len(child_prefix):]))
             if match:
                 key, literals = match
                 seen.add(key)

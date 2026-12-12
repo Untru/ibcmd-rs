@@ -31,6 +31,10 @@ def schema(tree):
     # Resolve QName at the value node, including an inline declaration.
     scope, stack = {}, []
     events = ET.iterparse(tree, events=("start-ns", "end", "end-ns"))
+    def expanded(value):
+        prefix, _, local = value.rpartition(":")
+        require(bool(scope.get(prefix)), f"missing namespace for {value}")
+        return f"{{{scope[prefix]}}}{local}"
     for event, node in events:
         if event == "start-ns":
             prefix, uri = node
@@ -39,9 +43,12 @@ def schema(tree):
         elif event == "end-ns":
             prefix, old = stack.pop()
             scope[prefix] = old
-        elif event == "end" and node.tag == "{http://v8.1c.ru/8.1/data/core}Type":
-            prefix, name = node.text.split(":")
-            node.text = f"{{{scope[prefix]}}}{name}"
+        elif event == "end":
+            attr = "{http://www.w3.org/2001/XMLSchema-instance}type"
+            if attr in node.attrib:
+                node.set(attr, expanded(node.get(attr)))
+            if node.tag == "{http://v8.1c.ru/8.1/data/core}Type":
+                node.text = expanded(node.text)
     types = events.root.findall(".//{http://v8.1c.ru/8.1/data/core}Type")
     require([e.text for e in types] == ["{http://v8.1c.ru/8.1/data/enterprise/current-config}CatalogRef.Cov_Own"],
             "missing qualified DCS reference")
@@ -125,6 +132,18 @@ def run(exe, platform, work):
             result = subprocess.run([exe, "cf", action, a, b, *options, *extra], capture_output=True)
             require(result.returncode == 0, f"{platform}/{case}/{action}: {result.stdout!r} {result.stderr!r}")
         check(work / case, output, case)
+        if case == "before":
+            verification = subprocess.run(
+                [exe, "extension-first-install-check", "--platform-profile", "platform-" + platform,
+                 "--source-dir", work / case, "--cfe", archive, "--base-source", work / "base", "--no-prompt"],
+                capture_output=True, check=True)
+            verified = json.loads(verification.stdout)
+            require(verified["read_only"] and verified["strict_source_verified"]
+                    and verified["supplied_main_source_context"]
+                    and verified["requested_platform_profile"] == "platform-" + platform
+                    and verified["xml_source_version"] == BUILDS[platform]
+                    and verified["configuration_id"] in identity and verified["version"] == version,
+                    f"{platform}: first-install input verification")
         print(platform, case, "XML -> CFE -> XML OK")
 
 

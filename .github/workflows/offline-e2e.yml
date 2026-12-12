@@ -341,6 +341,12 @@ jobs:
           $timing >> $env:GITHUB_STEP_SUMMARY
           $timing | Set-Content -Encoding utf8 target/pr-round-trip/test-timing.txt
           exit $code
+      - name: Compile extension updates against active content rows
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --lib --no-default-features versioned_active_role_update -- --nocapture
       - name: Publish the round-trip verdict
         if: always()
         run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
