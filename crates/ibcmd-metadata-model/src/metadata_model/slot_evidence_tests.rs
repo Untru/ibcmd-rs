@@ -670,6 +670,11 @@ fn chart_section_attribute_count_must_match_for_export_and_names() {
         );
         rejects(&|s| s[1] = Brace::num(0), "no declared collection");
         rejects(
+            &|s| s[1] = Brace::atom("01"),
+            "noncanonical collection count",
+        );
+        rejects(&|s| s[1] = Brace::str("1"), "quoted collection count");
+        rejects(
             &|s| s[2].as_list_mut().unwrap()[0] = Brace::nil_uuid(),
             "unexpected attribute class",
         );
