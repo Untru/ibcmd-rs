@@ -8733,27 +8733,6 @@ fn parse_writable_form(xml: &[u8]) -> Result<FormXmlBodyProperties> {
     parse_form_properties(xml, true)
 }
 
-// These controls have measured records, but their writers omit the listed
-// properties. A subsequent read cannot recover them. Apply this to writes
-// (including the stored-layout patch path) while still allowing inspection
-// of inherited declarations and symbol tables.
-fn check_field_projection(field: &str, property: &str) -> Result<()> {
-    if matches!(
-        (field, property),
-        ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
-            | ("FormattedDocumentField" | "TextDocumentField", "Output")
-            | ("InputField", "AllowMultipleValuesDuplicates")
-            | (
-                "ProgressBarField" | "TrackBarField",
-                "Orientation" | "VerticalStretch"
-            )
-            | ("TrackBarField", "AutoMaxHeight")
-    ) {
-        anyhow::bail!("{field} property <{property}> has no measured storage mapping");
-    }
-    Ok(())
-}
-
 fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyProperties> {
     // The typed DCS reading serves the dynamic lists' settings; the form-wide
     // conditional appearance is transcribed and does not need it. A form
@@ -8872,7 +8851,13 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             && path.last() == Some(&owner.tag)
         {
             let name = tag.local_name();
-            check_field_projection(&owner.tag, std::str::from_utf8(name.as_ref())?)?;
+            let property = std::str::from_utf8(name.as_ref())?;
+            if FormFieldSchema::has_unmapped_xml_property(&owner.tag, property) {
+                anyhow::bail!(
+                    "{} property <{property}> has no measured storage mapping",
+                    owner.tag
+                );
+            }
         }
         match event {
             Ok(Event::Start(event)) => {

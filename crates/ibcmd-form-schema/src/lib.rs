@@ -4281,6 +4281,24 @@ impl FormPeriodFieldSchema {
 }
 
 impl FormFieldSchema {
+    /// Known XML declarations without a measured storage mapping for this
+    /// field kind. A property can be writable on another field, for example
+    /// Output on HTMLDocumentField. Other properties still require the
+    /// normal validation for their record and profile.
+    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
+        matches!(
+            (field, property),
+            ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
+                | ("FormattedDocumentField" | "TextDocumentField", "Output")
+                | ("InputField", "AllowMultipleValuesDuplicates")
+                | (
+                    "ProgressBarField" | "TrackBarField",
+                    "Orientation" | "VerticalStretch"
+                )
+                | ("TrackBarField", "AutoMaxHeight")
+        )
+    }
+
     pub const OPTIONS_BASE_SLOT: usize = 39;
 
     /// The `<Output>` of an `HTMLDocumentField`, option member 4 of its own
