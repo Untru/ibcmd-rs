@@ -153,10 +153,8 @@ fn normalized(
     edition: &str,
     body: bool,
     descriptor_form: bool,
-    (parent, depth, base_snapshot): (&str, usize, bool),
+    (parent, depth, adopted_form): (&str, usize, bool),
 ) -> XmlElement {
-    let base_snapshot = base_snapshot
-        || (body && depth == 1 && parent == "Form" && expected.name().raw() == "BaseForm");
     let mut children = expected
         .children()
         .iter()
@@ -167,7 +165,7 @@ fn normalized(
                 edition,
                 body,
                 descriptor_form,
-                (expected.name().raw(), depth + 1, base_snapshot),
+                (expected.name().raw(), depth + 1, adopted_form),
             )),
             _ => n.clone(),
         })
@@ -201,10 +199,11 @@ fn normalized(
             ibcmd_schema::external_named::FORM_INTERFACE_COMPATIBILITY_DEFAULT,
         );
     }
-    // The inherited snapshot's ordinary handler block reads back with an
-    // explicit Before call type in an extension. The handler is still checked.
+    // In an adopted 2.21 form with a snapshot, the ordinary handler block
+    // reads back with code 0 spelled as Before. The handler and event order
+    // still participate in the complete comparison.
     if edition == "2.21"
-        && base_snapshot
+        && adopted_form
         && matches!(
             (parent, expected.name().raw()),
             ("Events", "Event") | ("Command", "Action")
@@ -256,7 +255,11 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         edition,
         body,
         descriptor_form,
-        ("", 0, false),
+        (
+            "",
+            0,
+            body && elements(root).any(|child| child.name().raw() == "BaseForm"),
+        ),
     );
     documents_equal(&expected.with_root(completed), &actual)
 }
@@ -268,8 +271,10 @@ pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 
 #[cfg(test)]
 #[test]
-fn inherited_snapshot_admits_only_default_before_call_types() {
+fn adopted_form_with_snapshot_admits_only_default_before_call_types() {
     let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+        <Events><Event name="OnCreateAtServer">Create</Event></Events>
+        <Commands><Command name="Own"><Action>ExecuteOwn</Action></Command></Commands>
         <BaseForm version="2.21"><Events><Event name="OnOpen">Open</Event></Events>
         <Commands><Command name="Run"><Action>Execute</Action></Command></Commands></BaseForm>
         </Form>"#;

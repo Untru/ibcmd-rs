@@ -31718,15 +31718,71 @@ pub(super) fn format_form_body_close_xml(
                 "\t<BaseForm version=\"{}\">\r\n",
                 escape_xml_text(base_form.version)
             ));
-            for line in base_form.children.split_inclusive("\r\n") {
-                xml.push('\t');
-                xml.push_str(line);
-            }
+            let indented = indent_form_snapshot(&base_form.children);
+            xml.push_str(indented.as_deref().unwrap_or(&base_form.children));
             xml.push_str("\t</BaseForm>\r\n");
         }
     }
     xml.push_str("</Form>");
     xml
+}
+
+/// Indent whitespace between children, leaving scalar and mixed content
+/// untouched, including localized values made up entirely of whitespace.
+fn indent_form_snapshot(fragment: &str) -> Option<String> {
+    use quick_xml::{Reader, events::Event};
+
+    #[derive(Default)]
+    struct Content {
+        has_children: bool,
+        has_text: bool,
+    }
+
+    let mut reader = Reader::from_str(fragment);
+    let mut elements = vec![Content::default()];
+    let mut parents = vec![0];
+    let mut line_starts = vec![(0, 0)];
+    loop {
+        let start = usize::try_from(reader.buffer_position()).ok()?;
+        let element = *parents.last()?;
+        match reader.read_event().ok()? {
+            Event::Start(_) => {
+                elements[element].has_children = true;
+                parents.push(elements.len());
+                elements.push(Content::default());
+            }
+            Event::End(_) => {
+                parents.pop();
+            }
+            Event::Empty(_) => elements[element].has_children = true,
+            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {
+                line_starts.extend(text.iter().enumerate().filter_map(|(index, byte)| {
+                    let next = start + index + 1;
+                    (*byte == b'\n' && next < fragment.len()).then_some((next, element))
+                }));
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                elements[element].has_text = true;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if parents.len() != 1 {
+        return None;
+    }
+    let mut output = String::with_capacity(fragment.len() + line_starts.len());
+    let mut copied = 0;
+    for (start, element) in line_starts {
+        let owner = &elements[element];
+        if owner.has_children && !owner.has_text {
+            output.push_str(&fragment[copied..start]);
+            output.push('\t');
+            copied = start;
+        }
+    }
+    output.push_str(&fragment[copied..]);
+    Some(output)
 }
 
 /// The form's document from its declaration through the last child of its

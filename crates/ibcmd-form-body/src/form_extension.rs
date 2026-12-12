@@ -360,6 +360,24 @@ mod tests {
     }
 
     #[test]
+    fn the_base_form_keeps_multiline_localized_content() {
+        for value in ["First\r\n  Second", "\r\n\r\n\tFirst", "\r\n  \r\n"] {
+            let content = format!("<v8:content>{value}</v8:content>");
+            let base = FormBaseForm {
+                version: "2.21",
+                children: format!(
+                    "\t<Title>\r\n\t\t<v8:item>\r\n\t\t\t{content}\r\n\t\t</v8:item>\r\n\t</Title>\r\n"
+                ),
+            };
+            let output = format_form_body_close_xml(Some(&base));
+            assert!(
+                output.contains(&format!("\t\t\t\t{content}\r\n")),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn a_count_beyond_the_fields_is_no_event_block() {
         assert!(parse_form_event_block("{18446744073709551615,e,\"h\",1,0,e,0,1}").is_none());
     }
