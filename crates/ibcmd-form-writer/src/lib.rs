@@ -853,6 +853,12 @@ fn root_folder_usage_is_nil(
     previous: Option<RootFolderUsage>,
 ) -> Result<bool> {
     anyhow::ensure!(previous.is_none(), "duplicate Form UseForFoldersAndItems");
+    anyhow::ensure!(
+        matches!(reader.resolve_element(event.name()).0,
+            quick_xml::name::ResolveResult::Bound(ns)
+            if ns.as_ref() == ibcmd_format_schema::form::FORM_LOGFORM_NS.as_bytes()),
+        "unsupported namespace on Form UseForFoldersAndItems"
+    );
     let mut nil = false;
     for attribute in event.attributes() {
         let attribute = attribute?;
@@ -26512,6 +26518,9 @@ mod tests {
             nil.replace("true", "false"),
             nil.replace("xsi:nil", "nil"),
             nil.replace("xsi:nil", r#"xmlns:xsi="urn:other" xsi:nil"#),
+            nil.replace("xsi:nil", r#"xmlns="urn:other" xsi:nil"#),
+            nil.replace("xsi:nil", r#"xmlns="" xsi:nil"#),
+            r#"<UseForFoldersAndItems xmlns="urn:other">Items</UseForFoldersAndItems>"#.to_string(),
             nil.replace("/>", ">Items</UseForFoldersAndItems>"),
         ] {
             assert!(form(&invalid).is_err(), "{invalid}");

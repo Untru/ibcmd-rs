@@ -365,7 +365,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "ShowAsCard",
         replaces: &[],
         values: &form_schema::BOOL_TRUE_ONLY_VALUES,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["CheckBoxField"],
@@ -373,7 +373,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "HorizontalStretch",
         replaces: &[],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["CheckBoxField"],
@@ -381,7 +381,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "TumblerRepresentation",
         replaces: &[],
         values: &TUMBLER,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["InputField", "LabelField"],
@@ -389,7 +389,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "CellMark",
         replaces: &[],
         values: &CELL_MARK,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["InputField"],
@@ -397,7 +397,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "TimeChoiceMode",
         replaces: &[],
         values: &TIME_CHOICE,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["LabelField"],
@@ -405,7 +405,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "PasswordMode",
         replaces: &[],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["PictureDecoration"],
@@ -413,7 +413,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "BackgroundShowMode",
         replaces: &[],
         values: &BACKGROUND_SHOW,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["PictureField"],
@@ -421,7 +421,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "BackgroundShowMode",
         replaces: &[],
         values: &BACKGROUND_SHOW,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["RadioButtonField"],
@@ -429,7 +429,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "HorizontalAlign",
         replaces: &[],
         values: &RADIO_ALIGN,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["SpreadSheetDocumentField"],
@@ -437,7 +437,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "CellActionsButtonViewMode",
         replaces: &[],
         values: &CELL_ACTIONS_BUTTON,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
         tags: &["Table"],
@@ -445,7 +445,7 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "MobileDeviceTableType",
         replaces: &[],
         values: &MOBILE_TABLE,
-        load: FactLoadBehavior::Take,
+        load: FactLoadBehavior::TakeDisallowV83,
     },
     // Fields: members the `48` record appends.
     FactRule {

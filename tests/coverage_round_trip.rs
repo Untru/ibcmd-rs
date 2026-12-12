@@ -434,6 +434,47 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+// Whole-tree check. Variant paths do not cover shared files or new siblings.
+// The input maps already omit ConfigDumpInfo.xml, like the per-variant check.
+fn compare_complete_tree(
+    native: &BTreeMap<String, Vec<u8>>,
+    ours: &BTreeMap<String, Vec<u8>>,
+) -> Verdict {
+    for (path, expected) in native {
+        match ours.get(path) {
+            Some(actual) if actual == expected => {}
+            Some(_) => return Verdict::Different(format!("{path} (content differs)")),
+            None => return Verdict::Different(format!("{path} (not written)")),
+        }
+    }
+    if let Some(extra) = ours.keys().find(|path| !native.contains_key(*path)) {
+        return Verdict::Different(format!("{extra} (not written by the platform)"));
+    }
+    Verdict::Equal
+}
+#[test]
+fn complete_tree_checks_paths_outside_the_variant() {
+    let native = BTreeMap::from([
+        ("Catalogs/Entry.xml".to_owned(), vec![1u8]),
+        ("Configuration.xml".to_owned(), vec![2u8]),
+    ]);
+    let compare_set = |actual: &BTreeMap<String, Vec<u8>>| compare_complete_tree(&native, actual);
+    assert_eq!(compare_set(&native), Verdict::Equal);
+    for path in ["Ext/Unknown.xml", "Catalogs/Other.xml", "OtherModule.bsl"] {
+        let mut more = native.clone();
+        more.insert(path.to_owned(), Vec::new());
+        assert!(
+            matches!(compare_set(&more), Verdict::Different(message) if message.contains(path)),
+            "lost {path}"
+        );
+    }
+    let mut changed = native.clone();
+    changed.insert("Configuration.xml".to_owned(), vec![9]);
+    assert!(matches!(compare_set(&changed), Verdict::Different(_)));
+    changed.remove("Configuration.xml");
+    assert!(matches!(compare_set(&changed), Verdict::Different(_)));
+}
+
 /// One route over one set; `None` when the route does not apply to it.
 fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Outcome> {
     let key = set_key(set);
@@ -478,9 +519,11 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             };
             let output = variant_work.join(&name).with_extension(extension);
             let base = extension_base_source(set);
+            let expected_tree = read_tree(&source);
             let verdict = match through_cf(&source, &output, base_free, &platform, base.as_deref())
             {
                 Ok(files) => {
+                    let whole = compare_complete_tree(&expected_tree, &files);
                     let files = if kind == "extension" {
                         files
                             .into_iter()
@@ -489,15 +532,20 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
                     } else {
                         files
                     };
+                    let listed = compare(
+                        variant,
+                        &native,
+                        &files,
+                        std::slice::from_ref(&name),
+                        &mut claimed,
+                        &key,
+                    );
                     (
-                        compare(
-                            variant,
-                            &native,
-                            &files,
-                            &[name.clone()],
-                            &mut claimed,
-                            &key,
-                        ),
+                        if listed == Verdict::Equal {
+                            whole
+                        } else {
+                            listed
+                        },
                         None,
                     )
                 }
@@ -532,6 +580,9 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
         };
         let verdict = compare(variant, &native, &ours, &[own], &mut claimed, &key);
         verdicts.insert(name, (verdict, None));
+    }
+    if let difference @ Verdict::Different(_) = compare_complete_tree(&native, &ours) {
+        verdicts.insert("<complete tree>".to_owned(), (difference, None));
     }
     Some(Outcome::Compared(verdicts))
 }
