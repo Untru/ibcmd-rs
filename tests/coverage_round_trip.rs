@@ -1547,6 +1547,21 @@ fn template_profile_model_trials() {
 }
 
 #[test]
+fn form_profile_model_trials() {
+    strict_model_trials(&[
+        "--group",
+        "probes",
+        "--controls-only",
+        "--only",
+        "Form.Button.commandUniqueness=false",
+        "Form.Button.pictureLocation=Right",
+        "Form.Button.representationInContextMenu=OnlyInContextMenu",
+        "Form.Button.shape=Oval",
+        "Form.CheckBoxField.threeState=true",
+    ]);
+}
+
+#[test]
 fn dimension_pairwise_model_trials() {
     strict_model_trials(&[
         "--only",
