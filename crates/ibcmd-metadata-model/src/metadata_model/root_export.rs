@@ -907,7 +907,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
     // writer's extension mode. The complete native 2.20 root projects
     // that mode to the reader's edition (corpus-group-behavior-combinations).
-    let retained_extension = shape == ConfigurationShape::V68
+    let retained_extension = promoted.is_none()
+        && shape == ConfigurationShape::V68
         && (compat_26, compat_43) == (80327, 80501)
         && compat_26 == platform.compatibility_packed();
     if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
@@ -1622,6 +1623,40 @@ mod tests {
         ] {
             assert!(export_descriptor("Configuration", invalid.as_bytes(), &context).is_err());
         }
+        // A shortened V66 tuple is promoted only for reading its defaults.
+        // It cannot use the physical V68 exception for a newer writer.
+        let mut old = parse_row(&row).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        let tuple = old.as_list_mut().unwrap()[3 + index].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        tuple.truncate(59);
+        tuple[0] = Brace::num(66);
+        let index = ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::FUNCTIONALITY_TABLE_SLOT;
+        let used = std::collections::BTreeSet::from([0, 25]);
+        let permissions = super::super::permissions_of(&used);
+        tuple[40] = super::super::permission_table(&permissions);
+        tuple[51] =
+            super::super::permission_flags(&permissions, &std::collections::BTreeMap::new());
+        tuple[index] = super::super::functionality_table(&used, ConfigurationShape::V68, &[]);
+        let functions = tuple[index].as_list_mut().unwrap();
+        functions.truncate(35);
+        functions[0] = Brace::num(1);
+        functions[1] = Brace::num(33);
+        functions.push(Brace::num(0));
+        let old_bytes = crate::metadata_model::brace::serialize_row(&old);
+        let older_xml = export_descriptor("Configuration", &old_bytes, &context).unwrap();
+        assert!(older_xml.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+        let old_text = String::from_utf8(old_bytes).unwrap();
+        let (before, after) = old_text.rsplit_once("80327").unwrap();
+        let bad = format!("{before}80501{after}");
+        let error = export_descriptor("Configuration", bad.as_bytes(), &context).unwrap_err();
+        assert!(format!("{error:#}").contains("newer than"), "{error:#}");
         // A non-staged V68 row storing an older compatibility in both fields 26
         // and 43 still prints the reading platform's edition for
         // ConfigurationExtensionCompatibilityMode (matching native 8.3.27.2214).

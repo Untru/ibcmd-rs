@@ -144,6 +144,36 @@ fn cf_export_preserves_absent_task_and_accounting_standard_attributes_both_profi
 }
 
 #[test]
+fn empty_accounting_defaults_require_the_measured_record_shape() {
+    use ibcmd_metadata_model::metadata_model::{
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::Compat,
+    };
+    let context = ExportContext {
+        names: NameIndex::default(),
+        version: "2.20".to_owned(),
+        compat: Compat(8, 3, 27),
+    };
+    let export = |row: &str| export_descriptor("AccountingRegister", row.as_bytes(), &context);
+    let empty = accounting("{1,{1,0}}");
+    assert!(export(&empty).unwrap().contains("<StandardAttributes>"));
+    let adjustment = empty
+        .replacen("{21,", "{22,22,", 1)
+        .replacen(",0},6,", ",1},6,", 1);
+    let absent = adjustment.replacen(",{1,{1,0}},", ",{0},", 1);
+    assert!(
+        export(&absent)
+            .unwrap()
+            .contains("<PeriodAdjustmentLength>1</PeriodAdjustmentLength>")
+    );
+    assert!(export(&adjustment).is_err());
+    assert!(export(&accounting("{1,{1,0,{99}}}")).is_err());
+    let correspondence = empty.replacen(",0,0,0,1,{1,{1,0}}", ",1,0,0,1,{1,{1,0}}", 1);
+    assert_ne!(empty, correspondence);
+    assert!(export(&correspondence).is_err());
+}
+
+#[test]
 fn cf_export_does_not_conflate_present_empty_accounting_collection_with_absence() {
     for profile in [
         InfobaseConfigSourceVersion::V2_20,

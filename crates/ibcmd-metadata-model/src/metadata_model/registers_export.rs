@@ -198,17 +198,11 @@ fn standard_attributes(
     let codes = standard_attribute_codes(owner.kind)
         .ok_or_else(|| anyhow!("no standard attributes for {}", owner.kind))?;
     let items = list(body)?;
-    // A present, empty accounting set selects the platform defaults.
-    // The absent envelope above suppresses the entire block instead.
-    if owner.kind == ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND
-        && let [tag, count] = items
-        && ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::empty_standard_attribute_set(
-            tag.as_atom(), count.as_atom()
-        )
-    {
-        return Ok(Some(default_accounting_attributes(owner.full_name)));
+    let count = usize::try_from(number(item(items, 1)?)?)
+        .map_err(|_| anyhow!("negative register standard attribute count"))?;
+    if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(items.len()) {
+        bail!("register standard attribute count does not match its payload");
     }
-    let count = number(item(items, 1)?)? as usize;
     let mut remapped = items.to_vec();
     let mut table: Vec<(&'static str, i64)> = codes.to_vec();
     for index in 0..count {
@@ -906,18 +900,38 @@ fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> 
         ],
     )?;
     let [name, synonym, comment] = header_elements(&head)?;
+    let chart = at(18)?;
+    let correspondence = at(20)?;
+    let adjustment = at(29)?;
     let mut properties = el("Properties")
         .child(name)
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", at(16)?)?)
         .child(flag("IncludeHelpInContents", at(17)?)?)
-        .child(reference("ChartOfAccounts", at(18)?, context)?)
-        .child(flag("Correspondence", at(20)?)?)
-        .child(leaf("PeriodAdjustmentLength", atom(at(29)?)?))
+        .child(reference("ChartOfAccounts", chart, context)?)
+        .child(flag("Correspondence", correspondence)?)
+        .child(leaf("PeriodAdjustmentLength", atom(adjustment)?))
         .child(reference("DefaultListForm", at(19)?, context)?)
         .child(reference("AuxiliaryListForm", at(25)?, context)?);
-    if let Some(block) = standard_attributes(at(24)?, owner, context)? {
+    // A present, empty set supplies the eleven measured defaults only
+    // on a plain v21 register. A linked chart, correspondence and period
+    // adjustment can each change the set. An absent envelope stays absent.
+    let attributes = at(24)?;
+    if let [present, body] = list(attributes)?
+        && present == &Brace::num(1)
+        && let [tag, count] = list(body)?
+        && ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::empty_standard_attribute_set(
+            tag.as_atom(), count.as_atom()
+        )
+    {
+        if shift != 0 || chart != &Brace::nil_uuid() || correspondence != &Brace::num(0)
+            || adjustment != &Brace::num(0)
+        {
+            bail!("unknown empty standard attribute set for this accounting register");
+        }
+        properties.children.push(default_accounting_attributes(owner.full_name));
+    } else if let Some(block) = standard_attributes(attributes, owner, context)? {
         properties.children.push(block);
     }
     let properties = properties
