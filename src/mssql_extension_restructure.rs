@@ -828,6 +828,36 @@ impl ChildlessAdoption {
     }
 }
 
+/// A numbered ByDims key belongs to the dimension, not to the register.
+/// Dimension order is independent of the order of XML member families.
+fn indexed_dimension(register: &Object) -> Result<Option<String>> {
+    let mut leading = true;
+    let mut indexed = None;
+    for field in register.fields() {
+        let properties = field
+            .child("Properties")
+            .context("register field has no properties")?;
+        let mut options = properties.children.iter().filter(|p| p.name == "Indexing");
+        let mode = options.next();
+        anyhow::ensure!(
+            options.next().is_none() && mode.is_none_or(|value| value.children.is_empty()),
+            "{} has ambiguous field indexing",
+            register.label()
+        );
+        match mode.map(|value| value.text.trim()) {
+            None | Some("DontIndex") => {}
+            Some("Index") if field.name == "Dimension" && !leading && indexed.is_none() => {
+                indexed = Some(id(field)?);
+            }
+            _ => bail!("{} has unmeasured field indexing", register.label()),
+        }
+        if field.name == "Dimension" {
+            leading = false;
+        }
+    }
+    Ok(indexed)
+}
+
 fn validate_new(n: &Object) -> Result<()> {
     let p = n.properties()?;
     let fields = n.field_ids()?;
@@ -864,14 +894,7 @@ fn validate_new(n: &Object) -> Result<()> {
         if !n.fields().iter().any(|c| c.name == "Dimension") {
             bail!("{} has no dimension key", n.label());
         }
-        for f in n.fields() {
-            let p = f
-                .child("Properties")
-                .context("register field has no properties")?;
-            if p.child_text("Indexing").is_some_and(|s| s != "DontIndex") {
-                bail!("{} has unmeasured field indexing", n.label());
-            }
-        }
+        indexed_dimension(n)?;
     }
     for c in n.children() {
         if !matches!(
@@ -2070,12 +2093,38 @@ fn information_register_entry(
             dims.push(field);
         }
     }
-    let index = IndexEntry {
-        name: "ByDims".into(),
-        unique: true,
-        fields: dims,
-        clustered: true,
-    };
+    let mut indexes = vec![
+        IndexEntry {
+            name: "ByDims".into(),
+            unique: true,
+            fields: dims.clone(),
+            clustered: true,
+        }
+        .to_brace(),
+    ];
+    if let Some(dimension) = indexed_dimension(o)? {
+        let field = names
+            .number_of(&dimension, "Fld")
+            .context("indexed dimension lacks its field number")?;
+        let index = names
+            .number_of(&dimension, "ByDims")
+            .context("indexed dimension lacks its ByDims number")?;
+        let leading = format!("Fld{field}");
+        let position = dims
+            .iter()
+            .position(|f| f == &leading)
+            .context("indexed field is outside the dimension key")?;
+        dims[..=position].rotate_right(1);
+        indexes.push(
+            IndexEntry {
+                name: format!("ByDims{index}"),
+                unique: true,
+                fields: dims,
+                clustered: false,
+            }
+            .to_brace(),
+        );
+    }
     Ok(Brace::List(vec![
         Brace::str(table),
         Brace::str("N"),
@@ -2083,7 +2132,7 @@ fn information_register_entry(
         Brace::str(""),
         list(fields),
         list(vec![]),
-        list(vec![index.to_brace()]),
+        list(indexes),
         Brace::num(1),
         Brace::str("S"),
         list(vec![]),
@@ -2131,6 +2180,12 @@ fn allocation_steps(
             steps.push(NameStep::Allocate(NameRequest {
                 uuid,
                 kind: "Fld".into(),
+            }));
+        }
+        if let Some(uuid) = indexed_dimension(o)? {
+            steps.push(NameStep::Allocate(NameRequest {
+                uuid,
+                kind: "ByDims".into(),
             }));
         }
     }
@@ -2439,6 +2494,32 @@ pub fn plan_from_source_trees(
     )
 }
 
+/// Offline counterpart of the exact-build MSSQL planner for paired fixtures.
+/// This computes a plan only. Live callers must still validate the registered
+/// platform, storage and extension state before staging anything.
+pub fn plan_from_source_trees_for_profile(
+    base: &Path,
+    next: &Path,
+    active: &StorageImage,
+    proposed: &StorageImage,
+    extension_id: [u8; 16],
+    s: &ExtensionRestructureState,
+    profile: MssqlNativePlatformProfile,
+) -> Result<Option<ExtensionRestructurePlan>> {
+    plan_with_main_context(
+        base,
+        next,
+        active,
+        proposed,
+        extension_id,
+        s,
+        PlanningContext {
+            measured_8_3_27_storage: profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+            ..PlanningContext::default()
+        },
+    )
+}
+
 #[derive(Default)]
 struct PlanningContext<'a> {
     adopted_type: Option<&'a MainTypeContext>,
@@ -2510,6 +2591,18 @@ fn plan_with_main_context(
         Some(publication)
     };
     let changed: BTreeSet<_> = transition.objects.into_iter().collect();
+    for register in new
+        .iter()
+        .filter(|n| n.kind == "InformationRegister" && changed.contains(&n.uuid))
+    {
+        if indexed_dimension(register)?.is_some() {
+            anyhow::ensure!(
+                context.measured_8_3_27_storage && !old.iter().any(|o| o.uuid == register.uuid),
+                "{} has unmeasured field indexing for this platform or update",
+                register.label()
+            );
+        }
+    }
     if s.schemas
         .iter()
         .any(|r| r.status != 100 || r.created != EMPTY_GENERATION || r.dropped != EMPTY_GENERATION)

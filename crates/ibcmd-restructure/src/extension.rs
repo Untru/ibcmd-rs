@@ -82,6 +82,7 @@ pub fn allocate_extension_names(
     headers: &[u64],
     steps: &[NameStep],
 ) -> Result<(DbNames, DbNames)> {
+    let previous = target;
     let mut target = target.clone();
     let mut system = system.clone();
     let mut counter = headers
@@ -104,11 +105,15 @@ pub fn allocate_extension_names(
                             | "Document"
                             | "Enum"
                             | "InfoRg"
+                            | "ByDims"
                             | "Fld"
                             | "VT"
                             | "LineNo"
                             | "ScheduledJobs"
                     )
+                    || (request.kind == "ByDims"
+                        && (previous.number_of(&request.uuid, "Fld").is_some()
+                            || target.number_of(&request.uuid, "Fld").is_none()))
                     || target.number_of(&request.uuid, &request.kind).is_some()
                 {
                     bail!(
@@ -974,6 +979,26 @@ mod tests {
             uuid: uuid.into(),
             kind: kind.into(),
         })
+    }
+
+    #[test]
+    fn dimension_key_requires_a_new_field_and_its_own_number() {
+        let field = fresh_namespace_request(UUID, "Fld");
+        let index = fresh_namespace_request(UUID, "ByDims");
+        let allocate =
+            |steps: &[NameStep]| allocate_extension_names(&names(9), &names(10), &[], steps);
+        assert!(allocate(std::slice::from_ref(&index)).is_err());
+        assert!(allocate(&[index.clone(), field.clone()]).is_err());
+        assert!(allocate(&[field.clone(), index.clone(), index.clone()]).is_err());
+        let (retained, _) = allocate(std::slice::from_ref(&field)).unwrap();
+        assert!(
+            allocate_extension_names(&retained, &names(10), &[], std::slice::from_ref(&index))
+                .is_err()
+        );
+        let (next, system) = allocate(&[field, index]).unwrap();
+        assert_eq!(next.number_of(UUID, "Fld"), Some(11));
+        assert_eq!(next.number_of(UUID, "ByDims"), Some(12));
+        assert_eq!(system, names(10));
     }
 
     #[test]
