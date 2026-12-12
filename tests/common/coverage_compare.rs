@@ -158,12 +158,21 @@ pub(crate) fn cf_export_with_base(
     source_version: &str,
     base_source: Option<&Path>,
 ) -> Result<Exported, String> {
+    cf_export_with_selector(file, out, ["--source-version", source_version], base_source)
+}
+
+pub(crate) fn cf_export_with_selector(
+    file: &Path,
+    out: &Path,
+    selector: [&str; 2],
+    base_source: Option<&Path>,
+) -> Result<Exported, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command
         .args(["cf", "export"])
         .arg(file)
         .arg(out)
-        .args(["--source-version", source_version])
+        .args(selector)
         .env("PATH", "");
     if let Some(base) = base_source {
         command.arg("--base-source").arg(base);
