@@ -1123,6 +1123,106 @@ fn permission_flags(permissions: &BTreeSet<u32>, descriptions: &BTreeMap<u32, &B
     Brace::List(items)
 }
 
+// Only the three complete legacy prefixes proven by external/old_roots
+// can be viewed as V68. Never promote a row during a write or a shape query.
+fn complete_export_prefix(tuple: &[Brace]) -> Result<Option<Vec<Brace>>> {
+    use ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD;
+    use ibcmd_schema::metadata_record_upgrades::{
+        ConfigurationPrefix, ConfigurationRecordLayout as Layout,
+    };
+    let tag = tuple.first().and_then(Brace::as_atom).unwrap_or_default();
+    let Some(prefix) = Layout::export_prefix(tag, tuple.len()) else {
+        return Ok(None);
+    };
+    let nil = Brace::nil_uuid;
+    let pair = || brace_list![Brace::num(0), Brace::num(0)];
+    let used = BTreeSet::from([0, 25]);
+    let permissions = permissions_of(&used);
+    let flags = permission_flags(&permissions, &BTreeMap::new());
+    let table = permission_table(&permissions);
+    let functions = functionality_table(&used, ConfigurationShape::V68, &[]);
+    let tail = [
+        // 46, 47, 48
+        nil(),
+        nil(),
+        nil(),
+        // 49, 50
+        Brace::num(1),
+        nil(),
+        // 51
+        flags.clone(),
+        // 52
+        pair(),
+        // 53
+        functions.clone(),
+        // 54 .. 58
+        brace_list![Brace::num(0)],
+        nil(),
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(1),
+        // Empty share request types, then the V68 terminal flag.
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+    ];
+    // Historical writers had shorter capability tables. Accept only
+    // their measured defaults, using the same IDs as the V68 writer.
+    let mut fields = tuple.to_vec();
+    if prefix == ConfigurationPrefix::V52 {
+        let mut entries = vec![Brace::num(13)];
+        for id in [0, 3, 11, 1, 2, 10, 4, 5, 6, 7, 8, 9, 12] {
+            entries.push(brace_list![
+                brace_list![
+                    Brace::str("#"),
+                    Brace::atom(PERMISSION_CLASS_ID),
+                    Brace::num(id)
+                ],
+                brace_list![Brace::str("B"), Brace::num(0)],
+            ]);
+        }
+        if fields[Layout::PERMISSION_TABLE_SLOT] != Brace::List(entries) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[Layout::PERMISSION_TABLE_SLOT] = table;
+    } else if prefix == ConfigurationPrefix::V59 {
+        let mut legacy = vec![Brace::num(1), Brace::num(24)];
+        legacy.extend(
+            flags
+                .as_list()
+                .context("missing permission flags")?
+                .iter()
+                .skip(2)
+                .take(24)
+                .cloned(),
+        );
+        if fields[LEGACY_PERMISSION_TABLE_FIELD] != Brace::List(legacy) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[LEGACY_PERMISSION_TABLE_FIELD] = flags;
+    } else {
+        let mut legacy = vec![Brace::num(1), Brace::num(33)];
+        legacy.extend(
+            functions
+                .as_list()
+                .context("missing functionality flags")?
+                .iter()
+                .skip(2)
+                .take(33)
+                .cloned(),
+        );
+        legacy.push(Brace::num(0));
+        if fields[Layout::FUNCTIONALITY_TABLE_SLOT] != Brace::List(legacy) {
+            bail!("unknown {prefix:?} permission or functionality table");
+        }
+        fields[Layout::FUNCTIONALITY_TABLE_SLOT] = functions;
+    }
+    *fields.first_mut().context("missing Configuration tag")? =
+        Brace::num(ConfigurationShape::V68.tag());
+    let skip = tuple.len() - (61 - tail.len());
+    fields.extend(tail.into_iter().skip(skip));
+    Ok(Some(fields))
+}
+
 /// Field 40: the same flags for ids up to 31 as a typed-value map, in the
 /// map's own bucket order; `None` is the map's `Undefined` key. 13 (after
 /// 17) and 14 (after 9) join it only when set, and either one moves 20

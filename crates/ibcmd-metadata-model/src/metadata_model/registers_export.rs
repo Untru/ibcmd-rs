@@ -198,6 +198,16 @@ fn standard_attributes(
     let codes = standard_attribute_codes(owner.kind)
         .ok_or_else(|| anyhow!("no standard attributes for {}", owner.kind))?;
     let items = list(body)?;
+    // A present, empty accounting set selects the platform defaults.
+    // The absent envelope above suppresses the entire block instead.
+    if owner.kind == ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND
+        && let [tag, count] = items
+        && ibcmd_schema::metadata_record_upgrades::LegacyMetadataRecordLayout::empty_standard_attribute_set(
+            tag.as_atom(), count.as_atom()
+        )
+    {
+        return Ok(Some(default_accounting_attributes(owner.full_name)));
+    }
     let count = number(item(items, 1)?)? as usize;
     let mut remapped = items.to_vec();
     let mut table: Vec<(&'static str, i64)> = codes.to_vec();
@@ -804,6 +814,65 @@ fn accumulation_register(row: &Brace, context: &ExportContext) -> Result<Element
     children.extend(owned(&row, TEMPLATES, "Template", owner, context)?);
     children.extend(commands(&row, ACCUM_COMMANDS, context)?);
     Ok(object(kind, &head.uuid, internal, properties, children))
+}
+
+fn default_accounting_attributes(owner: &str) -> Element {
+    let attribute = |name: &str, checking: &str, dimension: Option<usize>| {
+        let mut link = el("xr:LinkByType");
+        if let Some(index) = dimension {
+            link = link
+                .child(leaf(
+                    "xr:DataPath",
+                    format!("{owner}.StandardAttribute.Account"),
+                ))
+                .child(leaf("xr:LinkItem", index.to_string()));
+        }
+        el("xr:StandardAttribute")
+            .attr("name", name.to_owned())
+            .child(link)
+            .child(leaf("xr:FillChecking", checking))
+            .child(leaf("xr:MultiLine", "false"))
+            .child(leaf("xr:FillFromFillingValue", "false"))
+            .child(leaf("xr:CreateOnInput", "Auto"))
+            .child(leaf("xr:TypeReductionMode", "TransformValues"))
+            .child(el("xr:MaxValue").attr("xsi:nil", "true"))
+            .child(el("xr:ToolTip"))
+            .child(leaf("xr:ExtendedEdit", "false"))
+            .child(el("xr:Format"))
+            .child(el("xr:ChoiceForm"))
+            .child(leaf("xr:QuickChoice", "Auto"))
+            .child(leaf("xr:ChoiceHistoryOnInput", "Auto"))
+            .child(el("xr:EditFormat"))
+            .child(leaf("xr:PasswordMode", "false"))
+            .child(leaf("xr:DataHistory", "Use"))
+            .child(leaf("xr:MarkNegatives", "false"))
+            .child(el("xr:MinValue").attr("xsi:nil", "true"))
+            .child(el("xr:Synonym"))
+            .child(el("xr:Comment"))
+            .child(leaf("xr:FullTextSearch", "Use"))
+            .child(el("xr:ChoiceParameterLinks"))
+            .child(el("xr:FillValue").attr("xsi:nil", "true"))
+            .child(el("xr:Mask"))
+            .child(el("xr:ChoiceParameters"))
+    };
+    let mut result = el("StandardAttributes");
+    for name in ["Account", "Active", "LineNumber", "Recorder"] {
+        result.children.push(attribute(name, "DontCheck", None));
+    }
+    result.children.push(attribute("Period", "ShowError", None));
+    for index in 1..=3 {
+        result.children.push(attribute(
+            &format!("ExtDimension{index}"),
+            "DontCheck",
+            Some(index),
+        ));
+        result.children.push(attribute(
+            &format!("ExtDimensionType{index}"),
+            "DontCheck",
+            None,
+        ));
+    }
+    result
 }
 
 fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> {

@@ -178,6 +178,16 @@ impl AttributeWrapperUpgrade {
 /// Structural revisions are tested separately from adapter-owned list traversal.
 pub struct LegacyMetadataRecordLayout;
 impl LegacyMetadataRecordLayout {
+    /// The v14 owner has a usable header but lacks the ValueKey type pair.
+    pub fn constant_without_value_key(tag: &str, members: usize) -> bool {
+        tag == "14" && members == 12
+    }
+
+    /// The present, zero-count payload is distinct from an absent collection.
+    pub fn empty_standard_attribute_set(tag: Option<&str>, count: Option<&str>) -> bool {
+        tag == Some("1") && count == Some("0")
+    }
+
     pub const ENUM_KIND: &'static str = "Enum";
     /// The resource collection class every information register root holds.
     pub const INFORMATION_REGISTER_RESOURCES: &'static str = "13134202-f60b-11d5-a3c7-0050bae0a776";
@@ -235,8 +245,29 @@ impl FormDescriptorRecordLayout {
     pub const MANAGED_TYPE: &str = "1";
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigurationPrefix {
+    V52,
+    V59,
+    V66,
+}
+
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
+    pub const PERMISSION_TABLE_SLOT: usize = 40;
+    pub const FUNCTIONALITY_TABLE_SLOT: usize = 53;
+
+    /// Complete prefixes measured by tests/fixtures/external/old_roots.
+    /// A tag alone cannot distinguish these from truncated native rows.
+    pub fn export_prefix(tag: &str, fields: usize) -> Option<ConfigurationPrefix> {
+        match (tag, fields) {
+            ("52", 46) => Some(ConfigurationPrefix::V52),
+            ("59", 53) => Some(ConfigurationPrefix::V59),
+            ("66", 59) => Some(ConfigurationPrefix::V66),
+            _ => None,
+        }
+    }
+
     pub const PROPERTIES_CLASS_ID: &'static str = "9cd510cd-abfc-11d4-9434-004095e12fc7";
     pub const SCRIPT_VARIANT_SLOT: usize = 3;
     pub const DEFAULT_RUN_MODE_SLOT: usize = 21;

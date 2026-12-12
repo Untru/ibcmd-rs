@@ -283,8 +283,8 @@ fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
         "unexpected XML->CF stderr: {err1}"
     );
 
-    // 2. With CompatibilityMode bumped to Version8_3_27, remaining gaps surface:
-    //    MXL `<font kind="Absolute"/>` without `scale` AND `<Content>` (3 children).
+    // 2. The same tree at 8.3.27 includes a scale-less MXL font and
+    // Configuration Content. Both now compile and must survive readback.
     let patched_xml = scratch.join("xml-compat8327");
     copy_dir_all(&native_xml, &patched_xml);
     let cfg_path = patched_xml.join("Configuration.xml");
@@ -306,17 +306,24 @@ fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
         .arg(&patched_xml)
         .output()
         .unwrap();
-    assert!(!imp2.status.success());
-    let err2 = String::from_utf8_lossy(&imp2.stderr);
-    // #931 + #932 (8.3.27/8.5.1): Absolute <font> without `scale`, Configuration <Content>,
-    // DataLockControlMode=Automatic, and ObjectAutonumerationMode=AutoFree now compile cleanly.
     assert!(
-        !err2.contains("an Absolute <font> leaves a member unspelled")
-            && !err2.contains("Configuration <Content>")
-            && !err2.contains("Configuration <DataLockControlMode>")
-            && !err2.contains("Configuration <ObjectAutonumerationMode>"),
-        "8.3.27 Configuration/MXL regression: {err2}"
+        imp2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp2.stderr)
     );
+    let restored = scratch.join("restored8327");
+    let export = crate::common::export(&cf_out2, &restored);
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let restored_files = crate::common::files(&restored);
+    for (name, bytes) in crate::common::files(&patched_xml) {
+        if name != "ConfigDumpInfo.xml" {
+            assert!(restored_files.get(&name) == Some(&bytes), "{name} differs");
+        }
+    }
 
     // 3. XML -> EDT convert no longer blocks on `Configuration/Properties/Content/Item`.
     let edt_out = scratch.join("edt-out");

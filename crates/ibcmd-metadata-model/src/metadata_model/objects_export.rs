@@ -47,6 +47,7 @@ struct Spec {
 const REFERENCE_TAIL: &[&str] = &["Indexing", "FullTextSearch", "DataHistory"];
 
 fn spec(kind: &str) -> Result<Spec> {
+    use ibcmd_schema::metadata_kind as family;
     let reference = |properties, children| Spec {
         properties,
         children,
@@ -74,20 +75,14 @@ fn spec(kind: &str) -> Result<Spec> {
             section_tail: &["Use", "LineNumberLength"],
             ..reference(CHART_OF_CHARACTERISTIC_TYPES, STANDARD_CHILDREN)
         },
-        "ChartOfAccounts" => reference(
-            CHART_OF_ACCOUNTS,
-            &[
-                "Attribute",
-                "AccountingFlag",
-                "ExtDimensionAccountingFlag",
-                "Form",
-                "Template",
-                "Command",
-            ],
-        ),
-        "ChartOfCalculationTypes" => reference(CHART_OF_CALCULATION_TYPES, STANDARD_CHILDREN),
-        "BusinessProcess" => reference(BUSINESS_PROCESS, STANDARD_CHILDREN),
-        "Task" => reference(
+        family::CHART_OF_ACCOUNTS_KIND => {
+            reference(CHART_OF_ACCOUNTS, family::CHART_OF_ACCOUNTS_CHILDREN)
+        }
+        family::CHART_OF_CALCULATION_TYPES_KIND => {
+            reference(CHART_OF_CALCULATION_TYPES, STANDARD_CHILDREN)
+        }
+        family::BUSINESS_PROCESS_KIND => reference(BUSINESS_PROCESS, STANDARD_CHILDREN),
+        family::TASK_KIND => reference(
             TASK,
             &[
                 "Attribute",
@@ -98,8 +93,8 @@ fn spec(kind: &str) -> Result<Spec> {
                 "Command",
             ],
         ),
-        "Report" | "DataProcessor" => Spec {
-            properties: if kind == "Report" {
+        family::REPORT_KIND | family::DATA_PROCESSOR_KIND => Spec {
+            properties: if kind == family::REPORT_KIND {
                 REPORT
             } else {
                 DATA_PROCESSOR
@@ -645,6 +640,8 @@ fn owner_header(layout: &Layout, owner: &[Brace], compat: Compat) -> Result<Head
 
 /// What the owner-record walk collects.
 struct Walk {
+    // Physical owner version can differ from the target XML edition.
+    storage: Compat,
     properties: HashMap<&'static str, Element>,
     generated: Vec<(&'static str, String, String)>,
     this_node: Option<String>,
@@ -666,7 +663,20 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         full_name: &full_name,
     };
 
+    // 8.3.27 can read a report saved by 8.5. Only the latest declared
+    // report tag adds a trailing AuxiliaryVariantForm. Keep other tags
+    // subject to normal compatibility checks, including all child records.
+    let storage = match layout.slots.first() {
+        Some(Slot::Tag(_, _, latest))
+            if kind == ibcmd_schema::metadata_kind::REPORT_KIND
+                && number(item(owner_record, 0)?)? == *latest =>
+        {
+            Compat(8, 5, 1)
+        }
+        _ => compat,
+    };
     let mut walk = Walk {
+        storage,
         properties: HashMap::new(),
         generated: Vec::new(),
         this_node: None,
@@ -809,7 +819,7 @@ fn decode_slot(
     context: &ExportContext,
 ) -> Result<()> {
     let names = &context.names;
-    let compat = context.compat;
+    let compat = walk.storage;
     match *slot {
         Slot::Modern(inner) => {
             if modern(compat) {
@@ -874,6 +884,12 @@ fn decode_slot(
         Slot::Localized(name) => put(name, localized_element(name, value)?),
         Slot::Reference(name) => {
             let resolved = reference_name(atom(value)?, names)?;
+            if !context.is_xml_2_21() && XML_2_21_ONLY.contains(&name) {
+                if !resolved.is_empty() {
+                    bail!("cannot represent a populated {name} in XML 2.20");
+                }
+                return Ok(());
+            }
             if let Some(prefix) =
                 ibcmd_schema::descriptor_values::expected_reference_family_prefix(name)
                 && !resolved.is_empty()
