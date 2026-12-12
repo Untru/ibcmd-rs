@@ -1,5 +1,6 @@
 """Inventory of XML witnesses, independent of conversion and database results."""
 import argparse
+import sys
 import hashlib
 import json
 from pathlib import Path
@@ -9,10 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "crates/ibcmd-edt/vendor/morph1c/models/version_registry.jsonl"
 CORPUS = ROOT / "tests/fixtures/1c-fixtures/coverage"
 SNAPSHOT = Path(__file__).with_name("edt-observations.json")
-BUILDS = {"8.3.27.2214": "2.20", "8.5.1.1150": "2.21"}
-MD = "http://v8.1c.ru/8.3/MDClasses"
-FORM = "http://v8.1c.ru/8.3/xcf/logform"
-CORE = "{http://v8.1c.ru/8.1/data/core}"
+sys.path.insert(0, str(CORPUS.parent / "tools/coverage"))
+from trial_model import BUILDS, FORM, MD, observe, projection
 
 
 def version(value):
@@ -43,73 +42,37 @@ def model(rows, platform, edition):
     return index, inventory
 
 
-READABLE = "{http://v8.1c.ru/8.3/xcf/readable}"
-APP = "{http://v8.1c.ru/8.2/managed-application/core}"
-EMBEDDED = {
-    "{http://v8.1c.ru/8.2/roles}Rights",
-    "{http://v8.1c.ru/8.3/xcf/extrnprops}CommandInterface",
-    "{http://v8.1c.ru/8.3/xcf/extrnprops}ExtPicture",
-    "{http://v8.1c.ru/8.2/data/spreadsheet}document",
-    "{http://v8.1c.ru/8.1/data-composition-system/schema}DataCompositionSchema",
-}
-DCS = {f"{{http://v8.1c.ru/8.1/data-composition-system/{part}}}"
-       for part in ("settings", "core", "schema", "area-template")}
+PROBE_VALUES = {"Left", "Right", "Center", "Top", "Bottom", "Auto", "OnActivate",
+                                "Enable", "Disable", "Vertical", "Horizontal", "Compact", "Usual",
+                                "Interval", "Multiple", "Single", "None", "Picture", "PictureAndText",
+                                "Always", "Broken", "BrokenTilt", "Items", "Folders", "FoldersAndItems",
+                                "ShowInDropList", "ShowInDropListAndInInputField", "ShowInInputField"}
 
 
-def properties_in(root, index, edition):
-    """Yield only direct model edges, retaining the node for controlled mutations."""
-    embedded = root.tag in EMBEDDED
-    if root.get("version", edition if embedded else None) != edition:
-        return
-    if root.tag == f"{{{MD}}}MetaDataObject" and len(root) == 1 and root[0].tag.startswith(f"{{{MD}}}"):
-        prefix = f"{{{MD}}}"
-        owner = root[0].tag[len(prefix):]
-    elif embedded or root.tag == f"{{{FORM}}}Form":
-        uri, owner = root.tag.split("}")
-        prefix = uri + "}"
-    else:
-        return
-    direct = DCS if owner == "DataCompositionSchema" else {prefix}
-    for node in root.iter():
-        uri, _, element = node.tag.partition("}")
-        ns = uri + "}"
-        if ns == CORE or (ns == APP and owner == "Configuration" and element == "functionality"):
-            children, allowed = node, {ns}
-        elif ns in direct:
-            if (owner, element) in {("ExtPicture", "Picture"), ("CommandInterface", "Visibility")}:
-                children, allowed = node, {READABLE}
-            elif (owner, element) in {("document", "line"), ("StyleItem", "Value")}:
-                children, allowed = node, {"{http://v8.1c.ru/8.1/data/ui}"}
-            elif element == "valueType" and owner == "DataCompositionSchema":
-                children, allowed = node, {CORE}
-            elif element in ("Type", "UsePurposes", "Source"):
-                children, allowed = node, {CORE}
-            elif element in ("InputByString", "RegisterRecords", "Content", "RegisteredDocuments", "Use", "Documents"):
-                children, allowed = node, {READABLE}
-            elif embedded or owner == "Form":
-                children, allowed = node, direct
-            else:
-                children, allowed = node.find(prefix + "Properties"), {prefix}
-        else:
-            continue
-        if children is None:
-            continue
-        for child in children:
-            uri, _, field = child.tag.partition("}")
-            if uri + "}" not in allowed:
-                continue
-            match = index.get((owner, element, field))
-            if match:
-                yield match[0], match[1], child
+def project_domains(rows, build):
+    index, _ = model(rows, build, BUILDS[build])
+    by_key = {r["key"]: r for r in rows
+              if r["record"] == "property" and r["format"] == BUILDS[build]}
+    records = []
+    for route, (key, values) in sorted(index.items()):
+        extras = []
+        if not values and route[0] == "Form":
+            extras = sorted(PROBE_VALUES.intersection(by_key[key].get("values", {})))
+        records.append([*route, key, sorted(values), extras])
+    return records
 
 
-def observe(root, index, edition):
-    seen = set()
-    for key, literals, child in properties_in(root, index, edition):
-        seen.add(key)
-        if child.text in literals and len(child) == 0:
-            seen.add(f"{key}={child.text}")
-    return seen
+def check_domains(rows, build):
+    if projection(build) != project_domains(rows, build):
+        raise ValueError(f"trial inputs out of date for {build}, regenerate domains.json")
+
+
+def write_domains(rows, path):
+    groups = []
+    for build in BUILDS:
+        records = [json.dumps(record, ensure_ascii=False) for record in project_domains(rows, build)]
+        groups.append(f'  "{build}": [\n    ' + ",\n    ".join(records) + "\n  ]")
+    path.write_text("{\n" + ",\n".join(groups) + "\n}\n", encoding="utf-8", newline="\n")
 
 
 def regressions(expected, current):
@@ -128,6 +91,7 @@ def scan():
     digest = hashlib.sha256()
     cases, report = {}, {}
     for platform, edition in BUILDS.items():
+        check_domains(rows, platform)
         index, inventory = model(rows, platform, edition)
         properties = {r["key"]: r for r in rows if r.get("format") == edition and r["record"] == "property"}
         derived = {k for k, r in properties.items() if r.get("edt_source")}
@@ -164,7 +128,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-snapshot", action="store_true")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--export-domains", type=Path)
     args = parser.parse_args()
+    if args.export_domains:
+        write_domains([json.loads(line) for line in REGISTRY.read_text(encoding="utf-8").splitlines()],
+                      args.export_domains)
+        raise SystemExit(0)
     snapshot, details = scan()
     if args.report:
         args.report.parent.mkdir(exist_ok=True, parents=True)
