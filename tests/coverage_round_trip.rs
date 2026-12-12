@@ -1542,6 +1542,7 @@ fn template_profile_model_trials() {
         "--prefix",
         "dcs-profile-",
         "sheet-",
+        "report-schema",
     ]);
 }
 

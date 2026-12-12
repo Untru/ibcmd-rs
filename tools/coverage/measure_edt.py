@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from edt_matrix import ROOT, BUILDS, REGISTRY, model, observe, properties_in
 
 sys.path.insert(0, str(ROOT / "tests/fixtures/1c-fixtures/tools/coverage"))
-from model_trials import controls, extension_controls, form_controls, read_tree, splice, typed_controls
+from model_trials import controls, extension_controls, form_controls, read_tree, sheet_variants, splice, typed_controls
 
 
 def cases(tree, index, edition):
@@ -201,10 +201,27 @@ def asset_controls(build):
         ("autoSize", "false"), ("pictureSize", "Proportionally"), ("zOrder", 1), ("pictureIndex", 0),
     ]
     drawing = "\t<drawing>\r\n" + "".join(f"\t\t<{k}>{v}</{k}>\r\n" for k, v in picture) + "\t</drawing>\r\n"
-    yield "sheet-picture", {**base, mxl: base[mxl].replace(b"\t<templateMode>", drawing.encode() + b"\t<templateMode>")}
+    pictured = base[mxl].replace(b"\t<templateMode>", drawing.encode() + b"\t<templateMode>")
+    yield "sheet-picture", {**base, mxl: pictured}
+    for name, xml in sheet_variants(base[mxl], cells, pictured):
+        yield name, {**base, mxl: xml}
+    # Exercise a report-owned schema independently of common templates.
+    report = next(tree for name, tree in controls(build) if name == "minimal-Report")
+    yield "report-control", report
+    owner = "Reports/CovTemplate.xml"
+    body = report[owner].replace(b"<ChildObjects/>", b"<ChildObjects>\r\n\t\t\t<Template>MainSchema</Template>\r\n\t\t</ChildObjects>")
+    folder = "Reports/CovTemplate/Templates/MainSchema"
+    definition = paths["filter"].parents[2] / "MainSchema.xml"
+    header = body.split(b"\t<Report ", 1)[0]
+    descriptor = header + b"\t<Template " + definition.read_bytes().split(b"\t<Template ", 1)[1]
+    schema = setting.sub(declaration, paths["filter"].read_bytes())
+    yield "report-schema", {**report, owner: body, folder + ".xml": descriptor,
+                            folder + "/Ext/Template.xml": schema}
 
 
 def prerequisite(name):
+    if name == "report-schema":
+        return "report-control"
     if name.startswith("Form."):
         return "empty-" + name.split(".")[1]
     if name.startswith(("dcs-", "template_fonts", "page_breaks/", "sheet-")):

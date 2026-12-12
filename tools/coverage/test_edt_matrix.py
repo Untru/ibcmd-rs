@@ -37,11 +37,16 @@ class Inventory(unittest.TestCase):
         for build in ("8.3.27.2214", "8.5.1.1150"):
             assets = dict(asset_controls(build))
             selected = {"dcs-profile-filter", "dcs-profile-query-union-link", "dcs-profile-area-template",
-                        "sheet-picture", "sheet-cells"}
+                        "sheet-picture", "sheet-cells", "sheet-format", "sheet-named-picture",
+                        "sheet-empty-range", "sheet-formats-by-position", "report-schema"}
             if build == "8.5.1.1150":
                 selected.update("dcs-profile-" + key for key in
                                 ("link-expressions", "link-parameter", "output-parameters", "parameter-scalar-types"))
-            self.assertEqual(selected, {k for k in assets if k.startswith(("dcs-profile-", "sheet-"))})
+            self.assertEqual(selected, {k for k in assets if k.startswith(("dcs-profile-", "sheet-", "report-schema"))})
+            report = assets.pop("report-schema")
+            self.assertIn("Reports/CovTemplate/Templates/MainSchema.xml", report)
+            self.assertIn("Reports/CovTemplate/Templates/MainSchema/Ext/Template.xml", report)
+            self.assertNotIn("Reports/CovTemplate/Templates/MainSchema.xml", assets.pop("report-control"))
             self.assertIn("dcs-area-template", assets)
             self.assertGreaterEqual(len(assets), 13)
             base = assets["template-bodies"]

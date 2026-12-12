@@ -75,7 +75,9 @@ def properties_in(root, index, edition):
         if ns == CORE or (ns == APP and owner == "Configuration" and element == "functionality"):
             children, allowed = node, {ns}
         elif ns in direct:
-            if element == "valueType" and owner == "DataCompositionSchema":
+            if element == "line" and owner == "document":
+                children, allowed = node, {"{http://v8.1c.ru/8.1/data/ui}"}
+            elif element == "valueType" and owner == "DataCompositionSchema":
                 children, allowed = node, {CORE}
             elif element in ("Type", "UsePurposes", "Source"):
                 children, allowed = node, {CORE}
