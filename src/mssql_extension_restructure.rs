@@ -731,7 +731,16 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
             }
             bail!("extension schema update has an unsupported data-object path: {path}");
         }
-        if crate::mssql_extension_tree_load::is_tableless_family(family)
+        // A retained WSDL changes the source body only. Keep the descriptor
+        // under the ordinary path checks and let the source gate reject
+        // either direction of a body addition or removal.
+        let ws_definition = matches!(parts.as_slice(),
+            ["WSReferences", owner, "Ext", "WSDefinition.xml"]
+                if !owner.is_empty() && a.contains(&format!("WSReferences/{owner}.xml"))
+                    && b.contains(&format!("WSReferences/{owner}.xml"))
+        );
+        if ws_definition
+            || crate::mssql_extension_tree_load::is_tableless_family(family)
             || (family == "Ext" && path.ends_with(".bsl"))
         {
             require_source_asset_transition(path, left.is_none(), right.is_none())?;
@@ -3424,6 +3433,43 @@ mod tests {
         state.services.clear();
         let refs = reference_tables(&state, &[object], &names, extension_id, None, &[]).unwrap();
         assert_eq!(refs.get(type_id), None);
+    }
+
+    #[test]
+    fn schema_transition_only_accepts_an_existing_ws_definition_with_its_owner() {
+        let active = Scratch::new().unwrap();
+        let proposed = Scratch::new().unwrap();
+        let descriptor = "WSReferences/Cov_Ws.xml";
+        let body = "WSReferences/Cov_Ws/Ext/WSDefinition.xml";
+        for (root, name) in [(&active.0, "A"), (&proposed.0, "B")] {
+            std::fs::create_dir_all(root.join(body).parent().unwrap()).unwrap();
+            std::fs::write(
+                root.join(body),
+                format!(r#"<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" name="{name}"/>"#),
+            )
+            .unwrap();
+        }
+        let accepted = || classify(&active.0, &proposed.0, &[], &[]).is_ok();
+        assert!(!accepted(), "orphan definition");
+        for root in [&active.0, &proposed.0] {
+            std::fs::write(root.join(descriptor), r#"<MetaDataObject><WSReference uuid="00000000-0000-4000-8000-000000000001"><Properties><Name>Cov_Ws</Name></Properties></WSReference></MetaDataObject>"#).unwrap();
+        }
+        assert!(accepted(), "retained WS reference");
+        std::fs::remove_file(proposed.0.join(body)).unwrap();
+        assert!(!accepted(), "removal");
+        assert!(
+            classify(&proposed.0, &active.0, &[], &[]).is_err(),
+            "addition"
+        );
+        std::fs::write(proposed.0.join(body), "<other/>").unwrap();
+        for root in [&active.0, &proposed.0] {
+            std::fs::rename(
+                root.join(body),
+                root.join("WSReferences/Cov_Ws/Ext/Other.xml"),
+            )
+            .unwrap();
+        }
+        assert!(!accepted(), "unknown asset");
     }
 
     #[test]
