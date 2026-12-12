@@ -185,6 +185,13 @@ fn compile_tree_edit_from_export(
     };
     let version_edit = root_edit.version.clone();
     let root_patched = root_edit.has_property_edits();
+    let mut expected = Expected {
+        tree: input_dir,
+        active_export: base_export,
+        prefixes: &prefixes,
+        preserved_common_forms: BTreeMap::new(),
+    };
+    expected.preserved_common_forms = expected.common_form_states_to_preserve(&diff);
 
     let base_rows = active
         .entries()
@@ -203,7 +210,10 @@ fn compile_tree_edit_from_export(
         changed: diff
             .changed
             .iter()
-            .filter(|path| !root_patched || path.as_str() != "Configuration.xml")
+            .filter(|path| {
+                (!root_patched || path.as_str() != "Configuration.xml")
+                    && !expected.preserved_common_forms.contains_key(*path)
+            })
             .cloned()
             .collect(),
         added: diff.added.clone(),
@@ -259,14 +269,7 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    verify(
-        &image,
-        &Expected {
-            tree: input_dir,
-            active_export: base_export,
-            prefixes: &prefixes,
-        },
-    )?;
+    verify(&image, &expected)?;
 
     let rows = image
         .entries()
@@ -579,6 +582,8 @@ fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
         || (path == "Configuration.xml" && ibcmd_xml::equal_ignoring_source_formatting(left, right))
         || (path.ends_with("/Ext/Form.xml")
             && ibcmd_xml::source_defaults::form_source_input_equal(left, right))
+        || (path.ends_with("/Ext/Template.xml")
+            && ibcmd_xml::dcs_template_source_equivalent(left, right))
         || (metadata_descriptor(path, left)
             && ibcmd_xml::source_defaults::metadata_source_input_equal(left, right))
 }
@@ -733,6 +738,7 @@ struct Expected<'a> {
     tree: &'a Path,
     active_export: &'a Path,
     prefixes: &'a [String],
+    preserved_common_forms: BTreeMap<String, String>,
 }
 
 impl Expected<'_> {
@@ -743,6 +749,52 @@ impl Expected<'_> {
         } else {
             self.active_export
         }
+    }
+
+    fn common_form_states_to_preserve(&self, diff: &TreeDiff) -> BTreeMap<String, String> {
+        // Keep the active descriptor row itself when the source supplies a
+        // missing body and omits only the existing Form block state.
+        diff.changed
+            .iter()
+            .filter_map(|path| {
+                let object = path.strip_prefix("CommonForms/")?.strip_suffix(".xml")?;
+                if object.contains('/') {
+                    return None;
+                }
+                let form = format!("CommonForms/{object}/Ext/Form.xml");
+                let ordinary = format!("CommonForms/{object}/Ext/Form.bin");
+                if !diff.added.contains(&form)
+                    || self.active_export.join(ordinary).try_exists().ok()?
+                {
+                    return None;
+                }
+                let source = std::fs::read(self.tree.join(path)).ok()?;
+                let active = std::fs::read(self.active_export.join(path)).ok()?;
+                crate::extension::build::source_equivalence::common_form_state_preserved(
+                    &source, &active, &active,
+                )
+                .then(|| (path.clone(), form))
+            })
+            .collect()
+    }
+
+    fn preserves_common_form_state(
+        &self,
+        path: &str,
+        source: &[u8],
+        exported: &[u8],
+        proposed_files: &BTreeSet<String>,
+    ) -> bool {
+        let Some(form) = self.preserved_common_forms.get(path) else {
+            return false;
+        };
+        // The body participates in the same full readback proof.
+        proposed_files.contains(form)
+            && std::fs::read(self.active_export.join(path)).is_ok_and(|active| {
+                crate::extension::build::source_equivalence::common_form_state_preserved(
+                    source, exported, &active,
+                )
+            })
     }
 }
 
@@ -840,6 +892,42 @@ fn under_prefixes(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
+/// A synthesized block state requires a matching side file in both trees.
+fn descriptor_readback(
+    path: &str,
+    source: &[u8],
+    output: &[u8],
+    expected: &Expected<'_>,
+    back: &BTreeSet<String>,
+) -> bool {
+    if matches!(
+        path.rsplit('/').next(),
+        Some("Help.xml" | "Picture.xml" | "Schedule.xml" | "CommandInterface.xml")
+    ) && path.contains("/Ext/")
+    {
+        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
+    }
+    if path.starts_with("Subsystems/") && path.contains("/Subsystems/") && !path.contains("/Ext/") {
+        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
+    }
+    if path != "Configuration.xml" && !metadata_descriptor(path, source) {
+        return false;
+    }
+    let stem = path.trim_end_matches(".xml");
+    let block = if stem.contains("/Forms/") {
+        Some(("Form", "Form.xml"))
+    } else if stem.starts_with("Catalogs/") || stem.starts_with("Documents/") {
+        Some(("ObjectModule", "ObjectModule.bsl"))
+    } else {
+        None
+    };
+    let verified = block.and_then(|(name, file)| {
+        let side = format!("{stem}/Ext/{file}");
+        (back.contains(&side) && expected.root_of(&side).join(&side).is_file()).then_some(name)
+    });
+    ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
+}
+
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
@@ -864,18 +952,62 @@ fn verify_export(
     }
     let mut differ = Vec::new();
     let mut source_context = None;
+    let mut rights_source = None;
     for path in &paths {
         if path == CONFIG_DUMP_INFO {
             continue;
         }
         let want = expected.root_of(path).join(path);
+        let mut detail = None;
         let same = match (want.is_file(), back.contains(path)) {
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                if same_content(path, &left, &right) {
+                let accepted = if same_content(path, &left, &right)
+                    || (path.ends_with("/Ext/Form.xml")
+                        && (ibcmd_xml::source_defaults::extension_form_equal(
+                            &left,
+                            &right,
+                            path.starts_with("Documents/"),
+                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
+                            |active| {
+                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
+                                    &left,
+                                    &right,
+                                    path.starts_with("Documents/"),
+                                    &active,
+                                )
+                            },
+                        )))
+                    || expected.preserves_common_form_state(path, &left, &right, &back)
+                    || (path.ends_with(".xml")
+                        && descriptor_readback(path, &left, &right, expected, &back))
+                {
                     true
-                } else if main.is_some() && path.ends_with(".xml") {
+                } else if path
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, body)| body == "Ext/Rights.xml")
+                {
+                    if rights_source.is_none() {
+                        let mut source = crate::module_blob::MetadataSourceContext::new(
+                            expected.tree.to_path_buf(),
+                        );
+                        if let Some(main) = main {
+                            crate::extension::base_context::install_source(&mut source, main)?;
+                        }
+                        rights_source = Some(source);
+                    }
+                    crate::compiler::bodies::role_rights_writer::source_input_matches(
+                        &left,
+                        &right,
+                        rights_source.as_ref().unwrap().role_rights_source(),
+                    )
+                    .unwrap_or(false)
+                } else if main.is_some()
+                    && path.ends_with(".xml")
+                    && !path.ends_with("/Ext/Form.xml")
+                {
                     if source_context.is_none() {
                         source_context = Some(crate::metadata_model::DescriptorContext::new(
                             expected.tree,
@@ -883,21 +1015,46 @@ fn verify_export(
                         )?);
                     }
                     let context = source_context.as_ref().expect("source context initialized");
-                    crate::extension::build::source_equivalence::native_normalization(
+                    crate::extension::build::source_equivalence::staged_descriptor_matches(
                         &left,
                         &right,
                         main,
                         |name| context.index.generated_types.contains_key(name),
+                        &|source, output| {
+                            descriptor_readback(path, source, output, expected, &back)
+                        },
                     )
                 } else {
                     false
+                };
+                if !accepted {
+                    detail = Some(difference_detail(path, &left, &right));
                 }
+                accepted
             }
             (false, false) => true,
-            _ => false,
+            // An empty form module has no text in the form record. A
+            // missing form or even one authored byte must still fail.
+            (true, false)
+                if path.contains("/Forms/")
+                    && path
+                        .strip_suffix("/Form/Module.bsl")
+                        .is_some_and(|stem| back.contains(&format!("{stem}/Form.xml")))
+                    && std::fs::read(&want)
+                        .is_ok_and(|bytes| module_text_normalized(&bytes).is_empty()) =>
+            {
+                true
+            }
+            (exists, _) => {
+                detail = Some(if exists { "missing-file" } else { "extra-file" }.to_owned());
+                false
+            }
         };
         if !same {
-            differ.push(path.clone());
+            differ.push(format!(
+                "{path} [{}]",
+                detail.expect("rejection has a reason")
+            ));
         }
     }
     if differ.is_empty() {
@@ -910,23 +1067,28 @@ fn verify_export(
     };
     bail!(
         "the proposed extension does not export back to the tree -- the compiler does not write \
-         these faithfully yet, so nothing was staged: {}{kept}",
+         these faithfully yet, so nothing was staged ({} files):\n{}{kept}",
+        differ.len(),
         list_paths(&differ)
     );
 }
 
-fn list_paths(paths: &[String]) -> String {
-    const LISTED: usize = 20;
-    let mut text = paths
-        .iter()
-        .take(LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if paths.len() > LISTED {
-        text.push_str(&format!(" and {} more", paths.len() - LISTED));
+fn difference_detail(path: &str, left: &[u8], right: &[u8]) -> String {
+    let xml = path.ends_with(".xml");
+    if xml && let Some(detail) = ibcmd_xml::readback_difference(left, right) {
+        return detail;
     }
-    text
+    let offset = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let kind = if xml {
+        "xml-lexical-or-invalid node=/"
+    } else {
+        "bytes"
+    };
+    format!("{kind} source_byte={offset}")
+}
+
+fn list_paths(paths: &[String]) -> String {
+    paths.join("\n")
 }
 
 /// The changed, added or removed files a stage cannot carry: activation
@@ -1397,8 +1559,28 @@ pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
 }
 
 #[cfg(test)]
+mod versioned;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_reports_every_rejected_file() {
+        assert_eq!(
+            difference_detail("x.bin", b"abc", b"abcde"),
+            "bytes source_byte=3"
+        );
+        assert_eq!(
+            difference_detail("x.xml", b"<a/>", b"<a></a>"),
+            "xml-lexical-or-invalid node=/ source_byte=2"
+        );
+        let files: Vec<_> = (0..59).map(|i| format!("Forms/f{i}.xml")).collect();
+        let report = list_paths(&files);
+        for file in &files {
+            assert!(report.contains(file), "missing {file}");
+        }
+    }
 
     #[test]
     fn native_root_version_patch_preserves_adoption_and_all_other_bytes() {

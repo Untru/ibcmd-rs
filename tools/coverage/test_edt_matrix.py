@@ -1,0 +1,178 @@
+import io
+import unittest
+from argparse import Namespace
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
+from edt_matrix import MD, FORM, model, observe, regressions
+from check_extension_transitions import schema
+from measure_edt import (compare, mutations, missing_combinations, eligible, asset_controls, measure,
+                         resource_controls, prerequisite)
+
+
+class Inventory(unittest.TestCase):
+    def test_resource_owners_and_namespaces(self):
+        for build, edition in (("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")):
+            trees = dict(resource_controls(build))
+            self.assertEqual(len(trees), 22)
+            for name, tree in trees.items():
+                if parent := prerequisite(name):
+                    self.assertIn(parent, trees)
+                    self.assertNotEqual(tree, trees[parent])
+                for key, xml in tree.items():
+                    if key.endswith(".xml"):
+                        ET.fromstring(xml)
+            for trial, path, owner, element, field, ns in [
+                ("picture-false", "CommonPictures/CovTemplate/Ext/Picture.xml", "ExtPicture", "Picture", "Abs", "8.3/xcf/readable"),
+                ("style-border", "StyleItems/CovTemplate.xml", "StyleItem", "Value", "style", "8.1/data/ui"),
+                ("command-true", "Subsystems/CovNavigation/Ext/CommandInterface.xml",
+                 "CommandInterface", "Visibility", "Common", "8.3/xcf/readable"),
+            ]:
+                xml = trees[trial][path]
+                index = {(owner, element, field): ("key", set())}
+                self.assertEqual(observe(ET.fromstring(xml), index, edition), {"key"})
+                self.assertFalse(observe(ET.fromstring(xml.replace(ns.encode(), b"other")), index, edition))
+
+    def test_strict_single_probe_with_implicit_parent(self):
+        report, exe = Mock(), Mock()
+        report.open.return_value = io.StringIO()
+        exe.read_bytes.return_value = b"test"
+        args = Namespace(report=report, exe=exe, workers=1, routes=["cf"], group="probes",
+                         fields=["Form.Table.readOnly"], only=["Form.Table.readOnly=true"],
+                         controls_only=False, prefix=None, pairs=False, strict=True)
+        with patch("measure_edt.execute", return_value={"status": "exact"}) as execute, \
+                redirect_stdout(io.StringIO()):
+            measure(args)
+        self.assertEqual(execute.call_count, 6)
+
+    def test_prerequisites(self):
+        for key, parent in [("Form.Table.readOnly=true", "empty-Table"),
+                            ("dcs-area-template", "template-bodies"),
+                            ("typed-child-Document-Attribute-string", "child-Document-Attribute")]:
+            rows = {key: {"status": "exact"}}
+            self.assertFalse(eligible(key, rows))
+            rows[parent] = {"status": "refused"}
+            self.assertFalse(eligible(key, rows))
+            rows[parent]["status"] = "exact"
+            self.assertTrue(eligible(key, rows))
+
+    def test_asset_controls(self):
+        for build in ("8.3.27.2214", "8.5.1.1150"):
+            assets = dict(asset_controls(build))
+            selected = {"dcs-profile-filter", "dcs-profile-query-union-link", "dcs-profile-area-template",
+                        "sheet-picture", "sheet-cells", "sheet-format", "sheet-named-picture",
+                        "sheet-empty-range", "sheet-formats-by-position", "report-schema"}
+            if build == "8.5.1.1150":
+                selected.update("dcs-profile-" + key for key in
+                                ("link-expressions", "link-parameter", "output-parameters", "parameter-scalar-types"))
+            self.assertEqual(selected, {k for k in assets if k.startswith(("dcs-profile-", "sheet-", "report-schema"))})
+            report = assets.pop("report-schema")
+            self.assertIn("Reports/CovTemplate/Templates/MainSchema.xml", report)
+            self.assertIn("Reports/CovTemplate/Templates/MainSchema/Ext/Template.xml", report)
+            self.assertNotIn("Reports/CovTemplate/Templates/MainSchema.xml", assets.pop("report-control"))
+            self.assertIn("dcs-area-template", assets)
+            self.assertGreaterEqual(len(assets), 13)
+            base = assets["template-bodies"]
+            for tree in list(assets.values())[1:]:
+                self.assertEqual(tree.keys(), base.keys())
+                self.assertEqual(sum(tree[k] != base[k] for k in tree), 1)
+        xml = ('<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+               '<valueType><Type xmlns="http://v8.1c.ru/8.1/data/core">xs:string</Type></valueType>'
+               '</DataCompositionSchema>')
+        index = {("DataCompositionSchema", "valueType", "Type"): ("key", set())}
+        self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {"key"})
+
+    def test_full_tree_comparison(self):
+        tree = {"M.xml": b"abc"}
+        for other in ({}, {"M.xml": b"abc "}, {**tree, "new": b"data"}):
+            self.assertEqual(compare(tree, other)["status"], "different")
+        with_info = {**tree, "ConfigDumpInfo.xml": b"generated"}
+        result = compare(tree, with_info)
+        self.assertTrue(result["generated_dump_info"])
+        self.assertEqual(result["status"], "exact")
+        self.assertEqual(compare(with_info, tree)["status"], "different")
+
+    def test_pairs_need_a_passing_control_and_distinct_fields(self):
+        data = f'<Form xmlns="{FORM}" version="2.20"><Table><A>Off</A><B>Off</B></Table></Form>'.encode()
+        index = {("Form", "Table", name): (name, {"On", "Off", "Auto"}) for name in "AB"}
+        def generate(status):
+            return list(mutations({"s": {"Form.xml": data}}, {"s": {"status": status}},
+                                  index, "2.20", True))
+        self.assertEqual(generate("refused"), [])
+        cases = generate("exact")
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(sum(len(spec["targets"]) == 2 for spec, _ in cases), 4)
+        fields = {name: ("Form.xml", pos, "Off", ["Off", "On", "Auto"])
+                  for pos, name in enumerate("AB")}
+        tested = {tuple(spec["targets"]) for spec, _ in cases}
+        self.assertFalse(missing_combinations(fields, ["A", "B"], tested, True))
+        tested.remove(("A=Auto", "B=On"))
+        self.assertEqual(missing_combinations(fields, ["A", "B"], tested, True), {("A=Auto", "B=On")})
+        with self.assertRaises(ValueError):
+            missing_combinations(fields, ["Absent"], tested, True)
+        for spec, tree in cases:
+            self.assertLessEqual(set(spec["targets"]), observe(ET.fromstring(tree["Form.xml"]), index, "2.20"))
+
+    def setUp(self):
+        self.rows = [
+            dict(record="enum", name="Mode", literals=["Off", "On", "New"],
+                 literals_with_since={"New": "8.5.1"}),
+            dict(record="property", format="2.20", key="Register.Dimension.mode",
+                 owner="Register", element="Dimension", designer="Mode", enum="Mode"),
+            dict(record="property", format="2.20", key="Form.Table.visible",
+                 owner="Form", element="Table", designer="Visible", values={"true": 1}),
+        ]
+        self.index, self.inventory = model(self.rows, "8.3.27.2214", "2.20")
+
+    def test_context(self):
+        xml = f'<MetaDataObject xmlns="{MD}" version="2.20"><Register><ChildObjects><Dimension><Properties><Mode>On</Mode></Properties></Dimension></ChildObjects></Register></MetaDataObject>'
+        seen = lambda text: observe(ET.fromstring(text), self.index, "2.20")
+        self.assertEqual(seen(xml), {"Register.Dimension.mode", "Register.Dimension.mode=On"})
+        for wrong in (xml.replace("Register", "Catalog"), xml.replace(MD, "other"),
+                      xml.replace("Dimension", "Resource"), xml.replace("2.20", "2.21")):
+            self.assertFalse(seen(wrong))
+        self.assertNotIn("Register.Dimension.mode=New", self.inventory)
+        self.assertEqual(seen(f'<Form xmlns="{FORM}" version="2.20"><Table><Visible>false</Visible></Table></Form>'),
+                         {"Form.Table.visible", "Form.Table.visible=false"})
+        self.assertIn("Form.Table.visible=true", self.inventory)
+        self.assertIn("Register.Dimension.mode=New", model(self.rows, "8.5.1.1150", "2.20")[1])
+
+    def test_regressions(self):
+        baseline = {"model": "a", "cases": {"extension": ["a", "b"]}}
+        newer = {"model": "a", "cases": {"extension": ["a", "b", "c"]}}
+        self.assertFalse(regressions(baseline, newer))
+        newer["cases"]["extension"].remove("a")
+        self.assertTrue(regressions(baseline, newer))
+        newer["model"] = "b"
+        self.assertTrue(regressions(baseline, newer)[0].startswith("model"))
+
+    def test_qualifier(self):
+        prop = dict(record="property", format="2.20", key="Register.StringQualifiers.length",
+                    owner="Register", element="StringQualifiers", designer="Length")
+        index, _ = model([prop], "8.3.27.2214", "2.20")
+        xml = f'<MetaDataObject xmlns="{MD}" version="2.20" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Register><Properties><Type><v8:StringQualifiers><v8:Length>30</v8:Length></v8:StringQualifiers></Type></Properties></Register></MetaDataObject>'
+        self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {prop["key"]})
+        self.assertFalse(observe(ET.fromstring(xml.replace("data/core", "wrong")), index, "2.20"))
+
+    def test_embedded_vocabularies(self):
+        for owner, ns, element, field in [
+            ("Rights", "8.2/roles", "right", "value"),
+            ("DataCompositionSchema", "8.1/data-composition-system/schema", "dataSet", "query"),
+            ("document", "8.2/data/spreadsheet", "columns", "size"),
+            ("CommandInterface", "8.3/xcf/extrnprops", "Command", "Placement"),
+        ]:
+            xml = f'<{owner} xmlns="http://v8.1c.ru/{ns}"><{element}><{field}>1</{field}></{element}></{owner}>'
+            index = {(owner, element, field): ("key", set())}
+            self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {"key"})
+            self.assertFalse(observe(ET.fromstring(xml.replace(ns, "wrong")), index, "2.20"))
+            self.assertFalse(observe(ET.fromstring(xml.replace(" xmlns", ' version="2.21" xmlns')), index, "2.20"))
+
+    def test_schema_type_binding(self):
+        xml = b'''<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <v8:Type xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Cov_Own</v8:Type>
+          <label xsi:type="xs:string">Default</label></root>'''
+        original = schema(io.BytesIO(xml))
+        self.assertNotEqual(original, schema(io.BytesIO(xml.replace(b'XMLSchema"', b'Wrong"'))))
+        changed = xml.replace(b'xmlns:xs=', b'xmlns:text=').replace(b'xs:string', b'text:string')
+        self.assertEqual(original, schema(io.BytesIO(changed)))

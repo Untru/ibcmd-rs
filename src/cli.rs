@@ -2031,10 +2031,11 @@ pub struct MssqlLoadExtensionArgs {
     /// Replace existing rows for only the selected extension prefix in ConfigCASSave.
     #[arg(long)]
     pub replace_staging: bool,
-    /// Compile and calculate the staged CAS root without writing ConfigCASSave.
+    /// Calculate the CAS root without writing ConfigCASSave or requiring --allow-non-lab.
+    /// The profile must match RAS. 8.5.1.1529 supports preview only (80324, 80501).
     #[arg(long)]
     pub dry_run: bool,
-    /// Required acknowledgement for direct writes to a non-lab database.
+    /// Required acknowledgement for direct extension writes.
     #[arg(long)]
     pub allow_non_lab: bool,
     /// Trust the SQL Server certificate during staging without validating

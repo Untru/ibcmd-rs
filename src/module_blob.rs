@@ -237,10 +237,11 @@ pub fn pack_role_rights_blob_base_free(
     let written = write_role_rights(xml, source.role_rights_source())
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
     let blob = deflate_raw(&written.plain)?;
-    let exported = crate::mssql_dump::role_rights_xml_from_blob(
+    let exported = ibcmd_dump::mssql_dump::role_rights_xml_from_blob_with_source(
         &blob,
         &written.object_refs,
         &written.field_refs,
+        source.role_rights_source(),
     )
     .ok_or_else(|| anyhow!("Role rights writer: the written row does not read back"))?;
     let matches = source_input_matches(xml, exported.as_bytes(), source.role_rights_source())

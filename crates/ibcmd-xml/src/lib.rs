@@ -69,7 +69,7 @@ pub use dcs_schema::{
 pub use dcs_storage::{
     DcsStorageDocuments, DcsStorageTypeResolver, DcsStorageTypeSpelling,
     compile_dcs_schema_storage_documents, dcs_source_dialect_equivalent,
-    dcs_source_is_current_edt_lf,
+    dcs_source_is_current_edt_lf, dcs_template_source_equivalent,
 };
 pub use dcs_template::{
     DcsSchemaTemplateDocuments, DcsSchemaTemplateError, DcsSchemaTemplateOwnedDocuments,
@@ -115,6 +115,7 @@ pub use node::{
     XmlRawNode, XmlText,
 };
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
+pub use source_comparison::diagnostic::readback_difference;
 pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 

@@ -159,7 +159,7 @@ mod refs;
 #[doc(hidden)]
 pub mod role_rights;
 #[doc(hidden)]
-pub use role_rights::role_rights_xml_from_blob;
+pub use role_rights::{role_rights_xml_from_blob, role_rights_xml_from_blob_with_source};
 mod selected;
 mod source_asset_diagnostics;
 mod source_assets;
@@ -12611,11 +12611,17 @@ fn parse_information_register_child_payload_from_fields(
             properties.main_filter = Some(parse_1c_bool_field(Some(fields.get(5)?))?);
             properties.full_text_search = information_register_full_text_search(fields.get(6)?);
             properties.data_history = information_register_data_history(fields.get(7)?);
-            properties.type_reduction_mode = Some(match fields.get(8)?.trim() {
-                "0" => "TransformValues",
-                "1" => "DeleteData",
-                _ => return None,
-            });
+            let raw = fields.get(8)?.trim();
+            let ordinal = raw.parse::<i64>().ok()?;
+            if raw != ordinal.to_string() {
+                return None;
+            }
+            properties.type_reduction_mode = Some(
+                ibcmd_schema::information_register_policy::TYPE_REDUCTION_MODE
+                    .iter()
+                    .find(|(_, code)| *code == ordinal)?
+                    .0,
+            );
         }
         _ => return None,
     }

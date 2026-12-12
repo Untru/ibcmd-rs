@@ -48,7 +48,7 @@ use std::collections::BTreeMap;
 
 use crate::dcs_schema::{TypeRunMember, evidenced_type_run_permutation};
 use crate::dcs_template::{DcsSchemaTemplateError, DcsSchemaTemplateOwnedDocuments};
-use crate::{Attribute, AttributeKind, XmlElement, XmlNode, XmlReader};
+use crate::{AttributeKind, XmlElement, XmlNode, XmlReader};
 
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const COMMON: &str = "http://v8.1c.ru/8.1/data-composition-system/common";
@@ -193,17 +193,204 @@ pub fn dcs_source_is_current_edt_lf(source: &[u8]) -> bool {
 ///   `<v8:item><v8:lang>…</v8:lang><v8:content/></v8:item>`, which the
 ///   platform's writer drops;
 /// * empty-element spelling, attribute order and element-only indentation,
-///   none of which carries XML data.
-///
-/// Names, attribute values and scalar text have to match exactly, in order.
+///   none of which carries XML data;
+/// * generated prefixes on QName values, provided the namespace binding and
+///   local name are the same. Other scalar text still compares verbatim.
 pub fn dcs_source_dialect_equivalent(source: &[u8], exported: &[u8]) -> bool {
+    compare_source_dialects(source, exported, false)
+}
+
+/// The source comparison for Template.xml, which can contain other document types.
+pub fn dcs_template_source_equivalent(source: &[u8], exported: &[u8]) -> bool {
+    bounded_dcs_template(source)
+        && bounded_dcs_template(exported)
+        && compare_source_dialects(source, exported, true)
+}
+
+fn bounded_dcs_template(source: &[u8]) -> bool {
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
+
+    let mut reader = NsReader::from_reader(source);
+    let mut seen_root = false;
+    let mut depth = 0;
+    let mut nodes = 0;
+    loop {
+        let Ok((namespace, event)) = reader.read_resolved_event() else {
+            return false;
+        };
+        match &event {
+            Event::Start(root) | Event::Empty(root) if !seen_root => {
+                if root.local_name().as_ref() != b"DataCompositionSchema"
+                    || !matches!(namespace, ResolveResult::Bound(uri) if uri.as_ref() == SCHEMA.as_bytes())
+                {
+                    return false;
+                }
+                seen_root = true;
+            }
+            Event::Eof => return seen_root && depth == 0,
+            _ => {}
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) if depth > 0 => depth -= 1,
+            Event::End(_) => return false,
+            _ => {}
+        }
+        nodes += usize::from(matches!(
+            event,
+            Event::Start(_) | Event::Empty(_) | Event::End(_)
+        ));
+        if depth > MAX_DEPTH || nodes > MAX_NODES {
+            return false;
+        }
+    }
+}
+
+fn compare_source_dialects(source: &[u8], exported: &[u8], require_schema: bool) -> bool {
+    let remove_source_palette =
+        require_schema && crate::palette::contains_native_palette_declaration(source);
+    let remove_exported_palette =
+        require_schema && crate::palette::contains_native_palette_declaration(exported);
     let (Ok(source), Ok(exported)) = (
         XmlReader::from_slice(source),
         XmlReader::from_slice(exported),
     ) else {
         return false;
     };
-    equivalent_elements(source.root(), exported.root(), false)
+    if require_schema {
+        let is_schema = |root: &XmlElement| {
+            root.name().local() == "DataCompositionSchema"
+                && root.attributes().iter().any(|attribute| {
+                    matches!(attribute.kind(), AttributeKind::Namespace(prefix)
+                        if prefix.as_deref() == root.name().prefix())
+                        && attribute.value() == SCHEMA
+                })
+        };
+        let shell_is_whitespace = source
+            .before_root()
+            .iter()
+            .chain(source.after_root())
+            .chain(exported.before_root())
+            .chain(exported.after_root())
+            .all(|node| matches!(node, XmlNode::Text(text) if text.value().bytes().all(is_xml_whitespace)));
+        if !shell_is_whitespace || !is_schema(source.root()) || !is_schema(exported.root()) {
+            return false;
+        }
+    }
+    let source_without_palette = remove_source_palette
+        .then(|| crate::palette::without_unused_palette_namespace(&source))
+        .flatten();
+    let exported_without_palette = remove_exported_palette
+        .then(|| crate::palette::without_unused_palette_namespace(&exported))
+        .flatten();
+    equivalent_elements(
+        source_without_palette.as_ref().unwrap_or(&source).root(),
+        exported_without_palette
+            .as_ref()
+            .unwrap_or(&exported)
+            .root(),
+        false,
+        &mut Default::default(),
+        &mut Default::default(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn generated_qname_prefixes_keep_their_namespace_and_local_name() {
+    let source = format!(
+        r#"<r xmlns:v8="{DATA_CORE}"><v8:Type xmlns:d5p1="{CURRENT_CONFIG}">d5p1:CatalogRef.Example</v8:Type></r>"#
+    );
+    let exported = source.replace("d5p1", "d4p1");
+    let equivalent =
+        |other: &str| dcs_source_dialect_equivalent(source.as_bytes(), other.as_bytes());
+    assert!(equivalent(&exported));
+    assert!(!equivalent(&exported.replace("CatalogRef", "DocumentRef")));
+    assert!(!equivalent(
+        &exported.replace(CURRENT_CONFIG, "urn:different")
+    ));
+    assert!(!dcs_source_dialect_equivalent(
+        source.replace("v8:Type", "query").as_bytes(),
+        exported.replace("v8:Type", "query").as_bytes()
+    ));
+    let typed = format!(
+        r#"<DataCompositionSchema xmlns="{SCHEMA}" xmlns:xsi="{XSI}" xmlns:d5p1="{CURRENT_CONFIG}"><value xsi:type="d5p1:CatalogRef.Example"/></DataCompositionSchema>"#
+    );
+    let exported = typed.replace("d5p1", "d4p1");
+    assert!(!dcs_template_source_equivalent(
+        format!("<?unhandled data?>{typed}").as_bytes(),
+        exported.as_bytes(),
+    ));
+    assert!(dcs_template_source_equivalent(
+        typed.as_bytes(),
+        exported.as_bytes()
+    ));
+    let palette = exported.replace(
+        "<value ",
+        "<value xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" ",
+    );
+    assert!(dcs_template_source_equivalent(
+        typed.as_bytes(),
+        palette.as_bytes()
+    ));
+    assert!(!dcs_template_source_equivalent(
+        typed.as_bytes(),
+        palette
+            .replace("d4p1:CatalogRef.Example", "pal:Example")
+            .as_bytes()
+    ));
+    assert!(!dcs_template_source_equivalent(
+        typed.as_bytes(),
+        exported
+            .replace("CatalogRef.Example", "CatalogRef.Other")
+            .as_bytes()
+    ));
+    let shadowed = exported.replace("<value ", "<value xmlns:d4p1=\"urn:shadow\" ");
+    assert!(!dcs_template_source_equivalent(
+        typed.as_bytes(),
+        shadowed.as_bytes()
+    ));
+    let bound = format!(
+        r#"<r xmlns:i="{XSI}" xmlns:d5p1="{CURRENT_CONFIG}" xmlns:d5p2="urn:other"><value i:type="d5p1:CatalogRef.Example"/></r>"#
+    );
+    let changed_binding = bound
+        .replace("xmlns:d5p1", "xmlns:swap")
+        .replace("xmlns:d5p2", "xmlns:d5p1")
+        .replace("xmlns:swap", "xmlns:d5p2");
+    assert!(!dcs_source_dialect_equivalent(
+        bound.as_bytes(),
+        changed_binding.as_bytes()
+    ));
+    assert!(!dcs_source_dialect_equivalent(
+        bound.replace("i:type", "ref").as_bytes(),
+        changed_binding.replace("i:type", "ref").as_bytes()
+    ));
+    let padded_type = |text: &str| {
+        text.replace(
+            "=\"d5p1:CatalogRef.Example\"",
+            "=\" d5p1:CatalogRef.Example \"",
+        )
+    };
+    assert!(!dcs_source_dialect_equivalent(
+        padded_type(&bound).as_bytes(),
+        padded_type(&changed_binding).as_bytes()
+    ));
+    let as_type_text = |text: &str, value: &str| {
+        text.replace("xmlns:i=", &format!("xmlns:v8=\"{DATA_CORE}\" xmlns:i="))
+            .replace(
+                r#"<value i:type="d5p1:CatalogRef.Example"/>"#,
+                &format!("<v8:Type>{value}</v8:Type>"),
+            )
+    };
+    for value in [
+        "d5p1&#58;CatalogRef.Example",
+        "<![CDATA[d5p1:CatalogRef.Example]]>",
+    ] {
+        assert!(!dcs_source_dialect_equivalent(
+            as_type_text(&bound, value).as_bytes(),
+            as_type_text(&changed_binding, value).as_bytes()
+        ));
+    }
 }
 
 fn formatting_only(element: &XmlElement) -> bool {
@@ -288,24 +475,180 @@ fn preserves_space(element: &XmlElement) -> bool {
         .unwrap_or(false)
 }
 
-fn equivalent_attributes(left: &XmlElement, right: &XmlElement) -> bool {
-    fn key(attribute: &Attribute) -> (String, String) {
-        let kind = match attribute.kind() {
-            AttributeKind::Ordinary(name) => format!("a:{}", name.raw()),
-            AttributeKind::Namespace(prefix) => format!("n:{}", prefix.as_deref().unwrap_or("")),
-        };
-        (kind, attribute.value().to_owned())
+fn equivalent_qname(left: &str, right: &str, left_scopes: &Scopes, right_scopes: &Scopes) -> bool {
+    let left_trimmed = left.trim_ascii();
+    let right_trimmed = right.trim_ascii();
+    let (left_prefix, left_local) = split_qname(left_trimmed);
+    let (right_prefix, right_local) = split_qname(right_trimmed);
+    if !is_generated_prefix(left_prefix) && !is_generated_prefix(right_prefix) {
+        return left == right;
     }
-    let mut left = left.attributes().iter().map(key).collect::<Vec<_>>();
-    let mut right = right.attributes().iter().map(key).collect::<Vec<_>>();
-    left.sort_unstable();
-    right.sort_unstable();
-    left == right
+    left == left_trimmed
+        && right == right_trimmed
+        && left_local == right_local
+        && is_generated_prefix(left_prefix)
+        && is_generated_prefix(right_prefix)
+        && resolve_prefix(left_scopes, left_prefix).is_some_and(|uri| {
+            !uri.is_empty() && resolve_prefix(right_scopes, right_prefix) == Some(uri)
+        })
 }
 
-fn equivalent_elements(left: &XmlElement, right: &XmlElement, inherited_space: bool) -> bool {
-    if left.name() != right.name() || !equivalent_attributes(left, right) {
+fn is_xsi_type(name: &str, scopes: &Scopes) -> bool {
+    let (prefix, local) = split_qname(name);
+    !prefix.is_empty() && local == "type" && resolve_prefix(scopes, prefix) == Some(XSI)
+}
+
+fn has_generated_binding(value: &str, scopes: &Scopes) -> bool {
+    let (prefix, _) = split_qname(value.trim_ascii());
+    is_generated_prefix(prefix) && resolve_prefix(scopes, prefix).is_some()
+}
+
+fn equivalent_attributes(
+    left: &XmlElement,
+    right: &XmlElement,
+    left_scopes: &Scopes,
+    right_scopes: &Scopes,
+) -> bool {
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    enum Key<'a> {
+        Ordinary(&'a str),
+        Namespace(&'a str),
+        GeneratedNamespace(&'a str),
+    }
+
+    fn sorted_attributes(element: &XmlElement) -> Vec<(Key<'_>, &str)> {
+        let mut attributes = element
+            .attributes()
+            .iter()
+            .map(|attribute| {
+                let value = attribute.value();
+                let key = match attribute.kind() {
+                    AttributeKind::Ordinary(name) => Key::Ordinary(name.raw()),
+                    AttributeKind::Namespace(prefix) => match prefix.as_deref() {
+                        Some(prefix) if is_generated_prefix(prefix) => {
+                            Key::GeneratedNamespace(value)
+                        }
+                        prefix => Key::Namespace(prefix.unwrap_or("")),
+                    },
+                };
+                (key, value)
+            })
+            .collect::<Vec<_>>();
+        attributes.sort_unstable();
+        attributes
+    }
+    let left = sorted_attributes(left);
+    let right = sorted_attributes(right);
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|((key, left), (other, right))| {
+                key == other
+                    && match key {
+                        Key::Ordinary(name) => {
+                            equivalent_qname(name, name, left_scopes, right_scopes)
+                                && if is_xsi_type(name, left_scopes)
+                                    || has_generated_binding(left, left_scopes)
+                                    || has_generated_binding(right, right_scopes)
+                                {
+                                    equivalent_qname(left, right, left_scopes, right_scopes)
+                                } else {
+                                    left == right
+                                }
+                        }
+                        _ => left == right,
+                    }
+            })
+}
+
+fn equivalent_elements(
+    left: &XmlElement,
+    right: &XmlElement,
+    inherited_space: bool,
+    left_scopes: &mut Scopes,
+    right_scopes: &mut Scopes,
+) -> bool {
+    fn declarations(element: &XmlElement) -> Vec<(String, String)> {
+        element
+            .attributes()
+            .iter()
+            .filter_map(|attribute| match attribute.kind() {
+                AttributeKind::Namespace(prefix) => Some((
+                    prefix.clone().unwrap_or_default(),
+                    attribute.value().to_owned(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    left_scopes.push(declarations(left));
+    right_scopes.push(declarations(right));
+    let equivalent = equivalent_contents(left, right, inherited_space, left_scopes, right_scopes);
+    left_scopes.pop();
+    right_scopes.pop();
+    equivalent
+}
+
+fn qname_text(element: &XmlElement, scopes: &Scopes) -> bool {
+    let uri = resolve_prefix(scopes, element.name().prefix().unwrap_or(""));
+    let local = element.name().local();
+    if uri == Some(DATA_CORE) && matches!(local, "Type" | "TypeSet") {
+        return true;
+    }
+    element.attributes().iter().any(|attribute| {
+        if !matches!(attribute.kind(), AttributeKind::Ordinary(name) if is_xsi_type(name.raw(), scopes)) {
+            return false;
+        }
+        let (prefix, kind) = split_qname(attribute.value());
+        match (resolve_prefix(scopes, prefix), kind) {
+            (Some(DATA_CORE), "Type") => true,
+            (Some(DATA_UI), "Color") => uri == Some(DCS_CORE) && local == "value",
+            _ => false,
+        }
+    })
+}
+
+fn equivalent_contents(
+    left: &XmlElement,
+    right: &XmlElement,
+    inherited_space: bool,
+    left_scopes: &mut Scopes,
+    right_scopes: &mut Scopes,
+) -> bool {
+    if left.name() != right.name()
+        || !equivalent_qname(
+            left.name().raw(),
+            right.name().raw(),
+            left_scopes,
+            right_scopes,
+        )
+        || !equivalent_attributes(left, right, left_scopes, right_scopes)
+    {
         return false;
+    }
+    let qname_text = qname_text(left, left_scopes) && qname_text(right, right_scopes);
+    if qname_text {
+        let character_data = |element: &XmlElement| {
+            element
+                .children()
+                .iter()
+                .filter_map(|node| match node {
+                    XmlNode::Text(text) => Some(text.value()),
+                    XmlNode::CData(text) => Some(text.value()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        if !equivalent_qname(
+            &character_data(left),
+            &character_data(right),
+            left_scopes,
+            right_scopes,
+        ) {
+            return false;
+        }
     }
     let preserve = inherited_space || preserves_space(left) || preserves_space(right);
     let structural = !preserve
@@ -363,7 +706,10 @@ fn equivalent_elements(left: &XmlElement, right: &XmlElement, inherited_space: b
         .zip(right_nodes)
         .all(|(left, right)| match (left, right) {
             (XmlNode::Element(left), XmlNode::Element(right)) => {
-                equivalent_elements(left, right, preserve)
+                equivalent_elements(left, right, preserve, left_scopes, right_scopes)
+            }
+            (XmlNode::Text(left), XmlNode::Text(right)) if qname_text => {
+                equivalent_qname(left.value(), right.value(), left_scopes, right_scopes)
             }
             (XmlNode::Text(left), XmlNode::Text(right)) => left.value() == right.value(),
             (XmlNode::CData(left), XmlNode::CData(right)) => left.value() == right.value(),

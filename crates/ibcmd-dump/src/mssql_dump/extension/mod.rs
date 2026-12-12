@@ -457,9 +457,12 @@ impl std::fmt::Debug for ExtensionContext {
 pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
+    pub role_field_refs: BTreeMap<String, String>,
     /// Managed-form XML bodies in the explicitly supplied main source, by
     /// their form descriptor UUID. This index never adds an extension entry.
     pub form_sources: BTreeMap<String, PathBuf>,
+    /// FormType of each readable main CommonForm descriptor, indexed by UUID.
+    pub common_form_types: BTreeMap<String, super::DeclaredFormType>,
     pub main_source_root: Option<PathBuf>,
     /// Standard fields declared by main-configuration catalogues, keyed by
     /// the catalogue object UUID (not its mutable name).
@@ -571,6 +574,35 @@ impl ExtensionContext {
 
     pub(crate) fn adopted(&self, uuid: &str) -> Option<&AdoptedHeader> {
         self.adopted.get(&uuid.to_ascii_lowercase())
+    }
+
+    pub(crate) fn adopted_reference_names<'a>(
+        &self,
+        names: &'a BTreeMap<String, String>,
+    ) -> std::collections::BTreeSet<&'a str> {
+        self.adopted
+            .keys()
+            .filter_map(|uuid| names.get(uuid).map(String::as_str))
+            .collect()
+    }
+
+    pub(crate) fn inherited_common_form_type(&self, uuid: &str) -> Option<super::DeclaredFormType> {
+        let form = self.adopted(uuid)?;
+        if form.properties.iter().any(|(id, state)| {
+            id == ibcmd_schema::metadata_kind::COMMON_FORM_TYPE_PROPERTY_ID
+                && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
+        }) {
+            return None;
+        }
+        let main_uuid = form
+            .extended_object
+            .as_deref()
+            .unwrap_or(uuid)
+            .to_ascii_lowercase();
+        self.base_indexes()?
+            .common_form_types
+            .get(&main_uuid)
+            .copied()
     }
 
     /// The ordinary descriptor decoder sees normalized headers. Carry the
@@ -701,6 +733,19 @@ impl ExtensionContext {
             }
         }
         form_refs.extend(inherited);
+        for (uuid, name) in &base.object_refs {
+            if name.split_once('.').is_some_and(|(kind, _)| {
+                matches!(
+                    kind,
+                    ibcmd_schema::metadata_kind::COMMON_PICTURE_KIND
+                        | ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+                )
+            }) {
+                form_refs
+                    .entry(uuid.clone())
+                    .or_insert_with(|| name.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1714,11 +1759,22 @@ fn base_indexes_from_texts(
             ))
         })
         .collect();
+    let common_form_types = texts
+        .iter()
+        .filter(|row| row.kind.as_deref() == Some(ibcmd_schema::metadata_kind::COMMON_FORM_KIND))
+        .filter_map(|row| {
+            let uuid = &row.header.as_ref()?.uuid;
+            let form_type = super::forms::parse_declared_form_type(&row.text, uuid)?;
+            Some((uuid.to_ascii_lowercase(), form_type))
+        })
+        .collect();
     ResolvedIndexes {
         type_index: types.references,
         object_refs: objects.references,
+        role_field_refs: super::refs::build_metadata_field_reference_index_from_texts(texts),
         catalog_fields,
         constant_type_patterns,
+        common_form_types,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
             texts,
             source_version,

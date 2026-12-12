@@ -3,6 +3,10 @@ use ibcmd_schema::configuration_rights::{
     CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
     EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
 };
+use ibcmd_schema::role_rights::{
+    ADOPTED_OBJECT_MARKER, DECLARED_FIELD_MARKER, OWN_FIELD_REFERENCE_MARKER,
+    PLAIN_OBJECT_REFERENCE,
+};
 // The role-right vocabulary (the right names and uuids, the reference
 // families and the standard attribute and tabular section slots) is the
 // `ibcmd-1c-vocab` crate's; the decoder reads it by its old names.
@@ -105,6 +109,15 @@ pub fn parse_role_rights_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<RoleRights> {
+    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| false)
+}
+
+fn parse_role_rights_blob_with_owners(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    source_adopts_owner: impl Fn(&str) -> bool,
+) -> Option<RoleRights> {
     let inflated = ibcmd_compiler::compiler::bodies::rights::decode_compatible_role_rights(
         bytes,
         super::extension::active().is_some(),
@@ -140,6 +153,11 @@ pub fn parse_role_rights_blob(
     };
     let independent_rights_of_child_objects = parse_role_bool_field_or_default(&fields, 5, false)?;
 
+    let extension = super::extension::active();
+    let adopted_owners = extension
+        .as_ref()
+        .map(|context| context.adopted_reference_names(object_refs))
+        .unwrap_or_default();
     let mut objects = Vec::with_capacity(count);
     for (serialized_index, object_field) in object_fields.iter().skip(1).enumerate() {
         let entry = split_1c_braced_fields(object_field, 0)?;
@@ -152,7 +170,20 @@ pub fn parse_role_rights_blob(
         if !is_uuid_text(object_uuid) {
             return None;
         }
-        if !object_refs.contains_key(object_uuid) {
+        let adopted = object_ref
+            .last()
+            .is_some_and(|field| field.trim() == ADOPTED_OBJECT_MARKER);
+        let resolved = object_refs.get(object_uuid).or_else(|| {
+            if !adopted {
+                return None;
+            }
+            extension
+                .as_ref()?
+                .base_indexes()?
+                .object_refs
+                .get(object_uuid)
+        });
+        let Some(base_name) = resolved else {
             // A reference to metadata that no longer exists. The platform
             // drops the whole `<object>` rather than printing the bare uuid:
             // measured on ERP УХ 3.2.12.6 (2026-08-25), 578 such uuids occur
@@ -164,8 +195,22 @@ pub fn parse_role_rights_blob(
             // as unresolved `0:<uuid>` command names -- so this is its own
             // behaviour on a dangling reference, not a guess about ours.
             continue;
-        }
-        let object_name = role_object_ref_name(&object_ref, object_refs)?;
+        };
+        let object_name = role_object_ref_name(&object_ref, base_name);
+        // A field introduced on an adopted owner still uses its own UUID and
+        // field marker. Its explicit grants appear even at the role's attribute default.
+        let own_field_of_adopted_owner = set_for_attributes_by_default
+            && matches!(
+                object_ref.as_slice(),
+                [_, _, kind, marker]
+                    if kind.trim() == PLAIN_OBJECT_REFERENCE && marker.trim() == OWN_FIELD_REFERENCE_MARKER
+            )
+            && object_name
+                .rsplit_once('.')
+                .and_then(|(qualified_kind, _)| qualified_kind.rsplit_once('.'))
+                .is_some_and(|(owner, _)| {
+                    adopted_owners.contains(owner) || source_adopts_owner(owner)
+                });
 
         let (rights, mut has_conditionless_restrictions) =
             if is_configuration_root_rights_object(&object_name) {
@@ -176,7 +221,7 @@ pub fn parse_role_rights_blob(
             } else {
                 parse_role_object_rights(entry[1], field_refs, &object_name)?
             };
-        if object_ref.last().map(|field| field.trim()) == Some("3") {
+        if adopted {
             // An extension's role names an object of the configuration it
             // extends (an adopted object, the root, their attributes) with
             // the reference tail `3`, and 8.3.27.2214 prints the rights it
@@ -198,10 +243,8 @@ pub fn parse_role_rights_blob(
             RoleObjectRights {
                 name: object_name,
                 rights,
-                adopted: super::extension::active().is_some()
-                    && object_ref
-                        .last()
-                        .is_some_and(|marker| marker.trim() == "3" && object_ref.len() > 3),
+                adopted: own_field_of_adopted_owner
+                    || (extension.is_some() && adopted && object_ref.len() > 3),
                 has_conditionless_restrictions,
             },
         ));
@@ -238,24 +281,13 @@ pub(super) fn role_rights_object_intra_uuid_order(
     role_nested_ref_suffix(kind, fields).map(|(_, order)| order)
 }
 
-pub(super) fn role_object_ref_name(
-    fields: &[&str],
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let uuid = fields.get(1)?.trim();
-    if !is_uuid_text(uuid) {
-        return None;
-    }
-    // Callers skip entries whose uuid is not in `object_refs` (see
-    // `parse_role_rights_blob`), so a miss here is a caller bug, not a
-    // dangling reference, and is refused rather than named after its uuid.
-    let base_name = object_refs.get(uuid).cloned()?;
+fn role_object_ref_name(fields: &[&str], base_name: &str) -> String {
     let Some((kind, _)) = base_name.split_once('.') else {
-        return Some(base_name);
+        return base_name.to_owned();
     };
     match role_nested_ref_suffix(kind, fields) {
-        Some((suffix, _)) => Some(format!("{base_name}.{suffix}")),
-        None => Some(base_name),
+        Some((suffix, _)) => format!("{base_name}.{suffix}"),
+        None => base_name.to_owned(),
     }
 }
 
@@ -272,6 +304,20 @@ pub fn role_rights_xml_from_blob(
 ) -> Option<String> {
     parse_role_rights_blob(bytes, object_refs, field_refs)
         .map(|rights| format_role_rights_xml(&rights))
+}
+
+/// Read a freshly written role against adoption information in the source tree.
+#[doc(hidden)]
+pub fn role_rights_xml_from_blob_with_source(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
+) -> Option<String> {
+    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |owner| {
+        source.is_adopted_object(owner).unwrap_or(false)
+    })
+    .map(|rights| format_role_rights_xml(&rights))
 }
 
 /// Name suffix (everything after `Kind.Name.`) and intra-owner print order of
@@ -823,6 +869,18 @@ pub(super) fn parse_role_restriction_field(
     if let Some((_, name)) = field_refs
         .iter()
         .find(|(uuid, _)| value.contains(uuid.as_str()))
+    {
+        return Some(name.clone());
+    }
+    if let Some(extension) = super::extension::active()
+        && let Some(base) = extension.base_indexes()
+        && let Some(fields) = split_1c_braced_fields(value, 0)
+        && let Some(reference) = fields
+            .get(1)
+            .and_then(|field| split_1c_braced_fields(field, 0))
+        && let [kind, uuid] = reference.as_slice()
+        && kind.trim() == DECLARED_FIELD_MARKER
+        && let Some(name) = base.role_field_refs.get(uuid.trim())
     {
         return Some(name.clone());
     }

@@ -16,11 +16,13 @@
     "mssql.config-schema.sha256": "49ab07a8ddb8c87ae1bdc47b1b5342dc2341dbf99cc777ede57ad8ec539bc0a3"
   },
   "capabilities": {
+    "mssql.extension.preview": "supported",
     "mssql.config.apply.initial": "supported",
     "mssql.config.apply.existing-catalog": "supported",
     "mssql.config.apply.existing-module.portable": "supported"
   },
   "evidence": [
+    "openspec/changes/preview-mssql-extension-load/design.md",
     "openspec/changes/replace-native-configuration-operations/evidence/initial-mssql-851529-20261203.md",
     "openspec/changes/replace-native-configuration-operations/design-mssql-retained-catalog-1529.md",
     "openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md",

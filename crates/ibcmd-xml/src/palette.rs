@@ -1,7 +1,7 @@
 //! Palette namespace lexical policy for XML exported to older source dialects.
 
 use crate::node::{AttributeKind, XmlElement, XmlNode};
-use crate::{LexicalPolicy, XmlReader, XmlWriter};
+use crate::{LexicalPolicy, XmlDocument, XmlReader, XmlWriter};
 
 const PALETTE_URI: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
 const DECLARATION: &str = " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"";
@@ -11,25 +11,30 @@ const DECLARATION: &str = " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palet
 /// Decoded QName values and text retain it, including entity-split text.
 /// Invalid XML, unresolved entities and uncertain content retain exact bytes.
 pub fn strip_unused_palette_namespace(content: Vec<u8>) -> Vec<u8> {
-    if !content
-        .windows(DECLARATION.len())
-        .any(|bytes| bytes == DECLARATION.as_bytes())
-    {
+    if !contains_native_palette_declaration(&content) {
         return content;
     }
     let Ok(document) = XmlReader::from_slice(&content) else {
         return content;
     };
+    without_unused_palette_namespace(&document)
+        .and_then(|document| XmlWriter::to_vec(&document, LexicalPolicy::Preserve).ok())
+        .unwrap_or(content)
+}
+
+pub(crate) fn contains_native_palette_declaration(xml: &[u8]) -> bool {
+    xml.windows(DECLARATION.len())
+        .any(|bytes| bytes == DECLARATION.as_bytes())
+}
+
+pub(crate) fn without_unused_palette_namespace(document: &XmlDocument) -> Option<XmlDocument> {
     if element_uses_palette(document.root())
         || nodes_use_palette(document.before_root())
         || nodes_use_palette(document.after_root())
     {
-        return content;
+        return None;
     }
-    let Some(root) = without_unused_declarations(document.root()) else {
-        return content;
-    };
-    XmlWriter::to_vec(&document.with_root(root), LexicalPolicy::Preserve).unwrap_or(content)
+    without_unused_declarations(document.root()).map(|root| document.with_root(root))
 }
 
 fn possible_palette_value(value: &str) -> bool {
