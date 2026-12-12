@@ -143,6 +143,7 @@ pub fn readback_difference(source: &[u8], exported: &[u8]) -> Option<String> {
                     *n += 1;
                     pending.push(Visit::Element(l, r, preserve, path.len(), *n))
                 }
+                (Some(XmlNode::Text(l)), Some(XmlNode::Text(r))) if l.value() == r.value() => {}
                 (l, r) if l == r => {}
                 (l, r) => {
                     pending.push(Visit::Content(l, r, path.len(), offset));
@@ -204,6 +205,14 @@ mod tests {
 
     #[test]
     fn readback_locates_nested_values_without_echoing_them() {
+        assert_eq!(
+            readback_difference(
+                b"<r><a>&amp;</a><b>x</b></r>",
+                b"<r><a>&#38;</a><b>y</b></r>"
+            )
+            .as_deref(),
+            Some("text node=/r/b[1] source_byte=15")
+        );
         let source = "\u{feff}<r>\n <a>я</a><a k='secret'>private</a></r>";
         let offset = source.find("<a k").unwrap();
         for (edit, kind, path) in [
