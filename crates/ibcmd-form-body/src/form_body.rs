@@ -15060,7 +15060,14 @@ fn parse_form_child_item_with_metadata_owners(
         // value lists, 122 register record sets, the rest single). No table
         // disagrees in either direction.
         allow_getting_current_row_url: if tag == FormTableSchema::XML_TAG
-            && (table_bound_to_dynamic_list || inherited_dynamic_list_table)
+            && (table_bound_to_dynamic_list || inherited_dynamic_list_table
+                // An adopted table can have no local DataPath in either
+                // snapshot. The writer emits these counted bag keys together
+                // for an explicit dynamic list, including the URL flag.
+                || (own_table_path_is_empty
+                    && parse_form_table_property_bag_bool(fields, TableBagKey::AutoRefresh).is_some()
+                    && form_table_property_bag_value(fields, TableBagKey::UpdateOnDataChange).is_some()
+                    && parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl).is_some()))
         {
             parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl)
                 .or_else(|| {

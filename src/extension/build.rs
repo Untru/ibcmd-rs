@@ -1165,7 +1165,7 @@ pub(crate) fn verify_source(
     Ok(())
 }
 
-fn form_source_roundtrip_matches(
+pub(crate) fn form_source_roundtrip_matches(
     root: &Path,
     relative: &str,
     expected: &[u8],

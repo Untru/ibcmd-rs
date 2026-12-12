@@ -24,6 +24,9 @@ pub use adopted_form_row_pictures::{
 mod form_choice_lists;
 mod inherited_form_bindings;
 pub use form_choice_lists::project_choice_list_readback;
+mod extension_forms;
+mod extension_readback;
+pub use extension_forms::extension_form_equal;
 mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
@@ -34,6 +37,7 @@ pub use adopted_form_commands::{
 pub use adopted_form_data_paths::project_inherited_form_dynamic_list_paths;
 pub use adopted_form_layout::project_inherited_form_layout;
 pub use adopted_form_titles::project_inherited_base_form_titles;
+pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 

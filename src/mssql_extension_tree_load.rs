@@ -892,6 +892,42 @@ fn under_prefixes(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
+/// A synthesized block state requires a matching side file in both trees.
+fn descriptor_readback(
+    path: &str,
+    source: &[u8],
+    output: &[u8],
+    expected: &Expected<'_>,
+    back: &BTreeSet<String>,
+) -> bool {
+    if matches!(
+        path.rsplit('/').next(),
+        Some("Help.xml" | "Picture.xml" | "Schedule.xml" | "CommandInterface.xml")
+    ) && path.contains("/Ext/")
+    {
+        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
+    }
+    if path.starts_with("Subsystems/") && path.contains("/Subsystems/") && !path.contains("/Ext/") {
+        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
+    }
+    if path != "Configuration.xml" && !metadata_descriptor(path, source) {
+        return false;
+    }
+    let stem = path.trim_end_matches(".xml");
+    let block = if stem.contains("/Forms/") {
+        Some(("Form", "Form.xml"))
+    } else if stem.starts_with("Catalogs/") || stem.starts_with("Documents/") {
+        Some(("ObjectModule", "ObjectModule.bsl"))
+    } else {
+        None
+    };
+    let verified = block.and_then(|(name, file)| {
+        let side = format!("{stem}/Ext/{file}");
+        (back.contains(&side) && expected.root_of(&side).join(&side).is_file()).then_some(name)
+    });
+    ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
+}
+
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
@@ -927,53 +963,84 @@ fn verify_export(
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                let accepted = if same_content(path, &left, &right)
-                    || expected.preserves_common_form_state(path, &left, &right, &back)
-                {
-                    true
-                } else if path
-                    .strip_prefix("Roles/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(_, body)| body == "Ext/Rights.xml")
-                {
-                    if rights_source.is_none() {
-                        let mut source = crate::module_blob::MetadataSourceContext::new(
-                            expected.tree.to_path_buf(),
-                        );
-                        if let Some(main) = main {
-                            crate::extension::base_context::install_source(&mut source, main)?;
+                let accepted =
+                    if same_content(path, &left, &right)
+                        || (path.ends_with("/Ext/Form.xml")
+                            && ibcmd_xml::source_defaults::extension_form_equal(
+                                &left,
+                                &right,
+                                path.starts_with("Documents/"),
+                            ))
+                        || expected.preserves_common_form_state(path, &left, &right, &back)
+                        || (path.ends_with(".xml")
+                            && descriptor_readback(path, &left, &right, expected, &back))
+                    {
+                        true
+                    } else if path
+                        .strip_prefix("Roles/")
+                        .and_then(|path| path.split_once('/'))
+                        .is_some_and(|(_, body)| body == "Ext/Rights.xml")
+                    {
+                        if rights_source.is_none() {
+                            let mut source = crate::module_blob::MetadataSourceContext::new(
+                                expected.tree.to_path_buf(),
+                            );
+                            if let Some(main) = main {
+                                crate::extension::base_context::install_source(&mut source, main)?;
+                            }
+                            rights_source = Some(source);
                         }
-                        rights_source = Some(source);
-                    }
-                    crate::compiler::bodies::role_rights_writer::source_input_matches(
-                        &left,
-                        &right,
-                        rights_source.as_ref().unwrap().role_rights_source(),
-                    )
-                    .unwrap_or(false)
-                } else if main.is_some() && path.ends_with(".xml") {
-                    if source_context.is_none() {
-                        source_context = Some(crate::metadata_model::DescriptorContext::new(
+                        crate::compiler::bodies::role_rights_writer::source_input_matches(
+                            &left,
+                            &right,
+                            rights_source.as_ref().unwrap().role_rights_source(),
+                        )
+                        .unwrap_or(false)
+                    } else if main.is_some() && path.ends_with(".xml") {
+                        if source_context.is_none() {
+                            source_context = Some(crate::metadata_model::DescriptorContext::new(
+                                expected.tree,
+                                source_version.as_str(),
+                            )?);
+                        }
+                        let context = source_context.as_ref().expect("source context initialized");
+                        (path.ends_with("/Ext/Form.xml")
+                        && crate::extension::build::form_source_roundtrip_matches(
                             expected.tree,
-                            source_version.as_str(),
-                        )?);
-                    }
-                    let context = source_context.as_ref().expect("source context initialized");
-                    crate::extension::build::source_equivalence::native_normalization(
-                        &left,
-                        &right,
-                        main,
-                        |name| context.index.generated_types.contains_key(name),
-                    )
-                } else {
-                    false
-                };
+                            path,
+                            &left,
+                            &right,
+                            context,
+                        )
+                        .unwrap_or(false))
+                        || crate::extension::build::source_equivalence::staged_descriptor_matches(
+                            &left,
+                            &right,
+                            main,
+                            |name| context.index.generated_types.contains_key(name),
+                            &|source,output|descriptor_readback(path,source,output,expected,&back),
+                        )
+                    } else {
+                        false
+                    };
                 if !accepted {
                     detail = Some(difference_detail(path, &left, &right));
                 }
                 accepted
             }
             (false, false) => true,
+            // An empty form module has no text in the form record. A
+            // missing form or even one authored byte must still fail.
+            (true, false)
+                if path.contains("/Forms/")
+                    && path
+                        .strip_suffix("/Form/Module.bsl")
+                        .is_some_and(|stem| back.contains(&format!("{stem}/Form.xml")))
+                    && std::fs::read(&want)
+                        .is_ok_and(|bytes| module_text_normalized(&bytes).is_empty()) =>
+            {
+                true
+            }
             (exists, _) => {
                 detail = Some(if exists { "missing-file" } else { "extra-file" }.to_owned());
                 false

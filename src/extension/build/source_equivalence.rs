@@ -170,7 +170,13 @@ impl<'a> Document<'a> {
     /// The separators are exact lexical whitespace. No qualifiers, members
     /// with attributes, comments or mixed text may be hidden by reordering.
     fn list_separators(&self, node: &Node) -> Option<Vec<&'a [u8]>> {
-        if node.children.len() < 2 || !node.attrs.is_empty() {
+        if node.children.len() < 2
+            || !(node.attrs.is_empty()
+                || (node.is(XR, b"ExtendValue")
+                    && node.attrs.len() == 1
+                    && node.attrs[0].0 == b"xsi:type"
+                    && node.attrs[0].1 == b"v8:TypeDescription"))
+        {
             return None;
         }
         let mut separators = Vec::with_capacity(node.children.len() + 1);
@@ -422,7 +428,21 @@ pub(crate) fn native_normalization(
     base: Option<&ResolvedIndexes>,
     has_own_type: impl Fn(&str) -> bool,
 ) -> bool {
-    compare(source, exported, base, has_own_type).unwrap_or(false)
+    compare(source, exported, base, has_own_type, None).unwrap_or(false)
+}
+
+type DescriptorMatch<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
+
+/// Compose the exact type bindings with extension-only descriptor defaults.
+/// Do not apply this projection when choosing files to compile.
+pub(crate) fn staged_descriptor_matches(
+    source: &[u8],
+    exported: &[u8],
+    base: Option<&ResolvedIndexes>,
+    has_own_type: impl Fn(&str) -> bool,
+    matches: &DescriptorMatch<'_>,
+) -> bool {
+    compare(source, exported, base, has_own_type, Some(matches)).unwrap_or(false)
 }
 
 /// A body supplied for an adopted common form can retain the active
@@ -489,6 +509,7 @@ fn compare(
     exported: &[u8],
     base: Option<&ResolvedIndexes>,
     has_own_type: impl Fn(&str) -> bool,
+    readback: Option<&DescriptorMatch<'_>>,
 ) -> Option<bool> {
     let input = Document::parse(source)?;
     let output = Document::parse(exported)?;
@@ -504,6 +525,14 @@ fn compare(
         return Some(false);
     }
     for (left, right) in source_events.into_iter().zip(output_events) {
+        if readback.is_some()
+            && let (Some(a), Some(b)) = (input.scalar(left), output.scalar(right))
+            && let Some((_, name)) = input.current_qname(a)
+            && output.current_qname(b) == Some(("cfg", name))
+        {
+            source_edits.push((a.span(), &exported[b.span()]));
+            continue;
+        }
         if source[left.span()] != exported[right.span()]
             && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
         {
@@ -512,6 +541,18 @@ fn compare(
     }
     for (left, right) in source_types.into_iter().zip(output_types) {
         if source[left.span()] == exported[right.span()] {
+            continue;
+        }
+        if readback.is_some()
+            && input.is_permutable_member_type(left)
+            && output.is_permutable_member_type(right)
+            && let ([_, i], [_, j]) = (left.children.as_slice(), right.children.as_slice())
+            && let (a, b) = (&input.nodes[*i], &output.nodes[*j])
+            && a.is(XR, b"ExtendValue")
+            && b.is(XR, b"ExtendValue")
+            && symbolic_type_permutation(&input, a, &output, b, base, &has_own_type)
+        {
+            source_edits.push((a.span(), &exported[b.span()]));
             continue;
         }
         if input.is_permutable_member_type(left)
@@ -528,6 +569,10 @@ fn compare(
                 let Some((_, name)) = input.current_qname(left_scalar) else {
                     continue;
                 };
+                if readback.is_some() && output.current_qname(right_scalar) == Some(("cfg", name)) {
+                    source_edits.push((left_scalar.span(), &exported[right_scalar.span()]));
+                    continue;
+                }
                 let exact_base_binding = !has_own_type(name)
                     && output.type_id(right_scalar).is_some_and(|id| {
                         base.and_then(|index| index.type_index.get(id))
@@ -734,7 +779,9 @@ fn compare(
     if source_edits.is_empty() && output_edits.is_empty() {
         return Some(false);
     }
-    Some(apply_replacements(source, source_edits)? == apply_replacements(exported, output_edits)?)
+    let left = apply_replacements(source, source_edits)?;
+    let right = apply_replacements(exported, output_edits)?;
+    Some(left == right || readback.is_some_and(|compare| compare(&left, &right)))
 }
 
 #[cfg(test)]
