@@ -35,3 +35,27 @@ SQL Server 17 database inside a rolled-back transaction. All fourteen
 key positions, uniqueness and clustering flags matched the plan.
 The database was removed and its absence checked. This exercised the
 generated DDL in isolation, without publishing the extension.
+
+## Combined change and database check
+
+On 2026-12-12, the Windows build of e8749f1a6 passed both whole-tree
+`mssql-load-extension --dry-run` checks on 8.3.27.2214 and 8.5.1.1150.
+Both ConfigCAS and ConfigCASSave retained their row counts and SQL checksums.
+These aggregate checks are not a cryptographic identity proof. No live
+application update was executed. The 8.5 case has no such indexed dimension.
+
+The new synthetic transition combines the indexed register with an own report.
+The initial extension is 1.2.0.4. The generator derives 1.2.0.21 from
+its indexed variant 1.2.0.7. The profile tests compile the CFE, read it back and compare the source files.
+A change to an existing WS definition is checked independently. Its addition,
+removal or an unrecognized WS body must still fail.
+
+On SQL Server 17 the full schema phase from the combined transition ran in
+a disposable 16 MiB database. The test populated the four service tables
+from the public plan's initial state and checked exact byte lengths and
+contents for both name ledgers and the new schema. All fourteen positions
+in the unique clustered and unique nonclustered keys matched the plan.
+Changing the target names row after planning yielded error 57500. The
+transaction was rolled back, and the database and scratch files were
+removed. This check covers the generated schema phase, not the remaining
+staging and activation transaction.
