@@ -733,7 +733,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     }
 
     // Child objects by kind, each collection in stored order.
-    let mut collections: HashMap<&str, &Brace> = HashMap::new();
+    let mut collections = HashMap::new();
     let count = usize::try_from(number(item(root, 2)?)?)
         .map_err(|_| anyhow!("negative collection count"))?;
     if count.checked_add(3) != Some(root.len()) {
@@ -743,17 +743,8 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         );
     }
     for collection in &root[3..] {
-        let fields = list(collection)?;
-        let declared = usize::try_from(number(item(fields, 1)?)?)
-            .map_err(|_| anyhow!("negative collection item count"))?;
-        if declared.checked_add(2) != Some(fields.len()) {
-            bail!(
-                "collection {} declared {declared} items, got {}",
-                atom(item(fields, 0)?)?,
-                fields.len().saturating_sub(2)
-            );
-        }
-        collections.insert(atom(item(fields, 0)?)?, collection);
+        let (class, members) = collection_members(collection)?;
+        collections.insert(class, members);
     }
     let mut children = el("ChildObjects");
     for tag in spec.children {
@@ -764,8 +755,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
             let Some(stored) = collections.get(class) else {
                 bail!("row has no collection {class}");
             };
-            let fields = list(stored)?;
-            for stored_item in &fields[2..] {
+            for stored_item in *stored {
                 children.children.push(decode_child(
                     kind,
                     &spec,
@@ -782,7 +772,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
             let Some(stored) = collections.get(class) else {
                 bail!("row has no collection {class}");
             };
-            if list(stored)?.len() != 2 {
+            if !stored.is_empty() {
                 bail!("empty-only collection {class} has unexpected items");
             }
         }
@@ -793,6 +783,23 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         .child(internal)
         .child(properties)
         .child(children))
+}
+
+/// Verify the entire collection before either reader visits its members.
+fn collection_members(collection: &Brace) -> Result<(&str, &[Brace])> {
+    let [class, count, members @ ..] = list(collection)? else {
+        bail!("incomplete collection header");
+    };
+    let class = atom(class)?;
+    let declared =
+        usize::try_from(number(count)?).map_err(|_| anyhow!("negative collection item count"))?;
+    if declared != members.len() {
+        bail!(
+            "collection {class} declared {declared} items, got {}",
+            members.len()
+        );
+    }
+    Ok((class, members))
 }
 
 /// The XML element kind a collection holds.
@@ -1394,10 +1401,9 @@ fn tabular_section(
             other => bail!("unknown tabular section property {other}"),
         }
     }
-    let attributes = list(item(fields, 2)?)?;
-    let count = number(item(attributes, 1)?)? as usize;
+    let (_, attributes) = collection_members(item(fields, 2)?)?;
     let mut children = el("ChildObjects");
-    for stored_attribute in attributes.iter().skip(2).take(count) {
+    for stored_attribute in attributes {
         let record = list(item(list(stored_attribute)?, 0)?)?;
         children.children.push(attribute(
             "Attribute",
@@ -1648,9 +1654,8 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                         });
                     }
                     out.children.push((section_full.clone(), head.uuid));
-                    let attributes = list(item(section, 2)?)?;
-                    let count = number(item(attributes, 1)?)? as usize;
-                    for stored_attribute in attributes.iter().skip(2).take(count) {
+                    let (_, attributes) = collection_members(item(section, 2)?)?;
+                    for stored_attribute in attributes {
                         let record = list(item(list(stored_attribute)?, 0)?)?;
                         let head = attribute_header(item(record, 1)?)?;
                         out.children

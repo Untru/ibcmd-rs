@@ -565,3 +565,92 @@ fn a_characteristic_without_a_source_compiles_to_nil_sources_and_reads_back() {
         "{xml}"
     );
 }
+
+#[test]
+fn chart_section_attribute_count_must_match_for_export_and_names() {
+    use super::brace::serialize_row;
+    use super::export::object_names;
+    use ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_SECTIONS;
+
+    let tree = Tree::new();
+    let context = tree.context();
+    let export = ExportContext {
+        names: NameIndex::from_config_index(&context.index),
+        version: "2.20".to_string(),
+        compat: compatibility(&context),
+    };
+    let chart = fixture("ChartOfAccounts");
+    let path = tree
+        .root
+        .join(chart.folder)
+        .join(format!("{}.xml", chart.stem));
+    // Reuse the numeric type and input controls, without register-specific properties.
+    let (_, fields) = fixture("AccountingRegister")
+        .xml
+        .split_once("<Resource uuid=")
+        .unwrap();
+    let (fields, _) = fields.split_once("<Balance>").unwrap();
+    let attribute = format!(
+        r#"<Attribute uuid={fields}<Indexing>DontIndex</Indexing>
+        <FullTextSearch>Use</FullTextSearch><DataHistory>DontUse</DataHistory></Properties></Attribute>"#
+    );
+    for child in [attribute.as_str(), ""] {
+        let section = format!(
+            r#"<ChildObjects><TabularSection uuid="e5000000-0000-4000-8000-000000000001">
+            <InternalInfo>
+              <GeneratedType category="TabularSection">
+                <TypeId>e5000000-0000-4000-8000-000000000002</TypeId>
+                <ValueId>e5000000-0000-4000-8000-000000000003</ValueId>
+              </GeneratedType>
+              <GeneratedType category="TabularSectionRow">
+                <TypeId>e5000000-0000-4000-8000-000000000004</TypeId>
+                <ValueId>e5000000-0000-4000-8000-000000000005</ValueId>
+              </GeneratedType>
+            </InternalInfo>
+            <Properties><Name>Rows</Name><FillChecking>DontCheck</FillChecking><LineNumberLength>5</LineNumberLength></Properties>
+            <ChildObjects>{child}</ChildObjects>
+        </TabularSection></ChildObjects>"#
+        );
+        let xml = chart.xml.replace("<ChildObjects/>", &section);
+        let bytes = compile_descriptor(chart.kind, &path, xml.as_bytes(), &context).unwrap();
+        let row = parse_row(&bytes).unwrap();
+        let result = export_descriptor(chart.kind, &bytes, &export).unwrap();
+        let names = object_names(chart.kind, &row).unwrap();
+        assert_eq!(result.contains("<Name>Сумма</Name>"), !child.is_empty());
+        assert_eq!(
+            names
+                .children
+                .iter()
+                .any(|(key, _)| key.ends_with(".Rows.Attribute.Сумма")),
+            !child.is_empty()
+        );
+
+        for declared in [0, 1, 2, -1, i64::MAX] {
+            if declared == i64::from(!child.is_empty()) {
+                continue;
+            }
+            let mut broken = row.clone();
+            let sections = broken
+                .as_list_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|part| {
+                    part.at(&[0]).and_then(Brace::as_atom) == Some(CHART_OF_ACCOUNTS_SECTIONS)
+                })
+                .unwrap()
+                .as_list_mut()
+                .unwrap();
+            let section = sections[2].as_list_mut().unwrap();
+            section[2].as_list_mut().unwrap()[1] = Brace::num(declared);
+            let xml = export_descriptor(chart.kind, &serialize_row(&broken), &export);
+            let index = object_names(chart.kind, &broken);
+            assert!(
+                xml.is_err() && index.is_err(),
+                "count {declared}, empty {}, XML accepted {}, names accepted {}",
+                child.is_empty(),
+                xml.is_ok(),
+                index.is_ok()
+            );
+        }
+    }
+}
