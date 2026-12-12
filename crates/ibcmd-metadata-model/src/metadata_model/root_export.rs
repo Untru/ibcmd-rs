@@ -904,7 +904,13 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     {
         bail!("unexpected split compatibility {compat_26}/{compat_43} for {shape:?}");
     }
-    if compat_26.max(compat_43) > platform.compatibility_packed() {
+    // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
+    // writer's extension mode. The complete native 2.20 root projects
+    // that mode to the reader's edition (corpus-group-behavior-combinations).
+    let retained_extension = shape == ConfigurationShape::V68
+        && (compat_26, compat_43) == (80327, 80501)
+        && compat_26 == platform.compatibility_packed();
+    if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
         bail!(
             "compatibility {} is newer than the platform the tree is written for ({platform})",
             compat_26.max(compat_43)
@@ -1601,6 +1607,21 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // The V68 row in corpus-group-behavior-combinations retains the
+        // extension mode of the 8.5 writer. The 8.3 reader still prints its
+        // own edition. Changing the configuration mode is not equivalent.
+        let (prefix, suffix) = text.rsplit_once("80327").unwrap();
+        let retained = format!("{prefix}80501{suffix}");
+        assert_eq!(
+            export_descriptor("Configuration", retained.as_bytes(), &context).unwrap(),
+            xml
+        );
+        for invalid in [
+            format!("{prefix}80502{suffix}"),
+            text.replacen("80327", "80501", 1),
+        ] {
+            assert!(export_descriptor("Configuration", invalid.as_bytes(), &context).is_err());
+        }
         // A non-staged V68 row storing an older compatibility in both fields 26
         // and 43 still prints the reading platform's edition for
         // ConfigurationExtensionCompatibilityMode (matching native 8.3.27.2214).
