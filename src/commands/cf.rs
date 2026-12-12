@@ -1294,15 +1294,17 @@ fn inspect_bootstrap_source_tree(
         }
         let path = entry.path().as_str();
         let matched = owners.iter().any(|(family, owner_dir)| {
-            let relative = if owner_dir.is_empty() {
-                path.strip_prefix("Ext/")
-            } else {
-                path.strip_prefix(owner_dir.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-            };
-            relative.is_some_and(|rel| {
-                registry.route_by_relative_path(family, rel).is_some() || rel.starts_with("Ext/")
-            })
+            if owner_dir.is_empty() {
+                // Configuration routes include Ext/ and have no owner directory.
+                // The child asset fallback must not admit arbitrary root files.
+                return registry.route_by_relative_path(family, path).is_some();
+            }
+            path.strip_prefix(owner_dir.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rel| {
+                    registry.route_by_relative_path(family, rel).is_some()
+                        || rel.starts_with("Ext/")
+                })
         });
         if matched {
             asset_files += 1;
