@@ -76,8 +76,11 @@ fn task() -> String {
     fields[45] = "1".into();
     fields[46] = "{1,{0,0}}".into();
     fields[47] = "{1,2,0}".into();
-    let collections = (0..6)
-        .map(|offset| format!("{{{},0}}", uuid(130 + offset)))
+    let collections = ibcmd_restructure::descriptor::layout("Task")
+        .unwrap()
+        .collections
+        .iter()
+        .map(|(class, _)| format!("{{{class},0}}"))
         .collect::<Vec<_>>()
         .join(",");
     format!("{{1,{{{}}},6,{collections}}}", fields.join(","))
@@ -85,9 +88,19 @@ fn task() -> String {
 
 fn accounting(collection: &str) -> String {
     let nil = "00000000-0000-0000-0000-000000000000";
-    let types = [nil; 14].join(",");
+    let types = (210..224).map(uuid).collect::<Vec<_>>().join(",");
+    let collections = [
+        "35b63b9d-0adf-4625-a047-10ae874c19a3",
+        "63405499-7491-4ce3-ac72-43433cbe4112",
+        "7162da60-f7fe-4d78-ad5d-e31700f9af18",
+        "9d28ee33-9c7e-4a1b-8f13-50aa9b36607b",
+        "d3b5d6eb-4ea2-4610-a3e2-624d4e815934",
+        "3daea016-69b7-4ed4-9453-127911372fe6",
+    ]
+    .map(|class| format!("{{{class},0}}"))
+    .join(",");
     format!(
-        "{{1,{{21,{types},{{0,{{3,{{1,0,{}}},\"Ledger\",{{0}},\"\",0,0,{nil},0}}}},1,1,{nil},{nil},0,0,0,1,{collection}}}}}",
+        "{{1,{{21,{types},{{0,{{3,{{1,0,{}}},\"Ledger\",{{0}},\"\",0,0,{nil},0}}}},1,1,{nil},{nil},0,0,0,1,{collection},{nil},{{0}},{{0}},{{0}},0}},6,{collections}}}",
         uuid(200)
     )
 }
@@ -142,5 +155,16 @@ fn cf_export_does_not_conflate_present_empty_accounting_collection_with_absence(
         assert_eq!(register.matches("<xr:StandardAttribute name=").count(), 11);
         assert!(register.contains("name=\"Account\""));
         assert!(!register.contains("name=\"RecordType\""));
+        assert_eq!(
+            register
+                .matches(
+                    "<xr:DataPath>AccountingRegister.Ledger.StandardAttribute.Account</xr:DataPath>"
+                )
+                .count(),
+            3
+        );
+        for index in 1..=3 {
+            assert!(register.contains(&format!("<xr:LinkItem>{index}</xr:LinkItem>")));
+        }
     }
 }

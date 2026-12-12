@@ -700,7 +700,7 @@ fn a_mixed_adopted_edit_is_verified_before_the_destination_is_touched() {
 }
 
 #[test]
-fn removing_an_existing_attribute_from_an_adopted_document_is_refused() {
+fn removing_an_existing_attribute_from_an_adopted_document_verifies_the_edited_tree() {
     let (base, tree) = exported(
         "adopted/document_children",
         "input.cfe",
@@ -711,15 +711,26 @@ fn removing_an_existing_attribute_from_an_adopted_document_is_refused() {
     let start = source.find("\t\t\t<Attribute ").unwrap();
     let end_tag = "\t\t\t</Attribute>";
     let end = start + source[start..].find(end_tag).unwrap() + end_tag.len();
-    source.replace_range(start..end, "");
-    fs::write(xml, source).unwrap();
+    // Leaving a blank line is a separate byte-level change. Verification
+    // must still reject it and leave the destination unpublished.
+    let mut extra_line = source.clone();
+    extra_line.replace_range(start..end, "");
+    fs::write(&xml, extra_line).unwrap();
     let out = fresh_output("compiled-removed-adoption-out", "cfe");
     let run = load(&tree, &out, &base);
     assert!(!run.status.success());
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains("Documents/Документ.xml"), "{stderr}");
-    assert!(stderr.contains("adopted object"), "{stderr}");
+    assert!(
+        stderr.contains("does not export back to the edited tree"),
+        "{stderr}"
+    );
     assert!(!out.exists());
+
+    let next_line = end + source[end..].find('\n').unwrap() + 1;
+    source.replace_range(start..next_line, "");
+    fs::write(&xml, source).unwrap();
+    assert_loads_back_objects(&tree, &base, "compiled-remove-attribute", "cfe");
 }
 
 #[test]

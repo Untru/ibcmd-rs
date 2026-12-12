@@ -1451,10 +1451,14 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             )
         })
     {
-        return Ok(
-            morph1c_pipeline::dcs_qname_semantic_bytes(a).map_err(EdtError::new)?
-                == morph1c_pipeline::dcs_qname_semantic_bytes(b).map_err(EdtError::new)?,
-        );
+        // XML 1.0 normalizes physical CRLF and CR before parsing.
+        // Keep numeric character references untouched.
+        let normalized = |input: &[u8]| {
+            let text = std::str::from_utf8(input).map_err(EdtError::source)?;
+            let xml = text.replace("\r\n", "\n").replace('\r', "\n");
+            morph1c_pipeline::dcs_qname_semantic_bytes(xml.as_bytes()).map_err(EdtError::new)
+        };
+        return Ok(normalized(a)? == normalized(b)?);
     }
     if relative == format!("Ext/{}", formats_xml::md_picture::RESOURCE) {
         return Ok(formats_xml::md_picture::same_resource(a, b));
@@ -1985,6 +1989,22 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dcs_normalizes_physical_line_breaks_but_preserves_character_references() {
+        let path = "CommonTemplates/Example/Ext/Template.xml";
+        let xml = |line: &str| {
+            format!(
+                r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"><query>one{line}two</query></DataCompositionSchema>"#
+            )
+        };
+        let same =
+            |line: &str| same_body_bytes(path, xml("\n").as_bytes(), xml(line).as_bytes()).unwrap();
+        assert!(same("\r\n"));
+        assert!(same("\r"));
+        assert!(!same(" "));
+        assert!(!same("&#13;"));
+    }
 
     fn admission_options(edt_version: &str, xml_dialect: &str) -> ConversionOptions {
         ConversionOptions {

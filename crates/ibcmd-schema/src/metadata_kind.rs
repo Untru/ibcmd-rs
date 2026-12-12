@@ -18,7 +18,26 @@ pub const REPORT_KIND: &str = "Report";
 pub const DATA_PROCESSOR_KIND: &str = "DataProcessor";
 pub const TASK_KIND: &str = "Task";
 pub const BUSINESS_PROCESS_KIND: &str = "BusinessProcess";
+pub const CHART_OF_CALCULATION_TYPES_KIND: &str = "ChartOfCalculationTypes";
 pub const CHART_OF_ACCOUNTS_KIND: &str = "ChartOfAccounts";
+/// Owner collections and LineNumber marker in the EDS matrix chart of accounts.
+pub const CHART_OF_ACCOUNTS_COMMANDS: &str = "0df30176-6865-4787-9fc8-609eb144174f";
+pub const CHART_OF_ACCOUNTS_FORMS: &str = "5372e285-03db-4f8c-8565-fe56f1aea40e";
+pub const CHART_OF_ACCOUNTS_ATTRIBUTES: &str = "6e65cbf5-daa8-4d8d-bef8-59723f4e5777";
+pub const CHART_OF_ACCOUNTS_FLAGS: &str = "78bd1243-c4df-46c3-8138-e147465cb9a4";
+pub const CHART_OF_ACCOUNTS_EXT_DIMENSION_FLAGS: &str = "c70ca527-5042-4cad-a315-dcb4007e32a3";
+/// XML order differs from physical collection order.
+pub const CHART_OF_ACCOUNTS_CHILDREN: &[&str] = &[
+    "Attribute",
+    TABULAR_SECTION_KIND,
+    "AccountingFlag",
+    "ExtDimensionAccountingFlag",
+    "Form",
+    "Template",
+    "Command",
+];
+pub const CHART_OF_ACCOUNTS_SECTIONS: &str = "4c7fec95-d1bd-4508-8a01-f1db090d9af8";
+pub const CHART_OF_ACCOUNTS_LINE_NUMBER: i64 = -16;
 pub const CHART_OF_CHARACTERISTIC_TYPES_KIND: &str = "ChartOfCharacteristicTypes";
 pub const DOCUMENT_JOURNAL_KIND: &str = "DocumentJournal";
 pub const ENUM_KIND: &str = "Enum";
