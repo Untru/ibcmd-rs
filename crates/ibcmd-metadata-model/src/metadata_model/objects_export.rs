@@ -1186,13 +1186,13 @@ fn decode_child(
         Coll::TabularSections {
             wrapper,
             attribute: attribute_wrapper,
-            ..
+            attribute_class,
         } => {
             let wrapper = if modern { wrapper.modern } else { wrapper.old };
             tabular_section(
                 kind,
                 spec,
-                stored,
+                section_parts(stored, attribute_class)?,
                 wrapper,
                 attribute_wrapper,
                 owner,
@@ -1324,17 +1324,30 @@ fn attribute(
 
 /// `{<wrapped>,1,{<attribute class>,<n>,<attribute>...}}`.
 #[allow(clippy::too_many_arguments)]
+/// Each section owns exactly one collection, of the class specified by its layout.
+fn section_parts<'a>(stored: &'a Brace, expected: &str) -> Result<(&'a [Brace], &'a [Brace])> {
+    let [wrapped, count, collection] = list(stored)? else {
+        bail!("expected a single tabular section attribute collection");
+    };
+    if atom(count)? != "1" {
+        bail!("invalid tabular section collection count");
+    }
+    let (class, attributes) = collection_members(collection)?;
+    if class != expected {
+        bail!("unexpected tabular section attribute class {class}, expected {expected}");
+    }
+    Ok((list(wrapped)?, attributes))
+}
+
 fn tabular_section(
     kind: &str,
     spec: &Spec,
-    stored: &Brace,
+    (wrapped, attributes): (&[Brace], &[Brace]),
     wrapper: TsWrapper,
     attribute_wrapper: AttributeWrapper,
     owner: Owner<'_>,
     context: &ExportContext,
 ) -> Result<Element> {
-    let fields = list(stored)?;
-    let wrapped = list(item(fields, 0)?)?;
     let record = list(item(wrapped, 1)?)?;
     if atom(item(record, 0)?)? != "11" {
         bail!("not a tabular section record: {}", short(item(wrapped, 1)?));
@@ -1401,7 +1414,6 @@ fn tabular_section(
             other => bail!("unknown tabular section property {other}"),
         }
     }
-    let (_, attributes) = collection_members(item(fields, 2)?)?;
     let mut children = el("ChildObjects");
     for stored_attribute in attributes {
         let record = list(item(list(stored_attribute)?, 0)?)?;
@@ -1634,9 +1646,11 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                     out.children
                         .push((format!("{full_name}.EnumValue.{}", head.name), head.uuid));
                 }
-                Coll::TabularSections { .. } => {
-                    let section = list(stored_item)?;
-                    let record = list(item(list(item(section, 0)?)?, 1)?)?;
+                Coll::TabularSections {
+                    attribute_class, ..
+                } => {
+                    let (wrapped, attributes) = section_parts(stored_item, attribute_class)?;
+                    let record = list(item(wrapped, 1)?)?;
                     let head = header(item(list(item(record, 5)?)?, 1)?)?;
                     let section_full = format!("{full_name}.TabularSection.{}", head.name);
                     for (category, type_index) in [("TabularSection", 1), ("TabularSectionRow", 3)]
@@ -1654,7 +1668,6 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                         });
                     }
                     out.children.push((section_full.clone(), head.uuid));
-                    let (_, attributes) = collection_members(item(section, 2)?)?;
                     for stored_attribute in attributes {
                         let record = list(item(list(stored_attribute)?, 0)?)?;
                         let head = attribute_header(item(record, 1)?)?;

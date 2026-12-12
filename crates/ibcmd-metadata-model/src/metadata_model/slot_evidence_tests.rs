@@ -625,10 +625,7 @@ fn chart_section_attribute_count_must_match_for_export_and_names() {
             !child.is_empty()
         );
 
-        for declared in [0, 1, 2, -1, i64::MAX] {
-            if declared == i64::from(!child.is_empty()) {
-                continue;
-            }
+        let rejects = |corrupt: &dyn Fn(&mut Vec<Brace>), reason: &str| {
             let mut broken = row.clone();
             let sections = broken
                 .as_list_mut()
@@ -641,16 +638,40 @@ fn chart_section_attribute_count_must_match_for_export_and_names() {
                 .as_list_mut()
                 .unwrap();
             let section = sections[2].as_list_mut().unwrap();
-            section[2].as_list_mut().unwrap()[1] = Brace::num(declared);
+            corrupt(section);
             let xml = export_descriptor(chart.kind, &serialize_row(&broken), &export);
             let index = object_names(chart.kind, &broken);
             assert!(
                 xml.is_err() && index.is_err(),
-                "count {declared}, empty {}, XML accepted {}, names accepted {}",
+                "{reason}, empty {}, XML accepted {}, names accepted {}",
                 child.is_empty(),
                 xml.is_ok(),
                 index.is_ok()
             );
+        };
+        for declared in [0, 1, 2, -1, i64::MAX] {
+            if declared != i64::from(!child.is_empty()) {
+                rejects(
+                    &|s| s[2].as_list_mut().unwrap()[1] = Brace::num(declared),
+                    &format!("attribute count {declared}"),
+                );
+            }
         }
+        rejects(
+            &|s| {
+                s[1] = Brace::num(2);
+                let second = s[2].clone();
+                let first = s[2].as_list_mut().unwrap();
+                first.truncate(2);
+                first[1] = Brace::num(0);
+                s.push(second);
+            },
+            "second collection",
+        );
+        rejects(&|s| s[1] = Brace::num(0), "no declared collection");
+        rejects(
+            &|s| s[2].as_list_mut().unwrap()[0] = Brace::nil_uuid(),
+            "unexpected attribute class",
+        );
     }
 }
