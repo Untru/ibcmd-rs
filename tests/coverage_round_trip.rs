@@ -1505,3 +1505,7 @@ fn legacy_catalog_standard_attributes_without_reduction_mode_match_native_defaul
         read_tree(&native).get("Catalogs/Cov_Connections.xml")
     );
 }
+
+include!("common/extension_plan.rs");
+#[path = "common/extension_transitions.rs"]
+mod extension_transitions;
