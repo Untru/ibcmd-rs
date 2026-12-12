@@ -579,6 +579,8 @@ fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
         || (path == "Configuration.xml" && ibcmd_xml::equal_ignoring_source_formatting(left, right))
         || (path.ends_with("/Ext/Form.xml")
             && ibcmd_xml::source_defaults::form_source_input_equal(left, right))
+        || (path.ends_with("/Ext/Template.xml")
+            && ibcmd_xml::dcs_template_source_equivalent(left, right))
         || (metadata_descriptor(path, left)
             && ibcmd_xml::source_defaults::metadata_source_input_equal(left, right))
 }
@@ -864,6 +866,7 @@ fn verify_export(
     }
     let mut differ = Vec::new();
     let mut source_context = None;
+    let mut rights_source = None;
     for path in &paths {
         if path == CONFIG_DUMP_INFO {
             continue;
@@ -875,6 +878,26 @@ fn verify_export(
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
                 if same_content(path, &left, &right) {
                     true
+                } else if path
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, body)| body == "Ext/Rights.xml")
+                {
+                    if rights_source.is_none() {
+                        let mut source = crate::module_blob::MetadataSourceContext::new(
+                            expected.tree.to_path_buf(),
+                        );
+                        if let Some(main) = main {
+                            crate::extension::base_context::install_source(&mut source, main)?;
+                        }
+                        rights_source = Some(source);
+                    }
+                    crate::compiler::bodies::role_rights_writer::source_input_matches(
+                        &left,
+                        &right,
+                        rights_source.as_ref().unwrap().role_rights_source(),
+                    )
+                    .unwrap_or(false)
                 } else if main.is_some() && path.ends_with(".xml") {
                     if source_context.is_none() {
                         source_context = Some(crate::metadata_model::DescriptorContext::new(

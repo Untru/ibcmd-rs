@@ -153,9 +153,10 @@ fn normalized(
     edition: &str,
     body: bool,
     descriptor_form: bool,
-    parent: &str,
-    depth: usize,
+    (parent, depth, base_snapshot): (&str, usize, bool),
 ) -> XmlElement {
+    let base_snapshot = base_snapshot
+        || (body && depth == 1 && parent == "Form" && expected.name().raw() == "BaseForm");
     let mut children = expected
         .children()
         .iter()
@@ -166,8 +167,7 @@ fn normalized(
                 edition,
                 body,
                 descriptor_form,
-                expected.name().raw(),
-                depth + 1,
+                (expected.name().raw(), depth + 1, base_snapshot),
             )),
             _ => n.clone(),
         })
@@ -200,6 +200,24 @@ fn normalized(
             "UseInInterfaceCompatibilityMode",
             ibcmd_schema::external_named::FORM_INTERFACE_COMPATIBILITY_DEFAULT,
         );
+    }
+    // The inherited snapshot's ordinary handler block reads back with an
+    // explicit Before call type in an extension. The handler is still checked.
+    if edition == "2.21"
+        && base_snapshot
+        && matches!(
+            (parent, expected.name().raw()),
+            ("Events", "Event") | ("Command", "Action")
+        )
+        && attr(expected, "callType").is_none()
+        && actual.and_then(|node| attr(node, "callType")) == Some("Before")
+    {
+        let mut attributes = expected.attributes().to_vec();
+        attributes.push(Attribute::ordinary(
+            QName::new("callType").expect("static XML name"),
+            "Before".to_owned(),
+        ));
+        return XmlElement::with_parts(expected.name().clone(), attributes, children);
     }
     expected.with_children(children)
 }
@@ -238,8 +256,7 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         edition,
         body,
         descriptor_form,
-        "",
-        0,
+        ("", 0, false),
     );
     documents_equal(&expected.with_root(completed), &actual)
 }
@@ -247,6 +264,40 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
+}
+
+#[cfg(test)]
+#[test]
+fn inherited_snapshot_admits_only_default_before_call_types() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+        <BaseForm version="2.21"><Events><Event name="OnOpen">Open</Event></Events>
+        <Commands><Command name="Run"><Action>Execute</Action></Command></Commands></BaseForm>
+        </Form>"#;
+    let exported = source
+        .replace("<Event ", "<Event callType=\"Before\" ")
+        .replace("<Action>", "<Action callType=\"Before\">");
+    assert!(form_source_input_equal(
+        source.as_bytes(),
+        exported.as_bytes()
+    ));
+    assert!(!form_source_input_equal(
+        source.as_bytes(),
+        exported.replace("Before", "After").as_bytes(),
+    ));
+    assert!(!form_source_input_equal(
+        source.as_bytes(),
+        exported
+            .replace(">Execute<", ">DifferentHandler<")
+            .as_bytes(),
+    ));
+    let without_snapshot = |text: &str| {
+        text.replace("<BaseForm version=\"2.21\">", "")
+            .replace("</BaseForm>", "")
+    };
+    assert!(!form_source_input_equal(
+        without_snapshot(source).as_bytes(),
+        without_snapshot(&exported).as_bytes(),
+    ));
 }
 /// Metadata descriptor equivalence; the 2.21 Form compatibility mode is the
 /// only completed property. Opaque XML resources never use this comparison.

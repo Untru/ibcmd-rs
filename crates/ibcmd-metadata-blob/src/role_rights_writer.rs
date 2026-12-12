@@ -585,7 +585,8 @@ fn restriction_field(
             ));
         }
         field_refs.insert(uuid.clone(), field.to_string());
-        return Ok(format!("{{\r\n{{0}},\r\n{{0,{uuid}}}\r\n}}"));
+        let declared = ibcmd_schema::role_rights::DECLARED_FIELD_MARKER;
+        return Ok(format!("{{\r\n{{0}},\r\n{{{declared},{uuid}}}\r\n}}"));
     }
     let kind = object.split('.').next().unwrap_or_default();
     if object.matches('.').count() == 1
@@ -664,11 +665,11 @@ impl ResolvedObject {
                     "{{1,{},0,{}}}",
                     self.uuid,
                     if self.adopted {
-                        3
+                        ibcmd_schema::role_rights::ADOPTED_OBJECT_MARKER
                     } else if *field {
-                        1
+                        "1"
                     } else {
-                        0
+                        "0"
                     }
                 )
             }
@@ -677,7 +678,12 @@ impl ResolvedObject {
                 for (slot, family) in slots {
                     text.push_str(&format!(",\r\n{{{slot},{family}}}"));
                 }
-                text.push_str(if self.adopted { ",3}" } else { ",1}" });
+                let marker = if self.adopted {
+                    ibcmd_schema::role_rights::ADOPTED_OBJECT_MARKER
+                } else {
+                    "1"
+                };
+                text.push_str(&format!(",{marker}}}"));
                 text
             }
         }
@@ -1205,12 +1211,13 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// Attribute.A`) is walked down that tree. Top-level objects, the
 /// configuration, nested subsystems and recalculations are files of their
 /// own.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SourceTreeRoleRightsSource {
     root: PathBuf,
-    files: Mutex<HashMap<PathBuf, Option<Arc<UuidNode>>>>,
+    files: Arc<Mutex<HashMap<PathBuf, Option<Arc<UuidNode>>>>>,
     /// Files already in memory (`MetadataSourceContext::with_preloaded`).
     preloaded: crate::PreloadedSourceFiles,
+    external_objects: Arc<HashMap<String, String>>,
 }
 
 #[derive(Debug)]
@@ -1234,39 +1241,51 @@ impl SourceTreeRoleRightsSource {
     ) -> Self {
         Self {
             root: root.into(),
-            files: Mutex::new(HashMap::new()),
+            files: Arc::default(),
             preloaded,
+            external_objects: Arc::default(),
         }
+    }
+
+    pub(crate) fn set_external_objects(&mut self, objects: Arc<HashMap<String, String>>) {
+        self.external_objects = objects;
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    fn file(&self, path: PathBuf) -> Option<Arc<UuidNode>> {
+    fn file(&self, path: PathBuf) -> Result<Option<Arc<UuidNode>>, String> {
         if let Ok(files) = self.files.lock()
             && let Some(found) = files.get(&path)
         {
-            return found.clone();
+            return Ok(found.clone());
         }
-        let parsed = match self.preloaded.0.get(&path) {
-            Some(xml) => parse_uuid_tree(xml),
-            None => std::fs::read(&path)
-                .ok()
-                .and_then(|xml| parse_uuid_tree(&xml)),
-        }
-        .map(Arc::new);
+        let parse = |xml: &[u8]| {
+            parse_uuid_tree(xml)
+                .map(Arc::new)
+                .ok_or_else(|| format!("invalid metadata file {}", path.display()))
+        };
+        let parsed = if let Some(xml) = self.preloaded.0.get(&path) {
+            Some(parse(xml)?)
+        } else {
+            match std::fs::read(&path) {
+                Ok(xml) => Some(parse(&xml)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            }
+        };
         if let Ok(mut files) = self.files.lock() {
             files.insert(path, parsed.clone());
         }
-        parsed
+        Ok(parsed)
     }
 
     /// The node an object's own file declares, and the remaining child path.
     fn object_node<'a>(
         &self,
         parts: &'a [&'a str],
-    ) -> Result<(Arc<UuidNode>, &'a [&'a str]), String> {
+    ) -> Result<Option<(Arc<UuidNode>, &'a [&'a str])>, String> {
         let kind = parts[0];
         let (path, consumed) = if kind == "Configuration" {
             (self.root.join("Configuration.xml"), 2)
@@ -1307,9 +1326,9 @@ impl SourceTreeRoleRightsSource {
                 .ok_or_else(|| format!("no source folder for {kind}"))?;
             (self.root.join(folder).join(format!("{}.xml", parts[1])), 2)
         };
-        let node = self
-            .file(path.clone())
-            .ok_or_else(|| format!("no readable metadata file {}", path.display()))?;
+        let Some(node) = self.file(path.clone())? else {
+            return Ok(None);
+        };
         let expected_tag = parts[consumed - 2];
         let expected_name = parts[consumed - 1];
         if node.tag != expected_tag || node.name != expected_name {
@@ -1320,7 +1339,14 @@ impl SourceTreeRoleRightsSource {
                 node.name
             ));
         }
-        Ok((node, &parts[consumed..]))
+        Ok(Some((node, &parts[consumed..])))
+    }
+
+    fn external_uuid(&self, reference: &str) -> Result<&str, String> {
+        self.external_objects
+            .get(reference)
+            .map(String::as_str)
+            .ok_or_else(|| format!("no local descriptor or unique main reference for {reference}"))
     }
 }
 
@@ -1330,7 +1356,9 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         if parts.len() < 2 || parts.len() % 2 != 0 {
             return Err(format!("malformed reference {reference}"));
         }
-        let (node, rest) = self.object_node(&parts)?;
+        let Some((node, rest)) = self.object_node(&parts)? else {
+            return self.external_uuid(reference).map(str::to_owned);
+        };
         let mut current = node.as_ref();
         for pair in rest.chunks(2) {
             current = unique_child(current, |child| {
@@ -1346,10 +1374,21 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         if parts.len() < 2 || parts.len() % 2 != 0 {
             return Err(format!("malformed reference {reference}"));
         }
-        let (node, rest) = self.object_node(&parts)?;
+        let standard_member =
+            |pair: &[&str]| ibcmd_schema::role_rights::is_standard_member_kind(pair[0]);
+        let Some((node, rest)) = self.object_node(&parts)? else {
+            let owner_end = parts
+                .chunks_exact(2)
+                .position(standard_member)
+                .map_or(parts.len(), |index| index * 2);
+            // A role can name an object of the main configuration directly.
+            // Its reference uses the same granted-only marker as an adoption.
+            self.external_uuid(&parts[..owner_end].join("."))?;
+            return Ok(true);
+        };
         let mut current = node.as_ref();
         for pair in rest.chunks(2) {
-            if matches!(pair[0], "StandardAttribute" | "StandardTabularSection") {
+            if standard_member(pair) {
                 return Ok(current.adopted);
             }
             current = unique_child(current, |child| {
@@ -1365,7 +1404,27 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         if parts.len() < 2 || parts.len() % 2 != 0 {
             return Err(format!("malformed reference {object}"));
         }
-        let (node, rest) = self.object_node(&parts)?;
+        let Some((node, rest)) = self.object_node(&parts)? else {
+            self.external_uuid(object)?;
+            let mut matches = [
+                "Attribute",
+                "Dimension",
+                "Resource",
+                "AccountingFlag",
+                "ExtDimensionAccountingFlag",
+                "AddressingAttribute",
+            ]
+            .into_iter()
+            .filter_map(|kind| {
+                self.external_objects
+                    .get(&format!("{object}.{kind}.{field}"))
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(format!("{object} declares {field} more than once"));
+            }
+            return Ok(first.cloned());
+        };
         let mut current = node.as_ref();
         for pair in rest.chunks(2) {
             current = unique_child(current, |child| {

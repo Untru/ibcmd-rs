@@ -1411,6 +1411,7 @@ pub(super) fn template_body_source_asset(
 pub(super) fn declared_form_types(
     metadata_texts: &[MetadataTextRow],
 ) -> BTreeMap<String, DeclaredFormType> {
+    let extension = super::extension::active();
     let mut types = BTreeMap::new();
     for row in metadata_texts {
         if !is_form_metadata_text(&row.text, &row.file_name)
@@ -1418,7 +1419,16 @@ pub(super) fn declared_form_types(
         {
             continue;
         }
-        if let Some(form_type) = parse_declared_form_type(&row.text, &row.file_name) {
+        let inherited = extension.as_ref().and_then(|extension| {
+            if row.kind.as_deref() == Some(ibcmd_schema::metadata_kind::COMMON_FORM_KIND) {
+                extension.inherited_common_form_type(&row.file_name)
+            } else {
+                None
+            }
+        });
+        if let Some(form_type) =
+            inherited.or_else(|| parse_declared_form_type(&row.text, &row.file_name))
+        {
             types.insert(row.file_name.clone(), form_type);
         }
     }

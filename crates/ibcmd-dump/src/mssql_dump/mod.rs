@@ -159,7 +159,7 @@ mod refs;
 #[doc(hidden)]
 pub mod role_rights;
 #[doc(hidden)]
-pub use role_rights::role_rights_xml_from_blob;
+pub use role_rights::{role_rights_xml_from_blob, role_rights_xml_from_blob_with_source};
 mod selected;
 mod source_asset_diagnostics;
 mod source_assets;

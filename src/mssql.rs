@@ -7161,31 +7161,46 @@ fn prepare_form_body_row(
         None
     };
     let form_item_assets_root = form_path.with_extension("").join("Items");
-    // An extension's adopted form, compiled offline against its base row
-    // (`cf load`): the form, its interceptors' call types, the base form.
-    if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
+    let base = if form_xml.is_empty() || base_free(sql) {
+        None
+    } else {
+        read_config_blob(sql, database, &body_id)
+            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
+    };
+    // Preserve a stored inherited snapshot when patching an adopted form.
+    // A descriptor-only adoption can acquire a body during the update. In
+    // that case the native writer compiles the supplied layout and BaseForm.
+    let adoption_metadata = (CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
         && !base_free(sql)
-        && offline_compile::requires_adoption_adapter(
-            &form_xml,
-            &read_stage_source(source, xml_path)?,
-        )?
+        && !form_xml.is_empty())
+    .then(|| read_stage_source(source, xml_path))
+    .transpose()?;
+    if let Some(metadata) = adoption_metadata.as_deref()
+        && offline_compile::requires_adoption_adapter(&form_xml, metadata)?
     {
-        let base_body = fetch_config_blob(sql, database, &body_id)?;
-        let items_root = form_path.with_file_name("Form").join("Items");
-        let blob = offline_compile::adopted_form_body(
-            &form_xml,
-            module_text.as_deref(),
-            source.map(|source| source as &dyn MetadataSource),
-            Some(items_root.as_path()),
-            &base_body,
-        )
-        .with_context(|| format!("failed to compile the adopted form {}", form_path.display()))?;
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob_sha256: hex_sha256(&blob),
-            blob,
-        }]);
+        if let Some(base_body) = base.as_deref() {
+            let items_root = form_path.with_file_name("Form").join("Items");
+            let blob = offline_compile::adopted_form_body(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(items_root.as_path()),
+                base_body,
+            )
+            .with_context(|| {
+                format!("failed to compile the adopted form {}", form_path.display())
+            })?;
+            return Ok(vec![PreparedMetadataBodyStage {
+                body_id,
+                path: form_path,
+                blob_sha256: hex_sha256(&blob),
+                blob,
+            }]);
+        }
+        anyhow::ensure!(
+            crate::extension::inherited_form_body::adopted_form_base_uuid(metadata)?.is_some(),
+            "Config row not found: {body_id}; the form has no valid inherited form reference"
+        );
     }
     // The native writer compiles a Form.xml from the source alone and is the
     // first choice for every form: every verified load-and-export cycle
@@ -7195,12 +7210,6 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
-    let base = if form_xml.is_empty() || base_free(sql) {
-        None
-    } else {
-        read_config_blob(sql, database, &body_id)
-            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
-    };
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
         source.filter(|source| source.has_external_form_sources())
@@ -7435,24 +7444,22 @@ fn prepare_role_rights_body_row(
         .with_context(|| format!("failed to read Role rights XML {}", body_path.display()))?;
     // The base-free writer compiles the row from the source alone and is the
     // first choice; a role it refuses falls back to patching the active row.
-    if let Some(source) = source
-        && let Ok(packed) = pack_role_rights_blob_base_free(&xml, source)
-    {
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: body_path,
-            blob: packed.blob,
-            blob_sha256: packed.output_sha256,
-        }]);
-    }
+    let refusal = if let Some(source) = source {
+        match pack_role_rights_blob_base_free(&xml, source) {
+            Ok(packed) => {
+                return Ok(vec![PreparedMetadataBodyStage {
+                    body_id,
+                    path: body_path,
+                    blob: packed.blob,
+                    blob_sha256: packed.output_sha256,
+                }]);
+            }
+            Err(error) => format!("{error:#}"),
+        }
+    } else {
+        "no source tree to resolve names against".to_owned()
+    };
     if base_free(sql) {
-        let refusal = match source {
-            Some(source) => match pack_role_rights_blob_base_free(&xml, source) {
-                Ok(_) => "the writer accepted it on a second run".to_string(),
-                Err(error) => format!("{error:#}"),
-            },
-            None => "no source tree to resolve names against".to_string(),
-        };
         bail!(
             "{BASE_FREE_MISSING_ROW} {body_id}: the base-free rights writer refuses it: {refusal}"
         );
@@ -7461,7 +7468,12 @@ fn prepare_role_rights_body_row(
     let required = classify_required_base(axes, &body_id, &body_path, &reason, "Role Rights")?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_role_rights_blob_from_xml_with_source(&base_body, &xml, source)
-        .with_context(|| format!("failed to pack Role rights {}", body_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to pack Role rights {} ({refusal})",
+                body_path.display()
+            )
+        })?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,
