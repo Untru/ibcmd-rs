@@ -3,6 +3,10 @@
 //! and enum codes, `<drawing>` picture-size codes, fill patterns, report style
 //! colors, and protocol UUID/namespace constants.
 
+/// Spreadsheet page break lists in their serialized order.
+pub const VERTICAL_PAGE_BREAK: &str = "verticalPageBreak";
+pub const HORIZONTAL_PAGE_BREAK: &str = "horizontalPageBreak";
+
 pub const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
 pub const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
 pub const REFERENCE_VALUE_TYPE: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
