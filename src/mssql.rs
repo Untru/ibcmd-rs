@@ -109,6 +109,7 @@ mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
 pub(crate) mod empty_stage;
 pub mod files_stage;
+mod form_representation;
 pub(crate) mod offline_compile;
 mod override_stage;
 mod patch_refusal;
@@ -5866,7 +5867,7 @@ fn prepare_metadata_kind_body_rows(
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
         "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, properties, source, axes)
+            prepare_form_body_row(sql, database, xml_path, xml, properties, source, axes)
         }
         "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
         _ => Ok(Vec::new()),
@@ -7117,30 +7118,35 @@ fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
+    descriptor: &[u8],
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    let has_form_layout = source_listing::exists(&form_path)
-        || source.is_some_and(|source| source.has_preloaded_input(&form_path));
-    if !has_form_layout && !source_listing::exists(&module_path) {
-        // An ordinary form's body is `Ext/Form.bin`, the stored row
-        // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
-        let ordinary = form_path.with_extension("bin");
-        if source_listing::is_file(&ordinary) {
-            let bytes = read_stage_source(source, &ordinary)
-                .with_context(|| format!("failed to read {}", ordinary.display()))?;
-            let blob = crate::module_blob::deflate_raw(&bytes)?;
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id: format!("{}.0", properties.uuid),
-                path: ordinary,
-                blob_sha256: hex_sha256(&blob),
-                blob,
-            }]);
-        }
+    let ordinary = form_path.with_extension("bin");
+    let preloaded = |path: &Path| source.is_some_and(|ctx| ctx.has_preloaded_input(path));
+    let has_form_layout = source_listing::exists(&form_path) || preloaded(&form_path);
+    let has_module = source_listing::exists(&module_path) || preloaded(&module_path);
+    let has_binary = source_listing::is_file(&ordinary) || preloaded(&ordinary);
+    let managed = has_form_layout || has_module;
+    if !managed && !has_binary {
         return Ok(Vec::new());
+    }
+
+    form_representation::validate(descriptor, source, managed, has_binary)?;
+    if has_binary {
+        // Form.bin holds the inflated stored row verbatim.
+        let bytes = read_stage_source(source, &ordinary)
+            .with_context(|| format!("failed to read {}", ordinary.display()))?;
+        let blob = crate::module_blob::deflate_raw(&bytes)?;
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id: format!("{}.0", properties.uuid),
+            path: ordinary,
+            blob_sha256: hex_sha256(&blob),
+            blob,
+        }]);
     }
     if let Some(reason) = crate::compiler::unsupported_axes_reason(axes) {
         return Err(anyhow!("unsupported Form body: {reason}"));
@@ -7152,7 +7158,7 @@ fn prepare_form_body_row(
     } else {
         crate::module_blob::SourceBytes::Owned(Vec::new())
     };
-    let module_text = if source_listing::exists(&module_path) {
+    let module_text = if has_module {
         Some(
             read_stage_source(source, &module_path)
                 .with_context(|| format!("failed to read Form module {}", module_path.display()))?,
@@ -7170,13 +7176,10 @@ fn prepare_form_body_row(
     // Preserve a stored inherited snapshot when patching an adopted form.
     // A descriptor-only adoption can acquire a body during the update. In
     // that case the native writer compiles the supplied layout and BaseForm.
-    let adoption_metadata = (CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
+    if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
         && !base_free(sql)
-        && !form_xml.is_empty())
-    .then(|| read_stage_source(source, xml_path))
-    .transpose()?;
-    if let Some(metadata) = adoption_metadata.as_deref()
-        && offline_compile::requires_adoption_adapter(&form_xml, metadata)?
+        && !form_xml.is_empty()
+        && offline_compile::requires_adoption_adapter(&form_xml, descriptor)?
     {
         if let Some(base_body) = base.as_deref() {
             let items_root = form_path.with_file_name("Form").join("Items");
@@ -7198,7 +7201,7 @@ fn prepare_form_body_row(
             }]);
         }
         anyhow::ensure!(
-            crate::extension::inherited_form_body::adopted_form_base_uuid(metadata)?.is_some(),
+            crate::extension::inherited_form_body::adopted_form_base_uuid(descriptor)?.is_some(),
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
@@ -12176,6 +12179,8 @@ mod tests {
         assert!(error.to_string().contains("XML dialect 2.22"));
     }
 
+    const MANAGED_FORM_DESCRIPTOR: &[u8] = b"<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>";
+
     #[test]
     fn unsupported_form_dialect_blocks_before_base_fetch() {
         let root = std::env::temp_dir().join(format!(
@@ -12207,6 +12212,7 @@ mod tests {
             &test_sql(),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &axes,
@@ -12229,7 +12235,7 @@ mod tests {
         let form_path = ext.join("Form.xml");
         let module_path = ext.join("Form").join("Module.bsl");
         fs::create_dir_all(module_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
+        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"/></ChildItems></Form>"#,
@@ -12246,6 +12252,7 @@ mod tests {
             &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),
@@ -12282,7 +12289,7 @@ mod tests {
             .join("Ext")
             .join("Form.xml");
         fs::create_dir_all(form_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
+        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><CommandName>CommonCommand.Run</CommandName></Button></ChildItems></Form>"#,
@@ -12298,6 +12305,7 @@ mod tests {
             &test_sql(),
             "missing-database",
             &metadata_xml,
+            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),
