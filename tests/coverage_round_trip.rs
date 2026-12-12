@@ -1508,8 +1508,7 @@ fn legacy_catalog_standard_attributes_without_reduction_mode_match_native_defaul
 
 include!("common/extension_plan.rs");
 
-#[test]
-fn dimension_pairwise_model_trials() {
+fn strict_model_trials(selection: &[&str]) {
     let scratch = TempDirectory::new();
     let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args([
@@ -1521,24 +1520,9 @@ fn dimension_pairwise_model_trials() {
         .arg("--temp")
         .arg(&scratch.0)
         .arg("--report")
-        .arg(scratch.0.join("pairs.jsonl"))
-        .args([
-            "--strict",
-            "--routes",
-            "cf",
-            "file",
-            "cfe",
-            "--only",
-            "minimal-InformationRegister",
-            "--pairs",
-            "--fields",
-            "InformationRegister.Dimension.typeReductionMode",
-            "InformationRegister.Dimension.indexing",
-            "InformationRegister.Dimension.mainFilter",
-            "InformationRegister.Dimension.denyIncompleteValues",
-            "InformationRegister.Dimension.fullTextSearch",
-            "InformationRegister.Dimension.dataHistory",
-        ])
+        .arg(scratch.0.join("trials.jsonl"))
+        .args(["--strict", "--routes", "cf", "file", "cfe"])
+        .args(selection)
         .output()
         .unwrap();
     assert!(
@@ -1547,6 +1531,34 @@ fn dimension_pairwise_model_trials() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn template_profile_model_trials() {
+    strict_model_trials(&[
+        "--group",
+        "assets",
+        "--controls-only",
+        "--prefix",
+        "dcs-profile-",
+        "sheet-",
+    ]);
+}
+
+#[test]
+fn dimension_pairwise_model_trials() {
+    strict_model_trials(&[
+        "--only",
+        "minimal-InformationRegister",
+        "--pairs",
+        "--fields",
+        "InformationRegister.Dimension.typeReductionMode",
+        "InformationRegister.Dimension.indexing",
+        "InformationRegister.Dimension.mainFilter",
+        "InformationRegister.Dimension.denyIncompleteValues",
+        "InformationRegister.Dimension.fullTextSearch",
+        "InformationRegister.Dimension.dataHistory",
+    ]);
 }
 
 #[test]

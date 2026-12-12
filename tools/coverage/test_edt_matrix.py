@@ -1,12 +1,27 @@
 import io
 import unittest
+from argparse import Namespace
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
 from check_extension_transitions import schema
-from measure_edt import compare, mutations, missing_combinations, eligible, asset_controls
+from measure_edt import compare, mutations, missing_combinations, eligible, asset_controls, measure
 
 
 class Inventory(unittest.TestCase):
+    def test_strict_single_probe_with_implicit_parent(self):
+        report, exe = Mock(), Mock()
+        report.open.return_value = io.StringIO()
+        exe.read_bytes.return_value = b"test"
+        args = Namespace(report=report, exe=exe, workers=1, routes=["cf"], group="probes",
+                         fields=["Form.Table.readOnly"], only=["Form.Table.readOnly=true"],
+                         controls_only=False, prefix=None, pairs=False, strict=True)
+        with patch("measure_edt.execute", return_value={"status": "exact"}) as execute, \
+                redirect_stdout(io.StringIO()):
+            measure(args)
+        self.assertEqual(execute.call_count, 6)
+
     def test_prerequisites(self):
         for key, parent in [("Form.Table.readOnly=true", "empty-Table"),
                             ("dcs-area-template", "template-bodies"),
@@ -21,7 +36,14 @@ class Inventory(unittest.TestCase):
     def test_asset_controls(self):
         for build in ("8.3.27.2214", "8.5.1.1150"):
             assets = dict(asset_controls(build))
-            self.assertEqual(len(assets), 10)
+            selected = {"dcs-profile-filter", "dcs-profile-query-union-link", "dcs-profile-area-template",
+                        "sheet-picture", "sheet-cells"}
+            if build == "8.5.1.1150":
+                selected.update("dcs-profile-" + key for key in
+                                ("link-expressions", "link-parameter", "output-parameters", "parameter-scalar-types"))
+            self.assertEqual(selected, {k for k in assets if k.startswith(("dcs-profile-", "sheet-"))})
+            self.assertIn("dcs-area-template", assets)
+            self.assertGreaterEqual(len(assets), 13)
             base = assets["template-bodies"]
             for tree in list(assets.values())[1:]:
                 self.assertEqual(tree.keys(), base.keys())

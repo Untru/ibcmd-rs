@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -166,12 +167,47 @@ def asset_controls(build):
     for name in ("template_fonts", "page_breaks/both", "page_breaks/horizontal"):
         path = samples / "external" / name / "Template.xml"
         yield name, {**base, "CommonTemplates/CovBodyTemplate/Ext/Template.xml": path.read_bytes()}
+    # Keep the original cross-version trials above. Independently exercise
+    # the settings namespaces of the target edition before compiling.
+    dcs = "CommonTemplates/CovDataCompositionParameters/Ext/Template.xml"
+    setting = re.compile(rb"<dcsset:settings [^>]+>")
+    declaration = setting.search(base[dcs])[0]
+    evidence = samples / "native-evidence/8.3.27.2214"
+    paths = {"filter": evidence / "dcs-form-list-settings-server-state/seed/Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml"}
+    for name in ("link-expressions", "link-parameter", "output-parameters", "parameter-scalar-types",
+                 "area-template", "query-union-link"):
+        paths[name] = evidence / ("dcs-" + name) / "seed/Template.xml"
+    for name, path in paths.items():
+        raw = path.read_bytes()
+        text = setting.sub(declaration, raw)
+        if name in {"area-template", "query-union-link"}:
+            text = text.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            text = text.replace(b"</template>\t<settingsVariant>", b"</template>\r\n\t<settingsVariant>")
+            text = text.removesuffix(b"\r\n")
+            text = re.sub(rb"<(query|dcsat:expression)>.*?</\1>",
+                          lambda match: match[0].replace(b"&quot;", b'"'), text, flags=re.S)
+        if name == "filter" or raw != text:
+            yield "dcs-profile-" + name, {**base, dcs: text}
+    mxl = "CommonTemplates/CovBodyTemplate/Ext/Template.xml"
+    template = (samples / "external/page_breaks/both/Template.xml").read_bytes()
+    cells = re.sub(rb"\t<(vertical|horizontal)PageBreak>.*?</\1PageBreak>\r?\n", b"", template, flags=re.S)
+    document = re.compile(rb"<document [^>]+>")
+    cells = document.sub(document.search(base[mxl])[0], cells, count=1)
+    yield "sheet-cells", {**base, mxl: cells}
+    picture = [
+        ("drawingType", "Picture"), ("id", 1), ("formatIndex", 1),
+        ("beginRow", 0), ("beginRowOffset", 0), ("endRow", 0), ("endRowOffset", 100),
+        ("beginColumn", 0), ("beginColumnOffset", 0), ("endColumn", 0), ("endColumnOffset", 100),
+        ("autoSize", "false"), ("pictureSize", "Proportionally"), ("zOrder", 1), ("pictureIndex", 0),
+    ]
+    drawing = "\t<drawing>\r\n" + "".join(f"\t\t<{k}>{v}</{k}>\r\n" for k, v in picture) + "\t</drawing>\r\n"
+    yield "sheet-picture", {**base, mxl: base[mxl].replace(b"\t<templateMode>", drawing.encode() + b"\t<templateMode>")}
 
 
 def prerequisite(name):
     if name.startswith("Form."):
         return "empty-" + name.split(".")[1]
-    if name.startswith(("dcs-", "template_fonts", "page_breaks/")):
+    if name.startswith(("dcs-", "template_fonts", "page_breaks/", "sheet-")):
         return "template-bodies"
     if name.startswith("typed-"):
         return name[6:].rsplit("-", 1)[0]
@@ -227,7 +263,8 @@ def measure(args):
                     seeds = {k: v for k, v in seeds.items() if k.startswith(tuple(args.prefix))}
                 if not seeds:
                     raise ValueError("selection contains no control")
-                for name in list(seeds):
+                selected = seeds.copy()
+                for name in selected:
                     if parent := prerequisite(name):
                         seeds[parent] = available[parent]
                 def check(item):
@@ -253,7 +290,7 @@ def measure(args):
                 print(build, route, counts, flush=True)
                 tested = set()
                 if not args.controls_only:
-                    for row in batches(mutations(seeds, results, index, edition, args.pairs, args.fields)):
+                    for row in batches(mutations(selected, results, index, edition, args.pairs, args.fields)):
                         kind = "single_" if len(row["targets"]) == 1 else "pair_"
                         counts[kind + row["status"]] += 1
                         if row["status"] == "exact":
@@ -267,9 +304,9 @@ def measure(args):
                     if any(not key.endswith("_exact") for key in counts):
                         failures.append(f"{build}/{route}: {counts}")
                     if args.fields:
-                        if len(seeds) != 1:
+                        if len(selected) != 1:
                             raise ValueError("strict field selection requires exactly one control")
-                        _, fields = cases(next(iter(seeds.values())), index, edition)
+                        _, fields = cases(next(iter(selected.values())), index, edition)
                         gaps = missing_combinations(fields, args.fields, tested, args.pairs)
                         if gaps:
                             failures.append(f"{build}/{route}: missing {sorted(gaps)[:5]}")

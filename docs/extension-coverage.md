@@ -75,12 +75,18 @@ cargo test --locked -p ibcmd-rs --lib --no-default-features versioned_active_rol
 в выборку автоматически добавляется исходный контроль. Даже если проба совпала,
 при отказе или отличии контроля она исключается из покрытия и дальнейших мутаций.
 Группа assets использует открытые примеры СКД и табличных документов как входные
-данные обоих профилей. Это не подтверждение их происхождения на обеих версиях.
+данные обоих профилей. Исходные варианты сохраняются. Отдельные пробы
+`dcs-profile-*` используют объявления пространств имён настроек из целевого
+профиля, оформление строк и кавычек в тексте запросов и выражений.
+`sheet-cells` проверяет именованные области отдельно от разрывов страниц,
+`sheet-picture` добавляет рисунок. Подготовка выполняется только до сборки,
+сравнение остаётся побайтовым. Это не подтверждение происхождения на обеих версиях.
 
 ```sh
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --routes cf file cfe --report core.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group typed --controls-only --report typed.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group forms --controls-only --report forms.jsonl
+python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group assets --controls-only --routes cf file cfe --report assets.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group probes --controls-only --report probes.jsonl
 cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features dimension_
 ```
@@ -99,6 +105,10 @@ cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features
 Вместе с контрольным случаем получается 210 сравнений. Значения перечислений
 берутся из модели для соответствующего профиля. Неподдерживаемые значения
 не допускаются в опубликованный образ.
+
+Та же группа запускает строгую проверку вариантов `dcs-profile-*` и `sheet-*`.
+С учётом исходных контролей это ещё 48 сравнений по двум профилям.
+Неизменённые образцы из другой версии остаются в диагностическом прогоне assets.
 
 Кандидаты форм без привязок могут требовать контекста. Смена вида макета без
 смены тела может быть недопустима, а явное значение по умолчанию может
