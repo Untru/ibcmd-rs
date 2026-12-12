@@ -922,11 +922,12 @@ fn verify_export(
             continue;
         }
         let want = expected.root_of(path).join(path);
+        let mut detail = None;
         let same = match (want.is_file(), back.contains(path)) {
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                if same_content(path, &left, &right)
+                let accepted = if same_content(path, &left, &right)
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                 {
                     true
@@ -966,13 +967,23 @@ fn verify_export(
                     )
                 } else {
                     false
+                };
+                if !accepted {
+                    detail = Some(difference_detail(path, &left, &right));
                 }
+                accepted
             }
             (false, false) => true,
-            _ => false,
+            (exists, _) => {
+                detail = Some(if exists { "missing-file" } else { "extra-file" }.to_owned());
+                false
+            }
         };
         if !same {
-            differ.push(path.clone());
+            differ.push(format!(
+                "{path} [{}]",
+                detail.expect("rejection has a reason")
+            ));
         }
     }
     if differ.is_empty() {
@@ -985,23 +996,28 @@ fn verify_export(
     };
     bail!(
         "the proposed extension does not export back to the tree -- the compiler does not write \
-         these faithfully yet, so nothing was staged: {}{kept}",
+         these faithfully yet, so nothing was staged ({} files):\n{}{kept}",
+        differ.len(),
         list_paths(&differ)
     );
 }
 
-fn list_paths(paths: &[String]) -> String {
-    const LISTED: usize = 20;
-    let mut text = paths
-        .iter()
-        .take(LISTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if paths.len() > LISTED {
-        text.push_str(&format!(" and {} more", paths.len() - LISTED));
+fn difference_detail(path: &str, left: &[u8], right: &[u8]) -> String {
+    let xml = path.ends_with(".xml");
+    if xml && let Some(detail) = ibcmd_xml::readback_difference(left, right) {
+        return detail;
     }
-    text
+    let offset = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let kind = if xml {
+        "xml-lexical-or-invalid node=/"
+    } else {
+        "bytes"
+    };
+    format!("{kind} source_byte={offset}")
+}
+
+fn list_paths(paths: &[String]) -> String {
+    paths.join("\n")
 }
 
 /// The changed, added or removed files a stage cannot carry: activation
@@ -1474,6 +1490,23 @@ pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_reports_every_rejected_file() {
+        assert_eq!(
+            difference_detail("x.bin", b"abc", b"abcde"),
+            "bytes source_byte=3"
+        );
+        assert_eq!(
+            difference_detail("x.xml", b"<a/>", b"<a></a>"),
+            "xml-lexical-or-invalid node=/ source_byte=2"
+        );
+        let files: Vec<_> = (0..59).map(|i| format!("Forms/f{i}.xml")).collect();
+        let report = list_paths(&files);
+        for file in &files {
+            assert!(report.contains(file), "missing {file}");
+        }
+    }
 
     #[test]
     fn native_root_version_patch_preserves_adoption_and_all_other_bytes() {

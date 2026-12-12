@@ -115,6 +115,7 @@ pub use node::{
     XmlRawNode, XmlText,
 };
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
+pub use source_comparison::diagnostic::readback_difference;
 pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 
