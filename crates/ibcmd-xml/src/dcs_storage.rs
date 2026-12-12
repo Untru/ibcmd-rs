@@ -247,6 +247,10 @@ fn bounded_dcs_template(source: &[u8]) -> bool {
 }
 
 fn compare_source_dialects(source: &[u8], exported: &[u8], require_schema: bool) -> bool {
+    let remove_source_palette =
+        require_schema && crate::palette::contains_native_palette_declaration(source);
+    let remove_exported_palette =
+        require_schema && crate::palette::contains_native_palette_declaration(exported);
     let (Ok(source), Ok(exported)) = (
         XmlReader::from_slice(source),
         XmlReader::from_slice(exported),
@@ -273,9 +277,18 @@ fn compare_source_dialects(source: &[u8], exported: &[u8], require_schema: bool)
             return false;
         }
     }
+    let source_without_palette = remove_source_palette
+        .then(|| crate::palette::without_unused_palette_namespace(&source))
+        .flatten();
+    let exported_without_palette = remove_exported_palette
+        .then(|| crate::palette::without_unused_palette_namespace(&exported))
+        .flatten();
     equivalent_elements(
-        source.root(),
-        exported.root(),
+        source_without_palette.as_ref().unwrap_or(&source).root(),
+        exported_without_palette
+            .as_ref()
+            .unwrap_or(&exported)
+            .root(),
         false,
         &mut Default::default(),
         &mut Default::default(),
@@ -311,6 +324,20 @@ fn generated_qname_prefixes_keep_their_namespace_and_local_name() {
     assert!(dcs_template_source_equivalent(
         typed.as_bytes(),
         exported.as_bytes()
+    ));
+    let palette = exported.replace(
+        "<value ",
+        "<value xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" ",
+    );
+    assert!(dcs_template_source_equivalent(
+        typed.as_bytes(),
+        palette.as_bytes()
+    ));
+    assert!(!dcs_template_source_equivalent(
+        typed.as_bytes(),
+        palette
+            .replace("d4p1:CatalogRef.Example", "pal:Example")
+            .as_bytes()
     ));
     assert!(!dcs_template_source_equivalent(
         typed.as_bytes(),

@@ -1229,6 +1229,11 @@ struct UuidNode {
     adopted: bool,
 }
 
+struct LocatedObject<'a> {
+    node: Arc<UuidNode>,
+    rest: &'a [&'a str],
+}
+
 impl SourceTreeRoleRightsSource {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self::with_preloaded(root, crate::PreloadedSourceFiles::default())
@@ -1282,10 +1287,7 @@ impl SourceTreeRoleRightsSource {
     }
 
     /// The node an object's own file declares, and the remaining child path.
-    fn object_node<'a>(
-        &self,
-        parts: &'a [&'a str],
-    ) -> Result<Option<(Arc<UuidNode>, &'a [&'a str])>, String> {
+    fn object_node<'a>(&self, parts: &'a [&'a str]) -> Result<Option<LocatedObject<'a>>, String> {
         let kind = parts[0];
         let (path, consumed) = if kind == "Configuration" {
             (self.root.join("Configuration.xml"), 2)
@@ -1339,7 +1341,10 @@ impl SourceTreeRoleRightsSource {
                 node.name
             ));
         }
-        Ok(Some((node, &parts[consumed..])))
+        Ok(Some(LocatedObject {
+            node,
+            rest: &parts[consumed..],
+        }))
     }
 
     fn external_uuid(&self, reference: &str) -> Result<&str, String> {
@@ -1356,7 +1361,7 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         if parts.len() < 2 || parts.len() % 2 != 0 {
             return Err(format!("malformed reference {reference}"));
         }
-        let Some((node, rest)) = self.object_node(&parts)? else {
+        let Some(LocatedObject { node, rest }) = self.object_node(&parts)? else {
             return self.external_uuid(reference).map(str::to_owned);
         };
         let mut current = node.as_ref();
@@ -1376,7 +1381,7 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         }
         let standard_member =
             |pair: &[&str]| ibcmd_schema::role_rights::is_standard_member_kind(pair[0]);
-        let Some((node, rest)) = self.object_node(&parts)? else {
+        let Some(LocatedObject { node, rest }) = self.object_node(&parts)? else {
             let owner_end = parts
                 .chunks_exact(2)
                 .position(standard_member)
@@ -1404,7 +1409,7 @@ impl RoleRightsSource for SourceTreeRoleRightsSource {
         if parts.len() < 2 || parts.len() % 2 != 0 {
             return Err(format!("malformed reference {object}"));
         }
-        let Some((node, rest)) = self.object_node(&parts)? else {
+        let Some(LocatedObject { node, rest }) = self.object_node(&parts)? else {
             self.external_uuid(object)?;
             let mut matches = [
                 "Attribute",
