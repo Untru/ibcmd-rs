@@ -425,6 +425,65 @@ pub(crate) fn native_normalization(
     compare(source, exported, base, has_own_type).unwrap_or(false)
 }
 
+/// A body supplied for an adopted common form can retain the active
+/// descriptor's Form block state. Accept only that state, with no change
+/// to the rest of the descriptor. The caller also verifies the new body.
+pub(crate) fn common_form_state_preserved(source: &[u8], exported: &[u8], active: &[u8]) -> bool {
+    use ibcmd_xml::equal_ignoring_source_formatting as equal;
+
+    const EXTENDED_FORM: &[u8] = b"<InternalInfo><xr:PropertyState><xr:Property>Form</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo>";
+    if !equal(exported, active) {
+        return false;
+    }
+    let Some(output) = Document::parse(exported) else {
+        return false;
+    };
+    let [object] = output.nodes[0].children.as_slice() else {
+        return false;
+    };
+    let object = &output.nodes[*object];
+    if !object.is(MD, b"CommonForm") {
+        return false;
+    }
+    let adopted = object
+        .children
+        .iter()
+        .map(|id| &output.nodes[*id])
+        .any(|node| {
+            node.is(MD, b"Properties")
+                && node
+                    .children
+                    .iter()
+                    .map(|id| &output.nodes[*id])
+                    .any(|prop| {
+                        prop.is(MD, b"ObjectBelonging")
+                            && prop.children.is_empty()
+                            && &exported[prop.open_end..prop.close_start] == b"Adopted"
+                    })
+        });
+    if !adopted {
+        return false;
+    }
+    let Some(info) = object
+        .children
+        .iter()
+        .map(|id| &output.nodes[*id])
+        .find(|node| node.is(MD, b"InternalInfo"))
+    else {
+        return false;
+    };
+    let [state] = info.children.as_slice() else {
+        return false;
+    };
+    if !output.nodes[*state].is(XR, b"PropertyState")
+        || !equal(&exported[info.span()], EXTENDED_FORM)
+    {
+        return false;
+    }
+    apply_replacements(exported, vec![(info.span(), b"<InternalInfo/>")])
+        .is_some_and(|projection| equal(source, &projection))
+}
+
 fn compare(
     source: &[u8],
     exported: &[u8],
@@ -692,6 +751,37 @@ mod tests {
 
     fn doc(body: &str) -> Vec<u8> {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"{}\" xmlns:v8=\"{}\" xmlns:cfg=\"{}\" version=\"2.20\">{body}</MetaDataObject>", std::str::from_utf8(MD).unwrap(), std::str::from_utf8(CORE).unwrap(), std::str::from_utf8(CURRENT).unwrap()).into_bytes()
+    }
+
+    #[test]
+    fn accepts_only_the_preserved_common_form_block_state() {
+        let make = |info: &str, name: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.21"><CommonForm uuid="aaaaaaaa-0000-4000-8000-000000000001">{info}<Properties><Name>{name}</Name><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>"#
+            )
+        };
+        let state = "<InternalInfo><xr:PropertyState><xr:Property>Form</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo>";
+        let authored = make("<InternalInfo/>", "Report");
+        let actual = make(state, "Report");
+        let matches = |source: &str, exported: &str, active: &str| {
+            common_form_state_preserved(source.as_bytes(), exported.as_bytes(), active.as_bytes())
+        };
+        assert!(matches(&authored, &actual, &actual));
+        assert!(!matches(&authored, &actual, &authored));
+        assert!(!matches(
+            &make("<InternalInfo/>", "Changed"),
+            &actual,
+            &actual
+        ));
+        let other = make(&state.replace("Extended", "Notify"), "Report");
+        assert!(!matches(&authored, &other, &other));
+        assert!(!matches(&other, &actual, &actual));
+        let owned = actual.replace(">Adopted<", ">Own<");
+        assert!(!matches(
+            &authored.replace(">Adopted<", ">Own<"),
+            &owned,
+            &owned
+        ));
     }
 
     #[test]

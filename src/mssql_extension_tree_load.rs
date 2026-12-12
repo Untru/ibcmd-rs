@@ -185,6 +185,13 @@ fn compile_tree_edit_from_export(
     };
     let version_edit = root_edit.version.clone();
     let root_patched = root_edit.has_property_edits();
+    let mut expected = Expected {
+        tree: input_dir,
+        active_export: base_export,
+        prefixes: &prefixes,
+        preserved_common_forms: BTreeMap::new(),
+    };
+    expected.preserved_common_forms = expected.common_form_states_to_preserve(&diff);
 
     let base_rows = active
         .entries()
@@ -203,7 +210,10 @@ fn compile_tree_edit_from_export(
         changed: diff
             .changed
             .iter()
-            .filter(|path| !root_patched || path.as_str() != "Configuration.xml")
+            .filter(|path| {
+                (!root_patched || path.as_str() != "Configuration.xml")
+                    && !expected.preserved_common_forms.contains_key(*path)
+            })
             .cloned()
             .collect(),
         added: diff.added.clone(),
@@ -259,14 +269,7 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    verify(
-        &image,
-        &Expected {
-            tree: input_dir,
-            active_export: base_export,
-            prefixes: &prefixes,
-        },
-    )?;
+    verify(&image, &expected)?;
 
     let rows = image
         .entries()
@@ -735,6 +738,7 @@ struct Expected<'a> {
     tree: &'a Path,
     active_export: &'a Path,
     prefixes: &'a [String],
+    preserved_common_forms: BTreeMap<String, String>,
 }
 
 impl Expected<'_> {
@@ -745,6 +749,52 @@ impl Expected<'_> {
         } else {
             self.active_export
         }
+    }
+
+    fn common_form_states_to_preserve(&self, diff: &TreeDiff) -> BTreeMap<String, String> {
+        // Keep the active descriptor row itself when the source supplies a
+        // missing body and omits only the existing Form block state.
+        diff.changed
+            .iter()
+            .filter_map(|path| {
+                let object = path.strip_prefix("CommonForms/")?.strip_suffix(".xml")?;
+                if object.contains('/') {
+                    return None;
+                }
+                let form = format!("CommonForms/{object}/Ext/Form.xml");
+                let ordinary = format!("CommonForms/{object}/Ext/Form.bin");
+                if !diff.added.contains(&form)
+                    || self.active_export.join(ordinary).try_exists().ok()?
+                {
+                    return None;
+                }
+                let source = std::fs::read(self.tree.join(path)).ok()?;
+                let active = std::fs::read(self.active_export.join(path)).ok()?;
+                crate::extension::build::source_equivalence::common_form_state_preserved(
+                    &source, &active, &active,
+                )
+                .then(|| (path.clone(), form))
+            })
+            .collect()
+    }
+
+    fn preserves_common_form_state(
+        &self,
+        path: &str,
+        source: &[u8],
+        exported: &[u8],
+        proposed_files: &BTreeSet<String>,
+    ) -> bool {
+        let Some(form) = self.preserved_common_forms.get(path) else {
+            return false;
+        };
+        // The body participates in the same full readback proof.
+        proposed_files.contains(form)
+            && std::fs::read(self.active_export.join(path)).is_ok_and(|active| {
+                crate::extension::build::source_equivalence::common_form_state_preserved(
+                    source, exported, &active,
+                )
+            })
     }
 }
 
@@ -876,7 +926,9 @@ fn verify_export(
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                if same_content(path, &left, &right) {
+                if same_content(path, &left, &right)
+                    || expected.preserves_common_form_state(path, &left, &right, &back)
+                {
                     true
                 } else if path
                     .strip_prefix("Roles/")
