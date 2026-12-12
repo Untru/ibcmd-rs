@@ -168,6 +168,14 @@ fn empty_accounting_defaults_require_the_measured_record_shape() {
     );
     assert!(export(&adjustment).is_err());
     assert!(export(&accounting("{1,{1,0,{99}}}")).is_err());
+    for count in ["00", "+0", "-0"] {
+        let envelope = format!("{{1,{{1,{count}}}}}");
+        for original in [&empty, &adjustment] {
+            let invalid = original.replacen("{1,{1,0}}", &envelope, 1);
+            assert_ne!(&invalid, original);
+            assert!(export(&invalid).is_err(), "{count}");
+        }
+    }
     let correspondence = empty.replacen(",0,0,0,1,{1,{1,0}}", ",1,0,0,1,{1,{1,0}}", 1);
     assert_ne!(empty, correspondence);
     assert!(export(&correspondence).is_err());

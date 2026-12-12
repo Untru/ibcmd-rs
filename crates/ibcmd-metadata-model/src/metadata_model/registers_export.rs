@@ -200,6 +200,11 @@ fn standard_attributes(
     let items = list(body)?;
     let count = usize::try_from(number(item(items, 1)?)?)
         .map_err(|_| anyhow!("negative register standard attribute count"))?;
+    // A canonical empty accounting set was already handled by the owner,
+    // where the version, chart and flags are known.
+    if count == 0 && owner.kind == ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND {
+        bail!("noncanonical empty accounting standard attribute set");
+    }
     if count.checked_mul(3).and_then(|n| n.checked_add(2)) != Some(items.len()) {
         bail!("register standard attribute count does not match its payload");
     }
