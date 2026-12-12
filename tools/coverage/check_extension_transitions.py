@@ -55,9 +55,17 @@ def schema(tree):
     return normalized(events.root)
 
 
-def normalized(node):
-    return (node.tag, sorted(node.attrib.items()), (node.text or "").strip(),
-            [normalized(child) for child in node])
+def normalized(node, preserve=False):
+    space = node.get("{http://www.w3.org/XML/1998/namespace}space")
+    if space is not None:
+        preserve = space == "preserve"
+    # Ignore only XML indentation in element-only content. A leaf can
+    # carry a significant string of spaces, and a tail can carry data.
+    text = node.text or ""
+    layout = (len(node) > 0 and not preserve and not text.strip(" \t\r\n")
+              and all(not (child.tail or "").strip(" \t\r\n") for child in node))
+    return (node.tag, sorted(node.attrib.items()), "" if layout else text,
+            [(normalized(child, preserve), "" if layout else (child.tail or "")) for child in node])
 
 
 def check(source, output, case):
