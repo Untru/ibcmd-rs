@@ -26,3 +26,12 @@ permutation held in 308 cases including 55 single-string leading fields.
 None duplicated the first dimension. These are stored observations.
 The public seven-dimension transition is synthetic and has no paired
 platform publication. No application object or UUID is included.
+
+The generated seven-dimension transition first reproduced the planner
+refusal. With the new allocator all six nonleading positions produced
+the expected alternate key on 8.3.27.2214. Applied the generated table
+and both index declarations for position four to an empty disposable
+SQL Server 17 database inside a rolled-back transaction. All fourteen
+key positions, uniqueness and clustering flags matched the plan.
+The database was removed and its absence checked. This exercised the
+generated DDL in isolation, without publishing the extension.

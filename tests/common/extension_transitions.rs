@@ -56,6 +56,7 @@ fn generated_extension_transitions() {
                 cases.push(format!("{prefix}{suffix}"));
             }
         }
+        cases.push("indexed-report".to_owned());
         for case in cases.iter().map(String::as_str) {
             let after = archive(case);
             let outcome = plan_from_source_trees_for_profile(
@@ -89,7 +90,7 @@ fn generated_extension_transitions() {
                         && indexed != "indexed1" =>
                 {
                     let ordinal = indexed.strip_prefix("indexed").unwrap();
-                    let position = if ordinal.is_empty() {
+                    let position = if matches!(ordinal, "" | "-report") {
                         4
                     } else {
                         ordinal.parse::<usize>().unwrap()

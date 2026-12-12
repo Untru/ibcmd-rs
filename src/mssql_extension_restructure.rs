@@ -46,16 +46,6 @@ use crate::sql::SqlExec;
 mod adopted_fields;
 mod owned_types;
 
-const TABLELESS: &[&str] = &[
-    "DataProcessors",
-    "CommonForms",
-    "CommonModules",
-    "CommonPictures",
-    "CommonTemplates",
-    "Roles",
-    "HTTPServices",
-    "Subsystems",
-];
 const DATA: &[&str] = &[
     "Catalogs",
     "Constants",
@@ -741,7 +731,9 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
             }
             bail!("extension schema update has an unsupported data-object path: {path}");
         }
-        if TABLELESS.contains(&family) || (family == "Ext" && path.ends_with(".bsl")) {
+        if crate::mssql_extension_tree_load::is_tableless_family(family)
+            || (family == "Ext" && path.ends_with(".bsl"))
+        {
             require_source_asset_transition(path, left.is_none(), right.is_none())?;
             continue;
         }

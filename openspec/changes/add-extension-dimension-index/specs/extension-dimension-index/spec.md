@@ -20,3 +20,10 @@ Index. It SHALL reject unmeasured layouts before publishing any data.
 - **GIVEN** an indexed resource, a leading or multiply indexed dimension, additional ordering, an unmeasured profile or an existing key edit
 - **WHEN** planning the change
 - **THEN** it fails before staging or publishing any new schema or data
+
+#### Scenario: A report accompanies the register
+
+- **GIVEN** the same indexed register and a new Report descriptor
+- **WHEN** the extension is compiled and validated
+- **THEN** the planner SHALL retain the secondary key and treat the report as metadata without a table
+- **AND** root correspondence, source verification and unknown path refusal remain required
