@@ -8845,16 +8845,28 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             }
             other => other,
         };
-        if writing
-            && let Ok(Event::Start(tag) | Event::Empty(tag)) = &event
-            && let Some(owner) = current_child_items.last()
-            && path.last() == Some(&owner.tag)
-        {
+        if writing && let Ok(Event::Start(tag) | Event::Empty(tag)) = &event {
             let name = tag.local_name();
-            let property = std::str::from_utf8(name.as_ref())?;
-            if FormFieldSchema::has_unmapped_xml_property(&owner.tag, property) {
+            let local = std::str::from_utf8(name.as_ref())?;
+            let owner = current_child_items
+                .last()
+                .filter(|item| path.last() == Some(&item.tag));
+            // An incomplete field never reaches the owner stack. Validate it
+            // before parsing its properties or accepting an empty element.
+            if (owner.is_some() || path_ends_with(&path, &["ChildItems"]))
+                && ibcmd_format_schema::form::is_form_field_direct_service_parent(local)
+            {
+                for attr in ["name", "id"] {
+                    if xml_attribute_value(tag, attr)?.is_none_or(|s| s.trim().is_empty()) {
+                        anyhow::bail!("{local} requires a nonempty {attr} attribute");
+                    }
+                }
+            }
+            if let Some(owner) = owner
+                && FormFieldSchema::has_unmapped_xml_property(&owner.tag, local)
+            {
                 anyhow::bail!(
-                    "{} property <{property}> has no measured storage mapping",
+                    "{} property <{local}> has no measured storage mapping",
                     owner.tag
                 );
             }

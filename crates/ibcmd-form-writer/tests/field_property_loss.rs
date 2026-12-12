@@ -74,3 +74,36 @@ fn measured_properties_on_other_owners_remain_writable() {
             .unwrap_or_else(|e| panic!("{field} control: {e:#}"));
     }
 }
+
+#[test]
+fn incomplete_field_identity_refuses_writes_before_children_can_be_skipped() {
+    for (field, key, _) in MISSING {
+        for (missing, attrs) in [
+            ("id", r#"name="Probe""#),
+            ("name", r#"id="1""#),
+            ("name", r#"name=" " id="1""#),
+            ("id", r#"name="Probe" id="""#),
+        ] {
+            for child in [
+                format!("<{field} {attrs}><{key}>private-content</{key}></{field}>"),
+                format!("<{field} {attrs}/>"),
+            ] {
+                let original = form(field, "");
+                let begin = original.find(&format!("<{field} ")).unwrap();
+                let end = original.find("</ChildItems>").unwrap();
+                let xml = format!("{}{}{}", &original[..begin], child, &original[end..]);
+                parse_form_xml_body_properties(xml.as_bytes()).unwrap();
+                let Err(error) = compile_native_form_body_through(xml.as_bytes(), None, None, None)
+                else {
+                    panic!("{field} without {missing} silently lost")
+                };
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains(field) && message.contains(missing),
+                    "{message}"
+                );
+                assert!(!message.contains("private-content"));
+            }
+        }
+    }
+}
