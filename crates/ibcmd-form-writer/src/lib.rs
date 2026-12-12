@@ -1195,7 +1195,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
-        let properties = parse_form_xml_body_properties(form_xml)?;
+        let properties = parse_writable_form(form_xml)?;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
@@ -7655,7 +7655,7 @@ fn compile_native_form_body_8_3_inner(
     defaults: RootPatchDefaults,
 ) -> Result<String> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_form_xml_body_properties(form_xml)?;
+    let properties = parse_writable_form(form_xml)?;
     let module = match module_text {
         Some(text) => std::str::from_utf8(text)
             .context("Form module text is not valid UTF-8")?
@@ -8017,7 +8017,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_form_xml_body_properties(form_xml)?;
+    let properties = parse_writable_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(
@@ -8726,6 +8726,35 @@ fn form_item_asset_extension(content: &[u8]) -> &'static str {
 
 #[doc(hidden)]
 pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
+    parse_form_properties(xml, false)
+}
+
+fn parse_writable_form(xml: &[u8]) -> Result<FormXmlBodyProperties> {
+    parse_form_properties(xml, true)
+}
+
+// These controls have measured records, but their writers omit the listed
+// properties. A subsequent read cannot recover them. Apply this to writes
+// (including the stored-layout patch path) while still allowing inspection
+// of inherited declarations and symbol tables.
+fn check_field_projection(field: &str, property: &str) -> Result<()> {
+    if matches!(
+        (field, property),
+        ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
+            | ("FormattedDocumentField" | "TextDocumentField", "Output")
+            | ("InputField", "AllowMultipleValuesDuplicates")
+            | (
+                "ProgressBarField" | "TrackBarField",
+                "Orientation" | "VerticalStretch"
+            )
+            | ("TrackBarField", "AutoMaxHeight")
+    ) {
+        anyhow::bail!("{field} property <{property}> has no measured storage mapping");
+    }
+    Ok(())
+}
+
+fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyProperties> {
     // The typed DCS reading serves the dynamic lists' settings; the form-wide
     // conditional appearance is transcribed and does not need it. A form
     // whose DCS children do not read is refused only when a dynamic list
@@ -8837,6 +8866,14 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
             }
             other => other,
         };
+        if writing
+            && let Ok(Event::Start(tag) | Event::Empty(tag)) = &event
+            && let Some(owner) = current_child_items.last()
+            && path.last() == Some(&owner.tag)
+        {
+            let name = tag.local_name();
+            check_field_projection(&owner.tag, std::str::from_utf8(name.as_ref())?)?;
+        }
         match event {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
@@ -25119,7 +25156,7 @@ pub fn pack_native_form_body_blob_for_patch(
     // choose a legacy path. The writer repeats this check with its bindings.
     if !defaults.stored_keys.is_empty() {
         defaults.native_8_5_layout = xml_2_21;
-        let properties = parse_form_xml_body_properties(form_xml)?;
+        let properties = parse_writable_form(form_xml)?;
         let declared = form_main_attribute_class(&properties);
         let class = effective_form_attribute_class(&properties, &declared);
         defaults.validate_native_destination(&properties, class)?;
@@ -25248,7 +25285,7 @@ pub fn form_body_base_free_blockers_with_resolver(
         );
     }
     validate_form_xml_document(form_xml)?;
-    let properties = parse_form_xml_body_properties(form_xml)?;
+    let properties = parse_writable_form(form_xml)?;
     // The readiness audit runs over a complete source tree. Actual compilation
     // still requires and verifies the resolver whenever readable refs occur.
     let mut blockers = form_base_free_model_blockers(&properties, has_source_resolver);
