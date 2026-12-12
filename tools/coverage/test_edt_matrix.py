@@ -3,9 +3,41 @@ import unittest
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
 from check_extension_transitions import schema
+from measure_edt import compare, mutations, missing_combinations
 
 
 class Inventory(unittest.TestCase):
+    def test_full_tree_comparison(self):
+        tree = {"M.xml": b"abc"}
+        for other in ({}, {"M.xml": b"abc "}, {**tree, "new": b"data"}):
+            self.assertEqual(compare(tree, other)["status"], "different")
+        with_info = {**tree, "ConfigDumpInfo.xml": b"generated"}
+        result = compare(tree, with_info)
+        self.assertTrue(result["generated_dump_info"])
+        self.assertEqual(result["status"], "exact")
+        self.assertEqual(compare(with_info, tree)["status"], "different")
+
+    def test_pairs_need_a_passing_control_and_distinct_fields(self):
+        data = f'<Form xmlns="{FORM}" version="2.20"><Table><A>Off</A><B>Off</B></Table></Form>'.encode()
+        index = {("Form", "Table", name): (name, {"On", "Off", "Auto"}) for name in "AB"}
+        def generate(status):
+            return list(mutations({"s": {"Form.xml": data}}, {"s": {"status": status}},
+                                  index, "2.20", True))
+        self.assertEqual(generate("refused"), [])
+        cases = generate("exact")
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(sum(len(spec["targets"]) == 2 for spec, _ in cases), 4)
+        fields = {name: ("Form.xml", pos, "Off", ["Off", "On", "Auto"])
+                  for pos, name in enumerate("AB")}
+        tested = {tuple(spec["targets"]) for spec, _ in cases}
+        self.assertFalse(missing_combinations(fields, ["A", "B"], tested, True))
+        tested.remove(("A=Auto", "B=On"))
+        self.assertEqual(missing_combinations(fields, ["A", "B"], tested, True), {("A=Auto", "B=On")})
+        with self.assertRaises(ValueError):
+            missing_combinations(fields, ["Absent"], tested, True)
+        for spec, tree in cases:
+            self.assertLessEqual(set(spec["targets"]), observe(ET.fromstring(tree["Form.xml"]), index, "2.20"))
+
     def setUp(self):
         self.rows = [
             dict(record="enum", name="Mode", literals=["Off", "On", "New"],
@@ -46,6 +78,19 @@ class Inventory(unittest.TestCase):
         xml = f'<MetaDataObject xmlns="{MD}" version="2.20" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Register><Properties><Type><v8:StringQualifiers><v8:Length>30</v8:Length></v8:StringQualifiers></Type></Properties></Register></MetaDataObject>'
         self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {prop["key"]})
         self.assertFalse(observe(ET.fromstring(xml.replace("data/core", "wrong")), index, "2.20"))
+
+    def test_embedded_vocabularies(self):
+        for owner, ns, element, field in [
+            ("Rights", "8.2/roles", "right", "value"),
+            ("DataCompositionSchema", "8.1/data-composition-system/schema", "dataSet", "query"),
+            ("document", "8.2/data/spreadsheet", "columns", "size"),
+            ("CommandInterface", "8.3/xcf/extrnprops", "Command", "Placement"),
+        ]:
+            xml = f'<{owner} xmlns="http://v8.1c.ru/{ns}"><{element}><{field}>1</{field}></{element}></{owner}>'
+            index = {(owner, element, field): ("key", set())}
+            self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {"key"})
+            self.assertFalse(observe(ET.fromstring(xml.replace(ns, "wrong")), index, "2.20"))
+            self.assertFalse(observe(ET.fromstring(xml.replace(" xmlns", ' version="2.21" xmlns')), index, "2.20"))
 
     def test_schema_type_binding(self):
         xml = b'''<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"

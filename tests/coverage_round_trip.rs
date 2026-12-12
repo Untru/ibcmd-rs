@@ -1507,5 +1507,84 @@ fn legacy_catalog_standard_attributes_without_reduction_mode_match_native_defaul
 }
 
 include!("common/extension_plan.rs");
+
+#[test]
+fn dimension_pairwise_model_trials() {
+    let scratch = TempDirectory::new();
+    let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args([
+            "-B",
+            "tools/coverage/measure_edt.py",
+            "--exe",
+            env!("CARGO_BIN_EXE_ibcmd-rs"),
+        ])
+        .arg("--temp")
+        .arg(&scratch.0)
+        .arg("--report")
+        .arg(scratch.0.join("pairs.jsonl"))
+        .args([
+            "--strict",
+            "--routes",
+            "cf",
+            "file",
+            "cfe",
+            "--only",
+            "minimal-InformationRegister",
+            "--pairs",
+            "--fields",
+            "InformationRegister.Dimension.typeReductionMode",
+            "InformationRegister.Dimension.indexing",
+            "InformationRegister.Dimension.mainFilter",
+            "InformationRegister.Dimension.denyIncompleteValues",
+            "InformationRegister.Dimension.fullTextSearch",
+            "InformationRegister.Dimension.dataHistory",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn dimension_type_reduction_domain_round_trips() {
+    for (build, edition) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let root = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-resource-storage/native");
+        let temp = TempDirectory::new();
+        let input = temp.0.join("input");
+        copy_tree(&root, &input);
+        let path = input.join("InformationRegisters/CovResourceStorageTemplate.xml");
+        let original = fs::read_to_string(&path).unwrap();
+        let marker = "<TypeReductionMode>TransformValues</TypeReductionMode>";
+        assert_eq!(original.matches(marker).count(), 1);
+        for mode in ["Deny", "DeleteData", "TransformValues", "Unrecognized"] {
+            let changed = original.replace(
+                marker,
+                &format!("<TypeReductionMode>{mode}</TypeReductionMode>"),
+            );
+            fs::write(&path, changed).unwrap();
+            let output = temp.0.join(format!("{mode}.cf"));
+            let result = through_cf(&input, &output, false, build, edition, None);
+            if mode == "Unrecognized" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .values()
+                        .any(|v| v.contains("TypeReductionMode"))
+                );
+                assert!(!output.exists());
+            } else {
+                assert_eq!(result.unwrap(), read_tree(&input), "{build}/{mode}");
+            }
+        }
+    }
+}
+
 #[path = "common/extension_transitions.rs"]
 mod extension_transitions;

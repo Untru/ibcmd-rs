@@ -43,41 +43,65 @@ def model(rows, platform, edition):
     return index, inventory
 
 
-def observe(root, index, edition):
-    seen = set()
-    if root.get("version") != edition:
-        return seen
+READABLE = "{http://v8.1c.ru/8.3/xcf/readable}"
+APP = "{http://v8.1c.ru/8.2/managed-application/core}"
+EMBEDDED = {
+    "{http://v8.1c.ru/8.2/roles}Rights",
+    "{http://v8.1c.ru/8.3/xcf/extrnprops}CommandInterface",
+    "{http://v8.1c.ru/8.2/data/spreadsheet}document",
+    "{http://v8.1c.ru/8.1/data-composition-system/schema}DataCompositionSchema",
+}
+DCS = {f"{{http://v8.1c.ru/8.1/data-composition-system/{part}}}"
+       for part in ("settings", "core", "schema", "area-template")}
+
+
+def properties_in(root, index, edition):
+    """Yield only direct model edges, retaining the node for controlled mutations."""
+    embedded = root.tag in EMBEDDED
+    if root.get("version", edition if embedded else None) != edition:
+        return
     if root.tag == f"{{{MD}}}MetaDataObject" and len(root) == 1 and root[0].tag.startswith(f"{{{MD}}}"):
         prefix = f"{{{MD}}}"
         owner = root[0].tag[len(prefix):]
-    elif root.tag == f"{{{FORM}}}Form":
-        prefix, owner = f"{{{FORM}}}", "Form"
+    elif embedded or root.tag == f"{{{FORM}}}Form":
+        uri, owner = root.tag.split("}")
+        prefix = uri + "}"
     else:
-        return seen
+        return
+    direct = DCS if owner == "DataCompositionSchema" else {prefix}
     for node in root.iter():
-        if node.tag.startswith(CORE):
-            element = node.tag[len(CORE):]
-            children, child_prefix = node, CORE
-        elif node.tag.startswith(prefix):
-            element = node.tag[len(prefix):]
-            if element == "Type":
-                children, child_prefix = node, CORE
+        uri, _, element = node.tag.partition("}")
+        ns = uri + "}"
+        if ns == CORE or (ns == APP and owner == "Configuration" and element == "functionality"):
+            children, allowed = node, {ns}
+        elif ns in direct:
+            if element in ("Type", "UsePurposes", "Source"):
+                children, allowed = node, {CORE}
+            elif element in ("InputByString", "RegisterRecords", "Content", "RegisteredDocuments", "Use", "Documents"):
+                children, allowed = node, {READABLE}
+            elif embedded or owner == "Form":
+                children, allowed = node, direct
             else:
-                children = node if owner == "Form" else node.find(prefix + "Properties")
-                child_prefix = prefix
+                children, allowed = node.find(prefix + "Properties"), {prefix}
         else:
             continue
         if children is None:
             continue
         for child in children:
-            if not child.tag.startswith(child_prefix):
+            uri, _, field = child.tag.partition("}")
+            if uri + "}" not in allowed:
                 continue
-            match = index.get((owner, element, child.tag[len(child_prefix):]))
+            match = index.get((owner, element, field))
             if match:
-                key, literals = match
-                seen.add(key)
-                if child.text in literals and len(child) == 0:
-                    seen.add(f"{key}={child.text}")
+                yield match[0], match[1], child
+
+
+def observe(root, index, edition):
+    seen = set()
+    for key, literals, child in properties_in(root, index, edition):
+        seen.add(key)
+        if child.text in literals and len(child) == 0:
+            seen.add(f"{key}={child.text}")
     return seen
 
 
