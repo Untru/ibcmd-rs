@@ -325,9 +325,57 @@ fn versions_entries_checked(
     Ok((generation, entries))
 }
 
+/// Four frozen native archives have a counted prefix ending at the owner
+/// of a single trailing body. These are ordered non-service inventories
+/// consisting solely of descriptors and their adjacent primary bodies.
+fn single_uncounted_body(
+    raw_pairs: &[Brace],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<bool> {
+    use crate::brace::NIL_UUID;
+
+    let mut pairs = raw_pairs.chunks_exact(2);
+    let Some([name, generation]) = pairs.next() else {
+        return Ok(false);
+    };
+    if name.as_str() != Some("") {
+        return Ok(false);
+    }
+    let mut versions = BTreeSet::from([uuid(generation, "configuration generation")?]);
+    let mut previous = "";
+    let mut is_body = false;
+    for pair in pairs {
+        check()?;
+        let [key, value] = pair else {
+            unreachable!("exact pairs")
+        };
+        let key = key.as_str().context("validated CF inventory name")?;
+        if key <= previous || key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(false);
+        }
+        is_body = if let Some(owner) = key.strip_suffix(".0") {
+            if owner.is_empty() || owner != previous || is_body {
+                return Ok(false);
+            }
+            true
+        } else {
+            if !ibcmd_1c_text::is_uuid_like_ascii(key.as_bytes()) || key == NIL_UUID {
+                return Ok(false);
+            }
+            false
+        };
+        let identity = uuid(value, "file generation")?;
+        if identity == NIL_UUID || !versions.insert(identity) {
+            return Ok(false);
+        }
+        previous = key;
+    }
+    Ok(is_body)
+}
+
 /// Convert only the measured complete ordinary archive inventory to the
 /// database's version map. Correctly counted native/own envelopes may include
-/// embedded service versions; the native two-pair deficit may not. Preserve
+/// embedded service versions; counted-prefix archives may not. Preserve
 /// counted identities, supply the measured zero identities and regenerate
 /// only the versions-row identity. Own generated map parsing remains exact.
 pub fn convert_cf_versions_for_database(
@@ -370,7 +418,10 @@ pub fn convert_cf_versions_for_database_with_check(
     let complete_count = raw_pairs.len() / 2;
     let incomplete = count != complete_count;
     ensure!(
-        !incomplete || (count > 0 && count.checked_add(2) == Some(complete_count)),
+        !incomplete
+            || (count > 0 && count.checked_add(2) == Some(complete_count))
+            || (count.checked_add(1) == Some(complete_count)
+                && single_uncounted_body(raw_pairs, check)?),
         "CF versions has an unclassified pair count"
     );
     ensure!(
@@ -402,7 +453,7 @@ pub fn convert_cf_versions_for_database_with_check(
         "CF versions row identity must be fresh"
     );
     // The archive's serialized order, not sorted map order, determines the
-    // two identities that native load does not consume at a count deficit.
+    // uncounted identities at the end of a native archive prefix.
     for pair in raw_pairs.rchunks_exact(2).take(complete_count - count) {
         check()?;
         let name = pair[0].as_str().context("validated CF versions entry")?;
@@ -698,6 +749,42 @@ mod tests {
                 convert_cf_versions_for_database(row(4).as_bytes(), &changed_names, FRESH).is_err()
             );
         }
+    }
+
+    #[test]
+    fn single_uncounted_cf_body_requires_a_complete_native_owner_inventory() {
+        use crate::brace::NIL_UUID;
+
+        const OWNER: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const OTHER: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const OLD: &str = "33333333-3333-4333-8333-333333333333";
+        const NEW: &str = "44444444-4444-4444-8444-444444444444";
+        let names = |a: &str, b: &str| {
+            BTreeSet::from(["root", "version", "versions", a, b].map(str::to_owned))
+        };
+        let convert = |a: &str, b: &str, last: &str| {
+            let row = format!(r#"{{1,2,"",{ID},"{a}",{OWNER},"{b}",{last}}}"#);
+            assert!(parse_versions_plain(row.as_bytes()).is_err());
+            convert_cf_versions_for_database(row.as_bytes(), &names(a, b), NEW)
+        };
+        let body = format!("{OWNER}.0");
+        let converted = convert(OWNER, &body, OLD).unwrap();
+        let decoded = parse_versions_plain(&converted).unwrap();
+        decoded
+            .validate_exact_inventory(&names(OWNER, &body))
+            .unwrap();
+        assert_eq!(decoded.generation, ID);
+        assert_eq!(decoded.entries[OWNER], OWNER);
+        assert_eq!(decoded.entries[&body], NIL_UUID);
+        assert_eq!(decoded.entries["versions"], NEW);
+        assert!(convert(OWNER, OTHER, OLD).is_err());
+        assert!(convert(OTHER, &body, OLD).is_err());
+        assert!(convert(&body, OWNER, OLD).is_err());
+        assert!(convert(OWNER, &format!("{OWNER}.1"), OLD).is_err());
+        assert!(convert(OWNER, &body, NIL_UUID).is_err());
+        assert!(convert(OWNER, &body, ID).is_err());
+        assert!(convert(OWNER, &body, OWNER).is_err());
+        assert!(convert("not-a-uuid", "not-a-uuid.0", OLD).is_err());
     }
 
     #[test]
