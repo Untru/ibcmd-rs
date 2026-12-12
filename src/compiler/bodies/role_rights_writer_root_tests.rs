@@ -218,14 +218,23 @@ mod tests {
         ] {
             assert!(source_input_matches(source.as_bytes(), native.as_bytes(), &Fixed).is_err());
         }
-        let empty_owned = native.replace(
-            "</Rights>",
-            "<object><name>Catalog.B</name></object></Rights>",
-        );
+        // A row cannot store an empty object. A nonempty owned entry,
+        // including an explicit denial, must survive the projection.
+        let with_owned = |rights: &str| {
+            native.replace(
+                "</Rights>",
+                &format!("<object><name>Catalog.A.Attribute.B</name>{rights}</object></Rights>"),
+            )
+        };
         assert!(
-            !source_input_matches(empty_owned.as_bytes(), native.as_bytes(), &Fixed)
-                .unwrap_or(false)
+            source_input_matches(with_owned("").as_bytes(), native.as_bytes(), &Fixed).unwrap()
         );
+        for value in [false, true] {
+            let owned = with_owned(&format!(
+                "<right><name>View</name><value>{value}</value></right>"
+            ));
+            assert!(!source_input_matches(owned.as_bytes(), native.as_bytes(), &Fixed).unwrap());
+        }
     }
 
     #[test]
