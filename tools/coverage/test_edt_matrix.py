@@ -6,10 +6,33 @@ from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
 from check_extension_transitions import schema
-from measure_edt import compare, mutations, missing_combinations, eligible, asset_controls, measure
+from measure_edt import (compare, mutations, missing_combinations, eligible, asset_controls, measure,
+                         resource_controls, prerequisite)
 
 
 class Inventory(unittest.TestCase):
+    def test_resource_owners_and_namespaces(self):
+        for build, edition in (("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")):
+            trees = dict(resource_controls(build))
+            self.assertEqual(len(trees), 22)
+            for name, tree in trees.items():
+                if parent := prerequisite(name):
+                    self.assertIn(parent, trees)
+                    self.assertNotEqual(tree, trees[parent])
+                for key, xml in tree.items():
+                    if key.endswith(".xml"):
+                        ET.fromstring(xml)
+            for trial, path, owner, element, field, ns in [
+                ("picture-false", "CommonPictures/CovTemplate/Ext/Picture.xml", "ExtPicture", "Picture", "Abs", "8.3/xcf/readable"),
+                ("style-border", "StyleItems/CovTemplate.xml", "StyleItem", "Value", "style", "8.1/data/ui"),
+                ("command-true", "Subsystems/CovNavigation/Ext/CommandInterface.xml",
+                 "CommandInterface", "Visibility", "Common", "8.3/xcf/readable"),
+            ]:
+                xml = trees[trial][path]
+                index = {(owner, element, field): ("key", set())}
+                self.assertEqual(observe(ET.fromstring(xml), index, edition), {"key"})
+                self.assertFalse(observe(ET.fromstring(xml.replace(ns.encode(), b"other")), index, edition))
+
     def test_strict_single_probe_with_implicit_parent(self):
         report, exe = Mock(), Mock()
         report.open.return_value = io.StringIO()

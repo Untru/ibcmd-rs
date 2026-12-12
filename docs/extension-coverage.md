@@ -87,6 +87,7 @@ python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --routes cf file cfe -
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group typed --controls-only --report typed.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group forms --controls-only --report forms.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group assets --controls-only --routes cf file cfe --report assets.jsonl
+python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group resources --controls-only --routes cf file cfe --report resources.jsonl
 python -B tools/coverage/measure_edt.py --exe "$IBCMD_RS" --group probes --controls-only --report probes.jsonl
 cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features dimension_
 ```
@@ -116,6 +117,15 @@ cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features
 42 сравнения. Положение свойства относительно CommandName и явное наличие
 CheckBoxType в контрольной форме зависят от свойства и профиля. Для серии
 проб форм версия генерируемого расширения изменена с 1.7.0.x на 1.7.1.x.
+
+Группа resources (версия расширения 1.8.0.x) проверяет общую картинку вместе с
+PNG, рамку стиля, команды подсистемы, разметку полосы регулирования и привязки
+к реквизитам формы. Для 21 набора действуют 126 обязательных точных сравнений.
+Все 22 набора попадают в диагностический прогон. Для `binding-PeriodField` на
+обоих профилях воспроизводится отказ записи DataPath. До появления проверенной
+пары с сохранённой формой и её XML этот случай остаётся пробелом. Проверить
+отдельно можно командой для resources с `--only binding-PeriodField --strict`.
+Она включает контроль с тем же реквизитом и без привязки.
 
 Кандидаты форм без привязок могут требовать контекста. Смена вида макета без
 смены тела может быть недопустима, а явное значение по умолчанию может

@@ -48,6 +48,7 @@ APP = "{http://v8.1c.ru/8.2/managed-application/core}"
 EMBEDDED = {
     "{http://v8.1c.ru/8.2/roles}Rights",
     "{http://v8.1c.ru/8.3/xcf/extrnprops}CommandInterface",
+    "{http://v8.1c.ru/8.3/xcf/extrnprops}ExtPicture",
     "{http://v8.1c.ru/8.2/data/spreadsheet}document",
     "{http://v8.1c.ru/8.1/data-composition-system/schema}DataCompositionSchema",
 }
@@ -75,7 +76,9 @@ def properties_in(root, index, edition):
         if ns == CORE or (ns == APP and owner == "Configuration" and element == "functionality"):
             children, allowed = node, {ns}
         elif ns in direct:
-            if element == "line" and owner == "document":
+            if (owner, element) in {("ExtPicture", "Picture"), ("CommandInterface", "Visibility")}:
+                children, allowed = node, {READABLE}
+            elif (owner, element) in {("document", "line"), ("StyleItem", "Value")}:
                 children, allowed = node, {"{http://v8.1c.ru/8.1/data/ui}"}
             elif element == "valueType" and owner == "DataCompositionSchema":
                 children, allowed = node, {CORE}

@@ -1547,6 +1547,25 @@ fn template_profile_model_trials() {
 }
 
 #[test]
+fn resource_profile_model_trials() {
+    strict_model_trials(&[
+        "--group",
+        "resources",
+        "--controls-only",
+        "--prefix",
+        "picture-",
+        "style-",
+        "command-",
+        "attribute-",
+        "marking-",
+        "binding-CalendarField",
+        "binding-TrackBarField",
+        "binding-ProgressBarField",
+        "binding-TextDocumentField",
+    ]);
+}
+
+#[test]
 fn form_profile_model_trials() {
     strict_model_trials(&[
         "--group",

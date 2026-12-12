@@ -18,7 +18,8 @@ import xml.etree.ElementTree as ET
 from edt_matrix import ROOT, BUILDS, REGISTRY, model, observe, properties_in
 
 sys.path.insert(0, str(ROOT / "tests/fixtures/1c-fixtures/tools/coverage"))
-from model_trials import controls, extension_controls, form_controls, read_tree, sheet_variants, splice, typed_controls
+from model_trials import (binding_controls, controls, extension_controls, form_controls, read_tree,
+                          sheet_variants, splice, typed_controls)
 
 
 def cases(tree, index, edition):
@@ -219,7 +220,58 @@ def asset_controls(build):
                             folder + "/Ext/Template.xml": schema}
 
 
+def resource_controls(build):
+    """Small external XML descriptors and their unmodified owners."""
+    minimal = {name: tree for name, tree in controls(build)
+               if name in {"minimal-CommonPicture", "minimal-StyleItem", "minimal-Catalog", "minimal-Subsystem"}}
+    header = ('<?xml version="1.0" encoding="UTF-8"?>\r\n'
+              '<{} xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
+              'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+              f'version="{BUILDS[build]}">\r\n')
+    base = minimal["minimal-CommonPicture"]
+    yield "picture-owner", base
+    folder = "CommonPictures/CovTemplate/Ext/"
+    path = ROOT / "tests/fixtures/1c-fixtures/coverage" / build / "combined/native"
+    png = path / "CommonTemplates/CovGraphicalSchemaPng/Ext/Template/Items/Probe/Picture.png"
+    for transparent in ("false", "true"):
+        picture = (header.format("ExtPicture") + "\t<Picture>\r\n\t\t<xr:Abs>Picture.png</xr:Abs>\r\n"
+                   f"\t\t<xr:LoadTransparent>{transparent}</xr:LoadTransparent>\r\n\t</Picture>\r\n</ExtPicture>")
+        yield "picture-" + transparent, {**base, folder + "Picture.xml": picture.encode("utf-8-sig"),
+                                        folder + "Picture/Picture.png": png.read_bytes()}
+    base = minimal["minimal-StyleItem"]
+    yield "style-owner", base
+    key = "StyleItems/CovTemplate.xml"
+    border = base[key].replace(b"<Type>Color</Type>", b"<Type>Border</Type>").replace(
+        b'<Value xsi:type="v8ui:Color">#000000</Value>',
+        b'<Value xsi:type="v8ui:Border" width="1">\r\n'
+        b'\t\t\t\t<v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style>\r\n\t\t\t</Value>')
+    yield "style-border", {**base, key: border}
+    base = minimal["minimal-Catalog"].copy()
+    sub = "Subsystems/CovNavigation"
+    base[sub + ".xml"] = minimal["minimal-Subsystem"]["Subsystems/CovTemplate.xml"].replace(
+        b"<Name>CovTemplate</Name>", b"<Name>CovNavigation</Name>")
+    base["Configuration.xml"] = base["Configuration.xml"].replace(
+        b"\t\t\t<Catalog>", b"\t\t\t<Subsystem>CovNavigation</Subsystem>\r\n\t\t\t<Catalog>", 1)
+    yield "command-owner", base
+    command = '\t\t<Command name="Catalog.CovTemplate.StandardCommand.OpenList">\r\n'
+    for visible in ("false", "true"):
+        xml = (header.format("CommandInterface") + "\t<CommandsVisibility>\r\n" + command
+               + f"\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>{visible}</xr:Common>\r\n\t\t\t</Visibility>\r\n"
+               "\t\t</Command>\r\n\t</CommandsVisibility>\r\n\t<CommandsPlacement>\r\n" + command
+               + "\t\t\t<CommandGroup>NavigationPanelImportant</CommandGroup>\r\n\t\t\t<Placement>Auto</Placement>\r\n"
+               "\t\t</Command>\r\n\t</CommandsPlacement>\r\n\t<GroupsOrder>\r\n"
+               "\t\t<Group>NavigationPanelImportant</Group>\r\n\t</GroupsOrder>\r\n</CommandInterface>")
+        yield "command-" + visible, {**base, sub + "/Ext/CommandInterface.xml": xml.encode("utf-8-sig")}
+    yield from binding_controls(build)
+
+
 def prerequisite(name):
+    if name.startswith("binding-"):
+        return name.replace("binding-", "attribute-", 1)
+    if name.startswith("marking-"):
+        return "track-owner"
+    if name.startswith(("command-", "style-", "picture-")) and not name.endswith("-owner"):
+        return name.split("-", 1)[0] + "-owner"
     if name == "report-schema":
         return "report-control"
     if name.startswith("Form."):
@@ -265,10 +317,10 @@ def measure(args):
             for route in args.routes:
                 generator = {
                     "regular": controls, "typed": typed_with_controls, "forms": form_controls,
-                    "assets": asset_controls,
+                    "assets": asset_controls, "resources": resource_controls,
                     "probes": lambda build: form_candidates(build, index, rows)}[args.group]
                 if route == "cfe":
-                    series = {"regular": 3, "typed": 4, "forms": 5, "assets": 6, "probes": 7}[args.group]
+                    series = {"regular": 3, "typed": 4, "forms": 5, "assets": 6, "probes": 7, "resources": 8}[args.group]
                     candidates = None if args.group == "regular" else generator(build)
                     seeds = dict(extension_controls(build, candidates, series))
                 else:
@@ -356,7 +408,7 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", nargs="+")
     parser.add_argument("--fields", nargs="+")
     parser.add_argument("--controls-only", action="store_true")
-    parser.add_argument("--group", choices=["regular", "typed", "forms", "assets", "probes"], default="regular")
+    parser.add_argument("--group", choices=["regular", "typed", "forms", "assets", "probes", "resources"], default="regular")
     parser.add_argument("--pairs", action="store_true")
     parser.add_argument("--strict", action="store_true", help="fail on refusals, differences or missing selected pairs")
     args = parser.parse_args()
