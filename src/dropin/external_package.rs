@@ -586,6 +586,24 @@ mod tests {
 
     #[test]
     fn byte_publication_refuses_cancellation_at_commit_boundary() {
+        // The flag also reaches parallel manifest readers during their fixture
+        // setup, before the public command has taken the engine lock.
+        const CHILD: &str = "IBCMD_EXTERNAL_PACKAGE_CANCEL_TEST_CHILD";
+        const TEST: &str = "dropin::external_package::tests::byte_publication_refuses_cancellation_at_commit_boundary";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
