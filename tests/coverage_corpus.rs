@@ -87,6 +87,85 @@ fn stored_role_right_order_matches_complete_native_rights() {
     }
 }
 
+fn check_pinned_form_trees(sets: &[(&str, &str, &str)]) {
+    let mut different = Vec::new();
+    for &(platform, version, name) in sets {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(name);
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("stored.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let actual = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(actual.refusal.is_none(), "{name}: {:?}", actual.refusal);
+        let expected = read_tree(&set.join("native"));
+        for (path, bytes) in &expected {
+            if actual.files.get(path) != Some(bytes) {
+                different.push(format!("{platform}/{name}/{path}"));
+            }
+        }
+        assert_eq!(actual.files.len(), expected.len(), "{name}");
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
+#[test]
+fn legacy_table42_service_items_match_complete_native_trees() {
+    check_pinned_form_trees(&[
+        ("8.3.27.2214", "2.20", "corpus-legacy-dynamic-table42"),
+        ("8.5.1.1150", "2.21", "corpus-legacy-dynamic-table42"),
+    ]);
+}
+
+#[test]
+fn modern_85_form_facts_match_complete_native_trees() {
+    check_pinned_form_trees(&[
+        ("8.5.1.1529", "2.21", "corpus-form-observed-scalars"),
+        ("8.5.1.1529", "2.21", "corpus-form-bound-scalars"),
+        ("8.5.1.1529", "2.21", "corpus-modern-forms"),
+        ("8.5.1.1529", "2.21", "corpus-navigation-commands"),
+    ]);
+}
+
+#[test]
+fn v76_compatibility_roots_match_the_complete_8327_tree() {
+    let root = coverage_paths::root().join("coverage/8.3.27.2214");
+    for name in [
+        "combined-native85-storage",
+        "combined-stored-command-panels",
+        "corpus-cross-field-combinations-from85",
+        "corpus-cross-forms-from85",
+        "corpus-cross-observed-scalars-from85",
+        "corpus-release-list-rules-from85",
+        "corpus-release-sheet-colors-from85",
+        "corpus-stored-command-panels",
+        "corpus-stored-context-panels",
+        "corpus-stored-group-behavior-panels",
+        "corpus-stored-scalar-panels",
+    ] {
+        let set = root.join(name);
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("stored.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let actual = cf_export(&cf, &temp.0.join("export"), "2.20").unwrap();
+        assert!(actual.refusal.is_none(), "{name}: {:?}", actual.refusal);
+        let expected = read_tree(&set.join("native"));
+        for (path, bytes) in &expected {
+            assert!(actual.files.get(path) == Some(bytes), "{name}: {path}");
+        }
+        assert_eq!(actual.files.len(), expected.len(), "{name}");
+    }
+}
+
 #[test]
 fn release_070_writer_witnesses_match_complete_native_files() {
     let mut differences = Vec::new();
@@ -129,17 +208,6 @@ fn release_070_writer_witnesses_match_complete_native_files() {
                 }
                 for file in variant["files"].as_array().unwrap() {
                     let path = file["path"].as_str().unwrap();
-                    if manifest["kind"] == "cross_version" && path == "Configuration.xml" {
-                        // The unchanged 8.5 root is V76. Its 2.20 projection
-                        // remains refused by the root-profile admission gate;
-                        // these witnesses measure stored form/template bodies.
-                        // Keep that refusal visible instead of baselining it.
-                        assert!(
-                            exported.files.get(path).is_none(),
-                            "V76 admission changed: measure the complete root before admitting its 2.20 projection"
-                        );
-                        continue;
-                    }
                     let expected = fs::read(set.join("native").join(path)).unwrap();
                     if exported.files.get(path) != Some(&expected) {
                         differences.push(format!("{build}/{name}/{path}"));
@@ -1681,6 +1749,41 @@ fn stored_spreadsheet_merges_match_the_native_coordinate_order() {
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn legacy_folder_usage_nil_survives_bootstrap() {
+    for (platform, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-legacy-object-bindings46/native");
+        let tmp = TempDirectory::new();
+        let cf = tmp.0.join("rebuilt.cf");
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(&native)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let exported = cf_export(&cf, &tmp.0.join("export"), dialect).unwrap();
+        assert!(exported.refusal.is_none(), "{:?}", exported.refusal);
+        let expected = read_tree(&native);
+        assert_eq!(expected.len(), exported.files.len(), "{platform}");
+        for (path, bytes) in expected {
+            assert!(
+                exported.files.get(&path) == Some(&bytes),
+                "{platform}: {path}"
+            );
+        }
+    }
 }
 
 #[test]

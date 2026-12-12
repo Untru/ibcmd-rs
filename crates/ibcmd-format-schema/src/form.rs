@@ -22,6 +22,56 @@ pub const FORM_ROOT_REVISION_8_5_1: &str = "59";
 
 /// Canonical class & event UUIDs inside native managed-form bodies.
 pub const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
+
+/// The service owner follows the visibility flag only when the upgrade
+/// of the root-42 table succeeded and removed its default visibility tuple.
+pub fn has_legacy_table_service_defaults(
+    root: &str,
+    upgraded_revision: Option<&str>,
+    visibility: Option<&str>,
+) -> bool {
+    matches!(
+        (root, upgraded_revision, visibility),
+        ("42", Some("55"), Some("0"))
+    )
+}
+
+/// Service child names stored empty on revision 49 tables in root 42.
+/// An addition can have a menu and a tooltip, never its own additions.
+pub fn legacy_table_service_suffix(
+    revision: Option<&str>,
+    kind: Option<&str>,
+    table: bool,
+) -> Option<&'static str> {
+    match (revision?, kind?, table) {
+        ("21", "8", _) => Some("КонтекстноеМеню"),
+        ("21", "9", true) => Some("КоманднаяПанель"),
+        ("10", "0", _) => Some("РасширеннаяПодсказка"),
+        ("4", "0", true) => Some("СтрокаПоиска"),
+        ("4", "1", true) => Some("СостояниеПросмотра"),
+        ("4", "2", true) => Some("УправлениеПоиском"),
+        _ => None,
+    }
+}
+
+/// An explicit nil is a stored bag value. Leaving the key out instead
+/// selects the catalogue's default (Items) on readback.
+pub const NIL_FOLDER_USAGE: &str = r#"{"",00000000-0000-0000-0000-000000000000,0}"#;
+
+pub const FORM_ROOT_PATH: [&str; 1] = ["Form"];
+pub const FOLDER_USAGE_PATH: [&str; 2] = ["Form", "UseForFoldersAndItems"];
+
+/// Compare the expanded attribute name, independent of the XML prefix.
+pub fn is_true_nil_attribute(namespace: &[u8], local: &[u8], value: &[u8]) -> bool {
+    namespace == b"http://www.w3.org/2001/XMLSchema-instance" && local == b"nil" && value == b"true"
+}
+
+/// System-font references measured on managed form controls (revisions 7 and 8).
+pub const FORM_WINDOWS_FONTS: &[(&str, &str)] = &[
+    ("0", "sys:DefaultGUIFont"),
+    ("1", "sys:OEMFixedFont"),
+    ("2", "sys:ANSIFixedFont"),
+];
 pub const FORM_COMMAND_CLASS_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 pub const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
 /// Event UUID for `UsualGroup.Click` introduced in 8.5.

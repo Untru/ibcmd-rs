@@ -150,7 +150,7 @@ pub struct FormXmlBodyProperties {
     repost_on_write: Option<bool>,
     auto_fill_check: Option<bool>,
     command_set_excluded_commands: Vec<FormXmlExcludedCommand>,
-    use_for_folders_and_items: Option<FormXmlUseForFoldersAndItems>,
+    use_for_folders_and_items: Option<RootFolderUsage>,
     /// `<GroupList>`, which key 1 of the root property bag carries as the id
     /// of the item it names.
     group_list: Option<String>,
@@ -835,6 +835,56 @@ pub enum FormXmlUseForFoldersAndItems {
     Items,
     Folders,
     FoldersAndItems,
+}
+
+use ibcmd_format_schema::form::{
+    FOLDER_USAGE_PATH, FORM_ROOT_PATH, NIL_FOLDER_USAGE, is_true_nil_attribute,
+};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum RootFolderUsage {
+    Nil,
+    Value(FormXmlUseForFoldersAndItems),
+}
+
+fn root_folder_usage_is_nil(
+    reader: &quick_xml::NsReader<&[u8]>,
+    event: &BytesStart<'_>,
+    previous: Option<RootFolderUsage>,
+) -> Result<bool> {
+    anyhow::ensure!(previous.is_none(), "duplicate Form UseForFoldersAndItems");
+    let mut nil = false;
+    for attribute in event.attributes() {
+        let attribute = attribute?;
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (namespace, name) = reader.resolve_attribute(attribute.key);
+        let valid = match namespace {
+            quick_xml::name::ResolveResult::Bound(ns) => {
+                is_true_nil_attribute(ns.as_ref(), name.as_ref(), attribute.value.as_ref())
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            !nil && valid,
+            "unsupported Form UseForFoldersAndItems attribute"
+        );
+        nil = true;
+    }
+    Ok(nil)
+}
+
+impl RootFolderUsage {
+    fn storage(self) -> String {
+        match self {
+            Self::Nil => NIL_FOLDER_USAGE.to_owned(),
+            Self::Value(value) => format!(
+                r##"{{"#",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{}}}"##,
+                form_use_for_folders_and_items_code(value)
+            ),
+        }
+    }
 }
 
 type FormXmlVerticalScroll = ibcmd_form_schema::FormRootVerticalScroll;
@@ -3468,17 +3518,14 @@ fn native_root_property_bag(
         CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
                 if (defaults.adopted_form || main_attribute_class == CHARACTERISTIC_TYPE_OBJECT)
-                    && folders == FormXmlUseForFoldersAndItems::FoldersAndItems
+                    && folders
+                        == RootFolderUsage::Value(FormXmlUseForFoldersAndItems::FoldersAndItems)
                 {
                     return Err(anyhow!(
                         "FoldersAndItems is not measured for this form layout"
                     ));
                 }
-                let code = form_use_for_folders_and_items_code(folders);
-                bag.push((
-                    "0",
-                    format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
-                ));
+                bag.push(("0", folders.storage()));
             }
             if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
                 bag.extend(
@@ -8703,6 +8750,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
     let mut text_value = String::new();
+    let mut pending_nil_usage = false;
     // The text of a scalar child of a child item, kept apart from
     // `text_value` so the arms that expect a named element are untouched.
     let mut child_text = String::new();
@@ -8785,6 +8833,17 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
         match event {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path == FOLDER_USAGE_PATH {
+                    anyhow::bail!("nested element in Form UseForFoldersAndItems");
+                }
+                if local == FOLDER_USAGE_PATH[1] && path == FORM_ROOT_PATH {
+                    let nil = root_folder_usage_is_nil(
+                        &reader,
+                        &event,
+                        properties.use_for_folders_and_items,
+                    )?;
+                    pending_nil_usage = nil;
+                }
                 start_form_attribute_binary_qualifier(
                     &path,
                     &local,
@@ -9320,6 +9379,18 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path == FOLDER_USAGE_PATH {
+                    anyhow::bail!("nested element in Form UseForFoldersAndItems");
+                }
+                if local == FOLDER_USAGE_PATH[1] && path == FORM_ROOT_PATH {
+                    let nil = root_folder_usage_is_nil(
+                        &reader,
+                        &event,
+                        properties.use_for_folders_and_items,
+                    )?;
+                    anyhow::ensure!(nil, "missing Form UseForFoldersAndItems value");
+                    properties.use_for_folders_and_items = Some(RootFolderUsage::Nil);
+                }
                 if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
@@ -11416,8 +11487,18 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                     "UseForFoldersAndItems"
                         if path_ends_with(&path, &["Form", "UseForFoldersAndItems"]) =>
                     {
-                        properties.use_for_folders_and_items =
-                            Some(parse_form_use_for_folders_and_items_xml(text_value.trim())?);
+                        properties.use_for_folders_and_items = Some(if pending_nil_usage {
+                            anyhow::ensure!(
+                                text_value.trim().is_empty(),
+                                "nil Form UseForFoldersAndItems has text"
+                            );
+                            pending_nil_usage = false;
+                            RootFolderUsage::Nil
+                        } else {
+                            RootFolderUsage::Value(parse_form_use_for_folders_and_items_xml(
+                                text_value.trim(),
+                            )?)
+                        });
                     }
                     #[allow(
                         clippy::collapsible_match,
@@ -16462,7 +16543,7 @@ fn replace_form_property_bag_enum(
 
 fn replace_form_use_for_folders_and_items(
     layout: &mut String,
-    value: FormXmlUseForFoldersAndItems,
+    value: RootFolderUsage,
 ) -> Result<()> {
     let fields = scan_braced_fields(layout, 0)?;
     if !form_layout_uses_property_bag(layout, &fields) {
@@ -16483,13 +16564,7 @@ fn replace_form_use_for_folders_and_items(
             "cannot patch Form UseForFoldersAndItems over an incompatible property-bag value"
         ));
     }
-    layout.replace_range(
-        range,
-        &format!(
-            r##"{{"#",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{}}}"##,
-            form_use_for_folders_and_items_code(value)
-        ),
-    );
+    layout.replace_range(range, &value.storage());
     Ok(())
 }
 
@@ -16873,6 +16948,9 @@ fn form_root_command_set_range(layout: &str, fields: &[Range<usize>]) -> Option<
 
 fn is_form_use_for_folders_and_items_value(value: &str) -> bool {
     let value = value.trim();
+    if value == NIL_FOLDER_USAGE {
+        return true;
+    }
     if scan_1c_braced_value_range(value, 0) != Some(0..value.len()) {
         return false;
     }
@@ -26405,6 +26483,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_nil_catalog_folder_usage_is_a_stored_value() -> anyhow::Result<()> {
+        let form = |inner: &str| {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{inner}</Form>"#
+            );
+            super::parse_form_xml_body_properties(xml.as_bytes())
+        };
+        let nil = r#"<UseForFoldersAndItems xsi:nil="true"/>"#;
+        let properties = form(nil)?;
+        let bag = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &std::collections::BTreeMap::new(),
+            "cfg:CatalogObject",
+            Default::default(),
+        )?;
+        assert_eq!(
+            bag,
+            [(
+                "0",
+                r#"{"",00000000-0000-0000-0000-000000000000,0}"#.to_owned()
+            )]
+        );
+        for invalid in [
+            format!("{nil}{nil}"),
+            format!("{nil}<UseForFoldersAndItems>Items</UseForFoldersAndItems>"),
+            nil.replace("true", "false"),
+            nil.replace("xsi:nil", "nil"),
+            nil.replace("xsi:nil", r#"xmlns:xsi="urn:other" xsi:nil"#),
+            nil.replace("/>", ">Items</UseForFoldersAndItems>"),
+        ] {
+            assert!(form(&invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writes_only_observed_catalog_and_list_root_properties() -> anyhow::Result<()> {
         use super::{FormXmlBodyProperties, FormXmlUseForFoldersAndItems};
         let items = std::collections::BTreeMap::new();
@@ -26434,7 +26549,7 @@ mod tests {
             (FormXmlUseForFoldersAndItems::Folders, "1"),
             (FormXmlUseForFoldersAndItems::FoldersAndItems, "2"),
         ] {
-            properties.use_for_folders_and_items = Some(folders);
+            properties.use_for_folders_and_items = Some(super::RootFolderUsage::Value(folders));
             assert_eq!(
                 super::native_root_property_bag(
                     &properties,

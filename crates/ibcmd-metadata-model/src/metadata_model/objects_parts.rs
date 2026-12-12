@@ -160,7 +160,15 @@ impl<'a> Obj<'a> {
             xml,
             cx,
             props: xml.properties()?,
-            compat: compatibility(cx),
+            // The Version8_1 sentinel is a configuration mode, not a
+            // descriptor revision. Both 8.3.27 and 8.5.1 store the modern
+            // catalogue layout in corpus-legacy-compat81-configuration.
+            compat: match compatibility(cx) {
+                Compat(8, 1, 0) if xml.kind == ibcmd_schema::metadata_kind::CATALOG_KIND => {
+                    Compat(8, 3, 27)
+                }
+                other => other,
+            },
             full: format!("{}.{}", xml.kind, xml.name),
         })
     }

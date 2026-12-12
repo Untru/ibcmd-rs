@@ -55,7 +55,7 @@ def execute(args, build, route, tree):
             db.mkdir()
             seed = ROOT / "tests/fixtures/file-infobase/empty.1CD.gz"
             (db/"1Cv8.1CD").write_bytes(gzip.decompress(seed.read_bytes()))
-            commands = [("infobase", "config", op, "--db-path=" + str(db), path)
+            commands = [("infobase", "config", op, "--db-path=" + str(db), "--platform", build, path)
                         for op, path in [("import", source), ("export", out)]]
         for command in commands:
             process = subprocess.run([args.exe, *command, "--no-prompt"], capture_output=True,

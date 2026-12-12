@@ -250,8 +250,12 @@ pub fn format_native_font_for_profile(
     let reference = attributes.get("ref").map(String::as_str);
     let slot = match (kind, reference) {
         ("3", None) => None,
-        ("1", Some("sys:DefaultGUIFont")) => Some("{0}".to_string()),
-        ("1", Some("sys:ANSIFixedFont")) => Some("{2}".to_string()),
+        ("1", Some(reference)) => {
+            let &(id, _) = ibcmd_format_schema::form::FORM_WINDOWS_FONTS
+                .iter()
+                .find(|(_, name)| *name == reference)?;
+            Some(format!("{{{id}}}"))
+        }
         ("2", Some(reference)) if reference.parse::<i32>().ok() == Some(0) => {
             Some("{0}".to_string())
         }
@@ -8720,6 +8724,19 @@ mod tests {
             )
             .as_deref(),
             Some("{7,1,11,{0},80,0,\"Arial\",1,100}")
+        );
+        assert_eq!(
+            format_native_font(
+                &font(&[
+                    ("kind", "WindowsFont"),
+                    ("ref", "sys:OEMFixedFont"),
+                    ("faceName", "Arial"),
+                    ("height", "12"),
+                ]),
+                none
+            )
+            .as_deref(),
+            Some(r#"{7,1,3,{1},120,"Arial",1,100}"#)
         );
         assert_eq!(
             format_native_font(&font(&[("kind", "AutoFont"), ("scale", "120")]), none).as_deref(),

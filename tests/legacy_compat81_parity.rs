@@ -257,13 +257,13 @@ fn legacy_cf_v81_envelope_root_2tuple_and_moxcel_rev1_parity() {
 }
 
 #[test]
-fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
+fn legacy_compat81_xml_to_cf_and_edt_conversion() {
     let scratch = common::temp_dir("legacy-compat81-xml-edt");
     fs::create_dir_all(&*scratch).unwrap();
     let set_dir = fixtures_root().join("coverage/8.3.27.2214/corpus-legacy-compat81-configuration");
     let native_xml = set_dir.join("native");
 
-    // 1. Direct XML -> CF rejects `<CompatibilityMode>Version8_1</CompatibilityMode>`.
+    // The packed 8.1 code must not change the platform edition on readback.
     let cf_out1 = scratch.join("out1.cf");
     let imp1 = ibcmd_rs()
         .args([
@@ -276,12 +276,24 @@ fn legacy_compat81_xml_to_cf_and_edt_convert_gaps() {
         .arg(&native_xml)
         .output()
         .unwrap();
-    assert!(!imp1.status.success());
-    let err1 = String::from_utf8_lossy(&imp1.stderr);
     assert!(
-        err1.contains("Version8_1") && err1.contains("VersionX_Y_Z"),
-        "unexpected XML->CF stderr: {err1}"
+        imp1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp1.stderr)
     );
+    let restored_81 = scratch.join("restored81");
+    let export = crate::common::export(&cf_out1, &restored_81);
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let restored_files = crate::common::files(&restored_81);
+    for (name, bytes) in crate::common::files(&native_xml) {
+        if name != "ConfigDumpInfo.xml" {
+            assert!(restored_files.get(&name) == Some(&bytes), "{name} differs");
+        }
+    }
 
     // 2. The same tree at 8.3.27 includes a scale-less MXL font and
     // Configuration Content. Both now compile and must survive readback.

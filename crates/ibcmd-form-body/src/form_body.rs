@@ -11824,7 +11824,8 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     /// field, so a multi-segment binding against one of them is answered by the
     /// leaf entry alone rather than by joining the intermediate segments.
     dynamic_list_attribute_ids: BTreeSet<String>,
-    row_number_list_names: BTreeSet<String>,
+    list_ids_with_defaults: BTreeSet<String>,
+    accumulation_record_set_ids: BTreeSet<String>,
     table_paths: BTreeMap<FormBoundTableKey, Option<String>>,
     column_names: BTreeMap<FormBoundColumnKey, Option<String>>,
     /// Exactly the columns an attribute *declares*, with no field-map or
@@ -12007,16 +12008,21 @@ fn collect_form_attribute_data_path_columns(
             .value_list_attribute_ids
             .insert(attribute.id.clone());
     }
+    if matches!(attribute.value_types.as_slice(), [ConstantValueType::Reference { reference }]
+        if form_register_record_set_owner(reference).is_some_and(|(family, _)|
+            family == ibcmd_schema::GeneratedMetadataOwnerFamily::AccumulationRegister.token()))
+    {
+        owner_scoped_bindings
+            .accumulation_record_set_ids
+            .insert(attribute.id.clone());
+    }
     if is_dynamic_list {
-        if attribute
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.key_type)
-            == Some("RowNumber")
-        {
+        if attribute.settings.as_ref().is_some_and(|settings| {
+            settings.key_type == Some("RowNumber") || settings.main_table.is_some()
+        }) {
             owner_scoped_bindings
-                .row_number_list_names
-                .insert(attribute.name.clone());
+                .list_ids_with_defaults
+                .insert(attribute.id.clone());
         }
         owner_scoped_bindings
             .dynamic_list_attribute_ids
@@ -14949,7 +14955,8 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        // An ordinary direct ValueTable or TabularSection binding publishes nil even when key 13 is absent.
+        // Direct value tables, tabular sections and accumulation record sets
+        // publish nil even when the counted bag omits the filter.
         // For an explicit marker, one read covers both layouts: the counted bag walk finds key 13 at
         // slot 55 on the ordinary tables -- the very slot the layout-specific
         // branch used to read directly -- and finds no key 13 on the dynamic
@@ -14959,7 +14966,13 @@ fn parse_form_child_item_with_metadata_owners(
         row_filter_nil: if tag == "Table" {
             owner_scoped_bindings.table_row_filter(
                 fields,
-                table_bound_to_value_table || table_bound_to_tabular_section,
+                table_bound_to_value_table
+                    || table_bound_to_tabular_section
+                    || bound_attribute_id.is_some_and(|id| {
+                        owner_scoped_bindings
+                            .accumulation_record_set_ids
+                            .contains(id)
+                    }),
                 inherited_table_binding.is_some(),
             )
         } else {
@@ -17108,20 +17121,19 @@ fn parse_form_child_item_with_metadata_owners(
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
     }
-    if tag == "Table"
-        && item
-            .data_path
-            .as_ref()
-            .is_some_and(|path| owner_scoped_bindings.row_number_list_names.contains(path))
+    if table_schema.is_some()
+        && bound_attribute_id
+            .is_some_and(|id| owner_scoped_bindings.list_ids_with_defaults.contains(id))
+        && !(owner_scoped_bindings.live_adopted_snapshot && inherited_table_binding.is_some())
     {
-        apply_row_number_list_defaults(&mut item, fields);
+        apply_dynamic_list_defaults(&mut item, fields);
     }
     Some(item)
 }
 
-/// CovDynamicTableFolders omits these entries in the counted bag. The
-/// platform still publishes their defaults for a list keyed by row number.
-fn apply_row_number_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
+/// The counted bag can omit defaults on row-number and main-table lists.
+/// Preserve explicit bag values, including an unrecognized representation.
+fn apply_dynamic_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
     let Some((start, end)) = form_table_counted_property_bag_bounds(fields) else {
         return;
     };
@@ -20381,19 +20393,18 @@ impl FormFontMember {
 /// the corpus's only other code:
 /// `DataProcessors/КонсольЗапросов`'s `ПланВыполненияЗапроса` form carries
 /// two `TextDocumentField`s whose tuple reads `{2}` there and whose native
-/// `<Font>` is `ref="sys:ANSIFixedFont"`, on both, byte for byte. No other
-/// code occurs in either corpus, so an unrecognized one is a refusal rather
-/// than a guessed name.
+/// `<Font>` is `ref="sys:ANSIFixedFont"`, on both, byte for byte.
+/// The paired label and decoration fonts in corpus-modern-forms store
+/// {1} for sys:OEMFixedFont. Reject unmeasured system font codes.
 fn parse_form_font_system_name_ref(field: &str) -> Option<&'static str> {
     let wrapped = split_1c_braced_fields(field, 0)?;
     if wrapped.len() != 1 {
         return None;
     }
-    match wrapped.first()?.trim() {
-        "0" => Some("sys:DefaultGUIFont"),
-        "2" => Some("sys:ANSIFixedFont"),
-        _ => None,
-    }
+    let id = wrapped.first()?.trim();
+    ibcmd_format_schema::form::FORM_WINDOWS_FONTS
+        .iter()
+        .find_map(|&(code, name)| (code == id).then_some(name))
 }
 
 /// Decodes a form font tuple into the element the platform writes for it.

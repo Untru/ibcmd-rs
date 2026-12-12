@@ -539,7 +539,17 @@ fn store_fact_slot(
                 .ok_or_else(|| anyhow!("missing command fact target for slot {index}"))?
                 .insert(index, value);
         }
-        FactSource::BagMember(..) | FactSource::ItemMember(..) | FactSource::ItemPair(..) => {
+        FactSource::BagMember(_, index) => {
+            item.ok_or_else(|| anyhow!("missing item fact target for bag member {index}"))?
+                .bag
+                .insert(index, value);
+        }
+        FactSource::ItemMember(_, index) => {
+            item.ok_or_else(|| anyhow!("missing item fact target for record member {index}"))?
+                .record
+                .insert(index, value);
+        }
+        FactSource::ItemPair(..) => {
             bail!("declarative load rule targeted non-tail source {source:?}");
         }
     }

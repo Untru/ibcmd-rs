@@ -15,8 +15,8 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
-    SHARE_REQUEST_TYPE_CLASS_ID, USE_PURPOSE_CLASS_ID, Wrapper, permission_flags, permission_table,
-    permissions_of,
+    SHARE_REQUEST_TYPE_CLASS_ID, USE_PURPOSE_CLASS_ID, VERSION_8_1_PACKED, Wrapper,
+    permission_flags, permission_table, permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
 use crate::metadata_model::export::values::{Header, header, localized_element, reference_name};
@@ -758,10 +758,6 @@ fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result
         })
 }
 
-/// Legacy `Version8_1` compatibility code stored in Configuration field 26
-/// (measured on native 8.3.27.2214 and 8.5.1.1529).
-const VERSION_8_1_PACKED: u32 = 1;
-
 /// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
@@ -839,7 +835,22 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // one it writes itself.
     let platform = context.platform();
     let own_shape = ConfigurationShape::for_compatibility(platform.compatibility_packed());
-    if shape > own_shape {
+    // Eleven native XML 2.20 exports retain a V76 root after writing
+    // 8.3.27-compatible objects with 8.5. The older reader can reproduce
+    // Taxi with dialog defaults and no captions. Never discard 8.5 text,
+    // newer modes or a configuration that actually requires 8.5.
+    let projected = shape == ConfigurationShape::V76
+        && own_shape == ConfigurationShape::V68
+        && stored_compatibility(t)? == 80327
+        && v76_defaults_of_8_3(t)?
+        && ConfigurationRecordLayout::is_8327_projection(
+            &context.version,
+            atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
+            atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
+            &serialize(item(t, ConfigurationRecordLayout::V76_CAPTION)?),
+            &serialize(item(t, ConfigurationRecordLayout::V76_SHORT_CAPTION)?),
+        );
+    if shape > own_shape && !projected {
         bail!(
             "{platform} does not read a configuration kept in compatibility {}",
             if shape == ConfigurationShape::V76 {
@@ -900,6 +911,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let compat_43 = packed(t, 43)?;
     if compat_26 != compat_43
         && shape != ConfigurationShape::V68
+        && !(projected && compat_43 == 80501)
         && !(shape == ConfigurationShape::V76 && shape == own_shape && compat_43 > compat_26)
     {
         bail!("unexpected split compatibility {compat_26}/{compat_43} for {shape:?}");
@@ -907,7 +919,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
     // writer's extension mode. The complete native 2.20 root projects
     // that mode to the reader's edition (corpus-group-behavior-combinations).
-    let retained_extension = shape == ConfigurationShape::V68
+    let retained_extension = (shape == ConfigurationShape::V68 || projected)
         && (compat_26, compat_43) == (80327, 80501)
         && compat_26 == platform.compatibility_packed();
     if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
@@ -1170,9 +1182,20 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     }
 
     let interface_compatibility = match shape {
+        // The 8.5.1 Version8_1 witness stores Version8_2 as 0/0. It
+        // does not establish that pair for other compatibility modes.
+        ConfigurationShape::V76
+            if compat_26 == VERSION_8_1_PACKED
+                && ConfigurationRecordLayout::is_legacy_interface(
+                    atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
+                    atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
+                ) =>
+        {
+            ConfigurationRecordLayout::LEGACY_INTERFACE_MODE
+        }
         ConfigurationShape::V76 => {
-            let first = atom(item(t, 38)?)?;
-            let second = atom(item(t, 62)?)?;
+            let first = atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?;
+            let second = atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?;
             let codes = first.parse::<u8>().ok().zip(second.parse::<u8>().ok());
             let mode = codes.and_then(|(a, b)| {
                 // Stored single-byte scalar coordinates, not padded numbers.
@@ -1346,8 +1369,14 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     push(el("DefaultInterface"));
     if xml_2_21 {
         if shape == ConfigurationShape::V76 {
-            push(localized_element("Caption", item(t, 64)?)?);
-            push(localized_element("ShortCaption", item(t, 65)?)?);
+            push(localized_element(
+                "Caption",
+                item(t, ConfigurationRecordLayout::V76_CAPTION)?,
+            )?);
+            push(localized_element(
+                "ShortCaption",
+                item(t, ConfigurationRecordLayout::V76_SHORT_CAPTION)?,
+            )?);
         } else {
             push(el("Caption"));
             push(el("ShortCaption"));
