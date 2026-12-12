@@ -193,3 +193,16 @@ class Inventory(unittest.TestCase):
         self.assertNotEqual(original, schema(io.BytesIO(xml.replace(b'XMLSchema"', b'Wrong"'))))
         changed = xml.replace(b'xmlns:xs=', b'xmlns:text=').replace(b'xs:string', b'text:string')
         self.assertEqual(original, schema(io.BytesIO(changed)))
+        for mutation in (xml.replace(b">Default<", b"> Default <"),
+                         xml.replace(b"</label>", b"</label>extra"),
+                         xml.replace(b">Default<", b"> <")):
+            with self.subTest(mutation=mutation):
+                self.assertNotEqual(original, schema(io.BytesIO(mutation)))
+        indented = xml.replace(b"</label>", b"</label>\n\t")
+        self.assertEqual(original, schema(io.BytesIO(indented)))
+        self.assertNotEqual(schema(io.BytesIO(xml.replace(b">Default<", b"> <"))),
+                            schema(io.BytesIO(xml.replace(b">Default<", b"><"))))
+        self.assertNotEqual(original, schema(io.BytesIO(xml.replace(b"</label>", b"</label>&#160;"))))
+        spaced = xml.replace(b"<root ", b'<root xml:space="preserve" ')
+        self.assertNotEqual(schema(io.BytesIO(spaced)),
+                            schema(io.BytesIO(spaced.replace(b"</label>", b"</label> "))))

@@ -393,6 +393,97 @@ fn generated_qname_prefixes_keep_their_namespace_and_local_name() {
     }
 }
 
+#[test]
+fn settings_nil_requires_a_single_typed_parameter_value() {
+    let schema = |body: &str| {
+        format!(
+            r#"<DataCompositionSchema xmlns="{SCHEMA}" xmlns:c="{DCS_CORE}" xmlns:s="{SETTINGS}" xmlns:i="{XSI}" xmlns:f="urn:foreign">{body}</DataCompositionSchema>"#
+        )
+    };
+    let compare = |left: &str, right: &str, expected: bool| {
+        for (a, b) in [(left, right), (right, left)] {
+            assert_eq!(
+                dcs_template_source_equivalent(schema(a).as_bytes(), schema(b).as_bytes()),
+                expected,
+                "{a} vs {b}"
+            );
+        }
+    };
+    let parameter = |value: &str| {
+        format!(
+            r#"<c:item i:type="s:SettingsParameterValue"><c:parameter>Key</c:parameter>{value}</c:item>"#
+        )
+    };
+    let nil = r#"<c:value i:nil="true"/>"#;
+    compare(&parameter(""), &parameter(nil), true);
+    compare(
+        "<dataSet><query>X</query></dataSet>",
+        r#"<dataSet><query>X</query><value nil="true"/></dataSet>"#,
+        false,
+    );
+    for bad in [
+        r#"<c:value nil="true"/>"#,
+        r#"<c:value f:nil="true"/>"#,
+        r#"<f:value i:nil="true"/>"#,
+        r#"<value i:nil="true"/>"#,
+        r#"<c:value i:nil="false"/>"#,
+        r#"<c:value i:nil="true">x</c:value>"#,
+    ] {
+        compare(&parameter(""), &parameter(bad), false);
+    }
+    for (from, to) in [
+        ("c:item", "f:item"),
+        ("i:type", "f:type"),
+        ("s:SettingsParameterValue", "f:SettingsParameterValue"),
+        ("s:SettingsParameterValue", "s:Other"),
+    ] {
+        compare(
+            &parameter("").replace(from, to),
+            &parameter(nil).replace(from, to),
+            false,
+        );
+    }
+    compare(&parameter(""), &parameter(&nil.repeat(2)), false);
+    let payload = "<c:value>X</c:value>";
+    compare(
+        &parameter(payload),
+        &parameter(&format!("{payload}{nil}")),
+        false,
+    );
+}
+
+#[test]
+fn empty_localization_must_not_hide_foreign_or_attributed_content() {
+    let schema = |namespace: &str, child: &str| {
+        format!(
+            r#"<DataCompositionSchema xmlns="{SCHEMA}" xmlns:v8="{namespace}"><title>{child}</title></DataCompositionSchema>"#
+        )
+    };
+    let item = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
+    for (ns, text) in [
+        ("urn:foreign", item.to_owned()),
+        (DATA_CORE, item.replace("<v8:item>", r#"<v8:item key="x">"#)),
+        (
+            DATA_CORE,
+            item.replace("<v8:content/>", r#"<v8:content key="x"/>"#),
+        ),
+        (DATA_CORE, item.replace("ru", "<v8:extra/>")),
+        (DATA_CORE, item.replace("ru", "ru</v8:lang><v8:lang>ro")),
+    ] {
+        assert!(
+            !dcs_template_source_equivalent(
+                schema(ns, &text).as_bytes(),
+                schema(ns, "").as_bytes()
+            ),
+            "{ns}: {text}"
+        );
+    }
+    assert!(dcs_template_source_equivalent(
+        schema(DATA_CORE, item).as_bytes(),
+        schema(DATA_CORE, "").as_bytes()
+    ));
+}
+
 fn formatting_only(element: &XmlElement) -> bool {
     element.children().iter().all(|node| match node {
         XmlNode::Element(_) | XmlNode::Comment(_) | XmlNode::ProcessingInstruction(_) => true,
@@ -405,26 +496,64 @@ fn is_xml_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-fn is_absent_settings_parameter_value(element: &XmlElement) -> bool {
-    element.name().local() == "value"
-        && element.children().is_empty()
-        && element.attributes().len() == 1
-        && matches!(element.attributes()[0].kind(), AttributeKind::Ordinary(name) if name.local() == "nil")
-        && element.attributes()[0].value() == "true"
+fn is_settings_parameter_item(item: &XmlElement, scopes: &Scopes) -> bool {
+    item.name().local() == "item"
+        && resolve_prefix(scopes, item.name().prefix().unwrap_or("")) == Some(DCS_CORE)
+        && item.attributes().iter().any(|attribute| {
+            let (prefix, kind) = split_qname(attribute.value());
+            matches!(attribute.kind(), AttributeKind::Ordinary(name) if is_xsi_type(name.raw(), scopes))
+                && kind == "SettingsParameterValue"
+                && resolve_prefix(scopes, prefix) == Some(SETTINGS)
+        })
 }
 
-fn is_empty_localized_item(element: &XmlElement) -> bool {
-    if element.name().prefix() != Some("v8") || element.name().local() != "item" {
+// The platform may write exactly one empty value for an omitted setting.
+// Never hide a second value, an unqualified nil or a namespace redefinition.
+fn projects_nil_setting(item: &XmlElement, scopes: &Scopes, other: &XmlElement) -> bool {
+    let values =
+        |node: &XmlNode| matches!(node, XmlNode::Element(e) if e.name().local() == "value");
+    let mut children = item.children().iter().filter(|node| values(node));
+    let Some(XmlNode::Element(value)) = children.next() else {
+        return false;
+    };
+    let [nil] = value.attributes() else {
+        return false;
+    };
+    children.next().is_none()
+        && !other.children().iter().any(values)
+        && value.children().is_empty()
+        && resolve_prefix(scopes, value.name().prefix().unwrap_or("")) == Some(DCS_CORE)
+        && matches!(nil.kind(), AttributeKind::Ordinary(name) if name.local() == "nil"
+            && name.prefix().is_some_and(|prefix| resolve_prefix(scopes, prefix) == Some(XSI)))
+        && nil.value() == "true"
+}
+
+fn is_empty_localized_item(element: &XmlElement, scopes: &Scopes) -> bool {
+    if element.name().prefix() != Some("v8")
+        || element.name().local() != "item"
+        || resolve_prefix(scopes, "v8") != Some(DATA_CORE)
+        || !element.attributes().is_empty()
+    {
         return false;
     }
     let mut has_lang = false;
     let mut has_empty_content = false;
     for child in element.children() {
         match child {
-            XmlNode::Element(child) if child.name().prefix() == Some("v8") => {
+            XmlNode::Element(child)
+                if child.name().prefix() == Some("v8") && child.attributes().is_empty() =>
+            {
                 match child.name().local() {
-                    "lang" => has_lang = true,
-                    "content" if child.children().is_empty() => has_empty_content = true,
+                    "lang"
+                        if !has_lang
+                            && matches!(child.children(), [XmlNode::Text(text)]
+                        if !text.value().trim().is_empty()) =>
+                    {
+                        has_lang = true
+                    }
+                    "content" if has_lang && !has_empty_content && child.children().is_empty() => {
+                        has_empty_content = true
+                    }
                     _ => return false,
                 }
             }
@@ -432,15 +561,16 @@ fn is_empty_localized_item(element: &XmlElement) -> bool {
             _ => return false,
         }
     }
-    has_lang && has_empty_content
+    has_empty_content
 }
 
-fn projected_nodes(
-    element: &XmlElement,
+fn projected_nodes<'a>(
+    element: &'a XmlElement,
+    scopes: &Scopes,
     structural: bool,
     project_empty_items: bool,
     project_absent_values: bool,
-) -> Vec<&XmlNode> {
+) -> Vec<&'a XmlNode> {
     element
         .children()
         .iter()
@@ -453,8 +583,8 @@ fn projected_nodes(
             }
             match node {
                 XmlNode::Element(child) => {
-                    !(project_empty_items && is_empty_localized_item(child)
-                        || project_absent_values && is_absent_settings_parameter_value(child))
+                    !(project_empty_items && is_empty_localized_item(child, scopes)
+                        || project_absent_values && child.name().local() == "value")
                 }
                 _ => true,
             }
@@ -662,41 +792,29 @@ fn equivalent_contents(
                 .children()
                 .iter()
                 .any(|node| matches!(node, XmlNode::Element(_))));
-    let source_empty_items = left
-        .children()
-        .iter()
-        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
-        .count();
-    let export_empty_items = right
-        .children()
-        .iter()
-        .filter(|node| matches!(node, XmlNode::Element(child) if is_empty_localized_item(child)))
-        .count();
-    let source_absent_values = left
-        .children()
-        .iter()
-        .filter(|node| {
-            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
-        })
-        .count();
-    let export_absent_values = right
-        .children()
-        .iter()
-        .filter(|node| {
-            matches!(node, XmlNode::Element(child) if is_absent_settings_parameter_value(child))
-        })
-        .count();
+    let count_empty = |element: &XmlElement, scopes: &Scopes| {
+        element.children().iter().filter(|node| {
+            matches!(node, XmlNode::Element(child) if is_empty_localized_item(child, scopes))
+        }).count()
+    };
+    let source_empty_items = count_empty(left, left_scopes);
+    let export_empty_items = count_empty(right, right_scopes);
+    let settings = structural
+        && is_settings_parameter_item(left, left_scopes)
+        && is_settings_parameter_item(right, right_scopes);
     let left_nodes = projected_nodes(
         left,
+        left_scopes,
         structural,
-        source_empty_items > export_empty_items,
-        source_absent_values > export_absent_values,
+        structural && source_empty_items > export_empty_items,
+        settings && projects_nil_setting(left, left_scopes, right),
     );
     let right_nodes = projected_nodes(
         right,
+        right_scopes,
         structural,
-        export_empty_items > source_empty_items,
-        export_absent_values > source_absent_values,
+        structural && export_empty_items > source_empty_items,
+        settings && projects_nil_setting(right, right_scopes, left),
     );
     if left_nodes.len() != right_nodes.len() {
         return false;
