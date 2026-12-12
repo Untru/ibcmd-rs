@@ -25,8 +25,8 @@ fn simple(e: &XmlElement) -> bool {
 fn generated_service(
     parent: &XmlElement,
     child: &XmlElement,
-    ids: &BTreeSet<u64>,
-    added: &mut BTreeSet<u64>,
+    names: &mut BTreeSet<String>,
+    added: &mut Vec<u64>,
 ) -> bool {
     let tag = child.name().raw();
     let kind = parent.name().raw();
@@ -45,12 +45,19 @@ fn generated_service(
         (_, "ExtendedTooltip" | "ContextMenu") if addition => tag,
         _ => return false,
     };
-    child.attributes().len() == 2
+    let expected = format!("{name}{suffix}");
+    if child.attributes().len() == 2
         && child.children().is_empty()
-        && attr(child, "name") == Some(format!("{name}{suffix}").as_str())
+        && attr(child, "name") == Some(expected.as_str())
         && id > 0
-        && !ids.contains(&id)
-        && added.insert(id)
+        && attr(child, "id") == Some(id.to_string().as_str())
+        && names.insert(expected.to_lowercase())
+    {
+        added.push(id);
+        true
+    } else {
+        false
+    }
 }
 
 fn order_properties(e: &XmlElement, children: &mut [XmlNode]) {
@@ -58,7 +65,7 @@ fn order_properties(e: &XmlElement, children: &mut [XmlNode]) {
     // Never reorder the controls themselves or a repeated field.
     if !matches!(
         e.name().raw(),
-        "Form" | "LabelField" | "Button" | "Table" | "InputField"
+        "Form" | "LabelField" | "Button" | "Table" | "InputField" | "CheckBoxField"
     ) || !simple(e)
     {
         return;
@@ -76,17 +83,22 @@ fn order_properties(e: &XmlElement, children: &mut [XmlNode]) {
     }
     children.sort_by_key(|node| match (e.name().raw(), key(node)) {
         ("Form", Some("AutoTitle"))
-        | ("LabelField" | "InputField", Some("ReadOnly"))
-        | ("Button", Some("DefaultButton"))
-        | ("Table", Some("DataPath")) => 1,
+        | ("LabelField" | "InputField" | "CheckBoxField" | "Table", Some("ReadOnly"))
+        | ("Button", Some("DefaultButton")) => 1,
+        ("Table", Some("DataPath")) => 2,
         ("InputField", Some("MultiLine")) => 2,
+        ("LabelField", Some("Visible")) => 2,
         _ => 0,
     })
 }
 
 struct FormReadback {
-    ids: BTreeSet<u64>,
-    added: BTreeSet<u64>,
+    prior_tables: std::collections::BTreeMap<(String, String), u64>,
+    anchors: std::collections::BTreeMap<usize, u64>,
+    names: BTreeSet<String>,
+    table_services: Vec<u64>,
+    bars: Vec<u64>,
+    legacy: bool,
     document: bool,
     instance: bool,
     move_core: bool,
@@ -148,8 +160,24 @@ impl FormReadback {
                                 && c.attributes().len() == 1
                                 && attr(c, "xsi:nil") == Some("true")
                         }
+                        ("CheckBoxField", "CheckBoxType") if self.legacy => {
+                            scalar(e, name) == Some("Auto")
+                        }
                         (_, "ExtendedTooltip" | "ContextMenu") => {
-                            generated_service(e, c, &self.ids, &mut self.added)
+                            if kind == "Table"
+                                && !self.legacy
+                                && let Some(id) = self
+                                    .prior_tables
+                                    .get(&(attr(e, "id")?.to_owned(), attr(e, "name")?.to_owned()))
+                            {
+                                self.anchors.insert(self.table_services.len(), *id);
+                            }
+                            let ids = if kind == "CommandBar" {
+                                &mut self.bars
+                            } else {
+                                &mut self.table_services
+                            };
+                            generated_service(e, c, &mut self.names, ids)
                         }
                         (_, "AdditionSource") => {
                             table.is_some()
@@ -213,7 +241,65 @@ impl FormReadback {
     }
 }
 
-fn compare_form(a: &[u8], b: &[u8], doc: bool) -> Option<bool> {
+// An existing 2.21 table can retain a service range above a gap. The
+// platform allocated command bar tips inline, whereas extension export
+// allocates those tips after the tables. Only an active table with the same
+// identity and a matching empty service can witness a non-contiguous range.
+fn prior_table_ids(
+    bytes: &[u8],
+    max_id: u64,
+) -> Option<std::collections::BTreeMap<(String, String), u64>> {
+    let active = XmlReader::from_slice(bytes).ok()?;
+    let root = active.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some(FORM)
+        || attr(root, "version") != Some("2.21")
+    {
+        return None;
+    }
+    let mut tables = std::collections::BTreeMap::new();
+    let mut bars = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        let kind = parent.name().raw();
+        if matches!(
+            kind,
+            "BaseForm" | "Attributes" | "Parameters" | "Commands" | "CommandInterface"
+        ) {
+            continue;
+        }
+        pending.extend(elements(parent));
+        if !matches!(kind, "Table" | "CommandBar") {
+            continue;
+        }
+        let Some(tip) = elements(parent).find(|e| e.name().raw() == "ExtendedTooltip") else {
+            continue;
+        };
+        let id = attr(tip, "id")?.parse::<u64>().ok()?;
+        let name = attr(parent, "name")?;
+        if id <= max_id
+            || !tip.children().is_empty()
+            || tip.attributes().len() != 2
+            || attr(tip, "name") != Some(format!("{name}РасширеннаяПодсказка").as_str())
+        {
+            continue;
+        }
+        if kind == "CommandBar" {
+            bars.insert(id);
+        } else if tables
+            .insert((attr(parent, "id")?.to_owned(), name.to_owned()), id)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    for id in tables.values_mut() {
+        *id = id.checked_sub(bars.range(..*id).count() as u64)?;
+    }
+    Some(tables)
+}
+
+fn compare_form(a: &[u8], b: &[u8], doc: bool, active: Option<&[u8]>) -> Option<bool> {
     let (left, right) = (
         XmlReader::from_slice(a).ok()?,
         XmlReader::from_slice(b).ok()?,
@@ -229,9 +315,12 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool) -> Option<bool> {
     }
     let adopted = elements(x).any(|c| c.name().raw() == "BaseForm");
     let document = doc && adopted && edition == "2.21";
-    let mut ids = BTreeSet::new();
-    let mut pending = vec![(x, 0, true)];
-    while let Some((c, depth, controls)) = pending.pop() {
+    let mut max_id = 0;
+    let mut names = BTreeSet::new();
+    let mut pending = vec![(x, 0, true, false)];
+    let mut local_core = false;
+    let mut bound_uses = true;
+    while let Some((c, depth, controls, inherited_core)) = pending.pop() {
         if depth > 100 {
             return None;
         }
@@ -241,24 +330,61 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool) -> Option<bool> {
                 c.name().raw(),
                 "Commands" | "Attributes" | "CommandInterface" | "Parameters"
             );
-        if controls && let Some(id) = attr(c, "id").and_then(|id| id.parse::<u64>().ok()) {
-            ids.insert(id);
+        if controls {
+            if let Some(id) = attr(c, "id").and_then(|id| id.parse::<u64>().ok()) {
+                max_id = max_id.max(id);
+            }
+            if let Some(name) = attr(c, "name") {
+                names.insert(name.to_lowercase());
+            }
         }
-        pending.extend(elements(c).map(|e| (e, depth + 1, controls)));
+        let in_scope = binding(c, "v8").map_or(inherited_core, |uri| uri == CORE);
+        local_core |= in_scope;
+        if !in_scope
+            && (c.name().raw().starts_with("v8:")
+                || c.attributes().iter().any(|a| {
+                    matches!(a.kind(), AttributeKind::Ordinary(q) if q.raw().starts_with("v8:"))
+                        || a.value().contains("v8:")
+                })
+                || c.children().iter().any(|n| match n {
+                    XmlNode::Text(t) => t.value().contains("v8:"),
+                    XmlNode::CData(t) => t.value().contains("v8:"),
+                    _ => false,
+                }))
+        {
+            bound_uses = false;
+        }
+        pending.extend(elements(c).map(|e| (e, depth + 1, controls, in_scope)));
     }
     let mut rule = FormReadback {
+        prior_tables: active
+            .filter(|_| edition == "2.21")
+            .and_then(|bytes| prior_table_ids(bytes, max_id))
+            .unwrap_or_default(),
+        anchors: Default::default(),
         document,
-        ids,
-        added: BTreeSet::new(),
+        names,
+        legacy: edition == "2.20",
+        table_services: Vec::new(),
+        bars: Vec::new(),
         instance: binding(y, "xsi") == Some(XSI),
         move_core: document
             && binding(x, "v8").is_none()
             && binding(y, "v8") == Some(CORE)
-            && !std::str::from_utf8(a).ok()?.contains(">v8:"),
+            && local_core
+            && bound_uses,
     };
     let completed = normalized(x, Some(y), edition, true, false, ("", 0, adopted));
     let projected = rule.project(&completed, Some(y), None, true, 0)?;
     let actual = rule.project(y, Some(&completed), None, false, 0)?;
+    // The form writer fills the table services first. Extension export
+    // assigns the remaining command bar tooltips in a separate pass.
+    for (pos, id) in rule.table_services.into_iter().chain(rule.bars).enumerate() {
+        if id <= max_id || (id != max_id.checked_add(1)? && rule.anchors.get(&pos) != Some(&id)) {
+            return Some(false);
+        }
+        max_id = id;
+    }
     Some(documents_equal(
         &left.with_root(projected),
         &right.with_root(actual),
@@ -266,7 +392,11 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool) -> Option<bool> {
 }
 
 pub fn extension_form_equal(a: &[u8], b: &[u8], doc: bool) -> bool {
-    compare_form(a, b, doc).unwrap_or(false)
+    compare_form(a, b, doc, None).unwrap_or(false)
+}
+
+pub fn extension_form_with_active_equal(a: &[u8], b: &[u8], doc: bool, active: &[u8]) -> bool {
+    compare_form(a, b, doc, Some(active)).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -274,6 +404,103 @@ mod tests {
     use super::*;
     fn form(content: &str) -> Vec<u8> {
         format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems>{content}</ChildItems></Form>"#).into_bytes()
+    }
+    #[test]
+    fn existing_service_range_requires_the_same_active_table() {
+        let table = |name: &str, suffix: &str, id: u64| {
+            form(&format!(
+                r#"<Table name="{name}" id="1"><ExtendedTooltip name="{name}{suffix}" id="{id}"/></Table>"#
+            ))
+        };
+        let source = form(r#"<Table name="T" id="1"/>"#);
+        let active = table("T", "РасширеннаяПодсказка", 15);
+        let result = table("T", "ExtendedTooltip", 15);
+        assert!(extension_form_with_active_equal(
+            &source, &result, false, &active
+        ));
+        assert!(!extension_form_equal(&source, &result, false));
+        assert!(!extension_form_with_active_equal(
+            &source,
+            &table("T", "ExtendedTooltip", 16),
+            false,
+            &active
+        ));
+        assert!(!extension_form_with_active_equal(
+            &source,
+            &result,
+            false,
+            &table("Other", "РасширеннаяПодсказка", 15)
+        ));
+    }
+    #[test]
+    fn checkbox_default_is_edition_specific_and_keeps_the_value() {
+        let make = |version: &str, contents: &str| {
+            String::from_utf8(form(&format!(
+                r#"<CheckBoxField name="A" id="1">{contents}</CheckBoxField>"#
+            )))
+            .unwrap()
+            .replace("2.21", version)
+            .into_bytes()
+        };
+        let old = "<Title>A</Title><ReadOnly>true</ReadOnly>";
+        let new = "<ReadOnly>true</ReadOnly><Title>A</Title><CheckBoxType>Auto</CheckBoxType>";
+        assert!(extension_form_equal(
+            &make("2.20", old),
+            &make("2.20", new),
+            false
+        ));
+        assert!(!extension_form_equal(
+            &make("2.21", old),
+            &make("2.21", new),
+            false
+        ));
+        assert!(!extension_form_equal(
+            &make("2.20", old),
+            &make("2.20", &new.replace("Auto", "Tumbler")),
+            false
+        ));
+    }
+    #[test]
+    fn generated_services_require_fresh_names_and_allocated_ids() {
+        let make = |name: &str, extra: &str| {
+            form(&format!(
+                r#"<CommandBar name="T" id="1">{extra}<ChildItems><LabelField name="{name}" id="2"/></ChildItems></CommandBar>"#
+            ))
+        };
+        let service = r#"<ExtendedTooltip name="TРасширеннаяПодсказка" id="3"/>"#;
+        assert!(extension_form_equal(
+            &make("B", ""),
+            &make("B", service),
+            false
+        ));
+        assert!(!extension_form_equal(
+            &make("B", ""),
+            &make("B", &service.replace('3', "99")),
+            false
+        ));
+        let collision = "TРасширеннаяПодсказка";
+        assert!(!extension_form_equal(
+            &make(collision, ""),
+            &make(collision, service),
+            false
+        ));
+    }
+    #[test]
+    fn moving_local_bindings_must_not_resolve_an_unbound_qname() {
+        let make = |decl: &str, local: &str, other: &str| {
+            format!(r#"<Form xmlns="{FORM}" xmlns:xsi="{XSI}" version="2.21"{decl}><Type><v8:Type{local}>A</v8:Type></Type>{other}<BaseForm version="2.21"/></Form>"#).into_bytes()
+        };
+        let decl = format!(r#" xmlns:v8="{CORE}""#);
+        for (other, ok) in [
+            ("", true),
+            (r#"<Other xsi:type="v8:TypeDescription"/>"#, false),
+            ("<Other> v8:TypeDescription</Other>", false),
+        ] {
+            assert_eq!(
+                extension_form_equal(&make("", &decl, other), &make(&decl, "", other), true),
+                ok
+            );
+        }
     }
     #[test]
     fn extension_form_preserves_values_and_control_order() {

@@ -255,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn register_completion_requires_an_empty_typed_fill_and_unlimited_binary_length() {
+        let make = |qualifiers: &str, fill: &str| {
+            format!(r#"<MetaDataObject xmlns="{MD}" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><InformationRegister><ChildObjects><Resource><Properties><Type><v8:Type>xs:base64Binary</v8:Type>{qualifiers}</Type></Properties></Resource><Attribute><Properties><Type><v8:Type>xs:string</v8:Type></Type>{fill}</Properties></Attribute></ChildObjects></InformationRegister></MetaDataObject>"#).into_bytes()
+        };
+        let q = "<v8:BinaryDataQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:BinaryDataQualifiers>";
+        let fill = r#"<FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:type="xs:string"/>"#;
+        let same =
+            |q: &str, fill: &str| extension_readback_equal(&make("", ""), &make(q, fill), None);
+        assert!(same(q, fill));
+        assert!(!same(&q.replace(">0<", ">1<"), fill));
+        assert!(!same(q, &fill.replace("false", "true")));
+        assert!(!same(q, &fill.replace("/>", ">A</FillValue>")));
+        assert!(!same(q, &fill.replace("xs:string", "xs:boolean")));
+    }
+    #[test]
     fn extension_groups_preserve_members_and_order_inside_each_family() {
         let tree = |items: &str| {
             md(&format!(

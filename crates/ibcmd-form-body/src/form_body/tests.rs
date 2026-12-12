@@ -21498,13 +21498,82 @@ fn input_field_auto_show_open_button_mode_reads_slot_fifty_six() {
 ///
 /// Only the bag content changes, and the records substituted below are the bytes
 /// the UT 11.5.27.75 tree stores, never a shape invented here.
+fn wrapper55_table_record(pairs: usize, extra: &str) -> String {
+    format!(
+        r##"{{55,{{1,02023637-7868-4a5f-8576-835a76e0c9ba}},0,1,0,"Rows",0,0,0,{{1,1,{{"en","Rows"}}}},{{1,0}},{{1,{{6}}}},0,1,0,0,1,0,0,0,0,0,0,0,1,0,1,1,0,1,2,2,1,1,0,0,1,0,2,0,0,1,1,{{1,{{10000000}}}},{{4,0,{{0}},"",-1,-1,1,0,""}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,3,{{-22}}}},{{7,3,0,1,100}},{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,0,{count},{extra}5,{{"B",0}},6,{{"N",60}},7,{{"#",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{{0,00010101000000,00010101000000}}}},8,{{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0}},9,{{"B",0}},10,{{"U"}},11,{{"B",1}},12,{{"B",0}},14,{{"#",eac7bfa0-10b4-4369-996c-d258871ad519,0}},15,{{"U"}},16,{{"N",141}},19,{{"S",""}},20,{{"B",1}},{{0}},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}"##,
+        count = 13 + pairs,
+    )
+}
+
+#[test]
+fn unbound_url_flag_requires_an_adopted_dynamic_table_bag() {
+    let record = wrapper55_table_record(0, "").replace("{1,{6}}", "{0}");
+    let parse = |field: &str, adopted_snapshot, inherited: bool| {
+        let mut indexes = FormOwnerScopedBindingIndexes {
+            extension_export: true,
+            adopted_snapshot,
+            ..Default::default()
+        };
+        if inherited {
+            indexes.inherited_tables.insert(
+                "1".into(),
+                InheritedFormTable {
+                    name: "Rows".into(),
+                    data_path: Some("Tree".into()),
+                    dynamic_list: false,
+                    excluded_commands: Default::default(),
+                },
+            );
+        }
+        parse_form_child_item_with_metadata_owners(
+            field,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &indexes,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .allow_getting_current_row_url
+    };
+    assert_eq!(parse(&record, true, false), Some(true));
+    assert_eq!(
+        parse(
+            &record.replace(r#"20,{"B",1}"#, r#"20,{"B",0}"#),
+            true,
+            false
+        ),
+        Some(false)
+    );
+    assert_eq!(parse(&record, false, false), None);
+    assert_eq!(parse(&record, true, true), None);
+    assert_eq!(
+        parse(
+            &record.replace(FORM_UPDATE_ON_DATA_CHANGE_UUID, "unknown"),
+            true,
+            false
+        ),
+        None
+    );
+}
+
 fn strict_wrapper55_table_with_bag_records_for_test(pairs: usize, extra: &str) -> FormChildItem {
     let mut attribute_names_by_id = BTreeMap::new();
     attribute_names_by_id.insert("6".to_string(), "Rows".to_string());
-    let field = format!(
-        r##"{{55,{{1,02023637-7868-4a5f-8576-835a76e0c9ba}},0,1,0,"Rows",0,0,0,{{1,1,{{"en","Rows"}}}},{{1,0}},{{1,{{6}}}},0,1,0,0,1,0,0,0,0,0,0,0,1,0,1,1,0,1,2,2,1,1,0,0,1,0,2,0,0,1,1,{{1,{{10000000}}}},{{4,0,{{0}},"",-1,-1,1,0,""}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,3,{{-22}}}},{{7,3,0,1,100}},{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,0,{count},{extra}5,{{"B",0}},6,{{"N",60}},7,{{"#",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{{0,00010101000000,00010101000000}}}},8,{{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0}},9,{{"B",0}},10,{{"U"}},11,{{"B",1}},12,{{"B",0}},14,{{"#",eac7bfa0-10b4-4369-996c-d258871ad519,0}},15,{{"U"}},16,{{"N",141}},19,{{"S",""}},20,{{"B",1}},{{0}},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}"##,
-        count = 13 + pairs,
-    );
+    let field = wrapper55_table_record(pairs, extra);
     // Attribute `6` is the form's dynamic list: `<AllowGettingCurrentRowURL>`
     // exists only on a table bound to one.
     parse_form_child_item_with_dynamic_list_attrs(

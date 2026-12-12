@@ -685,6 +685,8 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.trace_sink,
     );
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
+    child_item_indexes.owner_scoped_bindings.adopted_snapshot =
+        adoption.is_some() && context.extension_export.is_some();
     child_item_indexes
         .owner_scoped_bindings
         .live_adopted_snapshot = adoption.is_some_and(|adoption| adoption.base_form.is_some());
@@ -11911,6 +11913,8 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     extension_export: bool,
     /// The live adopted snapshot of a form that also carries a BaseForm.
     live_adopted_snapshot: bool,
+    /// Both halves of an adopted extension form, including its base snapshot.
+    adopted_snapshot: bool,
     inherited_tables: BTreeMap<String, InheritedFormTable>,
     inherited_choice_parameter_paths: InheritedChoiceParameterPaths,
 }
@@ -15064,9 +15068,11 @@ fn parse_form_child_item_with_metadata_owners(
                 // An adopted table can have no local DataPath in either
                 // snapshot. The writer emits these counted bag keys together
                 // for an explicit dynamic list, including the URL flag.
-                || (own_table_path_is_empty
+                || (owner_scoped_bindings.adopted_snapshot
+                    && inherited_table.is_none()
+                    && own_table_path_is_empty
                     && parse_form_table_property_bag_bool(fields, TableBagKey::AutoRefresh).is_some()
-                    && form_table_property_bag_value(fields, TableBagKey::UpdateOnDataChange).is_some()
+                    && parse_form_table_update_on_data_change(fields).is_some()
                     && parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl).is_some()))
         {
             parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl)

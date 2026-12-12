@@ -148,7 +148,7 @@ impl<'a> Document<'a> {
         })
     }
 
-    fn is_permutable_member_type(&self, node: &Node) -> bool {
+    fn is_permutable_member_type(&self, node: &Node, staged: bool) -> bool {
         let Some((field, owner)) = self
             .parent(node)
             .filter(|parent| parent.is(MD, b"Properties"))
@@ -164,7 +164,8 @@ impl<'a> Document<'a> {
         };
         owner.parent == Some(0)
             && ((owner.is(MD, b"Catalog") && field.is(MD, b"Attribute"))
-                || (owner.is(MD, b"InformationRegister") && field.is(MD, b"Dimension")))
+                || (owner.is(MD, b"InformationRegister")
+                    && (field.is(MD, b"Dimension") || (staged && field.is(MD, b"Resource")))))
     }
 
     /// The separators are exact lexical whitespace. No qualifiers, members
@@ -368,6 +369,7 @@ fn symbolic_type_permutation(
     right: &Node,
     base: Option<&ResolvedIndexes>,
     has_own_type: &impl Fn(&str) -> bool,
+    staged: bool,
 ) -> bool {
     if left.name != right.name
         || input.bytes.get(left.start..left.open_end)
@@ -377,7 +379,9 @@ fn symbolic_type_permutation(
         || !input
             .list_separators(left)
             .zip(output.list_separators(right))
-            .is_some_and(|(left, right)| left == right)
+            // Both lists have already rejected mixed content, comments
+            // and qualifiers. Staged XML may use CRLF for source LF.
+            .is_some_and(|(left, right)| staged || left == right)
     {
         return false;
     }
@@ -534,7 +538,7 @@ fn compare(
             continue;
         }
         if source[left.span()] != exported[right.span()]
-            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type, false)
         {
             source_edits.push((left.span(), &exported[right.span()]));
         }
@@ -544,20 +548,28 @@ fn compare(
             continue;
         }
         if readback.is_some()
-            && input.is_permutable_member_type(left)
-            && output.is_permutable_member_type(right)
+            && input.is_permutable_member_type(left, false)
+            && output.is_permutable_member_type(right, false)
             && let ([_, i], [_, j]) = (left.children.as_slice(), right.children.as_slice())
             && let (a, b) = (&input.nodes[*i], &output.nodes[*j])
             && a.is(XR, b"ExtendValue")
             && b.is(XR, b"ExtendValue")
-            && symbolic_type_permutation(&input, a, &output, b, base, &has_own_type)
+            && symbolic_type_permutation(&input, a, &output, b, base, &has_own_type, false)
         {
             source_edits.push((a.span(), &exported[b.span()]));
             continue;
         }
-        if input.is_permutable_member_type(left)
-            && output.is_permutable_member_type(right)
-            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        if input.is_permutable_member_type(left, readback.is_some())
+            && output.is_permutable_member_type(right, readback.is_some())
+            && symbolic_type_permutation(
+                &input,
+                left,
+                &output,
+                right,
+                base,
+                &has_own_type,
+                readback.is_some(),
+            )
         {
             source_edits.push((left.span(), &exported[right.span()]));
             continue;
@@ -831,6 +843,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn staged_register_resource_keeps_every_type_member() {
+        let resource = |first: &str, second: &str| {
+            doc(&format!(
+                "<InformationRegister><ChildObjects><Resource><Properties><Type>{first}{second}</Type></Properties></Resource></ChildObjects></InformationRegister>"
+            ))
+        };
+        let a = "<v8:Type>cfg:DocumentRef.First</v8:Type>";
+        let b = "<v8:Type>cfg:DocumentRef.Second</v8:Type>";
+        let matches = |result: &[u8]| {
+            compare(
+                &resource(a, b),
+                result,
+                None,
+                |_| false,
+                Some(&|x, y| x == y),
+            )
+            .unwrap_or(false)
+        };
+        assert!(matches(&resource(b, a)));
+        assert!(matches(&resource(&format!("{b}\r\n"), a)));
+        assert!(!matches(&resource(&format!("{b}<!--keep-->"), a)));
+        assert!(!matches(&resource(b, b)));
+        assert!(!native_normalization(
+            &resource(a, b),
+            &resource(b, a),
+            None
+        ));
+    }
     #[test]
     fn accepts_only_exact_symbolic_permutations_in_measured_metadata_fields() {
         let a = "<v8:Type>cfg:CatalogObject.First</v8:Type>";

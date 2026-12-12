@@ -963,66 +963,70 @@ fn verify_export(
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                let accepted =
-                    if same_content(path, &left, &right)
-                        || (path.ends_with("/Ext/Form.xml")
-                            && ibcmd_xml::source_defaults::extension_form_equal(
-                                &left,
-                                &right,
-                                path.starts_with("Documents/"),
-                            ))
-                        || expected.preserves_common_form_state(path, &left, &right, &back)
-                        || (path.ends_with(".xml")
-                            && descriptor_readback(path, &left, &right, expected, &back))
-                    {
-                        true
-                    } else if path
-                        .strip_prefix("Roles/")
-                        .and_then(|path| path.split_once('/'))
-                        .is_some_and(|(_, body)| body == "Ext/Rights.xml")
-                    {
-                        if rights_source.is_none() {
-                            let mut source = crate::module_blob::MetadataSourceContext::new(
-                                expected.tree.to_path_buf(),
-                            );
-                            if let Some(main) = main {
-                                crate::extension::base_context::install_source(&mut source, main)?;
-                            }
-                            rights_source = Some(source);
-                        }
-                        crate::compiler::bodies::role_rights_writer::source_input_matches(
+                let accepted = if same_content(path, &left, &right)
+                    || (path.ends_with("/Ext/Form.xml")
+                        && (ibcmd_xml::source_defaults::extension_form_equal(
                             &left,
                             &right,
-                            rights_source.as_ref().unwrap().role_rights_source(),
-                        )
-                        .unwrap_or(false)
-                    } else if main.is_some() && path.ends_with(".xml") {
-                        if source_context.is_none() {
-                            source_context = Some(crate::metadata_model::DescriptorContext::new(
-                                expected.tree,
-                                source_version.as_str(),
-                            )?);
+                            path.starts_with("Documents/"),
+                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
+                            |active| {
+                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
+                                    &left,
+                                    &right,
+                                    path.starts_with("Documents/"),
+                                    &active,
+                                )
+                            },
+                        )))
+                    || expected.preserves_common_form_state(path, &left, &right, &back)
+                    || (path.ends_with(".xml")
+                        && descriptor_readback(path, &left, &right, expected, &back))
+                {
+                    true
+                } else if path
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, body)| body == "Ext/Rights.xml")
+                {
+                    if rights_source.is_none() {
+                        let mut source = crate::module_blob::MetadataSourceContext::new(
+                            expected.tree.to_path_buf(),
+                        );
+                        if let Some(main) = main {
+                            crate::extension::base_context::install_source(&mut source, main)?;
                         }
-                        let context = source_context.as_ref().expect("source context initialized");
-                        (path.ends_with("/Ext/Form.xml")
-                        && crate::extension::build::form_source_roundtrip_matches(
+                        rights_source = Some(source);
+                    }
+                    crate::compiler::bodies::role_rights_writer::source_input_matches(
+                        &left,
+                        &right,
+                        rights_source.as_ref().unwrap().role_rights_source(),
+                    )
+                    .unwrap_or(false)
+                } else if main.is_some()
+                    && path.ends_with(".xml")
+                    && !path.ends_with("/Ext/Form.xml")
+                {
+                    if source_context.is_none() {
+                        source_context = Some(crate::metadata_model::DescriptorContext::new(
                             expected.tree,
-                            path,
-                            &left,
-                            &right,
-                            context,
-                        )
-                        .unwrap_or(false))
-                        || crate::extension::build::source_equivalence::staged_descriptor_matches(
-                            &left,
-                            &right,
-                            main,
-                            |name| context.index.generated_types.contains_key(name),
-                            &|source,output|descriptor_readback(path,source,output,expected,&back),
-                        )
-                    } else {
-                        false
-                    };
+                            source_version.as_str(),
+                        )?);
+                    }
+                    let context = source_context.as_ref().expect("source context initialized");
+                    crate::extension::build::source_equivalence::staged_descriptor_matches(
+                        &left,
+                        &right,
+                        main,
+                        |name| context.index.generated_types.contains_key(name),
+                        &|source, output| {
+                            descriptor_readback(path, source, output, expected, &back)
+                        },
+                    )
+                } else {
+                    false
+                };
                 if !accepted {
                     detail = Some(difference_detail(path, &left, &right));
                 }

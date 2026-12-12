@@ -26,7 +26,7 @@ mod inherited_form_bindings;
 pub use form_choice_lists::project_choice_list_readback;
 mod extension_forms;
 mod extension_readback;
-pub use extension_forms::extension_form_equal;
+pub use extension_forms::{extension_form_equal, extension_form_with_active_equal};
 mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
