@@ -99,6 +99,14 @@ fn header_properties(head: &Header) -> Result<Element> {
 /// {0,N,<content refs>},one command},1,{<children class>,K,<uuids>}}`
 fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
     let fields = record(item(root, 1)?, "22", "Subsystem")?;
+    let [_, _, _, reserved, _, _, _, _, _] = fields else {
+        bail!("unexpected subsystem owner length");
+    };
+    if root.len() != 4
+        || !matches!(list(reserved)?, [a, b] if a == &Brace::num(0) && b == &Brace::num(0))
+    {
+        bail!("unsupported subsystem envelope or reserved field");
+    }
     let head = header(item(fields, 1)?)?;
     let stored = list(item(fields, 7)?)?;
     if atom(item(stored, 0)?)? != "0" {
@@ -110,10 +118,10 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
         .checked_add(count)
         .ok_or_else(|| anyhow!("subsystem content count overflow"))?;
     let mut content = el("Content");
-    for reference in stored
-        .get(2..end)
-        .ok_or_else(|| anyhow!("short subsystem content"))?
-    {
+    if stored.len() != end {
+        bail!("subsystem content count does not match its payload");
+    }
+    for reference in &stored[2..] {
         content.children.push(
             leaf("xr:Item", metadata_ref_text(reference, names)?).attr("type", "xr:MDObjectRef"),
         );
@@ -141,10 +149,10 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
         .checked_add(count)
         .ok_or_else(|| anyhow!("nested subsystem count overflow"))?;
     let mut children = el("ChildObjects");
-    for stored in nested
-        .get(2..end)
-        .ok_or_else(|| anyhow!("short nested subsystems"))?
-    {
+    if nested.len() != end {
+        bail!("nested subsystem count does not match its payload");
+    }
+    for stored in &nested[2..] {
         let uuid = atom(stored)?;
         let full = names
             .name(uuid)
@@ -506,6 +514,18 @@ mod tests {
         };
         let header = "{3,{1,0,5f0bd9b1-0000-4000-8000-000000000050},\"S\",{0},\"\",0,0,00000000-0000-0000-0000-000000000000,0}";
         let empty_pic = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
+
+        for (reserved, content, nested) in [
+            ("{0,1}", "{0,0}", "0"),
+            ("{0,0}", "{0,0,42}", "0"),
+            ("{0,0}", "{0,0}", "0,42"),
+        ] {
+            let raw = format!(
+                "{{1,{{22,{header},1,{reserved},1,{empty_pic},{{0}},{content},1}},1,{{{SUBSYSTEM_CHILDREN},{nested}}}}}"
+            );
+            let row = crate::metadata_model::brace::parse_row(raw.as_bytes()).unwrap();
+            assert!(decode("Subsystem", &row, &export).is_err(), "{raw}");
+        }
 
         let neg_content = crate::metadata_model::brace::parse_row(
             format!(

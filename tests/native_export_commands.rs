@@ -2383,7 +2383,7 @@ fn selected_subsystem_with_existing_use_one_command_is_upgraded_in_the_model() {
     let (root, db) = lab("supported-old-subsystem");
     let uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     let xml = format!(
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><Subsystem uuid="{uuid}"><Properties><Name>LegacySubsystem</Name><IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface><UseOneCommand>false</UseOneCommand><Picture/><Explanation/><Content/></Properties><ChildObjects/></Subsystem></MetaDataObject>"#
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><Subsystem uuid="{uuid}"><Properties><Name>LegacySubsystem</Name><IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface><UseOneCommand>true</UseOneCommand><Picture/><Explanation/><Content/></Properties><ChildObjects/></Subsystem></MetaDataObject>"#
     );
     install_synthetic_object(
         &db,
@@ -2419,10 +2419,7 @@ fn selected_subsystem_with_existing_use_one_command_is_upgraded_in_the_model() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         assert_eq!(tree(&target), expected);
-        assert!(
-            !stderr.contains("the legacy converter writes it"),
-            "{stderr}"
-        );
+        assert!(!stderr.contains("model export:"), "{stderr}");
     }
 }
 

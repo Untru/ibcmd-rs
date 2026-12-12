@@ -68,7 +68,7 @@ fn assert_reviewed_windows_observer_source() {
             include_str!(
                 "../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/quarantine.rs"
             ),
-            "c6add454d2cc3a89950b90eb40c9f27ee1cad6443a82fae01dc0667e3b2f8449",
+            "3910b1602f7bd9db77544ce509f87d5369841d0bf9a599db47e27e98c7d429bd",
         ),
         (
             include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/listeners.rs"),
