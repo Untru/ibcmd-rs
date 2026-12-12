@@ -77,15 +77,15 @@ fn measured_properties_on_other_owners_remain_writable() {
 
 #[test]
 fn incomplete_field_identity_refuses_writes_before_children_can_be_skipped() {
-    for (field, key, _) in MISSING {
+    for (field, key, value) in MISSING {
         for (missing, attrs) in [
-            ("id", r#"name="Probe""#),
+            ("id", r#"name="private-content""#),
             ("name", r#"id="1""#),
             ("name", r#"name=" " id="1""#),
-            ("id", r#"name="Probe" id="""#),
+            ("id", r#"name="private-content" id="""#),
         ] {
             for child in [
-                format!("<{field} {attrs}><{key}>private-content</{key}></{field}>"),
+                format!("<{field} {attrs}><{key}>{value}</{key}></{field}>"),
                 format!("<{field} {attrs}/>"),
             ] {
                 let original = form(field, "");
