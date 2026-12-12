@@ -75,7 +75,9 @@ def properties_in(root, index, edition):
         if ns == CORE or (ns == APP and owner == "Configuration" and element == "functionality"):
             children, allowed = node, {ns}
         elif ns in direct:
-            if element in ("Type", "UsePurposes", "Source"):
+            if element == "valueType" and owner == "DataCompositionSchema":
+                children, allowed = node, {CORE}
+            elif element in ("Type", "UsePurposes", "Source"):
                 children, allowed = node, {CORE}
             elif element in ("InputByString", "RegisterRecords", "Content", "RegisteredDocuments", "Use", "Documents"):
                 children, allowed = node, {READABLE}

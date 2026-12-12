@@ -94,7 +94,7 @@ def mutations(seeds, results, index, edition, pairs, fields_filter=None):
     """Try each available non-default scalar in the smallest passing control."""
     choices, combinations = {}, {}
     for name, tree in sorted(seeds.items(), key=lambda item: (sum(map(len, item[1].values())), item[0])):
-        if results[name]["status"] != "exact":
+        if not eligible(name, results):
             continue
         _, fields = cases(tree, index, edition)
         by_path = defaultdict(list)
@@ -153,6 +153,49 @@ def form_candidates(build, index, rows):
             yield key + "=" + value, tree
 
 
+def asset_controls(build):
+    """Use public test bodies as candidate inputs, never as new platform evidence."""
+    seed = ROOT / "tests/fixtures/1c-fixtures/coverage" / build / "corpus-template-bodies/native"
+    base = read_tree(seed)
+    yield "template-bodies", base
+    samples = ROOT / "tests/fixtures"
+    for name in ("dcs-area-template", "dcs-link-expressions", "dcs-link-parameter",
+                 "dcs-output-parameters", "dcs-parameter-scalar-types", "dcs-query-union-link"):
+        path = samples / "native-evidence/8.3.27.2214" / name / "seed/Template.xml"
+        yield name, {**base, "CommonTemplates/CovDataCompositionParameters/Ext/Template.xml": path.read_bytes()}
+    for name in ("template_fonts", "page_breaks/both", "page_breaks/horizontal"):
+        path = samples / "external" / name / "Template.xml"
+        yield name, {**base, "CommonTemplates/CovBodyTemplate/Ext/Template.xml": path.read_bytes()}
+
+
+def prerequisite(name):
+    if name.startswith("Form."):
+        return "empty-" + name.split(".")[1]
+    if name.startswith(("dcs-", "template_fonts", "page_breaks/")):
+        return "template-bodies"
+    if name.startswith("typed-"):
+        return name[6:].rsplit("-", 1)[0]
+    if name.startswith(("localized-", "members-")):
+        return "minimal-" + name.split("-", 1)[1]
+    return None
+
+
+def eligible(name, results):
+    parent = prerequisite(name)
+    return (results[name]["status"] == "exact"
+            and (not parent or results.get(parent, {}).get("status") == "exact"))
+
+
+def typed_with_controls(build):
+    parents = set()
+    for name, tree in typed_controls(build):
+        parents.add(prerequisite(name))
+        yield name, tree
+    for name, tree in controls(build):
+        if name in parents:
+            yield name, tree
+
+
 def measure(args):
     rows = [json.loads(line) for line in REGISTRY.read_text(encoding="utf-8").splitlines()]
     failures = []
@@ -167,16 +210,26 @@ def measure(args):
         for build, edition in BUILDS.items():
             index, inventory = model(rows, build, edition)
             for route in args.routes:
-                generator = extension_controls if route == "cfe" else {
-                    "regular": controls, "typed": typed_controls, "forms": form_controls,
+                generator = {
+                    "regular": controls, "typed": typed_with_controls, "forms": form_controls,
+                    "assets": asset_controls,
                     "probes": lambda build: form_candidates(build, index, rows)}[args.group]
-                seeds = dict(generator(build))
+                if route == "cfe":
+                    series = {"regular": 3, "typed": 4, "forms": 5, "assets": 6, "probes": 7}[args.group]
+                    candidates = None if args.group == "regular" else generator(build)
+                    seeds = dict(extension_controls(build, candidates, series))
+                else:
+                    seeds = dict(generator(build))
+                available = seeds
                 if args.only:
                     seeds = {k: seeds[k] for k in args.only}
                 if args.prefix:
                     seeds = {k: v for k, v in seeds.items() if k.startswith(tuple(args.prefix))}
                 if not seeds:
                     raise ValueError("selection contains no control")
+                for name in list(seeds):
+                    if parent := prerequisite(name):
+                        seeds[parent] = available[parent]
                 def check(item):
                     spec, tree = item
                     return dict(build=build, route=route, **spec, **execute(args, build, route, tree))
@@ -190,7 +243,11 @@ def measure(args):
                     name = row["control"]
                     results[name] = row
                     counts["control_" + row["status"]] += 1
-                    if row["status"] == "exact":
+                for name, row in results.items():
+                    if parent := prerequisite(name):
+                        row["prerequisite"] = parent
+                    row["eligible"] = eligible(name, results)
+                    if row["eligible"]:
                         confirmed.update(cases(seeds[name], index, edition)[0])
                     record(row)
                 print(build, route, counts, flush=True)
@@ -245,7 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", nargs="+")
     parser.add_argument("--fields", nargs="+")
     parser.add_argument("--controls-only", action="store_true")
-    parser.add_argument("--group", choices=["regular", "typed", "forms", "probes"], default="regular")
+    parser.add_argument("--group", choices=["regular", "typed", "forms", "assets", "probes"], default="regular")
     parser.add_argument("--pairs", action="store_true")
     parser.add_argument("--strict", action="store_true", help="fail on refusals, differences or missing selected pairs")
     args = parser.parse_args()
@@ -253,8 +310,6 @@ if __name__ == "__main__":
     args.temp = args.temp.resolve(strict=True)
     if args.exe.name.lower() not in {"ibcmd-rs", "ibcmd-rs.exe"}:
         parser.error("use the ibcmd-rs executable")
-    if args.group != "regular" and "cfe" in args.routes:
-        parser.error("cfe uses the regular extension generator")
     if args.controls_only and (args.fields or args.pairs):
         parser.error("controls only excludes fields and pairs")
     if args.pairs and not args.fields:

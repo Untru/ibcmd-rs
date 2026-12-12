@@ -3,10 +3,35 @@ import unittest
 import xml.etree.ElementTree as ET
 from edt_matrix import MD, FORM, model, observe, regressions
 from check_extension_transitions import schema
-from measure_edt import compare, mutations, missing_combinations
+from measure_edt import compare, mutations, missing_combinations, eligible, asset_controls
 
 
 class Inventory(unittest.TestCase):
+    def test_prerequisites(self):
+        for key, parent in [("Form.Table.readOnly=true", "empty-Table"),
+                            ("dcs-area-template", "template-bodies"),
+                            ("typed-child-Document-Attribute-string", "child-Document-Attribute")]:
+            rows = {key: {"status": "exact"}}
+            self.assertFalse(eligible(key, rows))
+            rows[parent] = {"status": "refused"}
+            self.assertFalse(eligible(key, rows))
+            rows[parent]["status"] = "exact"
+            self.assertTrue(eligible(key, rows))
+
+    def test_asset_controls(self):
+        for build in ("8.3.27.2214", "8.5.1.1150"):
+            assets = dict(asset_controls(build))
+            self.assertEqual(len(assets), 10)
+            base = assets["template-bodies"]
+            for tree in list(assets.values())[1:]:
+                self.assertEqual(tree.keys(), base.keys())
+                self.assertEqual(sum(tree[k] != base[k] for k in tree), 1)
+        xml = ('<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+               '<valueType><Type xmlns="http://v8.1c.ru/8.1/data/core">xs:string</Type></valueType>'
+               '</DataCompositionSchema>')
+        index = {("DataCompositionSchema", "valueType", "Type"): ("key", set())}
+        self.assertEqual(observe(ET.fromstring(xml), index, "2.20"), {"key"})
+
     def test_full_tree_comparison(self):
         tree = {"M.xml": b"abc"}
         for other in ({}, {"M.xml": b"abc "}, {**tree, "new": b"data"}):

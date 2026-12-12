@@ -69,10 +69,8 @@ const INDEXING: &[(&str, i64)] = &[
     ("Index", 1),
     ("IndexWithAdditionalOrder", 2),
 ];
-// MdClass.xcore TypeReductionMode (502b7765-f89c-4fd0-924f-0a28d3dc09b7).
-// The dimension tail and its decoder must agree on all three enum ordinals.
 const TYPE_REDUCTION_MODE: &[(&str, i64)] =
-    &[("TransformValues", 0), ("DeleteData", 1), ("Deny", 2)];
+    ibcmd_schema::information_register_policy::TYPE_REDUCTION_MODE;
 const INFORMATION_REGISTER_PERIODICITY: &[(&str, i64)] =
     ibcmd_schema::information_register_policy::PERIODICITY;
 const WRITE_MODE: &[(&str, i64)] = ibcmd_schema::information_register_policy::WRITE_MODE;
