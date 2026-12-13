@@ -24,6 +24,7 @@ mod nested_external_sources;
 mod physical;
 mod registry_only;
 mod resources;
+mod roles;
 mod scheduled_jobs;
 mod seeds;
 mod subsystems;
@@ -34,6 +35,7 @@ pub use declared_separation::{DeclaredSeparator, MissingSeparationPhysicalLifecy
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
@@ -979,6 +981,12 @@ fn plan_with(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
+                // Registry verification already bound the retained bytes to
+                // the staged descriptors and their declared inline fields.
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == SUBSYSTEM_KIND && route.role() == SourceAssetRole::CommandInterface {
                 ibcmd_compiler_families::compiler::bodies::command_interface::validate_command_interface_body(
                     staged[name],

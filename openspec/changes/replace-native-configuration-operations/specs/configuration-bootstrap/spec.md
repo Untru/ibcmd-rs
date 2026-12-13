@@ -361,3 +361,27 @@ This admission excludes updating existing external data sources or connections.
 
 - **WHEN** the stage has nested source objects, unrepresented auxiliary state, unmeasured metadata families or compatibility, or the target has any pre-existing external data source service state or parameter relation (including case variants)
 - **THEN** the planner refuses before publication rather than interpreting or manufacturing connection state
+
+### Requirement: Preserve declared Role rights on first application
+
+The initial planner SHALL reconstruct each complete Role descriptor and
+register its identity. Its optional rights body SHALL be validated by the
+shared native rights grammar and bound to the closed staged metadata
+inventory before publication. Declared rights, restriction conditions,
+restriction fields and templates SHALL remain unchanged. A malformed or
+unbound object, right or restriction SHALL fail before publication.
+The measured Role-only change SHALL NOT create schema objects or
+additional service-cache rows.
+
+#### Scenario: First application of empty and populated roles
+
+- **GIVEN** a valid configuration containing an empty role and a role with rights on declared objects
+- **WHEN** the first-application planner generates the new service state
+- **THEN** each role is registered once and the optional validated rights body is preserved unchanged
+- **AND** both the native descriptor and rights references resolve to their exact declared metadata identities
+- **AND** other native service rows and schema remain identical to a matched control without the target Role
+
+#### Scenario: A rights body has a malformed or unbound reference
+
+- **WHEN** the body contains an unknown object, wrong nested slot family, unknown right, malformed restriction or duplicate identity
+- **THEN** the planner refuses the staged configuration without publishing any row

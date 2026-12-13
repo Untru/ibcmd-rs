@@ -134,3 +134,22 @@ publication. Reuse the stored bytes, including the original compressed
 picture data. Re-encoding from XML would lose storage details. Shape
 decorations are independent of business process route points. No route
 tables or database columns are created by this change.
+
+## Initial Role descriptor and rights
+
+The measured configuration retains a scaffold Role. Adding an ordinary
+Role changes the registry, while adding its optional rights body leaves
+the matched service rows unchanged. The first-application measurements
+on 8.3.27.2214 and 8.5.1.1529 are recorded in commit 7ea574024. The
+first/last registry comparison in d8964cb1d clarifies the scaffold.
+
+Reconstruct the full descriptor graph before checking the staged body.
+XML export can omit defaults or unresolved legacy references, so a
+successful export alone cannot justify publishing permissions. The
+compiler and planner share the native body grammar. The planner also
+resolves object and field owners, validates reference families, right
+identifiers, conditions and templates, and preserves the original bytes.
+It does not execute queries or change user membership. Extension-specific
+flags and unresolved identities fail before publication. Replacing
+existing permissions and changing default-role assignments remain
+separate operations.

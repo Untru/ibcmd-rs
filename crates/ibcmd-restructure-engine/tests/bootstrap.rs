@@ -46,6 +46,8 @@ mod initial_resources;
 mod initial_subsystems;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
+#[path = "bootstrap/roles.rs"]
+mod roles;
 #[path = "../../../tests/support/static_registry_source.rs"]
 mod static_registry_source;
 #[path = "bootstrap/subsystems.rs"]
@@ -221,6 +223,7 @@ struct SourceAdditions {
     external_sources: usize,
     compatibility_override: Option<&'static str>,
     subsystems: bool,
+    roles: bool,
 }
 
 fn source_with_additions(
@@ -493,6 +496,10 @@ fn source_with_additions(
             &mut configuration,
             &mut files,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if additions.roles {
+        roles::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();

@@ -392,3 +392,7 @@ MSSQL profile). The remaining wider lifecycle and backend tasks stay open.
 - [x] 7-graphics (#817). Validate common graphical schemes and empty
   template descriptors on both dialects, reject malformed bodies and
   verify first publication and repeated application for XML and CF.
+
+- [ ] 7-roles (#817). Verify the first application of declared roles with
+  and without rights on both profiles. Exercise invalid rights and
+  references, byte preservation, unchanged service rows and replay.
